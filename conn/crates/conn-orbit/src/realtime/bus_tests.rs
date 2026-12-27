@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use orbit_bus_client::link::{self, Link, Receiver, Sender};
 use orbit_bus_client::proto::control::{Auth, FromBus, Hello, Welcome};
@@ -20,6 +20,7 @@ use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
 const SOON: Duration = Duration::from_secs(10);
 const QUICK: Pace = Pace {
     retry: Duration::from_millis(200),
+    denied: Duration::from_secs(1),
     refresh_early: Duration::from_millis(500),
 };
 
@@ -73,6 +74,8 @@ enum Order {
 struct Seen {
     /// Tickets that count no more.
     ended: HashSet<Vec<u8>>,
+    /// Tickets of an identity the bus does not know.
+    unknown: HashSet<Vec<u8>>,
     /// The ticket of each connection that was let in.
     joined: Vec<Vec<u8>>,
     /// The tickets that replaced one on a live connection.
@@ -114,6 +117,10 @@ impl BusServer {
         let ended = self.seen.lock().unwrap().ended.contains(&ticket);
         if ended {
             link.close(&Refusal::new(code::TICKET_EXPIRED, "the ticket is over"));
+            return Ok(());
+        }
+        if self.seen.lock().unwrap().unknown.contains(&ticket) {
+            link.close(&Refusal::new(code::UNKNOWN_PRINCIPAL, "who is that"));
             return Ok(());
         }
         let mut orders = self.orders.subscribe();
@@ -186,6 +193,9 @@ struct Hub {
     tickets: Mutex<u32>,
     /// It is on the bus, but does not answer yet.
     starting: AtomicBool,
+    /// The app has no access any more.
+    denies: AtomicBool,
+    asked: AtomicU32,
 }
 
 impl Hub {
@@ -195,6 +205,8 @@ impl Hub {
             lifetime,
             tickets: Mutex::new(0),
             starting: AtomicBool::new(false),
+            denies: AtomicBool::new(false),
+            asked: AtomicU32::new(0),
         })
     }
 }
@@ -202,12 +214,16 @@ impl Hub {
 impl HubTransport for Hub {
     fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         assert!(request.root && request.body.is_none());
-        if self.starting.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Ok(HubResponse {
-                    status: 503,
-                    body: String::new(),
-                })
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let status = match (&self.starting, &self.denies) {
+            (starting, _) if starting.load(Ordering::SeqCst) => 503,
+            (_, denies) if denies.load(Ordering::SeqCst) => 403,
+            _ => 200,
+        };
+        if status != 200 {
+            return Box::pin(async move {
+                let body = String::new();
+                Ok(HubResponse { status, body })
             });
         }
         let data = match (request.method, request.path.as_str()) {
@@ -347,6 +363,47 @@ async fn a_gap_waits_until_the_hub_answers() {
     hub.starting.store(false, Ordering::SeqCst);
     app.reads_everything().await;
     app.stays_quiet().await;
+}
+
+/// An app that lost its access leaves the bus and asks seldom, wherever it hears of it: in a gap, or when the bus cuts it off. It
+/// comes back by itself once it has access again.
+#[tokio::test]
+async fn an_app_without_access_stops_until_it_has_some() {
+    let fleet = Fleet::new();
+    let bus = fleet.bus();
+    let hub = Hub::new(config(&fleet, &bus), LONG);
+    let mut app = App::start(Arc::clone(&hub));
+    for lost in [Order::Hub(online(2)), Order::Close(code::REVOKED)] {
+        app.becomes(TasksLiveStatus::Live).await;
+        app.reads_everything().await;
+        hub.denies.store(true, Ordering::SeqCst);
+        bus.order(lost);
+        app.becomes(TasksLiveStatus::Polling).await;
+        // The first pause may be the short one. From then on it asks about once in each long one.
+        sleep(QUICK.retry * 2).await;
+        let before = hub.asked.load(Ordering::SeqCst);
+        sleep(QUICK.denied * 2).await;
+        let asked = hub.asked.load(Ordering::SeqCst) - before;
+        assert!((1..=3).contains(&asked), "{asked}");
+        assert_eq!(*app.follower.status().borrow(), TasksLiveStatus::Polling);
+        hub.denies.store(false, Ordering::SeqCst);
+    }
+    app.becomes(TasksLiveStatus::Live).await;
+}
+
+/// The machine got another identity: the bus knows the app's ticket no more, and the Hub gives it the next one.
+#[tokio::test]
+async fn a_ticket_of_a_former_identity_is_replaced() {
+    let fleet = Fleet::new();
+    let bus = fleet.bus();
+    let mut app = App::start(Hub::new(config(&fleet, &bus), LONG));
+    app.reads_everything().await;
+    let former = b"ticket-1".to_vec();
+    bus.seen.lock().unwrap().unknown.insert(former);
+    bus.order(Order::Close(code::REVOKED));
+    app.reads_everything().await;
+    let joined = bus.seen.lock().unwrap().joined.clone();
+    assert_eq!(joined, [b"ticket-1", b"ticket-2"]);
 }
 
 #[tokio::test]

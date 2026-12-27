@@ -73,6 +73,18 @@ pub enum ProfileError {
 pub type ProfileResult<T> = Result<T, ProfileError>;
 
 impl ProfileError {
+    /// Whether the Hub refuses this device. Asking again does not change that: somebody has to give it access.
+    #[must_use]
+    pub fn is_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Hub {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
+
     /// Maps this error to a canonical [`OrbitErrorReason`] matching [`TasksErrorReason`](super::client::TasksErrorReason).
     #[must_use]
     pub fn reason(&self) -> OrbitErrorReason {

@@ -260,22 +260,24 @@ impl ConnMacApp {
     }
 
     /// Runs `read` until the Hub answers it, and applies the answer. The notice that asked for it does not come again. A newer
-    /// refresh takes over: a slower, older response must not restore a stopped VM.
-    fn read_fleet<T, E, F>(
+    /// refresh takes over: a slower, older response must not restore a stopped VM. A Hub that refuses this device ends it: the
+    /// follower asks for another refresh once the device has access again.
+    fn read_fleet<T, F>(
         generation: u64,
         read: impl Fn() -> F + 'static,
         cx: &mut Context<'_, Self>,
         apply: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
     ) where
         T: Send + 'static,
-        E: Send + 'static,
-        F: Future<Output = Result<T, E>> + Send + 'static,
+        F: Future<Output = conn_desktop::orbit::ProfileResult<T>> + Send + 'static,
     {
         cx.spawn(async move |this, cx| {
             let mut wait = FLEET_RETRY;
             let answer = loop {
-                if let Ok(Ok(answer)) = crate::live::RT.spawn(read()).await {
-                    break answer;
+                match crate::live::RT.spawn(read()).await {
+                    Ok(Ok(answer)) => break answer,
+                    Ok(Err(error)) if error.is_denied() => return,
+                    _ => {}
                 }
                 cx.background_executor().timer(wait).await;
                 wait = (wait * 2).min(FLEET_RETRY_MAX);

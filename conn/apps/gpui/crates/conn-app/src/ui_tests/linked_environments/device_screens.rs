@@ -215,6 +215,56 @@ fn a_fleet_read_that_fails_is_read_again_until_the_hub_answers(cx: &mut TestAppC
     wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
 }
 
+/// A device without access asks once for each notice, not until it gets an answer.
+#[gpui_kit::test]
+fn a_fleet_read_the_hub_denies_is_not_repeated(cx: &mut TestAppContext) {
+    struct Denies(std::sync::atomic::AtomicUsize);
+    impl HubTransport for Denies {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(HubResponse {
+                    status: 403,
+                    body: r#"{"error":{"code":"node_access.required","message":"no"}}"#.into(),
+                })
+            })
+        }
+    }
+
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    let hub = Arc::new(Denies(0.into()));
+    let (events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.follow_fleet_for_test(OrbitFleetClient::new(hub.clone()), rx, cx);
+        })
+    });
+    let asked = || hub.0.load(std::sync::atomic::Ordering::SeqCst);
+    let mut before = 0;
+    for _ in 0..2 {
+        events
+            .send(conn_desktop::orbit::OrbitRealtimeEvent::FleetChanged)
+            .unwrap();
+        wait_until(cx, |_| asked() > before);
+        // Longer than every pause between two attempts together, had there been any.
+        let settle = |cx: &mut TestAppContext| {
+            let quiet = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < quiet {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle(cx);
+        before = asked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(60));
+            settle(cx);
+        }
+        assert_eq!(asked(), before);
+    }
+}
+
 #[gpui_kit::test]
 fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut TestAppContext) {
     cx.executor().allow_parking();

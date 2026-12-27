@@ -37,6 +37,8 @@ const HEARD: usize = 64;
 struct Pace {
     /// The pause between two looks at a bus that is away.
     retry: Duration,
+    /// The pause after the Hub refused the app. It has no access until somebody gives it some.
+    denied: Duration,
     /// How long before its end a ticket is replaced.
     refresh_early: Duration,
 }
@@ -45,6 +47,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             retry: Duration::from_secs(5),
+            denied: ORBIT_TASKS_REFRESH,
             refresh_early: Duration::from_secs(30),
         }
     }
@@ -228,10 +231,28 @@ enum Heard {
     Gap,
 }
 
-/// Whether the bus turned the app away for its ticket.
+/// Whether the bus turned the app away with its ticket. A new one can help: the machine may have another identity since.
 fn refuses_ticket(status: &Status) -> bool {
     let code = status.last_error.as_ref().and_then(Error::code);
-    status.connected.is_none() && matches!(code, Some(code::TICKET_EXPIRED | code::TICKET_INVALID))
+    status.connected.is_none()
+        && matches!(
+            code,
+            Some(
+                code::TICKET_EXPIRED
+                    | code::TICKET_INVALID
+                    | code::UNKNOWN_PRINCIPAL
+                    | code::REVOKED
+            )
+        )
+}
+
+/// Why the Hub gave nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoAnswer {
+    /// The app has no access. Asking again at once does not change that.
+    Denied,
+    /// The Hub is away, starts, or answers something else.
+    NotNow,
 }
 
 /// Keeps the app on the bus and hands on what it hears.
@@ -245,41 +266,58 @@ struct Listener {
 impl Listener {
     async fn run(self) {
         loop {
-            if let Some(bus) = self.get_config().await
-                && !bus.endpoints.is_empty()
-                && let Some((ticket, refresh_at)) = self.get_grant().await
-            {
-                self.follow(&bus, ticket, refresh_at).await;
-            }
+            let listened = self.listen().await;
             self.set_status(TasksLiveStatus::Polling);
-            sleep(self.pace.retry).await;
+            sleep(match listened {
+                Err(NoAnswer::Denied) => self.pace.denied,
+                _ => self.pace.retry,
+            })
+            .await;
         }
     }
 
+    /// Asks where the bus is and for a ticket, and follows it for as long as that helps.
+    async fn listen(&self) -> Result<(), NoAnswer> {
+        let bus = self.get_config().await?;
+        if !bus.endpoints.is_empty() {
+            let (ticket, refresh_at) = self.get_grant().await?;
+            self.follow(&bus, ticket, refresh_at).await;
+        }
+        Ok(())
+    }
+
     /// The `data` of the Hub's answer.
-    async fn read<T: DeserializeOwned>(&self, request: HubRequest) -> Option<T> {
+    async fn read<T: DeserializeOwned>(&self, request: HubRequest) -> Result<T, NoAnswer> {
         #[derive(Deserialize)]
         struct Answer<T> {
             data: T,
         }
         let sent = timeout(ANSWER, self.transport.send(request));
-        let response = sent.await.ok()?.ok()?;
-        if response.status != 200 {
-            return None;
+        let Ok(Ok(response)) = sent.await else {
+            return Err(NoAnswer::NotNow);
+        };
+        match response.status {
+            200 => serde_json::from_str(&response.body)
+                .map(|answer: Answer<T>| answer.data)
+                .map_err(|_| NoAnswer::NotNow),
+            401 | 403 => Err(NoAnswer::Denied),
+            _ => Err(NoAnswer::NotNow),
         }
-        let answer: Answer<T> = serde_json::from_str(&response.body).ok()?;
-        Some(answer.data)
     }
 
-    async fn get_config(&self) -> Option<Bus> {
+    async fn get_config(&self) -> Result<Bus, NoAnswer> {
         let bus: Bus = self.read(HubRequest::get("/realtime").at_root()).await?;
-        (bus.auth_endpoint == "/api/v1/realtime/auth").then_some(bus)
+        if bus.auth_endpoint == "/api/v1/realtime/auth" {
+            Ok(bus)
+        } else {
+            Err(NoAnswer::NotNow)
+        }
     }
 
-    async fn get_grant(&self) -> Option<(Vec<u8>, Instant)> {
+    async fn get_grant(&self) -> Result<(Vec<u8>, Instant), NoAnswer> {
         let request = HubRequest::post("/realtime/auth").at_root();
         let grant: Grant = self.read(request).await?;
-        grant.read(self.pace.refresh_early)
+        grant.read(self.pace.refresh_early).ok_or(NoAnswer::NotNow)
     }
 
     fn set_status(&self, next: TasksLiveStatus) {
@@ -292,7 +330,8 @@ impl Listener {
         let _ = self.heard.send(heard).await;
     }
 
-    /// Follows `bus` until it moved or refuses the subscription. The client connects again on its own.
+    /// Follows `bus` until it moved, refuses the subscription, or the Hub refuses the app. The client connects again on its
+    /// own.
     async fn follow(&self, bus: &Bus, ticket: Vec<u8>, refresh_at: Instant) {
         let started = Client::start(Config {
             endpoints: bus.endpoints.clone(),
@@ -308,19 +347,19 @@ impl Listener {
             }
         };
         tokio::select! {
-            () = self.hear(&client, &bus.subject) => {}
+            _ = self.hear(&client, &bus.subject) => {}
             () = self.watch_connection(&client) => {}
-            () = self.keep(&client, bus, refresh_at) => {}
+            _ = self.keep(&client, bus, refresh_at) => {}
         }
     }
 
-    /// Hands on the notices, and each gap in them. Ends when the bus refuses the subscription.
-    async fn hear(&self, client: &Client, subject: &str) {
+    /// Hands on the notices, and each gap in them. Ends when the bus refuses the subscription, or the Hub the app.
+    async fn hear(&self, client: &Client, subject: &str) -> Result<(), NoAnswer> {
         let Ok(mut notices) = client.subscribe(subject).await else {
-            return;
+            return Ok(());
         };
         let mut hub = client.hub();
-        self.caught_up(client).await;
+        self.caught_up(client).await?;
         loop {
             tokio::select! {
                 event = notices.next() => match event {
@@ -329,10 +368,10 @@ impl Listener {
                             self.hand_on(Heard::Notice(notice)).await;
                         }
                     }
-                    Ok(Event::Item(Delivery::Missed(_))) => self.gap().await,
-                    Ok(Event::Interrupted) => self.caught_up(client).await,
+                    Ok(Event::Item(Delivery::Missed(_))) => self.gap().await?,
+                    Ok(Event::Interrupted) => self.caught_up(client).await?,
                     Ok(Event::Current) => {}
-                    Err(_) => return,
+                    Err(_) => return Ok(()),
                 },
                 // What the Hub had to say while it was away is lost. When this app was away itself, the subscription
                 // says so once it is open again.
@@ -340,7 +379,7 @@ impl Listener {
                     let online = *hub.borrow_and_update() != HubPresence::Offline;
                     let live = *self.status.borrow() == TasksLiveStatus::Live;
                     if online && live {
-                        self.gap().await;
+                        self.gap().await?;
                     }
                 }
             }
@@ -348,21 +387,26 @@ impl Listener {
     }
 
     /// The subscription is open, and nothing before it was heard.
-    async fn caught_up(&self, client: &Client) {
+    async fn caught_up(&self, client: &Client) -> Result<(), NoAnswer> {
         // It may be lost again already. Then the next one counts.
         if client.status().borrow().connected.is_some() {
             self.set_status(TasksLiveStatus::Live);
-            self.gap().await;
+            self.gap().await?;
         }
+        Ok(())
     }
 
     /// Everything has to be read again, once the Hub answers: one that starts is on the bus well before that, and what it
-    /// says meanwhile waits here.
-    async fn gap(&self) {
-        while self.get_config().await.is_none() {
+    /// says meanwhile waits here. An app that it refuses has nothing to read.
+    async fn gap(&self) -> Result<(), NoAnswer> {
+        while let Err(why) = self.get_config().await {
+            if why == NoAnswer::Denied {
+                return Err(why);
+            }
             sleep(self.pace.retry).await;
         }
         self.hand_on(Heard::Gap).await;
+        Ok(())
     }
 
     /// Shows that the app polls while it has no connection.
@@ -375,8 +419,13 @@ impl Listener {
         }
     }
 
-    /// Replaces the ticket before it ends, or when the bus refuses it. Ends when the bus moved.
-    async fn keep(&self, client: &Client, bus: &Bus, mut refresh_at: Instant) {
+    /// Replaces the ticket before it ends, or when the bus refuses it. Ends when the bus moved, or the Hub refuses the app.
+    async fn keep(
+        &self,
+        client: &Client,
+        bus: &Bus,
+        mut refresh_at: Instant,
+    ) -> Result<(), NoAnswer> {
         let mut look_at = Instant::now();
         loop {
             tokio::select! {
@@ -386,12 +435,14 @@ impl Listener {
                     self.trouble(client).await;
                 } => {}
             }
-            if self.get_config().await.is_some_and(|now| now != *bus) {
-                return;
+            match self.get_config().await {
+                Ok(now) if now != *bus => return Ok(()),
+                Err(NoAnswer::Denied) => return Err(NoAnswer::Denied),
+                Ok(_) | Err(NoAnswer::NotNow) => {}
             }
             let refused = refuses_ticket(&client.status().borrow());
             if refused || Instant::now() >= refresh_at {
-                refresh_at = self.refresh(client).await;
+                refresh_at = self.refresh(client).await?;
             }
             look_at = Instant::now() + self.pace.retry;
         }
@@ -413,15 +464,19 @@ impl Listener {
     }
 
     /// Gives the client a new ticket and answers when to do so again.
-    async fn refresh(&self, client: &Client) -> Instant {
-        if let Some((ticket, refresh_at)) = self.get_grant().await {
-            // Without a connection this waits for one. The next connection uses the ticket either way.
-            let refreshed = timeout(self.pace.retry, client.refresh_ticket(ticket)).await;
-            if !matches!(refreshed, Ok(Err(Error::Refused(_)))) {
-                return refresh_at;
+    async fn refresh(&self, client: &Client) -> Result<Instant, NoAnswer> {
+        match self.get_grant().await {
+            Ok((ticket, refresh_at)) => {
+                // Without a connection this waits for one. The next connection uses the ticket either way.
+                let refreshed = timeout(self.pace.retry, client.refresh_ticket(ticket)).await;
+                if !matches!(refreshed, Ok(Err(Error::Refused(_)))) {
+                    return Ok(refresh_at);
+                }
             }
+            Err(NoAnswer::Denied) => return Err(NoAnswer::Denied),
+            Err(NoAnswer::NotNow) => {}
         }
-        Instant::now() + self.pace.retry
+        Ok(Instant::now() + self.pace.retry)
     }
 }
 
