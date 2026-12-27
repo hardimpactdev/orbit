@@ -332,14 +332,15 @@ async fn task_review_boundary_interactive_correction_republishes_it(_app: Applic
     )
     .await
     .unwrap();
-    assert_eq!(
+    // The next candidate is reviewed in a conversation of its own, never with the earlier transcript.
+    assert!(
         store::agent(reviewer)
             .await
             .unwrap()
             .conversation_id
-            .as_deref(),
-        Some("mcp:review:new")
+            .is_none()
     );
+    store::accept(reviewer, &bind("newer")).await.unwrap();
     reviewed(group.id, "approved", NEWER).await;
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
     assert!(matches!(&workflow.step, Step::Approved(head) if *head == commit(NEWER)));
@@ -911,7 +912,7 @@ async fn task_objective_upgrade_adopts_an_already_dispatched_repair_once(_app: A
     .unwrap();
     for sql in [
         "UPDATE task_feedback_fixups SET subtask_id=?2,brief=NULL WHERE task_id=?1",
-        "UPDATE task_workflows SET state=json_set(state,'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
+        "UPDATE task_workflows SET state=json_set(json_remove(state,'$.keeps_history','$.review.history'),'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
     ] {
         tasks_store::sql(sql)
             .unwrap()
@@ -1290,7 +1291,7 @@ async fn legacy_repair(task: i64, status: &str, criteria: Value) -> i64 {
     .unwrap();
     if status != "todo" {
         for statement in [
-            "UPDATE task_workflows SET state=json_set(state,'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
+            "UPDATE task_workflows SET state=json_set(json_remove(state,'$.keeps_history','$.review.history'),'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
             "UPDATE task_handoffs SET work_id=?2 WHERE task_id=?1 AND id=coalesce(
                 (SELECT json_extract(state,'$.step.Checking.handoff') FROM task_workflows WHERE task_id=?1),
                 (SELECT max(id) FROM task_handoffs WHERE task_id=?1 AND kind='review'))",
@@ -1407,7 +1408,13 @@ async fn task_objective_upgrade_rechecks_a_rejected_repair_and_preserves_its_fin
     .unwrap();
     assert!(result.0.is_none());
     let turn = tests::accept(task, "rereview", Role::Reviewer, "Empty carts crash.").await;
-    tests::observe_receipt(task, &turn, "rereview", &rounds::approval_of(&fixed)).await;
+    tests::observe_receipt(
+        task,
+        &turn,
+        "rereview",
+        &rounds::approve_resolved(&fixed, &["F1"]),
+    )
+    .await;
     assert_eq!(approved_review(task).await.unwrap().unwrap().commit, fixed);
     assert_eq!(fixups(task).await, [("review:9".into(), false, true)]);
 }
@@ -1617,7 +1624,7 @@ async fn task_objective_upgrade_rebuilds_the_migrated_delivery_check(_app: Appli
         task,
         "second",
         &commit(HEAD),
-        &rounds::approval_of(&commit(HEAD)),
+        &rounds::approve_resolved(&commit(HEAD), &["F1"]),
     )
     .await;
     tasks::transaction(begin_fixup(task, "review:9", "Review the repair."))

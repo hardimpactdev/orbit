@@ -172,6 +172,25 @@ impl Review {
         }
     }
 
+    /// The review without the IDs the Hub gave to findings that came without any. Those have no condition.
+    pub(crate) fn without_hub_ids(mut self) -> Self {
+        if let Self::ChangesRequested {
+            finding_outcomes,
+            blocking_findings,
+            ..
+        } = &mut self
+            && finding_outcomes.is_empty()
+            && blocking_findings
+                .iter()
+                .all(|finding| finding.resolution_condition.is_none())
+        {
+            for finding in blocking_findings {
+                finding.id = None;
+            }
+        }
+        self
+    }
+
     /// Whether the reviewer used numbered findings or outcomes. A task Instance keeps the `orbit-receipt` it was
     /// provisioned with, so an older one can only hand in findings without IDs.
     fn numbered(&self) -> bool {
@@ -253,22 +272,24 @@ impl Review {
         };
         let next = inventory.used + 1;
         if !self.numbered() {
-            // Findings without a condition came from a receipt without IDs. Its reviewer cannot report outcomes, so
-            // nothing counts as resolved. Everywhere else a missing outcome is a missing decision.
+            // An older `orbit-receipt` cannot report outcomes. Its change request leaves every earlier finding open. An
+            // approval must decide each of them, and so must any review that could.
             let legacy = unresolved
                 .iter()
                 .all(|finding| finding.resolution_condition.is_none());
-            if !legacy {
-                return Err(missing(unresolved.iter()));
-            }
-            if let Self::ChangesRequested {
-                blocking_findings, ..
-            } = &mut self
-            {
-                for (id, finding) in (next..).zip(blocking_findings.iter_mut()) {
-                    finding.id = Some(FindingId(id));
+            match &mut self {
+                Self::ChangesRequested {
+                    blocking_findings, ..
+                } if legacy => {
+                    blocking_findings
+                        .retain(|new| !unresolved.iter().any(|open| new.repeats(open)));
+                    for (id, finding) in (next..).zip(blocking_findings.iter_mut()) {
+                        finding.id = Some(FindingId(id));
+                    }
+                    blocking_findings.splice(0..0, unresolved.iter().cloned());
                 }
-                blocking_findings.splice(0..0, unresolved.iter().cloned());
+                _ if unresolved.is_empty() => {}
+                _ => return Err(missing(unresolved.iter())),
             }
             return Ok(self);
         }
@@ -1032,7 +1053,12 @@ mod tests {
             used: 1,
             repair: true,
         };
-        let ids: Vec<_> = read_text(&old)
+        let other = with(
+            changes(),
+            "blocking_findings",
+            json!([{"category": "race", "description": "Racy."}, {"category": "docs", "description": "Stale."}]),
+        );
+        let ids: Vec<_> = read_text(&other)
             .unwrap()
             .settle(&next)
             .unwrap()
@@ -1041,7 +1067,9 @@ mod tests {
             .map(|finding| finding.id)
             .collect();
         assert_eq!(ids, [Some(FindingId(1)), Some(FindingId(2))]);
-        assert!(read_text(&approved()).unwrap().settle(&next).is_ok());
+        // An approval that decides nothing leaves F1 open.
+        let refused = read_text(&approved()).unwrap().settle(&next).unwrap_err();
+        assert!(refused.contains("one entry for each of F1"), "{refused}");
     }
 
     /// What Orbit stored for an approval or a change request, the typed receipt and nothing else, still reads.

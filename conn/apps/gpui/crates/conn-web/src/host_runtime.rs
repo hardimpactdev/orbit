@@ -1240,6 +1240,13 @@ struct Document {
     origin: Option<String>,
 }
 
+/// A script for a document that has not committed yet ([`HostView::execute_in_origin`]).
+struct HeldScript {
+    origin: String,
+    code: String,
+    completed: Box<dyn FnOnce() + Send>,
+}
+
 #[derive(Default)]
 struct Interception {
     dialogs: bool,
@@ -1271,6 +1278,7 @@ struct PageSink {
     load_count: AtomicU32,
     document: Mutex<Document>,
     document_serial: AtomicU64,
+    held_script: Mutex<Option<HeldScript>>,
     cdp: CdpHandle,
     cdp_events: CdpEventSink,
     interception: Mutex<Interception>,
@@ -1328,6 +1336,15 @@ impl PageSink {
                         url: commit.url.clone(),
                         origin: Some(commit.origin.clone()),
                     };
+                }
+                let held = lock(&self.held_script).take_if(|script| script.origin == commit.origin);
+                if let Some(script) = held {
+                    self.run_script(
+                        commit.document,
+                        script.origin,
+                        script.code,
+                        script.completed,
+                    );
                 }
                 let serial = self.document_serial.fetch_add(1, Ordering::AcqRel) + 1;
                 *lock(&self.load_error) = None;
@@ -1492,6 +1509,41 @@ impl PageSink {
         }
     }
 
+    /// Runs `code` in `document` on a thread of its own, and calls `completed` once it ran to
+    /// its end. Otherwise `completed` is dropped, and the log names only the kind of failure: an
+    /// exception's text is the page's, and the script may hold a signed URL.
+    fn run_script(
+        &self,
+        document: DocumentId,
+        origin: String,
+        code: String,
+        completed: Box<dyn FnOnce() + Send>,
+    ) {
+        let client = self.client.clone();
+        let spawned = std::thread::Builder::new()
+            .name("conn-cef-host-js".into())
+            .spawn(move || {
+                let why = match client.execute_js(
+                    document,
+                    &origin,
+                    ScriptWorld::Main,
+                    &code,
+                    SCRIPT_TIMEOUT_MS,
+                ) {
+                    Ok(JsOutcome::Value { .. }) => return completed(),
+                    Ok(JsOutcome::Exception { .. }) => "it threw",
+                    Ok(JsOutcome::DocumentChanged { .. }) => "the document changed",
+                    Ok(JsOutcome::OriginMismatch { .. }) => "the origin differs",
+                    Ok(JsOutcome::Timeout) => "it timed out",
+                    Err(err) => return tracing::debug!("a page script failed: {err}"),
+                };
+                tracing::debug!("a page script did not complete: {why}");
+            });
+        if spawned.is_err() {
+            tracing::warn!("could not start a page script thread");
+        }
+    }
+
     fn dialog(&self, dialog: DialogRequest) {
         let held = {
             let mut interception = lock(&self.interception);
@@ -1555,6 +1607,8 @@ impl PageSink {
             *closed = Some(reason);
         }
         self.cdp_events.close();
+        let held = lock(&self.held_script).take();
+        drop(held);
         {
             let mut interception = lock(&self.interception);
             interception.dialog = None;
@@ -1888,6 +1942,7 @@ impl HostView {
             load_count: AtomicU32::new(0),
             document: Mutex::new(Document::default()),
             document_serial: AtomicU64::new(0),
+            held_script: Mutex::new(None),
             cdp,
             cdp_events,
             interception: Mutex::new(Interception::default()),
@@ -2206,23 +2261,45 @@ impl HostView {
         let Some((document, origin)) = self.document() else {
             return;
         };
-        let client = self.sink.client.clone();
-        let code = code.to_owned();
-        let _ = std::thread::Builder::new()
-            .name("conn-cef-host-js".into())
-            .spawn(move || {
-                match client.execute_js(
-                    document,
-                    &origin,
-                    ScriptWorld::Main,
-                    &code,
-                    SCRIPT_TIMEOUT_MS,
-                ) {
-                    Ok(JsOutcome::Value { .. }) => {}
-                    Ok(other) => tracing::debug!("a page script did not complete: {other:?}"),
-                    Err(err) => tracing::debug!("a page script failed: {err}"),
-                }
-            });
+        self.sink
+            .run_script(document, origin, code.to_owned(), Box::new(|| {}));
+    }
+
+    /// Runs `code` once in the main world of the page's document at `origin`, and calls
+    /// `completed` when it ran to its end. The host reports a document's load and its commit on
+    /// separate paths, so the load can arrive first: until a document of `origin` commits, the
+    /// view holds the script (one; a later one replaces it). When the script cannot run or does
+    /// not complete, `completed` is dropped without a call.
+    pub fn execute_in_origin(
+        &self,
+        origin: &str,
+        code: &str,
+        completed: impl FnOnce() + Send + 'static,
+    ) {
+        let script = HeldScript {
+            origin: origin.to_owned(),
+            code: code.to_owned(),
+            completed: Box::new(completed),
+        };
+        // Under the slot's lock: a commit stores its document before it looks here, and a close
+        // its reason, so neither can slip between the check and the hold.
+        let mut held = lock(&self.sink.held_script);
+        if self.closed().is_some() {
+            return;
+        }
+        let document = lock(&self.sink.document).clone();
+        match document.id {
+            Some(id) if document.origin.as_deref() == Some(origin) => {
+                drop(held);
+                self.sink
+                    .run_script(id, script.origin, script.code, script.completed);
+            }
+            _ => {
+                let replaced = held.replace(script);
+                drop(held);
+                drop(replaced);
+            }
+        }
     }
 
     /// Hides or shows the page.
@@ -2881,6 +2958,10 @@ impl HostPageControl {
         self.sink.callbacks().dialog_change = Some(Arc::new(callback));
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "host_runtime_testing.rs"]
+pub mod testing;
 
 #[cfg(test)]
 #[path = "host_runtime_tests.rs"]

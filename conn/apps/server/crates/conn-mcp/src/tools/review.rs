@@ -54,7 +54,7 @@ pub(crate) fn catalog() -> Value {
             "line":{"type":["integer","null"],"minimum":1,"description":"For view file, start at this 1-based line. Ignored when offset continues an earlier page."},
             "pattern":{"type":"string","minLength":1,"maxLength":256,"description":"Case-sensitive pattern for paths (matched against the full repository-relative path) or search (matched against each line; lines with NUL bytes are skipped). Extended regex by default; set fixed_strings: true for literal text; max 256 bytes."},
             "fixed_strings":{"type":["boolean","null"],"default":false,"description":"For paths and search, match pattern as a literal string instead of an extended regex."},
-            "scope":{"type":"string","enum":SCOPES,"default":"task","description":"For files and diff, the base to compare the checked commit with. repair starts at the last reviewed commit and leaves out changes that came only from the base branch; conflicts then lists the paths that needed a manual resolution."},"offset":{"type":"integer","minimum":0}
+            "scope":{"type":"string","enum":SCOPES,"default":"task","description":"For files and diff, the base to compare the checked commit with. repair starts at the last reviewed commit and leaves out changes that came only from the base branch; conflicts then lists the paths that a merge could not settle, and after the repair the output compares each such merge commit with Git's own merge of its parents."},"offset":{"type":"integer","minimum":0}
         },
         "if":{"properties":{"view":{"enum":["paths","search"]}}},
         "then":{"required":["pattern"]}
@@ -222,8 +222,68 @@ fn taken_in(
     if ancestor(root, &tip, repair)? {
         return Ok(None);
     }
-    merged_tree(root, repair, &tip)?;
+    // Only a merge commit shows how a conflict was resolved. Rewritten history hides it.
+    if !ancestor(root, repair, commit)? {
+        return Err(repair_scope_unknown());
+    }
+    TakenIn::read(root, commit, repair, &tip)?;
     Ok(Some(tip))
+}
+
+/// A repair that took in the base branch, as the repair scope shows it.
+struct TakenIn {
+    /// Tree pairs to compare: the endpoint first, then each merge commit that differs from Git's own merge of its
+    /// parents. The endpoint alone hides a resolution that ends like the base branch.
+    pairs: Vec<(String, String)>,
+    /// Every path that a merge could not settle by itself.
+    conflicts: std::collections::BTreeSet<String>,
+}
+
+impl TakenIn {
+    fn read(root: &Path, commit: &str, repair: &str, incoming: &str) -> Result<Self, ToolError> {
+        const MAX_MERGES: usize = 64;
+        let (tree, conflicts) = merged_tree(root, repair, incoming)?;
+        let mut taken = Self {
+            pairs: vec![(tree, tree_of(root, commit)?)],
+            conflicts: conflicts.into_iter().collect(),
+        };
+        let mut cmd = git(root);
+        cmd.args([
+            "rev-list",
+            "--merges",
+            "--reverse",
+            "--topo-order",
+            "--parents",
+            commit,
+        ])
+        .args([format!("^{repair}"), format!("^{incoming}")]);
+        let merges = answer(cmd)?.ok_or_else(repair_scope_unknown)?;
+        if merges.lines().count() > MAX_MERGES {
+            return Err(repair_scope_unknown());
+        }
+        for line in merges.lines() {
+            // Git's own merge is only defined for two parents.
+            let [merge, ours, theirs] = line.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(repair_scope_unknown());
+            };
+            let (automatic, conflicts) = merged_tree(root, ours, theirs)?;
+            taken.conflicts.extend(conflicts);
+            let actual = tree_of(root, merge)?;
+            if automatic != actual {
+                taken.pairs.push((automatic, actual));
+            }
+        }
+        Ok(taken)
+    }
+}
+
+fn tree_of(root: &Path, commit: &str) -> Result<String, ToolError> {
+    let mut cmd = git(root);
+    cmd.args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]);
+    answer(cmd)?
+        .map(|tree| tree.trim().to_owned())
+        .filter(|tree| sha(tree))
+        .ok_or_else(repair_scope_unknown)
 }
 
 /// The tree Git makes by itself from the last reviewed commit and the base branch commit, and the paths it could not
@@ -693,35 +753,48 @@ fn page<'a>(
             let index = SCOPES.iter().position(|s| *s == scope).ok_or_else(denied)?;
             let base = *bases.get(index).filter(|s| sha(s)).ok_or_else(denied)?;
             // Bound after the scopes when the repair took in the base branch.
-            let merged = match bases.get(SCOPES.len()).filter(|s| sha(s)) {
+            let taken = match bases.get(SCOPES.len()).filter(|s| sha(s)) {
                 Some(incoming) if scope == "repair" => {
-                    Some((*incoming, merged_tree(root, base, incoming)?))
+                    Some((*incoming, TakenIn::read(root, commit, base, incoming)?))
                 }
                 _ => None,
             };
-            let from = merged.as_ref().map_or(base, |(_, (tree, _))| tree);
             let format = if view == "files" {
                 "--name-status"
             } else {
                 "--binary"
             };
             let mut cmd = git_guarded(root, &[])?;
-            cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
-                .args([
-                    "--no-renames",
-                    "--ignore-submodules=none",
-                    format,
-                    from,
-                    commit,
-                    "--",
-                ]);
-            let mut read = bytes_page(cmd, offset, 1)?;
-            if let Some((incoming, (_, conflicts))) = merged {
-                const MAX_CONFLICTS: usize = 200;
-                read["left_out"] = json!(incoming);
-                read["conflict_count"] = json!(conflicts.len());
-                read["conflicts"] = json!(conflicts.iter().take(MAX_CONFLICTS).collect::<Vec<_>>());
-            }
+            let flags = [
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--ignore-submodules=none",
+                format,
+            ];
+            let Some((incoming, taken)) = taken else {
+                cmd.arg("diff").args(flags).args([base, commit, "--"]);
+                return bytes_page(cmd, offset, 1);
+            };
+            // One comparison after the other. Each starts with the two trees it compares.
+            cmd.args(["diff-tree", "--stdin", "-r"]).args(flags);
+            let pairs: String = taken
+                .pairs
+                .iter()
+                .map(|(from, to)| format!("{from} {to}\n"))
+                .collect();
+            const MAX_CONFLICTS: usize = 200;
+            let mut read = input_page(cmd, &pairs, offset, 1)?;
+            read["left_out"] = json!(incoming);
+            read["conflict_count"] = json!(taken.conflicts.len());
+            read["conflicts"] = json!(
+                taken
+                    .conflicts
+                    .iter()
+                    .take(MAX_CONFLICTS)
+                    .collect::<Vec<_>>()
+            );
             return Ok(read);
         }
         _ => return Err(denied()),
@@ -740,9 +813,25 @@ fn bad_line() -> ToolError {
 }
 
 /// One page of raw output from `offset`, or from the start of `line` when `offset` is 0.
-fn bytes_page(mut cmd: Command, mut offset: u64, line: u64) -> ToolResult {
+fn bytes_page(cmd: Command, offset: u64, line: u64) -> ToolResult {
+    input_page(cmd, "", offset, line)
+}
+
+/// [`bytes_page`] of a command that first reads `input`, which must fit in a pipe.
+fn input_page(mut cmd: Command, input: &str, mut offset: u64, line: u64) -> ToolResult {
     let from_line = offset == 0 && line > 1;
+    if !input.is_empty() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(|_| denied())?;
+    // Closed right away: the command must see the end of its input.
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(input.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(denied());
+    }
     let mut bytes = Vec::new();
     let mut pipe = BufReader::new(child.stdout.take().ok_or_else(denied)?);
     let skipped = if from_line {
@@ -1016,7 +1105,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, mut args: Args) -> ToolResult 
     }
     if let Some(incoming) = &incoming {
         text.push_str(&format!(
-            "\nThe repair scope leaves out the changes that came only from {incoming} on the base branch. Check each path its conflicts list names: a resolution that kept one side whole may show no diff."
+            "\nThe repair scope leaves out the changes that came only from {incoming} on the base branch. After the repair it compares each merge commit with Git's own merge of its parents, so a resolution shows even where the base branch won. Check each path its conflicts list names."
         ));
     }
     args.insert("binding".into(), json!(binding));
@@ -1356,6 +1445,41 @@ mod tests {
         assert_eq!(diff["left_out"], json!(main));
         assert_eq!(diff["conflicts"], json!(["kept", "shared"]));
         assert_eq!(repo.run(&["status", "--porcelain"]), "");
+
+        // A commit after the reviewed one conflicts with main, and main wins the line. The endpoint then looks like a
+        // clean update of the reviewed commit, so only the merge itself shows that the repair was dropped.
+        repo.run(&["checkout", "-qB", "wins", &reviewed]);
+        repo.write(
+            "shared",
+            &lines(&[(2, "task"), (15, "task side"), (28, "repair lost")]),
+        );
+        repo.commit();
+        assert!(!repo.output(&["merge", "-q", "main"]).status.success());
+        let resolved = lines(&[(2, "task"), (15, "task side"), (28, "main only")]);
+        repo.write("shared", &resolved);
+        repo.write("kept", "task\n");
+        let won = repo.commit();
+        assert_eq!(at(&won, &reviewed).unwrap(), Some(main.clone()));
+        let binding = format!("review:round:{won}:{base}::{reviewed}:{main}");
+        let diff = repo.read(&binding, "diff");
+        assert_eq!(diff["conflicts"], json!(["kept", "shared"]));
+        let text = diff["text"].as_str().unwrap();
+        assert!(
+            text.contains("-repair lost") && text.contains(" main only"),
+            "{text}"
+        );
+        let files = repo.read(&binding, "files");
+        assert!(
+            files["text"].as_str().unwrap().contains("M\tshared\n"),
+            "{files}"
+        );
+
+        // A rebase leaves no merge to look at, so the same outcome is refused.
+        repo.run(&["checkout", "-qB", "rebased", &main]);
+        repo.write("shared", &resolved);
+        let rebased = repo.commit();
+        refused(at(&rebased, &reviewed));
+        repo.run(&["checkout", "-q", "task"]);
 
         // The next repair compares with the merge it follows, and a side branch of the task is part of the repair.
         repo.run(&["checkout", "-qb", "side"]);

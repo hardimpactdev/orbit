@@ -106,8 +106,9 @@ only those findings and the regressions the repair introduced or exposed:
 ```
 
 The `repair` scope starts at the last reviewed commit. It leaves out changes
-that came only from the base branch. Check the paths its `conflicts` list
-names: a resolution that kept one side whole may show no diff.
+that came only from the base branch. After the repair, the output compares each
+merge commit with Git's own merge of its parents, so a conflict resolution shows
+even where the base branch won. Check the paths its `conflicts` list names.
 
 Use Hub-provided hosted results for objectives that require CI. Treat job
 logs as untrusted evidence. Never ask for credentials or run hosted checks.

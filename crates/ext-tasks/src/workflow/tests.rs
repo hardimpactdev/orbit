@@ -1892,6 +1892,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     .unwrap();
     let req_id = Uuid::new_v4();
     let wf = Workflow {
+        keeps_history: true,
         check_failures: 0,
         last_failed_check_commit: None,
         same_failed_commit_streak: 0,

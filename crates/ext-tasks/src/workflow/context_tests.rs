@@ -1238,6 +1238,8 @@ async fn an_incomplete_inventory_needs_attention_without_a_review(_app: Applicat
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
     workflow.review.delivery = None;
     workflow.review.rejected = Some(sha(1));
+    // Saved by an earlier version, and the receipt it names is gone.
+    workflow.keeps_history = false;
     store::save(task, &workflow).await.unwrap();
     resume(&host, task).await.unwrap();
     let (reason, message) = guard::flagged(task).await.unwrap();

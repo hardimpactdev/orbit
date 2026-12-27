@@ -95,6 +95,21 @@ When CI is already red, one repair request carries the CI failures and the block
 
 Interactive tasks start review after [Finish](/api/task/finish) and publish after approval. The same review rounds apply.
 
+#### Updates from the default branch
+
+A clean update from the default branch keeps the approval. Orbit carries it to the new commit without another review in two cases:
+
+- The implementer repairs red CI on an approved head only by merging the default branch.
+- Someone merges the default branch into the task's pull request on GitHub, or rebases it, while the task waits on that pull request.
+
+Orbit fetches both commits from GitHub and proves the update itself. The pull request's patch must be the same against its own base, including whitespace, file modes and binary files. Replaying the merge or each rebased commit without a conflict must give exactly the files of the new commit. An edit, a resolved conflict, a changed commit message, changed objectives, a later review or an object Orbit cannot read means the approval stays where it was, and a delivery goes to a fresh reviewer.
+
+The update must move forward: the new commit builds on a later commit of the default branch than the published one. Going back to an earlier commit, even one that was approved, carries nothing. The approved commit must also still have the base its review compared it with. If the implementer merged the default branch before that review, or the default branch has since taken in some of the approved commits, the update needs a review.
+
+The new commit still needs its own green CI, and the pull request keeps its draft status and merge rules. When an objective sets `requires_hosted_ci`, Orbit checks the GitHub Actions jobs of the new commit itself, so a commit status or a missing check never counts. A failure that another provider reports before those jobs finish starts no repair yet. If the pull request targets another branch later, the carried approval does not admit it. On [task:show](/api/task/show), the `review` stage of that revision in `delivery_revisions` names the approval it carries.
+
+A commit someone pushed on GitHub does not reach the task Instance. A later repair in that Instance starts from its own last delivery, and Orbit refuses to publish one that does not contain the pull request's head.
+
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
 ### The task instance lives until the pull request merges
@@ -125,13 +140,13 @@ Publication and relevant signed GitHub events trigger a live refresh. Every ten 
 - **A confirmed merge conflict with the default branch**: only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, whether or not `auto_merge` is on. See [Resolve merge conflicts](#resolve-merge-conflicts).
 - **Red CI.** Once checks and statuses settle, a failure on the published head can start one fixup per head. An eviction for failed or timed-out merge group CI can also trigger a repair. Infrastructure-only failures and shared base branch repairs can hold the task without spending a round. A CI repair uses the same [two rounds](#review-rounds-have-a-limit) as a review repair.
 
-Orbit rechecks each repair locally, then publishes the new head to the same draft for hosted checks and a fresh review.
+Orbit rechecks each repair locally, then publishes the new head to the same draft for hosted checks and a fresh review, unless it is only a [clean update from the default branch](#updates-from-the-default-branch).
 
 #### Merge admission
 
-With [`auto_merge`](/concepts/factory) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it. A brief verdict cannot qualify.
+With [`auto_merge`](/concepts/factory) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it, or a [clean update](#updates-from-the-default-branch) must have carried the task's latest approval to it. A brief verdict cannot qualify.
 
-CI must pass on **that same SHA**. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must succeed. In `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, the `Required checks` run must succeed from GitHub Actions (App 15368). A matching status or another App’s job cannot substitute. If the head moves, neither approval nor green CI from the previous commit admits it.
+CI must pass on **that same SHA**. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must succeed. In `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, the `Required checks` run must succeed from GitHub Actions (App 15368). A matching status or another App’s job cannot substitute. If the head moves, green CI from the previous commit never admits it, and neither does its approval unless Orbit carried it.
 
 Orbit sends the reviewed SHA to the base branch’s merge queue. Only when the default branch has no queue and GitHub confirms the head is mergeable can Orbit squash-merge it directly. A queue error stops admission. With `auto_merge` off, a person merges.
 

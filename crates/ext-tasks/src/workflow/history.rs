@@ -6,7 +6,7 @@
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
 
-use crate::receipt::{Finding, FindingId, Inventory, Review};
+use crate::receipt::{Finding, Inventory, Review};
 
 /// The completed reviews of one delivery loop. Approval still wins on the last one.
 pub(super) const REVIEW_LIMIT: usize = 4;
@@ -36,6 +36,8 @@ struct Round {
 pub(super) enum Stop {
     Limit,
     NotConverging,
+    /// What the last review left open is not known, so nothing can show progress.
+    Unknown,
 }
 
 #[expect(
@@ -47,32 +49,24 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl History {
-    /// The history of a workflow saved before it was kept: `count` rounds, of which only the last review can be read.
-    pub(super) fn recovered(
-        count: usize,
-        commit: Commit,
-        last: Option<(i64, Vec<Finding>)>,
-    ) -> Self {
-        let unknown = Round {
-            handoff: None,
-            commit: None,
+    /// Adds `count` rounds of which nothing but the spent budget is known.
+    pub(super) fn spend(&mut self, count: usize) {
+        for _ in 0..count {
+            self.rounds.push(Round {
+                handoff: None,
+                commit: None,
+                blockers: None,
+            });
+        }
+    }
+
+    /// Adds the review of `handoff` whose findings cannot be read.
+    pub(super) fn lose(&mut self, handoff: i64, commit: Option<Commit>) {
+        self.rounds.push(Round {
+            handoff: Some(handoff),
+            commit,
             blockers: None,
-        };
-        let mut rounds = vec![unknown; count.saturating_sub(1)];
-        let (handoff, blockers) = last
-            .map(|(handoff, mut findings)| {
-                for (id, finding) in (1..).zip(&mut findings) {
-                    finding.id.get_or_insert(FindingId(id));
-                }
-                (handoff, findings)
-            })
-            .unzip();
-        rounds.push(Round {
-            handoff,
-            commit: Some(commit),
-            blockers,
         });
-        Self { rounds, ended: 0 }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -99,6 +93,11 @@ impl History {
         }
     }
 
+    /// What the implementer must address after `review`: every open finding, or the review's own when they are not known.
+    pub(super) fn open<'a>(&'a self, review: &'a Review) -> &'a [Finding] {
+        self.unresolved().unwrap_or(review.findings())
+    }
+
     pub(super) fn inventory(&self) -> Inventory<'_> {
         Inventory {
             unresolved: self.unresolved(),
@@ -114,14 +113,33 @@ impl History {
         }
     }
 
-    /// Adds the blocking review of `handoff`, once. An approval ends the loop instead.
+    /// Adds the stored review of `handoff` when it is not in the history yet, as one an earlier version accepted is not.
+    /// It is checked against the open findings first, so none of them disappears without a decision.
+    pub(super) fn reconcile(&mut self, handoff: i64, review: &Review) {
+        if review.findings().is_empty() || self.holds(handoff) {
+            return;
+        }
+        // Rounds that are only counted leave the findings unknown, but the first receipt that can be read is a start.
+        let inventory = if self.rounds.iter().all(|round| round.handoff.is_none()) {
+            Inventory::default()
+        } else {
+            self.inventory()
+        };
+        match review.clone().without_hub_ids().settle(&inventory) {
+            Ok(settled) => self.record(handoff, &settled),
+            Err(_) => self.lose(handoff, Some(review.commit().clone())),
+        }
+    }
+
+    fn holds(&self, handoff: i64) -> bool {
+        self.rounds
+            .iter()
+            .any(|round| round.handoff == Some(handoff))
+    }
+
+    /// Adds the settled blocking review of `handoff`, once. An approval ends the loop instead.
     pub(super) fn record(&mut self, handoff: i64, review: &Review) {
-        if review.findings().is_empty()
-            || self
-                .rounds
-                .iter()
-                .any(|round| round.handoff == Some(handoff))
-        {
+        if review.findings().is_empty() || self.holds(handoff) {
             return;
         }
         self.rounds.push(Round {
@@ -131,13 +149,21 @@ impl History {
         });
     }
 
+    /// Whether the loop had its last review.
+    pub(super) fn spent(&self) -> bool {
+        self.completed() >= REVIEW_LIMIT
+    }
+
     /// Whether the last review ends the automatic repairs: from the second one its blockers must be fewer than the
     /// review before it left. An unknown count is no decrease.
     pub(super) fn stop(&self) -> Option<Stop> {
         let mut rounds = self.current().iter().rev().map(Round::blocking);
         let last = rounds.next()?;
-        if self.completed() >= REVIEW_LIMIT {
+        if self.spent() {
             return Some(Stop::Limit);
+        }
+        if last.is_none() {
+            return Some(Stop::Unknown);
         }
         match (rounds.next()?, last) {
             (Some(before), Some(now)) if now < before => None,
@@ -168,6 +194,11 @@ impl History {
             Stop::Limit => {
                 format!(
                     "Review limit reached: {rounds} reviews and still blocked. Unresolved blockers after each review: {counts}."
+                )
+            }
+            Stop::Unknown => {
+                format!(
+                    "The findings of review {rounds} are missing, so progress cannot be established. Unresolved blockers after each review: {counts}."
                 )
             }
             Stop::NotConverging => {

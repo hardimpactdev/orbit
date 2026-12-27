@@ -1,5 +1,6 @@
 //! Receipt-driven transitions. A task group has one active step and one Wave 2 lock.
 
+pub(crate) mod carry;
 mod context;
 mod failed_turn;
 mod history;
@@ -264,6 +265,9 @@ struct Workflow {
     undecided: Option<UndecidedRun>,
     #[serde(default, rename = "correction", skip_serializing)]
     legacy: Option<LegacyCorrection>,
+    /// Saved by a version that keeps `review.history`. [`store::workflow`] builds the history of any other.
+    #[serde(default)]
+    keeps_history: bool,
     /// The review round guard of the current piece of work.
     #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
     review: ReviewRounds,
@@ -363,7 +367,7 @@ impl ReviewRounds {
 
     /// Whether the loop had its last review and is still blocked, so only an explicit correction goes on.
     fn needs_correction(&self) -> bool {
-        self.held && self.history.completed() >= history::REVIEW_LIMIT
+        self.held && self.history.spent()
     }
 
     /// Adds a start's guidance as the round's latest, once.
@@ -1156,6 +1160,7 @@ async fn queue_with(
         review_approval_id: None,
         undecided: None,
         legacy: None,
+        keeps_history: true,
         review: ReviewRounds::default(),
         step,
     })
@@ -1725,15 +1730,12 @@ pub(crate) async fn begin_merge_round(
         .as_ref()
         .filter(|d| d.reviewed && d.head == round.head)
     {
-        if let Some(handoff) = draft.rejection {
-            let verdict = store::review_at(task, &round.head, draft.rejection).await?;
-            history.record(handoff, &verdict);
+        let (handoff, verdict) = store::verdict_at(task, &round.head, draft.rejection).await?;
+        close_or_reconcile(&mut history, handoff, &verdict);
+        if !verdict.findings().is_empty() {
             draft_rejected = true;
             instruction.push_str("\n\n");
-            instruction.push_str(&findings_prompt(&round.head, verdict.findings()));
-        } else {
-            // The draft's own review approved it, which ended its loop.
-            history = History::default();
+            instruction.push_str(&findings_prompt(&round.head, history.open(&verdict)));
         }
     }
     let prior_approved = !draft_rejected
@@ -1936,8 +1938,8 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         _ => None,
     };
     // A draft is installed only by published(), after checking its delivery.
-    // Pending sends can already be in Conn. Only the hosted-evidence wait
-    // guarantees that the reviewer hasn't been sent.
+    // Pending sends can already be in Conn. Only the hosted-evidence wait and a
+    // carried approval guarantee that the reviewer hasn't been sent.
     let draft = workflow.review.draft.as_ref().filter(|draft| {
         !draft.ready
             && !workflow.review.held
@@ -1946,7 +1948,7 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
                 Step::Approved(commit) => draft.reviewed && *commit == draft.head,
                 Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
                     match &active.turn {
-                        Turn::Pending { .. } => draft.needs_evidence,
+                        Turn::Pending { .. } => draft.needs_evidence || draft.reviewed,
                         Turn::Accepted { terminal, .. } => *terminal && draft.reviewed,
                     }
                 }
@@ -2199,6 +2201,14 @@ fn dispatch_inner<'a>(
             let Step::Agent(active) = &workflow.step else {
                 return Ok(Ok(first_accepted));
             };
+            // A delivery that only updates an approved head from its target takes that approval, without a reviewer.
+            if carry::delivered(host, task, &workflow).await? {
+                // CI may have settled on the head already, and no verdict will come to look at it.
+                if let Some(arc) = arc_host {
+                    publish::follow_up(Arc::clone(arc), task, &Ok(())).await;
+                }
+                return Ok(Ok(first_accepted));
+            }
             // A turn the review round guard holds (`review_limit`) waits for `task:start`.
             if workflow.review.held || workflow.review.waiting() {
                 return Ok(Ok(first_accepted));
@@ -2246,6 +2256,22 @@ fn dispatch_inner<'a>(
                     ),
                 )));
             };
+            if active.candidate.is_some()
+                && workflow.review.history.spent()
+                && !crate::roles::dispatched(agent_id, request_id).await?
+            {
+                tasks::transaction(async {
+                    if let Some(mut saved) = store::workflow(task).await?
+                        && matches!(&saved.step, Step::Agent(a) if a.id == agent_id && a.candidate.is_some())
+                    {
+                        hold_spent(&work, &mut saved).await?;
+                        changed(task).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(Ok(first_accepted));
+            }
             // A review without its whole inventory would decide only part of the repair.
             if active.candidate.is_some() && workflow.review.history.unresolved().is_none() {
                 tasks::transaction(async {
@@ -2289,10 +2315,8 @@ fn dispatch_inner<'a>(
                                 (Role::Reviewer, Some(commit)) => rpc::TaskTurnTarget::Review {
                                     target: Box::new(target),
                                     commit: commit.clone(),
-                                    base: match &workflow.merge_round {
-                                        Some(merge) => Some(merge.base.clone()),
-                                        None => store::checkout(task).await?.and_then(|c| c.base),
-                                    },
+                                    base: store::review_base(task, workflow.merge_round.as_ref())
+                                        .await?,
                                     round: match (&workflow.feedback_base, &workflow.merge_round) {
                                         (Some(base), _) => Some(base.clone()),
                                         (_, Some(merge)) => Some(merge.head.clone()),
@@ -3355,6 +3379,15 @@ fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
     )
 }
 
+/// Brings `history` in line with the verdict on a reviewed draft, stored under `handoff`. Only an approval ends the loop.
+fn close_or_reconcile(history: &mut History, handoff: Option<i64>, verdict: &Review) {
+    if verdict.findings().is_empty() {
+        *history = History::default();
+    } else if let Some(handoff) = handoff {
+        history.reconcile(handoff, verdict);
+    }
+}
+
 /// Holds the queued repair when the recorded reviews stopped the loop, and flags `review_limit` with the blocker
 /// counts and the last findings.
 async fn hold_stopped(task: i64, review: &mut ReviewRounds) -> HostResult<bool> {
@@ -3373,12 +3406,25 @@ async fn hold_stopped(task: i64, review: &mut ReviewRounds) -> HostResult<bool> 
     Ok(true)
 }
 
+/// Holds a repair turn with the open findings in place of a review beyond the last one of the loop.
+async fn hold_spent(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
+    let endpoint = workflow.review.history.endpoint().cloned();
+    let prompt = match (&endpoint, workflow.review.history.unresolved()) {
+        (Some(commit), Some(findings)) => findings_prompt(commit, findings),
+        _ => HISTORY_INCOMPLETE.to_owned(),
+    };
+    workflow.review.draft = None;
+    queue_repair(group, workflow, prompt).await?;
+    hold_stopped(group.id, &mut workflow.review).await?;
+    store::save(group.id, workflow).await
+}
+
 fn stopped_message(history: &History, stop: history::Stop) -> String {
     let resume = match stop {
         history::Stop::Limit => {
             "Use task:start with guidance that corrects the approach to begin again at review 1."
         }
-        history::Stop::NotConverging => {
+        history::Stop::NotConverging | history::Stop::Unknown => {
             "Use task:start to send them to the implementer for one more round."
         }
     };
@@ -3407,7 +3453,8 @@ async fn apply_review(
             blocking_findings,
             ..
         } => {
-            let mut prompt = findings_prompt(&commit, &blocking_findings);
+            let open = workflow.review.history.unresolved();
+            let mut prompt = findings_prompt(&commit, open.unwrap_or(&blocking_findings));
             if let Some(ci) = extra_ci.filter(|text| !text.trim().is_empty()) {
                 prompt.push_str("\n\n");
                 prompt.push_str(ci);
@@ -3705,7 +3752,7 @@ pub(crate) async fn return_findings(
         return Err(stale_check());
     }
     if let Some(handoff) = draft.rejection {
-        workflow.review.history.record(handoff, &verdict);
+        workflow.review.history.reconcile(handoff, &verdict);
     }
     apply_review(task, &mut workflow, verdict, extra_ci).await?;
     store::save(task, &workflow).await?;
@@ -3805,7 +3852,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
     {
         return Ok(false);
     }
-    let verdict = store::review_at(task, head, draft.rejection).await?;
+    let (handoff, verdict) = store::verdict_at(task, head, draft.rejection).await?;
     if verdict.commit() != head
         || verdict
             .validate_objectives(crate::objective::require(group.objectives.as_deref())?)
@@ -3828,18 +3875,14 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         if feedback::completed(task, &source).await?.is_some() {
             return Ok(false);
         }
+        close_or_reconcile(&mut workflow.review.history, handoff, &verdict);
         let mut brief = red.unwrap_or_default().to_owned();
         if !verdict.findings().is_empty() {
             brief.push('\n');
             brief.push_str(&orbit_redact::redact_credentials(&findings_prompt(
                 head,
-                verdict.findings(),
+                workflow.review.history.open(&verdict),
             )));
-        }
-        match draft.rejection {
-            Some(handoff) => workflow.review.history.record(handoff, &verdict),
-            // The approval ended its loop. Its red CI is repaired in the next one.
-            None => workflow.review.history = History::default(),
         }
         // Each budget stops the repair on its own: neither spends or extends the other.
         let stop = workflow.review.history.stop();
@@ -3914,7 +3957,9 @@ pub(crate) struct RedCiRecovery {
 }
 
 fn red_ci_candidate(workflow: &Workflow) -> Option<Commit> {
+    // An open review loop is not only about CI: a green rerun of an earlier approval decides none of its findings.
     if workflow.merge_round.is_some()
+        || !workflow.review.history.is_empty()
         || workflow.publish_operation.is_some()
         || workflow.review.draft.is_some()
         || workflow.review.delivery.is_some()
@@ -6047,11 +6092,15 @@ async fn review_instruction(
 /// Queues the reviewer's turn on checked commit `commit`, stating `check`, the check that just settled on it.
 async fn checked_delivery(
     task: i64,
-    workflow: Workflow,
+    mut workflow: Workflow,
     commit: Commit,
     check: &task_checks::Observation,
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
+    // Only a workflow recovered from an earlier version gets here with its reviews used up. Another one is not started.
+    if workflow.review.history.spent() {
+        return hold_spent(&group, &mut workflow).await;
+    }
     let conflict_scope = workflow.conflict_scope();
     let prior_approved = prior_approved(task, &workflow).await?;
     let instruction = review_instruction(
@@ -6078,26 +6127,19 @@ async fn checked_delivery(
     if group.mode == crate::model::TaskMode::Automated && group.merged_at.is_none() {
         review.delivery = Some(check.handoff);
     }
-    if (fixup && !review.reviewer_started)
-        || conflict
-        || (review.delivery.is_some() && review.rejected.is_some())
-    {
-        let reviewer = store::agent_for(task, Role::Reviewer).await?;
-        let prior = store::agent(reviewer).await?.view(task);
-        if fixup && !review.reviewer_started {
-            crate::correction::record_prior_reviewer(
-                task,
-                workflow.feedback_source.as_deref(),
-                &prior,
-            )
+    // Each checked candidate is reviewed independently, in a conversation of its own. Only a retry of the same review
+    // continues one.
+    let reviewer = store::agent_for(task, Role::Reviewer).await?;
+    let prior = store::agent(reviewer).await?.view(task);
+    if fixup && !review.reviewer_started {
+        crate::correction::record_prior_reviewer(task, workflow.feedback_source.as_deref(), &prior)
             .await?;
-            review.reviewer_started = true;
-        }
-        if conflict && let Some(round) = &workflow.merge_round {
-            crate::conflict::record_prior_reviewer(task, round, &prior).await?;
-        }
-        store::new_conversation(reviewer).await?;
+        review.reviewer_started = true;
     }
+    if conflict && let Some(round) = &workflow.merge_round {
+        crate::conflict::record_prior_reviewer(task, round, &prior).await?;
+    }
+    store::new_conversation(reviewer).await?;
     let pins = Pins {
         round: fixup || workflow.merge_round.is_some(),
         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
@@ -7508,16 +7550,14 @@ pub(crate) async fn page_state(
             && workflow.publish_operation.is_none()
             && !editing(task, Some(&workflow))
             && let Step::Approved(commit) = workflow.step
-            && data
-                .card
-                .pull
-                .as_ref()
-                .is_some_and(|pull| pull.commit == commit)
+            && let Some(pull) = data.card.pull.as_ref()
+            && pull.commit == commit
         {
             candidates.insert(
                 task.id,
                 (
                     task,
+                    pull.number,
                     HeldApproval {
                         commit,
                         approval_id: workflow.review_approval_id,

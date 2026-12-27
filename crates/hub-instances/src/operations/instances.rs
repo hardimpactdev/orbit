@@ -176,6 +176,13 @@ async fn provision_rollback(state: &AppState, id: i64, rollback: &Value) -> JobR
             .map_message(|text| format!("{text}; destroying the VM also failed: {d}"))
             .with_code(orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED));
     }
+    // The Operation's steps go when it ends, and its public code can hide the cause. Keep what the failure proved, now
+    // that its rollback is complete.
+    if let Some(operation) = super::current_operation() {
+        crate::db::create_failures::record(id, operation, &error)
+            .await
+            .map_err(db_err)?;
+    }
     Err(error)
 }
 

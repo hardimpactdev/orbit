@@ -6,7 +6,7 @@ use std::sync::Arc;
 use laravel::Application;
 
 use super::review_guard_tests::{
-    approval_of, changes_on, deliver, implementer_prompt, review, round, run_check, sha,
+    changes_on, deliver, implementer_prompt, review, round, run_check, sha,
 };
 use super::wake_tests::{Fake, INSTANCE, NAME, app, fake, task_with_instance, woken};
 use super::*;
@@ -173,7 +173,8 @@ async fn guidance_steers_the_held_round_its_check_retry_and_its_review_only(_app
     deliver(group.id, "deliver-6", &sha(6)).await;
     assert!(run_check(group.id).await.is_none());
     assert_eq!(count(&pending_prompt(group.id).await, GUIDANCE), 0);
-    review(group.id, "review-6", &approval_of(&sha(6))).await;
+    let approval = super::review_guard_tests::approve_open(group.id, &sha(6)).await;
+    review(group.id, "review-6", &approval).await;
     assert!(matches!(
         store::workflow(group.id).await.unwrap().unwrap().step,
         Step::Approved(_)

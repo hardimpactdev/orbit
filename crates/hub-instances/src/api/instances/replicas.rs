@@ -191,6 +191,29 @@ pub(crate) async fn ready(
     verified(state, i, &row).await.map_err(|_| elsewhere())
 }
 
+/// Whether the replica on `destination` waits for a newer seed that is on its way: the default's seed changed since the
+/// replica's last transfer, which starts another, or a transfer runs now. A transfer of the current seed that ended
+/// without a verified replica is not on its way.
+pub(crate) async fn refreshing(
+    state: &AppState,
+    i: &Instance,
+    destination: &str,
+) -> ApiResult<bool> {
+    let Some(row) = records::list(i.id, Some(destination)).await?.pop() else {
+        return Ok(false);
+    };
+    if !row.enabled || row.invalid || row.source != i.node || !state.presence.is_online(destination)
+    {
+        return Ok(false);
+    }
+    if records::revision(i.id).await? != row.revision {
+        return Ok(true);
+    }
+    Ok(transfer(i.id, &row)
+        .await?
+        .is_none_or(|op| op.status.is_open()))
+}
+
 async fn list(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
     let i = find(&id).await?;
     let mut result = Vec::new();
@@ -255,6 +278,8 @@ async fn set(
             }
             let op = record(&i, &body.destination, false).await?;
             records::disable(i.id, &body.destination, op.id).await?;
+            // A start that waits for this node only must hear that it is lost.
+            crate::extensions::linux_task_capacity_changed().await?;
             return Ok((op, true));
         }
         let (cluster, _) = eligible(&state, &i, &body.destination, Uuid::nil()).await?;

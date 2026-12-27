@@ -309,50 +309,10 @@ async fn occupied_linux_task_slots(node: &str) -> HostResult<usize> {
     let awake = instances::reserved_linux_task_slots(node)
         .await
         .map_err(db_error)?;
-    let waking: i64 = db::sql(
-        "SELECT COUNT(*) FROM instances AS i
-         WHERE i.node = ?1
-           AND i.kind != ?2
-           AND i.name != ?3
-           AND i.status IN (?4, ?5, ?6)
-           AND i.power = ?7
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_nested AS n
-               WHERE n.instance_id = i.id AND n.candidate = 1
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM project_previous_defaults AS pd
-               WHERE pd.instance_id = i.id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_vm_templates AS v
-               WHERE v.instance_id = i.id
-           )
-           AND EXISTS (
-               SELECT 1 FROM instance_restricted_guests AS r
-               WHERE r.instance_id = i.id
-           )
-           AND EXISTS (
-               SELECT 1 FROM operations AS o
-               WHERE o.kind = ?8
-                 AND o.status IN ('queued', 'running')
-                 AND json_extract(o.params, '$.instance_id') = i.id
-           )",
-    )
-    .map_err(db_error)?
-    .bind(node)
-    .bind(instances::kind::PRODUCTION)
-    .bind(instances::DEFAULT)
-    .bind(instances::status::CREATING)
-    .bind(instances::status::ACTIVE)
-    .bind(instances::status::DESTROYING)
-    .bind(instances::power::ASLEEP)
-    .bind(crate::operations::kinds::INSTANCE_WAKE)
-    .scalar()
-    .await
-    .map_err(db_error)?
-    .unwrap_or(0);
-    Ok(awake.saturating_add(usize::try_from(waking).unwrap_or(0)))
+    let waking = instances::waking_linux_task_slots(node, &[])
+        .await
+        .map_err(db_error)?;
+    Ok(awake.saturating_add(waking))
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -451,13 +411,30 @@ pub trait Resources: Send + Sync + 'static {
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
 
+    fn prove_base_update(
+        &self,
+        project: i64,
+        update: orbit_extension::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::BaseUpdateVerdict>>;
+
     fn ready_task_pull_request(
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
     ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>>;
 
-    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>>;
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>>;
+
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
 
     fn instance_clone(
         &self,
@@ -915,6 +892,21 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async move { instances::vm_create_refused(id).await.map_err(db_error) })
     }
 
+    fn create_failure(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::CreateFailure>>> {
+        Box::pin(async move {
+            let failure = db::create_failures::latest(id).await.map_err(db_error)?;
+            Ok(failure.map(|failure| orbit_extension::CreateFailure {
+                operation: failure.operation.id,
+                node: failure.operation.node,
+                cause: failure.cause,
+                started_at: failure.operation.created_at,
+            }))
+        })
+    }
+
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
@@ -1197,20 +1189,9 @@ impl<S: Resources> Host for HubHost<S> {
                 {
                     continue;
                 }
-                // A node an app-dev relocation empties takes no task copy: it counts as offline until the move ends.
-                // So does one that could not activate its approved provider CLIs, until it does.
-                let online = self.state.presence.is_online(&node.name)
-                    && !self.state.node_states.provider_clis_failed(&node.name)
-                    && !db::role_relocation_running("app-dev", Some(&node.name))
-                        .await
-                        .map_err(db_error)?;
-                let occupied_slots = occupied_linux_task_slots(&node.name).await?;
                 result.push(LinuxTaskNode {
                     name: node.name,
-                    online,
                     task_instances: node.settings.task_instances,
-                    task_slots: node.settings.task_slots,
-                    occupied_slots,
                 });
             }
             Ok(result)
@@ -1230,6 +1211,14 @@ impl<S: Resources> Host for HubHost<S> {
     ) -> BoxFuture<'_, HostResult<()>> {
         self.resources
             .push_task_branch(id, commit, expected_head, bundle)
+    }
+
+    fn prove_base_update(
+        &self,
+        project: i64,
+        update: orbit_extension::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::BaseUpdateVerdict>> {
+        self.resources.prove_base_update(project, update)
     }
 
     fn ready_task_pull_request(
@@ -1256,8 +1245,22 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
-    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
-        self.resources.check_linux_task_placement(project)
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        self.resources
+            .check_linux_task_placement(project, name, excluded)
+    }
+
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.other_linux_task_node(project, node)
     }
 
     fn instance_clone(
