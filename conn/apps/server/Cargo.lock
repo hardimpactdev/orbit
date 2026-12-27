@@ -874,6 +874,7 @@ dependencies = [
  "conn-provider",
  "conn-support",
  "nix 0.32.0",
+ "orbit-hub-shared-operations",
  "rustix",
  "serde_json",
  "tokio",

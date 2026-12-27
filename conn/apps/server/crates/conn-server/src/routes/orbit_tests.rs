@@ -824,6 +824,59 @@ async fn events_give_the_current_state_then_live_turns() {
     assert!(!seen.contains("Secret title"), "no titles on the wire");
 }
 
+/// `turn_failure_roundtrip`: the failure event and the state of that exact run carry the same typed reason, also
+/// once a later run is the thread's latest, and neither carries the provider's message.
+#[tokio::test(flavor = "current_thread")]
+async fn turn_failure_roundtrip_covers_the_event_and_the_exact_run() {
+    let server = serve_folder().await;
+    server.create("t1").await;
+    server.send("t1", 1, "fail-overloaded").await;
+    server.wait_shell("t1", "status", "failed").await;
+
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let request = format!(
+        "GET /api/orbit/events HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n",
+        server.token
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut seen = String::new();
+    let events = read_events(&mut stream, &mut seen, |e| has(e, "turn_failed", "t1")).await;
+    let failed = events.iter().find(|e| e["type"] == "turn_failed").unwrap();
+    assert_eq!(failed["errorReason"], "server_error");
+    assert_eq!(failed["errorCode"], "api_error_529");
+    let run = failed["runId"].as_str().unwrap().to_owned();
+
+    let path = format!("/api/orbit/threads/t1/runs/{run}");
+    let (status, state) = server.get(&path, Some(&server.token)).await;
+    assert_eq!(status, 200);
+    assert_eq!(state["runId"], run.as_str());
+    assert_eq!(state["status"], "failed");
+    assert_eq!(state["errorClass"], failed["errorClass"]);
+    assert_eq!(state["errorCode"], failed["errorCode"]);
+    assert_eq!(state["errorReason"], failed["errorReason"]);
+    assert!(!seen.contains("synthetic-secret") && !state.to_string().contains("synthetic-secret"));
+
+    // The next run says nothing about the failed one, and the failed one keeps its own state.
+    server.send("t1", 2, "hello").await;
+    server.wait_shell("t1", "status", "completed").await;
+    assert_eq!(server.get(&path, Some(&server.token)).await.1, state);
+    let shell = server.engine.shell_snapshot().await.unwrap();
+    let latest = shell["threads"][0]["latestRunId"].as_str().unwrap();
+    assert_ne!(latest, run);
+    let next = format!("/api/orbit/threads/t1/runs/{latest}");
+    let (_, next) = server.get(&next, Some(&server.token)).await;
+    assert_eq!(next["status"], "completed");
+    assert!(next.get("errorReason").is_none());
+
+    let missing = "/api/orbit/threads/t1/runs/run:none";
+    let (status, body) = server.get(missing, Some(&server.token)).await;
+    assert_eq!(
+        (status, body["reason"].as_str()),
+        (404, Some("run_not_found"))
+    );
+    assert_eq!(server.get(&path, Some(&server.narrow)).await.0, 403);
+}
+
 #[path = "open_requests.rs"]
 mod open_requests;
 

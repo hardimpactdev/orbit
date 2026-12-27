@@ -3202,7 +3202,126 @@ fn activity(
         updated_at: Some(updated_at.into()),
         last_work_progress_at: None,
         work_settled,
+        latest_run_id: None,
+        run: None,
     }
+}
+
+/// Conn's settled answer about exactly run `run`, the thread's newest: its `status`, and `reason` once it failed.
+fn run_answer(run: &str, status: &str, reason: Option<TurnFailureReason>) -> ThreadActivity {
+    ThreadActivity {
+        status: Some(status.into()),
+        work_settled: Some(true),
+        latest_run_id: Some(run.into()),
+        run: Some(orbit_proto::conn::RunState {
+            run_id: run.into(),
+            status: status.into(),
+            completed_at: None,
+            error_class: reason.map(|_| "provider_error".into()),
+            error_code: reason.map(|_| "api_error_529".into()),
+            error_reason: reason,
+        }),
+        ..ThreadActivity::default()
+    }
+}
+
+/// Has Conn answer the next run probes with `activity`; `None` is a node that does not answer.
+fn conn_answers(fake: &Fake, activity: Option<ThreadActivity>) {
+    *fake.turn_status.lock().unwrap() = Some(activity.map_or(
+        TaskTurnStatus::Unknown,
+        |activity| TaskTurnStatus::Active {
+            usage: None,
+            line_diff: None,
+            activity: Some(Box::new(activity)),
+        },
+    ));
+}
+
+/// The saved agent turn's run, and whether it is terminal.
+async fn active_run(task: i64) -> (String, bool) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted {
+            run_id, terminal, ..
+        },
+        ..
+    }) = workflow.step
+    else {
+        panic!("expected an accepted turn: {:?}", workflow.step)
+    };
+    (run_id, terminal)
+}
+
+/// Conn's event that run `run` of `task` failed for `reason`.
+async fn failed_event(task: i64, run: &str, reason: Option<TurnFailureReason>) -> Observation {
+    let event = Event::TurnFailed {
+        run_id: run.into(),
+        error_class: Some("provider_error".into()),
+        error_code: Some("api_error_529".into()),
+        error_reason: reason,
+    };
+    let mut observation =
+        super::tests::observation(&thread_of(task).await, &format!("failed-{run}"), event);
+    observation.instance_id = u64::try_from(INSTANCE).unwrap();
+    observation
+}
+
+/// The streak of failed turns: the retries spent, the run the next one waits for, and when it is due.
+async fn streak(task: i64) -> Option<(i64, Option<String>, DateTime<Utc>)> {
+    let row = tasks_store::sql(
+        "SELECT attempts, scheduled_run, next_at FROM task_retries WHERE task_id = ?1 AND kind = 'turn_failure'",
+    )
+    .unwrap()
+    .bind(task)
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        tasks_store::parse_time(&row.try_get::<String>(2).unwrap()).unwrap(),
+    ))
+}
+
+/// The current run of `task` fails for `reason` at `now`; Orbit learns it from Conn's state of the run alone, as when the
+/// event was lost. Answers whether the task stopped.
+async fn run_fails(
+    fake: &Arc<Fake>,
+    task: i64,
+    reason: TurnFailureReason,
+    now: DateTime<Utc>,
+) -> bool {
+    let (run, terminal) = active_run(task).await;
+    assert!(!terminal, "{run} runs");
+    conn_answers(fake, Some(run_answer(&run, "failed", Some(reason))));
+    reconcile_active_turn(&fake.host(), task, now)
+        .await
+        .unwrap()
+}
+
+/// What the history keeps of run `run`: its reason, outcome, retries spent, when it failed and whether it recovered.
+async fn history(task: i64, run: &str) -> Option<(String, String, i64, DateTime<Utc>, bool)> {
+    let row = tasks_store::sql(
+        "SELECT reason, outcome, retries, failed_at, recovered_at IS NOT NULL FROM task_turn_failures
+         WHERE task_id = ?1 AND run_id = ?2",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(run)
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+        tasks_store::parse_time(&row.try_get::<String>(3).unwrap()).unwrap(),
+        row.try_get(4).unwrap(),
+    ))
+}
+
+fn prompts(fake: &Fake) -> Vec<String> {
+    fake.prompts.lock().unwrap().clone()
 }
 
 /// Marks the accepted turn ended (`TurnFinished` seen) at `ended_at`, with progress last seen then.
@@ -6059,5 +6178,285 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
                 repair: None,
             },
         ]
+    );
+}
+
+/// `turn_failure_resume_or_park`: the retry continues the same conversation of the same agent, keeps the reminder and the
+/// handoff IDs already given, and never sends the reminder again, also when the reminded turn is the one that fails.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_keeps_the_session_and_the_one_reminder(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let thread = thread_of(task).await;
+    // The first turn hands in nothing, so the one reminder goes out; its turn then fails.
+    Box::pin(end_turn(&fake, &thread, "run-1", &[])).await;
+    assert!(prompts(&fake)[1].contains("Your turn ended without a valid delivery receipt"));
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+    crate::retries::tick_at(&host, now + TimeDelta::seconds(15))
+        .await
+        .unwrap();
+
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].starts_with("Your previous run in this conversation stopped early"));
+    assert!(
+        !sent[2].contains("without a valid"),
+        "the reminder is not sent again"
+    );
+    assert!(
+        !sent[2].contains("Fix checkout"),
+        "the work prompt is not sent again"
+    );
+    assert_eq!(
+        fake.targets.lock().unwrap().last(),
+        Some(&rpc::TaskTurnTarget::Existing {
+            thread_id: thread.clone()
+        })
+    );
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the same turn")
+    };
+    assert!(active.nudged);
+    let given: Vec<String> = sent.iter().map(|prompt| handoff_in(prompt)).collect();
+    assert_eq!(
+        active.handoffs, given,
+        "every handoff ID given still counts"
+    );
+    assert_eq!(store::agents(task, None).await.unwrap().len(), 1);
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+
+    // The continued turn ends without a receipt too: the reminder was spent, so the task stops as before.
+    Box::pin(end_turn(&fake, &thread, "run-3", &[])).await;
+    assert_eq!(prompts(&fake).len(), 3);
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::MissingReceipt)
+    );
+}
+
+/// The receipt an earlier prompt of the same step named still hands off after the retry.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_takes_the_original_handoff(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let thread = thread_of(task).await;
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::TransportLost, now).await);
+    crate::retries::tick_at(&host, now + TimeDelta::seconds(15))
+        .await
+        .unwrap();
+    let original = handoff_in(&prompts(&fake)[0]);
+    Box::pin(end_turn(
+        &fake,
+        &thread,
+        "run-2",
+        &[(&original, valid_delivery())],
+    ))
+    .await;
+    assert_delivered(task, &fake).await;
+    assert_eq!(
+        streak(task).await,
+        None,
+        "a turn that ended well ends the streak"
+    );
+}
+
+/// A reviewer's failed run continues its own restricted review of the same commit.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_keeps_the_reviewers_scope(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let workflow = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
+    store::save(task, &workflow).await.unwrap();
+    dispatch_with_host(&host, task).await.unwrap();
+    let thread = thread_of(task).await;
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::RateLimited, now).await);
+    crate::retries::tick_at(&host, now + TimeDelta::seconds(15))
+        .await
+        .unwrap();
+    assert_eq!(prompts(&fake).len(), 2);
+    assert_eq!(thread_of(task).await, thread);
+    assert_eq!(
+        fake.targets.lock().unwrap().last(),
+        Some(&rpc::TaskTurnTarget::Existing { thread_id: thread })
+    );
+    let scopes = fake.review_scopes.lock().unwrap().clone();
+    assert_eq!(scopes.len(), 2);
+    assert_eq!(scopes[0], scopes[1], "the same commit and bases");
+    assert_eq!(tasks::find(task).await.unwrap().status, "reviewing");
+}
+
+/// The reply to a retry's prompt is lost: the dispatch retry repeats that request, so Conn starts no second run, and the
+/// streak counts one retry.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_repeats_a_lost_dispatch_with_its_request(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        "conn.timed_out: no answer",
+    ));
+    crate::retries::tick_at(&host, now + TimeDelta::seconds(15))
+        .await
+        .unwrap();
+    assert_eq!(streak(task).await.unwrap().0, 1);
+    *fake.turn_refusal.lock().unwrap() = None;
+    for hours in 1..4 {
+        crate::retries::tick_at(&host, now + TimeDelta::hours(hours))
+            .await
+            .unwrap();
+    }
+    let requests = fake.request_ids.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "one repeat, then nothing more");
+    assert_eq!(requests[1], requests[2]);
+    let (attempts, run, _) = streak(task).await.unwrap();
+    assert_eq!((attempts, run), (1, None));
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+}
+
+/// A sleeping task instance is woken for the retry, and the wake sends the one prompt.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_wakes_the_same_task_instance(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+    // A pending retry keeps the task live: nothing parks it.
+    assert!(!crate::park::consider(&host, task).await.unwrap());
+    *fake.power.lock().unwrap() = "asleep";
+    crate::retries::tick_at(&host, now + TimeDelta::seconds(15))
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(prompts(&fake).len(), 2);
+    assert_eq!(
+        streak(task).await.unwrap().0,
+        1,
+        "a wake neither spends nor clears"
+    );
+}
+
+/// Every cause that does not pass by itself stops the task at once, frees its machine and starts nothing.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_stops_on_every_other_cause(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut sent = 0;
+    for reason in TurnFailureReason::ALL
+        .iter()
+        .copied()
+        .filter(|reason| !reason.transient())
+    {
+        *fake.power.lock().unwrap() = "awake";
+        start_claimed(&host, task).await.unwrap();
+        sent += 1;
+        let (run, _) = active_run(task).await;
+        conn_answers(&fake, Some(run_answer(&run, "failed", Some(reason))));
+        let event = failed_event(task, &run, Some(reason)).await;
+        observe(Arc::clone(&host), &event).await.unwrap();
+        let flagged = tasks::find(task).await.unwrap();
+        assert_eq!(
+            attention(&flagged),
+            Some(AttentionReason::TurnFailed),
+            "{reason:?}"
+        );
+        park_tests::parked(&fake).await;
+        crate::park::settled().await;
+        crate::retries::tick_at(&host, Utc::now() + TimeDelta::hours(2))
+            .await
+            .unwrap();
+        assert_eq!(prompts(&fake).len(), sent, "{reason:?} is not retried");
+        assert_eq!(streak(task).await, None);
+        let shown = tasks::show(task).await.unwrap();
+        assert_eq!(shown["attention"]["failure"]["reason"], reason.as_str());
+        assert_eq!(shown["attention"]["failure"]["run_id"], run.as_str());
+    }
+}
+
+/// A caller's own interactive turn is never sent again for them.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_leaves_an_interactive_turn_to_its_caller(_app: Application) {
+    let task = interactive_started().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    dispatch_with_host(&host, task).await.unwrap();
+    assert!(run_fails(&fake, task, TurnFailureReason::ServerError, Utc::now()).await);
+    let flag = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(flag.reason, AttentionReason::TurnFailed);
+    assert!(flag.message.unwrap().contains("cannot safely continue"));
+    assert_eq!(streak(task).await, None);
+}
+
+/// Once the streak is spent nothing but a person starts the task, a stall of the restarted turn included, and neither
+/// the start nor a wake gives it a new budget.
+#[laravel::test(app = app)]
+async fn turn_failure_resume_or_park_keeps_a_spent_streak_stopped(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let mut now = Utc::now();
+    for _ in 0..3 {
+        assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+        now += TimeDelta::minutes(4);
+        crate::retries::tick_at(&host, now).await.unwrap();
+    }
+    assert!(run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+    crate::park::schedule(task).await;
+    park_tests::parked(&fake).await;
+    crate::park::settled().await;
+    assert_eq!(prompts(&fake).len(), 4);
+
+    // An explicit wake and the start's own clearing of other retries leave the streak as it is.
+    crate::retries::clear(task).await.unwrap();
+    start_claimed(&host, task).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(
+        prompts(&fake).len(),
+        5,
+        "the manual start sends the turn again"
+    );
+    assert_eq!(streak(task).await.unwrap().0, 3);
+
+    // The restarted turn stalls: the watchdog flags it and starts nothing by itself.
+    let (run, _) = active_run(task).await;
+    conn_answers(
+        &fake,
+        Some(ThreadActivity {
+            work_settled: Some(false),
+            ..run_answer(&run, "running", None)
+        }),
+    );
+    let later = Utc::now() + TimeDelta::hours(1);
+    reconcile_active_turn(&host, task, Utc::now())
+        .await
+        .unwrap();
+    assert!(reconcile_active_turn(&host, task, later).await.unwrap());
+    crate::retries::tick_at(&host, later + TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(prompts(&fake).len(), 5);
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
     );
 }

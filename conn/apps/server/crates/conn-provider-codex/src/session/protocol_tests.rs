@@ -198,6 +198,51 @@ async fn failing_turn_uses_all_exhausted_account_windows() {
     f.finish().await;
 }
 
+/// `turn_failure_roundtrip`: a spent allowance without a reset time, through the account read and the mapper. The HTTP
+/// 429 of a connection error is then a spent quota, not a passing limit.
+#[tokio::test]
+async fn turn_failure_roundtrip_takes_a_spent_window_from_the_account() {
+    for (limits, reason) in [
+        (
+            r#"{"limitId":"codex","primary":{"usedPercent":100}}"#,
+            "quota_exhausted",
+        ),
+        (
+            r#"{"limitId":"codex","individualLimit":{"remainingPercent":0}}"#,
+            "quota_exhausted",
+        ),
+        (
+            r#"{"limitId":"codex","primary":{"usedPercent":40}}"#,
+            "rate_limited",
+        ),
+    ] {
+        let cases = r#"    *'"method":"account/rateLimits/read"'*) emit "{\"id\":$id,\"result\":{\"rateLimits\":LIMITS}}" ;;
+    *'"method":"turn/start"'*)
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"limited\"}}}"
+      emit '{"method":"turn/started","params":{"threadId":"th1","turn":{"id":"limited"}}}'
+      emit '{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"limited","status":"failed","error":{"message":"stream closed","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}}}}}}' ;;"#
+            .replace("LIMITS", &limits.replace('"', "\\\""));
+        let mut f = Fixture::open(
+            "limit-no-reset",
+            &script_with("null", &[], &cases),
+            Duration::from_secs(1),
+        )
+        .await;
+        f.session
+            .start_turn(turn(&f.thread, 1, "hello"))
+            .await
+            .unwrap();
+        let events = f.until_terminal().await;
+        let end = events
+            .iter()
+            .find(|v| v["type"] == "turn.terminal")
+            .unwrap();
+        assert_eq!(end["failure"]["reason"], reason, "{limits}");
+        assert_eq!(end["failure"]["class"], "usage_limit");
+        f.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn stop_confirms_retained_processes_without_ending_the_completed_run_twice() {
     let cases = r#"    *'"method":"turn/start"'*)

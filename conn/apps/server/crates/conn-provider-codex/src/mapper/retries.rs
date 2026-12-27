@@ -1,7 +1,7 @@
 //! Native retry notifications keep a single timeline row until output resumes or the turn ends.
 use super::{
-    DRIVER, Out, Turn, Value, error_info_code, failure_json, ids, json, push_event, trimmed,
-    usage_limit,
+    DRIVER, Out, Turn, TurnFailureReason, Value, error_info_code, failure_json, failure_reason,
+    ids, json, push_event, trimmed, usage_limit,
 };
 use std::time::Duration;
 use tokio::time::Instant;
@@ -86,11 +86,7 @@ pub(super) fn retry_failure(error: &Value, retryable: bool) -> Value {
             .unwrap_or("Codex stopped making progress during a retry.")
             .to_owned()
     });
-    let class = if usage_limit(code.as_deref(), info)
-        || info
-            .as_object()
-            .is_some_and(|o| o.values().any(|v| v["httpStatusCode"] == 429))
-    {
+    let class = if usage_limit(code.as_deref(), info) {
         "usage_limit"
     } else if code
         .as_deref()
@@ -100,7 +96,15 @@ pub(super) fn retry_failure(error: &Value, retryable: bool) -> Value {
     } else {
         "provider_error"
     };
-    failure_json(class, &message, code.as_deref(), Some(retryable))
+    let mut failure = failure_json(class, &message, code.as_deref(), Some(retryable));
+    // Codex already tried this one until it gave up, so a passing cause did not pass.
+    let reason = failure_reason(info);
+    failure["reason"] = json!(if retryable || !reason.transient() {
+        reason
+    } else {
+        TurnFailureReason::Unknown
+    });
+    failure
 }
 
 // Native messages can include an attempt such as "Reconnecting... 2 / 5".
