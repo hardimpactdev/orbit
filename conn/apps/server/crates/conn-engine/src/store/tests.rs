@@ -213,8 +213,8 @@ fn a_changes_resume_resets_only_for_later_rollbacks_and_creates() {
                      ('t2', 'runs', 'r3', 4, 40, '{"status":"rolled_back"}');
                    INSERT INTO events (seq, thread_id, type, event) VALUES
                      (1, 't1', 'thread.created', '{}'),
-                     (50, 't3', 'thread.created', '{}'),
-                     (60, 't3', 'thread.created', '{}');"#,
+                     (50, 'third', 'thread.created', '{}'),
+                     (60, 'third', 'thread.created', '{}');"#,
         )
         .unwrap();
     let reset = |thread: &str, after| store.thread_changes_need_reset(thread, after).unwrap();
@@ -226,8 +226,8 @@ fn a_changes_resume_resets_only_for_later_rollbacks_and_creates() {
     );
     assert!(reset("t2", 39));
     assert!(!reset("t2", 40));
-    assert!(reset("t3", 50), "created again after the cursor");
-    assert!(!reset("t3", 60));
+    assert!(reset("third", 50), "created again after the cursor");
+    assert!(!reset("third", 60));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -553,7 +553,7 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let index: i64 = store
         .conn
         .query_row(
@@ -1027,7 +1027,7 @@ fn migration_backfills_subagent_count_on_stored_shells() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let shell = store.shell_snapshot().unwrap();
     let threads = shell["threads"].as_array().unwrap();
     let parent = threads.iter().find(|t| t["id"] == "parent").unwrap();

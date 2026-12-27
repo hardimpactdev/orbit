@@ -557,14 +557,14 @@ pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
     names
 }
 
-/// Upstream's `profileMcpLogFile`: `antigravity-acp/log/acp-server-t3-<uuid>.log` in the profile, one
+/// Upstream's `profileMcpLogFile`: `antigravity-acp/log/acp-server-conn-<uuid>.log` in the profile, one
 /// per `agy acp` process. The spawner passes it as `--log-file` when the profile lists enabled
 /// MCP servers, so the first prompt can ask that process which of them have settled.
 pub(crate) fn profile_mcp_log_file(profile: &Path) -> PathBuf {
     profile
         .join("antigravity-acp")
         .join("log")
-        .join(format!("acp-server-t3-{}.log", conn_support::uuid_v4()))
+        .join(format!("acp-server-conn-{}.log", conn_support::uuid_v4()))
 }
 
 /// The log of a running agy process, by its unique file name, so the log sweep leaves it.
@@ -2140,7 +2140,7 @@ pub(crate) fn thinking_write(options: &Value, selections: &[Value]) -> Option<(S
         .or_else(|| selections.first())?;
     let id = live.or_else(|| selected["id"].as_str())?;
     let chosen = selected["value"].as_str()?;
-    let value = if chosen == "_t3/empty" { "" } else { chosen };
+    let value = if chosen == "_conn/empty" { "" } else { chosen };
     let current = config.and_then(|config| config["currentValue"].as_str());
     (current != Some(value)).then(|| (id.to_owned(), value.to_owned()))
 }
@@ -2189,7 +2189,7 @@ fn bounded_text(value: &Value, max: usize) -> String {
 /// `choiceId`: the empty value as upstream's placeholder, else a value without outer spaces.
 fn choice_id(value: &str) -> Option<String> {
     if value.is_empty() {
-        return Some("_t3/empty".to_owned());
+        return Some("_conn/empty".to_owned());
     }
     (value == value.trim() && value.chars().count() <= 256).then(|| value.to_owned())
 }
@@ -2205,7 +2205,7 @@ fn thinking_capabilities(config: Option<&Value>, observed: bool) -> Value {
     let Some(id) = config["id"]
         .as_str()
         .and_then(choice_id)
-        .filter(|id| id != "_t3/empty")
+        .filter(|id| id != "_conn/empty")
     else {
         return empty;
     };
@@ -2680,8 +2680,12 @@ mod tests {
         #[test]
         fn removes_the_session_the_temporary_workspace_owns() {
             let profile = Profile::new("owned");
-            profile.meta("/tmp/t3-antigravity-setup-1");
-            remove_session_files(profile.profile(), SESSION_ID, "/tmp/t3-antigravity-setup-1");
+            profile.meta("/tmp/conn-antigravity-setup-1");
+            remove_session_files(
+                profile.profile(),
+                SESSION_ID,
+                "/tmp/conn-antigravity-setup-1",
+            );
             for suffix in [".db", ".db-wal", ".meta"] {
                 assert!(!profile.file(suffix).exists(), "{suffix}");
             }
@@ -2721,11 +2725,15 @@ mod tests {
         #[test]
         fn a_failed_removal_stops_and_keeps_the_ownership_marker() {
             let profile = Profile::new("stuck");
-            profile.meta("/tmp/t3-antigravity-setup-2");
+            profile.meta("/tmp/conn-antigravity-setup-2");
             // A folder with content where the journal is: unlinking it fails.
             std::fs::remove_file(profile.file(".db-wal")).unwrap();
             std::fs::create_dir_all(profile.file(".db-wal").join("busy")).unwrap();
-            remove_session_files(profile.profile(), SESSION_ID, "/tmp/t3-antigravity-setup-2");
+            remove_session_files(
+                profile.profile(),
+                SESSION_ID,
+                "/tmp/conn-antigravity-setup-2",
+            );
             assert!(
                 !profile.file(".db").exists(),
                 "the step before the error ran"
@@ -2738,7 +2746,11 @@ mod tests {
 
             // Absent files (`.db-shm`, `.db-journal`, and now `.db`) do not stop it.
             std::fs::remove_dir_all(profile.file(".db-wal")).unwrap();
-            remove_session_files(profile.profile(), SESSION_ID, "/tmp/t3-antigravity-setup-2");
+            remove_session_files(
+                profile.profile(),
+                SESSION_ID,
+                "/tmp/conn-antigravity-setup-2",
+            );
             assert!(!profile.brain.exists());
             assert!(!profile.file(".meta").exists());
         }
@@ -2749,9 +2761,13 @@ mod tests {
         fn a_symlinked_meta_proves_nothing() {
             let profile = Profile::new("meta-link");
             let elsewhere = profile.root.join("elsewhere.meta");
-            std::fs::write(&elsewhere, r#"{"cwd":"/tmp/t3-antigravity-setup-3"}"#).unwrap();
+            std::fs::write(&elsewhere, r#"{"cwd":"/tmp/conn-antigravity-setup-3"}"#).unwrap();
             std::os::unix::fs::symlink(&elsewhere, profile.file(".meta")).unwrap();
-            remove_session_files(profile.profile(), SESSION_ID, "/tmp/t3-antigravity-setup-3");
+            remove_session_files(
+                profile.profile(),
+                SESSION_ID,
+                "/tmp/conn-antigravity-setup-3",
+            );
             assert!(profile.file(".db").exists());
             assert!(profile.brain.exists());
         }
@@ -2766,8 +2782,12 @@ mod tests {
             let _ = std::fs::remove_dir_all(&outside);
             std::fs::rename(&profile.conversations, &outside).unwrap();
             std::os::unix::fs::symlink(&outside, &profile.conversations).unwrap();
-            profile.meta("/tmp/t3-antigravity-setup-4");
-            remove_session_files(profile.profile(), SESSION_ID, "/tmp/t3-antigravity-setup-4");
+            profile.meta("/tmp/conn-antigravity-setup-4");
+            remove_session_files(
+                profile.profile(),
+                SESSION_ID,
+                "/tmp/conn-antigravity-setup-4",
+            );
             let kept = outside.join(format!("{SESSION_ID}.db")).exists();
             let _ = std::fs::remove_dir_all(&outside);
             assert!(kept, "a file outside the profile was removed");
@@ -2779,13 +2799,17 @@ mod tests {
         #[test]
         fn an_acp_link_out_of_the_profile_is_refused() {
             let profile = Profile::new("acp-link");
-            profile.meta("/tmp/t3-antigravity-setup-6");
+            profile.meta("/tmp/conn-antigravity-setup-6");
             let acp = profile.root.join("antigravity-acp");
             let outside = profile.root.with_extension("acp-outside");
             let _ = std::fs::remove_dir_all(&outside);
             std::fs::rename(&acp, &outside).unwrap();
             std::os::unix::fs::symlink(&outside, &acp).unwrap();
-            remove_session_files(profile.profile(), SESSION_ID, "/tmp/t3-antigravity-setup-6");
+            remove_session_files(
+                profile.profile(),
+                SESSION_ID,
+                "/tmp/conn-antigravity-setup-6",
+            );
             let kept: Vec<bool> = [".db", ".db-wal", ".meta"]
                 .iter()
                 .map(|suffix| {
@@ -2806,10 +2830,10 @@ mod tests {
         fn sessions_of_a_scratch_folder_go_without_their_id() {
             const OTHER: &str = "0e0c4a55-2b3d-4f6e-9a1b-7c8d9e0f1a2b";
             let profile = Profile::new("by-cwd");
-            profile.meta("/tmp/t3-antigravity-setup-5");
+            profile.meta("/tmp/conn-antigravity-setup-5");
             let other = profile.conversations.join(format!("{OTHER}.meta"));
             std::fs::write(&other, r#"{"cwd":"/projects/app"}"#).unwrap();
-            super::super::remove_sessions_in(profile.profile(), "/tmp/t3-antigravity-setup-5");
+            super::super::remove_sessions_in(profile.profile(), "/tmp/conn-antigravity-setup-5");
             assert!(!profile.file(".db").exists());
             assert!(!profile.file(".meta").exists());
             assert!(!profile.brain.exists());
@@ -3517,7 +3541,7 @@ mod tests {
         let log = profile_mcp_log_file(&dirs.profile);
         let name = log.file_name().unwrap().to_str().unwrap();
         assert!(
-            name.starts_with("acp-server-t3-") && name.ends_with(".log"),
+            name.starts_with("acp-server-conn-") && name.ends_with(".log"),
             "{name}"
         );
         assert_eq!(

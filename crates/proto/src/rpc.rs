@@ -1503,7 +1503,7 @@ mod tests {
                 {"threadId": "t2", "projectId": "p1", "createdAt": "2026-12-18T10:00:00.000Z",
                  "archived": false,
                  "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}},
-                {"threadId": "t3", "projectId": null, "createdAt": null, "archived": true,
+                {"threadId": "third", "projectId": null, "createdAt": null, "archived": true,
                  "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}}
             ],
             "nextCursor": null,

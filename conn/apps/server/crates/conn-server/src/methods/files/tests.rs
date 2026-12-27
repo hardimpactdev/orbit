@@ -277,7 +277,7 @@ async fn uploads_and_serves_attachments_over_http() {
 async fn worktrees_in_the_state_folder_read_and_internal_files_stay_hidden() {
     let s = setup("internal");
     let state = s.dir.join("state");
-    let worktree = state.join("worktrees/project/t3-1");
+    let worktree = state.join("worktrees/project/conn-1");
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::write(worktree.join("main.rs"), "fn main() {}").unwrap();
     std::fs::write(worktree.join("pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();

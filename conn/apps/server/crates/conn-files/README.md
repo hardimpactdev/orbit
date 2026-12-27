@@ -67,7 +67,7 @@ files.attachments.release(&claimed)
   kind on to its CLI is in that provider crate's README.
 - `tool-output-image` assets (turn item outputs are not stored yet), `github-media` (needs
   source control credentials; answers "not supported"), native app icons (desktop only).
-- Extracted text of uploaded documents (`DocumentText`), `.t3` project file icons.
+- Extracted text of uploaded documents (`DocumentText`), project file icons.
 - Search quality differs from fff: no typo tolerance, no frecency.
 
 ## Check

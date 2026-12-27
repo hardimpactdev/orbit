@@ -943,7 +943,7 @@ fn host_conn_server_address_registration_rejects_other_binds_and_uncertain_ports
 }
 
 #[test]
-fn host_conn_server_address_reads_conn_names_before_the_older_ones() {
+fn host_conn_server_address_reads_only_conns_own_names() {
     let unit = Unit::new();
     let service = discover(&unit.fixture).unwrap().unwrap();
     let listener = |environment: &str| {
@@ -958,10 +958,12 @@ fn host_conn_server_address_reads_conn_names_before_the_older_ones() {
             .listener
     };
     let at = |port| Listener::parse(&["--host=127.0.0.1", port], None, None).unwrap();
-    let old = "T3CODE_HOST=127.0.0.1\0T3CODE_PORT=4100\0";
-    assert!(listener(old) == at("--port=4100"));
-    let both = format!("{old}CONN_PORT=4200\0CONN_HOST=\0");
-    assert!(listener(&both) == at("--port=4200"));
+    let other = "OLD_HOST=192.0.2.9\0OLD_PORT=4100\0HOST=192.0.2.9\0PORT=4100\0";
+    assert!(listener(other) == Listener::parse(&[], None, None).unwrap());
+    let named = format!("{other}CONN_PORT=4200\0CONN_HOST=127.0.0.1\0");
+    assert!(listener(&named) == at("--port=4200"));
+    let empty = format!("{other}CONN_PORT=\0CONN_HOST=\0");
+    assert!(listener(&empty) == Listener::parse(&[], None, None).unwrap());
 }
 
 #[test]

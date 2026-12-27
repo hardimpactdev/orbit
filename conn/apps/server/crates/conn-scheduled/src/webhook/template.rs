@@ -543,7 +543,7 @@ fn is_currency_symbol(c: char) -> bool {
 const REDACTED: &str = "[redacted]";
 
 /// Upstream's `CREDENTIAL_NAME`:
-/// `/^(authorization|proxy-authorization|cookie|set-cookie|x-t3-relay-.*)$|token|secret|
+/// `/^(authorization|proxy-authorization|cookie|set-cookie)$|token|secret|
 /// signature|key|password|auth|credential|hmac|jwt|assertion/i`. Without the `u` flag, `i`
 /// folds ASCII letters only.
 fn is_credential_name(name: &str) -> bool {
@@ -561,12 +561,7 @@ fn is_credential_name(name: &str) -> bool {
     ];
     let lower = name.to_ascii_lowercase();
     // `authorization` and `proxy-authorization` contain `auth`.
-    lower == "cookie"
-        || lower == "set-cookie"
-        || lower
-            .strip_prefix("x-t3-relay-")
-            .is_some_and(|rest| !rest.contains(is_line_terminator))
-        || PARTS.iter().any(|part| lower.contains(part))
+    lower == "cookie" || lower == "set-cookie" || PARTS.iter().any(|part| lower.contains(part))
 }
 
 /// The headers in JavaScript object order, credential values replaced with `[redacted]`.
@@ -1147,20 +1142,12 @@ mod tests {
             ("authorization", "Bearer h-secret"),
             ("x-hub-signature-256", "sha256=abc"),
             ("x-shopify-hmac-sha256", "shop-hmac"),
-            ("x-t3-relay-delivery", "relay-jwt"),
             ("cf-access-jwt-assertion", "cf-jwt"),
         ]));
         let whole =
             render_webhook_prompt("{{request}}|{{headers}}|{{query}}", &request, "id", false)
                 .prompt;
-        for secret in [
-            "q-secret",
-            "h-secret",
-            "sha256=abc",
-            "shop-hmac",
-            "relay-jwt",
-            "cf-jwt",
-        ] {
+        for secret in ["q-secret", "h-secret", "sha256=abc", "shop-hmac", "cf-jwt"] {
             assert!(!whole.contains(secret), "{secret} leaked");
         }
         assert!(

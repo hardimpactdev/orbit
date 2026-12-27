@@ -68,7 +68,7 @@ In a container, Codex reaches models through whatever the inherited environment 
    "capabilities": {"experimentalApi": true, "optOutNotificationMethods":
    ["turn/diff/updated"], "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes":
    ["text/html;profile=mcp-app"]}}}}`. The result carries `userAgent`
-   (`t3code_desktop/<version> ...`), `codexHome`, `platformFamily` and `platformOs`.
+   (`Conn/<version> ...`), `codexHome`, `platformFamily` and `platformOs`.
    `-32600 "Already initialized"` counts as success.
 2. The `initialized` notification.
 

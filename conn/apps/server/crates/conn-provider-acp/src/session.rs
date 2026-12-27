@@ -268,7 +268,7 @@ struct State<E: Env> {
     session_id: Option<String>,
     initialize: Value,
     setup: Value,
-    /// Grok's `t3-xai-prompt-N` counter, per runtime.
+    /// Grok's `conn-xai-prompt-N` counter, per runtime.
     prompt_seq: u64,
     /// The request id of the running `session/prompt`.
     prompt_request: Option<i64>,
@@ -1473,7 +1473,7 @@ impl AcpSession {
                 .with("prompt", J::Arr(blocks));
             let prompt_id = if flavor.completion == Completion::XAiPromptComplete {
                 state.prompt_seq += 1;
-                let id = format!("t3-xai-prompt-{}", state.prompt_seq);
+                let id = format!("conn-xai-prompt-{}", state.prompt_seq);
                 params = params.with(
                     "_meta",
                     obj()

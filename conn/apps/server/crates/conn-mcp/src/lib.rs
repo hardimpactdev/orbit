@@ -217,7 +217,7 @@ fn endpoint(address: SocketAddr) -> String {
 pub enum Caller {
     /// An agent upstream started, with the token [`McpService::issue_thread_credential`] issued.
     Thread(ThreadCaller),
-    /// A bearer session from outside a thread: a paired device, `t3 auth session issue`.
+    /// A bearer session from outside a thread: a paired device, `conn-server auth session issue`.
     Client(ClientCaller),
 }
 
@@ -312,7 +312,7 @@ pub const SERVER_NAME: &str = "conn";
 pub use conn_provider::{AGENT_INSTRUCTIONS, CLAUDE_INSTRUCTIONS, DEVICE_INSTRUCTIONS};
 
 /// One tool's advertised definition, as one JSON line whose keys keep the contract's order.
-/// The `t3 thread` CLI prints results in that order, as the upstream CLI does after decoding them.
+/// The `conn-server thread` CLI prints results in that order, as the upstream CLI does after decoding them.
 pub fn tool_definition(name: &str) -> Option<&'static str> {
     catalog::line(name)
 }

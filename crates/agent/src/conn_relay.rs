@@ -1418,9 +1418,9 @@ mod tests {
         drop(other);
         ended(&stream, "t1", "r2");
         synchronized(&stream);
-        ended(&stream, "t3", "z1");
+        ended(&stream, "third", "z1");
         let fresh = next(&mut conn.waits).await;
-        assert_eq!(fresh.arguments["threadId"], "t3");
+        assert_eq!(fresh.arguments["threadId"], "third");
         assert_eq!(finished_run(&next(&mut seen).await), "z1");
         assert!(seen.try_recv().is_err(), "no second settle for r2");
         assert!(conn.waits.try_recv().is_err(), "no wait for t1");
@@ -1537,10 +1537,10 @@ mod tests {
         synchronized(&stream);
 
         // (3) That session expires too; the next turn end is refused once, then settles.
-        ended(&stream, "t3", "z1");
+        ended(&stream, "third", "z1");
         next(&mut seen).await;
         let expired = next(&mut conn.waits).await;
-        assert_eq!(expired.arguments["threadId"], "t3");
+        assert_eq!(expired.arguments["threadId"], "third");
         expired
             .reply
             .send(status(StatusCode::UNAUTHORIZED))
@@ -1549,10 +1549,10 @@ mod tests {
         assert_eq!(sessions(), 3, "renewed again");
         synchronized(&stream);
         let asked = next(&mut conn.waits).await;
-        assert_eq!(asked.arguments["threadId"], "t3");
+        assert_eq!(asked.arguments["threadId"], "third");
         asked.reply.send(settled("z1")).unwrap();
         let settle = next(&mut seen).await;
-        assert_eq!(settle.thread_id, "t3");
+        assert_eq!(settle.thread_id, "third");
         assert_eq!(settled_run(&settle), "z1");
 
         drop(stream);

@@ -289,6 +289,16 @@ mod tests {
             resolve_state_dir_with(None, None, env, Some("/w".into())),
             Ok(PathBuf::from("/w/connhome/userdata"))
         );
+        // No other variable names the home, whatever it holds.
+        let retired = |name: &str| match name {
+            "HOME" => Some("/home/u".into()),
+            "CONN_HOME" => None,
+            _ => Some("/retired".into()),
+        };
+        assert_eq!(
+            resolve_state_dir_with(None, None, retired, Some("/w".into())),
+            Ok(PathBuf::from("/home/u/.conn/userdata"))
+        );
         // A relative folder needs a working directory.
         assert!(resolve_state_dir_with(Some("state".into()), None, home, None).is_err());
         // The agents slice follows: one slice per folder, however it is spelled.

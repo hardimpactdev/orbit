@@ -174,7 +174,7 @@ const RENAME_TIMEOUT: Duration = Duration::from_secs(10);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `CLAUDE_MCP_REGISTRATION_TIMEOUT`.
 const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
-/// `CLAUDE_T3_MCP_TOOL_TIMEOUT_MS`.
+/// How long one Conn MCP tool call may take.
 const MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 /// How long a closing query may take: the SDK's 2 s grace, SIGTERM, then SIGKILL after 5 s.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);

@@ -20484,8 +20484,8 @@ pub enum ResourceTelemetryProcessCategory {
     ElectronUtility,
     #[serde(rename = "resource-monitor")]
     ResourceMonitor,
-    #[serde(rename = "unknown-t3")]
-    UnknownT3,
+    #[serde(rename = "unknown-conn")]
+    UnknownConn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

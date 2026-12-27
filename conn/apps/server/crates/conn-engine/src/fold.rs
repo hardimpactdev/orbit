@@ -732,7 +732,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(starts("marker fermé"), [0, 7]);
-        assert_eq!(starts("JSONSchema t3code"), [0, 4, 11, 12, 13]);
+        assert_eq!(starts("JSONSchema k8code"), [0, 4, 11, 12, 13]);
         assert_eq!(starts("Julius’s drafts"), [0, 9]);
         assert_eq!(starts("東京"), [0, 1]);
         // A symbol starts a word where a letter would, and is no letter after it.

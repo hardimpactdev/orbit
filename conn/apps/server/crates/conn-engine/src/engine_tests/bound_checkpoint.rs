@@ -743,7 +743,7 @@ async fn bound_folder_rules_hold_after_a_restart_with_several_threads() {
     let fx = Rewind::new("bound-cp-restart").await;
     let target = fx.target(1).await;
     fx.bind("t1").await;
-    for (thread, command) in [("t2", "c-t2"), ("t3", "c-t3")] {
+    for (thread, command) in [("t2", "c-t2"), ("third", "c-third")] {
         dispatch(&fx.engine, create_in(&fx.repo, thread, command)).await;
         fx.bind(thread).await;
     }
@@ -783,7 +783,7 @@ async fn bound_folder_rules_hold_after_a_restart_with_several_threads() {
     };
 
     assert_eq!(fx.watch.state(), before, "the restart touches nothing");
-    for thread in ["t1", "t2", "t3"] {
+    for thread in ["t1", "t2", "third"] {
         let p = projection(&fx.engine, thread).await;
         assert_eq!(
             p["thread"]["folderPath"],
@@ -797,7 +797,7 @@ async fn bound_folder_rules_hold_after_a_restart_with_several_threads() {
     assert_eq!(checkpoint_refs(&fx.watch.repos[0]), refs_before);
     fx.assert_rewind_works(&target, &before).await;
     assert_eq!(checkpoint_refs(&fx.watch.repos[0]), refs_before);
-    for thread in ["t1", "t2", "t3"] {
+    for thread in ["t1", "t2", "third"] {
         assert_eq!(
             projection(&fx.engine, thread).await["thread"]["folderPath"],
             json!(str_of(&fx.folder)),

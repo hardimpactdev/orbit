@@ -1011,7 +1011,7 @@ async fn acp_selection_looks_up_by_instance_and_driver() {
         .await;
     // An instance the listing does not name is left to the dispatch admission.
     s.create_idle(
-        "t3",
+        "third",
         selection("grok-unlisted", GROK_OLD, opt(EFFORT, "xhigh")),
     )
     .await;
@@ -1094,12 +1094,12 @@ async fn acp_selection_default_placeholder_and_aliases() {
     // placeholder as sent.
     let refusal = s
         .refused(with_selection(
-            create("t3", "create-3"),
+            create("third", "create-3"),
             selection(AGY, DEFAULT, opt(THOUGHT, "max")),
         ))
         .await;
     assert_option_refused(&refusal, AGY, DEFAULT, THOUGHT, "max", "low, high");
-    assert!(s.thread("t3").await.is_none());
+    assert!(s.thread("third").await.is_none());
     // The placeholder is Antigravity's only: on Grok it is an unlisted model.
     let refusal = s
         .refused(with_selection(

@@ -8,7 +8,7 @@ and `README.md` apply there. See [upkeep.md](upkeep.md) for native checks.
 
 Conn's GUI targets macOS and iOS only. The Conn Server runs on Linux in Orbit containers
 (macOS later). Windows, Android and the Linux desktop app are out of scope, and so are the
-hosted web app (app.t3.codes and its previews), the upstream Connect relay (`infra/relay`) and the
+hosted web app and its previews, the upstream Connect relay (`infra/relay`) and the
 marketing site (`apps/marketing`). None of them is a Conn surface.
 
 Orbit Remote Control serves Mac desktops directly. Conn obtains its access token

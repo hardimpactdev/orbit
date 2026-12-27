@@ -1360,8 +1360,8 @@ mod tests {
         let _ = hub.flush_draft_now("t2").await.expect("touch t2");
         assert_eq!(hub.active_actor_count(), 2);
 
-        // Touching t3 exceeds max_active_actors=2: LRU scan must skip busy t1 and evict idle t2!
-        let _ = hub.flush_draft_now("t3").await.expect("touch t3");
+        // Touching third exceeds max_active_actors=2: LRU scan must skip busy t1 and evict idle t2!
+        let _ = hub.flush_draft_now("third").await.expect("touch third");
         assert_eq!(
             hub.active_actor_count(),
             2,
@@ -1372,8 +1372,8 @@ mod tests {
             assert!(map.contains_key("t1"), "busy t1 must NOT be evicted");
             assert!(!map.contains_key("t2"), "oldest idle t2 must be evicted");
             assert!(
-                map.contains_key("t3"),
-                "newly touched t3 must remain active"
+                map.contains_key("third"),
+                "newly touched third must remain active"
             );
         }
 
@@ -1385,19 +1385,19 @@ mod tests {
         assert_eq!(settled.items.len(), 1);
         assert_eq!(settled.items[0].text, "still-streaming");
 
-        // `settle_turn("t1")` updated `t1`'s LRU timestamp after `t3`, so `t3` is now the
+        // `settle_turn("t1")` updated `t1`'s LRU timestamp after `third`, so `third` is now the
         // least-recently-used idle actor and must be evicted when `t4` is touched.
         let _ = hub.flush_draft_now("t4").await.expect("touch t4");
         assert_eq!(hub.active_actor_count(), 2);
         {
             let map = lock(&hub.actors);
             assert!(
-                !map.contains_key("t3"),
-                "oldest idle t3 must be evicted first"
+                !map.contains_key("third"),
+                "oldest idle third must be evicted first"
             );
             assert!(
                 map.contains_key("t1"),
-                "recently settled t1 must stay after t3 is evicted"
+                "recently settled t1 must stay after third is evicted"
             );
             assert!(map.contains_key("t4"), "newly touched t4 must stay");
         }

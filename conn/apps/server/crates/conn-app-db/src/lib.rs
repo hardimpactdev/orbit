@@ -159,6 +159,26 @@ impl fmt::Debug for AppHandle {
     }
 }
 
+/// Puts back the empty columns and the table that `2026_12_21_000012_drop_t3_auth` drops, as its
+/// statements name them, and forgets that it ran, so the next boot runs it again. Answers the
+/// column that marks the sessions it deletes.
+#[cfg(any(test, feature = "test-util"))]
+pub fn undo_auth_drop(db: &rusqlite::Connection) -> rusqlite::Result<String> {
+    let source = include_str!("../database/migrations/2026_12_21_000012_drop_t3_auth.rs");
+    let mut marked = String::new();
+    for sql in source.split('"') {
+        if let Some((table, column)) = sql.split_once(" DROP COLUMN ") {
+            db.execute_batch(&format!("{table} ADD COLUMN {column} BOOLEAN DEFAULT 0"))?;
+        } else if let Some(table) = sql.strip_prefix("DROP TABLE ") {
+            db.execute_batch(&format!("CREATE TABLE {table} (id TEXT PRIMARY KEY)"))?;
+        } else if let Some(rule) = sql.strip_prefix("DELETE FROM auth_sessions WHERE ") {
+            marked = rule.trim_end_matches(" = 1").to_owned();
+        }
+    }
+    db.execute_batch("DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth'")?;
+    Ok(marked)
+}
+
 #[cfg(any(test, feature = "test-util"))]
 fn paused_test_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
@@ -1364,16 +1384,14 @@ mod tests {
         app.shutdown().await;
         {
             let db = rusqlite::Connection::open(&path).unwrap();
-            db.execute_batch(
-                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
-                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
-                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
-                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);
-                 INSERT INTO auth_sessions
-                    (session_id, token_hash, subject, scopes_json, issued_at_ms, expires_at_ms, t3_signed)
+            let column = undo_auth_drop(&db).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO auth_sessions
+                    (session_id, token_hash, subject, scopes_json, issued_at_ms, expires_at_ms, {column})
                  VALUES ('native', 'hash', 'owner', '[]', 1, 200, 0),
                         ('old', 'legacy', 'owner', '[]', 1, 200, 1);"
-            ).unwrap();
+            ))
+            .unwrap();
         }
         let app = AppHandle::boot_with_options(&dir.0, None, None)
             .await
@@ -1389,8 +1407,15 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(hash, "hash");
-        assert!(db.prepare("SELECT t3_signed FROM auth_sessions").is_err());
-        assert!(db.prepare("SELECT * FROM auth_spent_t3_pairings").is_err());
+        let left: i64 = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'auth_spent%')
+                   + (SELECT COUNT(*) FROM pragma_table_info('auth_sessions') WHERE name LIKE '%signed')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "the table and the column are gone");
         app.shutdown().await;
     }
 

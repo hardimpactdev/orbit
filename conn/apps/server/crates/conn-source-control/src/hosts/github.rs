@@ -6,7 +6,7 @@
 //! in `GH_TOKEN`/`GITHUB_TOKEN`, because `gh auth status` may not know those.
 //!
 //! Not built: the GitHub App sign-in. This server behaves as an upstream server without
-//! `T3CODE_GITHUB_APP_CLIENT_ID`: no `appSignIn` offer, and a saved sign-in is not used.
+//! a GitHub App: no `appSignIn` offer, and a saved sign-in is not used.
 
 use conn_contract::{
     ServerProviderAuthStatus, SourceControlDiscoveryStatus, SourceControlProviderAuth,
@@ -1341,7 +1341,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stars_only_a_valid_repository() {
         let server = fake::serve(|r| {
-            if r.path == "/user/starred/pingdotgg/t3code" {
+            if r.path == "/user/starred/pingdotgg/example" {
                 (204, String::new())
             } else {
                 (404, r#"{"message":"Not Found"}"#.into())
@@ -1357,7 +1357,7 @@ mod tests {
         let c = ctx(&stubs, &s, &env, &endpoints, &child_env);
         for star in [false, true] {
             assert!(
-                starred(c, "github.com", "pingdotgg/t3code", star).await,
+                starred(c, "github.com", "pingdotgg/example", star).await,
                 "{star}"
             );
             assert!(
@@ -1365,7 +1365,7 @@ mod tests {
                 "{star}"
             );
             assert!(
-                !starred(c, "github.com", "pingdotgg/t3code/../../user", star).await,
+                !starred(c, "github.com", "pingdotgg/example/../../user", star).await,
                 "{star}"
             );
             assert!(!starred(c, "github.com", "../repos", star).await, "{star}");
@@ -1378,9 +1378,9 @@ mod tests {
         assert_eq!(
             seen,
             [
-                "GET /user/starred/pingdotgg/t3code",
+                "GET /user/starred/pingdotgg/example",
                 "GET /user/starred/pingdotgg/uploadthing",
-                "PUT /user/starred/pingdotgg/t3code",
+                "PUT /user/starred/pingdotgg/example",
                 "PUT /user/starred/pingdotgg/uploadthing",
             ],
             "Upstream's requests"

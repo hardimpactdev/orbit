@@ -5,7 +5,7 @@
 //! - an agent token `McpService::issue_thread_credential` issued for a thread;
 //! - an MCP OAuth client session (`crate::oauth`) of an outside agent, at the access it was
 //!   approved with, narrowed by `Conn-Mode-Limit`. A stored peer link's session is refused;
-//! - an environment bearer session (the desktop, `t3 auth session issue`, a session the Orbit
+//! - an environment bearer session (the desktop, `conn-server auth session issue`, a session the Orbit
 //!   Hub holds) with `orchestration:read`. With `orchestration:operate` it may start
 //!   threads in any runtime mode, as it already may over `/ws`; without, it is read-only. A
 //!   session an ordinary pairing code granted is refused (`auth::may_enter`). The upstream server
