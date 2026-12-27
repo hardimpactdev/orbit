@@ -2164,7 +2164,12 @@ impl<E: Env> Mapper<E> {
         turn.latest_failure = Some((
             message,
             code.clone(),
-            failure_json(class, &shown, code.as_deref(), None),
+            failure_json(
+                class,
+                &shown,
+                code.as_deref(),
+                retryable(&error["codexErrorInfo"]),
+            ),
         ));
     }
 
@@ -2400,7 +2405,12 @@ impl<E: Env> Mapper<E> {
                 {
                     failure.clone()
                 }
-                _ => failure_json(class, failure_message.unwrap_or(""), code.as_deref(), None),
+                _ => failure_json(
+                    class,
+                    failure_message.unwrap_or(""),
+                    code.as_deref(),
+                    failure_info.as_ref().and_then(retryable),
+                ),
             }
         });
         if let Some(failure) = &mut failure
@@ -3921,6 +3931,25 @@ fn usage_limit(code: Option<&str>, info: &Value) -> bool {
         || info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429
 }
 
+/// Whether the same request may pass soon, as Codex's own error info says: a rate limit apart from a spent usage window,
+/// or the HTTP status of a connection error, where `null` is a lost connection. `None` without such evidence.
+fn retryable(info: &Value) -> Option<bool> {
+    if info == "rateLimitExceeded" {
+        return Some(true);
+    }
+    let (code, detail) = info.as_object()?.iter().next()?;
+    match &detail["httpStatusCode"] {
+        Value::Null => matches!(
+            code.as_str(),
+            "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+        )
+        .then_some(true),
+        status => Some(matches!(status.as_u64(), Some(429 | 500..=599))),
+    }
+}
+
 /// `makeProviderFailure`: message and code with secrets removed and the length capped.
 fn failure_json(class: &str, message: &str, code: Option<&str>, retryable: Option<bool>) -> Value {
     let structured: Option<Value> = serde_json::from_str(message).ok();
@@ -4147,5 +4176,36 @@ mod managed_requirements_tests {
             codex_managed_requirements_rejection("unrelated internal codex error with secret=xyz"),
             None
         );
+    }
+}
+
+/// `turn_failure_roundtrip`, Codex's half: the error info decides whether another try may pass, never the message.
+#[cfg(test)]
+#[test]
+fn turn_failure_roundtrip_keeps_codexs_evidence_for_another_try() {
+    let status = |code: &str, status: Value| json!({code: {"httpStatusCode": status}});
+    for (info, want) in [
+        (json!("rateLimitExceeded"), Some(true)),
+        (json!("usageLimitExceeded"), None),
+        (json!("contextWindowExceeded"), None),
+        (
+            status("responseStreamDisconnected", Value::Null),
+            Some(true),
+        ),
+        (status("httpConnectionFailed", json!(503)), Some(true)),
+        (status("httpConnectionFailed", json!(401)), Some(false)),
+        (
+            status("responseTooManyFailedAttempts", json!(429)),
+            Some(true),
+        ),
+        (
+            status("responseTooManyFailedAttempts", json!(500)),
+            Some(true),
+        ),
+        (status("responseTooManyFailedAttempts", Value::Null), None),
+        (json!("other"), None),
+        (Value::Null, None),
+    ] {
+        assert_eq!(retryable(&info), want, "{info}");
     }
 }

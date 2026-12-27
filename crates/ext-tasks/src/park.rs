@@ -246,10 +246,11 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
         return Ok(None);
     };
     // A running wake, also one only `task:wake` asked for, keeps the task instance awake until it ends.
-    // A pending automatic stall retry also keeps the task instance awake so we don't freeze and thaw it.
+    // A pending automatic retry of a stalled or failed turn also keeps it awake, so we don't freeze and thaw it.
     if store::wake_requested(task).await?
         || crate::wake::running(host, task).await?.is_some()
         || crate::retries::pending_stalled_turn(task).await?
+        || crate::retries::failed_turn_waits(task).await?
     {
         return Ok(None);
     }

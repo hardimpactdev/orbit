@@ -83,6 +83,41 @@ impl StoreRead<'_> {
         entities(self.conn, thread_id, kind)
     }
 
+    /// [`crate::turn_failure::run_state`] of exactly run `run_id`; `None` when the thread or the run
+    /// does not exist or was deleted.
+    pub(crate) fn thread_run(&self, thread_id: &str, run_id: &str) -> StoreResult<Option<Value>> {
+        if !self.thread_exists(thread_id)? {
+            return Ok(None);
+        }
+        let read = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> StoreResult<Option<Value>> {
+            self.conn
+                .prepare_cached(sql)
+                .map_err(err)?
+                .query_row(args, |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(err)?
+                .map(parse)
+                .transpose()
+        };
+        let Some(run) = read(
+            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'runs' AND id = ?2",
+            params![thread_id, run_id],
+        )?
+        else {
+            return Ok(None);
+        };
+        let failure = read(
+            crate::shell::ROOT_FAILURE_SQL,
+            params![thread_id, run_id, run["rootNodeId"].as_str()],
+        )?
+        .map(|item| item["failure"].clone());
+        Ok(Some(crate::turn_failure::run_state(
+            thread_id,
+            &run,
+            failure.as_ref(),
+        )))
+    }
+
     pub(crate) fn thread_ever_deleted(&self, thread_id: &str) -> StoreResult<bool> {
         self.conn
             .prepare_cached(

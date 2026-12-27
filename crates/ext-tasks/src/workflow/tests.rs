@@ -251,10 +251,11 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         run_id: "run-1".into(),
         error_class: Some("provider".into()),
         error_code: None,
+        error_reason: None,
     };
     assert!(matches!(
         failed.observe(&failure, ObserveMode::Automated, &[], &[]),
-        Transition::Failed(message) if message == "The agent turn failed in Conn (provider)."
+        Transition::Failed(message, Some(_)) if message == "The agent turn failed in Conn (provider)."
     ));
     assert!(matches!(
         failed.observe(&failure, ObserveMode::Automated, &[], &[]),
@@ -413,7 +414,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     implementer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]);
     assert!(matches!(
         implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
-        Transition::Failed(message) if message.ends_with("unknown tool")
+        Transition::Failed(message, None) if message.ends_with("unknown tool")
     ));
     assert!(matches!(
         implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
@@ -441,7 +442,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     ));
     assert!(matches!(
         nudged.observe(&refusal("wake-2"), ObserveMode::Automated, &[], &[]),
-        Transition::Failed(_)
+        Transition::Failed(..)
     ));
 }
 
@@ -716,6 +717,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
             run_id: "review-1".into(),
             error_class: Some("provider_error".into()),
             error_code: None,
+            error_reason: None,
         },
     };
     let turn = prepare(group.id, &failed, SettleReceipts::Read(&[]))
@@ -1035,6 +1037,7 @@ async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Applicati
         run_id: "delivery-1".into(),
         error_class: Some("provider_error".into()),
         error_code: None,
+        error_reason: None,
     };
     assert!(apply(group.id, &observation(&thread, "failed-delivery-1", failed)).await);
     assert!(
@@ -2340,7 +2343,7 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
             sibling,
             AgentState::Failed,
             AttentionReason::TurnFailed,
-            &conn_failure(None, Some("overloaded")),
+            &conn_failure(&TurnFailure::from_conn(None, None, Some("overloaded"))),
         )
         .await
     })

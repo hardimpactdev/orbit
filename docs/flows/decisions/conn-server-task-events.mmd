@@ -33,7 +33,7 @@ sequenceDiagram
   Conn-->>Agent: Emit attention event<br/>turn_finished · turn_failed · input · approval · cleared
   %%> Events relayed:
   %%> - `turn_finished`: the turn's run ended; the agent may still be at work (a background build, a subagent), so no receipt is read yet
-  %%> - `turn_failed`: turn ended in failure
+  %%> - `turn_failed`: turn ended in failure, with Conn's typed reason, error class and code. An older Conn Server sends no reason, which reads as `unknown`
   %%> - `input`: agent asked a question
   %%> - `approval`: agent requested approval
   %%> - `cleared`: pending question or approval resolved in Conn
@@ -73,7 +73,11 @@ sequenceDiagram
     %%> Result:
     %%> - sends one nudge in the same thread asking the agent to write a valid receipt
     %%> - if the nudge's work settles still without a valid receipt, marks the task `needs_attention` to flag the operator
-  else turn_failed, input, or approval
+  else turn_failed for a passing reason
+    GW->>Agent: Ask about that exact run<br/>status · reason · newest run · settled work
+    %%> Result:
+    %%> - a confirmed failure is retried in the same thread at most three times in a row, without a flag; anything Conn does not confirm starts nothing (see `task/lifecycle`)
+  else any other turn_failed, input, or approval
     Note over GW: Flag the operator<br/>needs_attention + reason
     %%> Result:
     %%> - marks the task `needs_attention` with the structured reason (`turn_failed`, `agent_question`, or `approval`), shown in `task:list` and `task:show` and pushed by Conn

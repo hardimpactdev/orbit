@@ -68,7 +68,8 @@ The Gateway consumes the NATS observations and drives the task through determini
 | Work settled + valid `approved` review receipt | Store receipt in `task_handoffs` and run `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode. |
 | Work settled without a valid receipt | Send one nudge in the same thread; if the nudge's work settles still without a valid receipt, mark `needs_attention` to flag the operator. |
 | Conn refused the settle wait | Mark `needs_attention` (reason: turn failed, with Conn's refusal text) to flag the operator. |
-| `turn_failed` | Mark `needs_attention` (reason: turn failed) to flag the operator. |
+| `turn_failed` for a passing reason that Conn confirms for that exact run | Continue the same thread, at most three times in a row, then mark `needs_attention`. See [Tasks](/concepts/tasks#when-an-agent-run-fails). |
+| Any other `turn_failed` | Mark `needs_attention` (reason: turn failed) to flag the operator. |
 | `input` | Mark `needs_attention` (reason: agent question) to flag the operator. |
 | `approval` | Mark `needs_attention` (reason: approval) to flag the operator. |
 | `cleared` | Clear `needs_attention` and continue driving. |

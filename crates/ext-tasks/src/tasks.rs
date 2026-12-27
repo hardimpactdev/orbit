@@ -83,6 +83,18 @@ pub(crate) fn board_status(row: &Row) -> Result<Option<TaskStatus>, Refusal> {
     }
 }
 
+/// Why the task needs attention, with the failed Conn run behind a `turn_failed` flag.
+fn attention_view(task: &Row, data: &Summary) -> Option<Value> {
+    task.attention.as_ref().map(|attention| {
+        json!({
+            "reason": attention.reason,
+            "message": attention.message,
+            "since": attention.since,
+            "failure": data.failure,
+        })
+    })
+}
+
 pub(crate) fn time(t: Option<DateTime<Utc>>) -> Value {
     json!(t)
 }
@@ -348,11 +360,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
         "deploy_release_id": r.deploy.release_id,
         "deploy_outcome": r.deploy.outcome,
         "needs_attention": r.attention.is_some(),
-        "attention": r.attention.as_ref().map(|a| json!({
-            "reason": a.reason,
-            "message": a.message,
-            "since": a.since,
-        })),
+        "attention": attention_view(r, data),
         "problem": problem::of(r, data, page.now),
         "deliverables": r.deliverables,
         "blocked_by": dependencies::view(&details.blocked_by),
@@ -687,9 +695,7 @@ fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal
         "deploy_release_id": r.deploy.release_id,
         "deploy_outcome": r.deploy.outcome,
         "needs_attention": r.attention.is_some(),
-        "attention": r.attention.as_ref().map(|a| json!({
-            "reason": a.reason, "message": a.message, "since": a.since,
-        })),
+        "attention": attention_view(r, data),
         "problem": problem::of(r, data, page.now),
         "subtask_counts": data.counts,
         "todo_readiness": readiness,

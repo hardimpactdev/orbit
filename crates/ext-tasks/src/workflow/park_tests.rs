@@ -1151,6 +1151,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
                 run_id: run_id.clone(),
                 error_class: Some("provider".into()),
                 error_code: None,
+                error_reason: None,
             },
         ),
     )

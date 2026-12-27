@@ -60,7 +60,7 @@ Fields on every thread event:
 
 | Field | Meaning |
 | --- | --- |
-| `version` | `1`. A change to an event's shape raises it. |
+| `version` | `1`. A change to an event's shape raises it. An optional field a reader may miss does not. |
 | `eventId` | Stable ID, as above. |
 | `type` | See below. |
 | `threadId`, `projectId` | The thread and its project. |
@@ -74,7 +74,7 @@ Fields on every thread event:
 | `waiting_for_input` | `kind` (`approval` or `input`), `requestId`, `runId` | The run waits on an approval, a question or a secret. `runId` is always set: a request that opens before its run is known is announced once the run is. |
 | `input_resolved` | `requestId` | That request was answered or dropped. |
 | `turn_finished` | `runId` | The run completed with nothing pending. A run whose completion a Monitor holds back is not finished yet. |
-| `turn_failed` | `runId`, `errorClass`, `errorCode` | The run failed. No error message is sent. |
+| `turn_failed` | `runId`, `errorClass`, `errorCode`, `errorReason` | The run failed. No error message is sent. `errorReason` is [why](#failure-reasons); a server from before it sends none. |
 | `turn_interrupted` | `runId` | A run that had started was interrupted or cancelled. |
 | `synchronized` | (only `version`, `eventId`, `type`, `occurredAt`) | The initial state is complete. |
 
@@ -82,6 +82,31 @@ Fields on every thread event:
 (`conn_engine::shell_need`), the same moments that raise an iOS push; snooze and "opened"
 do not apply. The stream reads the shell stream (`orchestration.subscribeShell`), so it adds
 no state to the engine. Each connection holds one small entry per followed thread.
+
+### Failure reasons
+
+`errorReason` is one word of the shared `TurnFailureReason` (`contracts/hub-shared-operations`).
+`conn_engine`'s `turn_failure.rs` decides it from the failure's `class`, `code`, `retryable` and
+`resetAt`, never from its message.
+
+| `errorReason` | Evidence |
+| --- | --- |
+| `rate_limited` | A 429 whose provider named no spent window and no reset. |
+| `server_error` | A 5xx or overload code. |
+| `transport_lost` | A connection error without an HTTP answer. |
+| `quota_exhausted` | Any other `usage_limit`. |
+| `process_exited`, `context_exhausted`, `auth_failed`, `fatal` | The provider's own code for that cause. |
+| `unknown` | Anything else, `retryable: false` beside a passing cause, and codes read from printed text. |
+
+## 2. One run: `GET /api/orbit/threads/{threadId}/runs/{runId}`
+
+```json
+{"threadId": "t1", "runId": "run:t1:4", "status": "failed", "completedAt": "…",
+ "errorClass": "provider_error", "errorCode": "api_error_529", "errorReason": "server_error"}
+```
+
+The stored state of exactly that run, also once later runs followed it. The error fields are there
+only when it failed. `404` with `"reason": "run_not_found"` for an unknown or deleted thread or run.
 
 ## 2a. Usage: `GET /api/orbit/threads/{threadId}/usage`
 

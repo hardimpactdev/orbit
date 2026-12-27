@@ -1526,3 +1526,209 @@ async fn tasks_insights_splits_pr_review_ready_and_queue_intervals(app: Applicat
     // Only the queued task recorded pr_enqueued_at (direct merge and historical excluded): 40_000.
     assert_eq!(current["pr_queue_wait_ms"], 40_000);
 }
+
+/// Flags `task` `turn_failed` at `at` with `message`, as the workflow does; the same reason again only changes the message.
+async fn flag_turn_failed(task: i64, message: &str, at: DateTime<Utc>) {
+    db::sql(
+        "UPDATE tasks SET attention_reason = 'turn_failed', attention_message = ?2,
+             attention_since = coalesce(attention_since, ?3), updated_at = ?3 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(message)
+    .bind(db::ts(at))
+    .statement()
+    .await
+    .unwrap();
+}
+
+async fn clear_attention(task: i64, at: DateTime<Utc>) {
+    db::sql(
+        "UPDATE tasks SET attention_reason = NULL, attention_message = NULL, attention_since = NULL, updated_at = ?2
+         WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(db::ts(at))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// Records failed run `run` of `task`; a `stopped` one belongs to the task's open flag.
+async fn failed_run(
+    task: i64,
+    run: &str,
+    reason: &str,
+    retries: i64,
+    outcome: &str,
+    at: DateTime<Utc>,
+) {
+    db::sql(
+        "INSERT INTO task_turn_failures
+             (task_id, agent_id, run_id, reason, error_class, error_code, retries, outcome, failed_at, attention_event_id)
+         VALUES (?1, 1, ?2, ?3, 'provider_error', 'api_error_529', ?4, ?5, ?6,
+                 CASE WHEN ?5 = 'stopped' THEN (SELECT id FROM task_attention_events
+                                                WHERE task_id = ?1 AND cleared_at IS NULL) END)
+         ON CONFLICT (task_id, run_id) DO NOTHING",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(run)
+    .bind(reason)
+    .bind(retries)
+    .bind(outcome)
+    .bind(db::ts(at))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// The typed reasons split the `turn_failed` count and leave every existing number as it was. Runs Orbit retried are
+/// history, never an attention cause.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn turn_failure_insights_preserve_totals(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let now = Utc::now().trunc_subsecs(0);
+    let at = |minutes: i64| now - TimeDelta::minutes(minutes);
+    let running =
+        async |project| task(project, None, "running", Some(at(50)), None, None, None).await;
+
+    // A flag from before failures were typed, still open.
+    let legacy = running(alpha).await;
+    flag_turn_failed(
+        legacy,
+        "The agent turn failed in Conn (provider_error).",
+        at(20),
+    )
+    .await;
+    // A spent streak: three retried runs, then the stop. The same event delivered again adds nothing, and a later message
+    // on the same flag does not change the reason.
+    let spent = running(alpha).await;
+    for (retries, run) in ["run-1", "run-2", "run-3"].into_iter().enumerate() {
+        failed_run(
+            spent,
+            run,
+            "server_error",
+            i64::try_from(retries).unwrap(),
+            "retried",
+            at(18),
+        )
+        .await;
+    }
+    flag_turn_failed(spent, "Orbit's automatic retries are exhausted.", at(15)).await;
+    for _ in 0..2 {
+        failed_run(spent, "run-4", "rate_limited", 3, "stopped", at(15)).await;
+    }
+    flag_turn_failed(spent, "Conn did not acknowledge the agent prompt.", at(14)).await;
+    // A cleared one of the other Project, and one run that recovered without a flag.
+    let cleared = running(beta).await;
+    flag_turn_failed(cleared, "failed", at(12)).await;
+    failed_run(cleared, "run-5", "auth_failed", 0, "stopped", at(12)).await;
+    clear_attention(cleared, at(11)).await;
+    failed_run(cleared, "run-6", "transport_lost", 0, "retried", at(10)).await;
+    db::sql("UPDATE task_turn_failures SET recovered_at = ?1 WHERE run_id = 'run-6'")
+        .unwrap()
+        .bind(db::ts(at(9)))
+        .statement()
+        .await
+        .unwrap();
+    // Outside the period, and a reason of a later version.
+    failed_run(
+        cleared,
+        "run-old",
+        "server_error",
+        0,
+        "retried",
+        now - TimeDelta::days(9),
+    )
+    .await;
+    failed_run(legacy, "run-new", "a_later_reason", 0, "retried", at(8)).await;
+
+    let data = report(&s, "period=3h").await;
+    assert_eq!(
+        data["attention_causes"],
+        json!({"active": {"turn_failed": 2}, "cleared": {"turn_failed": 1}, "total": {"turn_failed": 3}})
+    );
+    let failures = &data["turn_failures"];
+    assert_eq!(failures["active"], json!({"rate_limited": 1, "unknown": 1}));
+    assert_eq!(failures["cleared"], json!({"auth_failed": 1}));
+    assert_eq!(
+        failures["total"],
+        json!({"auth_failed": 1, "rate_limited": 1, "unknown": 1})
+    );
+    for side in ["active", "cleared", "total"] {
+        let sum: u64 = failures[side]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|count| count.as_u64().unwrap())
+            .sum();
+        assert_eq!(data["attention_causes"][side]["turn_failed"], sum, "{side}");
+    }
+    assert_eq!(
+        failures["retried"],
+        json!({"server_error": 3, "transport_lost": 1, "unknown": 1})
+    );
+    assert_eq!(failures["recovered"], json!({"transport_lost": 1}));
+    let runs = failures["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 7);
+    assert_eq!(
+        runs[1],
+        json!({
+            "task_id": cleared, "project_id": beta, "run_id": "run-6", "reason": "transport_lost",
+            "error_class": "provider_error", "error_code": "api_error_529", "retries": 0, "outcome": "retried",
+            "failed_at": at(10).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "recovered_at": at(9).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        })
+    );
+    assert_eq!(data["open"]["stuck_by_reason"], json!({"turn_failed": 2}));
+    assert_eq!(
+        data["projects"][0]["failure_causes"],
+        json!({"turn_failed": 2})
+    );
+
+    // The Project filter covers every part, and a period without failures is empty.
+    let beta_only = report(&s, &format!("period=3h&project_id={beta}")).await;
+    assert_eq!(
+        beta_only["turn_failures"]["total"],
+        json!({"auth_failed": 1})
+    );
+    assert_eq!(
+        beta_only["turn_failures"]["retried"],
+        json!({"transport_lost": 1})
+    );
+    assert_eq!(
+        beta_only["turn_failures"]["runs"].as_array().unwrap().len(),
+        2
+    );
+    let gamma = project(&s, "gamma").await;
+    let none = report(&s, &format!("period=3h&project_id={gamma}")).await;
+    assert_eq!(
+        none["turn_failures"],
+        json!({"active": {}, "cleared": {}, "total": {}, "retried": {}, "recovered": {}, "runs": []})
+    );
+    let month = report(&s, "period=30d").await;
+    assert_eq!(month["turn_failures"]["retried"]["server_error"], 4);
+
+    // The task names the failed run behind its flag, and nothing for a flag no typed run raised.
+    let show = async |task: i64| {
+        let (status, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"]["attention"].clone()
+    };
+    let shown = show(spent).await;
+    assert_eq!(shown["reason"], "turn_failed");
+    assert_eq!(
+        shown["message"],
+        "Conn did not acknowledge the agent prompt."
+    );
+    assert_eq!(shown["failure"]["run_id"], "run-4");
+    assert_eq!(shown["failure"]["reason"], "rate_limited");
+    assert_eq!(shown["failure"]["retries"], 3);
+    assert_eq!(show(legacy).await["failure"], Value::Null);
+    assert_eq!(show(cleared).await, Value::Null);
+}

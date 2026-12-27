@@ -326,8 +326,27 @@ pub(crate) fn result_failure(
             .clone()
             .unwrap_or_else(|| "sdk_result_error".into()),
     };
-    let retryable = matches!(msg.api_error_status, Some(429 | 529)).then_some(true);
+    // A 429 that names a spent usage window does not pass soon; any other one may.
+    let retryable = match msg.api_error_status {
+        Some(429) if usage_limited => Some(false),
+        Some(429 | 529) => Some(true),
+        _ => None,
+    };
     Some(failure(class, &message, Some(&code), retryable))
+}
+
+/// Whether an API error without an HTTP status followed retries that got no HTTP answer either: the SDK
+/// reports `error_status: null` only for a connection error.
+pub(crate) fn connection_lost(msg: &ResultMsg, retry: Option<&RetryState>) -> bool {
+    msg.api_error_status.is_none()
+        && msg.terminal_reason.as_deref() == Some("api_error")
+        && retry.is_some_and(|state| {
+            state.failure["class"] == "transport_error"
+                && matches!(
+                    state.failure["code"].as_str(),
+                    Some("unknown" | "server_error")
+                )
+        })
 }
 
 /// `makeProviderFailure`.
@@ -385,6 +404,49 @@ fn redact(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `turn_failure_roundtrip`, Claude's half: a spent usage window is told from a passing 429, and a lost connection
+    /// from an API error, by the SDK's structured fields.
+    #[test]
+    fn turn_failure_roundtrip_keeps_claudes_evidence_for_another_try() {
+        let result = |status: Value| -> ResultMsg {
+            serde_json::from_value(json!({"type": "result", "subtype": "success", "is_error": true,
+                "terminal_reason": "api_error", "api_error_status": status, "result": "API Error: retry"}))
+            .unwrap()
+        };
+        let limited = result(json!(429));
+        for (usage_limited, retryable) in [(true, false), (false, true)] {
+            let failure = result_failure(&limited, None, usage_limited).unwrap();
+            assert_eq!(failure["class"], "usage_limit");
+            assert_eq!(failure["code"], "api_error_429");
+            assert_eq!(failure["retryable"], retryable);
+        }
+
+        let retry = |error: &str, status: Value| {
+            let msg: SystemMsg =
+                serde_json::from_value(json!({"type": "system", "subtype": "api_retry",
+                "error": error, "error_status": status}))
+                .unwrap();
+            RetryState {
+                retry: json!({}),
+                failure: api_retry_failure(&msg),
+                started_at: String::new(),
+                ordinal: 1,
+            }
+        };
+        let lost = result(Value::Null);
+        assert!(connection_lost(&lost, Some(&retry("unknown", Value::Null))));
+        assert!(!connection_lost(&lost, None));
+        assert!(!connection_lost(&lost, Some(&retry("unknown", json!(500)))));
+        assert!(!connection_lost(
+            &lost,
+            Some(&retry("authentication_failed", Value::Null))
+        ));
+        assert!(!connection_lost(
+            &result(json!(500)),
+            Some(&retry("unknown", Value::Null))
+        ));
+    }
 
     #[test]
     fn task_tools_build_a_list() {

@@ -80,6 +80,50 @@ Orbit groups each deploy outcome by the task's merge time. A later verification 
 
 `open` describes the top-level tasks that have not ended and are out of the backlog at the time of the read, whatever the period: their count by status, those that are stuck by reason (a task that needs attention under its attention reason; otherwise one waiting for review on a pull request that is a draft or not ready under `pr_not_ready`; otherwise one whose merge queue refusal has stood for an hour with nothing else changing on the task, under the refusal's code, such as `tasks.pr_merge.ci_not_green`), the median time since each was ready by status, and `oldest_red_pr`, the open unmerged task pull request whose recorded red check is the oldest. A pull request closed unmerged leaves it, and keeps its red check for a reopen. `attention_causes` counts the `needs_attention` flags raised in the period by reason: `active` are still open, `cleared` were cleared, replaced by another reason or ended with the task.
 
+### Turn failures
+
+`turn_failures` explains the `turn_failed` flags. `attention_causes` keeps its counts.
+
+```json
+{
+  "attention_causes": {
+    "active": { "turn_failed": 1 },
+    "cleared": { "turn_failed": 1 },
+    "total": { "turn_failed": 2 }
+  },
+  "turn_failures": {
+    "active": { "rate_limited": 1 },
+    "cleared": { "unknown": 1 },
+    "total": { "rate_limited": 1, "unknown": 1 },
+    "retried": { "server_error": 3, "transport_lost": 1 },
+    "recovered": { "transport_lost": 1 },
+    "runs": [
+      {
+        "task_id": 51,
+        "project_id": 42,
+        "run_id": "run:thread-1:4",
+        "reason": "rate_limited",
+        "error_class": "usage_limit",
+        "error_code": "api_error_429",
+        "retries": 3,
+        "outcome": "stopped",
+        "failed_at": "2026-12-27T10:15:04Z",
+        "recovered_at": null
+      }
+    ]
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `active`, `cleared`, `total` | The `turn_failed` flags of the period by [reason](/concepts/tasks#when-an-agent-run-fails). Each flag counts once, so the values add up to `turn_failed` in the same map of `attention_causes`. A flag without a typed run is `unknown`: one from before Orbit recorded reasons, a refused dispatch or a stalled turn. |
+| `retried` | Failed runs Orbit retried. They raised no flag, so they are not in the maps above. |
+| `recovered` | Failed runs after which a later turn of the task ended well. |
+| `runs` | The newest 100 failed runs, newest first. `retries` is how many automatic retries the streak had spent. `outcome` is `retried`, `stopped`, or `observed` while Conn has not confirmed the failure. |
+
+Flags count when they were raised, and runs when they failed. Older Hubs omit `turn_failures`.
+
 ## How Orbit builds the report
 
 <div className="flow-at" data-chart="task/insights"></div>

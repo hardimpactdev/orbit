@@ -20,6 +20,9 @@ conn-vcs.workspace = true
 # Pull request link keys as upstream writes them, and a watch's combined wake
 # (`src/pull_requests.rs`). The core only: the engine never depends on a feature crate.
 conn-source-control-core.workspace = true
+# The typed reason of a failed run Orbit reads (`src/turn_failure.rs`): one serde enum, already in the
+# server binary through conn-hub-api.
+orbit-hub-shared-operations.workspace = true
 # In-thread Find searches the text a message's Markdown shows (`src/thread_find.rs`).
 pulldown-cmark.workspace = true
 serde.workspace = true

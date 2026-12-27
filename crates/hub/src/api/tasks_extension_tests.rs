@@ -2863,6 +2863,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     run_id: run,
                     error_class: Some("provider_error".into()),
                     error_code: Some("overloaded".into()),
+                    error_reason: None,
                 });
                 crate::conn_relay::observed(NODE, &failed).await.unwrap();
                 let failed_task = show(&s, task).await;

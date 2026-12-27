@@ -1030,6 +1030,8 @@ pub struct TaskInsights {
     pub projects: ::std::vec::Vec<ProjectTaskInsights>,
     ///End of the period, exclusive.
     pub to: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub turn_failures: ::std::option::Option<TaskInsightsTurnFailures>,
     ///The last 12 whole UTC weeks, each from Monday 00:00 UTC, oldest first and the current one last, whatever the period.
     pub weekly: ::std::vec::Vec<TaskInsightsWeeklyItem>,
 }
@@ -1370,6 +1372,106 @@ pub struct TaskInsightsSummary {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
 }
+///Why agent runs of top-level tasks failed in the period, by typed reason (see `TaskTurnFailure.reason`). It adds to `attention_causes`, whose counts stay as they are. Absent from older Hubs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskInsightsTurnFailures {
+    ///The open `turn_failed` flags by reason. The values add up to `attention_causes.active.turn_failed`.
+    pub active: ::std::collections::HashMap<::std::string::String, i64>,
+    ///The cleared `turn_failed` flags by reason. The values add up to `attention_causes.cleared.turn_failed`.
+    pub cleared: ::std::collections::HashMap<::std::string::String, i64>,
+    ///Failed runs after which a later turn of the task ended well.
+    pub recovered: ::std::collections::HashMap<::std::string::String, i64>,
+    ///Failed runs Orbit retried. No flag was raised for them, so they are no attention cause.
+    pub retried: ::std::collections::HashMap<::std::string::String, i64>,
+    ///The newest failed runs of the period, newest first.
+    pub runs: ::std::vec::Vec<TaskInsightsTurnFailuresRunsItem>,
+    ///Both. The values add up to `attention_causes.total.turn_failed`.
+    pub total: ::std::collections::HashMap<::std::string::String, i64>,
+}
+///`TaskInsightsTurnFailuresRunsItem`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskInsightsTurnFailuresRunsItem {
+    ///Conn's error class, when it is one plain word.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub error_class: ::std::option::Option<::std::string::String>,
+    ///The provider's error code, when it is one plain word or number.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub error_code: ::std::option::Option<::std::string::String>,
+    pub failed_at: ::std::string::String,
+    ///`retried`: Orbit continues the run without a flag. `stopped`: it flagged the task. `observed`: Conn has not confirmed the failure.
+    pub outcome: TaskInsightsTurnFailuresRunsItemOutcome,
+    pub project_id: i64,
+    ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
+    pub reason: ::std::string::String,
+    ///When a later turn of the task ended well. Null for a run that stopped the task.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub recovered_at: ::std::option::Option<::std::string::String>,
+    ///The automatic retries spent on the consecutive failures up to this one.
+    pub retries: i64,
+    ///The Conn run that failed.
+    pub run_id: ::std::string::String,
+    pub task_id: i64,
+}
+///`retried`: Orbit continues the run without a flag. `stopped`: it flagged the task. `observed`: Conn has not confirmed the failure.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum TaskInsightsTurnFailuresRunsItemOutcome {
+    #[serde(rename = "observed")]
+    Observed,
+    #[serde(rename = "retried")]
+    Retried,
+    #[serde(rename = "stopped")]
+    Stopped,
+}
+impl ::std::fmt::Display for TaskInsightsTurnFailuresRunsItemOutcome {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Observed => f.write_str("observed"),
+            Self::Retried => f.write_str("retried"),
+            Self::Stopped => f.write_str("stopped"),
+        }
+    }
+}
+impl ::std::str::FromStr for TaskInsightsTurnFailuresRunsItemOutcome {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "observed" => Ok(Self::Observed),
+            "retried" => Ok(Self::Retried),
+            "stopped" => Ok(Self::Stopped),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for TaskInsightsTurnFailuresRunsItemOutcome {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for TaskInsightsTurnFailuresRunsItemOutcome {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 ///`TaskInsightsWeeklyItem`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsWeeklyItem {
@@ -1587,6 +1689,23 @@ impl<'de> ::serde::Deserialize<'de> for TaskRunnerVmTemplate {
         Self::try_from(<::std::string::String>::deserialize(deserializer)?)
             .map_err(|e| { <D::Error as ::serde::de::Error>::custom(e.to_string()) })
     }
+}
+///`TaskTurnFailure`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskTurnFailure {
+    ///Conn's error class, when it is one plain word.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub error_class: ::std::option::Option<::std::string::String>,
+    ///The provider's error code, when it is one plain word or number.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub error_code: ::std::option::Option<::std::string::String>,
+    pub failed_at: ::std::string::String,
+    ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
+    pub reason: ::std::string::String,
+    ///The automatic retries spent on the consecutive failures up to this one.
+    pub retries: i64,
+    ///The Conn run that failed.
+    pub run_id: ::std::string::String,
 }
 /// Generation of default values for serde.
 pub mod defaults {

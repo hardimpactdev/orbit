@@ -1,6 +1,7 @@
 //! Conn observations from a node and the inventory the node reconciles against.
 
 use chrono::{DateTime, Utc};
+pub use orbit_hub_operations::turn_failure::TurnFailureReason;
 use serde::{Deserialize, Serialize};
 
 /// The running Instance IDs served by the requesting node.
@@ -85,6 +86,10 @@ pub enum Event {
         run_id: String,
         error_class: Option<String>,
         error_code: Option<String>,
+        /// Why, as Conn Server typed it. `None` from an older Conn Server or agent, which means
+        /// [`TurnFailureReason::Unknown`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_reason: Option<TurnFailureReason>,
     },
     Input {
         request_id: String,
@@ -185,6 +190,26 @@ pub struct ThreadActivity {
     /// (`conn_thread_wait` with `untilDelegatedWorkSettled`). `None` when it was not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_settled: Option<bool>,
+    /// The newest run of the thread. Another run than the one asked about superseded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_run_id: Option<String>,
+    /// The state of exactly the run the caller asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunState>,
+}
+
+/// One run's state, from Conn Server's `GET /api/orbit/threads/{threadId}/runs/{runId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunState {
+    pub run_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<TurnFailureReason>,
 }
 
 impl ThreadActivity {

@@ -7,6 +7,10 @@
 //! manual resume verb; `task:complete` for a failed cleanup). The agent of a node that comes back pulls that node's
 //! rows forward ([`tick_for_node`]).
 //!
+//! A failed Conn run ([`RetryKind::TurnFailure`]) differs in two ways. Its row is the count of consecutive failures, so
+//! only a turn that ends well drops it, and nothing flags the task while a retry waits. The run is confirmed against
+//! Conn before its retry is scheduled and again before it goes out (`workflow::failed_turn`).
+//!
 //! Intentional holds and judgment calls never retry: `agent_question`, `approval`, `review_limit`,
 //! `missing_receipt`, `pull_request_merged`, `check_failed`, an expired `node_offline` and a start refused for a reason
 //! no wait fixes (a `4xx` configuration or validation refusal).
@@ -48,6 +52,10 @@ pub(crate) enum RetryKind {
     CheckStart,
     /// A stalled active turn flagged by the watchdog (`turn_failed`), retried once before parking for a person.
     StalledTurn,
+    /// A Conn run that failed for a passing cause, continued in the same conversation. Its row counts the consecutive
+    /// failures, so it stays until a turn ends well: no start, wake, dispatch or other retry drops it. It flags nothing
+    /// while a retry waits, and `turn_failed` once the budget is spent.
+    TurnFailure,
 }
 
 /// How often and how far apart one kind retries.
@@ -64,7 +72,7 @@ const fn secs(s: u64) -> Duration {
 }
 
 impl RetryKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Start,
         Self::Wake,
         Self::Publish,
@@ -73,6 +81,7 @@ impl RetryKind {
         Self::TurnDispatch,
         Self::CheckStart,
         Self::StalledTurn,
+        Self::TurnFailure,
     ];
 
     /// The stored word.
@@ -86,6 +95,7 @@ impl RetryKind {
             Self::TurnDispatch => "turn_dispatch",
             Self::CheckStart => "check_start",
             Self::StalledTurn => "stalled_turn",
+            Self::TurnFailure => "turn_failure",
         }
     }
 
@@ -97,6 +107,8 @@ impl RetryKind {
         const PROBE: &[Duration] = &[secs(60)];
         const TURN: &[Duration] = &[secs(30), secs(120), secs(300)];
         const STALLED: &[Duration] = &[secs(30)];
+        // Four times the last wait, at most 180 seconds.
+        const FAILURE: &[Duration] = &[secs(15), secs(60), secs(180)];
         match self {
             Self::Start => Policy {
                 max_attempts: 5,
@@ -121,6 +133,10 @@ impl RetryKind {
             Self::StalledTurn => Policy {
                 max_attempts: 1,
                 backoffs: STALLED,
+            },
+            Self::TurnFailure => Policy {
+                max_attempts: 3,
+                backoffs: FAILURE,
             },
         }
     }
@@ -240,9 +256,10 @@ pub(crate) async fn start_policy(task: i64) -> HostResult<Option<String>> {
     )
 }
 
-/// Drops every retry of `task`: a manual verb, a step that succeeded or the task's end.
+/// Drops every retry of `task`: a manual verb, a step that succeeded or the task's end. The streak of failed turns stays:
+/// only a turn that ends well ends it.
 pub(crate) async fn clear(task: i64) -> HostResult<()> {
-    store::sql("DELETE FROM task_retries WHERE task_id = ?1")?
+    store::sql("DELETE FROM task_retries WHERE task_id = ?1 AND kind <> 'turn_failure'")?
         .bind(task)
         .statement()
         .await
@@ -274,7 +291,8 @@ async fn delete(task: i64, kind: RetryKind) -> HostResult<()> {
 pub(crate) async fn pending(ids: &str) -> store::Result<Vec<(i64, RetryKind)>> {
     let rows = store::sql(
         "SELECT task_id, kind, attempts, last_error IS NULL FROM task_retries
-         WHERE task_id IN (SELECT value FROM json_each(?1))",
+         WHERE task_id IN (SELECT value FROM json_each(?1))
+           AND (kind <> 'turn_failure' OR scheduled_run IS NOT NULL)",
     )?
     .bind(ids)
     .select()
@@ -300,13 +318,16 @@ pub(crate) struct Retry {
     pub attempts: u32,
     pub last_error: Option<String>,
     pub node: Option<String>,
+    /// The failed run a [`RetryKind::TurnFailure`] retry waits to continue.
+    pub run: Option<String>,
 }
 
 /// The rows due at `now`, oldest due first.
 pub(crate) async fn due(now: DateTime<Utc>) -> HostResult<Vec<Retry>> {
     let rows = store::sql(
-        "SELECT task_id, kind, attempts, last_error, node FROM task_retries
-         WHERE next_at <= ?1 ORDER BY next_at, task_id",
+        "SELECT task_id, kind, attempts, last_error, node, scheduled_run FROM task_retries
+         WHERE next_at <= ?1 AND (kind <> 'turn_failure' OR scheduled_run IS NOT NULL)
+         ORDER BY next_at, task_id",
     )?
     .bind(store::ts(now))
     .select()
@@ -328,6 +349,7 @@ pub(crate) async fn due(now: DateTime<Utc>) -> HostResult<Vec<Retry>> {
                 .unwrap_or(u32::MAX),
             last_error: row.try_get(3).map_err(crate::database_error)?,
             node: row.try_get(4).map_err(crate::database_error)?,
+            run: row.try_get(5).map_err(crate::database_error)?,
         });
     }
     Ok(due)
@@ -346,6 +368,93 @@ pub(crate) async fn pending_stalled_turn(task: i64) -> HostResult<bool> {
         .is_some_and(|retry| retry.attempts < RetryKind::StalledTurn.policy().max_attempts))
 }
 
+/// The automatic retries spent on `task`'s consecutive failed turns.
+pub(crate) async fn failed_turns(task: i64) -> HostResult<u32> {
+    Ok(get(task, RetryKind::TurnFailure)
+        .await?
+        .map_or(0, |streak| streak.attempts))
+}
+
+/// Whether `task`'s consecutive failed turns spent every automatic retry, so nothing but a person starts it again.
+pub(crate) async fn failed_turns_spent(task: i64) -> HostResult<bool> {
+    Ok(failed_turns(task).await? >= RetryKind::TurnFailure.policy().max_attempts)
+}
+
+/// Whether `task` waits to continue a failed run.
+pub(crate) async fn failed_turn_waits(task: i64) -> HostResult<bool> {
+    Ok(get(task, RetryKind::TurnFailure)
+        .await?
+        .is_some_and(|streak| streak.run.is_some()))
+}
+
+/// Schedules, in the caller's transaction, the next retry of `task` after its run `run` failed at `now`, and answers how
+/// many the streak spent before. `None` when the budget is spent: the row stays, and nothing is scheduled.
+pub(crate) async fn schedule_failed_turn(
+    task: i64,
+    run: &str,
+    error: &str,
+    now: DateTime<Utc>,
+) -> HostResult<Option<u32>> {
+    let policy = RetryKind::TurnFailure.policy();
+    let spent = failed_turns(task).await?;
+    let run = (spent < policy.max_attempts).then_some(run);
+    store::sql(
+        "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, scheduled_run)
+         VALUES (?1, 'turn_failure', 0, ?2, ?3, ?4)
+         ON CONFLICT (task_id, kind) DO UPDATE SET next_at = excluded.next_at, last_error = excluded.last_error,
+             scheduled_run = excluded.scheduled_run",
+    )?
+    .bind(task)
+    .bind(store::ts(now + policy.backoff(spent)))
+    .bind(error)
+    .bind(run)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(run.map(|_| spent))
+}
+
+/// Takes back `task`'s scheduled retry of a failed run. The streak keeps its count.
+pub(crate) async fn unschedule_failed_turn(task: i64) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_retries SET scheduled_run = NULL WHERE task_id = ?1 AND kind = 'turn_failure'",
+    )?
+    .bind(task)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Looks at `task`'s waiting row of `kind` again one tick from `now`, in the caller's transaction.
+pub(crate) async fn postpone(task: i64, kind: RetryKind, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql("UPDATE task_retries SET next_at = ?3 WHERE task_id = ?1 AND kind = ?2")?
+        .bind(task)
+        .bind(kind.as_str())
+        .bind(store::ts(
+            now + TimeDelta::from_std(PERIOD).unwrap_or(TimeDelta::MAX),
+        ))
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Has a tick from `at` on probe `task`'s active turn, in the caller's transaction. A probe that already waits keeps its
+/// time and its count.
+pub(crate) async fn probe_at(task: i64, at: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "INSERT INTO task_retries (task_id, kind, attempts, next_at) VALUES (?1, 'probe', 0, ?2)
+         ON CONFLICT (task_id, kind) DO NOTHING",
+    )?
+    .bind(task)
+    .bind(store::ts(at))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
 /// `task`'s retry of `kind` when it is due at `now`.
 async fn due_row(task: i64, kind: RetryKind, now: DateTime<Utc>) -> HostResult<Option<Retry>> {
     read(task, kind, Some(now)).await
@@ -357,7 +466,7 @@ async fn read(
     due_at: Option<DateTime<Utc>>,
 ) -> HostResult<Option<Retry>> {
     store::sql(
-        "SELECT attempts, last_error, node FROM task_retries
+        "SELECT attempts, last_error, node, scheduled_run FROM task_retries
          WHERE task_id = ?1 AND kind = ?2 AND (?3 IS NULL OR next_at <= ?3)",
     )?
     .bind(task)
@@ -373,6 +482,7 @@ async fn read(
             attempts: row.try_get::<i64>(0)?.try_into().unwrap_or(u32::MAX),
             last_error: row.try_get(1)?,
             node: row.try_get(2)?,
+            run: row.try_get(3)?,
         })
     })
     .transpose()
@@ -466,7 +576,14 @@ enum Verdict {
 async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
     let status = tasks::status_of(task)?;
     let reason = task.attention.as_ref().map(|attention| attention.reason);
-    if task.ended_at.is_some() || status.ended() || reason.is_some_and(held) {
+    if task.ended_at.is_some() || status.ended() {
+        return Ok(Verdict::Drop);
+    }
+    // A hold for a person outlasts this retry: it waits, so the hold's end neither loses it nor its streak.
+    if kind == RetryKind::TurnFailure && reason.is_some() {
+        return Ok(Verdict::Wait);
+    }
+    if reason.is_some_and(held) {
         return Ok(Verdict::Drop);
     }
     let retry = match kind {
@@ -502,6 +619,9 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
                 && workflow::dispatch_pending(task.id).await?
         }
         RetryKind::CheckStart => reason.is_none() && workflow::check_start_pending(task.id).await?,
+        RetryKind::TurnFailure => workflow::failed_turn_matches(task.id).await?,
+        // The spent stall of a turn whose failed run waits for its own retry keeps its budget.
+        RetryKind::StalledTurn if failed_turn_waits(task.id).await? => return Ok(Verdict::Wait),
         RetryKind::StalledTurn => match workflow::stalled_turn_state(task.id).await? {
             workflow::StalledTurnState::Ready => reason == Some(AttentionReason::TurnFailed),
             // Keep the spent row while the retried turn wakes, queues, or runs so a second stall
@@ -534,6 +654,10 @@ pub(crate) async fn run(
         return delete(id, retry.kind).await;
     };
     match verdict(&task, retry.kind).await? {
+        // The run this retry waited for is no longer the task's failed turn: only the schedule goes, never the streak.
+        Verdict::Drop if retry.kind == RetryKind::TurnFailure => {
+            return tasks::transaction(unschedule_failed_turn(id)).await;
+        }
         Verdict::Drop => return tasks::transaction(delete(id, retry.kind)).await,
         Verdict::Wait => return Ok(()),
         Verdict::Retry => {}
@@ -544,6 +668,11 @@ pub(crate) async fn run(
         drop(lock);
         workflow::reconcile_active_turn(host, id, now).await?;
         return Ok(());
+    }
+    // The failed run is confirmed again first, without the task lock. The claim commits with the prompt it sends.
+    if retry.kind == RetryKind::TurnFailure {
+        drop(lock);
+        return workflow::retry_failed_turn(host, retry, now).await;
     }
     if retry.attempts >= policy.max_attempts {
         exhausted(&task, retry).await?;
@@ -577,7 +706,7 @@ pub(crate) async fn run(
             drop(lock);
             crate::merged::retry_cleanup(id);
         }
-        RetryKind::Probe => {}
+        RetryKind::Probe | RetryKind::TurnFailure => {}
         // These run under the task lock, as the Hub's start runs them.
         RetryKind::TurnDispatch => {
             workflow::dispatch_with_host(host, id).await?;
@@ -601,11 +730,11 @@ pub(crate) async fn run(
 
 /// Counts one attempt of `retry` and moves its next one out, only while the row is as read and due at `now`. The error is
 /// the attempt's own, so it goes until the attempt fails too. Answers whether this caller claimed it.
-async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
+pub(crate) async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
     let attempts = retry.attempts + 1;
     let claimed = store::sql(
-        "UPDATE task_retries SET attempts = ?3, next_at = ?4, last_error = NULL
-         WHERE task_id = ?1 AND kind = ?2 AND attempts = ?5 AND next_at <= ?6",
+        "UPDATE task_retries SET attempts = ?3, next_at = ?4, last_error = NULL, scheduled_run = NULL
+         WHERE task_id = ?1 AND kind = ?2 AND attempts = ?5 AND next_at <= ?6 AND scheduled_run IS ?7",
     )?
     .bind(retry.task)
     .bind(retry.kind.as_str())
@@ -613,6 +742,7 @@ async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
     .bind(store::ts(now + retry.kind.policy().backoff(attempts)))
     .bind(i64::from(retry.attempts))
     .bind(store::ts(now))
+    .bind(retry.run.as_deref())
     .update()
     .await
     .map_err(crate::database_error)?;
@@ -849,6 +979,12 @@ mod tests {
         assert_eq!(
             RetryKind::StalledTurn.policy().backoff(0),
             TimeDelta::seconds(30)
+        );
+        let failure = RetryKind::TurnFailure.policy();
+        assert_eq!(failure.max_attempts, 3);
+        assert_eq!(
+            [0, 1, 2, 3].map(|spent| failure.backoff(spent).num_seconds()),
+            [15, 60, 180, 180]
         );
         assert!("park".parse::<RetryKind>().is_err());
     }

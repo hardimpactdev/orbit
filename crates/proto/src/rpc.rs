@@ -569,6 +569,9 @@ impl Call for TaskTurn {
 pub struct TaskMetrics {
     pub instance_id: u64,
     pub thread_id: String,
+    /// The run whose own state the activity also answers. An older agent ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Each route can fail independently, for example when a checkpoint is unavailable.
@@ -1622,6 +1625,55 @@ mod tests {
                    "include_children": true})
         );
         assert!(kind::ALL.contains(&TaskHistory::KIND));
+    }
+
+    /// `turn_failure_roundtrip`: an older and a newer peer read each other's failure event and run state. What one leaves
+    /// out or the other does not know is unknown, never a passing cause.
+    #[test]
+    fn turn_failure_roundtrip_between_older_and_newer_peers() {
+        use crate::conn::{Event, Observation, RunState, ThreadActivity, TurnFailureReason};
+
+        let wire = |reason: serde_json::Value| {
+            let mut event = serde_json::json!({
+                "instance_id": 7, "event_id": "t1:turn_failed:r1", "thread_id": "t1", "project_id": "p1",
+                "delegated": false, "occurred_at": "2026-12-27T10:00:00Z", "initial": true,
+                "type": "turn_failed", "run_id": "r1", "error_class": "provider_error", "error_code": null
+            });
+            if !reason.is_null() {
+                event["error_reason"] = reason;
+            }
+            serde_json::from_value::<Observation>(event).unwrap()
+        };
+        let read = |observation: &Observation| match &observation.event {
+            Event::TurnFailed { error_reason, .. } => error_reason.unwrap_or_default(),
+            other => panic!("{other:?}"),
+        };
+        for reason in TurnFailureReason::ALL {
+            let sent = wire(serde_json::json!(reason));
+            assert_eq!(read(&sent), *reason);
+            let stored = serde_json::to_vec(&sent).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Observation>(&stored).unwrap(),
+                sent
+            );
+        }
+        for older_or_newer in [serde_json::Value::Null, serde_json::json!("a_later_reason")] {
+            assert_eq!(read(&wire(older_or_newer)), TurnFailureReason::Unknown);
+        }
+
+        // An older caller names no run, and an older agent answers none.
+        let call: TaskMetrics =
+            serde_json::from_str(r#"{"instance_id":7,"thread_id":"t1"}"#).unwrap();
+        assert_eq!(call.run_id, None);
+        let activity: ThreadActivity =
+            serde_json::from_str(r#"{"status":"failed","workSettled":true}"#).unwrap();
+        assert_eq!((activity.run, activity.latest_run_id), (None, None));
+        let run: RunState = serde_json::from_str(
+            r#"{"threadId":"t1","runId":"r1","status":"failed","completedAt":null,"errorClass":null,
+                "errorCode":null,"errorReason":"transport_lost"}"#,
+        )
+        .unwrap();
+        assert_eq!(run.error_reason, Some(TurnFailureReason::TransportLost));
     }
 
     #[test]

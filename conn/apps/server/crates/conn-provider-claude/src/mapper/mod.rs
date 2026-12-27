@@ -1634,6 +1634,14 @@ impl<E: Env> Mapper<E> {
             let failure = (status == TurnStatus::Failed).then(|| {
                 let mut failure = notices::result_failure(&msg, hint.as_deref(), usage_limited)
                     .unwrap_or_else(|| notices::failure("provider_error", "", None, None));
+                if !usage_limited
+                    && !turn.auth_failed
+                    && notices::connection_lost(&msg, turn.retry.as_ref())
+                {
+                    failure["class"] = json!("transport_error");
+                    failure["code"] = json!("connection_lost");
+                    failure["retryable"] = json!(true);
+                }
                 // Upstream's `ClaudeConversationNotFoundError`, not the CLI's text.
                 if msg.conversation_not_found() {
                     failure["message"] = json!(crate::protocol::CONVERSATION_NOT_FOUND_DETAIL);

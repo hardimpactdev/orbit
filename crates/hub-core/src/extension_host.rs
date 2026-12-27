@@ -258,11 +258,16 @@ async fn extension_job(
 /// - Both HTTP 404 without activity -> `Failed` (thread no longer exists on Conn Server).
 /// - No valid reading otherwise -> `Unknown` (never fail a healthy
 ///   turn on transient 500/502/503 or transport errors).
-/// - At least one valid metric matching `thread_id` -> `Active`.
+/// - At least one valid metric matching `thread_id` -> `Active`, with the state of run `run_id` only when the
+///   agent answered about exactly that run.
 fn classify_metrics_reply(
     thread_id: &str,
-    reply: orbit_proto::rpc::TaskMetricsReply,
+    run_id: &str,
+    mut reply: orbit_proto::rpc::TaskMetricsReply,
 ) -> TaskTurnStatus {
+    if let Some(activity) = &mut reply.activity {
+        activity.run = activity.run.take().filter(|run| run.run_id == run_id);
+    }
     let missing_usage = reply
         .usage
         .as_ref()
@@ -1103,7 +1108,7 @@ impl<S: Resources> Host for HubHost<S> {
         instance_id: i64,
         environment_id: &'a str,
         thread_id: &'a str,
-        _run_id: &'a str,
+        run_id: &'a str,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
         Box::pin(async move {
             outside_transaction()?;
@@ -1155,11 +1160,12 @@ impl<S: Resources> Host for HubHost<S> {
                 &orbit_proto::rpc::TaskMetrics {
                     instance_id: uid,
                     thread_id: thread_id.to_owned(),
+                    run_id: Some(run_id.to_owned()),
                 },
             )
             .await
             {
-                Ok(reply) => Ok(classify_metrics_reply(thread_id, reply)),
+                Ok(reply) => Ok(classify_metrics_reply(thread_id, run_id, reply)),
                 Err(_) => Ok(TaskTurnStatus::Unknown),
             }
         })
@@ -1779,6 +1785,7 @@ mod tests {
         assert!(matches!(
             classify_metrics_reply(
                 "t1",
+                "run-1",
                 TaskMetricsReply {
                     usage: Err("conn.request_failed: Conn returned HTTP 404".into()),
                     line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
@@ -1807,6 +1814,7 @@ mod tests {
                 matches!(
                     classify_metrics_reply(
                         "t1",
+                        "run-1",
                         TaskMetricsReply {
                             usage: Err(u_err.into()),
                             line_diff: Err(d_err.into()),
@@ -1823,6 +1831,7 @@ mod tests {
         assert!(matches!(
             classify_metrics_reply(
                 "t1",
+                "run-1",
                 TaskMetricsReply {
                     usage: Ok(sample_usage("t1")),
                     line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
@@ -1839,6 +1848,7 @@ mod tests {
         // Live activity from a newer agent passes through with the metrics.
         let TaskTurnStatus::Active { activity, .. } = classify_metrics_reply(
             "t1",
+            "run-1",
             TaskMetricsReply {
                 usage: Ok(sample_usage("t1")),
                 line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
@@ -1860,6 +1870,7 @@ mod tests {
             assert!(matches!(
                 classify_metrics_reply(
                     "t1",
+                    "run-1",
                     TaskMetricsReply {
                         usage: Err(error.into()),
                         line_diff: Err(error.into()),
@@ -1874,10 +1885,36 @@ mod tests {
             ));
         }
 
+        // `turn_failure_roundtrip`: only the state of the run that was asked about passes through.
+        for (asked, kept) in [("run-1", true), ("run-2", false)] {
+            let TaskTurnStatus::Active { activity, .. } = classify_metrics_reply(
+                "t1",
+                asked,
+                TaskMetricsReply {
+                    usage: Err("HTTP 503".into()),
+                    line_diff: Err("HTTP 503".into()),
+                    activity: Some(orbit_proto::conn::ThreadActivity {
+                        run: Some(orbit_proto::conn::RunState {
+                            run_id: "run-1".into(),
+                            status: "failed".into(),
+                            error_class: None,
+                            error_code: None,
+                            error_reason: Some(orbit_proto::conn::TurnFailureReason::ServerError),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            ) else {
+                panic!("expected Active");
+            };
+            assert_eq!(activity.unwrap().run.is_some(), kept, "{asked}");
+        }
+
         // Mismatched thread_id on both -> Unknown.
         assert!(matches!(
             classify_metrics_reply(
                 "t1",
+                "run-1",
                 TaskMetricsReply {
                     usage: Ok(sample_usage("other")),
                     line_diff: Ok(LineDiff {
