@@ -1,66 +1,57 @@
-//! Records local idle sleeps and wakes a node reports on `<prefix>.agent.<node>.power`. The Hub
-//! follows with its record and also reconciles from the node-state watch if a notice was lost.
+//! Records local idle sleeps and wakes a node reports ([`ask::POWER`]). The Hub
+//! follows with its record and also reconciles from the node's state if a notice was lost.
 //!
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
 
 use orbit_proto::{
     DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerNotice,
-    PowerNoticeReply, subject,
+    PowerNoticeReply, ask,
 };
 
 use crate::{
     AppState,
-    node_requests::{NodeRequest, NodeRequests},
+    asks::{self, Failure},
     operations::{conn, power},
 };
 
-pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let requests = subscribe(&state).await?;
-    serve(state, requests).await
+/// What a node asks or reports here.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Report {
+    Idle(IdleSleepRequest),
+    DefaultIdle(DefaultIdleSleepRequest),
+    Notice(PowerNotice),
 }
 
-/// Subscribes to every node's power notices. The Hub subscribes during boot and serves after Operation recovery.
-pub async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
-    NodeRequests::subscribe(&state.nats, subject::power_all(&state.subject_prefix)).await
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Answer {
+    Idle(IdleSleepReply),
+    Notice(PowerNoticeReply),
 }
 
-/// Answers power notices on `requests` until the subscription ends.
-pub async fn serve(state: AppState, requests: NodeRequests) -> anyhow::Result<()> {
-    // The listener is served after Operation recovery marks interrupted holds revoking.
+/// Answers the nodes from now on. The Hub starts this after Operation recovery, which marks interrupted holds revoking.
+pub fn answer(state: &AppState) {
     let startup = state.clone();
     laravel::task::spawn(async move {
         if let Err(err) = conn::retry_revocations_after_restart(&startup).await {
             tracing::error!(%err, "load pending Conn revocations after restart");
         }
     });
-    receive(&state, requests).await;
-    anyhow::bail!("power notice subscription ended")
-}
-
-async fn receive(
-    state: &AppState,
-    mut requests: NodeRequests<impl futures::Stream<Item = async_nats::Message> + Unpin>,
-) {
-    requests.serve(32, |request| handle(state, request)).await;
-}
-
-async fn handle(state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
-    if let Ok(query) = serde_json::from_slice::<IdleSleepRequest>(&request.payload) {
-        request
-            .reply
-            .json(&idle_eligibility(&request.node, query).await)
-            .await
-    } else if let Ok(query) = serde_json::from_slice::<DefaultIdleSleepRequest>(&request.payload) {
-        request
-            .reply
-            .json(&default_idle_eligibility(&request.node, query).await)
-            .await
-    } else {
-        request
-            .reply
-            .json(&answer(state, &request.node, &request.payload).await)
-            .await
-    }
+    let app = state.clone();
+    state.asks.on(ask::POWER, move |node, payload| {
+        let state = app.clone();
+        async move {
+            let answer = match asks::read(&payload)? {
+                Report::Idle(query) => Answer::Idle(idle_eligibility(&node, query).await),
+                Report::DefaultIdle(query) => {
+                    Answer::Idle(default_idle_eligibility(&node, query).await)
+                }
+                Report::Notice(notice) => Answer::Notice(record(&state, &node, notice).await),
+            };
+            Ok::<_, Failure>(answer)
+        }
+    });
 }
 
 pub async fn idle_eligibility(node: &str, request: IdleSleepRequest) -> IdleSleepReply {
@@ -124,15 +115,8 @@ async fn check_idle_eligibility(
 }
 
 /// The answer to one notice: `ok` once the record follows, or when it never can (an unknown Instance, another node's
-/// Instance). A parse, revoke or database failure answers `ok: false`, so the node sends it again.
-pub async fn answer(state: &AppState, node: &str, payload: &[u8]) -> PowerNoticeReply {
-    let notice = match serde_json::from_slice::<PowerNotice>(payload) {
-        Ok(notice) => notice,
-        Err(err) => {
-            tracing::warn!(%node, %err, "bad power notice");
-            return PowerNoticeReply { ok: false };
-        }
-    };
+/// Instance). A revoke or database failure answers `ok: false`, so the node sends it again.
+pub async fn record(state: &AppState, node: &str, notice: PowerNotice) -> PowerNoticeReply {
     let Ok(id) = i64::try_from(notice.instance_id) else {
         return PowerNoticeReply { ok: true };
     };
@@ -222,46 +206,32 @@ mod tests {
     use super::*;
     use crate::{api::tests::state, db::instances as idb};
 
-    fn notice(id: i64) -> Vec<u8> {
-        serde_json::to_vec(&PowerNotice {
+    fn notice(id: i64, power: PowerState) -> serde_json::Value {
+        serde_json::json!(PowerNotice {
             instance_id: id.unsigned_abs(),
-            power: PowerState::Awake,
+            power,
             observed_at: Utc::now(),
         })
-        .unwrap()
     }
 
-    #[laravel::test(app = crate::testing::testing)]
-    async fn a_power_notice_with_a_foreign_inbox_cannot_wake_the_instance(app: Application) {
-        let state = state(&app).await;
-        let id = crate::db::schedules::tests::instance(idb::tests::project("shop").await).await;
-        idb::set_status(id, idb::status::ACTIVE, Utc::now())
+    /// The Hub's answer to what `node` reports.
+    async fn report(state: &AppState, node: &str, what: &serde_json::Value) -> bool {
+        let subject = orbit_bus_proto::fleet::to_hub(ask::POWER, node);
+        let from = orbit_bus_proto::Principal::Node(node.into());
+        let answer = state
+            .asks
+            .answer(&subject, &from, what.to_string().into())
             .await
             .unwrap();
-        idb::set_power(id, idb::power::ASLEEP, Utc::now())
-            .await
-            .unwrap();
-        let host = idb::get(id).await.unwrap().unwrap().node;
-        let message = crate::node_requests::test_message(
-            subject::power(&state.subject_prefix, &host),
-            Some("_INBOX.other.abc"),
-            notice(id),
-        );
-        let requests = NodeRequests::fixture(
-            &state.nats,
-            subject::power_all(&state.subject_prefix),
-            [message],
-        );
-        receive(&state, requests).await;
-        assert_eq!(
-            idb::get(id).await.unwrap().unwrap().power,
-            idb::power::ASLEEP
-        );
+        serde_json::from_slice::<PowerNoticeReply>(&answer)
+            .unwrap()
+            .ok
     }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn only_the_instances_node_records_its_wake(app: Application) {
         let state = state(&app).await;
+        answer(&state);
         let i = crate::db::schedules::tests::instance(
             crate::db::instances::tests::project("shop").await,
         )
@@ -275,41 +245,27 @@ mod tests {
             .unwrap();
 
         // Another node's word changes nothing, and is never sent again.
-        assert!(answer(&state, "elsewhere", &notice(i)).await.ok);
+        assert!(report(&state, "elsewhere", &notice(i, PowerState::Awake)).await);
         assert_eq!(
             idb::get(i).await.unwrap().unwrap().power,
             idb::power::ASLEEP
         );
 
-        let asleep = serde_json::to_vec(&PowerNotice {
-            instance_id: i.unsigned_abs(),
-            power: PowerState::Asleep,
-            observed_at: Utc::now(),
-        })
-        .unwrap();
-        assert!(answer(&state, &host, &notice(i)).await.ok);
+        let asleep = notice(i, PowerState::Asleep);
+        assert!(report(&state, &host, &notice(i, PowerState::Awake)).await);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
         // A sleep notice that was delayed until after the wake cannot send the record backwards.
-        assert!(answer(&state, &host, &asleep).await.ok);
+        assert!(report(&state, &host, &asleep).await);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
         // The next wake may arrive before its sleep, while Hub already records the Instance as awake.
-        let delayed = serde_json::to_vec(&PowerNotice {
-            instance_id: i.unsigned_abs(),
-            power: PowerState::Asleep,
-            observed_at: Utc::now(),
-        })
-        .unwrap();
-        assert!(answer(&state, &host, &notice(i)).await.ok);
-        assert!(answer(&state, &host, &delayed).await.ok);
+        let delayed = notice(i, PowerState::Asleep);
+        assert!(report(&state, &host, &notice(i, PowerState::Awake)).await);
+        assert!(report(&state, &host, &delayed).await);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
 
         assert!(
-            answer(&state, &host, &notice(9999)).await.ok,
+            report(&state, &host, &notice(9999, PowerState::Awake)).await,
             "an unknown Instance"
-        );
-        assert!(
-            !answer(&state, &host, b"{").await.ok,
-            "unreadable: sent again"
         );
         // A node-state report repairs a missed idle-sleep notice.
         let report = serde_json::from_value(serde_json::json!({
@@ -353,16 +309,11 @@ mod tests {
 
     /// The `instance.updated` snapshots of Instance `id` queued since the last call.
     async fn instance_updates(state: &AppState, id: i64) -> Vec<serde_json::Value> {
-        let mut updates = Vec::new();
-        crate::realtime::drain(state, |subject, payload| {
-            let event: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-            if subject.ends_with(".instance.updated") && event["data"]["id"] == id {
-                updates.push(event["data"].clone());
-            }
-            std::future::ready(true)
-        })
-        .await;
-        updates
+        crate::realtime::drain(state)
+            .into_iter()
+            .filter(|event| event["type"] == "instance.updated" && event["data"]["id"] == id)
+            .map(|event| event["data"].clone())
+            .collect()
     }
 
     #[laravel::test(app = crate::testing::testing)]

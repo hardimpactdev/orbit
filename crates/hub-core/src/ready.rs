@@ -1,65 +1,13 @@
-//! The Hub's required NATS listeners.
+//! The parts of the Hub it cannot serve without.
 //!
-//! Each listener subscribes during boot, before the Hub opens the NATS auth callout: an agent admitted by the
-//! callout must never get `NoResponders` from a subject the Hub is still about to serve. [`ReadySubscribers`]
-//! collects listeners whose subscriptions are already made, flushes them to the server once, and starts each under
-//! [`supervise`].
-//!
-//! A required listener only ends when its subscription or consumer ends. A failed message is the listener's own to log
-//! and settle. When a subscription ends, the Hub would keep answering HTTP while that feature stays broken, so the
-//! process exits and the service manager starts it again.
+//! Such a part only ends when something broke for good. The Hub would keep answering HTTP while that feature stays broken,
+//! so the process exits and the service manager starts it again.
 
 use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
-
-/// Listeners whose subscriptions are made, waiting to start together.
-#[must_use = "listeners only serve once started"]
-pub struct ReadySubscribers {
-    nats: async_nats::Client,
-    listeners: Vec<(&'static str, BoxFuture<'static, String>)>,
-}
-
-impl ReadySubscribers {
-    pub fn new(nats: &async_nats::Client) -> Self {
-        Self {
-            nats: nats.clone(),
-            listeners: Vec::new(),
-        }
-    }
-
-    /// Adds the listener `name`. Its subscription must already be made; `serve` reads it.
-    pub fn listen<F>(&mut self, name: &'static str, serve: F)
-    where
-        F: Future + Send + 'static,
-        F::Output: Ended,
-    {
-        self.listeners
-            .push((name, Box::pin(async move { serve.await.reason() })));
-    }
-
-    /// The names of the listeners added so far.
-    pub fn names(&self) -> Vec<&'static str> {
-        self.listeners.iter().map(|(name, _)| *name).collect()
-    }
-
-    /// Flushes the subscriptions to the NATS server, so it routes their subjects, and starts each listener under
-    /// [`supervise`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the NATS error when the flush fails. No listener starts then.
-    pub async fn start(self) -> anyhow::Result<()> {
-        self.nats.flush().await?;
-        for (name, serve) in self.listeners {
-            laravel::task::spawn(supervise(name, serve));
-        }
-        Ok(())
-    }
-}
 
 /// What a required listener's future answers when it ends.
 pub trait Ended {
@@ -69,7 +17,7 @@ pub trait Ended {
 
 impl Ended for () {
     fn reason(self) -> String {
-        "the subscription ended".into()
+        "it ended".into()
     }
 }
 
@@ -131,7 +79,7 @@ pub fn fail(name: &str, reason: &str) -> ! {
     tracing::error!(
         listener = name,
         reason,
-        "required NATS listener ended; exiting so the Hub restarts"
+        "a required part of the Hub ended; exiting so the Hub restarts"
     );
     std::process::exit(1)
 }
@@ -142,20 +90,11 @@ mod tests {
 
     #[test]
     fn a_listener_reports_why_it_ended() {
-        assert_eq!(().reason(), "the subscription ended");
-        assert_eq!(Ok(()).reason(), "the subscription ended");
+        assert_eq!(().reason(), "it ended");
+        assert_eq!(Ok(()).reason(), "it ended");
         let failed: anyhow::Result<()> =
             Err(anyhow::anyhow!("consumer deleted").context("Conn observations"));
         assert_eq!(failed.reason(), "Conn observations: consumer deleted");
-    }
-
-    #[tokio::test]
-    async fn listeners_wait_until_started() {
-        let state = crate::AppState::offline().await;
-        let mut ready = ReadySubscribers::new(&state.nats);
-        ready.listen("first", async {});
-        ready.listen("second", async { anyhow::Ok(()) });
-        assert_eq!(ready.names(), ["first", "second"]);
     }
 
     #[tokio::test]

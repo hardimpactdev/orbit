@@ -15,11 +15,6 @@ pub trait CredentialVerifier: Send + Sync {
     fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, Admission>;
 }
 
-/// The Core NATS subject for a node's per-Instance AI Router credential requests.
-pub fn credential_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.ai_router_credential")
-}
-
 /// A Hub-issued AI Router credential, `instance-<id>.<base64url(32 random bytes)>`. It has the shape of a seed
 /// placeholder, so the placeholder recognizers treat it as Orbit-managed, but it is random and never derived from a
 /// node seed. Debug output never shows it.
@@ -85,41 +80,6 @@ pub enum CredentialDecision {
     InstanceDenied,
     /// The Hub could not read or record the credential.
     Unavailable,
-}
-
-/// A node's connection to the Hub's per-Instance credential responder.
-#[derive(Debug, Clone)]
-pub struct CredentialClient {
-    client: async_nats::Client,
-    subject: String,
-}
-
-impl CredentialClient {
-    /// Uses the node's existing NATS connection and its own request subject.
-    pub fn new(client: async_nats::Client, prefix: &str, node: &str) -> Self {
-        Self {
-            client,
-            subject: credential_subject(prefix, node),
-        }
-    }
-
-    /// The Instance's current credential. The Hub issues one on the first fetch and keeps a revoked Instance revoked;
-    /// a fetch never reissues.
-    pub async fn fetch(&self, instance_id: i64) -> CredentialDecision {
-        let Ok(payload) = serde_json::to_vec(&CredentialRequest { instance_id }) else {
-            return CredentialDecision::Unavailable;
-        };
-        match self
-            .client
-            .request(self.subject.clone(), payload.into())
-            .await
-        {
-            Ok(reply) => {
-                serde_json::from_slice(&reply.payload).unwrap_or(CredentialDecision::Unavailable)
-            }
-            Err(_) => CredentialDecision::Unavailable,
-        }
-    }
 }
 
 #[cfg(test)]

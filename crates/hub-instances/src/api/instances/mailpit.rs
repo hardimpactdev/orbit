@@ -99,8 +99,7 @@ mod tests {
                 }))
             });
             agent.hold_kind(INSTANCE_MAILPIT_SETUP);
-            s.bus =
-                std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+            s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
         })
     }
 

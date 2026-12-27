@@ -2,7 +2,7 @@ mod assets;
 pub mod chromium;
 pub mod signing;
 
-pub use assets::{Binary, Download, Platform};
+pub use assets::{Binary, Download, Platform, Server};
 pub use chromium::{
     ChromiumDiscovery, ChromiumInspection, ChromiumPinFile, ChromiumPinPolicy,
     ChromiumPublishError, ChromiumVerificationError, DownloadedUpstreamTarball,
@@ -99,12 +99,12 @@ impl Settings {
             .green)
     }
 
-    /// The newest first-parent commit on main with a verified check result and an `orbit-dns` build. CI publishes
-    /// `orbit-dns` only when it changes, so its newest build is found on its own, never next to the agent's.
-    pub async fn latest_green_dns(&self, api: &str) -> Result<Option<String>> {
+    /// The newest first-parent commit on main with a verified check result and a build of `server`. CI publishes one only
+    /// when it changes, so its newest build is found on its own, never next to the agent's.
+    pub async fn latest_green_server(&self, server: Server, api: &str) -> Result<Option<String>> {
         Ok(Source::open(self, api)
             .await?
-            .inspect(Binary::Dns, None, &HashSet::new())
+            .inspect(Binary::Server(server), None, &HashSet::new())
             .await?
             .green)
     }
@@ -704,7 +704,7 @@ mod tests {
             token: "fixture".into(),
         };
         for (binary, green) in [
-            (Binary::Dns, GREEN),
+            (Binary::Server(Server::Dns), GREEN),
             (Binary::Agent(Platform::LinuxX86_64), HEAD),
         ] {
             let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
@@ -740,9 +740,10 @@ mod tests {
         })
     }
 
-    const BINARIES: [Binary; 4] = [
+    const BINARIES: [Binary; 5] = [
         Binary::Hub,
-        Binary::Dns,
+        Binary::Server(Server::Dns),
+        Binary::Server(Server::Bus),
         Binary::Agent(Platform::LinuxX86_64),
         Binary::ConnServer(Platform::LinuxX86_64),
     ];

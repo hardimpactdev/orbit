@@ -142,9 +142,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
 
 fn release_agent() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Agent::new(answer)),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(Agent::new(answer)));
     })
 }
 

@@ -1,5 +1,4 @@
-//! Carries out the orders the Hub sends on `<prefix>.agent.<node>.orders` ([`bus`]) and answers its calls on
-//! `<prefix>.agent.<node>.rpc` ([`calls`]).
+//! Carries out the orders the Hub sends over the message bus ([`bus`]) and answers its calls ([`calls`]).
 //!
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
@@ -37,17 +36,11 @@ pub mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
+use orbit_agent::bus::Bus;
 use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
 
 use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
-
-/// The agent's NATS connection and the runtime that drives it from blocking actions.
-#[derive(Clone)]
-pub struct Nats {
-    pub client: async_nats::Client,
-    pub runtime: tokio::runtime::Handle,
-}
 
 /// What an action may need to know about the agent.
 pub struct Context {
@@ -58,19 +51,16 @@ pub struct Context {
     pub session_key: crate::observer::state::SessionKey,
     /// The systemd unit the agent runs as (`ORBIT_AGENT_UNIT`).
     pub agent_unit: String,
-    /// The file holding this node's NATS nkey seed (`ORBIT_NATS_CREDENTIALS`).
-    pub nats_credentials: std::path::PathBuf,
-    /// The NATS broker the agent connected to: the prior endpoint of a staged hub switch.
-    pub nats_url: String,
+    /// The file holding this node's own key (`ORBIT_NATS_CREDENTIALS`).
+    pub node_key: std::path::PathBuf,
     /// The results journal folder (`ORBIT_AGENT_JOURNAL`, or `<state>/journal`).
     pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
-    pub nats: Option<Nats>,
+    /// The agent's connection to the message bus.
+    pub bus: Option<Bus>,
     /// This node's end of the bulk lane.
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
-    /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's subjects.
-    pub subject_prefix: String,
     /// The AI router and the Instance credentials this node's model forwarder uses.
     pub model_access: std::sync::Arc<orbit_ai_forwarder::Access>,
     /// Enables the registry subscription after the websocket listener comes up.
@@ -79,8 +69,8 @@ pub struct Context {
     pub websocket_ready: tokio::sync::watch::Receiver<bool>,
     /// Wakes delivery when a Schedule run reaches the durable queue.
     pub schedule_runs_queued: std::sync::Arc<tokio::sync::Notify>,
-    /// The node's live log streams.
-    pub logs: logs::Hub,
+    /// The node's live logs.
+    pub logs: logs::Streams,
     /// The orders running now; background host changes hold it so the agent's own restart waits
     /// for them ([`bus::Running::hold`]).
     pub running: bus::Running,
@@ -95,16 +85,25 @@ pub struct Context {
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
 }
 
+impl Context {
+    /// The message bus, for an action that cannot go on without the Hub.
+    pub fn bus(&self) -> Result<&Bus, String> {
+        self.bus
+            .as_ref()
+            .ok_or_else(|| "the message bus is not available on this agent".into())
+    }
+}
+
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
 /// `ci.scaleset_run`'s one-use `jit_config`) are zeroized before long-running execution begins.
 pub(crate) fn dispatch_owned(ctx: &Context, mut req: ActionRequest) -> ActionResult {
     if req.kind == action::CI_SCALESET_RUN {
         let result = scaleset::run_owned_action(ctx, req.id, &mut req.params);
-        orbit_proto::seal::zeroize_value(&mut req.params);
+        orbit_proto::zeroize_value(&mut req.params);
         return result;
     }
     let result = dispatch(ctx, &req);
-    orbit_proto::seal::zeroize_value(&mut req.params);
+    orbit_proto::zeroize_value(&mut req.params);
     result
 }
 
@@ -221,9 +220,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             instance::transfer_publish_conn(ctx, &req.params).map_err(ActionError::from)
         }
         action::INSTANCE_TRANSFER_RESTORE => instance::transfer_restore(ctx, &req.params),
-        action::LOG_STREAMS_APPLY => {
-            logs::streams_apply(ctx, &req.params).map_err(ActionError::from)
-        }
         action::PROCESS_CREATE => processes::create_action(ctx, &req.params),
         action::PROCESS_UPDATE => processes::update_action(ctx, &req.params),
         action::PROCESS_START => processes::start_action(ctx, &req.params),
@@ -291,13 +287,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::VPN_HUB_FENCE => hub_switch::fence(ctx, &req.params),
         action::VPN_HUB_RETIRE => hub_switch::retire(ctx, &req.params),
         action::VPN_HUB_HANDSHAKES => hub_switch::handshakes(ctx, &req.params),
-        action::BROKER_PASSIVE_INSTALL => hub_switch::broker_passive_install(ctx, &req.params),
-        action::BROKER_HANDOFF_STAGE => hub_switch::broker_handoff_stage(ctx, &req.params),
-        action::BROKER_SOURCE_FENCE => hub_switch::broker_source_fence(ctx, &req.params),
-        action::BROKER_EXPORT => hub_switch::broker_export(ctx, &req.params),
-        action::BROKER_PULL_IMPORT => hub_switch::broker_pull_import(ctx, &req.params),
-        action::BROKER_ACTIVATE => hub_switch::broker_activate(ctx, &req.params),
-        action::BROKER_RETIRE => hub_switch::broker_retire(ctx, &req.params),
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
         action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
@@ -387,7 +376,7 @@ pub(crate) mod tests {
             unissued: Default::default(),
             instances: [7].into(),
         };
-        ctx.model_access.replace(state, &|_| None);
+        ctx.model_access.replace(state);
         let settled = |kind: &str, result: Result<serde_json::Value, ActionError>| {
             ctx.model_access.evict(7);
             let params = json!({"instance_id": 7});
@@ -423,12 +412,10 @@ pub(crate) mod tests {
             node: "test".into(),
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
-            nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
-            nats_url: "nats://127.0.0.1:4222".into(),
+            node_key: std::path::PathBuf::from(&state).join("nats.nkey"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
                 firewall_ports: None,
-                agent_nats_port: std::num::NonZeroU16::new(4253).unwrap(),
                 prefix: "orbit".into(),
                 wireguard_interface: None,
                 http_port: 80,
@@ -453,20 +440,18 @@ pub(crate) mod tests {
                 conn_server: None,
                 conn_server_url: roles::EphemeralUrl::none(),
                 provider_clis: None,
-                broker: None,
                 pki: None,
                 agent: roles::AgentBinary {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),
                 },
             },
-            nats: None,
+            bus: None,
             lane: None,
             model_access: std::sync::Arc::default(),
             websocket_enabled: tokio::sync::watch::Sender::new(false),
             websocket_ready: tokio::sync::watch::channel(false).1,
-            subject_prefix: "orbit".into(),
             schedule_runs_queued: Default::default(),
-            logs: logs::Hub::detached(),
+            logs: logs::Streams::default(),
             running: bus::Running::default(),
             hibernation: crate::wake::idle::Settings::default(),
             recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
@@ -587,12 +572,11 @@ pub(crate) mod tests {
         ] {
             let mut params = rule.clone();
             params[key] = value;
-            let params = json!({"rule": params, "ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821}});
+            let params = json!({"rule": params, "ports": {"bus": 4471, "wireguard": 51821}});
             let res = dispatch(&ctx, &req_with(kind, params));
             assert_eq!(res.error.as_deref(), Some(code), "{kind} {key}");
         }
-        let params =
-            json!({"rule": rule, "ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821}});
+        let params = json!({"rule": rule, "ports": {"bus": 4471, "wireguard": 51821}});
         let res = dispatch(&ctx, &req_with("firewall.remove", params));
         assert_eq!(
             res.error.as_deref(),
@@ -644,7 +628,7 @@ pub(crate) mod tests {
         );
         let hub = json!({
             "address": "10.6.0.1/24", "listen_port": 51820, "peers": [], "dns": {},
-            "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
+            "transport_ports": {"bus": 4470, "wireguard": 51820},
         });
         let res = dispatch(&ctx, &req_with("vpn.converge", hub));
         assert_eq!(
@@ -890,11 +874,7 @@ pub(crate) mod tests {
             .unwrap();
         let raw_journal =
             std::fs::read_to_string(ctx.journal_dir.join(format!("{order_id}.json"))).unwrap();
-        let raw_receipt = serde_json::to_string(&orbit_proto::Receipt {
-            order: order_id.into(),
-            result: tool_res,
-        })
-        .unwrap();
+        let raw_receipt = serde_json::to_string(&tool_res).unwrap();
         for (label, text) in [("journal", &raw_journal), ("receipt", &raw_receipt)] {
             assert!(!text.contains(secret), "{label} leaked URL secret: {text}");
             assert!(
@@ -927,11 +907,7 @@ pub(crate) mod tests {
             .unwrap();
         let raw_node_journal =
             std::fs::read_to_string(ctx.journal_dir.join(format!("{node_order}.json"))).unwrap();
-        let node_receipt = serde_json::to_string(&orbit_proto::Receipt {
-            order: node_order.into(),
-            result: node_res,
-        })
-        .unwrap();
+        let node_receipt = serde_json::to_string(&node_res).unwrap();
         for (label, text) in [("journal", &raw_node_journal), ("receipt", &node_receipt)] {
             assert!(!text.contains(secret), "{label} leaked URL secret: {text}");
             assert!(

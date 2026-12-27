@@ -1,5 +1,5 @@
 //! Orbit's bulk lane: artifacts such as Instance exports, database archives and signed apps move between two principals
-//! over TCP with mutual TLS under the Fleet Root CA, never through NATS.
+//! over TCP with mutual TLS under the Fleet Root CA, never through the message bus.
 //!
 //! - [`ticket`]: what the Hub signs. A [`ticket::Verified`] ticket names the artifact, its two ends, the direction, the
 //!   size cap and the digest. Every end checks it before it reads or writes a byte.

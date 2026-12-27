@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use orbit_proto::{PowerNotice, PowerNoticeReply, PowerState, subject};
+use orbit_agent::bus::Bus;
+use orbit_proto::{PowerNotice, PowerNoticeReply, PowerState, ask};
 
 use crate::executor::Context;
 use orbit_caddy as caddy;
@@ -218,31 +219,21 @@ pub(crate) fn notify(
     power: PowerState,
     observed_at: chrono::DateTime<chrono::Utc>,
 ) {
-    if let Some(nats) = &ctx.nats {
-        let subject = subject::power(&ctx.subject_prefix, &ctx.node);
+    if let Some(bus) = ctx.bus.clone() {
         let notice = PowerNotice {
             instance_id,
             power,
             observed_at,
         };
-        tokio::spawn(send_notice(nats.client.clone(), subject, notice));
+        tokio::spawn(send_notice(bus, notice));
     }
 }
 
-async fn send_notice(client: async_nats::Client, subject: String, notice: PowerNotice) {
-    let Ok(payload) = serde_json::to_vec(&notice) else {
-        return;
-    };
+async fn send_notice(bus: Bus, notice: PowerNotice) {
     for wait in std::iter::once(Duration::ZERO).chain(NOTICE_RETRIES) {
         tokio::time::sleep(wait).await;
-        let reply = tokio::time::timeout(
-            NOTICE_REPLY,
-            client.request(subject.clone(), payload.clone().into()),
-        )
-        .await;
-        if let Ok(Ok(message)) = reply
-            && serde_json::from_slice::<PowerNoticeReply>(&message.payload).is_ok_and(|r| r.ok)
-        {
+        let reply = bus.ask::<PowerNoticeReply>(ask::POWER, &notice, NOTICE_REPLY);
+        if reply.await.is_ok_and(|reply| reply.ok) {
             return;
         }
     }

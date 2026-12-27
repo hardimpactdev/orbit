@@ -126,7 +126,7 @@ fn role_add_and_converge_deliver_the_pki_sealed() {
         )
         .unwrap();
         for wire in agent.wire_orders() {
-            let text = serde_json::to_string(&wire.order).unwrap();
+            let text = format!("{:?}", wire.order);
             assert!(!text.contains("PRIVATE KEY") && !text.contains("BEGIN CERTIFICATE"));
         }
         // The operation's record never holds the key either.

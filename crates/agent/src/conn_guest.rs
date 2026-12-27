@@ -30,8 +30,8 @@ pub type Cli<'a> = &'a dyn Fn(&[&str]) -> Result<Zeroizing<String>, String>;
 /// Every CLI call in a guest order receives the same absolute deadline.
 pub type SessionCli<'a> = &'a dyn Fn(&[&str], Instant) -> Result<Zeroizing<String>, String>;
 
-/// One budget per guest order. The Hub allows 60 s, including a possible 30 s
-/// JetStream redelivery. Leave 5 s for dispatch, process cleanup and the reply.
+/// One budget per guest order. The Hub allows 60 s, and a call that was lost is
+/// sent again after 30 s. Leave 5 s for dispatch, process cleanup and the reply.
 #[must_use]
 pub fn session_deadline() -> Instant {
     Instant::now() + Duration::from_secs(25)

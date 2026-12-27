@@ -2,7 +2,7 @@
 //! the move off `wg-quick@<interface>.service` on hosts that older agents set up.
 //!
 //! The move never stops `wg-quick@<interface>`: stopping it runs `wg-quick down`, which deletes the live interface and
-//! would cut the node off from NATS. The agent changes the live interface in place and only disables the old unit,
+//! would cut the node off from the message bus. The agent changes the live interface in place and only disables the old unit,
 //! so the next boot starts the new one instead.
 
 use std::{

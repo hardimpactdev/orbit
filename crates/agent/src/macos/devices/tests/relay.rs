@@ -314,7 +314,7 @@ async fn eventually(mut done: impl FnMut() -> bool) {
 struct Rig {
     mac: Arc<Mac>,
     tools: Arc<Tools>,
-    ctx: nats::MacContext,
+    ctx: bus::MacContext,
     key: SigningKey,
     relay: SocketAddrV4,
 }
@@ -386,7 +386,7 @@ impl Rig {
             identity.target.wireguard_ip = Ipv4Addr::LOCALHOST;
             identity.hub_key = self.key.verifying_key().to_bytes();
         }
-        let done = nats::dispatch_order(&self.ctx, action::DEVICES_CONVERGE, &json!(order));
+        let done = bus::dispatch_order(&self.ctx, action::DEVICES_CONVERGE, &json!(order));
         assert!(done.ok, "{:?}", done.error);
     }
 
@@ -482,7 +482,7 @@ impl Rig {
 
     fn drop_peer(&self) {
         let params = json!({"peer_ip": "127.0.0.1"});
-        let done = nats::dispatch_order(&self.ctx, action::REMOTE_CONTROL_DROP_PEER, &params);
+        let done = bus::dispatch_order(&self.ctx, action::REMOTE_CONTROL_DROP_PEER, &params);
         assert!(done.ok, "{:?}", done.error);
     }
 }

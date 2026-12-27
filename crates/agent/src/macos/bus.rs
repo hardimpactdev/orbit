@@ -1,4 +1,4 @@
-//! macOS NATS RPC responder (`orbit_proto::rpc::serve`) and JetStream order consumer.
+//! What the Mac does with the Hub's calls ([`rpc::Handler`]) and orders ([`orbit_agent::bus_orders`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,15 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use orbit_agent_tools::agent_install::{self, launchd, swap};
 use orbit_proto::host_link::DevicesOrder;
-use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::rpc::{self, ManagerScan, ScanState, ToolScanReply};
-use orbit_proto::seal::SealKey;
 use orbit_proto::state::NodeState;
-use orbit_proto::{ActionError, ActionResult, Order, action, tool_pins};
+use orbit_proto::{ActionError, ActionResult, action, ask, tool_pins};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -34,10 +31,9 @@ use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
 use crate::credentials;
 use crate::journal::Journal;
-use crate::orders::{
-    ACK_WAIT, ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler,
-    should_stop_self,
-};
+use crate::orders::should_stop_self;
+use orbit_agent::bus::Bus;
+use orbit_agent::bus_orders::{BusOrders, ClaimBusy, Handler, Job};
 use orbit_agent::conn_guest::host::{ConnServerCli, HostSystem, LiveHost};
 use orbit_agent::conn_guest::{GuestInstances, IssueParams};
 use orbit_agent::conn_relay::{Access, Relay, Session};
@@ -173,7 +169,6 @@ impl MacContext {
             firewall: None,
             wireguard_peer: None,
             wireguard: self.wireguard.observe(),
-            broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
@@ -195,7 +190,7 @@ impl MacContext {
     }
 
     /// Refreshes the fast in-process network fields (`observed_at`, `lan_addresses`, `wireguard`)
-    /// on a cached [`NodeState`] so network-change events publish over NATS KV straight away
+    /// on a cached [`NodeState`] so network-change events reach the Hub straight away
     /// without waiting on package-manager or VMPal scans.
     ///
     /// When `report` advertises [`orbit_proto::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY`], also
@@ -303,7 +298,6 @@ impl MacContext {
             firewall: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
@@ -397,12 +391,12 @@ fn host_annotation_session(
     )
 }
 
-/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `annotation.deliver`, `task:turn`, `task.metrics`,
+/// Answers the Hub's calls to a Mac (`node.doctor`, `tool.scan`, `annotation.deliver`, `task:turn`, `task.metrics`,
 /// `task.work`, `operation.cancel`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
     relay: Arc<MacRelay>,
-    journal: Journal,
+    orders: Arc<MacOrders>,
     in_flight: InFlight,
 }
 
@@ -427,13 +421,13 @@ impl MacRpcHandler {
     pub(crate) fn new(
         ctx: Arc<MacContext>,
         relay: Arc<MacRelay>,
-        journal: Journal,
+        orders: Arc<MacOrders>,
         in_flight: InFlight,
     ) -> Self {
         Self {
             ctx,
             relay,
-            journal,
+            orders,
             in_flight,
         }
     }
@@ -567,7 +561,7 @@ impl rpc::Handler for MacRpcHandler {
 
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
         if call.kind != action::CI_SCALESET_RUN {
-            return self.in_flight.cancel(&self.journal, call);
+            return self.in_flight.cancel(self.orders.journal(), call);
         }
         if !orbit_proto::is_order_id(&call.id) {
             return Err("validation.failed: invalid order id".into());
@@ -587,8 +581,20 @@ impl rpc::Handler for MacRpcHandler {
         };
         self.ctx
             .scaleset
-            .cancel_idle_order(&self.journal, &call.id)
+            .cancel_idle_order(self.orders.journal(), &call.id)
             .map_err(|err| format!("operation.cancel_failed: {err}"))
+    }
+
+    async fn order_outcome(
+        &self,
+        call: rpc::OrderOutcome,
+    ) -> Result<rpc::OrderOutcomeReply, String> {
+        let wait = Duration::from_secs(call.wait_seconds);
+        self.orders.outcome(&call.id, wait).await
+    }
+
+    fn running_orders(&self, _: rpc::RunningOrders) -> Result<usize, String> {
+        Ok(self.orders.count())
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -688,7 +694,7 @@ fn agent_input(p: &ToolOrderParams) -> Result<orbit_agent_tools::ToolInput, Acti
 }
 
 /// Installs or updates the agent Tool: builds the pinned version next to the running one and prepares its swap, which
-/// the order consumer starts once the receipt is stored ([`MacOrderHandler::on_settled`]).
+/// the agent starts once the order's answer had time to leave ([`MacOrderHandler::stored`]).
 fn agent_write(ctx: &MacContext, p: &ToolOrderParams) -> Result<Value, ActionError> {
     let input = agent_input(p)?;
     let mut out = agent_install::write(&ctx.agent_node(), &input).map_err(ActionError::from)?;
@@ -884,7 +890,7 @@ fn remote_control_setup_failure(error: &std::io::Error) -> String {
 /// The longest reason a `remote_control.setup_failed` message carries.
 const MAX_SETUP_REASON_CHARS: usize = 160;
 
-/// Dispatches one opened JetStream order on macOS. `instance.task_export` and `macos.app_sign` need
+/// Dispatches one opened order on macOS. `instance.task_export` and `macos.app_sign` need
 /// the node's object channels and are refused here; the order consumer runs them through
 /// [`dispatch_order_with`].
 #[cfg(test)]
@@ -907,7 +913,7 @@ fn dispatch_order_with(
     params: &Value,
     sink: Option<&dyn vmpal::BundleSink>,
     signing_objects: Option<&dyn app_sign::ObjectChannel>,
-    credentials: Option<&orbit_ai_forwarder::CredentialClient>,
+    hub: Option<&Bus>,
     signing_controls: app_sign::RunControls,
 ) -> ActionResult {
     let run_id = Uuid::new_v4();
@@ -1159,7 +1165,7 @@ fn dispatch_order_with(
             }
         }
         action::INSTANCE_CREATE => {
-            let Some(client) = credentials else {
+            let Some(hub) = hub else {
                 return ActionResult::failure(
                     run_id,
                     ActionError::from_parts(
@@ -1170,7 +1176,7 @@ fn dispatch_order_with(
                 );
             };
             let model = |instance_id, address: Option<&str>| {
-                ai_forwarder::admit(client, instance_id, address).map(|env| vmpal::ModelFiles {
+                ai_forwarder::admit(hub, instance_id, address).map(|env| vmpal::ModelFiles {
                     env,
                     codex_config: ai_forwarder::codex_config(),
                 })
@@ -1180,7 +1186,7 @@ fn dispatch_order_with(
                 ai_forwarder::restore(
                     state_dir,
                     &vmpal::SystemHost::new(uid),
-                    &config::nats_key_path(&ctx.state_dir),
+                    &config::node_key_path(&ctx.state_dir),
                 )
                 .map_err(|_| {
                     ActionError::from_parts(
@@ -1596,13 +1602,11 @@ pub(super) fn clone_ownership(user: Option<&str>, id: u64) -> vmpal::Ownership {
 /// One best-effort pass before restoring clone identities, routes or accepting orders.
 pub async fn reconcile_task_orphans(
     ctx: &Arc<MacContext>,
-    client: &async_nats::Client,
-    prefix: &str,
+    bus: &Bus,
     shutdown: &CancellationToken,
 ) {
-    let prefix = prefix.to_owned();
     let ctx = Arc::clone(ctx);
-    let client = client.clone();
+    let bus = bus.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
     let stop = shutdown.clone();
@@ -1619,16 +1623,10 @@ pub async fn reconcile_task_orphans(
             routes: &ctx.routes,
             links: &ctx.links,
         };
-        vmpal::reconcile_task_orphans(
-            vmpal::try_exclusive()?,
-            &sweep,
-            &prefix,
-            &ctx.node,
-            |topic, payload| {
-                tokio::runtime::Handle::current()
-                    .block_on(request_inventory(&client, topic, payload, &stop, deadline))
-            },
-        )
+        vmpal::reconcile_task_orphans(vmpal::try_exclusive()?, &sweep, &ctx.node, |request| {
+            tokio::runtime::Handle::current()
+                .block_on(request_inventory(&bus, request, &stop, deadline))
+        })
     });
     let outcome = tokio::select! {
         result = &mut worker => result,
@@ -1647,23 +1645,18 @@ pub async fn reconcile_task_orphans(
 }
 
 async fn request_inventory(
-    client: &async_nats::Client,
-    topic: String,
-    payload: Vec<u8>,
+    bus: &Bus,
+    request: &orbit_proto::instance_inventory::Request,
     shutdown: &CancellationToken,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>, String> {
-    let until = deadline.min(std::time::Instant::now() + Duration::from_secs(3));
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
     tokio::select! {
         biased;
         () = shutdown.cancelled() => Err("cancelled".into()),
-        () = tokio::time::sleep_until(until.into()) => Err("Instance inventory timed out".into()),
-        reply = client.request(topic, payload.into()) => {
-            let message = reply.map_err(|_| "Instance inventory unavailable")?;
-            if message.status.is_some() {
-                return Err("Instance inventory request failed".into());
-            }
-            Ok(message.payload.to_vec())
+        reply = bus.ask::<Value>(ask::INSTANCES, request, left) => {
+            let reply = reply.map_err(|_| "Instance inventory unavailable")?;
+            serde_json::to_vec(&reply).map_err(|e| e.to_string())
         }
     }
 }
@@ -1681,7 +1674,7 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationTok
                 ai_forwarder::restore(
                     Path::new(&dir),
                     &vmpal::SystemHost::with_cancel(uid, Some(flag)),
-                    &config::nats_key_path(&dir),
+                    &config::node_key_path(&dir),
                 )
                 .map_err(|err| err.to_string())
             })
@@ -1765,10 +1758,8 @@ pub async fn reconcile_conn_routes(ctx: &Arc<MacContext>) {
     }
 }
 
-/// The orders this agent runs now, by id, with each running order's cancellation flag. It outlives
-/// one consumer pull, so a redelivery after a pull restart never runs an order a second time while
-/// the first run goes on, `operation.cancel` can signal running orders or fence queued ones, and a
-/// pending agent swap can fence new orders and drain active ones before restarting the agent.
+/// The orders this agent runs now, by id, with each running order's cancellation flag. With it
+/// `operation.cancel` can signal running orders or fence queued ones, and a pending agent swap can fence new orders and drain active ones before restarting the agent.
 #[derive(Clone, Default)]
 pub struct InFlight(Arc<InFlightInner>);
 
@@ -1881,7 +1872,7 @@ impl InFlight {
 
     /// Waits up to `limit` for every active order to finish and atomically seals `generation` under
     /// the same mutex lock when zero orders remain, preventing late idle-cancel guards from
-    /// entering during NATS flush or launchd swap startup. Returns `Err(count)` when orders are
+    /// entering during launchd swap startup. Returns `Err(count)` when orders are
     /// still running past `limit`.
     async fn drain_and_seal(&self, generation: Option<u64>, limit: Duration) -> Result<(), usize> {
         let deadline = tokio::time::Instant::now() + limit;
@@ -1953,7 +1944,7 @@ impl InFlight {
 }
 
 /// An order this agent runs. Dropping it releases the id.
-struct Claim {
+pub(crate) struct Claim {
     in_flight: InFlight,
     order: String,
     cancel: Arc<AtomicBool>,
@@ -1996,10 +1987,6 @@ fn is_tool_mutation(kind: &str) -> bool {
     )
 }
 
-/// Receipt and acknowledgement attempts for an order that prepared an agent swap: the swap restarts the agent, so the
-/// receipt must be stored first.
-const SWAP_RECEIPT_TRIES: usize = 3;
-const SWAP_ACK_TRIES: usize = 3;
 /// How long a prepared macOS agent swap waits for unrelated active orders (such as a VMPal task
 /// check or app signing job) to finish before deferring with `BusyReason::ActiveOrders`. Matches
 /// Linux's short order grace so long checks neither get cut off nor fence new orders for 30 s.
@@ -2027,8 +2014,8 @@ impl Drop for FenceGuard {
     }
 }
 
-/// An agent swap an order prepared, waiting for the order's receipt. Dropped unstarted (the journal write failed, or
-/// the receipt was never stored), it removes its plan file, frees the agent's swap guard, and reopens order admission
+/// An agent swap an order prepared, waiting for the order's answer to leave. Dropped unstarted (the journal write
+/// failed), it removes its plan file, frees the agent's swap guard, and reopens order admission
 /// via its [`FenceGuard`].
 pub(crate) struct PendingSwap {
     plan: Option<swap::Plan>,
@@ -2049,7 +2036,7 @@ impl Drop for PendingSwap {
                 &self.node,
                 &plan,
                 "tool.agent_swap_receipt_unconfirmed",
-                "the order's receipt was not stored, so the swap did not start",
+                "the order's result was not stored, so the swap did not start",
             );
         }
         // `self.fence` drops right after the refusal record is persisted, reopening admission.
@@ -2061,20 +2048,16 @@ enum MacSwapOutcome {
     Started,
     StartFailed,
     BusyActiveOrders(usize),
-    FlushTimedOut,
-    FlushFailed,
 }
 
 /// Drains unrelated active orders up to `order_grace`, atomically seals admission for restart, then
-/// flushes and starts `pending`'s swap. If active orders remain past `order_grace` or the NATS
-/// flush times out or errors, persists `tool.agent_update_busy` before dropping the [`FenceGuard`]
+/// starts `pending`'s swap. If active orders remain past `order_grace`, persists `tool.agent_update_busy` before dropping the [`FenceGuard`]
 /// to reopen order admission so the Hub retries cleanly without cutting off a running Mac
 /// check or signing job.
-async fn swap_when_drained<E: std::fmt::Display>(
+async fn swap_when_drained(
     in_flight: &InFlight,
     changed: &Arc<Notify>,
     mut pending: PendingSwap,
-    flush: impl std::future::Future<Output = Result<(), E>>,
     start: impl FnOnce(agent_install::Node, swap::Plan) -> bool + Send + 'static,
     order_grace: Duration,
     restart_wait: Duration,
@@ -2106,36 +2089,6 @@ async fn swap_when_drained<E: std::fmt::Display>(
         changed.notify_one();
         return MacSwapOutcome::BusyActiveOrders(active);
     }
-    match tokio::time::timeout(order_grace, flush).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            let reason = format!("the flush failed ({err}); deferring agent swap");
-            tracing::warn!(id = %plan.id, "{reason}");
-            let node_for_abandon = node.clone();
-            let reason_for_abandon = reason.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                agent_install::abandon_busy(&node_for_abandon, &plan, None, &reason_for_abandon);
-            })
-            .await;
-            drop(fence);
-            changed.notify_one();
-            return MacSwapOutcome::FlushFailed;
-        }
-        Err(_) => {
-            let reason =
-                format!("the flush did not end within {order_grace:?}; deferring agent swap");
-            tracing::warn!(id = %plan.id, "{reason}");
-            let node_for_abandon = node.clone();
-            let reason_for_abandon = reason.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                agent_install::abandon_busy(&node_for_abandon, &plan, None, &reason_for_abandon);
-            })
-            .await;
-            drop(fence);
-            changed.notify_one();
-            return MacSwapOutcome::FlushTimedOut;
-        }
-    }
     let id = plan.id;
     let started = tokio::task::spawn_blocking(move || start(node, plan))
         .await
@@ -2158,23 +2111,28 @@ async fn swap_when_drained<E: std::fmt::Display>(
     }
 }
 
-/// Platform hooks for macOS orders on the shared [`OrderConsumer`].
-struct MacOrderHandler {
-    client: async_nats::Client,
-    lane: Arc<orbit_agent::lane::Lane>,
-    prefix: String,
-    ctx: Arc<MacContext>,
-    changed: Arc<Notify>,
-    shutdown: Arc<Notify>,
-    in_flight: InFlight,
+/// This agent's orders on the message bus.
+pub(crate) type MacOrders = BusOrders<MacOrderHandler>;
+
+/// What the macOS agent does with an order.
+pub(crate) struct MacOrderHandler {
+    pub(super) bus: Bus,
+    pub(super) lane: Arc<orbit_agent::lane::Lane>,
+    pub(super) prefix: String,
+    pub(super) ctx: Arc<MacContext>,
+    pub(super) changed: Arc<Notify>,
+    pub(super) shutdown: Arc<Notify>,
+    pub(super) in_flight: InFlight,
+    /// The agent stops itself at most once.
+    pub(super) stopping: AtomicBool,
 }
 
-impl OrderHandler for MacOrderHandler {
+impl Handler for MacOrderHandler {
     type Claim = Claim;
     type After = PendingSwap;
 
-    fn claim(&self, order_id: &str) -> Result<Self::Claim, ClaimBusy> {
-        self.in_flight.claim_result(order_id)
+    fn claim(&self, id: &str) -> Result<Self::Claim, ClaimBusy> {
+        self.in_flight.claim_result(id)
     }
 
     fn before_release(&self, after: Option<&mut Self::After>) {
@@ -2183,16 +2141,74 @@ impl OrderHandler for MacOrderHandler {
         }
     }
 
-    async fn execute<D: OrderDelivery>(
-        &self,
-        delivery: &D,
-        claim: &Self::Claim,
-        resuming: bool,
-        expires_at: DateTime<Utc>,
-        mut request: orbit_proto::ActionRequest,
-        ack_wait: Duration,
-    ) -> (ActionResult, Option<Self::After>) {
-        // Template orders require the sealed delivery id, expiry and
+    async fn execute(&self, claim: &Self::Claim, job: Job) -> (ActionResult, Option<Self::After>) {
+        let (cancel, scaleset) = (
+            job.cancel.clone(),
+            job.request.kind == action::CI_SCALESET_RUN,
+        );
+        let cancelled = async {
+            cancel.cancelled().await;
+            claim.cancel.store(true, Ordering::Release);
+            if scaleset {
+                let _ = self.ctx.scaleset.signal_active_order(&claim.order);
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            done = self.execute_order(claim, job) => done,
+            never = cancelled => never,
+        }
+    }
+
+    async fn stored(&self, kind: &str, _: &ActionResult, after: Option<Self::After>) {
+        if let Some(pending) = after {
+            // Drain unrelated active orders before restarting this agent, or defer with
+            // `BusyReason::ActiveOrders` if a check/signing order is still running.
+            let _ = swap_when_drained(
+                &self.in_flight,
+                &self.changed,
+                pending,
+                |node, plan| agent_install::start(&node, &plan),
+                SWAP_ORDER_GRACE,
+                SWAP_RESTART_WAIT,
+            )
+            .await;
+            return;
+        }
+        if is_tool_mutation(kind) && !self.ctx.awaiting_fixed_path {
+            let sync = Arc::clone(&self.ctx.sync);
+            let primary_user = self.ctx.primary_user.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                sync.refresh_observed_blocking(
+                    primary_user.as_deref(),
+                    host::ScanMode::WithOutdated,
+                )
+            })
+            .await;
+        }
+        self.changed.notify_one();
+    }
+
+    /// Also for an answer from the journal: the call that ran `node.remove` may have been lost, and the agent stays until
+    /// the Hub has the answer.
+    async fn answered(&self, kind: &str, result: &ActionResult) {
+        if should_stop_self(kind, result) && !self.stopping.swap(true, Ordering::SeqCst) {
+            self.bus.close().await;
+            cleanup_and_stop(&self.ctx.state_dir);
+            self.shutdown.notify_one();
+        }
+    }
+}
+
+impl MacOrderHandler {
+    async fn execute_order(&self, claim: &Claim, job: Job) -> (ActionResult, Option<PendingSwap>) {
+        let Job {
+            mut request,
+            resuming,
+            expires_at,
+            ..
+        } = job;
+        // Template orders require the signed order's id, expiry and
         // inspection journal. Direct tool dispatch cannot authorize a boot.
         if matches!(
             request.kind.as_str(),
@@ -2203,7 +2219,7 @@ impl OrderHandler for MacOrderHandler {
             let ctx = Arc::clone(&self.ctx);
             let order = claim.order.clone();
             let cancel = claim.cancel_flag();
-            return with_progress_ack(delivery, ack_wait, async move {
+            return async move {
                 let id = request.id;
                 // A cancelled inspection ends its running VMPal list. The other orders still need VMPal
                 // to clean up after a cancel.
@@ -2229,7 +2245,7 @@ impl OrderHandler for MacOrderHandler {
                 .await
                 .unwrap_or_else(|_| ActionResult::failure(id, "template worker interrupted"));
                 (result, None)
-            })
+            }
             .await;
         }
         if resuming && request.kind == action::MACOS_APP_SIGN {
@@ -2245,7 +2261,7 @@ impl OrderHandler for MacOrderHandler {
             );
         }
         if resuming && request.kind == action::CI_SCALESET_RUN {
-            orbit_proto::seal::zeroize_value(&mut request.params);
+            orbit_proto::zeroize_value(&mut request.params);
             return (
                 ActionResult::failure(
                     request.id,
@@ -2275,18 +2291,18 @@ impl OrderHandler for MacOrderHandler {
                 cancel: Some(claim.cancel_flag()),
                 expires_at: Some(expires_at),
             };
-            return with_progress_ack(delivery, ack_wait, async move {
+            return async move {
                 let result =
                     dispatch_macos_app_install(&ctx, request.id, &request.params, controls).await;
                 (result, None)
-            })
+            }
             .await;
         }
         if request.kind == action::CI_SCALESET_RUN {
             let ctx = Arc::clone(&self.ctx);
             let order_id = claim.order.clone();
             let cancel_flag = claim.cancel_flag();
-            return with_progress_ack(delivery, ack_wait, async move {
+            return async move {
                 let action_id = request.id;
                 let mut params = request.params;
                 tokio::task::spawn_blocking(move || {
@@ -2311,7 +2327,7 @@ impl OrderHandler for MacOrderHandler {
                         None,
                     )
                 })
-            })
+            }
             .await;
         }
         let ctx = Arc::clone(&self.ctx);
@@ -2321,13 +2337,12 @@ impl OrderHandler for MacOrderHandler {
             prefix: self.prefix.clone(),
             node: ctx.node.clone(),
         };
-        let credentials =
-            orbit_ai_forwarder::CredentialClient::new(self.client.clone(), &self.prefix, &ctx.node);
+        let bus = self.bus.clone();
         let signing_controls = app_sign::RunControls {
             cancel: Some(claim.cancel_flag()),
             expires_at: Some(expires_at),
         };
-        with_progress_ack(delivery, ack_wait, async move {
+        async move {
             let mutation_lock = ctx.sync.mutation_lock();
             let _guard = if is_tool_mutation(&request.kind) {
                 Some(mutation_lock.lock().await)
@@ -2343,10 +2358,10 @@ impl OrderHandler for MacOrderHandler {
                     &params,
                     Some(&sink),
                     Some(&signing_objects),
-                    Some(&credentials),
+                    Some(&bus),
                     signing_controls,
                 );
-                // The swap an agent Tool write prepared on this thread starts once the receipt is stored.
+                // The swap an agent Tool write prepared on this thread starts once the answer had time to leave.
                 let pending = agent_install::take_pending().map(|plan| PendingSwap {
                     plan: Some(plan),
                     node: ctx.agent_node(),
@@ -2361,121 +2376,9 @@ impl OrderHandler for MacOrderHandler {
                     None,
                 )
             })
-        })
+        }
         .await
     }
-
-    fn receipt_tries(&self, after: Option<&Self::After>) -> usize {
-        if after.is_some() {
-            SWAP_RECEIPT_TRIES
-        } else {
-            1
-        }
-    }
-
-    fn ack_tries(&self, after: Option<&Self::After>) -> usize {
-        if after.is_some() { SWAP_ACK_TRIES } else { 1 }
-    }
-
-    async fn on_receipt_failed(&self, after: Option<Self::After>) {
-        // Dropping the pending swap abandons the plan off the async runtime's worker and then
-        // releases its FenceGuard so order admission reopens only after the record is stored.
-        if let Some(pending) = after {
-            let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
-            self.changed.notify_one();
-        }
-    }
-
-    async fn on_settled(
-        &self,
-        order: &Order,
-        result: &ActionResult,
-        fresh: bool,
-        acked: bool,
-        after: Option<Self::After>,
-    ) {
-        if let Some(pending) = after {
-            if !acked {
-                tracing::warn!(
-                    id = %order.id,
-                    "order not acknowledged; the journal answers it after the restart"
-                );
-            }
-            // The receipt is stored: drain unrelated active orders before restarting this agent, or
-            // defer with `BusyReason::ActiveOrders` if a check/signing order is still running.
-            let client = self.client.clone();
-            let _ = swap_when_drained(
-                &self.in_flight,
-                &self.changed,
-                pending,
-                async move { client.flush().await },
-                |node, plan| agent_install::start(&node, &plan),
-                SWAP_ORDER_GRACE,
-                SWAP_RESTART_WAIT,
-            )
-            .await;
-            return;
-        }
-        if fresh {
-            if is_tool_mutation(&order.kind) && !self.ctx.awaiting_fixed_path {
-                let sync = Arc::clone(&self.ctx.sync);
-                let primary_user = self.ctx.primary_user.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    sync.refresh_observed_blocking(
-                        primary_user.as_deref(),
-                        host::ScanMode::WithOutdated,
-                    )
-                })
-                .await;
-            }
-            self.changed.notify_one();
-        }
-        // Also on a journal answer: an earlier delivery may have run `node.remove` and lost its receipt.
-        if should_stop_self(&order.kind, result) {
-            let _ = self.client.flush().await;
-            cleanup_and_stop(&self.ctx.state_dir);
-            self.shutdown.notify_one();
-        }
-    }
-}
-
-/// Pulls orders for this macOS node from JetStream on demand and replies with durable receipts.
-/// Shares admission, journaling, receipt publishing, and settlement with the Linux agent via
-/// [`OrderConsumer`].
-#[allow(clippy::too_many_arguments)]
-pub async fn run_orders(
-    client: async_nats::Client,
-    lane: Arc<orbit_agent::lane::Lane>,
-    prefix: String,
-    seal: Arc<SealKey>,
-    ctx: Arc<MacContext>,
-    changed: Arc<Notify>,
-    shutdown: Arc<Notify>,
-    journal: Journal,
-    in_flight: InFlight,
-) -> anyhow::Result<()> {
-    let js = jetstream::new(client.clone());
-    match journal.prune() {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(results = n, "pruned old journal results"),
-        Err(err) => tracing::warn!(%err, "journal prune failed"),
-    }
-    let consumer = Arc::new(OrderConsumer {
-        node: ctx.node.clone(),
-        journal,
-        seal,
-        receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), ctx.node.clone()),
-        handler: MacOrderHandler {
-            lane,
-            client,
-            prefix: prefix.clone(),
-            ctx,
-            changed,
-            shutdown,
-            in_flight,
-        },
-    });
-    consumer.run(&js, &prefix, ACK_WAIT).await
 }
 
 /// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter and the active WireGuard
@@ -2496,8 +2399,9 @@ fn cleanup_and_stop(state_dir: &str) {
         tracing::warn!(%err, "could not disconnect the active WireGuard tunnel");
     }
     wg.clear_lan_peers_files();
-    let _ = std::fs::remove_file(config::nats_key_path(state_dir));
+    let _ = std::fs::remove_file(config::node_key_path(state_dir));
     let _ = std::fs::remove_file(credentials::seal_key_path(state_dir));
+    let _ = std::fs::remove_file(orbit_agent::bus::state_file(Path::new(state_dir)));
     let _ = std::fs::remove_file(config::config_path(state_dir));
     let _ = std::fs::remove_file(config::managed_cache_path(state_dir));
     let _ = std::fs::remove_dir_all(journal_dir(state_dir));
@@ -2513,7 +2417,6 @@ mod annotation_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
-    use crate::journal::answer;
 
     use super::*;
 
@@ -2678,44 +2581,6 @@ pub(super) mod tests {
             write_outcome("x", None, Some("1"), Some("2")).unwrap(),
             "applied"
         );
-    }
-
-    /// A resent order is answered from the journal, and the action does not run again.
-    #[tokio::test]
-    async fn a_resent_order_is_answered_from_the_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(dir.path()).unwrap();
-        let key = SealKey::generate();
-        let order = Order::sealed(
-            "op-1.tool.remove.0".into(),
-            action::TOOL_REMOVE.into(),
-            "mac",
-            &json!({"manager": "brew-cask", "package": "orbit-test-user-app", "package_owned": false}),
-            Utc::now() + chrono::TimeDelta::minutes(1),
-            &key.public(),
-        )
-        .unwrap();
-        let runs = std::sync::atomic::AtomicUsize::new(0);
-        let context = ctx();
-        let run = |request: orbit_proto::ActionRequest| {
-            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let result = dispatch_order(&context, &request.kind, &request.params);
-            async move { (result, None::<()>) }
-        };
-
-        let recall = journal.recall(&order.id, &order.kind).unwrap();
-        let first = answer(&journal, "mac", &key, &order, recall, run)
-            .await
-            .unwrap();
-        assert!(first.fresh && first.result.ok);
-
-        let recall = journal.recall(&order.id, &order.kind).unwrap();
-        let resent = answer(&journal, "mac", &key, &order, recall, run)
-            .await
-            .unwrap();
-        assert!(!resent.fresh);
-        assert_eq!(resent.result, first.result);
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// The agent Tool's write holds one process-wide lock; tests that reach it take turns so neither sees the other's
@@ -2909,7 +2774,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A swap whose receipt was never stored is abandoned: its plan file goes and the record says why.
+    /// A swap whose order's result was never stored is abandoned: its plan file goes and the record says why.
     #[test]
     fn an_unstarted_swap_is_abandoned_when_dropped() {
         let dir = tempfile::tempdir().unwrap();
@@ -3114,7 +2979,6 @@ pub(super) mod tests {
             &in_flight,
             &changed,
             pending,
-            async { Ok::<(), &str>(()) },
             move |_, _| {
                 started_ref.store(true, Ordering::SeqCst);
                 true
@@ -3186,10 +3050,6 @@ pub(super) mod tests {
             fence: Some(fence),
         };
         let started_at = tokio::time::Instant::now();
-        let flush_entered = Arc::new(Notify::new());
-        let flush_entered_bg = Arc::clone(&flush_entered);
-        let flush_gate = Arc::new(Notify::new());
-        let flush_gate_bg = Arc::clone(&flush_gate);
         let in_flight_bg = in_flight.clone();
         let changed_bg = Arc::clone(&changed);
         let swap_task = tokio::spawn(async move {
@@ -3197,11 +3057,6 @@ pub(super) mod tests {
                 &in_flight_bg,
                 &changed_bg,
                 pending,
-                async move {
-                    flush_entered_bg.notify_one();
-                    flush_gate_bg.notified().await;
-                    Ok::<(), &str>(())
-                },
                 |_, _| true,
                 Duration::from_secs(3),
                 Duration::from_secs(60),
@@ -3210,16 +3065,13 @@ pub(super) mod tests {
         });
         tokio::task::yield_now().await;
         release.notify_one();
-        // Wait deterministically until drain_and_seal has completed and entered the flush step.
-        flush_entered.notified().await;
-        // Once drained and sealed, a late idle scaleset cancel cannot sneak in during flush.
+        let outcome = swap_task.await.unwrap();
+        assert_eq!(outcome, MacSwapOutcome::Started);
+        // Once drained and sealed, a late idle scaleset cancel cannot sneak in before the restart.
         assert!(matches!(
             in_flight.claim_or_signal("op.late_cancel", true),
             CancelClaim::Sealed
         ));
-        flush_gate.notify_one();
-        let outcome = swap_task.await.unwrap();
-        assert_eq!(outcome, MacSwapOutcome::Started);
         assert!(
             started_at.elapsed() < Duration::from_secs(3),
             "drain should wake immediately rather than waiting out the grace deadline"
@@ -3227,7 +3079,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn macos_agent_swap_defers_on_flush_timeout_and_drops_fence_on_unstarted_drop() {
+    async fn an_unstarted_macos_agent_swap_drops_its_fence() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let root = dir.path().join("agent");
@@ -3254,7 +3106,6 @@ pub(super) mod tests {
         };
 
         let in_flight = InFlight::default();
-        let changed = Arc::new(Notify::new());
 
         // Dropping an unstarted PendingSwap reopens admission automatically via FenceGuard.
         let fence = in_flight.fence_guard();
@@ -3268,65 +3119,6 @@ pub(super) mod tests {
             fence: Some(fence),
         });
         assert!(in_flight.claim_result("op.after_drop").is_ok());
-
-        // A stalled NATS flush defers the swap with tool.agent_update_busy and reopens admission.
-        let flush_id = Uuid::new_v4();
-        let fence = in_flight.fence_guard();
-        let started = Arc::new(AtomicBool::new(false));
-        let started_ref = Arc::clone(&started);
-        let outcome = swap_when_drained(
-            &in_flight,
-            &changed,
-            PendingSwap {
-                plan: Some(mk_plan(flush_id)),
-                node: mk_node(),
-                fence: Some(fence),
-            },
-            std::future::pending::<Result<(), &str>>(),
-            move |_, _| {
-                started_ref.store(true, Ordering::SeqCst);
-                true
-            },
-            Duration::from_secs(3),
-            Duration::from_secs(60),
-        )
-        .await;
-        assert_eq!(outcome, MacSwapOutcome::FlushTimedOut);
-        assert!(!started.load(Ordering::SeqCst));
-        let record: orbit_proto::InstallRecord =
-            serde_json::from_slice(&std::fs::read(agent_install::record_path(&state)).unwrap())
-                .unwrap();
-        assert_eq!(record.id, flush_id);
-        assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
-        assert!(in_flight.claim_result("op.after_flush_timeout").is_ok());
-
-        // An immediate NATS flush error also defers with tool.agent_update_busy and reopens admission.
-        let err_id = Uuid::new_v4();
-        let fence = in_flight.fence_guard();
-        let err_outcome = swap_when_drained(
-            &in_flight,
-            &changed,
-            PendingSwap {
-                plan: Some(mk_plan(err_id)),
-                node: mk_node(),
-                fence: Some(fence),
-            },
-            async { Err::<(), &str>("transport disconnected") },
-            |_, _| panic!("swap must not start after flush failure"),
-            Duration::from_secs(3),
-            Duration::from_secs(60),
-        )
-        .await;
-        assert_eq!(err_outcome, MacSwapOutcome::FlushFailed);
-        let err_record: orbit_proto::InstallRecord =
-            serde_json::from_slice(&std::fs::read(agent_install::record_path(&state)).unwrap())
-                .unwrap();
-        assert_eq!(err_record.id, err_id);
-        assert_eq!(
-            err_record.error_code.as_deref(),
-            Some("tool.agent_update_busy")
-        );
-        assert!(in_flight.claim_result("op.after_flush_err").is_ok());
     }
 
     #[test]

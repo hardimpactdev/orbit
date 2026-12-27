@@ -129,7 +129,7 @@ async fn an_oversized_artifact_gets_no_ticket(app: laravel::Application) {
 async fn a_node_gets_only_its_own_certificate_and_tickets(app: laravel::Application) {
     let mut state = (*crate::testing::state(&app).await).clone();
     // The store itself, not the fake agent's.
-    state.bus = Arc::new(crate::bus::Bus::new(state.nats.clone(), "alt"));
+    state.bus = Arc::new(crate::bus::Bus::new());
     let ask = async |node: &str, request: Request| {
         answer(&state, node, &serde_json::to_vec(&request).unwrap()).await
     };

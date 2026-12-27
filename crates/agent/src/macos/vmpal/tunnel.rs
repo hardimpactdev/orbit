@@ -220,26 +220,26 @@ pub(crate) fn valid_service_id(id: &str) -> bool {
 /// connected official macOS WireGuard service, its `utun` interface, and the control-plane route.
 pub(crate) struct TunnelAdmitter {
     managed_interface: Box<dyn Fn() -> Option<String> + Send + Sync>,
-    control_url: String,
+    control_url: Box<dyn Fn() -> String + Send + Sync>,
     probe: Arc<dyn HostProbe>,
 }
 
 impl TunnelAdmitter {
     pub(crate) fn new(
         managed_interface: impl Fn() -> Option<String> + Send + Sync + 'static,
-        control_url: String,
+        control_url: impl Fn() -> String + Send + Sync + 'static,
     ) -> Self {
         Self::with_probe(managed_interface, control_url, Arc::new(SystemProbe))
     }
 
     pub(crate) fn with_probe(
         managed_interface: impl Fn() -> Option<String> + Send + Sync + 'static,
-        control_url: String,
+        control_url: impl Fn() -> String + Send + Sync + 'static,
         probe: Arc<dyn HostProbe>,
     ) -> Self {
         Self {
             managed_interface: Box::new(managed_interface),
-            control_url,
+            control_url: Box::new(control_url),
             probe,
         }
     }
@@ -248,7 +248,7 @@ impl TunnelAdmitter {
 /// The production admission check wired into [`super::route::Routes`].
 pub(crate) fn tunnel_admit(
     managed_interface: impl Fn() -> Option<String> + Send + Sync + 'static,
-    control_url: String,
+    control_url: impl Fn() -> String + Send + Sync + 'static,
 ) -> Box<dyn Admitter> {
     Box::new(TunnelAdmitter::new(managed_interface, control_url))
 }
@@ -341,15 +341,16 @@ impl Admitter for TunnelAdmitter {
         };
 
         // Shared control-plane target resolution and kernel route observation across all candidates.
-        let control_routes = match observe_control_routes(&self.control_url, self.probe.as_ref()) {
-            Ok(routes) => routes,
-            Err(err) => {
-                for (addr, _) in candidates {
-                    results.insert(addr, Err(err.clone()));
+        let control_routes =
+            match observe_control_routes(&(self.control_url)(), self.probe.as_ref()) {
+                Ok(routes) => routes,
+                Err(err) => {
+                    for (addr, _) in candidates {
+                        results.insert(addr, Err(err.clone()));
+                    }
+                    return results;
                 }
-                return results;
-            }
-        };
+            };
 
         for (addr, utun_name) in candidates {
             let outcome = verify_official_wg_owner(&providers, &utun_name, addr)
@@ -567,35 +568,36 @@ struct ControlRoute {
     egress: Result<String, String>,
 }
 
-/// Parsed Orbit control-plane endpoint from the agent's configured `nats_url`.
+/// Orbit's control plane, parsed from where the agent reaches the message bus or the Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlTarget {
     Ip(IpAddr),
     Host { host: String, port: u16 },
 }
 
-pub(crate) fn parse_control_endpoint(nats_url: &str) -> Result<ControlTarget, String> {
-    let trimmed = nats_url.trim();
+pub(crate) fn parse_control_endpoint(url: &str) -> Result<ControlTarget, String> {
+    let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.contains(',') {
         return Err("Orbit control endpoint must be a single valid URL".into());
     }
-    let addr: async_nats::ServerAddr = trimmed
+    let url: reqwest::Url = trimmed
         .parse()
         .map_err(|e| format!("invalid Orbit control endpoint URL: {e}"))?;
-    let raw_host = addr.host().trim();
+    let raw_host = url.host_str().unwrap_or_default();
     let host = raw_host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw_host);
-    if host.is_empty() || addr.port() == 0 {
+    let port = url.port_or_known_default().filter(|port| *port != 0);
+    let Some(port) = port.filter(|_| !host.is_empty()) else {
         return Err("Orbit control endpoint is missing host or port".into());
-    }
+    };
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ControlTarget::Ip(ip));
     }
     Ok(ControlTarget::Host {
         host: host.to_owned(),
-        port: addr.port(),
+        port,
     })
 }
 
@@ -1424,7 +1426,7 @@ destination: {target}
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
 
@@ -1452,12 +1454,12 @@ destination: {target}
         let control_ip = Ipv4Addr::new(10, 200, 0, 99);
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control_ip));
         probe.state.lock().unwrap().resolved.insert(
-            ("gateway.internal.test".into(), 4222),
+            ("gateway.internal.test".into(), 4470),
             Ok(vec![IpAddr::V4(control_ip)]),
         );
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            "nats://gateway.internal.test:4222".into(),
+            || "quic://gateway.internal.test:4470".into(),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(admitter.check(listen), Ok(()));
@@ -1467,7 +1469,7 @@ destination: {target}
         {
             let mut st = probe.state.lock().unwrap();
             st.resolved.insert(
-                ("gateway.internal.test".into(), 4222),
+                ("gateway.internal.test".into(), 4470),
                 Ok(vec![IpAddr::V4(control_ip), lan_ip]),
             );
             st.routes
@@ -1485,7 +1487,7 @@ destination: {target}
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         let admitter = TunnelAdmitter::with_probe(
             || Some("utun9".into()),
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         let err = admitter.check(listen).unwrap_err();
@@ -1497,7 +1499,7 @@ destination: {target}
         // Managed interface matching succeeds with zero subprocesses.
         let matching = TunnelAdmitter::with_probe(
             || Some("utun4".into()),
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(matching.check(listen), Ok(()));
@@ -1512,7 +1514,7 @@ destination: {target}
         let make = |probe: Arc<FakeProbe>| {
             TunnelAdmitter::with_probe(
                 || None,
-                format!("nats://{control}:4222"),
+                move || format!("quic://{control}:4470"),
                 probe as Arc<dyn HostProbe>,
             )
         };
@@ -1765,7 +1767,7 @@ destination: {target}
         }
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         // Unique owner on utun4 with matching control route succeeds; utun5 fails route check!
@@ -1795,23 +1797,24 @@ destination: {target}
     #[test]
     fn parses_control_endpoints_and_never_leaks_scutil_profile_contents() {
         assert_eq!(
-            parse_control_endpoint("nats://10.200.0.2:4222").unwrap(),
+            parse_control_endpoint("quic://10.200.0.2:4470").unwrap(),
             ControlTarget::Ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)))
         );
         assert_eq!(
-            parse_control_endpoint("tls://[fd44::2]:4222").unwrap(),
+            parse_control_endpoint("quic://[fd44::2]:4470").unwrap(),
             ControlTarget::Ip("fd44::2".parse().unwrap())
         );
         assert_eq!(
-            parse_control_endpoint("nats://gateway.orbit").unwrap(),
+            parse_control_endpoint("http://hub.orbit").unwrap(),
             ControlTarget::Host {
-                host: "gateway.orbit".into(),
-                port: 4222,
+                host: "hub.orbit".into(),
+                port: 80,
             }
         );
         for bad in [
             "",
-            "nats://10.200.0.2:4222,nats://10.200.0.3:4222",
+            "quic://10.200.0.2:4470,quic://10.200.0.3:4470",
+            "quic://10.200.0.2",
             "://bad",
         ] {
             assert!(parse_control_endpoint(bad).is_err(), "accepted {bad:?}");
@@ -1822,7 +1825,7 @@ destination: {target}
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", listen));
         let self_admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{listen}:4222"),
+            move || format!("quic://{listen}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert!(
@@ -1841,7 +1844,7 @@ destination: {target}
         let control = Ipv4Addr::new(10, 200, 0, 2);
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             probe as Arc<dyn HostProbe>,
         );
         let err = admitter.check(listen).unwrap_err();
@@ -1920,7 +1923,7 @@ Extended Status <dictionary> {{
         );
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(admitter.check(listen), Ok(()));

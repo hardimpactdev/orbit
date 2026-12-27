@@ -217,10 +217,7 @@ fn merge_app_with(
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let builder = crate::app::testing_builder(move |state| {
         state.github_api = api.clone().into();
-        state.bus = Arc::new(
-            bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(bus::fake::Agent::new(node_order)),
-        );
+        state.bus = Arc::new(bus::Bus::new().with_agent(bus::fake::Agent::new(node_order)));
     });
     crate::app::testing_mcp_from(builder.with_envs(
         reviewers.map(|value| (orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV, value)),

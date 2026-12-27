@@ -1,13 +1,12 @@
-//! The node state digest ([`NodeState`]), put into the node state bucket (`$KV.<prefix>_node_state.<node>`): each installed role's
+//! The node state digest ([`NodeState`]), told to the Hub over the message bus: each installed role's
 //! plan digests and drift, the installed apt packages, release Tools and agent version, and a
 //! digest of the agent settings.
 //!
 //! The observer rechecks drift briefly and reads again when an action finished, when dpkg's status or the role
 //! marks changed (checked every heartbeat), and on the last heartbeat before [`STATE_INTERVAL_SECS`]
-//! pass since its last publish. It publishes when the state changed or on that last heartbeat, the
-//! rule of `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`). So a publish
-//! follows the one before it within the interval and one read, even when an action woke a read in
-//! between that sent nothing, well within the bucket's 75 s max age.
+//! pass since its last report. It reports when the state changed, when the Hub is back, or on that last
+//! heartbeat. So a report follows the one before it within the interval and one read, even when an
+//! action woke a read in between that sent nothing.
 //!
 //! Role and settings digests are keyed with a random key made at agent start that never leaves
 //! the process. They compare equal only within one message stream, which is all the Hub
@@ -24,14 +23,17 @@ use orbit_agent_vpn::health::Tunnel;
 use orbit_proto::{
     HEARTBEAT_INTERVAL_SECS,
     state::{
-        BrokerConnectionState, BrokerObservation, DnsObservation, DnsResolutionObservation,
-        KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS, TimeObservation,
-        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
+        DnsObservation, DnsResolutionObservation, KernelObservation, NodeState, RoleState,
+        STATE_INTERVAL_SECS, TimeObservation, WireGuardInterfaceState, WireGuardObservation,
+        WireGuardPeerObservation,
     },
 };
 use sha2::{Digest, Sha256};
 
 use orbit_proto::conn_server::{ConnServerInstall, ConnServerObservation};
+
+use orbit_agent::bus::Bus;
+use orbit_proto::ask;
 
 use crate::executor::roles::runtime::ActiveConnServer;
 use crate::executor::roles::{self, Settings, check};
@@ -43,6 +45,8 @@ use crate::executor::{
 use orbit_agent_tools::agent_install::runtime;
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
+/// How long the Hub may take for one report.
+const REPORT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
 const REBOOT_MARKER: &str = "/var/run/reboot-required";
 pub(crate) const RUNTIME_PARTS_DRIFT: &str = "reclaim runtime downloads";
@@ -161,8 +165,6 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             orbit_agent_vpn::tunnel(s.wireguard_interface(), &s.prefix),
             observed_at,
         )),
-        // The observer's loop adds the live client state ([`Broker::observe`]).
-        broker: None,
         // The observer's loop adds its latest resolution probes ([`super::dns::Probes`]), which run on their own
         // cadence.
         dns_resolution: None,
@@ -242,94 +244,6 @@ fn wireguard(
         peers,
         observed_at: Some(timestamp(observed_at)),
     }
-}
-
-/// The broker the agent connects to, without credentials, and its client's live connection state.
-///
-/// The target is worked out on each read: a hub switch moves the running client to another broker
-/// (`executor::hub_switch`) without a restart, so the URL the agent started with is not enough.
-#[derive(Clone)]
-pub struct Broker {
-    /// `ORBIT_NATS_URL` as the agent read it at start, before any hub switch decided the broker.
-    bootstrap: String,
-    switch: crate::hub_switch::Store,
-    state: Arc<dyn Fn() -> BrokerConnectionState + Send + Sync>,
-}
-
-impl Broker {
-    /// The broker of `client`: `bootstrap` unless the hub switch in `switch` decides another.
-    pub fn new(
-        bootstrap: &str,
-        switch: crate::hub_switch::Store,
-        client: async_nats::Client,
-    ) -> Self {
-        Self::with_state(bootstrap, switch, move || match client.connection_state() {
-            async_nats::connection::State::Connected => BrokerConnectionState::Connected,
-            async_nats::connection::State::Disconnected => BrokerConnectionState::Disconnected,
-            async_nats::connection::State::Pending => BrokerConnectionState::Pending,
-        })
-    }
-
-    fn with_state(
-        bootstrap: &str,
-        switch: crate::hub_switch::Store,
-        state: impl Fn() -> BrokerConnectionState + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            bootstrap: bootstrap.to_owned(),
-            switch,
-            state: Arc::new(state),
-        }
-    }
-
-    /// The effective broker now, as the hub switch decides it at start and while the agent runs. An unreadable
-    /// switch state leaves the target unknown rather than naming a broker that may be retired.
-    fn target(&self) -> Option<String> {
-        match self.switch.load() {
-            Ok(switch) => broker_target(crate::hub_switch::effective_nats_url(
-                &self.bootstrap,
-                switch.as_ref(),
-            )),
-            Err(error) => {
-                tracing::debug!(
-                    error = format!("{error:#}"),
-                    "read the hub switch for the broker target"
-                );
-                None
-            }
-        }
-    }
-
-    /// The connection as it is now. Reads the hub switch file, so it runs off the async runtime.
-    fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> BrokerObservation {
-        BrokerObservation {
-            state: Some((self.state)()),
-            target: self.target(),
-            observed_at: Some(timestamp(at)),
-        }
-    }
-}
-
-/// The NATS server list `url` (comma separated) as `scheme://host:port` entries: no userinfo, token, path, query or
-/// fragment survives. An entry that does not parse is left out rather than echoed; `None` when none parses.
-fn broker_target(url: &str) -> Option<String> {
-    let servers: Vec<String> = url
-        .split(',')
-        .map(str::trim)
-        .filter(|server| !server.is_empty())
-        .filter_map(|server| server.parse::<async_nats::ServerAddr>().ok())
-        .filter(|server| !server.host().is_empty())
-        .map(|server| {
-            let host = server.host();
-            let host = if host.contains(':') {
-                format!("[{host}]")
-            } else {
-                host.to_owned()
-            };
-            format!("{}://{host}:{}", server.scheme(), server.port())
-        })
-        .collect();
-    (!servers.is_empty()).then(|| servers.join(","))
 }
 
 /// Truthfully reports the active Conn Server identity digest only when `<state>/conn-server.json` holds
@@ -465,11 +379,11 @@ fn tools_with_root(
     ])
 }
 
-/// Decides when to read and publish: a state whose content changed, a new NATS connection generation, or any state
+/// Decides when to read and publish: a state whose content changed, the Hub that can be reached again, or any state
 /// when [`KEEPALIVE`] passed since the read of the last one published. Only a publish moves that time and records the
 /// digest and generation: a read that sends nothing, or a publish that fails, never puts the next one off.
 struct Sender {
-    /// The content of the last state published, when its read started, and the connected NATS generation it went out on.
+    /// The content of the last state published, when its read started, and how often the Hub had come back.
     last: Option<(String, Instant, Option<u64>)>,
     /// Random UUID generated once per agent process start.
     boot_id: uuid::Uuid,
@@ -492,8 +406,8 @@ impl Sender {
         }
     }
 
-    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, the NATS connection moved
-    /// to a new connected generation, or [`KEEPALIVE`] passed.
+    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, the Hub came back, or
+    /// [`KEEPALIVE`] passed.
     fn stale(&self, now: Instant, connected_generation: Option<u64>) -> bool {
         self.last.as_ref().is_none_or(|(_, at, generation)| {
             (connected_generation.is_some() && *generation != connected_generation)
@@ -543,7 +457,6 @@ fn content(state: &NodeState) -> String {
         // Handshake times, byte counters and sampling times advance on every read: only the facts count.
         (
             state.wireguard.as_ref().map(WireGuardObservation::facts),
-            state.broker.as_ref().map(BrokerObservation::facts),
             state
                 .dns_resolution
                 .as_ref()
@@ -621,7 +534,7 @@ fn drift_signature(roles: &BTreeMap<String, RoleState>) -> DriftSig {
 }
 
 // Local systemd units and containers can start without changing watched ctimes
-// or sending a NATS event. Only recheck drift, remembering exhausted signatures
+// or telling the agent. Only recheck drift, remembering exhausted signatures
 // so neither healthy nodes nor persistent failures need extra steady-state reads.
 #[derive(Default)]
 struct DriftBackoff {
@@ -648,29 +561,27 @@ impl DriftBackoff {
     }
 }
 
-/// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
-/// wakes it after an action; `broker` adds the agent's live NATS connection to each read. `conn_servers` holds the Conn Server
-/// reconciliation outcome of each running Instance. The DNS resolution probes run every
-/// [`super::dns::PROBE_INTERVAL`] on a heartbeat tick, and a probe whose facts changed wakes a read.
+/// Tells the Hub the node's whole state when it can be reached, when it is back, on change and every [`STATE_INTERVAL`].
+/// `changed` wakes it after an action. `conn_servers` holds the Conn Server reconciliation outcome of each running Instance.
+/// The DNS resolution probes run every [`super::dns::PROBE_INTERVAL`] on a tick, and a probe whose facts changed wakes a
+/// read.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    js: async_nats::jetstream::Context,
-    subject: String,
+    bus: Bus,
     settings: Settings,
     node: String,
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
     running: crate::executor::bus::Running,
     conn_servers: Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
-    broker: Broker,
     facts: super::Facts,
-    mut connection: orbit_ai_forwarder::Connection,
 ) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-    // Mark the current connection state seen so an already-connected startup does not race the first tick.
-    let _ = connection.borrow_and_update();
+    let (mut again, hub) = (bus.again(), bus.hub());
+    // How often the Hub came back.
+    let mut generation = 0;
     let mut owners = tokio::task::JoinSet::new();
     let mut last_stamp = None;
     let mut drift_backoff = DriftBackoff::default();
@@ -683,7 +594,7 @@ pub async fn run(
         let (by_action, by_recheck, by_connect) = tokio::select! {
             _ = tick.tick() => (false, false, false),
             () = changed.notified() => (true, false, false),
-            () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => (false, false, true),
+            () = again.wait() => (false, false, true),
             () = async {
                 match drift_next {
                     Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -695,10 +606,8 @@ pub async fn run(
         if by_recheck {
             drift_next = None;
         }
-        let connected_generation = {
-            let (generation, connected) = *connection.borrow_and_update();
-            connected.then_some(generation)
-        };
+        generation += u64::from(by_connect);
+        let connected_generation = hub.borrow().then_some(generation);
         let probed_at = Instant::now();
         let mut by_probe = false;
         if probes.due(probed_at) {
@@ -724,18 +633,11 @@ pub async fn run(
         {
             continue;
         }
-        let (s, n, k, b, f) = (
-            settings.clone(),
-            node.clone(),
-            key.clone(),
-            broker.clone(),
-            facts.clone(),
-        );
+        let (s, n, k, f) = (settings.clone(), node.clone(), key.clone(), facts.clone());
         let resolution = probes.latest();
         let st = conn_servers.clone();
         let mut state = match tokio::task::spawn_blocking(move || {
             let mut state = with_instance_conn_servers(observe(&s, &n, &k), &st);
-            state.broker = Some(b.observe(chrono::Utc::now()));
             state.dns_resolution = resolution;
             state.agent = Some(f.agent_state());
             state
@@ -762,23 +664,14 @@ pub async fn run(
         }
         last_stamp = Some(now_stamp);
         drift_next = drift_backoff.record(drift_signature(&state.roles), Instant::now(), by_action);
-        if !sender.due(&state, read_at, connected_generation) {
+        // The Hub gets the newest once it is back; nothing is kept for it.
+        if connected_generation.is_none() || !sender.due(&state, read_at, connected_generation) {
             continue;
         }
         sender.prepare(&mut state);
-        let payload = match serde_json::to_vec(&state) {
-            Ok(payload) => payload,
-            Err(err) => {
-                tracing::warn!(%err, "encode node state");
-                continue;
-            }
-        };
-        match orbit_proto::kv::put(&js, subject.clone(), payload).await {
-            Ok(()) => {
-                sender.sent(&state, read_at, connected_generation);
-                facts.write_health(state.observed_at);
-            }
-            Err(err) => tracing::warn!(%err, "state put failed"),
+        match bus.ask::<()>(ask::STATE, &state, REPORT).await {
+            Ok(()) => sender.sent(&state, read_at, connected_generation),
+            Err(err) => tracing::warn!(%err, "the Hub did not take the node's state"),
         }
     }
 }
@@ -1276,67 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn broker_target_strips_credentials_tokens_and_paths() {
-        assert_eq!(
-            broker_target("nats://10.6.0.1:4222").as_deref(),
-            Some("nats://10.6.0.1:4222")
-        );
-        for url in [
-            "nats://user:sekret-pass@10.6.0.1:4222",
-            "nats://sekret-token@10.6.0.1:4222/sekret-path?token=sekret-query#sekret",
-        ] {
-            let target = broker_target(url).unwrap();
-            assert_eq!(target, "nats://10.6.0.1:4222");
-            assert!(!target.contains("sekret"), "{target}");
-        }
-        assert_eq!(
-            broker_target("tls://a:b@hub.orbit:4443, nats://[fd00::1]:4222,::not a url::")
-                .as_deref(),
-            Some("tls://hub.orbit:4443,nats://[fd00::1]:4222")
-        );
-        // A bare host takes the default scheme and port, and garbage is never echoed.
-        assert_eq!(
-            broker_target("10.6.0.1").as_deref(),
-            Some("nats://10.6.0.1:4222")
-        );
-        assert_eq!(broker_target("http://sekret@x:1"), None);
-        assert_eq!(broker_target(""), None);
-    }
-
-    #[test]
-    fn broker_reports_the_injected_live_state_without_secrets() {
-        let state = Arc::new(std::sync::Mutex::new(BrokerConnectionState::Connected));
-        let shared = Arc::clone(&state);
-        let switch = tempfile::tempdir().unwrap();
-        let store = crate::hub_switch::Store::in_state_dir(switch.path());
-        let broker = Broker::with_state(
-            "nats://node:SUAsekretseed@10.6.0.1:4222",
-            store,
-            move || *shared.lock().unwrap(),
-        );
-        let now = at("2026-12-18T00:00:30Z");
-        let observed = broker.observe(now);
-        assert_eq!(observed.state, Some(BrokerConnectionState::Connected));
-        assert_eq!(observed.target.as_deref(), Some("nats://10.6.0.1:4222"));
-        assert_eq!(
-            observed.observed_at.as_deref(),
-            Some("2026-12-18T00:00:30Z")
-        );
-        let body = serde_json::to_string(&observed).unwrap();
-        assert!(
-            !body.contains("sekret") && !body.contains("node:"),
-            "{body}"
-        );
-        *state.lock().unwrap() = BrokerConnectionState::Disconnected;
-        assert_eq!(
-            broker.observe(now).state,
-            Some(BrokerConnectionState::Disconnected)
-        );
-    }
-
-    #[test]
     fn counter_and_timestamp_changes_alone_do_not_publish() {
-        let switch = tempfile::tempdir().unwrap();
         let mut sender = Sender::default();
         let now = Instant::now();
         let mut state: NodeState = serde_json::from_value(serde_json::json!({
@@ -1357,25 +1190,15 @@ mod tests {
                 at("2026-12-18T00:00:00Z") + chrono::TimeDelta::seconds(at_secs),
             )
         };
-        let broker = Broker::with_state(
-            "nats://10.6.0.1:4222",
-            crate::hub_switch::Store::new(switch.path().join("none")),
-            || BrokerConnectionState::Connected,
-        );
         state.wireguard = Some(read(Some(1_797_552_000), 100, 0));
-        state.broker = Some(broker.observe(at("2026-12-18T00:00:00Z")));
         sender.sent(&state, now, Some(1));
 
         // Newer handshakes, more traffic, later samples: the same facts.
         state.observed_at += chrono::TimeDelta::seconds(10);
         state.wireguard = Some(read(Some(1_797_552_120), 9_000_000, 10));
-        state.broker = Some(broker.observe(at("2026-12-18T00:00:10Z")));
         assert!(!sender.due(&state, now, Some(1)));
 
-        // A changed broker state, a peer's first handshake or a downed interface is published.
-        let mut changed = state.clone();
-        changed.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
-        assert!(sender.due(&changed, now, Some(1)));
+        // A peer's first handshake or a downed interface is published.
         let mut changed = state.clone();
         changed.wireguard = Some(read(None, 0, 10));
         assert!(sender.due(&changed, now, Some(1)));
@@ -1462,58 +1285,6 @@ mod tests {
         let mut changed = state;
         changed.dns_resolution = None;
         assert!(sender.due(&changed, now, Some(1)));
-    }
-
-    /// A hub switch moves the running client to another broker without a restart: the target follows the switch
-    /// file on each read, and a rollback or an unreadable file never leaves the retired broker reported.
-    #[test]
-    fn broker_target_follows_a_live_hub_switch() {
-        use orbit_proto::hub_switch::{
-            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::hub_switch::Store::in_state_dir(dir.path());
-        const PRIOR: &str = "nats://10.9.0.1:4222";
-        let broker = Broker::with_state(PRIOR, store.clone(), || BrokerConnectionState::Connected);
-        let now = chrono::Utc::now();
-        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
-
-        let mut switch = HubSwitchState::new(
-            HubSwitchPrepare {
-                operation_id: uuid::Uuid::from_u128(42),
-                step_id: "relocate-nats".into(),
-                destination: HubEndpoints::nats("nats://node:sekret@10.9.0.2:4222"),
-                deadline: now + chrono::TimeDelta::seconds(300),
-                wireguard_hub: None,
-            },
-            HubEndpoints::nats(PRIOR),
-            now,
-        );
-        let write = |state: &HubSwitchState| {
-            std::fs::write(store.path(), serde_json::to_vec(state).unwrap()).unwrap();
-        };
-        // Prepared moves nothing yet.
-        write(&switch);
-        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
-        for phase in [HubSwitchPhase::Switched, HubSwitchPhase::Confirmed] {
-            switch.phase = phase;
-            write(&switch);
-            let observed = broker.observe(now);
-            assert_eq!(
-                observed.target.as_deref(),
-                Some("nats://10.9.0.2:4222"),
-                "{phase:?}"
-            );
-            assert!(!serde_json::to_string(&observed).unwrap().contains("sekret"));
-        }
-        // A state file that cannot be read leaves the target unknown.
-        std::fs::write(store.path(), b"not json").unwrap();
-        assert_eq!(broker.observe(now).target, None);
-        assert_eq!(
-            broker.observe(now).state,
-            Some(BrokerConnectionState::Connected)
-        );
     }
 
     fn empty_state() -> NodeState {

@@ -1,4 +1,4 @@
-//! `instance:clone` and `instance:rollback` admission against an in-memory database. NATS is not running, so the
+//! `instance:clone` and `instance:rollback` admission against an in-memory database. There is no message bus, so the
 //! Operations fail at the node; the proof on a real node covers the agent.
 
 use axum::http::{Method, StatusCode};
@@ -565,9 +565,7 @@ fn recording_agent() -> Application {
                 .push((kind.to_owned(), params.clone()));
             Ok(json!({}))
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -669,9 +667,7 @@ fn failing_releases() -> Application {
                 _ => Err("unexpected action".into()),
             }
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -939,9 +935,7 @@ fn readback_fails_agent() -> Application {
                 _ => Err("unexpected action".into()),
             }
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

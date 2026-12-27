@@ -1,5 +1,5 @@
 //! `instance.transfer`: moves a development Instance's container to another app-dev node (Orbit's `instance:transfer`
-//! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
+//! chart, with Swamp replaced by the message bus; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
 //! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
 //!    Hub signs a ticket for exactly that export and has the source offer it (`bulk.offer`, [`crate::bulk`]).

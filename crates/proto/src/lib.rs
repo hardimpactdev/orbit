@@ -1,4 +1,4 @@
-//! Message types and NATS subjects shared by the Orbit Hub and agent.
+//! Message types shared by the Orbit Hub and agent.
 
 #![cfg_attr(
     not(test),
@@ -20,16 +20,18 @@ pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
 pub mod apt_repository;
+pub mod ask;
 pub mod cluster;
 pub mod conn;
 pub mod dependencies;
 mod development_mail;
-pub mod dns_binary;
 pub mod docker;
 #[cfg(feature = "egress")]
 pub mod egress;
+pub mod server_binary;
 pub use development_mail::{DevelopmentMail, MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget};
 pub mod bulk;
+pub mod bus_role;
 pub mod conn_server;
 pub mod firewall;
 pub mod github_credentials;
@@ -41,16 +43,14 @@ pub mod instance_check;
 pub mod instance_inventory;
 pub mod instance_publish;
 pub mod ios_delivery;
-pub mod jetstream;
-pub mod kv;
 pub mod lan_route;
 pub mod macos_app_install;
 pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
-pub mod nats;
 pub mod nested_fleet;
+pub mod node_key;
 pub mod object;
 pub mod pki;
 pub mod production;
@@ -75,11 +75,11 @@ pub use orbit_hub_operations::device_relay;
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
 
-/// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Hub and every agent
+/// The name prefix of a fleet's records when `ORBIT_SUBJECT_PREFIX` is unset. The Hub and every agent
 /// must use the same prefix.
 pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
 
-/// Whether `token` can stand as one NATS subject token (a node name or the subject prefix).
+/// Whether `token` can stand as one subject token (a node name or the subject prefix).
 pub fn is_subject_token(token: &str) -> bool {
     !token.is_empty()
         && !token
@@ -177,7 +177,7 @@ pub fn is_login_user(user: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-/// How often the agent puts its heartbeat into the presence bucket ([`kv::presence_subject`]).
+/// How often the agent looks at its own state and reports it when something changed.
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 
 /// Roles a node can hold.
@@ -230,6 +230,9 @@ pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, PRESENT_NAMES_CAPABILITY];
 
+/// The role of the node that runs the fleet's message bus (`orbit-bus`).
+pub const BUS_ROLE: &str = "bus";
+
 /// The role of the Hub's own node.
 pub const HUB_ROLE: &str = "hub";
 
@@ -248,7 +251,7 @@ pub const ROLES: &[&str] = &[
     "vpn",
     "dns",
     "ingress",
-    "nats",
+    BUS_ROLE,
 ];
 
 /// Whether `role` is one of [`ROLES`].
@@ -309,7 +312,7 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 
 /// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
-/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
+/// Clusters yet. `bus` runs the fleet's one message bus. `dns` owns the fleet's one private DNS
 /// server (`orbit-dns`), which sits next to the `vpn` hub. `mail-dev` runs the fleet's one Mailpit, where every
 /// development Instance's mail goes. The Hub's role is one singleton under both of its names.
 pub const SINGLETON_ROLES: &[&str] = &[
@@ -319,7 +322,7 @@ pub const SINGLETON_ROLES: &[&str] = &[
     "dns",
     "websocket",
     "mail-dev",
-    "nats",
+    BUS_ROLE,
 ];
 
 /// Whether `role` is a fleet-wide singleton role.
@@ -329,10 +332,10 @@ pub fn is_singleton_role(role: &str) -> bool {
 }
 
 /// Roles protected from generic add/remove/relocate after enrollment, ported from Orbit's
-/// `RoleRegistry` (`mutable: false`). `vpn` and `nats` are assigned during `node:add` enrollment; only the
-/// dedicated broker adoption and relocation flow may move `nats`. `dns` comes with `vpn` at enrollment and
+/// `RoleRegistry` (`mutable: false`). `vpn` and `bus` are assigned during `node:add` enrollment; only a
+/// relocation moves `bus`. `dns` comes with `vpn` at enrollment and
 /// stays on the `vpn` owner.
-pub const IMMUTABLE_ROLES: &[&str] = &["vpn", "dns", "nats"];
+pub const IMMUTABLE_ROLES: &[&str] = &["vpn", "dns", BUS_ROLE];
 
 /// Whether `role` is a known role that may be added or removed after enrollment via generic role
 /// endpoints.
@@ -661,9 +664,6 @@ pub mod action {
     /// starts the source's live release at its recorded address, checks readiness, points the upstream back at it and
     /// restarts the work its export stopped.
     pub const INSTANCE_TRANSFER_RESTORE: &str = "instance.transfer_restore";
-    /// Params `{"streams"}`. The whole list of live log streams this node serves; the agent starts and stops streams to
-    /// match it and publishes their events on [`super::subject::log_stream`].
-    pub const LOG_STREAMS_APPLY: &str = "log.streams_apply";
     /// Params `{"process_id", "name"}`. Starts and enables the Process's unit.
     pub const PROCESS_START: &str = "process.start";
     /// Params `{"process_id", "name"}`. Stops and disables the Process's unit.
@@ -776,7 +776,7 @@ pub mod action {
     /// `wireguard_hub` it stages the destination hub passively. Answers the phase and the node's WireGuard public key.
     pub const HUB_SWITCH_PREPARE: &str = "hub_switch.prepare";
     /// Params [`super::hub_switch::HubSwitchStep`]. Switches to the prepared destination while it is authorized:
-    /// persists the switch, then applies the NATS broker, the WireGuard interface, forwarding and the firewall.
+    /// persists the switch, then applies the WireGuard interface, forwarding and the firewall.
     pub const HUB_SWITCH_EXECUTE: &str = "hub_switch.execute";
     /// Params [`super::hub_switch::HubSwitchStep`]. Confirms a switched step before its deadline; it never rolls
     /// back afterwards.
@@ -794,30 +794,6 @@ pub mod action {
     /// "peers": [{"public_key", "last_handshake", "rx_bytes", "tx_bytes"}]}` as the kernel runs it now, the latest
     /// handshake in Unix seconds or null. A hub relocation reads it to prove fresh handshakes with every peer.
     pub const VPN_HUB_HANDSHAKES: &str = "vpn.hub_handshakes";
-    /// Params [`super::hub_switch::BrokerPassiveInstall`]. On a broker handoff's destination: installs the pinned
-    /// `nats-server`, its unit and its validated config with the source's `server_name`, and leaves
-    /// `nats-server.service` stopped until the populated store is imported and verified.
-    pub const BROKER_PASSIVE_INSTALL: &str = "broker.passive_install";
-    /// Params [`super::hub_switch::BrokerHandoffStage`]. Persists one side of a broker handoff while the old broker
-    /// still runs. The source starts its WireGuard HTTPS listener and answers `{"certificate_sha256"}`; the destination
-    /// starts pulling, and imports and activates on its own once the source has exported.
-    pub const BROKER_HANDOFF_STAGE: &str = "broker.handoff_stage";
-    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the source: masks `nats-server.service`, stops it and waits
-    /// until its process has exited, then exports the stopped store for the staged pull. The answer may never arrive:
-    /// the broker that would carry it is gone.
-    pub const BROKER_SOURCE_FENCE: &str = "broker.source_fence";
-    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the fenced source: exports the stopped store again, or
-    /// answers the existing manifest.
-    pub const BROKER_EXPORT: &str = "broker.export";
-    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the destination: one staged pull over WireGuard HTTPS and
-    /// the verified import of the store; the broker stays stopped.
-    pub const BROKER_PULL_IMPORT: &str = "broker.pull_import";
-    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the destination: starts the imported broker and records that
-    /// it accepts writes, after which no rollback restarts the fenced source.
-    pub const BROKER_ACTIVATE: &str = "broker.activate";
-    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the fenced source: stops serving, removes the staged archive
-    /// and its TLS identity, and keeps the broker masked for good.
-    pub const BROKER_RETIRE: &str = "broker.retire";
     /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
     /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
     pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
@@ -852,8 +828,8 @@ pub mod action {
     /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
     /// macOS [`super::scaleset::MacosRunRequest`]), then verifies cleanup.
     pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
-    /// Signs one Hub-approved macOS release artifact on `mini` via shared JetStream object
-    /// channels ([`super::macos_signing::SignOrder`] -> [`super::macos_signing::SignReceipt`]:
+    /// Signs one Hub-approved macOS release artifact on `mini` over the bulk
+    /// lane ([`super::macos_signing::SignOrder`] -> [`super::macos_signing::SignReceipt`]:
     /// `.app` ZIP via [`super::macos_signing::AppSignOrder`] or standalone arm64 binary `tar.gz`
     /// via [`super::macos_signing::BinarySignOrder`]).
     pub const MACOS_APP_SIGN: &str = "macos.app_sign";
@@ -933,7 +909,6 @@ pub mod action {
         INSTANCE_TRANSFER_IMPORT,
         INSTANCE_TRANSFER_PUBLISH_CONN,
         INSTANCE_TRANSFER_RESTORE,
-        LOG_STREAMS_APPLY,
         PROCESS_START,
         PROCESS_STOP,
         PROCESS_RESTART,
@@ -974,13 +949,6 @@ pub mod action {
         VPN_HUB_FENCE,
         VPN_HUB_RETIRE,
         VPN_HUB_HANDSHAKES,
-        BROKER_PASSIVE_INSTALL,
-        BROKER_HANDOFF_STAGE,
-        BROKER_SOURCE_FENCE,
-        BROKER_EXPORT,
-        BROKER_PULL_IMPORT,
-        BROKER_ACTIVATE,
-        BROKER_RETIRE,
         NODE_POOL_EXPAND,
         INCUS_PEER_CLIENT_IDENTITY,
         INCUS_PEER_TRUST_ENSURE,
@@ -997,282 +965,54 @@ pub mod action {
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.
 pub const DEFAULT_AGENT_UNIT: &str = "orbit-agent.service";
 
-/// NATS subjects. Each takes the configured subject prefix.
-pub mod subject {
-    /// `_INBOX.<node>`: the inbox prefix of the node's agent. Its replies (JetStream acks, pulled
-    /// orders) arrive under it, and its NATS user may subscribe to nothing else.
-    pub fn inbox(node: &str) -> String {
-        format!("_INBOX.{node}")
-    }
+/// Orders one agent runs at once, each on its own task. A long order (a database import) holds one slot.
+pub const ORDER_SLOTS: usize = 8;
 
-    /// Checks that a node supplied a reply subject inside its own private inbox.
-    pub fn own_inbox(node: &str, reply: &str) -> bool {
-        let mut tokens = reply.split('.');
-        super::is_subject_token(node)
-            && tokens.next() == Some("_INBOX")
-            && tokens.next() == Some(node)
-            && tokens.next().is_some_and(super::is_subject_token)
-            && tokens.all(super::is_subject_token)
-    }
+/// The code a node refuses an order with that it could not take now, such as while its agent restarts itself or its
+/// journal cannot be written. Nothing ran, or what ran is not known: the Hub calls again.
+pub const ORDER_UNAVAILABLE: &str = "order.unavailable";
 
-    /// `<prefix>.events.<type>`: one record event, such as `orbit.events.instance.updated`. Only the Hub publishes
-    /// here; API clients subscribe to [`events_all`].
-    pub fn events(prefix: &str, event_type: &str) -> String {
-        format!("{prefix}.events.{event_type}")
-    }
-
-    /// Wildcard that matches every record event.
-    pub fn events_all(prefix: &str) -> String {
-        format!("{prefix}.events.>")
-    }
-
-    /// One profile's live event, or its wildcard when `event_type` is `>`.
-    pub fn profile_events(prefix: &str, profile: i64, event_type: &str) -> String {
-        format!("{prefix}.profiles.{profile}.{event_type}")
-    }
-
-    /// Wildcard for all profile events, for the Hub's events stream.
-    pub fn profiles_all(prefix: &str) -> String {
-        format!("{prefix}.profiles.>")
-    }
-
-    /// `<prefix>.agent.<node>.orders`: the node's orders, one per whole action, on the orders stream.
-    pub fn orders(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.orders")
-    }
-
-    /// Wildcard that matches every node's orders.
-    pub fn orders_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.orders")
-    }
-
-    /// `<prefix>.agent.<node>.receipts`: the node's receipts, one per order, on the receipts stream.
-    pub fn receipts(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.receipts")
-    }
-
-    /// Wildcard that matches every node's receipts.
-    pub fn receipts_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.receipts")
-    }
-
-    /// The node a receipt subject names, or None when the subject is not a receipt subject.
-    pub fn receipt_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
-        subject
-            .strip_prefix(prefix)?
-            .strip_prefix(".agent.")?
-            .strip_suffix(".receipts")
-            .filter(|node| super::is_subject_token(node))
-    }
-
-    /// `<prefix>.agent.<node>.schedule_runs`: one [`super::ScheduleRun`] request per ended Schedule run. The Hub
-    /// answers [`super::ScheduleRunReply`] once it holds the run; until then the node keeps the run and sends it again.
-    pub fn schedule_runs(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.schedule_runs")
-    }
-
-    /// Wildcard that matches every node's Schedule runs.
-    pub fn schedule_runs_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.schedule_runs")
-    }
-
-    /// `<prefix>.agent.<node>.power`: one [`super::PowerNotice`] request for a local idle sleep or wake on a visit.
-    /// The Hub answers [`super::PowerNoticeReply`] once its record
-    /// follows; until then the node sends the notice again.
-    pub fn power(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.power")
-    }
-
-    /// Wildcard that matches every node's power notices.
-    pub fn power_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.power")
-    }
-
-    /// The node a power notice subject names, or None when the subject is not one.
-    pub fn power_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
-        subject
-            .strip_prefix(prefix)?
-            .strip_prefix(".agent.")?
-            .strip_suffix(".power")
-            .filter(|node| super::is_subject_token(node))
-    }
-
-    /// The node a Schedule run subject names, or None when the subject is not one.
-    pub fn schedule_runs_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
-        subject
-            .strip_prefix(prefix)?
-            .strip_prefix(".agent.")?
-            .strip_suffix(".schedule_runs")
-            .filter(|node| super::is_subject_token(node))
-    }
-
-    /// `<prefix>.agent.<node>.progress`: one [`super::Progress`] per phase of a running whole action. Plain NATS, not
-    /// stored: the receipt carries every phase again.
-    pub fn progress(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.progress")
-    }
-
-    /// Wildcard that matches every node's progress.
-    pub fn progress_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.progress")
-    }
-
-    /// The node a progress subject names, or None when the subject is not a progress subject.
-    pub fn progress_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
-        subject
-            .strip_prefix(prefix)?
-            .strip_prefix(".agent.")?
-            .strip_suffix(".progress")
-            .filter(|node| super::is_subject_token(node))
-    }
-
-    /// `<prefix>.logs.<node>.<stream>`: the `log.lines` and `log.ended` events of one live log stream.
-    pub fn log_stream(prefix: &str, node: &str, stream: &str) -> String {
-        format!("{prefix}.logs.{node}.{stream}")
-    }
-
-    /// `<prefix>.agent.<node>.object`: the node's requests to the Hub for bulk tickets and certificates or
-    /// GitHub credentials.
-    /// The Hub answers only on the node's own inbox.
-    pub fn object_read(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.object")
-    }
-
-    /// `<prefix>.agent.<node>.rpc`: the Hub's calls to the node ([`super::rpc`]), Core NATS request/reply. Only the
-    /// Hub publishes here; the node answers once on each request's reply subject.
-    pub fn rpc(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.rpc")
-    }
-
-    /// Wildcard that matches those requests of every node.
-    pub fn object_read_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.object")
-    }
-
-    /// The node such a subject names, or None when the subject is not one.
-    pub fn object_read_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
-        subject
-            .strip_prefix(prefix)?
-            .strip_prefix(".agent.")?
-            .strip_suffix(".object")
-            .filter(|node| super::is_subject_token(node))
-    }
-}
-
-/// JetStream names (Orbit's ADR 0271): one orders stream and one receipts stream per subject prefix.
-pub mod stream {
-    fn name(prefix: &str, kind: &str) -> String {
-        format!("{}_{kind}", prefix.to_ascii_uppercase().replace('-', "_"))
-    }
-
-    /// The orders stream: work queue, kept until the node acknowledges each order.
-    pub fn orders(prefix: &str) -> String {
-        name(prefix, "ORDERS")
-    }
-
-    /// The replay stream for fleet and profile events.
-    pub fn events(prefix: &str) -> String {
-        name(prefix, "EVENTS")
-    }
-
-    /// The receipts stream: work queue, kept until the Hub acknowledges each receipt.
-    pub fn receipts(prefix: &str) -> String {
-        name(prefix, "RECEIPTS")
-    }
-
-    /// Limits-retained Conn observations. Tasks and Conn can use separate consumers.
-    pub fn conn_observations(prefix: &str) -> String {
-        name(prefix, "CONN_OBSERVATIONS")
-    }
-
-    /// The durable consumer one node's agent pulls its orders from.
-    pub fn node_consumer(node: &str) -> String {
-        format!("node-{node}")
-    }
-
-    /// The durable consumer the Hub reads every receipt from.
-    pub const HUB_RECEIPTS: &str = "hub-receipts";
-
-    /// The name [`HUB_RECEIPTS`] had before. A work queue takes one of the two at a time, so the Hub hands the receipts
-    /// over from one to the other and never holds both.
-    pub const LEGACY_HUB_RECEIPTS: &str = "gateway-receipts";
-
-    /// The durable consumer the Hub reads Conn observations from.
-    pub const HUB_CONN: &str = "hub-conn";
-
-    /// The name [`HUB_CONN`] had before. It goes once [`HUB_CONN`] replayed what it had not acknowledged.
-    pub const LEGACY_HUB_CONN: &str = "gateway-conn";
-
-    /// Orders one agent runs at once, each on its own task. A long order (a database import) holds one slot.
-    pub const ORDER_SLOTS: usize = 8;
-
-    /// How many of a node's orders may be delivered and not yet acknowledged: well above [`ORDER_SLOTS`], so a long
-    /// order that keeps sending progress acknowledgements never stops the server from delivering the next one.
-    pub const ORDER_ACK_PENDING: i64 = 64;
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn a_running_order_never_blocks_delivery_of_the_next() {
-            assert!(super::ORDER_ACK_PENDING > i64::try_from(super::ORDER_SLOTS).unwrap());
-        }
-    }
-}
-
-/// One whole action for one node, as the Hub publishes it on the orders stream. The id is the
-/// order's identity everywhere: the JetStream message id, the agent's journal key and the receipt's
-/// `order`. The same Operation step always has the same id, so a resent order is answered from the
-/// agent's journal and never runs twice.
+/// One whole action for one node. The id is the order's identity everywhere: in the call that carries it, signed
+/// ([`orbit_bus_proto::order`]), and in the node's journal. The same Operation step always has the same id, so an order
+/// that comes again is answered from the journal and never runs twice.
 ///
-/// The params are never in the clear: `sealed` is a box only the node's seal key opens, bound to
-/// the id, kind, node and expiry ([`Order::sealed`], [`Order::open`]).
-///
-/// An agent reads every order with the version it runs, the order that updates it included. A
-/// member a newer Hub added is ignored; an order with `params` in the clear is refused.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "ArrivedOrder")]
+/// The params can hold passwords. They are wiped when the order is dropped, and never shown.
+#[derive(Clone, PartialEq)]
 pub struct Order {
     pub id: String,
     pub kind: String,
-    /// The params, sealed to the node's public seal key (base64).
-    pub sealed: String,
+    pub params: serde_json::Value,
     /// The agent refuses the order after this time: the Hub no longer waits for it.
     pub expires_at: DateTime<Utc>,
 }
 
-/// An [`Order`] as it arrives.
-#[derive(Deserialize)]
-struct ArrivedOrder {
-    id: String,
-    kind: String,
-    sealed: String,
-    expires_at: DateTime<Utc>,
-    /// Never sent. Its presence means a sender put the params in the clear.
-    #[serde(default)]
-    params: Option<serde::de::IgnoredAny>,
-}
-
-impl TryFrom<ArrivedOrder> for Order {
-    type Error = &'static str;
-
-    fn try_from(order: ArrivedOrder) -> Result<Self, Self::Error> {
-        if order.params.is_some() {
-            return Err("an order's params are sealed, never in the clear");
-        }
-        Ok(Self {
-            id: order.id,
-            kind: order.kind,
-            sealed: order.sealed,
-            expires_at: order.expires_at,
-        })
+impl std::fmt::Debug for Order {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Order")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
     }
 }
 
-/// The agent's answer to one order, on the receipts stream.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Receipt {
-    pub order: String,
-    pub result: ActionResult,
+impl Drop for Order {
+    fn drop(&mut self) {
+        zeroize_value(&mut self.params);
+    }
+}
+
+/// Overwrites every string inside `value` in place, so that a JSON tree with secrets (such as one-use JIT configs or
+/// tokens) does not linger in memory.
+pub fn zeroize_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    use zeroize::Zeroize as _;
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(zeroize_value),
+        Value::Object(map) => map.values_mut().for_each(zeroize_value),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 /// One phase of a running whole action: `running` when it starts, then `done`, `skipped` (its result was already there)
@@ -1598,10 +1338,6 @@ mod tests {
             serde_json::from_value(value).expect("a member added later is ignored")
         }
 
-        let order: Order = read(json!({
-            "id": "op.ping.0", "kind": "ping", "sealed": "box", "expires_at": "2026-12-07T12:00:00Z"
-        }));
-        assert_eq!(order.id, "op.ping.0");
         let run: ScheduleRun = read(json!({
             "instance_id": 3, "schedule_id": "nightly", "finished_at": "2026-12-07T12:00:00Z",
             "status": "success", "result": "success", "exit_code": 0, "timer_state": null
@@ -1668,79 +1404,10 @@ mod tests {
     }
 
     #[test]
-    fn subjects() {
-        let p = DEFAULT_SUBJECT_PREFIX;
-        assert_eq!(subject::orders(p, "local"), "orbit.agent.local.orders");
-        assert_eq!(
-            subject::receipts("next", "local"),
-            "next.agent.local.receipts"
-        );
-        assert_eq!(subject::receipts_all(p), "orbit.agent.*.receipts");
-        assert_eq!(
-            subject::receipt_node("alt", "alt.agent.beast.receipts"),
-            Some("beast")
-        );
-        assert_eq!(subject::receipt_node("alt", "alt.agent.beast.orders"), None);
-        assert_eq!(
-            subject::receipt_node("alt", "orbit.agent.beast.receipts"),
-            None
-        );
-        assert_eq!(stream::orders("orbit-alt"), "ORBIT_ALT_ORDERS");
-        assert_eq!(stream::receipts(p), "ORBIT_RECEIPTS");
+    fn order_ids_name_a_journal_file() {
         assert!(is_order_id("4c1f-0a.3"));
-        assert!(!is_order_id("../etc"));
-        assert!(!is_order_id(""));
-        assert_eq!(
-            subject::log_stream("alt", "beast", "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"),
-            "alt.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
-        );
-        assert_eq!(
-            subject::object_read("alt", "beast"),
-            "alt.agent.beast.object"
-        );
-        assert_eq!(subject::object_read_all("alt"), "alt.agent.*.object");
-        assert_eq!(
-            subject::object_read_node("alt", "alt.agent.beast.object"),
-            Some("beast")
-        );
-        assert_eq!(
-            subject::object_read_node("alt", "alt.agent.a.b.object"),
-            None
-        );
-        assert_eq!(subject::inbox("beast"), "_INBOX.beast");
-    }
-
-    #[test]
-    fn replies_require_a_concrete_subject_in_the_nodes_own_inbox() {
-        for valid in ["_INBOX.a.x", "_INBOX.a.mux.request-01"] {
-            assert!(subject::own_inbox("a", valid), "{valid:?}");
-        }
-        for invalid in [
-            "_INBOX.b.x",
-            "_INBOX.ab.x",
-            "$JS.API.STREAM.DELETE.ORBIT_ORDERS",
-            "$KV.orbit_presence.victim",
-            "_INBOX.a",
-            "_INBOX.a.",
-            "_INBOX.a.x.",
-            "_INBOX.a..b",
-            "_INBOX.a.*",
-            "_INBOX.a.x.>",
-            "_INBOX.a.x*y",
-            "_INBOX.a.x y",
-            "_INBOX.a.x\ty",
-            "_INBOX.a.x\ny",
-            "_INBOX.a.x\0y",
-            "_INBOX.a.x\u{a0}y",
-            "_INBOX.a.x\u{7f}y",
-        ] {
-            assert!(!subject::own_inbox("a", invalid), "{invalid:?}");
-        }
-        for node in ["", "a.b", "*", ">", "a b", "a\tb", "a\0b"] {
-            assert!(
-                !subject::own_inbox(node, &format!("_INBOX.{node}.x")),
-                "{node:?}"
-            );
+        for bad in ["", "../etc", ".a", "a/b"] {
+            assert!(!is_order_id(bad), "{bad}");
         }
     }
 
@@ -1784,7 +1451,7 @@ mod tests {
         assert!(is_role("app-dev"));
         assert!(is_role("vpn"));
         assert!(is_role("dns"));
-        assert!(is_role("nats"));
+        assert!(is_role("bus"));
         assert!(!is_role("relay"));
     }
 
@@ -1803,10 +1470,10 @@ mod tests {
                 !roles_conflict("websocket", role),
                 "websocket should share a node with {role}"
             );
-            // The broker starts next to the Hub and may later run anywhere.
+            // The message bus starts next to the Hub and may later run anywhere.
             assert!(
-                !roles_conflict("nats", role),
-                "nats should share a node with {role}"
+                !roles_conflict("bus", role),
+                "bus should share a node with {role}"
             );
             assert!(
                 !roles_conflict("mail-dev", role),
@@ -1827,7 +1494,7 @@ mod tests {
             ("hub", "vpn"),
             ("hub", "websocket"),
             ("hub", "dns"),
-            ("hub", "nats"),
+            ("hub", "bus"),
         ] {
             assert!(!roles_conflict(a, b), "unexpected conflict for ({a}, {b})");
             assert!(!roles_conflict(b, a), "unexpected conflict for ({b}, {a})");
@@ -1864,7 +1531,7 @@ mod tests {
             "dns",
             "websocket",
             "mail-dev",
-            "nats",
+            BUS_ROLE,
         ] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
@@ -1881,7 +1548,7 @@ mod tests {
         }
         assert!(!is_mutable_role("vpn"));
         assert!(!is_mutable_role("dns"));
-        assert!(!is_mutable_role("nats"));
+        assert!(!is_mutable_role("bus"));
         assert!(!is_mutable_role("unknown"));
         for role in [
             "hub",
@@ -1940,12 +1607,21 @@ mod tests {
     }
 
     #[test]
-    fn an_order_with_params_in_the_clear_is_refused() {
-        let clear = json!({
-            "id": "op.0", "kind": "ping", "params": {"password": "x"}, "sealed": "AA==",
-            "expires_at": "2026-12-07T10:00:00Z"
-        });
-        assert!(serde_json::from_value::<Order>(clear).is_err());
+    fn an_order_never_shows_its_params() {
+        let order = Order {
+            id: "op.0".into(),
+            kind: "ping".into(),
+            params: json!({"password": "hunter2"}),
+            expires_at: Utc::now(),
+        };
+        let shown = format!("{order:?}");
+        assert!(
+            shown.contains("ping") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        let mut params = json!({"a": ["hunter2", {"b": "hunter2"}], "n": 1});
+        zeroize_value(&mut params);
+        assert_eq!(params, json!({"a": ["", {"b": ""}], "n": 1}));
     }
 
     #[test]

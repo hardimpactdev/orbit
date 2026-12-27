@@ -13,7 +13,7 @@ use tokio::{
 };
 
 // The proxy cannot fetch or issue credentials, sign proofs, or send arbitrary
-// NATS requests. Only these two operations cross the local socket.
+// calls to the Hub. Only these two operations cross the local socket.
 #[derive(Serialize, Deserialize)]
 enum Request {
     Verify(InstanceCredential),

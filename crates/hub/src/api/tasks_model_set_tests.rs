@@ -13,9 +13,6 @@
 //! - a Conn Server's model or effort refusal stays a visible `turn_failed` with no fallback;
 //! - refusals change nothing, and `task:start` takes no model list or request cap;
 //! - an inherited Project change reaches a role at its next dispatch, and never the turn that is running.
-//!
-//! The tests that need the live JetStream snapshot bucket are `#[ignore]`d; run them with `ORBIT_TEST_NATS_SERVER` set
-//! to a `nats-server` binary and `--ignored`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
@@ -186,15 +183,7 @@ impl FakeConn {
 }
 
 fn app(conn: Arc<FakeConn>) -> Application {
-    app_on(conn, None)
-}
-
-/// The same Hub on a live NATS server when `nats` is given.
-fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application {
     crate::app::testing_builder(move |state| {
-        if let Some(nats) = &nats {
-            state.nats = nats.clone();
-        }
         let conn = Arc::clone(&conn);
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
@@ -221,7 +210,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
     .create()
 }
@@ -1535,19 +1524,6 @@ async fn two_tasks_reusing_one_request_id_keep_their_own_rows_selections_and_acc
     .await;
 }
 
-/// Boots the live NATS server and the Hub on it.
-async fn live(conn: &Arc<FakeConn>) -> (crate::nats_auth::tests::Live, Application) {
-    let live = crate::nats_auth::tests::Live::start(&[]).await;
-    let app = app_on(Arc::clone(conn), Some(live.hub.clone()));
-    (live, app)
-}
-
-async fn live_hub(app: &Application) -> (TestState, i64) {
-    let (s, project) = hub(app).await;
-    s.bus.setup().await.unwrap();
-    (s, project)
-}
-
 const PROJECT: &str = "/api/v1/projects/shop";
 
 /// A Project `task_models` update that must succeed.
@@ -1817,19 +1793,11 @@ async fn task_family_settings_validate_keys_without_freezing_a_release() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn task_family_live_nats_promotion_reaches_new_requests_and_never_a_sent_one() {
+async fn task_family_promotion_reaches_new_requests_and_never_a_sent_one() {
     let conn = Arc::new(FakeConn::default());
-    let (_live, app) = live(&conn).await;
+    let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = live_hub(&app).await;
-        let catalog = async_nats::jetstream::new(s.nats.clone())
-            .create_key_value(async_nats::jetstream::kv::Config {
-                bucket: "orbit_ai_router_snapshot".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let (s, project) = hub(&app).await;
         db::sql(
             "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
              VALUES (1, 'http://127.0.0.1:9', 'fixture', '', '')",
@@ -1844,7 +1812,15 @@ async fn task_family_live_nats_promotion_reaches_new_requests_and_never_a_sent_o
                 "models":[{"provider":"codex","id":release},{"provider":"claude","id":"claude-opus-5-5"}],
                 "offered":{"codex":[release],"claude":["claude-opus-5-5"]}
             });
-            catalog.put("snapshot", serde_json::to_vec(&snapshot).unwrap().into()).await.unwrap();
+            db::sql(
+                "INSERT INTO ai_router_documents (name, version, payload) VALUES ('snapshot', 1, ?1)
+                 ON CONFLICT (name) DO UPDATE SET version = version + 1, payload = excluded.payload",
+            )
+            .unwrap()
+            .bind(snapshot.to_string())
+            .statement()
+            .await
+            .unwrap();
         };
         publish("gpt-6.3-astra").await;
         project_models(&s, json!({"implementer": chosen("codex", "astra", "high")})).await;

@@ -27,19 +27,14 @@ use tokio::{
 
 use super::{BridgeState, Forwarder, PeerIdentity};
 use crate::{
-    Access, Change, InstanceCredential, SealedRouter, Update, Version,
-    access::tests::{HUB, key, snapshot},
+    Access, InstanceCredential, Router, RouterKey,
+    access::tests::{key, snapshot},
 };
 
 const DEFAULT: i64 = 1;
 const TASK: i64 = 2;
 const SIBLING: i64 = 3;
 const NODE_KEY: &str = "orbit-node-synthetic-key";
-
-/// These tests seal nothing: `sealed:` stands for the box.
-fn open(sealed: &str) -> Option<String> {
-    sealed.strip_prefix("sealed:").map(str::to_owned)
-}
 
 /// One request as the stand-in router received it, and the sender of its answer's chunks.
 struct Received {
@@ -134,11 +129,11 @@ impl Bridge {
         let access = Arc::new(Access::default());
         let keys = [DEFAULT, TASK, SIBLING].map(|id| key(id, 'A'));
         let mut state = snapshot(1, &keys.each_ref());
-        state.router = Some(SealedRouter {
+        state.router = Some(Router {
             url: format!("http://{router}/proxy"),
-            sealed_key: format!("sealed:{NODE_KEY}"),
+            key: RouterKey::new(NODE_KEY.into()),
         });
-        assert!(access.replace(state, &open));
+        assert!(access.replace(state));
         Self::start(access).await
     }
 
@@ -338,16 +333,9 @@ async fn a_destroyed_or_revoked_instance_is_refused_at_once_and_its_siblings_kee
     bridge.access.evict(TASK);
     assert_eq!(bridge.refusal(TASK, &key(TASK, 'A')).await, invalid);
     // The Hub revokes. No destroy on the node is needed.
-    let revoked = Update {
-        version: Version {
-            hub: HUB,
-            revision: 2,
-        },
-        change: Change::Revoked {
-            instance_id: SIBLING,
-        },
-    };
-    assert!(bridge.access.apply(revoked, &open));
+    let mut revoked = snapshot(2, &[&key(DEFAULT, 'A'), &key(TASK, 'A')]);
+    revoked.router = bridge.access.upstreams().1;
+    assert!(bridge.access.replace(revoked));
     assert_eq!(bridge.refusal(SIBLING, &key(SIBLING, 'A')).await, invalid);
     works(DEFAULT).await;
 }
@@ -378,14 +366,14 @@ async fn a_node_without_a_router_or_without_state_says_so() {
         bridge.refusal(DEFAULT, &own).await,
         refused(503, "model_credentials_unavailable")
     );
-    bridge.access.replace(snapshot(1, &[&own]), &open);
+    bridge.access.replace(snapshot(1, &[&own]));
     assert_eq!(
         bridge.refusal(DEFAULT, &own).await,
         refused(503, "model_router_unavailable")
     );
     let mut off = snapshot(2, &[&own]);
     off.models = false;
-    bridge.access.replace(off, &open);
+    bridge.access.replace(off);
     assert_eq!(
         bridge.refusal(DEFAULT, &own).await,
         refused(404, "model_route_not_found")

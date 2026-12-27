@@ -8,13 +8,15 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use orbit_agent::bus::Bus;
+use orbit_proto::ask;
 use orbit_proto::managed;
 use orbit_proto::state::ToolUpdateState;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::app_permissions::{AppPermissions, Probe, SystemProbe};
-use super::{config, host, ipc};
+use super::{config, host};
 
 /// How often the macOS agent runs upstream outdated checks in the background.
 pub const OUTDATED_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -42,7 +44,7 @@ struct CachedUpdates {
     checked_at: Option<DateTime<Utc>>,
 }
 
-/// Shared state connecting the macOS observer, NATS policy watcher, Hub order consumer, and
+/// Shared state connecting the macOS observer, policy refresher, the Hub's orders, and
 /// local `Orbit.app` IPC push stream.
 pub struct MacSync {
     state_dir: String,
@@ -124,21 +126,12 @@ impl MacSync {
         self.rebuild_filtered_snapshot();
     }
 
-    /// Fetches the node's authoritative managed policy inventory from the Hub over NATS.
-    pub async fn sync_policy_from_hub(
-        &self,
-        handle: &ipc::NatsHandle,
-    ) -> Result<managed::Inventory, String> {
-        let subj = managed::subject(&handle.prefix, &handle.node);
-        let reply = tokio::time::timeout(
-            MANAGED_FETCH_TIMEOUT,
-            handle.client.request(subj, Vec::new().into()),
-        )
-        .await
-        .map_err(|_| "timed out querying Hub for adopted tools".to_owned())?
-        .map_err(|err| format!("failed to query Hub for adopted tools: {err}"))?;
-        let inv: managed::Inventory = serde_json::from_slice(&reply.payload)
-            .map_err(|err| format!("invalid managed inventory from Hub: {err}"))?;
+    /// Fetches the node's authoritative managed policy inventory from the Hub.
+    pub async fn sync_policy_from_hub(&self, bus: &Bus) -> Result<managed::Inventory, String> {
+        let inv: managed::Inventory = bus
+            .ask(ask::MANAGED, &(), MANAGED_FETCH_TIMEOUT)
+            .await
+            .map_err(|err| format!("failed to query Hub for adopted tools: {err}"))?;
         self.set_managed(inv.clone());
         Ok(inv)
     }

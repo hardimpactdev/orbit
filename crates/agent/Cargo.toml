@@ -8,18 +8,18 @@ license.workspace = true
 orbit-proto = { path = "../proto", features = ["egress", "macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-bulk = { path = "../bulk" }
+orbit-bus-client.workspace = true
 orbit-bus-proto = { workspace = true, features = ["authority"] }
 orbit-command = { path = "../command" }
 orbit-git = { path = "../git" }
 orbit-redact = { path = "../redact" }
 anyhow.workspace = true
-async-nats.workspace = true
 base64.workspace = true
+bytes = "1"
 chrono.workspace = true
 futures.workspace = true
 libc.workspace = true
 rustix = { version = "1", features = ["event", "fs", "net", "process"] }
-nkeys.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
@@ -53,8 +53,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-agent-database = { path = "../agent-database" }
 orbit-agent-tools = { path = "../agent-tools" }
-orbit-broker-inspect = { path = "../broker-inspect" }
-orbit-broker-handoff = { path = "../broker-handoff" }
 orbit-agent-vpn = { path = "../agent-vpn" }
 orbit-vpn-zone = { path = "../vpn-zone" }
 orbit-caddy = { path = "../caddy" }
@@ -64,13 +62,12 @@ orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 hmac.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
-# The broker handoff's archive encryption (ChaCha20-Poly1305); the same ring rustls uses.
-ring = "0.17"
 regex.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tokio-websockets = { version = "0.13.3", features = ["client", "rand", "sha1_smol"] }
+x509-parser = "0.18"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 # The in-process WireGuard data plane of the macOS agent: no wg-quick and no Homebrew.
@@ -84,14 +81,15 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["h
 
 [dev-dependencies]
 ed25519-dalek = { version = "2", default-features = false }
+orbit-bus = { path = "../orbit-bus" }
 orbit-core-yaml = { path = "../core-yaml" }
 axum.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 regex.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 tokio-websockets = { version = "0.13.3", features = ["server"] }
 orbit-agent-vpn = { path = "../agent-vpn", features = ["test-util"] }
 orbit-caddy = { path = "../caddy", features = ["test-util"] }

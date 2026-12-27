@@ -1,24 +1,23 @@
-//! The agent's answers to the Hub's calls over Core NATS, served beside the order consumer.
+//! The agent's answers to the Hub's calls over the message bus, served beside its orders.
 //! Cancellation can fence a queued order in the journal. Calls use no Instance lock or order slot.
 
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
-    CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
-    DatabaseTables, DependencyScan, DockerProcessState, FirewallList, Handler, NodeDoctor,
-    ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables,
-    TableNames, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt,
-    TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
+    AnnotationDeliver, AnnotationDeliverReply, CaddyMetricsDiscovery, CancelOrder,
+    CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan,
+    DockerProcessState, FirewallList, Handler, NodeDoctor, OrderOutcome, OrderOutcomeReply,
+    ProcessLogs, ProcessLogsReply, QueryRows, RunningOrders, ScheduleLogs, ScheduleLogsReply,
+    SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply,
+    TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
-use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
+use super::{Context, bus::NodeOrders, database, firewall, processes, schedules};
 
 /// Answers calls with the agent's [`Context`].
 pub(crate) struct Calls(
     pub Arc<Context>,
-    pub Running,
-    pub Journal,
+    pub Arc<NodeOrders>,
     pub Arc<orbit_agent::conn_relay::Relay<crate::observer::conn::Guests>>,
 );
 
@@ -41,40 +40,40 @@ impl Handler for Calls {
         &self,
         call: AnnotationDeliver,
     ) -> Result<AnnotationDeliverReply, String> {
-        self.3.annotation_deliver(call, self.host_prompt()).await
+        self.2.annotation_deliver(call, self.host_prompt()).await
     }
 
     async fn model_catalog_deliver(
         &self,
         call: orbit_proto::rpc::ModelCatalogDeliver,
     ) -> Result<orbit_proto::rpc::ModelCatalogReply, String> {
-        self.3.model_catalog_deliver(call, self.host_prompt()).await
+        self.2.model_catalog_deliver(call, self.host_prompt()).await
     }
 
     async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
         crate::observer::conn::Guests(self.0.roles.clone())
             .require_managed_cli(&call)
             .await?;
-        self.3.task_turn(call).await
+        self.2.task_turn(call).await
     }
 
     async fn task_metrics(&self, call: TaskMetrics) -> Result<TaskMetricsReply, String> {
-        self.3.task_metrics(call).await
+        self.2.task_metrics(call).await
     }
 
     async fn task_history(&self, call: TaskHistory) -> Result<TaskHistoryReply, String> {
-        self.3.task_history(call).await
+        self.2.task_history(call).await
     }
 
     async fn task_receipt(
         &self,
         call: TaskReceipt,
     ) -> Result<orbit_proto::conn::ReceiptFile, String> {
-        self.3.task_receipt(call).await
+        self.2.task_receipt(call).await
     }
 
     async fn task_work(&self, call: TaskWork) -> Result<orbit_proto::conn::Work, String> {
-        self.3.task_work(call).await
+        self.2.task_work(call).await
     }
 
     fn docker_process_state(&self, call: DockerProcessState) -> Result<Option<String>, String> {
@@ -90,7 +89,16 @@ impl Handler for Calls {
     }
 
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {
-        self.1.cancel(&self.2, call)
+        self.0.running.cancel(self.1.journal(), call)
+    }
+
+    async fn order_outcome(&self, call: OrderOutcome) -> Result<OrderOutcomeReply, String> {
+        let wait = std::time::Duration::from_secs(call.wait_seconds);
+        self.1.outcome(&call.id, wait).await
+    }
+
+    fn running_orders(&self, _: RunningOrders) -> Result<usize, String> {
+        Ok(self.1.count())
     }
 
     fn websocket_health(&self, call: WebsocketHealth) -> Result<bool, String> {
@@ -125,10 +133,6 @@ impl Handler for Calls {
 
     fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {
         Ok(crate::observer::tool_scan(&self.0))
-    }
-
-    fn broker_inspect(&self, call: BrokerInspect) -> Result<BrokerInspection, String> {
-        redacted(super::roles::nats::inspect(&call))
     }
 
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String> {
@@ -172,9 +176,13 @@ mod tests {
         )
         .unwrap();
         let calls = Calls(
-            ctx,
-            Running::default(),
-            Journal::open(dir.path()).unwrap(),
+            Arc::clone(&ctx),
+            NodeOrders::new(
+                ctx.node.clone(),
+                Default::default(),
+                crate::journal::Journal::open(dir.path()).unwrap(),
+                super::super::bus::LinuxOrders::new(ctx, Arc::default()),
+            ),
             Arc::new(relay),
         );
         let login = DatabaseLogin {
@@ -225,6 +233,7 @@ mod tests {
             logs.contains("a production Process names its instance_id"),
             "{logs}"
         );
+        assert_eq!(calls.running_orders(RunningOrders {}), Ok(0));
         let scan = calls.tool_scan(ToolScan {}).unwrap();
         let managers: Vec<_> = scan.managers.iter().map(|m| m.manager.as_str()).collect();
         assert_eq!(managers, ["apt", "composer", "vp", "brew"]);

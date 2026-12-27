@@ -344,20 +344,14 @@ fn record_runtime_converge<'a>(
 
 fn split_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
-                .with_agent(make_split_agent(None)),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent(None)));
         s.hooks.converge_runtimes = Some(record_runtime_converge);
     })
 }
 
 fn split_failing_web_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
-                .with_agent(make_split_agent(Some(COMMIT_2))),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent(Some(COMMIT_2))));
     })
 }
 
@@ -1026,94 +1020,82 @@ async fn split_database_attachment_and_destroy_both_fan_out_to_web_and_worker(ap
 
 fn split_post_switch_web_error_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
-                make_split_agent_with(SplitFakeConfig {
-                    web_failure: SplitWebFailure::AfterSwitch {
-                        action: "deploy".into(),
-                        commit: COMMIT_2.into(),
-                    },
-                    ..Default::default()
-                }),
-            ),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent_with(
+            SplitFakeConfig {
+                web_failure: SplitWebFailure::AfterSwitch {
+                    action: "deploy".into(),
+                    commit: COMMIT_2.into(),
+                },
+                ..Default::default()
+            },
+        )));
     })
 }
 
 fn split_web_unreachable_deploy_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
-                make_split_agent_with(SplitFakeConfig {
-                    web_failure: SplitWebFailure::Unreachable {
-                        action: "deploy".into(),
-                        commit: COMMIT_2.into(),
-                    },
-                    ..Default::default()
-                }),
-            ),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent_with(
+            SplitFakeConfig {
+                web_failure: SplitWebFailure::Unreachable {
+                    action: "deploy".into(),
+                    commit: COMMIT_2.into(),
+                },
+                ..Default::default()
+            },
+        )));
     })
 }
 
 fn split_worker_activate_fails_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
-                make_split_agent_with(SplitFakeConfig {
-                    fail_worker_activate_commit: Some(COMMIT_2.into()),
-                    ..Default::default()
-                }),
-            ),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent_with(
+            SplitFakeConfig {
+                fail_worker_activate_commit: Some(COMMIT_2.into()),
+                ..Default::default()
+            },
+        )));
     })
 }
 
 fn split_rollback_post_switch_web_error_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
-                make_split_agent_with(SplitFakeConfig {
-                    web_failure: SplitWebFailure::AfterSwitch {
-                        action: "rollback".into(),
-                        commit: COMMIT_1.into(),
-                    },
-                    ..Default::default()
-                }),
-            ),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent_with(
+            SplitFakeConfig {
+                web_failure: SplitWebFailure::AfterSwitch {
+                    action: "rollback".into(),
+                    commit: COMMIT_1.into(),
+                },
+                ..Default::default()
+            },
+        )));
     })
 }
 
 fn split_rollback_pre_switch_web_error_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
-                make_split_agent_with(SplitFakeConfig {
-                    web_failure: SplitWebFailure::BeforeSwitch {
-                        action: "rollback".into(),
-                        commit: COMMIT_1.into(),
-                    },
-                    ..Default::default()
-                }),
-            ),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent_with(
+            SplitFakeConfig {
+                web_failure: SplitWebFailure::BeforeSwitch {
+                    action: "rollback".into(),
+                    commit: COMMIT_1.into(),
+                },
+                ..Default::default()
+            },
+        )));
     })
 }
 
 fn split_rollback_web_unreachable_app() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
-                make_split_agent_with(SplitFakeConfig {
-                    web_failure: SplitWebFailure::Unreachable {
-                        action: "rollback".into(),
-                        commit: COMMIT_1.into(),
-                    },
-                    ..Default::default()
-                }),
-            ),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(make_split_agent_with(
+            SplitFakeConfig {
+                web_failure: SplitWebFailure::Unreachable {
+                    action: "rollback".into(),
+                    commit: COMMIT_1.into(),
+                },
+                ..Default::default()
+            },
+        )));
     })
 }
 

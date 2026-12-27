@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 use futures::future::BoxFuture;
 use laravel::db::Connection;
 
+use orbit_bus_proto::fleet::Notice;
 use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
@@ -703,7 +704,7 @@ pub struct PublishedPullRequest {
 }
 
 /// Opens the Hub's SQLite transactions. The Hub database has one connection, so the Host marks each open
-/// transaction: a [`Host`] call that waits for a lock, NATS or an Operation refuses inside it instead of holding the
+/// transaction: a [`Host`] call that waits for a lock, a node or an Operation refuses inside it instead of holding the
 /// connection. Extensions call [`crate::transaction`], which resolves this from the container.
 pub trait Transactions: Send + Sync + 'static {
     /// Runs `work` in a transaction on the default connection, marked open for the Host's transaction checks. The
@@ -736,7 +737,7 @@ impl fmt::Debug for CheckCommands {
 /// The Hub services available through HTTP injection and MCP tool calls.
 ///
 /// Route and Process mutations run the core family's admission and start its usual Operation.
-/// Run mutations and NATS I/O outside SQLite transactions. Open a transaction with
+/// Run mutations and calls to nodes outside SQLite transactions. Open a transaction with
 /// [`crate::transaction`] so these calls can tell. Use [`crate::live::publish`] within a
 /// transaction to enqueue a client event for its commit.
 pub trait Host: Transactions {
@@ -747,12 +748,9 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn database(&self) -> HostResult<Connection>;
-    /// The Hub's NATS client for extension-owned subjects and KV.
-    ///
-    /// # Errors
-    ///
-    /// Refuses while a Hub database transaction is open.
-    fn nats(&self) -> HostResult<async_nats::Client>;
+    /// Tells `node`, or every node that is online, that something changed. The node then asks for it. Call it once the change
+    /// is committed.
+    fn notify<'a>(&'a self, node: Option<&'a str>, notice: Notice) -> BoxFuture<'a, ()>;
     /// The Hub HTTP address on the private fleet network, when configured.
     fn node_http_address(&self) -> Option<std::net::SocketAddr>;
     /// Resolves an original `WireGuard` peer address attested by a private Route's serving node.
@@ -896,7 +894,7 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>>;
     /// Whether this Instance's latest create ended in a rolled-back VM capacity refusal.
     fn vm_create_refused(&self, id: i64) -> BoxFuture<'_, HostResult<bool>>;
-    /// Reads the lockfiles on the node owning an Instance through Core NATS.
+    /// Reads the lockfiles on the node owning an Instance.
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,

@@ -128,7 +128,7 @@ CI
     incus storage volume create inner "$n-$pool" </dev/null 2>/dev/null || true
     incus config device add "$n" "$pool" disk pool=inner "source=$n-$pool" "path=/var/lib/orbit/$pool" </dev/null
   fi
-  # Only the gateway runs from the base's folders: the runtime (Hub and NATS) and the agent folder node:add copies
+  # Only the gateway runs from the base's folders: the runtime (Hub and message bus) and the agent folder node:add copies
   # the agent from. App nodes fill their own /opt/orbit-agent and /opt/orbit-runtime, as real nodes do.
   if [ "$6" != app ]; then
     incus config device add "$n" runtime disk source=/srv/orbit-runtime path=/opt/orbit-runtime readonly=true shift=false </dev/null
@@ -149,56 +149,43 @@ CI
 }
 
 bootstrap_hub() {
-  # Idempotent setup of system users, SSH key, NATS config, hub.env and systemd units in gateway.
+  # Idempotent setup of the Hub's user, SSH key, hub.env and systemd units in gateway.
   incus exec gateway -- sh -s <<'GW'
 set -eu
-id -u nats >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nats
 id -u orbit-hub >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin orbit-hub
 install -d -m 0750 -o orbit-hub -g orbit-hub /var/lib/orbit
-install -d -m 0700 -o nats -g nats /var/lib/nats
-install -d -m 0750 -o root -g nats /etc/nats
 install -d -m 0755 /etc/orbit /etc/systemd/system/orbit-hub.service.d
 install -d -m 0700 -o orbit-hub -g orbit-hub /etc/orbit/ssh
-if [ ! -f /etc/nats/nats.conf ]; then
-  cat > /etc/nats/nats.conf <<'CONF'
-listen: 0.0.0.0:4222
-jetstream {
-  store_dir: "/var/lib/nats"
-}
-CONF
-  chown root:nats /etc/nats/nats.conf
-  chmod 0640 /etc/nats/nats.conf
-fi
 if [ ! -f /etc/orbit/hub.env ]; then
   (umask 077; cat > /etc/orbit/hub.env <<'ENV'
 ORBIT_DB=/var/lib/orbit/hub.db
 ORBIT_LISTEN=0.0.0.0:8080
-ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_SUBJECT_PREFIX=orbit
-ORBIT_AGENT_NATS_URL=nats://10.232.2.11:4222
 ORBIT_DOMAIN_SUFFIX=test
 ORBIT_SERVING_NODE=gateway
 ORBIT_SERVING_ADDRESS=10.232.2.11
 ORBIT_WIREGUARD_CIDR=10.232.2.0/24
-ORBIT_REALTIME_URL=wss://10.232.2.11:8443
-ORBIT_NATS_WS_PEM=/etc/nats/ws.pem
 ENV
   )
 fi
-cat > /etc/systemd/system/nats-server.service <<'UNIT'
+cat > /etc/systemd/system/orbit-bus.service <<'UNIT'
 [Unit]
-Description=NATS Server (Orbit inner fleet)
+Description=Orbit message bus (inner fleet)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
+# orbit-runtime-refresh writes the config, once there is a runtime.
+ConditionPathExists=/etc/orbit/bus.json
 
 [Service]
 Type=simple
-User=nats
-Group=nats
-ExecStart=/opt/orbit-runtime/current/bin/nats-server -c /etc/nats/nats.conf
+Environment=ORBIT_BUS_CONFIG=/etc/orbit/bus.json
+ExecStart=/opt/orbit-runtime/current/bin/orbit-bus
 Restart=always
 RestartSec=2
-LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
 
 [Install]
 WantedBy=multi-user.target
@@ -206,8 +193,8 @@ UNIT
 cat > /etc/systemd/system/orbit-hub.service <<'UNIT'
 [Unit]
 Description=Orbit Hub (inner fleet)
-After=network-online.target nats-server.service
-Wants=nats-server.service
+After=network-online.target orbit-bus.service
+Wants=orbit-bus.service
 
 [Service]
 Type=simple
@@ -226,7 +213,7 @@ WantedBy=multi-user.target
 UNIT
 printf '[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nReadWritePaths=/tmp\n' > /etc/systemd/system/orbit-hub.service.d/zz-fanout-start-limit.conf
 systemctl daemon-reload
-systemctl enable --quiet nats-server.service orbit-hub.service
+systemctl enable --quiet orbit-bus.service orbit-hub.service
 GW
   incus file push "$KEY" gateway/etc/orbit/ssh/hub --mode 0600 </dev/null
   incus file push "$KEY.pub" gateway/etc/orbit/ssh/hub.pub --mode 0644 </dev/null

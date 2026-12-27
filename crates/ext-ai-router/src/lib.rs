@@ -143,7 +143,10 @@ impl Extension for AiRouter {
 
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         // A node that got or lost `app-dev` starts or stops running Instances.
-        Box::pin(async { node_access::announce(&*host().await?).await })
+        Box::pin(async {
+            node_access::announce(&*host().await?).await;
+            Ok(())
+        })
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
@@ -160,11 +163,10 @@ impl Extension for AiRouter {
 
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
-        services.instance(node_access::Responder::default());
         #[cfg(feature = "test-fixtures")]
         services.instance(orbit_hub_core::testing::AiRouterFixture {
-            credential: |host, node, payload| {
-                Box::pin(node_access::credential_decision(host, node, payload))
+            credential: |host, node, request| {
+                Box::pin(node_access::credential_decision(host, node, request))
             },
             state: |host, node| Box::pin(node_access::current_state(host, node)),
             ensure_key: |host, node| {
@@ -199,12 +201,9 @@ impl Extension for AiRouter {
             let collector = laravel::resolve::<runtime::Collector>()
                 .await
                 .map_err(lifecycle::database_error)?;
-            let responder = laravel::resolve::<node_access::Responder>()
-                .await
-                .map_err(lifecycle::database_error)?;
             let nodes = async {
-                responder.start(&host).await?;
-                node_access::announce(&*host).await?;
+                node_access::answer_nodes(&host).await?;
+                node_access::announce(&*host).await;
                 reconcile_keys(host.clone()).await
             }
             .await;

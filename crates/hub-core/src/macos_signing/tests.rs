@@ -98,7 +98,7 @@ fn make_agent(
 async fn state_with_agent(app: &Application, agent: Arc<Agent>) -> (AppState, Arc<Agent>) {
     let ts = state(app).await;
     let mut s = (*ts).clone();
-    s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Arc::clone(&agent)));
+    s.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     s.node_states.record_known_roles(
         SIGNING_HOST,
         KnownRoles {
@@ -629,9 +629,7 @@ async fn conn_server_signing_sends_release_metadata_cleans_objects_and_rejects_r
     assert!(sent_order.helpers.is_empty());
     assert_eq!(sent_order.release_version, "0.7.8");
     assert_eq!(sent_order.source_commit, SAMPLE_COMMIT);
-    let wire_json = serde_json::to_string(&agent.wire_orders()[0].order).expect("wire json");
     let run_json = serde_json::to_string(&agent.runs()[0].params).expect("run json");
-    assert!(!wire_json.contains("unsigned-app-bundle"));
     assert!(!run_json.contains("unsigned-app-bundle"));
     assert!(!run_json.contains("signed-app-bundle"));
     crate::testing::assert_operations_hold_none_of(&["unsigned-app-bundle", "signed-app-bundle"])
@@ -2326,7 +2324,7 @@ async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_withou
     assert_eq!(crate::testing::operation_count().await, 0);
 
     // 3. Disk / permission failure DURING retention (after mini signs, BEFORE settling success)
-    //    settles the Operation as `failed` (`macos_signing.output_failed`), cleans up NATS objects,
+    //    settles the Operation as `failed` (`macos_signing.output_failed`), cleans up the staged objects,
     //    and a subsequent retry NEVER re-dispatches to mini even after disk is restored!
     let midflight_store = temp.path().join("midflight-store");
     std::fs::create_dir(&midflight_store).expect("mkdir");
@@ -3207,7 +3205,7 @@ async fn chromium_retained_signing_verifies_tar_bz2_to_zip_and_replays_across_co
     assert_eq!(receipt.upstream_sha256, sha256_hex(UNSIGNED_CEF_TAR_BZ2));
 
     // Verified ZIP + checksum + authenticated binding (with cef_version & platform) persisted
-    // with owner-only permissions; NATS in/out objects cleaned up.
+    // with owner-only permissions; in/out objects cleaned up.
     assert!(first.retained.artifact.ends_with("signed.zip"));
     assert_eq!(
         std::fs::read(&first.retained.artifact).expect("read retained zip"),

@@ -71,57 +71,55 @@ fn app(fixture: &Shared) -> Application {
     crate::app::testing_mcp_from(crate::app::testing_builder(move |state| {
         state.github_api = api.clone().into();
         let fixture = Arc::clone(&fixture);
-        state.bus = Arc::new(
-            bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(
-                bus::fake::Agent::new(move |kind, params| {
-                    let mut fixture = fixture.lock().unwrap();
-                    Ok(match kind {
-                        action::PROCESS_CREATE => {
-                            assert_eq!(params["runtime"], "docker");
-                            assert_eq!(
-                                params["environment"]["ACTIONS_RUNNER_INPUT_TOKEN"],
-                                REGISTRATION
-                            );
-                            assert_eq!(params["mounts"], json!([]));
-                            assert!(
-                                !params["startup"]["command"]
-                                    .to_string()
-                                    .contains(REGISTRATION)
-                            );
-                            fixture.registered = Some(params["name"].as_str().unwrap().into());
-                            fixture.state = Some("running");
-                            json!({"state": "running"})
+        state.bus = Arc::new(bus::Bus::new().with_agent(bus::fake::Agent::new(
+            move |kind, params| {
+                let mut fixture = fixture.lock().unwrap();
+                Ok(match kind {
+                    action::PROCESS_CREATE => {
+                        assert_eq!(params["runtime"], "docker");
+                        assert_eq!(
+                            params["environment"]["ACTIONS_RUNNER_INPUT_TOKEN"],
+                            REGISTRATION
+                        );
+                        assert_eq!(params["mounts"], json!([]));
+                        assert!(
+                            !params["startup"]["command"]
+                                .to_string()
+                                .contains(REGISTRATION)
+                        );
+                        fixture.registered = Some(params["name"].as_str().unwrap().into());
+                        fixture.state = Some("running");
+                        json!({"state": "running"})
+                    }
+                    action::PROCESS_STOP => {
+                        assert!(!fixture.busy);
+                        fixture.state = Some("exited");
+                        json!({"state": "exited"})
+                    }
+                    action::PROCESS_START => {
+                        assert_eq!(fixture.state, Some("exited"));
+                        if fixture.start_fails {
+                            return Err(orbit_proto::ActionError::coded(
+                                "docker.start_failed",
+                                "the container did not start",
+                            ));
                         }
-                        action::PROCESS_STOP => {
-                            assert!(!fixture.busy);
-                            fixture.state = Some("exited");
-                            json!({"state": "exited"})
-                        }
-                        action::PROCESS_START => {
-                            assert_eq!(fixture.state, Some("exited"));
-                            if fixture.start_fails {
-                                return Err(orbit_proto::ActionError::coded(
-                                    "docker.start_failed",
-                                    "the container did not start",
-                                ));
-                            }
-                            fixture.state = Some("running");
-                            json!({"state": "running"})
-                        }
-                        action::PROCESS_DESTROY => {
-                            assert!(!fixture.busy);
-                            fixture.state = None;
-                            json!({"removed": true})
-                        }
-                        rpc::kind::DOCKER_PROCESS_STATE => json!(fixture.state),
-                        rpc::kind::PROCESS_LOGS => {
-                            json!({"unit": "runner", "output": REGISTRATION})
-                        }
-                        _ => panic!("unexpected action {kind}"),
-                    })
-                }),
-            ),
-        );
+                        fixture.state = Some("running");
+                        json!({"state": "running"})
+                    }
+                    action::PROCESS_DESTROY => {
+                        assert!(!fixture.busy);
+                        fixture.state = None;
+                        json!({"removed": true})
+                    }
+                    rpc::kind::DOCKER_PROCESS_STATE => json!(fixture.state),
+                    rpc::kind::PROCESS_LOGS => {
+                        json!({"unit": "runner", "output": REGISTRATION})
+                    }
+                    _ => panic!("unexpected action {kind}"),
+                })
+            },
+        )));
     }))
 }
 

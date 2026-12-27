@@ -12,7 +12,6 @@ anyhow = "1"
 laravel-rust = { version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 # The migrator laravel-rust's `migrate` command uses; the Hub migrates when it starts.
 laravel-database = { package = "laravel-rust-database", version = "=0.4.0", default-features = false }
-async-nats = "0.53"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
@@ -26,7 +25,6 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 libc = "0.2"
 base64 = "0.23"
 hmac = "0.12"
-nkeys = "0.4"
 regex = "1"
 sha2 = "0.10"
 tempfile = "3"

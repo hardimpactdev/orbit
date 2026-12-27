@@ -104,7 +104,7 @@ pub fn normalize_protocol(protocol: Option<&str>) -> Option<&'static str> {
 /// One port Orbit keeps open on a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Protected {
-    /// What keeps it open, such as `ssh` or `nats`.
+    /// What keeps it open, such as `ssh` or `bus`.
     pub name: &'static str,
     /// The role that needs it, or none for every node.
     pub role: Option<String>,
@@ -131,24 +131,15 @@ pub const DEFAULT_WIREGUARD_PORT: u16 = 51820;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubPorts {
     api: u16,
-    nats: NonZeroU16,
-    agent_nats: NonZeroU16,
-    realtime: Option<NonZeroU16>,
     wireguard: NonZeroU16,
-    /// The broker runs apart from the Hub's host ([`crate::db::broker::BrokerOwner::External`]): `gateway` keeps
-    /// only the client `nats` port, and the `nats` node owns the agent and WebSocket ports.
-    broker_external: bool,
 }
 
 impl HubPorts {
     /// The transport floor sent with node configuration.
     pub fn transport(self) -> TransportPorts {
         TransportPorts {
-            nats: self.nats,
-            agent_nats: self.agent_nats,
-            realtime: self.realtime,
+            bus: orbit_proto::firewall::BUS_PORT,
             wireguard: Some(self.wireguard),
-            broker_external: self.broker_external,
             bulk: Some(orbit_proto::firewall::BULK_PEER_PORT),
         }
     }
@@ -178,81 +169,24 @@ impl HubPorts {
         Ok(())
     }
 
-    /// Reads the API and transport ports using the same address parsers as their clients.
+    /// Reads the API port as its listener does.
     ///
     /// # Errors
-    /// Returns an error naming the configuration key when a listen or server address is invalid.
-    pub fn from_config(
-        listen: &str,
-        nats: &str,
-        agent_nats: &str,
-        realtime: Option<&str>,
-        wireguard: u16,
-    ) -> anyhow::Result<Self> {
+    /// Returns an error naming the configuration key when an address or port is invalid.
+    pub fn from_config(listen: &str, wireguard: u16) -> anyhow::Result<Self> {
         let (_, api) = crate::app::listen_address(listen)?;
-        let nats_port = |url: &str, name: &str| {
-            url.parse::<async_nats::ServerAddr>()
-                .ok()
-                .filter(|addr| !addr.host().is_empty())
-                .and_then(|addr| NonZeroU16::new(addr.port()))
-                .ok_or_else(|| anyhow::anyhow!("{name} must name a valid NATS server address"))
-        };
         let wireguard = NonZeroU16::new(wireguard).ok_or_else(|| {
             anyhow::anyhow!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535")
         })?;
-        Ok(Self {
-            api,
-            nats: nats_port(nats, "ORBIT_NATS_URL")?,
-            agent_nats: nats_port(agent_nats, "ORBIT_AGENT_NATS_URL")?,
-            realtime: realtime
-                .map(|url| nats_port(url, "ORBIT_REALTIME_URL"))
-                .transpose()?,
-            wireguard,
-            broker_external: false,
-        })
-    }
-}
-
-impl HubPorts {
-    /// The API and transport ports with the NATS ports taken from the resolved broker, so the firewall opens the ports
-    /// the Hub and its agents actually dial.
-    ///
-    /// # Errors
-    /// Returns an error naming the configuration key when an address is invalid.
-    pub fn for_broker(
-        listen: &str,
-        broker: &crate::state::EffectiveBroker,
-        realtime: Option<&str>,
-        wireguard: u16,
-    ) -> anyhow::Result<Self> {
-        let mut ports = Self::from_config(
-            listen,
-            broker.hub_url(),
-            broker.agent_url(),
-            realtime,
-            wireguard,
-        )?;
-        ports.broker_external = broker.owner() == crate::db::broker::BrokerOwner::External;
-        Ok(ports)
-    }
-
-    /// Whether the broker runs apart from the Hub's host.
-    pub fn broker_external(self) -> bool {
-        self.broker_external
+        Ok(Self { api, wireguard })
     }
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Default for HubPorts {
     fn default() -> Self {
-        Self::from_config(
-            "127.0.0.1:8080",
-            "nats://127.0.0.1:4222",
-            "nats://127.0.0.1:4222",
-            None,
-            DEFAULT_WIREGUARD_PORT,
-        )
-        .expect("default Hub firewall ports")
+        Self::from_config("127.0.0.1:8080", DEFAULT_WIREGUARD_PORT)
+            .expect("default Hub firewall ports")
     }
 }
 
@@ -311,9 +245,6 @@ pub fn protected(
     {
         out.push(entry("wireguard", None, port.get(), "udp"));
     }
-    // Broker transport ports already protected on this node. The Hub's role keeps its broker agent and WebSocket ports
-    // until the broker cutover (`broker_external`), so a node holding both it and `nats` protects each port once.
-    let mut transport = std::collections::BTreeSet::new();
     for role in roles {
         let role = role.as_str();
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
@@ -324,33 +255,14 @@ pub fn protected(
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
         match role {
-            "hub" | "gateway" => {
-                for (name, port) in [
-                    ("nats", Some(hub.nats)),
-                    ("gateway-api", NonZeroU16::new(hub.api)),
-                    (
-                        "nats-agent",
-                        (!hub.broker_external).then_some(hub.agent_nats),
-                    ),
-                    ("nats-ws", hub.realtime.filter(|_| !hub.broker_external)),
-                ] {
-                    if let Some(port) = port.filter(|&p| transport.insert(p)) {
-                        out.push(tcp(name, port.get()));
-                    }
-                }
-            }
-            // The broker owner: transport only, never `gateway-api` or application HTTP/HTTPS.
-            "nats" => {
-                for (name, port) in [
-                    ("nats", Some(hub.nats)),
-                    ("nats-agent", Some(hub.agent_nats)),
-                    ("nats-ws", hub.realtime),
-                ] {
-                    if let Some(port) = port.filter(|&p| transport.insert(p)) {
-                        out.push(tcp(name, port.get()));
-                    }
-                }
-            }
+            "hub" | "gateway" => out.push(tcp("gateway-api", hub.api)),
+            // The message bus: only its own port, never `gateway-api` or application HTTP/HTTPS.
+            orbit_proto::BUS_ROLE => out.push(entry(
+                "bus",
+                Some(role),
+                orbit_proto::firewall::BUS_PORT.get(),
+                "udp",
+            )),
             "vpn" => out.push(entry(
                 "wireguard-hub",
                 Some(role),
@@ -617,77 +529,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hub_drops_the_broker_agent_and_websocket_ports_after_the_cutover() {
-        let external = crate::state::EffectiveBroker::from_stored(
-            &crate::db::broker::BrokerSettings::new(
-                crate::db::broker::BrokerOwner::External,
-                "nats://10.6.0.9:4252",
-                "nats://10.6.0.9:4253",
-            )
-            .unwrap(),
-        );
-        let ports = HubPorts::for_broker(
-            "127.0.0.1:8080",
-            &external,
-            Some("wss://10.6.0.9:4254"),
-            51821,
-        )
-        .unwrap();
-        assert!(ports.broker_external() && ports.transport().broker_external);
-        let names = |roles: &[&str]| {
-            let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();
-            let mut names: Vec<_> = protected(&roles, ports, NodePorts::default(), &[])
-                .into_iter()
-                .filter(|e| e.role.is_some())
-                .map(|e| (e.name, e.port))
-                .collect();
-            names.sort();
-            names
-        };
-        assert_eq!(
-            names(&["gateway"]),
-            [
-                ("gateway-api", "8080".to_owned()),
-                ("http", "80".to_owned()),
-                ("https", "443".to_owned()),
-                ("nats", "4252".to_owned())
-            ]
-        );
-        // The standalone broker node keeps every transport port.
-        assert_eq!(
-            names(&["nats"]),
-            [
-                ("nats", "4252".to_owned()),
-                ("nats-agent", "4253".to_owned()),
-                ("nats-ws", "4254".to_owned())
-            ]
-        );
-        // An env-only Hub owns its broker: `gateway` keeps the ports.
-        let hub = HubPorts::for_broker(
-            "127.0.0.1:8080",
-            &crate::state::EffectiveBroker::from_env_values(
-                Some("nats://127.0.0.1:4252".into()),
-                Some("nats://127.0.0.1:4253".into()),
-            ),
-            None,
-            51821,
-        )
-        .unwrap();
-        assert!(!hub.broker_external() && !hub.transport().broker_external);
-    }
-
-    #[test]
     fn node_and_hub_orders_carry_the_same_fleet_transport_ports() {
         use orbit_proto::action;
 
-        let hub = HubPorts::from_config(
-            "127.0.0.1:8080",
-            "nats://127.0.0.1:4252",
-            "nats://127.0.0.1:4253",
-            Some("wss://127.0.0.1:4254"),
-            51821,
-        )
-        .unwrap();
+        let hub = HubPorts::from_config("127.0.0.1:8080", 51821).unwrap();
 
         for kind in [
             action::NODE_CONVERGE,
@@ -699,9 +544,7 @@ mod tests {
             hub.configure_order(kind, &mut params).unwrap();
             let ports: TransportPorts =
                 TransportPorts::deserialize(&params["transport_ports"]).unwrap();
-            assert_eq!(ports.nats.get(), 4252);
-            assert_eq!(ports.agent_nats.get(), 4253);
-            assert_eq!(ports.realtime.unwrap().get(), 4254);
+            assert_eq!(ports.bus.get(), 4470);
             assert_eq!(ports.wireguard.unwrap().get(), 51821);
         }
 
@@ -817,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deny_never_covers_ssh_wireguard_nats_or_a_role_port() {
+    fn a_deny_never_covers_ssh_wireguard_the_bus_or_a_role_port() {
         let p = protected(
             &["gateway".into(), "app-dev".into(), "database".into()],
             HubPorts::default(),
@@ -828,70 +671,27 @@ mod tests {
         assert_eq!(hit("22"), Some("ssh"));
         assert_eq!(hit("20:30"), Some("ssh"));
         assert_eq!(hit("51820"), Some("wireguard"));
-        assert_eq!(hit("4222"), Some("nats"));
+        assert_eq!(hit("4470"), None, "the bus runs on another node");
         assert_eq!(hit("443"), Some("https"));
         assert_eq!(hit("15000:16000"), Some("database-server"));
         assert_eq!(hit("1:65535"), Some("ssh"));
         assert_eq!(hit("8443"), None);
-        // NATS is protected only where the Hub or nats role is.
-        assert_eq!(
-            guard(
-                &protected(&[], HubPorts::default(), NodePorts::default(), &[]),
-                "4222"
-            ),
-            None
-        );
-        // A standalone broker node protects the transport ports, never the API or HTTP/HTTPS.
-        let hub = HubPorts::from_config(
-            "127.0.0.1:8080",
-            "nats://127.0.0.1:4252",
-            "nats://127.0.0.1:4253",
-            Some("wss://127.0.0.1:4254"),
-            51821,
-        )
-        .unwrap();
-        let broker = protected(&["nats".into()], hub, NodePorts::default(), &[]);
-        let names = |p: &[Protected]| {
-            p.iter()
-                .filter(|e| e.role.is_some())
-                .map(|e| (e.name, e.port.clone()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            names(&broker),
-            [
-                ("nats", "4252".to_owned()),
-                ("nats-agent", "4253".to_owned()),
-                ("nats-ws", "4254".to_owned())
-            ]
-        );
+        // The node that runs the bus protects its port, never the API or HTTP/HTTPS.
+        let hub = HubPorts::from_config("127.0.0.1:8080", 51821).unwrap();
+        let bus = protected(&["bus".into()], hub, NodePorts::default(), &[]);
+        assert_eq!(guard(&bus, "4470").map(|e| e.name), Some("bus"));
         for port in ["8080", "80", "443"] {
-            assert_eq!(guard(&broker, port), None, "{port}");
+            assert_eq!(guard(&bus, port), None, "{port}");
         }
-        // Co-located with the Hub, each transport port stays protected once and `gateway` keeps it.
-        for roles in [["gateway", "nats"], ["nats", "gateway"]] {
-            let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();
-            let both = protected(&roles, hub, NodePorts::default(), &[]);
-            let mut ports: Vec<_> = both
-                .iter()
-                .filter(|e| e.role.is_some())
-                .map(|e| e.port.clone())
-                .collect();
-            ports.sort();
-            assert_eq!(ports, ["4252", "4253", "4254", "443", "80", "8080"]);
-            let hub_only = protected(&["gateway".into()], hub, NodePorts::default(), &[]);
-            for port in ["80", "443", "4252", "4253", "4254", "8080"] {
-                assert!(guard(&both, port).is_some(), "{port}");
-                assert!(guard(&hub_only, port).is_some(), "{port}");
-            }
-            assert_eq!(
-                both.iter()
-                    .find(|e| e.name == "gateway-api")
-                    .unwrap()
-                    .role
-                    .as_deref(),
-                Some("hub")
-            );
+        // Beside the Hub, each keeps its own.
+        let both = protected(
+            &["gateway".into(), "bus".into()],
+            hub,
+            NodePorts::default(),
+            &[],
+        );
+        for port in ["80", "443", "4470", "8080"] {
+            assert!(guard(&both, port).is_some(), "{port}");
         }
         // The role under its newer name protects the same ports.
         let ports_of = |role: &str| {

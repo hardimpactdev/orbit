@@ -24,9 +24,9 @@ use orbit_hub_core::{
     macos_signing::{
         RetainedDarwinAgent, SignError, error_code, hub_caller, lookup_retained_darwin_agent,
     },
-    release_assets::{AssetBinary, AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
+    release_assets::{AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
 };
-use orbit_proto::dns_binary::DnsBinaryPin;
+use orbit_proto::server_binary::{BinaryPin, Server};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
@@ -115,35 +115,39 @@ pub(crate) async fn ensure_bootstrap_agent(
     }))
 }
 
-/// The `orbit-dns` build the `dns` role owner `node` should run: the newest green `orbit-dns` build
-/// on main (found on its own since CI publishes it only when it changes), its published SHA-256,
-/// and a short-lived download URL only `node` can use. The Hub fetches and verifies the binary
-/// from GitHub itself when the node downloads it, so the node never holds GitHub credentials.
-/// `None` when no release origin, GitHub App or published build is there: the node keeps the DNS
-/// it serves.
-pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBinaryPin>, String> {
+/// The build of `server` its role's owner `node` should run: the newest green build on main (found on its own since CI
+/// publishes it only when it changes), its published SHA-256, and a short-lived download URL only `node` can use. The Hub
+/// fetches and verifies the binary from GitHub itself when the node downloads it, so the node never holds GitHub
+/// credentials. `None` when no release origin, GitHub App or published build is there: the node keeps the build it has.
+pub(crate) async fn server_pin(
+    github_api: &str,
+    server: Server,
+    node: &str,
+) -> Result<Option<BinaryPin>, String> {
     let Some(origin) = AssetOrigin::configured() else {
         return Ok(None);
     };
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)? else {
+    let Some(commit) =
+        release_or_local(service.source.latest_green_server(server, github_api).await)?
+    else {
         return Ok(None);
     };
     let Some(sha256) = release_or_local(
         service
             .source
-            .checksum(github_api, Binary::Dns, &commit)
+            .checksum(github_api, Binary::Server(server), &commit)
             .await,
     )?
     else {
         return Ok(None);
     };
     let url = origin
-        .sign_dns(&commit, &sha256, node)
-        .map_err(|error| format!("sign orbit-dns download: {error}"))?;
-    let pin = DnsBinaryPin {
+        .sign_server(server, &commit, &sha256, node)
+        .map_err(|error| format!("sign {} download: {error}", server.binary()))?;
+    let pin = BinaryPin {
         commit,
         sha256,
         url,
@@ -152,16 +156,17 @@ pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBi
     Ok(Some(pin))
 }
 
-/// Serves the verified `orbit-dns` binary to the `dns` role owner its grant names.
-async fn download_dns(
+/// Serves the verified binary of `server` to its role's owner, whom the grant names.
+async fn download_server(
     state: &AppState,
+    server: Server,
     caller: &Caller,
     commit: &str,
     grant: &Grant,
 ) -> ApiResult<Response> {
     if grant.platform != Platform::LinuxX86_64
         || grant.node.as_deref() != Some(caller.node.as_str())
-        || db::get_role(&caller.node, "dns").await?.is_none()
+        || db::get_role(&caller.node, server.role()).await?.is_none()
     {
         return Err(forbidden());
     }
@@ -170,7 +175,7 @@ async fn download_dns(
         .source
         .download(
             &state.github_api,
-            Binary::Dns,
+            Binary::Server(server),
             commit,
             &std::env::temp_dir(),
         )
@@ -618,8 +623,8 @@ pub(crate) async fn download(
     if !grant.valid_for_caller(&commit, &caller.node) {
         return Err(forbidden());
     }
-    if grant.binary == AssetBinary::Dns {
-        return download_dns(&state, caller, &commit, &grant).await;
+    if let Some(server) = grant.binary.server() {
+        return download_server(&state, server, caller, &commit, &grant).await;
     }
     let service = super::service().await?;
     match grant.platform {
@@ -1096,9 +1101,7 @@ mod tests {
 
         let state = (*crate::api::tests::state(app).await).clone();
         let mut signing_state = state;
-        signing_state.bus = Arc::new(
-            Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix).with_agent(agent),
-        );
+        signing_state.bus = Arc::new(Bus::new().with_agent(agent));
         signing_state.node_states.record_known_roles(
             SIGNING_HOST,
             KnownRoles {
@@ -2018,10 +2021,7 @@ mod tests {
             .await
             .unwrap();
         let mut signing_state = (*crate::api::tests::state(&app).await).clone();
-        signing_state.bus = Arc::new(
-            Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix)
-                .with_agent(Arc::clone(&agent)),
-        );
+        signing_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
         let mut beat = crate::presence::test_beat(SIGNING_HOST);
         beat.seal_key = agent.seal_key(SIGNING_HOST);
         signing_state.presence.test_put(beat, chrono::Utc::now());

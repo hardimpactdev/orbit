@@ -31,11 +31,13 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
              node:role:remove before starting this release"
         )));
     }
-    tx.query(crate::db::broker::NATS_SINGLETON_INDEX)
-        .statement()
-        .await?;
-    for column in crate::db::broker::ADOPTION_COLUMNS {
-        tx.query(column).statement().await?;
+    for statement in [
+        "CREATE UNIQUE INDEX node_roles_single_nats ON node_roles (role) WHERE role = 'nats'",
+        "ALTER TABLE hub_broker_settings ADD COLUMN adopted_at TEXT",
+        "ALTER TABLE hub_broker_settings ADD COLUMN adopted_placement INTEGER",
+        "ALTER TABLE hub_broker_settings ADD COLUMN prior_settings TEXT",
+    ] {
+        tx.query(statement).statement().await?;
     }
     Ok(())
 }

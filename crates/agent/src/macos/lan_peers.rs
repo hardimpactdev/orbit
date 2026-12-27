@@ -2674,7 +2674,6 @@ mod tests {
             firewall: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
             remote_control: None,

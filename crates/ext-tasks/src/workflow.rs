@@ -516,6 +516,10 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
     {
         return false;
     }
+    // Only the newest says what is open.
+    if matches!(observation.event, Event::Open { .. }) {
+        buffered.retain(|item| !matches!(item.event, Event::Open { .. }));
+    }
     if buffered.len() >= MAX_BUFFERED_OBSERVATIONS {
         // Evict the oldest non-terminal entry first so a terminal completion/failure is never lost.
         let evict = buffered
@@ -809,6 +813,17 @@ impl ActiveAgent {
                     return Transition::Ignore;
                 };
                 requests.remove(index);
+                requests.last().map_or(Transition::Resume, |request| {
+                    Transition::Attention(request.reason)
+                })
+            }
+            // Somebody answered the others, perhaps while the Hub was away.
+            Event::Open { requests: open } if !*terminal => {
+                let before = requests.len();
+                requests.retain(|request| open.contains(&request.id));
+                if requests.len() == before {
+                    return Transition::Ignore;
+                }
                 requests.last().map_or(Transition::Resume, |request| {
                     Transition::Attention(request.reason)
                 })
@@ -6219,6 +6234,11 @@ fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
             Event::Cleared { request_id } => {
                 state.open_requests.retain(|id| *id != request_id.as_str());
                 state.active = true;
+            }
+            Event::Open { requests } => {
+                state
+                    .open_requests
+                    .retain(|id| requests.iter().any(|open| open == id));
             }
             Event::TurnFinished { .. } | Event::TurnFailed { .. } | Event::WaitRefused { .. } => {
                 state.active = true;

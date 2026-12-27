@@ -1,17 +1,10 @@
-//! The agent on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan): it
-//! pulls this node's orders from its durable consumer, runs each whole action, publishes the
-//! receipt and acknowledges the order only after JetStream stored the receipt. An order that is
-//! never acknowledged comes back after the consumer's acknowledgement wait, and the journal answers
-//! it. A `database.write` the journal saw start but not end is never run again: it fails as
-//! `database.write_outcome_unknown` ([`crate::journal::at_most_once`]). While an action runs the
-//! agent sends progress acknowledgements, so a long step is never sent again while it still runs. An order that arrives again while the agent still runs it (the
-//! Hub resent it after a restart) is left for the run in progress, which sends the receipt. An
-//! order to a node that is down waits in the stream until its agent pulls it, unless it expired
-//! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
+//! The Linux agent's orders on the message bus ([`orbit_agent::bus_orders`]): it runs each whole action on a blocking
+//! thread and tells the Hub its phases ([`ask::PROGRESS`]). An order the Hub sends again joins the run in progress or is
+//! answered from the journal.
 //!
 //! The agent Tool's swap restarts this agent. The order that prepared it closes the agent to new
-//! orders before it leaves the running set, so the pull loop fetches no further order. Its receipt
-//! is stored and its order acknowledged first; then the agent waits until the orders in flight
+//! orders before it leaves the running set, so no further order starts. Its result is journaled and
+//! its answer gets time to leave first; then the agent waits until the orders in flight
 //! ended and the background host changes ([`Running::hold`]) settled ([`Running::drain`]), and only
 //! then starts the swap. A swap that does not start opens the agent to orders again.
 //!
@@ -23,30 +16,22 @@
 //! a relay a running Offer opened during the drain refuses it too. A refusal is
 //! `tool.agent_update_busy`: the plan is dropped, the agent takes orders again, and a later update
 //! finishes once no transfer needs this node.
-//!
-//! Each order runs on its own task, at most [`crate::orders::ORDER_SLOTS`] at once, so a long order (a database import of up to an hour)
-//! holds one slot and never holds up the others. The consumer lets [`orbit_proto::stream::ORDER_ACK_PENDING`] orders wait for their
-//! acknowledgement, well above the slots.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_nats::jetstream;
+use orbit_agent::bus::Bus;
+use orbit_agent::bus_orders::{BusOrders, ClaimBusy, Handler, Job};
 use orbit_agent_tools::agent_install;
 use orbit_incus::OutputCancel;
-use orbit_proto::jetstream::with_progress_ack;
-use orbit_proto::seal::SealKey;
-use orbit_proto::{ActionRequest, ActionResult, Order, Progress, rpc, subject};
+use orbit_proto::{ActionRequest, ActionResult, Progress, ask, rpc};
 use uuid::Uuid;
 
 use super::{
     Context, cancellation, dispatch, dispatch_owned, journal::Journal, node_remove, progress,
 };
-use crate::orders::{
-    ACK_WAIT, ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler,
-    should_stop_self,
-};
+use crate::orders::should_stop_self;
 
 /// How long a started swap may take to restart this agent. Must be at least as long as the swap's
 /// `systemctl` [`agent_install::swap::COMMAND_LIMIT`] so a slow restart never causes the old agent
@@ -60,35 +45,16 @@ const _: () = assert!(SWAP_RESTART_WAIT.as_secs() >= agent_install::swap::COMMAN
 const BACKGROUND_SETTLE: Duration = Duration::from_secs(120);
 /// Give short orders time to finish without fencing new orders for the full drain during a check.
 const ORDER_DRAIN_LIMIT: Duration = Duration::from_secs(3);
-/// How long a prepared swap waits, in all, for the orders in flight, background host changes and
-/// the flush before it gives up and reopens the agent to orders. Well below the Hub's 120s
+/// How long a prepared swap waits, in all, for the orders in flight and background host
+/// changes before it gives up and reopens the agent to orders. Well below the Hub's 120s
 /// swap wait, so the Hub reads the refusal instead of an unconfirmed swap, and below the 90s
 /// a task's `tasks.sync` waits for its order.
 const SWAP_DRAIN_LIMIT: Duration = Duration::from_secs(30);
-/// Tries to store the receipt of an order that prepared a swap. Without a stored receipt the
-/// swap does not start.
-const SWAP_RECEIPT_TRIES: usize = 3;
-/// Tries to acknowledge the order that prepared a swap. A lost acknowledgement is answered from
-/// the journal after the restart, so the swap starts either way.
-const SWAP_ACK_TRIES: usize = 3;
+/// How long the Hub may take for one phase report. The result repeats every phase, so a lost one changes nothing.
+const PROGRESS: Duration = Duration::from_secs(5);
 
 /// Runs one opened order: [`dispatch`] in the agent, a stand-in in tests.
 pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
-
-/// Where this node reads orders and writes receipts.
-#[derive(Clone)]
-pub struct Bus {
-    pub client: async_nats::Client,
-    pub prefix: String,
-    pub node: String,
-    pub journal: Journal,
-    /// Wakes the observer after each action, so the node's state is read again at once.
-    pub changed: Arc<tokio::sync::Notify>,
-    /// The orders running now, by id.
-    pub running: Running,
-    /// Opens each order's sealed params.
-    pub seal: Arc<SealKey>,
-}
 
 /// The orders this agent runs now, and whether it takes new ones.
 #[derive(Clone, Debug, Default)]
@@ -99,8 +65,6 @@ struct Orders {
     state: Mutex<State>,
     /// Wakes [`Running::drain`] when the last running order or background change ends.
     idle: tokio::sync::Notify,
-    /// Wakes the pull loop when the agent takes orders again.
-    opened: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -133,7 +97,7 @@ enum Swap {
     /// A replica relay still streams from this node; the installer did not launch and the agent
     /// stays closed until the caller recorded the refusal ([`refuse_busy`]).
     Busy,
-    /// Orders, background host changes or the flush outlasted the drain deadline, for the reason
+    /// Orders or background host changes outlasted the drain deadline, for the reason
     /// given; the installer did not launch and the agent stays closed until the caller recorded the
     /// refusal ([`refuse`]).
     Undrained(Option<orbit_proto::BusyReason>, String),
@@ -185,46 +149,14 @@ impl Running {
 
     /// Takes orders and background changes again if `generation` still owns the active swap.
     fn resume_swap(&self, generation: u64) -> bool {
-        let resumed = {
-            let mut state = self.0.state.lock().expect("running orders");
-            if !state.swapping || state.swap_generation != generation {
-                false
-            } else {
-                state.draining = false;
-                state.closed = false;
-                state.swapping = false;
-                true
-            }
-        };
-        if resumed {
-            self.0.opened.notify_waiters();
+        let mut state = self.0.state.lock().expect("running orders");
+        if !state.swapping || state.swap_generation != generation {
+            return false;
         }
-        resumed
-    }
-
-    /// Stops new orders.
-    #[cfg(test)]
-    fn stop_taking(&self) {
-        self.0.state.lock().expect("running orders").draining = true;
-    }
-
-    /// Whether the agent takes new orders.
-    fn taking(&self) -> bool {
-        !self.0.state.lock().expect("running orders").draining
-    }
-
-    /// Waits until the agent takes orders. The pull loop waits here, so it fetches no order while
-    /// the agent waits to restart itself.
-    async fn wait_open(&self) {
-        loop {
-            let opened = self.0.opened.notified();
-            tokio::pin!(opened);
-            opened.as_mut().enable();
-            if self.taking() {
-                return;
-            }
-            opened.await;
-        }
+        state.draining = false;
+        state.closed = false;
+        state.swapping = false;
+        true
     }
 
     /// Marks a background host change, such as a firewall reconcile or an Instance wake, so the
@@ -314,14 +246,11 @@ impl Running {
     /// Takes orders and background changes again, after a restart that did not happen.
     #[cfg(test)]
     fn resume(&self) {
-        {
-            let mut state = self.0.state.lock().expect("running orders");
-            state.draining = false;
-            state.closed = false;
-            state.swapping = false;
-            state.swap_generation = state.swap_generation.wrapping_add(1);
-        }
-        self.0.opened.notify_waiters();
+        let mut state = self.0.state.lock().expect("running orders");
+        state.draining = false;
+        state.closed = false;
+        state.swapping = false;
+        state.swap_generation = state.swap_generation.wrapping_add(1);
     }
 
     /// Signals work in flight or durably fences an order that has yet to start.
@@ -388,7 +317,7 @@ impl Drop for RelayHold {
     }
 }
 
-struct RunningOrder {
+pub struct RunningOrder {
     running: Running,
     order: String,
     signal: Arc<OutputCancel>,
@@ -406,9 +335,9 @@ impl Drop for RunningOrder {
 }
 
 /// A prepared self-update swap paired with its exclusive swap token. If dropped without being
-/// handed to [`abandon_swap`] or [`start_swap`] (for example when writing the journal fails), its
+/// handed to [`start_swap`] (for example when writing the journal fails), its
 /// staged plan file and in-process guard are cleaned up.
-struct PreparedSwap {
+pub struct PreparedSwap {
     plan: Option<agent_install::swap::Plan>,
     token: Option<u64>,
 }
@@ -435,165 +364,90 @@ impl Drop for PreparedSwap {
     }
 }
 
-/// Platform hooks for Linux orders on the shared [`OrderConsumer`].
-struct LinuxOrderHandler {
-    bus: Bus,
-    ctx: Arc<Context>,
-    runner: Runner,
+/// What the Linux agent does with an order.
+pub struct LinuxOrders {
+    pub ctx: Arc<Context>,
+    /// Wakes the observer after each action, so the node's state is read again at once.
+    pub changed: Arc<tokio::sync::Notify>,
+    /// Carries out each order: [`dispatch`].
+    pub runner: Runner,
+    /// The agent stops itself at most once.
+    pub stopping: std::sync::atomic::AtomicBool,
 }
 
-impl OrderHandler for LinuxOrderHandler {
+/// This agent's orders on the message bus.
+pub type NodeOrders = BusOrders<LinuxOrders>;
+
+impl LinuxOrders {
+    pub fn new(ctx: Arc<Context>, changed: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            ctx,
+            changed,
+            runner: dispatch,
+            stopping: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Handler for LinuxOrders {
     type Claim = RunningOrder;
     type After = PreparedSwap;
 
-    fn claim(&self, order_id: &str) -> Result<Self::Claim, ClaimBusy> {
-        self.bus.running.claim(order_id)
+    fn claim(&self, id: &str) -> Result<Self::Claim, ClaimBusy> {
+        self.ctx.running.claim(id)
     }
 
-    async fn wait_open(&self) {
-        self.bus.running.wait_open().await;
-    }
-
-    async fn execute<D: OrderDelivery>(
-        &self,
-        delivery: &D,
-        claim: &Self::Claim,
-        resuming: bool,
-        _expires_at: chrono::DateTime<chrono::Utc>,
-        request: ActionRequest,
-        ack_wait: Duration,
-    ) -> (ActionResult, Option<Self::After>) {
-        self.execute_order(delivery, claim, resuming, request, ack_wait)
-            .await
+    async fn execute(&self, claim: &Self::Claim, job: Job) -> (ActionResult, Option<Self::After>) {
+        let signal = Arc::clone(&claim.signal);
+        let cancel = job.cancel.clone();
+        let cancelled = async move {
+            cancel.cancelled().await;
+            signal.cancel();
+            std::future::pending().await
+        };
+        tokio::select! {
+            done = self.execute_order(claim, job.resuming, job.request) => done,
+            never = cancelled => never,
+        }
     }
 
     fn before_release(&self, after: Option<&mut Self::After>) {
         if let Some(swap) = after {
             // Closed before this order leaves the running set: no new order or competing swap
             // starts before this swap runs.
-            swap.token = self.bus.running.try_begin_swap();
+            swap.token = self.ctx.running.try_begin_swap();
         }
     }
 
-    fn receipt_tries(&self, after: Option<&Self::After>) -> usize {
-        if after.is_some() {
-            SWAP_RECEIPT_TRIES
-        } else {
-            1
-        }
-    }
-
-    fn ack_tries(&self, after: Option<&Self::After>) -> usize {
-        if after.is_some() { SWAP_ACK_TRIES } else { 1 }
-    }
-
-    async fn on_receipt_failed(&self, after: Option<Self::After>) {
+    async fn stored(&self, _: &str, _: &ActionResult, after: Option<Self::After>) {
         if let Some(mut swap) = after
             && let Some((plan, token)) = swap.take()
         {
-            abandon_swap(&self.bus, &self.ctx, plan, token).await;
+            start_swap(&self.ctx, plan, token).await;
         }
+        self.changed.notify_one();
     }
 
-    async fn on_settled(
-        &self,
-        order: &Order,
-        result: &ActionResult,
-        fresh: bool,
-        acked: bool,
-        after: Option<Self::After>,
-    ) {
-        if !acked && after.is_some() {
-            tracing::warn!(
-                id = %order.id,
-                "order not acknowledged; the journal answers it after the restart"
-            );
-        }
-        if let Some(mut swap) = after
-            && let Some((plan, token)) = swap.take()
+    /// Also for an answer from the journal: the call that ran `node.remove` may have been lost, and the agent stays until
+    /// the Hub has the answer.
+    async fn answered(&self, kind: &str, result: &ActionResult) {
+        if !should_stop_self(kind, result)
+            || self
+                .stopping
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            start_swap(&self.bus, &self.ctx, plan, token).await;
+            return;
         }
-        if fresh {
-            self.bus.changed.notify_one();
-        }
-        // The switched broker takes this connection away, so the Hub needs the answer first.
-        if order.kind == orbit_proto::action::HUB_SWITCH_EXECUTE && result.ok {
-            super::hub_switch::follow(&self.ctx).await;
-        }
-        // Work that must happen after the Hub has the answer. Trigger on a journaled redelivery
-        // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
-        // its receipt, the agent stayed running and must stop once the receipt finally lands.
-        if should_stop_self(&order.kind, result) {
-            if acked {
-                // Best-effort flush before stopping; never block forever if the Hub has
-                // already revoked this node's NATS key and kicked its connection.
-                let _ = tokio::time::timeout(Duration::from_secs(2), self.bus.client.flush()).await;
-            }
-            let ctx = Arc::clone(&self.ctx);
-            let firewall = node_remove::FirewallCleanup::from_result(result);
-            let _ =
-                tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx, firewall)).await;
-        }
+        let ctx = Arc::clone(&self.ctx);
+        let firewall = node_remove::FirewallCleanup::from_result(result);
+        let _ = tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx, firewall)).await;
     }
 }
 
-/// Pulls and runs orders until the connection ends.
-pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
-    run_with(bus, ctx, dispatch, ACK_WAIT).await
-}
-
-/// [`run`] with `runner` carrying out each order, on a consumer whose acknowledgement wait is `ack_wait`.
-pub async fn run_with(
-    bus: Bus,
-    ctx: Arc<Context>,
-    runner: Runner,
-    ack_wait: Duration,
-) -> anyhow::Result<()> {
-    let js = jetstream::new(bus.client.clone());
-    let prefix = bus.prefix.clone();
-    let consumer = Arc::new(OrderConsumer {
-        node: bus.node.clone(),
-        journal: bus.journal.clone(),
-        seal: Arc::clone(&bus.seal),
-        receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), bus.node.clone()),
-        handler: LinuxOrderHandler { bus, ctx, runner },
-    });
-    consumer.run(&js, &prefix, ack_wait).await
-}
-
-/// Gives up a swap whose order's receipt was never stored: the running version stays, the install
-/// record says why, and the agent takes orders again if this swap owned the drain.
-async fn abandon_swap(
-    bus: &Bus,
-    ctx: &Arc<Context>,
-    plan: agent_install::swap::Plan,
-    token: Option<u64>,
-) {
-    let ctx = Arc::clone(ctx);
-    let _ = tokio::task::spawn_blocking(move || {
-        agent_install::abandon(
-            &super::tools::install_node(&ctx),
-            &plan,
-            "tool.agent_swap_receipt_unconfirmed",
-            "the order's receipt was not stored, so the swap did not start",
-        );
-    })
-    .await;
-    if let Some(generation) = token {
-        bus.running.resume_swap(generation);
-    }
-}
-
-/// Starts the agent Tool's swap an action prepared, after its answer is in the journal, its
-/// receipt stored and its order acknowledged. The swap restarts the agent; an order that comes
-/// back after that gets the journal's answer, never a second swap.
-async fn start_swap(
-    bus: &Bus,
-    ctx: &Arc<Context>,
-    plan: agent_install::swap::Plan,
-    token: Option<u64>,
-) {
+/// Starts the agent Tool's swap an action prepared, after its answer is in the journal and had time
+/// to leave. The swap restarts the agent; an order that comes back after that gets the journal's
+/// answer, never a second swap.
+async fn start_swap(ctx: &Arc<Context>, plan: agent_install::swap::Plan, token: Option<u64>) {
     let Some(generation) = token else {
         tracing::warn!(
             id = %plan.id,
@@ -614,13 +468,9 @@ async fn start_swap(
     let plan_id = plan.id;
     let node = super::tools::install_node(ctx);
     let (launch_node, launch_plan) = (node.clone(), plan.clone());
-    let client = bus.client.clone();
     let swap = swap_when_drained(
-        &bus.running,
+        &ctx.running,
         generation,
-        async move {
-            let _ = client.flush().await;
-        },
         move || agent_install::start(&launch_node, &launch_plan),
         move || agent_install::release_swap(plan_id),
         BACKGROUND_SETTLE,
@@ -629,9 +479,9 @@ async fn start_swap(
     )
     .await;
     match swap {
-        Swap::Busy => refuse_busy(&bus.running, generation, node, plan).await,
+        Swap::Busy => refuse_busy(&ctx.running, generation, node, plan).await,
         Swap::Undrained(busy, reason) => {
-            refuse(&bus.running, generation, node, plan, busy, reason).await
+            refuse(&ctx.running, generation, node, plan, busy, reason).await
         }
         Swap::Started | Swap::NotStarted => {}
     }
@@ -669,19 +519,14 @@ async fn refuse(
 
 /// Refuses at once, without draining, when a replica relay already lives ([`Swap::Busy`]).
 /// Otherwise gives orders up to [`ORDER_DRAIN_LIMIT`] to end and waits for background changes (at most
-/// `settle`), flushes, then runs `start` on a blocking thread unless a replica relay an Offer
-/// opened meanwhile still lives ([`Swap::Busy`]). The drain and the flush share one deadline,
+/// `settle`), then runs `start` on a blocking thread unless a replica relay an Offer
+/// opened meanwhile still lives ([`Swap::Busy`]). The drain has one deadline,
 /// `drain_limit` from now: whatever still runs then refuses the swap ([`Swap::Undrained`]) and
 /// is never cut off. A swap that did not start opens the agent to orders at once; one that started
 /// but did not restart the agent within `restart_wait` does so then.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each wait is injected so tests run in milliseconds"
-)]
 async fn swap_when_drained(
     running: &Running,
     generation: u64,
-    flush: impl Future<Output = ()>,
     start: impl FnOnce() -> bool + Send + 'static,
     on_restart_timeout: impl FnOnce() + Send + 'static,
     settle: Duration,
@@ -695,8 +540,8 @@ async fn swap_when_drained(
         return Swap::Busy;
     }
     // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
-    // them journals its answer before it leaves `running`, so a receipt the restart loses is
-    // answered from the journal.
+    // them journals its answer before it leaves `running`, so one the restart loses is answered
+    // from the journal.
     let started = tokio::time::Instant::now();
     let deadline = started + drain_limit;
     match running.drain(settle, deadline).await {
@@ -710,16 +555,6 @@ async fn swap_when_drained(
             tracing::warn!(?elapsed, %reason, "the drain outlasted its deadline; refusing the agent swap");
             return Swap::Undrained(busy, format!("{reason} after {elapsed:?}"));
         }
-    }
-    if tokio::time::timeout_at(deadline, flush).await.is_err() {
-        tracing::warn!(
-            ?drain_limit,
-            "the flush outlasted the drain deadline; refusing the agent swap"
-        );
-        return Swap::Undrained(
-            None,
-            format!("the flush did not end within {drain_limit:?}"),
-        );
     }
     // Orders are fenced and the drain closed the agent, so no relay opens after this check.
     if !running.relays_idle() {
@@ -743,28 +578,27 @@ async fn swap_when_drained(
     Swap::Started
 }
 
-impl LinuxOrderHandler {
-    /// Runs the action on a blocking thread and keeps the order alive with progress
-    /// acknowledgements. Also returns the swap an agent Tool write prepared on that thread.
-    async fn execute_order<D: OrderDelivery>(
+impl LinuxOrders {
+    /// Runs the action on a blocking thread. Also returns the swap an agent Tool write prepared on that thread.
+    async fn execute_order(
         &self,
-        delivery: &D,
         active: &RunningOrder,
         resuming: bool,
         req: ActionRequest,
-        ack_wait: Duration,
     ) -> (ActionResult, Option<PreparedSwap>) {
         let ctx = Arc::clone(&self.ctx);
         let runner = self.runner;
-        let (phases_tx, mut phases) = tokio::sync::mpsc::unbounded_channel::<Progress>();
+        let (phases_tx, phases) = tokio::sync::mpsc::unbounded_channel::<Progress>();
         let order_id = active.order.clone();
         let signal = Arc::clone(&active.signal);
-        let mut work = tokio::task::spawn_blocking(move || {
+        // On its own: a Hub that does not answer holds up no order.
+        tokio::spawn(tell_progress(self.ctx.bus.clone(), phases));
+        let work = tokio::task::spawn_blocking(move || {
             struct ZeroizingRequest(Option<ActionRequest>);
             impl Drop for ZeroizingRequest {
                 fn drop(&mut self) {
                     if let Some(req) = &mut self.0 {
-                        orbit_proto::seal::zeroize_value(&mut req.params);
+                        orbit_proto::zeroize_value(&mut req.params);
                     }
                 }
             }
@@ -787,343 +621,37 @@ impl LinuxOrderHandler {
             };
             (result, agent_install::take_pending().map(PreparedSwap::new))
         });
-        let subject = subject::progress(&self.bus.prefix, &self.bus.node);
-        let forward = async {
-            loop {
-                tokio::select! {
-                    done = &mut work => {
-                        // Phases reported just before the end still go out, in order.
-                        while let Ok(p) = phases.try_recv() {
-                            publish_progress(&self.bus, &subject, &p).await;
-                        }
-                        return done.unwrap_or_else(|err| {
-                            (
-                                ActionResult::failure(
-                                    Uuid::nil(),
-                                    orbit_redact::redact_credentials(&format!("action panicked: {err}")),
-                                ),
-                                None,
-                            )
-                        });
-                    }
-                    Some(p) = phases.recv() => publish_progress(&self.bus, &subject, &p).await,
-                }
-            }
-        };
-        with_progress_ack(delivery, ack_wait, forward).await
+        work.await.unwrap_or_else(|err| {
+            (
+                ActionResult::failure(
+                    Uuid::nil(),
+                    orbit_redact::redact_credentials(&format!("action panicked: {err}")),
+                ),
+                None,
+            )
+        })
     }
 }
 
-/// Sends one phase report. Plain NATS: a lost report changes nothing, the receipt names every phase.
-async fn publish_progress(bus: &Bus, subject: &str, p: &Progress) {
-    tracing::info!(order = %p.order, phase = %p.phase, state = %p.state, seconds = ?p.seconds, "phase");
-    if let Ok(body) = serde_json::to_vec(p)
-        && let Err(err) = bus.client.publish(subject.to_owned(), body.into()).await
-    {
-        tracing::debug!(%err, order = %p.order, "progress not sent");
+/// Tells the Hub each phase of one order, in their order.
+async fn tell_progress(
+    bus: Option<Bus>,
+    mut phases: tokio::sync::mpsc::UnboundedReceiver<Progress>,
+) {
+    while let Some(p) = phases.recv().await {
+        tracing::info!(order = %p.order, phase = %p.phase, state = %p.state, seconds = ?p.seconds, "phase");
+        let Some(bus) = &bus else { continue };
+        if let Err(err) = bus.ask::<()>(ask::PROGRESS, &p, PROGRESS).await {
+            tracing::debug!(%err, order = %p.order, "progress not told");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use futures::StreamExt as _;
-    use orbit_proto::{Receipt, action, stream};
+    use orbit_proto::action;
 
     use super::*;
-    use crate::test_nats::Nats;
-
-    static IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    /// An import that loads for 6 s; every other order answers at once.
-    fn slow_import(_: &Context, req: &ActionRequest) -> ActionResult {
-        if req.kind == action::DATABASE_IMPORT {
-            IMPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(6));
-            return ActionResult::success(req.id, serde_json::json!({"outcome": "ok"}));
-        }
-        ActionResult::success(req.id, serde_json::json!({"kind": req.kind}))
-    }
-
-    /// A broker relocation switches an agent through the broker it leaves. The Hub waits for that order's receipt there,
-    /// so the agent moves only once the receipt is stored and the order acknowledged.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_switched_agent_answers_on_the_old_broker_before_it_moves() {
-        let (old, new) = tokio::join!(Nats::start(), Nats::start());
-        let (prefix, node) = ("orbit", "n1");
-        let hub = async_nats::connect(&old.url).await.unwrap();
-        let js = jetstream::new(hub.clone());
-        let mut consumer = node_queue(&js, prefix, node, Duration::from_secs(30)).await;
-        let mut receipts = hub
-            .subscribe(subject::receipts(prefix, node))
-            .await
-            .unwrap();
-        let client = async_nats::connect(&old.url).await.unwrap();
-        let mut ctx = crate::executor::tests::ctx();
-        ctx.nats_url.clone_from(&old.url);
-        ctx.nats = Some(crate::executor::Nats {
-            client: client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        });
-        let state = ctx.roles.state.clone();
-        let journal_dir = tempfile::tempdir().unwrap();
-        let seal = Arc::new(SealKey::generate());
-        let bus = Bus {
-            client: client.clone(),
-            prefix: prefix.into(),
-            node: node.into(),
-            journal: Journal::open(journal_dir.path()).unwrap(),
-            changed: Arc::default(),
-            running: Running::default(),
-            seal: Arc::clone(&seal),
-        };
-        tokio::spawn(run(bus, Arc::new(ctx)));
-        let step =
-            serde_json::json!({"operation_id": Uuid::from_u128(7), "step_id": "nats-relocate"});
-        let mut prepare = step.clone();
-        prepare["destination"] = serde_json::json!({"nats_url": new.url});
-        prepare["deadline"] = serde_json::json!(Utc::now() + chrono::TimeDelta::minutes(5));
-        for (id, kind, params) in [
-            (
-                "op-1.hub-switch.prepare.0",
-                action::HUB_SWITCH_PREPARE,
-                prepare,
-            ),
-            (
-                "op-1.hub-switch.execute.0",
-                action::HUB_SWITCH_EXECUTE,
-                step,
-            ),
-        ] {
-            let expires = Utc::now() + chrono::TimeDelta::minutes(1);
-            let order = Order::sealed(
-                id.into(),
-                kind.into(),
-                node,
-                &params,
-                expires,
-                &seal.public(),
-            )
-            .unwrap();
-            js.publish(
-                subject::orders(prefix, node),
-                serde_json::to_vec(&order).unwrap().into(),
-            )
-            .await
-            .unwrap()
-            .await
-            .unwrap();
-            let message = tokio::time::timeout(Duration::from_secs(10), receipts.next())
-                .await
-                .unwrap_or_else(|_| panic!("the old broker carries no receipt of {kind}"))
-                .unwrap();
-            let receipt: Receipt = serde_json::from_slice(&message.payload).unwrap();
-            assert_eq!(receipt.order, id);
-            assert!(receipt.result.ok, "{:?}", receipt.result);
-        }
-        let port = new.url.rsplit(':').next().unwrap().parse::<u16>().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while client.server_info().port != port {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the agent follows the switched broker");
-        let info = consumer.info().await.unwrap();
-        assert_eq!(
-            (info.num_pending, info.num_ack_pending),
-            (0, 0),
-            "the old broker still holds the order"
-        );
-        let _ = std::fs::remove_dir_all(state);
-    }
-
-    /// The streams of a fleet's bus and `node`'s order consumer, as the Hub makes them.
-    async fn node_queue(
-        js: &jetstream::Context,
-        prefix: &str,
-        node: &str,
-        ack_wait: Duration,
-    ) -> jetstream::consumer::PullConsumer {
-        let queue = |name: String, subject: String| jetstream::stream::Config {
-            name,
-            subjects: vec![subject],
-            retention: jetstream::stream::RetentionPolicy::WorkQueue,
-            ..Default::default()
-        };
-        let orders = js
-            .create_stream(queue(stream::orders(prefix), subject::orders_all(prefix)))
-            .await
-            .unwrap();
-        js.create_stream(queue(
-            stream::receipts(prefix),
-            subject::receipts_all(prefix),
-        ))
-        .await
-        .unwrap();
-        orders
-            .create_consumer(jetstream::consumer::pull::Config {
-                durable_name: Some(stream::node_consumer(node)),
-                filter_subject: subject::orders(prefix, node),
-                ack_policy: jetstream::consumer::AckPolicy::Explicit,
-                ack_wait,
-                max_ack_pending: stream::ORDER_ACK_PENDING,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-    }
-
-    /// Through a real JetStream with a 1.5 s acknowledgement wait: an import that loads four times as long keeps its
-    /// order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
-    /// runs and answers first.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_long_import_keeps_its_order_alive_while_another_order_runs() {
-        let nats = Nats::start().await;
-        let (prefix, node) = ("orbit", "n1");
-        let client = async_nats::connect(&nats.url).await.unwrap();
-        let js = jetstream::new(client.clone());
-        let ack_wait = Duration::from_millis(1500);
-        node_queue(&js, prefix, node, ack_wait).await;
-        let mut receipts = client
-            .subscribe(subject::receipts(prefix, node))
-            .await
-            .unwrap();
-        let journal_dir = tempfile::tempdir().unwrap();
-        let seal = Arc::new(SealKey::generate());
-        let bus = Bus {
-            client: client.clone(),
-            prefix: prefix.into(),
-            node: node.into(),
-            journal: Journal::open(journal_dir.path()).unwrap(),
-            changed: Arc::default(),
-            running: Running::default(),
-            seal: Arc::clone(&seal),
-        };
-        let ctx = Arc::new(crate::executor::tests::ctx());
-        tokio::spawn(run_with(bus, ctx, slow_import, ack_wait));
-        let send = async |id: &str, kind: &str| {
-            let order = Order::sealed(
-                id.into(),
-                kind.into(),
-                node,
-                &serde_json::json!({}),
-                Utc::now() + chrono::TimeDelta::minutes(1),
-                &seal.public(),
-            )
-            .unwrap();
-            js.publish(
-                subject::orders(prefix, node),
-                serde_json::to_vec(&order).unwrap().into(),
-            )
-            .await
-            .unwrap()
-            .await
-            .unwrap();
-        };
-        let started = std::time::Instant::now();
-        send("op-1.database.import.0", action::DATABASE_IMPORT).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        send("op-2.ping.0", action::PING).await;
-        let next = async |receipts: &mut async_nats::Subscriber| {
-            let message = tokio::time::timeout(Duration::from_secs(20), receipts.next())
-                .await
-                .expect("a receipt arrives")
-                .unwrap();
-            serde_json::from_slice::<Receipt>(&message.payload).unwrap()
-        };
-        let first = next(&mut receipts).await;
-        assert_eq!(first.order, "op-2.ping.0", "the ping waited for the import");
-        assert!(started.elapsed() < Duration::from_secs(3));
-        // Three acknowledgement waits into the load, the import is still delivered once and pending.
-        tokio::time::sleep(Duration::from_millis(4500).saturating_sub(started.elapsed())).await;
-        let mut consumer: jetstream::consumer::PullConsumer = js
-            .get_consumer_from_stream(stream::node_consumer(node), stream::orders(prefix))
-            .await
-            .unwrap();
-        let info = consumer.info().await.unwrap();
-        assert_eq!(info.num_ack_pending, 1, "the import is still running");
-        assert_eq!(info.num_redelivered, 0, "the import's order came back");
-        let second = next(&mut receipts).await;
-        assert_eq!(second.order, "op-1.database.import.0");
-        assert!(second.result.ok);
-        assert!(started.elapsed() >= Duration::from_secs(6));
-        assert_eq!(IMPORTS.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    /// Once an order prepared a swap, the on-demand pull loop fetches no further order until the
-    /// agent takes orders again.
-    #[tokio::test]
-    async fn the_pull_loop_takes_no_order_while_a_swap_is_pending() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use orbit_proto::jetstream::{
-            PullBackoff, PullSource, PullStep, pull_on_demand_with_backoff,
-        };
-
-        struct ChannelPull(futures::channel::mpsc::UnboundedReceiver<&'static str>);
-
-        impl PullSource for ChannelPull {
-            type Message = &'static str;
-            type Error = &'static str;
-
-            async fn pull_one(&mut self) -> PullStep<Self::Message, Self::Error> {
-                match self.0.next().await {
-                    Some(item) => PullStep::Message(item),
-                    None => PullStep::Fatal("order stream ended"),
-                }
-            }
-        }
-
-        let running = Running::default();
-        let (tx, rx) = futures::channel::mpsc::unbounded::<&'static str>();
-        let mut source = ChannelPull(rx);
-        let handled = Arc::new(AtomicUsize::new(0));
-        // The agent Tool's order is still running when it closes the agent to new orders.
-        let install = running.claim("op.tool-install.0").unwrap();
-        running.stop_taking();
-        drop(install);
-        tx.unbounded_send("op.ping.0").unwrap();
-        let loop_running = running.clone();
-        let counter = Arc::clone(&handled);
-        let pulling = tokio::spawn(async move {
-            pull_on_demand_with_backoff(
-                crate::orders::ORDER_SLOTS,
-                PullBackoff::new(Duration::from_millis(10), Duration::from_millis(50)),
-                || loop_running.wait_open(),
-                &mut source,
-                move |_| {
-                    let counter = Arc::clone(&counter);
-                    async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                },
-            )
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            handled.load(Ordering::SeqCst),
-            0,
-            "an order was pulled while draining"
-        );
-
-        running.resume();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while handled.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the order is pulled once the agent takes orders again");
-        drop(tx);
-        assert!(
-            pulling.await.unwrap().is_err(),
-            "the loop ends with the stream"
-        );
-    }
 
     /// The swap waits for background host changes, at most `settle`; none starts meanwhile.
     #[tokio::test]
@@ -1166,7 +694,6 @@ mod tests {
         let started = swap_when_drained(
             &running,
             token,
-            async {},
             || false,
             || {},
             Duration::from_secs(1),
@@ -1179,14 +706,11 @@ mod tests {
         assert!(running.hold().is_some());
 
         let token = running.try_begin_swap().unwrap();
-        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = Arc::clone(&flushed);
         let seen_timeout = Arc::clone(&timed_out);
         let started = swap_when_drained(
             &running,
             token,
-            async move { seen.store(true, std::sync::atomic::Ordering::SeqCst) },
             || true,
             move || seen_timeout.store(true, std::sync::atomic::Ordering::SeqCst),
             Duration::from_secs(1),
@@ -1195,10 +719,6 @@ mod tests {
         )
         .await;
         assert_eq!(started, Swap::Started);
-        assert!(
-            flushed.load(std::sync::atomic::Ordering::SeqCst),
-            "the swap started before the flush"
-        );
         assert!(matches!(
             running.claim("op.ping.1"),
             Err(ClaimBusy::Draining)
@@ -1514,7 +1034,6 @@ mod tests {
         let _ = swap_when_drained(
             &running,
             token,
-            async {},
             move || {
                 seen.fetch_add(1, Ordering::SeqCst);
                 true
@@ -1560,14 +1079,9 @@ mod tests {
         (plan, file)
     }
 
-    /// One swap attempt with a recording installer, the drain limited to `limit` and flushing with
-    /// `flush`. Answers the attempt and how many installers launched.
-    async fn swap_within(
-        running: &Running,
-        generation: u64,
-        flush: impl Future<Output = ()>,
-        limit: Duration,
-    ) -> (Swap, usize) {
+    /// One swap attempt with a recording installer, the drain limited to `limit`.
+    /// Answers the attempt and how many installers launched.
+    async fn swap_within(running: &Running, generation: u64, limit: Duration) -> (Swap, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let installs = Arc::new(AtomicUsize::new(0));
@@ -1575,7 +1089,6 @@ mod tests {
         let swap = swap_when_drained(
             running,
             generation,
-            flush,
             move || {
                 seen.fetch_add(1, Ordering::SeqCst);
                 true
@@ -1643,7 +1156,7 @@ mod tests {
         let order = running.claim("op.instance.check.0").unwrap();
         let started = tokio::time::Instant::now();
         let generation = running.try_begin_swap().unwrap();
-        let (swap, installs) = swap_within(&running, generation, async {}, SWAP_DRAIN_LIMIT).await;
+        let (swap, installs) = swap_within(&running, generation, SWAP_DRAIN_LIMIT).await;
         assert_eq!(installs, 0, "the installer launched over a running order");
         refused_undrained(
             &running,
@@ -1664,22 +1177,6 @@ mod tests {
         drop(order);
     }
 
-    /// A flush that stalls past the drain deadline refuses the swap the same way.
-    #[tokio::test]
-    async fn a_flush_past_the_drain_deadline_refuses_the_swap_and_takes_orders_again() {
-        let running = Running::default();
-        let generation = running.try_begin_swap().unwrap();
-        let (swap, installs) = swap_within(
-            &running,
-            generation,
-            std::future::pending(),
-            Duration::from_millis(50),
-        )
-        .await;
-        assert_eq!(installs, 0, "the installer launched before the flush");
-        refused_undrained(&running, generation, swap, None, "the flush did not end").await;
-    }
-
     /// An order that ends before the drain deadline lets the swap launch the installer.
     #[tokio::test(start_paused = true)]
     async fn an_order_that_ends_before_the_drain_deadline_lets_the_swap_start() {
@@ -1690,8 +1187,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             drop(order);
         });
-        let (swap, installs) =
-            swap_within(&running, generation, async {}, Duration::from_secs(5)).await;
+        let (swap, installs) = swap_within(&running, generation, Duration::from_secs(5)).await;
         assert_eq!(swap, Swap::Started);
         assert_eq!(installs, 1);
         assert!(matches!(
@@ -1739,7 +1235,6 @@ mod tests {
         let swap = swap_when_drained(
             running,
             generation,
-            async {},
             move || {
                 assert!(
                     fenced.hold_relay().is_none(),
@@ -1938,7 +1433,6 @@ mod tests {
         let swap = swap_when_drained(
             &running,
             generation,
-            async {},
             move || {
                 seen.fetch_add(1, Ordering::SeqCst);
                 false

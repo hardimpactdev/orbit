@@ -170,7 +170,7 @@ fn prepare_checks(dir: &Path, file: Publish, proof: &str) -> anyhow::Result<Unix
 }
 
 // Enter the read-only subdirectory before dropping privileges. The agent's
-// private state directory can stay 0700. No NATS seed ever enters this process.
+// private state directory can stay 0700. The node's key never enters this process.
 fn drop_privileges() -> io::Result<()> {
     if host::is_root() {
         // SAFETY: single-threaded startup, before any work is served. The group
@@ -541,7 +541,7 @@ pub(super) async fn manage<F, P>(
 ) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>>,
-    P: Future<Output = anyhow::Result<()>> + Send + 'static,
+    P: Future<Output = ()> + Send + 'static,
 {
     let mut serving = Local::default();
     let mut wakes = clones.wakes();
@@ -549,8 +549,8 @@ where
     let dir = storage.dir();
     let policy = policy(dir.to_owned());
     let _policy = AbortOnDrop(tokio::spawn(async move {
-        let result = policy.await;
-        tracing::error!(?result, "egress follower stopped, retaining last policy");
+        policy.await;
+        tracing::error!("egress follower stopped, retaining last policy");
     }));
     let state = state.to_owned();
     match tokio::task::spawn_blocking(move || ProxyJob::new(&state)).await? {

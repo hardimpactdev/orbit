@@ -5,12 +5,12 @@ use std::io;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use orbit_agent::bus::Bus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -31,12 +31,8 @@ const SUBSCRIPTION_METRICS_INTERVAL: Duration = Duration::from_secs(3);
 /// Keep command stderr small in the Activity history included in every status snapshot.
 const ACTIVITY_DETAIL_BYTES: usize = 1024;
 
-#[derive(Clone)]
-pub struct NatsHandle {
-    pub client: async_nats::Client,
-    pub prefix: String,
-    pub node: String,
-}
+/// The agent's connection to the message bus, once the Mac is enrolled.
+pub type BusSlot = Arc<OnceLock<Bus>>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivityEntry {
@@ -53,8 +49,7 @@ pub struct IpcState {
     pub state_dir: String,
     pub started_at: DateTime<Utc>,
     pub saved: Mutex<SavedConfig>,
-    pub nats_connected: Arc<AtomicBool>,
-    pub nats_handle: Arc<RwLock<Option<NatsHandle>>>,
+    pub bus: BusSlot,
     pub changed: Arc<Notify>,
     pub sync: Arc<MacSync>,
     // IPC starts before enrollment supplies the supervisor's node identity.
@@ -96,8 +91,8 @@ impl IpcState {
         self.saved.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    fn nats_clone(&self) -> Option<NatsHandle> {
-        self.nats_handle.read().ok().and_then(|g| g.clone())
+    fn online(&self) -> bool {
+        self.bus.get().is_some_and(|bus| *bus.connected().borrow())
     }
 }
 
@@ -409,8 +404,8 @@ fn status_json(state: &IpcState) -> Value {
         .and_then(|n| n.ip.clone());
     let activity = state.activity.lock().map(|g| g.clone()).unwrap_or_default();
     json!({
-        "enrolled": saved.node.is_some() && config::nats_key_path(&state.state_dir).exists(),
-        "online": state.nats_connected.load(Ordering::Relaxed),
+        "enrolled": saved.node.is_some() && config::node_key_path(&state.state_dir).exists(),
+        "online": state.online(),
         "node": saved.node.unwrap_or_else(host::local_hostname),
         "ip": ip,
         "version": env!("CARGO_PKG_VERSION"),
@@ -504,8 +499,8 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, Ip
                     "updates_checked_at": snap.updates_checked_at,
                 }));
             }
-            if let Some(handle) = state.nats_clone()
-                && let Err(err) = state.sync.sync_policy_from_hub(&handle).await
+            if let Some(bus) = state.bus.get()
+                && let Err(err) = state.sync.sync_policy_from_hub(bus).await
             {
                 tracing::debug!(%err, "policy refresh skipped; using cached policy");
             }
@@ -673,20 +668,20 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 .filter(|s| orbit_proto::is_subject_token(s))
                 .ok_or("params.node must be a valid node name")?
                 .to_owned();
-            let nats_url = req.params["nats_url"]
+            let hub_url = req.params["hub_url"]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("params.nats_url is required")?
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .ok_or("params.hub_url must be the Hub's http or https address")?
                 .to_owned();
             let subject_prefix = req.params["subject_prefix"]
                 .as_str()
                 .filter(|s| orbit_proto::is_subject_token(s))
                 .unwrap_or(orbit_proto::DEFAULT_SUBJECT_PREFIX)
                 .to_owned();
-            let nats_seed = req.params["nats_seed"]
+            let node_seed = req.params["node_seed"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .ok_or("params.nats_seed is required")?;
+                .ok_or("params.node_seed is required")?;
             let user = req.params["primary_user"]
                 .as_str()
                 .ok_or("params.primary_user is required")?;
@@ -705,14 +700,14 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 }
                 let updated = SavedConfig {
                     node: Some(node.clone()),
-                    nats_url: Some(nats_url),
+                    hub_url: Some(hub_url),
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
                     hub_public_key,
                     auto_maintain: saved.auto_maintain,
                     ci_scaleset: saved.ci_scaleset.clone(),
                 };
-                config::write_nats_seed(&state.state_dir, nats_seed)?;
+                config::write_node_seed(&state.state_dir, node_seed)?;
                 config::save(&state.state_dir, &updated)?;
                 *saved = updated.clone();
                 updated
@@ -795,8 +790,7 @@ mod tests {
             state_dir,
             started_at: Utc::now(),
             saved: Mutex::new(SavedConfig::default()),
-            nats_connected: Arc::new(AtomicBool::new(false)),
-            nats_handle: Arc::new(RwLock::new(None)),
+            bus: Default::default(),
             changed: Arc::new(Notify::new()),
             sync,
             remote_control: Default::default(),
@@ -952,12 +946,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
         let enrolled = state.enroll_tx.subscribe();
-        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        let new_seed = || {
+            let key = orbit_proto::node_key::NodeKey::generate().unwrap();
+            key.seed().to_string()
+        };
+        let seed = new_seed();
         let mut req = IpcRequest {
             method: "enroll".into(),
-            params: json!({"node": "mac", "nats_url": "nats://gateway.orbit", "nats_seed": seed}),
+            params: json!({"node": "mac", "hub_url": "http://10.6.0.1:8080", "node_seed": seed}),
         };
-        let key = config::nats_key_path(&state.state_dir);
+        let key = config::node_key_path(&state.state_dir);
         for user in [
             Value::Null,
             json!("root"),
@@ -980,7 +978,7 @@ mod tests {
 
         req.params["node"] = json!("another-mac");
         req.params["primary_user"] = json!("nobody");
-        req.params["nats_seed"] = json!(nkeys::KeyPair::new_user().seed().unwrap());
+        req.params["node_seed"] = json!(new_seed());
         assert_eq!(
             handle_sync(&state, &req).unwrap_err(),
             "daemon is already enrolled"

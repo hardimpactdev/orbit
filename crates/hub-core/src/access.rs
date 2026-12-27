@@ -36,7 +36,7 @@ impl From<&Caller> for orbit_extension::Caller {
     }
 }
 
-/// Canonicalizes a NATS callout's reported socket address for comparison with a signed grant.
+/// Canonicalizes a socket address.
 pub fn canonical_address(raw: &str) -> Option<IpAddr> {
     let address = raw.trim().parse::<IpAddr>().ok()?.to_canonical();
     (!address.is_unspecified() && !address.is_multicast()).then_some(address)
@@ -307,7 +307,7 @@ pub async fn wireguard_caller(ip: IpAddr) -> db::Result<Option<Caller>> {
     caller(ip).await
 }
 
-/// Looks up a registered peer. The NATS callout uses this to recheck a signed grant's node binding.
+/// Looks up a registered peer.
 pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
     let ip = ip.to_canonical();
     if ip.is_unspecified() {
@@ -572,7 +572,7 @@ const COLLECTIONS: &[&str] = &[
     "database-connections",
 ];
 
-/// Access needed for the matched API route. Changing grants, issuing NATS credentials, changing a node's settings
+/// Access needed for the matched API route. Changing grants, issuing a node's key, changing a node's settings
 /// through their own route, assigning or removing roles,
 /// removing a node and moving resources across nodes require Hub authority: a grant to one node does not decide
 /// that node's place in the fleet. An action whose targets depend on validated inputs or records also admits a
@@ -591,7 +591,7 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         {
             Scope::Peer
         }
-        "nodes/whoami/enroll" if *method == Method::POST => Scope::Peer,
+        "nodes/whoami/enroll" | "nodes/bus-certificate" if *method == Method::POST => Scope::Peer,
         collection
             if matches!(*method, Method::GET | Method::HEAD)
                 && COLLECTIONS.contains(&collection) =>
@@ -882,7 +882,7 @@ pub type HookFuture<'a> = Pin<Box<dyn Future<Output = db::Result<()>> + Send + '
 pub enum Revocation<'a> {
     /// One grant ends: the consumer's sessions on `serving` go.
     Grant { serving: &'a str },
-    /// The node's identity changes (name, address or key): every session on either side goes, and so do its NATS
+    /// The node's identity changes (name, address or key): every session on either side goes, and so do its bus
     /// connections.
     Identity,
     /// The node is being removed. Like [`Revocation::Identity`], except that an `offline` removal does not contact the
@@ -912,14 +912,14 @@ pub trait AccessRemovalHook: Send + Sync {
 pub type RevokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), Vec<RevokeFailure>>> + Send + 'a>>;
 
-/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the NATS server, or a Mac host's Remote
+/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the message bus, or a Mac host's Remote
 /// Control routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevokeTargetKind {
     ConnHost,
     ConnInstance,
-    Nats,
+    Bus,
     RemoteControl,
 }
 
@@ -965,9 +965,9 @@ impl RevokeFailure {
             (K::ConnInstance, C::Unreachable) => "The Instance's Conn Server could not be reached.",
             (K::ConnInstance, C::Rejected) => "The Instance's Conn Server refused the revocation.",
             (K::ConnInstance, C::Timeout) => "The Instance's Conn Server did not answer in time.",
-            (K::Nats, C::Unreachable) => "The NATS server could not be reached.",
-            (K::Nats, C::Rejected) => "The NATS server refused to end the connections.",
-            (K::Nats, C::Timeout) => "The NATS server did not end the connections in time.",
+            (K::Bus, C::Unreachable) => "The message bus could not be reached.",
+            (K::Bus, C::Rejected) => "The message bus refused to end the connections.",
+            (K::Bus, C::Timeout) => "The message bus did not end the connections in time.",
             (K::RemoteControl, C::Unreachable) => {
                 "The Mac host's Remote Control could not be reached."
             }

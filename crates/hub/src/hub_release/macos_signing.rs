@@ -180,7 +180,7 @@ impl TestProofOverride {
 ///
 /// Sum:
 /// - 180 s bounded request body read (`TRANSFER_TIMEOUT`)
-/// - 180 s Hub-to-JetStream input staging (`TRANSFER_TIMEOUT`)
+/// - 180 s Hub input staging (`TRANSFER_TIMEOUT`)
 /// - 180 s out-bucket preparation (`TRANSFER_TIMEOUT`)
 /// - 1,170 s spawned signing Operation (`990 s` `macos.app_sign` order + `180 s` output download)
 /// - 30 s temporary object cleanup (`2 * 15 s` `CLEANUP_TIMEOUT`)
@@ -405,7 +405,7 @@ async fn handle_conn_server_proof(
     }
 
     // 8. Bounded read + ZIP magic + exact byte length + constant-time SHA-256 verification before
-    //    touching NATS object storage, locks, or `mini`.
+    //    touching the bulk lane, locks, or `mini`.
     let archive_bytes = read_and_verify_proof_zip(body, &spec, timeouts.transfer).await?;
 
     // 8b. Re-verify hard proof expiry and approval freshness AFTER reading the body and BEFORE

@@ -2,7 +2,7 @@
 //!
 //! A switch is planned while the old control channel still answers: [`snapshot`] reads the interface the node holds
 //! now, and [`render_peer_switch`] or [`render_hub`] renders the one it switches to. Both go into the Orbit Agent's
-//! switch state before anything changes, so [`apply_switch`] later needs neither NATS nor the Hub to put either
+//! switch state before anything changes, so [`apply_switch`] later needs neither the message bus nor the Hub to put either
 //! side in effect.
 //!
 //! A former hub is fenced first ([`fence`]): the marker is persisted before the boot unit stops and the interface goes,

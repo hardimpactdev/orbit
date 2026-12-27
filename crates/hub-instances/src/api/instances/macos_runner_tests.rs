@@ -43,8 +43,7 @@ fn answering(
         action::INSTANCE_DESTROY => destroy(),
         _ => Ok(json!({})),
     });
-    state.bus =
-        std::sync::Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
 }
 
 fn removed() -> Result<Value, ActionError> {
@@ -243,7 +242,7 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     assert_eq!(remote_control.port, 3801);
     assert_eq!(
         remote_control.public_key(),
-        Some(s.nats_keys.remote_control_public_key())
+        Some(s.keys.remote_control_public_key())
     );
     // The VM clones a template: the order names no default, no seed and no checkout of its own.
     for linux_only in [

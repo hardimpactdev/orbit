@@ -1,5 +1,6 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Hub.
 
+mod chats;
 #[cfg(test)]
 mod delivery_tests;
 mod history;
@@ -10,47 +11,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::Context as _;
-use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, Work};
+use orbit_bus_proto::fleet::Notice;
+use orbit_proto::ask;
+use orbit_proto::conn::{Event, Inventory, Observation, ReceiptFile, Work};
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply, TaskHistory,
     TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply,
     TaskWork,
 };
 use serde::Deserialize;
-use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+use crate::bus::Bus;
+use chats::Chats;
 
 pub use history::OVERSIZED as HISTORY_OVERSIZED;
 pub use http::Session;
 use http::WaitEnd;
-
-/// Records the NATS connection for [`Relay::follow`]: its generation advances on every change, so a reconnect
-/// that raced a request is seen.
-pub fn set_connected(state: &watch::Sender<(u64, bool)>, connected: bool) {
-    state.send_if_modified(|(generation, now)| {
-        if *now == connected {
-            return false;
-        }
-        *now = connected;
-        *generation += 1;
-        true
-    });
-}
-
-/// Waits until `state` advances to a connected transition (`(_, true)`). Never returns once the sender is dropped.
-pub async fn wait_for_connect(state: &mut watch::Receiver<(u64, bool)>) {
-    while state.changed().await.is_ok() {
-        let (_, connected) = *state.borrow();
-        if connected {
-            return;
-        }
-    }
-    std::future::pending().await
-}
 
 /// Hub's call budget includes opening the prompt session.
 const PROMPT_DEADLINE: Duration = Duration::from_secs(45);
@@ -59,6 +38,8 @@ const CATALOG_UNAVAILABLE: &str = "conn.unavailable: Conn did not acknowledge th
 const ENVIRONMENT_MISMATCH: &str = "conn.environment_mismatch: Conn serves another environment";
 
 const RETRY: Duration = Duration::from_secs(2);
+/// How long the Hub may take to say which Instances the node follows.
+const INVENTORY: Duration = Duration::from_secs(30);
 const SEEN_EVENTS: usize = 4096;
 /// Ended runs remembered per thread, at most.
 const ENDED_RUNS: usize = 16;
@@ -202,7 +183,6 @@ impl<I> Relay<I> {
 impl<I: Instances> Relay<I> {
     /// Sends the prompt and returns when Conn accepts it.
     pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
-        // The Hub call expires before the NATS reply permission does.
         tokio::time::timeout(PROMPT_DEADLINE, async {
             let session = self
                 .instances
@@ -278,72 +258,48 @@ impl<I: Instances> Relay<I> {
         Ok(self.instances.receipt(call.instance_id, &handoff).await)
     }
 
-    /// Reconcile the Hub's complete inventory on startup, invalidation and NATS reconnect.
-    pub async fn follow(
-        self: Arc<Self>,
-        client: async_nats::Client,
-        prefix: &str,
-        node: &str,
-        mut connection: watch::Receiver<(u64, bool)>,
-    ) -> anyhow::Result<()> {
-        let subject = conn::inventory_subject(prefix, node);
-        let mut changes = client.subscribe(conn::inventory_changed(prefix)).await?;
-        let publisher = Publisher {
-            js: jetstream::new(client.clone()),
-            subject: conn::observation_subject(prefix, node),
-            connection: connection.clone(),
-        };
+    /// Follows the Instances the Hub names, and tells the Hub of their chats. It asks for the names when it can reach the
+    /// Hub, when it can again, and when they changed. It never ends.
+    pub async fn follow(self: Arc<Self>, bus: Bus) {
+        let chats = Chats::default();
+        tokio::join!(chats.tell(&bus), self.reconcile(&bus, &chats));
+    }
+
+    async fn reconcile(self: &Arc<Self>, bus: &Bus, chats: &Chats) {
+        let mut due = bus.due(Notice::Instances);
         let mut workers = JoinSet::new();
         let mut active = HashMap::new();
+        due.wait().await;
         loop {
-            connection.wait_for(|(_, online)| *online).await?;
-            let get_inventory = async {
-                client.flush().await?;
-                let answer = client.request(subject.clone(), Default::default()).await?;
-                serde_json::from_slice::<Inventory>(&answer.payload).context("read Conn inventory")
-            };
-            let inventory = tokio::select! {
-                // A request sent on the old connection can time out after the next one is up.
-                biased;
-                change = connection.changed() => { change?; continue; }
-                inventory = get_inventory => inventory,
-            };
-            match inventory {
-                Ok(inventory) => {
-                    let wanted: HashSet<_> = inventory.instances.into_iter().collect();
+            let failed = match bus.ask(ask::CONN_INVENTORY, &(), INVENTORY).await {
+                Ok(Inventory { instances }) => {
+                    let wanted: HashSet<_> = instances.into_iter().collect();
                     active.retain(|id, worker: &mut tokio::task::AbortHandle| {
                         if wanted.contains(id) && !worker.is_finished() {
                             return true;
                         }
                         worker.abort();
+                        chats.forget(*id);
                         false
                     });
                     for id in wanted {
                         active.entry(id).or_insert_with(|| {
-                            let relay = self.clone();
-                            let publisher = publisher.clone();
-                            workers.spawn(async move { relay.relay_instance(id, &publisher).await })
+                            let (relay, chats) = (self.clone(), chats.clone());
+                            workers.spawn(async move { relay.relay_instance(id, &chats).await })
                         });
                     }
+                    false
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Conn inventory unavailable");
-                    // Retry a failed transport read. Idle subscriptions wait on changes.
-                    tokio::select! {
-                        change = connection.changed() => { change?; }
-                        change = changes.next() => { change.context("Conn inventory notifications ended")?; }
-                        () = tokio::time::sleep(RETRY) => {}
-                    }
-                    continue;
+                    true
                 }
-            }
+            };
             tokio::select! {
-                change = connection.changed() => change?,
-                change = changes.next() => { change.context("Conn inventory notifications ended")?; }
-                result = workers.join_next(), if !workers.is_empty() => {
-                    if let Some(Err(error)) = result
-                        && !error.is_cancelled()
-                    {
+                () = due.wait() => {}
+                () = tokio::time::sleep(RETRY), if failed => {}
+                Some(ended) = workers.join_next(), if !workers.is_empty() => {
+                    if ended.is_err_and(|error| !error.is_cancelled()) {
                         tracing::warn!("Conn subscription worker ended");
                     }
                 }
@@ -410,10 +366,15 @@ impl<I: Instances> Relay<I> {
         let mut waits = Waits::default();
         let mut data = None;
         let mut snapshot = Some(Vec::new());
+        // The chats Conn only says are running, until everything it says at first is known.
+        let mut running = Vec::new();
         let end = loop {
             // A settle held for its run's end event goes out now that the end has.
             for (open, run) in std::mem::take(&mut sink.state.released) {
                 sink.publish_settle(&open, run).await;
+            }
+            if snapshot.is_none() {
+                sink.publisher.commit(sink.id);
             }
             waits.open(&self.http, observe, sink.state, self.wait_slots);
             tokio::select! {
@@ -439,6 +400,9 @@ impl<I: Instances> Relay<I> {
                         Notification::Synchronized { .. } => {
                             if let Some(initial) = snapshot.take() {
                                 sink.reconcile(initial, event.occurred_at).await;
+                                for chat in running.drain(..) {
+                                    sink.publisher.exists(&chat);
+                                }
                             }
                         }
                         // An interrupted run is not relayed, but it ended: a settle held for it
@@ -449,11 +413,19 @@ impl<I: Instances> Relay<I> {
                             ..
                         }) => sink.state.end_seen(&thread_id, &run_id),
                         Notification::Thread(thread) => {
+                            let started = matches!(thread.event, WireKind::TurnStarted { .. });
                             let Some(observation) =
                                 thread.observation(sink.id, event.event_id, event.occurred_at)
                             else {
                                 continue;
                             };
+                            if started {
+                                // Not told as an event. The chat exists, and what is open in it is known.
+                                if snapshot.is_some() && running.len() < MAX_SNAPSHOT_EVENTS {
+                                    running.push(observation);
+                                }
+                                continue;
+                            }
                             if let Some(snapshot) = &mut snapshot {
                                 if snapshot.len() == MAX_SNAPSHOT_EVENTS {
                                     break http::EventError::Disconnected;
@@ -608,53 +580,26 @@ async fn wait_settled(
     }
 }
 
-/// Where a relay stores its observations: the Hub's JetStream subject.
+/// Where a relay notes what it observes.
 trait Outbox: Sync {
     fn publish(&self, observation: &Observation) -> impl Future<Output = ()> + Send;
+    /// Notes a chat Conn reports without an end or an open request.
+    fn exists(&self, _chat: &Observation) {}
+    /// Everything published for `instance` is true together now.
+    fn commit(&self, _instance: u64) {}
 }
 
-impl Outbox for Publisher {
+impl Outbox for Chats {
     async fn publish(&self, observation: &Observation) {
-        self.store(observation).await;
+        self.observe(observation);
     }
-}
 
-#[derive(Clone)]
-struct Publisher {
-    js: jetstream::Context,
-    subject: String,
-    connection: watch::Receiver<(u64, bool)>,
-}
+    fn exists(&self, chat: &Observation) {
+        Self::exists(self, chat);
+    }
 
-impl Publisher {
-    /// Publishes `observation` until JetStream stored it. It carries no `Nats-Msg-Id`: JetStream drops a repeated id
-    /// across the whole stream, so another node could suppress this observation by using its id first. A retry may store
-    /// it twice; the extensions know a repeat by its content.
-    async fn store(&self, observation: &Observation) {
-        let payload = serde_json::to_vec(observation).expect("Conn observations serialize to JSON");
-        let mut connection = self.connection.clone();
-        loop {
-            if connection.wait_for(|(_, online)| *online).await.is_err() {
-                return;
-            }
-            let stored = async {
-                self.js
-                    .publish(self.subject.clone(), payload.clone().into())
-                    .await?
-                    .await?;
-                Ok::<_, jetstream::context::PublishError>(())
-            };
-            match stored.await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::debug!(%error, "retrying Conn observation delivery");
-                    tokio::select! {
-                        _ = connection.changed() => {}
-                        () = tokio::time::sleep(RETRY) => {}
-                    }
-                }
-            }
-        }
+    fn commit(&self, instance: u64) {
+        Self::commit(self, instance);
     }
 }
 
@@ -958,6 +903,10 @@ struct WireThread {
     rename_all_fields = "camelCase"
 )]
 enum WireKind {
+    /// Not relayed; it shows that the chat exists.
+    TurnStarted {
+        run_id: String,
+    },
     TurnFinished {
         run_id: String,
     },
@@ -1004,7 +953,10 @@ impl WireThread {
             return None;
         }
         let event = match self.event {
-            WireKind::TurnFinished { run_id } => Event::TurnFinished { run_id },
+            // Only the stream reads this, for the chat it names.
+            WireKind::TurnStarted { run_id } | WireKind::TurnFinished { run_id } => {
+                Event::TurnFinished { run_id }
+            }
             WireKind::TurnFailed {
                 run_id,
                 error_class,
@@ -2084,7 +2036,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(work.state, conn::WorkSummary::Clean);
+        assert_eq!(work.state, orbit_proto::conn::WorkSummary::Clean);
         assert!(!work.truncated);
         let [row] = work.checkouts.as_slice() else {
             panic!("one row: {work:?}")
@@ -2094,7 +2046,7 @@ mod tests {
         assert_eq!(row.thread_ids, ["t1"]);
         assert_eq!(row.reason, None);
         let checkout = row.work.as_ref().unwrap();
-        assert_eq!(checkout.state, conn::CheckoutState::Clean);
+        assert_eq!(checkout.state, orbit_proto::conn::CheckoutState::Clean);
         assert_eq!(checkout.unpushed.count, 0);
         assert_eq!(checkout.uncommitted.files, 0);
     }
@@ -2124,7 +2076,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(work.state, conn::WorkSummary::Dirty);
+        assert_eq!(work.state, orbit_proto::conn::WorkSummary::Dirty);
         let rows: Vec<_> = work
             .checkouts
             .iter()
@@ -2132,7 +2084,7 @@ mod tests {
             .collect();
         assert!(
             rows.iter()
-                .all(|work| work.state == conn::CheckoutState::Dirty)
+                .all(|work| work.state == orbit_proto::conn::CheckoutState::Dirty)
         );
         assert_eq!(rows[0].uncommitted.paths, ["src/lib.rs"]);
         assert_eq!(rows[1].uncommitted.paths, ["untracked.txt"]);
@@ -2159,7 +2111,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(work.state, conn::WorkSummary::Clean);
+        assert_eq!(work.state, orbit_proto::conn::WorkSummary::Clean);
         assert!(work.checkouts[0].work.is_none());
         assert_eq!(
             work.checkouts[0].reason.as_deref(),
@@ -2188,7 +2140,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(work.state, conn::WorkSummary::Unknown);
+        assert_eq!(work.state, orbit_proto::conn::WorkSummary::Unknown);
         assert!(work.truncated);
         assert!(work.checkouts[0].work.is_none());
         assert_eq!(work.checkouts[0].reason.as_deref(), Some("git_failed"));
@@ -2230,7 +2182,7 @@ mod tests {
             .unwrap_err();
         assert!(error.starts_with("conn.response_invalid:"), "{error}");
 
-        let big = "x".repeat(conn::MAX_WORK_BYTES);
+        let big = "x".repeat(orbit_proto::conn::MAX_WORK_BYTES);
         let error = task_work_from(
             200,
             snapshot(
@@ -2257,101 +2209,6 @@ mod tests {
             relay.task_work(TaskWork { instance_id: 7 }).await,
             Err("conn.unavailable: the Instance is not running".into())
         );
-    }
-
-    /// Another node stores the ID this node's observation used to carry as `Nats-Msg-Id` first. JetStream still stores
-    /// the observation, which carries none.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_forged_message_id_suppresses_no_observation() {
-        let nats = crate::test_nats::Nats::start().await;
-        let js = jetstream::new(async_nats::connect(&nats.url).await.unwrap());
-        let observations = js
-            .create_stream(jetstream::stream::Config {
-                name: orbit_proto::stream::conn_observations("orbit"),
-                subjects: vec![conn::observation_subject("orbit", "*")],
-                duplicate_window: Duration::from_secs(15 * 60),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let observation = Observation {
-            instance_id: 7,
-            event_id: "event-1".into(),
-            thread_id: "thread".into(),
-            project_id: "project".into(),
-            delegated: false,
-            occurred_at: Utc::now(),
-            initial: false,
-            event: Event::TurnFinished {
-                run_id: "run-1".into(),
-            },
-        };
-        let subject = conn::observation_subject("orbit", "node-1");
-        let mut forged = async_nats::HeaderMap::new();
-        forged.insert("Nats-Msg-Id", format!("{subject}:7:event-1"));
-        js.publish_with_headers(
-            conn::observation_subject("orbit", "node-2"),
-            forged,
-            "forged".into(),
-        )
-        .await
-        .unwrap()
-        .await
-        .unwrap();
-
-        let (_connected, connection) = watch::channel((1, true));
-        let publisher = Publisher {
-            js,
-            subject: subject.clone(),
-            connection,
-        };
-        tokio::time::timeout(Duration::from_secs(10), publisher.store(&observation))
-            .await
-            .expect("the observation is stored");
-        let stored = observations
-            .get_last_raw_message_by_subject(&subject)
-            .await
-            .expect("the observation was suppressed");
-        let stored_observation: Observation = serde_json::from_slice(&stored.payload).unwrap();
-        assert_eq!(stored_observation.event_id, "event-1");
-        assert!(stored.headers.get("Nats-Msg-Id").is_none());
-    }
-
-    #[test]
-    fn the_connection_generation_advances_only_when_the_state_changes() {
-        let (state, seen) = watch::channel((0, false));
-        set_connected(&state, false);
-        assert_eq!(*seen.borrow(), (0, false));
-        set_connected(&state, true);
-        set_connected(&state, true);
-        assert_eq!(*seen.borrow(), (1, true));
-        set_connected(&state, false);
-        assert_eq!(*seen.borrow(), (2, false));
-    }
-
-    #[tokio::test]
-    async fn wait_for_connect_wakes_only_on_connected_transitions() {
-        let (tx, mut rx) = watch::channel((0_u64, false));
-        set_connected(&tx, true);
-        tokio::time::timeout(Duration::from_secs(1), wait_for_connect(&mut rx))
-            .await
-            .expect("initial connect wakes");
-        assert_eq!(*rx.borrow(), (1, true));
-
-        set_connected(&tx, false);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), wait_for_connect(&mut rx))
-                .await
-                .is_err(),
-            "disconnect alone does not wake"
-        );
-
-        set_connected(&tx, true);
-        tokio::time::timeout(Duration::from_secs(1), wait_for_connect(&mut rx))
-            .await
-            .expect("reconnect wakes");
-        assert_eq!(*rx.borrow(), (3, true));
     }
 
     #[test]

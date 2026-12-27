@@ -40,7 +40,7 @@ limits >/dev/null; check "a missing guest fails" "$?" 1
 printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$stub" >"$stub/systemctl"; chmod +x "$stub/systemctl"
 env_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$HUB_ENV_SH"' t "$HERE")
 env_file=$stub/hub.env
-gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" test gateway 10.232.2.11 10.232.2.0/24 wss://10.232.2.11:8443 /etc/nats/ws.pem 2>&1; }
+gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" test gateway 10.232.2.11 10.232.2.0/24 2>&1; }
 
 printf 'APP_KEY=base64:k\n' >"$env_file"
 gw_env >/dev/null
@@ -48,8 +48,7 @@ check "the suffix is added" "$(grep -c '^ORBIT_DOMAIN_SUFFIX=test$' "$env_file")
 check "the Hub serving node is added" "$(grep '^ORBIT_SERVING_NODE=' "$env_file")" "ORBIT_SERVING_NODE=gateway"
 check "the Hub serving address is added" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
 check "the inner WireGuard subnet is added" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
-check "the realtime WSS URL is added" "$(grep '^ORBIT_REALTIME_URL=' "$env_file")" "ORBIT_REALTIME_URL=wss://10.232.2.11:8443"
-check "the NATS WS PEM path is added" "$(grep '^ORBIT_NATS_WS_PEM=' "$env_file")" "ORBIT_NATS_WS_PEM=/etc/nats/ws.pem"
+check "the seed of the Hub's keys is made" "$(grep -cE '^ORBIT_NATS_SEED=base64:[A-Za-z0-9+/]{43}=$' "$env_file")" 1
 check "the key is kept" "$(grep -c '^APP_KEY=base64:k$' "$env_file")" 1
 check "the Hub restarts after a change" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
 rm "$stub/systemctl.log"

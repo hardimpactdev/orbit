@@ -4997,21 +4997,90 @@ fn test_temp_dir_restores_readonly_fixtures_nofollow_without_touching_external_s
     assert_eq!(fs::read(&precious).unwrap(), b"intact");
 }
 
-fn sealed_scaleset_order(
-    order_id: &str,
-    node: &str,
-    params: &serde_json::Value,
-    seal: &orbit_proto::seal::SealKey,
-) -> orbit_proto::Order {
-    orbit_proto::Order::sealed(
-        order_id.to_owned(),
-        orbit_proto::action::CI_SCALESET_RUN.to_owned(),
-        node,
-        params,
-        Utc::now() + chrono::TimeDelta::minutes(5),
-        &seal.public(),
-    )
-    .unwrap()
+type RunOrder = dyn Fn(&str, orbit_proto::ActionRequest) -> orbit_proto::ActionResult + Send + Sync;
+
+/// Runs each order that is new with `run`, as the agent does.
+struct Runs(Arc<RunOrder>);
+
+impl orbit_agent::bus_orders::Handler for Runs {
+    type Claim = String;
+    type After = ();
+
+    fn claim(&self, id: &str) -> Result<String, orbit_agent::bus_orders::ClaimBusy> {
+        Ok(id.to_owned())
+    }
+
+    async fn execute(
+        &self,
+        id: &String,
+        job: orbit_agent::bus_orders::Job,
+    ) -> (orbit_proto::ActionResult, Option<()>) {
+        let (run, id) = (Arc::clone(&self.0), id.clone());
+        let result = tokio::task::spawn_blocking(move || run(&id, job.request));
+        (result.await.unwrap(), None)
+    }
+
+    async fn stored(&self, _: &str, _: &orbit_proto::ActionResult, _: Option<()>) {}
+}
+
+/// A Hub's key and the orders of one node that pinned it.
+struct Pipeline<H> {
+    key: ed25519_dalek::SigningKey,
+    node: &'static str,
+    orders: Arc<orbit_agent::bus_orders::BusOrders<H>>,
+}
+
+impl<H: orbit_agent::bus_orders::Handler> Pipeline<H> {
+    fn new(node: &'static str, journal: &crate::journal::Journal, handler: H) -> Self {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let pinned = orbit_agent::lane::HubKey::new(Some(key.verifying_key().to_bytes()));
+        Self {
+            key,
+            node,
+            orders: orbit_agent::bus_orders::BusOrders::new(
+                node.into(),
+                pinned,
+                journal.clone(),
+                handler,
+            ),
+        }
+    }
+
+    /// The order as the Hub signs it with `key`.
+    fn signed(
+        &self,
+        id: &str,
+        params: &serde_json::Value,
+        expires_at: chrono::DateTime<Utc>,
+        key: &ed25519_dalek::SigningKey,
+    ) -> Vec<u8> {
+        orbit_bus_proto::order::Order {
+            order_id: id.into(),
+            kind: orbit_proto::action::CI_SCALESET_RUN.into(),
+            node: self.node.into(),
+            expires_at: expires_at.timestamp(),
+            params: serde_json::to_vec(params).unwrap(),
+        }
+        .sign(key)
+        .unwrap()
+    }
+
+    async fn deliver(
+        &self,
+        signed: &[u8],
+    ) -> Result<orbit_proto::ActionResult, orbit_bus_proto::Refusal> {
+        self.orders.answer(signed, Default::default()).await
+    }
+
+    async fn send(
+        &self,
+        id: &str,
+        params: &serde_json::Value,
+    ) -> Result<orbit_proto::ActionResult, orbit_bus_proto::Refusal> {
+        let soon = Utc::now() + chrono::TimeDelta::minutes(5);
+        self.deliver(&self.signed(id, params, soon, &self.key))
+            .await
+    }
 }
 
 fn sample_macos_wire_assignment(
@@ -5049,7 +5118,6 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
     let tmp = TestTempDir::new();
     let root = tmp.path().to_path_buf();
     let journal = crate::journal::Journal::open(&root.join("journal")).unwrap();
-    let seal = orbit_proto::seal::SealKey::generate();
     let canary = "DISABLED_MAC_JIT_CANARY_314159";
 
     // 1. Default production disabled NativeRunner::new refuses sealed shared assignment without
@@ -5064,28 +5132,27 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
         orbit_proto::scaleset::DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     );
     let params_json = serde_json::to_value(&assignment).unwrap();
-    let order = sealed_scaleset_order("ord.mac.disabled.1", "mini", &params_json, &seal);
-    let recall = journal.recall(&order.id, &order.kind).unwrap();
-    let answered = crate::journal::answer(&journal, "mini", &seal, &order, recall, |mut req| {
-        let oid = order.id.clone();
-        async move {
-            let res = disabled.execute_order_action(&oid, req.id, &mut req.params);
+    let disabled = Pipeline::new(
+        "mini",
+        &journal,
+        Runs(Arc::new(move |id, mut req| {
+            let res = disabled.execute_order_action(id, req.id, &mut req.params);
             assert!(req.params.is_null(), "params must be zeroized on execution");
-            (res, None::<()>)
-        }
-    })
-    .await
-    .unwrap();
+            res
+        })),
+    );
+    let answered = disabled.send("ord.mac.disabled.1", &params_json).await;
+    let answered = answered.unwrap();
 
-    assert!(!answered.result.ok);
+    assert!(!answered.ok);
     assert_eq!(
-        answered.result.error_code.as_deref(),
+        answered.error_code.as_deref(),
         Some("ci.macos_native_disabled")
     );
     assert!(
-        answered.result.output.is_null(),
+        answered.output.is_null(),
         "disabled refusal without canonical ownership must emit no cleanup evidence: {:?}",
-        answered.result.output
+        answered.output
     );
     assert!(
         !disabled_state.exists(),
@@ -5095,7 +5162,7 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
     let journal_text =
         fs::read_to_string(root.join("journal").join("ord.mac.disabled.1.json")).unwrap();
     assert!(!journal_text.contains(canary));
-    assert!(!format!("{:?}", answered.result).contains(canary));
+    assert!(!format!("{:?}", answered).contains(canary));
 
     // 2. Enabled but untrusted host refuses with ci.macos_untrusted_host and no evidence without
     //    acquiring canonical host lock or creating state.
@@ -5108,26 +5175,24 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
             ..NativeRunnerConfig::default()
         },
     );
-    let order2 = sealed_scaleset_order("ord.mac.untrusted.1", "mini", &params_json, &seal);
-    let recall2 = journal.recall(&order2.id, &order2.kind).unwrap();
-    let answered2 = crate::journal::answer(&journal, "mini", &seal, &order2, recall2, |mut req| {
-        let oid = order2.id.clone();
-        async move {
-            let res = untrusted.execute_order_action(&oid, req.id, &mut req.params);
-            (res, None::<()>)
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!answered2.result.ok);
+    let untrusted = Pipeline::new(
+        "mini",
+        &journal,
+        Runs(Arc::new(move |id, mut req| {
+            untrusted.execute_order_action(id, req.id, &mut req.params)
+        })),
+    );
+    let answered2 = untrusted.send("ord.mac.untrusted.1", &params_json).await;
+    let answered2 = answered2.unwrap();
+    assert!(!answered2.ok);
     assert_eq!(
-        answered2.result.error_code.as_deref(),
+        answered2.error_code.as_deref(),
         Some("ci.macos_untrusted_host")
     );
     assert!(
-        answered2.result.output.is_null(),
+        answered2.output.is_null(),
         "untrusted refusal without canonical ownership must emit no cleanup evidence: {:?}",
-        answered2.result.output
+        answered2.output
     );
     assert!(
         !untrusted_state.exists(),
@@ -5158,18 +5223,20 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
         "disabled refusal must not activate or create host lock file"
     );
 
-    // 4. Order sealed to a different key is refused by Journal::answer before runner executes.
-    let wrong_seal = orbit_proto::seal::SealKey::generate();
-    let bad_order = sealed_scaleset_order("ord.mac.badkey.1", "mini", &params_json, &wrong_seal);
-    let recall3 = journal.recall(&bad_order.id, &bad_order.kind).unwrap();
-    let answered3: crate::journal::Answered<()> =
-        crate::journal::answer(&journal, "mini", &seal, &bad_order, recall3, |_| async {
-            panic!("runner must not execute when sealed order does not open")
-        })
-        .await
-        .unwrap();
-    assert!(!answered3.result.ok);
-    assert!(answered3.result.output.is_null());
+    // 4. An order somebody else signed reaches neither the journal nor the runner.
+    let never = Pipeline::new(
+        "mini",
+        &journal,
+        Runs(Arc::new(|_, _| {
+            panic!("runner must not execute an order the Hub did not sign")
+        })),
+    );
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+    let soon = Utc::now() + chrono::TimeDelta::minutes(5);
+    let forged = never.signed("ord.mac.badkey.1", &params_json, soon, &stranger);
+    let refused = never.deliver(&forged).await.unwrap_err();
+    assert_eq!(refused.code, orbit_bus_proto::code::ORDER_INVALID);
+    assert!(journal.get("ord.mac.badkey.1").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -5177,7 +5244,6 @@ async fn shared_assignment_through_injected_mac_host_succeeds_redacts_and_enforc
     let tmp = TestTempDir::new();
     let root = tmp.path().to_path_buf();
     let journal = crate::journal::Journal::open(&root.join("journal")).unwrap();
-    let seal = orbit_proto::seal::SealKey::generate();
 
     let canary = "INJECTED_MAC_JIT_CANARY_271828";
     let gh_token = "ghp_0123456789abcdefghijABCDEFGHIJ";
@@ -5203,36 +5269,24 @@ async fn shared_assignment_through_injected_mac_host_succeeds_redacts_and_enforc
 
     let assignment = sample_macos_wire_assignment("mac-ok-1", "runner-mac-ok-1", canary, 5, 5);
     let params_json = serde_json::to_value(&assignment).unwrap();
-    let order = sealed_scaleset_order("ord.mac.ok.1", "mini", &params_json, &seal);
-
     let runs = Arc::new(AtomicUsize::new(0));
-    let recall = journal.recall(&order.id, &order.kind).unwrap();
-    assert_eq!(recall, crate::journal::Recall::New);
-    let answered = crate::journal::answer(&journal, "mini", &seal, &order, recall, |mut req| {
-        let runner = Arc::clone(&runner);
-        let runs = Arc::clone(&runs);
-        let oid = order.id.clone();
-        async move {
+    let pipeline = Pipeline::new("mini", &journal, {
+        let (runner, runs) = (Arc::clone(&runner), Arc::clone(&runs));
+        Runs(Arc::new(move |id, mut req| {
             runs.fetch_add(1, Ordering::SeqCst);
-            let res = tokio::task::spawn_blocking(move || {
-                let out = runner.execute_order_action(&oid, req.id, &mut req.params);
-                assert!(req.params.is_null(), "owned params must be zeroized");
-                out
-            })
-            .await
-            .unwrap();
-            (res, None::<()>)
-        }
-    })
-    .await
-    .unwrap();
+            let out = runner.execute_order_action(id, req.id, &mut req.params);
+            assert!(req.params.is_null(), "owned params must be zeroized");
+            out
+        }))
+    });
+    let order = "ord.mac.ok.1";
+    let answered = pipeline.send(order, &params_json).await.unwrap();
 
-    assert!(answered.fresh);
-    assert!(answered.result.ok, "{:?}", answered.result);
+    assert!(answered.ok, "{:?}", answered);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
     // Receipt parses as RunOutcome::MacosNative with zero invented Incus fields.
-    assert_eq!(answered.result.output["target"], "macos_native");
+    assert_eq!(answered.output["target"], "macos_native");
     for forbidden in [
         "container_name",
         "image_alias",
@@ -5240,11 +5294,11 @@ async fn shared_assignment_through_injected_mac_host_succeeds_redacts_and_enforc
         "limits",
     ] {
         assert!(
-            answered.result.output.get(forbidden).is_none(),
+            answered.output.get(forbidden).is_none(),
             "macOS receipt must not invent {forbidden}"
         );
     }
-    let outcome: RunOutcome = serde_json::from_value(answered.result.output.clone()).unwrap();
+    let outcome: RunOutcome = serde_json::from_value(answered.output.clone()).unwrap();
     let common = outcome.common();
     assert!(common.matches_identity(RunTarget::MacosNative, "mac-ok-1", "runner-mac-ok-1"));
     assert_eq!(common.exit_code, 0);
@@ -5252,7 +5306,7 @@ async fn shared_assignment_through_injected_mac_host_succeeds_redacts_and_enforc
     assert!(common.output_tail.contains("runner-ok"));
 
     // Exact JIT canary and credential tokens are absent from output_tail, receipt, and journal.
-    let receipt_text = serde_json::to_string(&answered.result).unwrap();
+    let receipt_text = serde_json::to_string(&answered).unwrap();
     let journal_text = fs::read_to_string(root.join("journal").join("ord.mac.ok.1.json")).unwrap();
     for secret in [canary, gh_token, bearer_secret] {
         assert!(!common.output_tail.contains(secret), "tail leaked {secret}");
@@ -5262,22 +5316,19 @@ async fn shared_assignment_through_injected_mac_host_succeeds_redacts_and_enforc
     assert!(common.output_tail.contains(orbit_redact::REDACTED));
 
     // Redelivery answers from the shared journal without re-running (at-most-once).
-    let replay_recall = journal.recall(&order.id, &order.kind).unwrap();
-    assert!(matches!(replay_recall, crate::journal::Recall::Answer(_)));
-    let replayed: crate::journal::Answered<()> =
-        crate::journal::answer(&journal, "mini", &seal, &order, replay_recall, |_| async {
-            panic!("redelivered ci.scaleset_run must never re-execute")
-        })
-        .await
-        .unwrap();
-    assert!(!replayed.fresh);
-    assert_eq!(replayed.result, answered.result);
+    let replayed = pipeline.send(order, &params_json).await.unwrap();
+    assert_eq!(replayed, answered);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "a redelivery never runs again"
+    );
 
     // Post-finish cancellation uses existing CancelOrder -> CancelOrderReply::Finished.
     assert_eq!(
         runner
             .cancel_order_rpc(orbit_proto::rpc::CancelOrder {
-                id: order.id.clone(),
+                id: order.into(),
                 kind: orbit_proto::action::CI_SCALESET_RUN.into(),
             })
             .unwrap(),
@@ -6699,66 +6750,12 @@ fn preflight_durable_duplicate_exclusion_and_preflight_cancellation_are_race_fre
 }
 
 #[tokio::test]
-async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap_and_isolated_cancel()
- {
-    use async_nats::jetstream::AckKind;
-    use orbit_proto::jetstream::Acknowledge;
-    use orbit_proto::jetstream::testing::{Recorder, Sent};
-    use orbit_proto::seal::SealKey;
-    use orbit_proto::{ActionError, ActionRequest, ActionResult, Order, Receipt, action};
+async fn signed_order_pipeline_enforces_auth_expiry_journal_overlap_cap_and_isolated_cancel() {
+    use orbit_agent::bus_orders::{ClaimBusy, Handler, Job};
+    use orbit_bus_proto::code;
+    use orbit_proto::{ActionError, ActionResult, action};
 
     use crate::journal::Journal;
-    use crate::orders::{ClaimBusy, OrderConsumer, OrderDelivery, OrderHandler, ReceiptSink};
-
-    struct MemDelivery {
-        payload: Vec<u8>,
-        acks: Recorder,
-    }
-    impl MemDelivery {
-        fn new(order: &Order) -> (Self, Recorder) {
-            let acks = Recorder::default();
-            (
-                Self {
-                    payload: serde_json::to_vec(order).unwrap(),
-                    acks: acks.clone(),
-                },
-                acks,
-            )
-        }
-    }
-    impl Acknowledge for MemDelivery {
-        async fn acknowledge(&self, kind: AckKind) -> Result<(), async_nats::Error> {
-            self.acks.acknowledge(kind).await
-        }
-        async fn acknowledge_confirmed(&self) -> Result<(), async_nats::Error> {
-            self.acks.acknowledge_confirmed().await
-        }
-    }
-    impl OrderDelivery for MemDelivery {
-        fn payload(&self) -> &[u8] {
-            &self.payload
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct MemReceipts(Arc<Mutex<Vec<Receipt>>>);
-    impl MemReceipts {
-        fn take_for(&self, order_id: &str) -> Receipt {
-            self.0
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|r| r.order == order_id)
-                .cloned()
-                .unwrap_or_else(|| panic!("missing receipt for {order_id}"))
-        }
-    }
-    impl ReceiptSink for MemReceipts {
-        async fn publish_receipt(&self, receipt: &Receipt) -> bool {
-            self.0.lock().unwrap().push(receipt.clone());
-            true
-        }
-    }
 
     struct InFlightClaim {
         map: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
@@ -6783,7 +6780,7 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
             self.runner.signal_active_order(order_id)
         }
     }
-    impl OrderHandler for MacDispatchAdapter {
+    impl Handler for MacDispatchAdapter {
         type Claim = InFlightClaim;
         type After = ();
 
@@ -6801,17 +6798,18 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
             })
         }
 
-        async fn execute<D: OrderDelivery>(
+        async fn execute(
             &self,
-            _delivery: &D,
             claim: &Self::Claim,
-            resuming: bool,
-            _expires_at: chrono::DateTime<Utc>,
-            mut request: ActionRequest,
-            _ack_wait: Duration,
+            job: Job,
         ) -> (ActionResult, Option<Self::After>) {
+            let Job {
+                mut request,
+                resuming,
+                ..
+            } = job;
             if resuming && request.kind == action::CI_SCALESET_RUN {
-                orbit_proto::seal::zeroize_value(&mut request.params);
+                orbit_proto::zeroize_value(&mut request.params);
                 return (
                     ActionResult::failure(
                         request.id,
@@ -6839,15 +6837,7 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
             (res, None)
         }
 
-        async fn on_settled(
-            &self,
-            _order: &Order,
-            _result: &ActionResult,
-            _fresh: bool,
-            _acked: bool,
-            _after: Option<Self::After>,
-        ) {
-        }
+        async fn stored(&self, _: &str, _: &ActionResult, _: Option<Self::After>) {}
     }
 
     let tmp = TestTempDir::new();
@@ -6868,7 +6858,7 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
 
     let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
     host.mutate(|s| {
-        // Exercise active personal desktop (Nick UID 501) through the full sealed pipeline.
+        // Exercise active personal desktop (Nick UID 501) through the full pipeline.
         s.profile.session = SessionMode::Interactive { console_uid: 501 };
         s.profile.runner_session = RunnerSessionState::Headless;
     });
@@ -6879,140 +6869,74 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
     ));
     let journal_dir = root.join("journal");
     let journal = Journal::open(&journal_dir).unwrap();
-    let key = Arc::new(SealKey::generate());
-    let wrong_key = SealKey::generate();
-    let receipts = MemReceipts::default();
-    let consumer = Arc::new(OrderConsumer {
-        node: TEST_NATIVE_NODE.into(),
-        journal: journal.clone(),
-        seal: Arc::clone(&key),
-        receipts: receipts.clone(),
-        handler: MacDispatchAdapter {
+    let in_flight = Arc::default();
+    let signal = MacDispatchAdapter {
+        runner: Arc::clone(&runner),
+        in_flight: Arc::clone(&in_flight),
+    };
+    let pipeline = Arc::new(Pipeline::new(
+        TEST_NATIVE_NODE,
+        &journal,
+        MacDispatchAdapter {
             runner: Arc::clone(&runner),
-            in_flight: Arc::default(),
+            in_flight,
         },
-    });
-
-    let seal_job = |order_id: &str,
-                    run_id: &str,
-                    runner_name: &str,
-                    jit: &str,
-                    expires_at: chrono::DateTime<Utc>,
-                    pub_key: &str| {
-        let assign = sample_macos_wire_assignment(run_id, runner_name, jit, 30, 10);
-        let params = serde_json::to_value(&assign).unwrap();
-        Order::sealed(
-            order_id.into(),
-            action::CI_SCALESET_RUN.into(),
-            TEST_NATIVE_NODE,
-            &params,
-            expires_at,
-            pub_key,
-        )
+    ));
+    let job = |run_id: &str, runner_name: &str, jit: &str| {
+        serde_json::to_value(sample_macos_wire_assignment(
+            run_id,
+            runner_name,
+            jit,
+            30,
+            10,
+        ))
         .unwrap()
     };
-
     let future = Utc::now() + chrono::TimeDelta::minutes(5);
     let past = Utc::now() - chrono::TimeDelta::minutes(1);
 
-    // 1. Authentication: order sealed to wrong key is refused without running.
-    let bad_key_order = seal_job(
-        "op.pipe.badkey",
-        "mac-pipe-badkey",
-        "runner-badkey",
-        "JIT_CANARY_BADKEY_9911",
-        future,
-        &wrong_key.public(),
-    );
-    let (d_bad, a_bad) = MemDelivery::new(&bad_key_order);
-    consumer.handle(d_bad, Duration::from_secs(30)).await;
-    assert_eq!(a_bad.sent(), [Sent::DoubleAck]);
-    assert!(!receipts.take_for("op.pipe.badkey").result.ok);
+    // 1. Authentication: an order another key signed is refused without a trace.
+    let params = job("mac-pipe-badkey", "runner-badkey", "JIT_CANARY_BADKEY_9911");
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+    let forged = pipeline.signed("op.pipe.badkey", &params, future, &stranger);
+    let refused = pipeline.deliver(&forged).await.unwrap_err();
+    assert_eq!(refused.code, code::ORDER_INVALID);
 
-    // 2. Expiry: expired order is refused before opening.
-    let expired_order = seal_job(
-        "op.pipe.expired",
+    // 2. Expiry: so is an expired one.
+    let params = job(
         "mac-pipe-expired",
         "runner-expired",
         "JIT_CANARY_EXPIRED_9922",
-        past,
-        &key.public(),
     );
-    let (d_exp, a_exp) = MemDelivery::new(&expired_order);
-    consumer.handle(d_exp, Duration::from_secs(30)).await;
-    assert_eq!(a_exp.sent(), [Sent::DoubleAck]);
-    let exp_receipt = receipts.take_for("op.pipe.expired");
-    assert!(!exp_receipt.result.ok);
-    assert!(
-        exp_receipt
-            .result
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("expired")
-    );
+    let expired = pipeline.signed("op.pipe.expired", &params, past, &pipeline.key);
+    let refused = pipeline.deliver(&expired).await.unwrap_err();
+    assert_eq!(refused.code, code::ORDER_EXPIRED);
+    for id in ["op.pipe.badkey", "op.pipe.expired"] {
+        assert!(journal.get(id).unwrap().is_none(), "{id}");
+    }
 
     // 3. At-most-once journal: interrupted order fails ci.scaleset_interrupted and never replays.
     journal
         .start("op.pipe.interrupted", action::CI_SCALESET_RUN)
         .unwrap();
-    let int_order = seal_job(
-        "op.pipe.interrupted",
-        "mac-pipe-int",
-        "runner-int",
-        "JIT_CANARY_INT_9933",
-        future,
-        &key.public(),
-    );
-    let (d_int, a_int) = MemDelivery::new(&int_order);
-    consumer.handle(d_int, Duration::from_secs(30)).await;
-    assert_eq!(a_int.sent(), [Sent::DoubleAck]);
+    let params = job("mac-pipe-int", "runner-int", "JIT_CANARY_INT_9933");
+    let interrupted = pipeline.send("op.pipe.interrupted", &params).await.unwrap();
     assert_eq!(
-        receipts
-            .take_for("op.pipe.interrupted")
-            .result
-            .error_code
-            .as_deref(),
+        interrupted.error_code.as_deref(),
         Some("ci.scaleset_interrupted")
     );
 
-    // 4. Two concurrent sealed jobs overlap; third gets ci.slots_exhausted (waits upstream);
+    // 4. Two concurrent jobs overlap; third gets ci.slots_exhausted (waits upstream);
     //    cancelling Job 1 leaves Job 2 unaffected.
     let canary_1 = "JIT_CANARY_PIPE_JOB1_774411";
     let canary_2 = "JIT_CANARY_PIPE_JOB2_885522";
     let canary_3 = "JIT_CANARY_PIPE_JOB3_996633";
-    let order_1 = seal_job(
-        "op.pipe.1",
-        "mac-pipe-1",
-        "orbit-ci-nick-1",
-        canary_1,
-        future,
-        &key.public(),
-    );
-    let order_2 = seal_job(
-        "op.pipe.2",
-        "mac-pipe-2",
-        "orbit-ci-nick-2",
-        canary_2,
-        future,
-        &key.public(),
-    );
-    let order_3 = seal_job(
-        "op.pipe.3",
-        "mac-pipe-3",
-        "orbit-ci-nick-3",
-        canary_3,
-        future,
-        &key.public(),
-    );
-
-    let c1 = Arc::clone(&consumer);
-    let (d1, a1) = MemDelivery::new(&order_1);
-    let task_1 = tokio::spawn(async move { c1.handle(d1, Duration::from_secs(30)).await });
-
-    let c2 = Arc::clone(&consumer);
-    let (d2, a2) = MemDelivery::new(&order_2);
-    let task_2 = tokio::spawn(async move { c2.handle(d2, Duration::from_secs(30)).await });
+    let start = |id: &'static str, params: serde_json::Value| {
+        let pipeline = Arc::clone(&pipeline);
+        tokio::spawn(async move { pipeline.send(id, &params).await.unwrap() })
+    };
+    let task_1 = start("op.pipe.1", job("mac-pipe-1", "orbit-ci-nick-1", canary_1));
+    let task_2 = start("op.pipe.2", job("mac-pipe-2", "orbit-ci-nick-2", canary_2));
 
     // Wait for BOTH concurrent jobs to actually be running simultaneously on the two host slots.
     let m1 = marker_dir.join("mac-pipe-1.started");
@@ -7025,14 +6949,14 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
     .unwrap();
     assert_eq!(runner.status().active_count(), 2);
 
-    // Third concurrent sealed order fails immediately with ci.slots_exhausted + NotCreated.
-    let (d3, a3) = MemDelivery::new(&order_3);
-    consumer.handle(d3, Duration::from_secs(30)).await;
-    assert_eq!(a3.sent(), [Sent::DoubleAck]);
-    let r3 = receipts.take_for("op.pipe.3");
-    assert!(!r3.result.ok);
-    assert_eq!(r3.result.error_code.as_deref(), Some("ci.slots_exhausted"));
-    let ev3: CleanupAttestation = serde_json::from_value(r3.result.output.clone()).unwrap();
+    // Third concurrent order fails immediately with ci.slots_exhausted + NotCreated.
+    let r3 = pipeline
+        .send("op.pipe.3", &job("mac-pipe-3", "orbit-ci-nick-3", canary_3))
+        .await
+        .unwrap();
+    assert!(!r3.ok);
+    assert_eq!(r3.error_code.as_deref(), Some("ci.slots_exhausted"));
+    let ev3: CleanupAttestation = serde_json::from_value(r3.output.clone()).unwrap();
     assert_eq!(
         ev3,
         CleanupAttestation::MacosNative(MacosCleanupEvidence {
@@ -7044,13 +6968,11 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
     );
 
     // Selectively cancel Job 1 while Job 2 keeps running.
-    assert!(consumer.handler.signal_cancel("op.pipe.1"));
-    task_1.await.unwrap();
-    assert_eq!(a1.sent(), [Sent::DoubleAck]);
-    let r1 = receipts.take_for("op.pipe.1");
-    assert!(!r1.result.ok);
-    assert_eq!(r1.result.error_code.as_deref(), Some("operation.cancelled"));
-    let ev1: CleanupAttestation = serde_json::from_value(r1.result.output.clone()).unwrap();
+    assert!(signal.signal_cancel("op.pipe.1"));
+    let r1 = task_1.await.unwrap();
+    assert!(!r1.ok);
+    assert_eq!(r1.error_code.as_deref(), Some("operation.cancelled"));
+    let ev1: CleanupAttestation = serde_json::from_value(r1.output.clone()).unwrap();
     assert_eq!(
         ev1,
         CleanupAttestation::MacosNative(MacosCleanupEvidence {
@@ -7068,12 +6990,10 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
 
     // Release Job 2 and verify clean completion, redaction, and zero secret residue in journal.
     fs::write(&release_gate, b"go\n").unwrap();
-    task_2.await.unwrap();
-    assert_eq!(a2.sent(), [Sent::DoubleAck]);
-    let r2 = receipts.take_for("op.pipe.2");
-    assert!(r2.result.ok, "Job 2 must complete cleanly: {r2:?}");
+    let r2 = task_2.await.unwrap();
+    assert!(r2.ok, "Job 2 must complete cleanly: {r2:?}");
     let RunOutcome::MacosNative(res2) =
-        serde_json::from_value::<RunOutcome>(r2.result.output.clone()).unwrap()
+        serde_json::from_value::<RunOutcome>(r2.output.clone()).unwrap()
     else {
         panic!("expected MacosNative outcome");
     };
@@ -7085,10 +7005,10 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
     );
     assert_eq!(runner.status().free_count(), 2);
 
-    // Verify zero JIT canary residue anywhere in journal files or receipts.
-    let all_receipts = serde_json::to_string(&*receipts.0.lock().unwrap()).unwrap();
+    // Verify zero JIT canary residue anywhere in journal files or results.
+    let results = serde_json::to_string(&[&r1, &r2, &r3]).unwrap();
     for canary in [canary_1, canary_2, canary_3] {
-        assert!(!all_receipts.contains(canary));
+        assert!(!results.contains(canary));
     }
     for entry in fs::read_dir(&journal_dir).unwrap() {
         let content = fs::read_to_string(entry.unwrap().path()).unwrap();
@@ -7246,29 +7166,19 @@ async fn restarted_native_order_answers_expired_hub_probe_with_only_verified_cle
         second.cancel_idle_order(&journal, order).unwrap(),
         CancelOrderReply::Finished
     );
-    let seal = orbit_proto::seal::SealKey::generate();
-    let probe = orbit_proto::Order::sealed(
-        order.into(),
-        CI_SCALESET_RUN.into(),
+    let never = Pipeline::new(
         "nick",
-        &serde_json::json!({}),
-        Utc::now() - chrono::TimeDelta::minutes(1),
-        &seal.public(),
-    )
-    .unwrap();
-    let recall = journal.recall(order, CI_SCALESET_RUN).unwrap();
-    let answered =
-        crate::journal::answer::<(), _, _>(&journal, "nick", &seal, &probe, recall, |_| async {
+        &journal,
+        Runs(Arc::new(|_, _| {
             panic!("recovery must never execute the order")
-        })
-        .await
-        .unwrap();
-    assert!(!answered.fresh);
+        })),
+    );
+    let answered = never.send(order, &serde_json::json!({})).await.unwrap();
     let expected: orbit_proto::ActionResult = serde_json::from_str(include_str!(
         "../../../../../dev/fixtures/ci-scaleset-macos-native/recovered-interruption.json"
     ))
     .unwrap();
-    assert_eq!(answered.result, expected);
+    assert_eq!(answered, expected);
     assert_eq!(journal.get(order).unwrap().unwrap().result, Some(expected));
 }
 

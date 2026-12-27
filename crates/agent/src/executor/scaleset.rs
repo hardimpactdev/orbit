@@ -102,7 +102,7 @@ pub(super) fn run_action(ctx: &Context, id: Uuid, params: &Value) -> ActionResul
 /// `jit_config` lingers in heap memory during the job run.
 pub(super) fn run_owned_action(ctx: &Context, id: Uuid, params: &mut Value) -> ActionResult {
     let parsed = RunAssignment::deserialize(&*params);
-    orbit_proto::seal::zeroize_value(params);
+    orbit_proto::zeroize_value(params);
     *params = Value::Null;
     let assignment = match parsed {
         Ok(assignment) => assignment,

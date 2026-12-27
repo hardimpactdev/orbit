@@ -18,13 +18,15 @@ use orbit_bulk::session::{Depot, Sink};
 use orbit_bulk::staging::{Capped, Shelf, Stored};
 use orbit_bulk::ticket::{Mode, Verified};
 use orbit_bulk::{Error, code};
+use orbit_proto::ask;
 use orbit_proto::bulk::{Direction, Reply, Request};
 use tokio::task::AbortHandle;
 
+use crate::bus::Bus;
+
 /// A certificate is used this long, well within the day the Hub gives it.
 const IDENTITY_AGE: Duration = Duration::from_secs(12 * 60 * 60);
-/// How long the Hub may take to answer one request, and how long this node keeps asking while it restarts.
-const ANSWER: Duration = Duration::from_secs(10);
+/// How long this node keeps asking while the Hub restarts.
 const HUB_PATIENCE: Duration = Duration::from_secs(120);
 
 /// The Hub's ed25519 public key this node pinned at its enrollment, or at the first converge after.
@@ -70,46 +72,6 @@ impl HubKey {
     }
 }
 
-/// How this node talks to the Hub's bulk service.
-#[derive(Clone)]
-struct HubLink {
-    client: async_nats::Client,
-    subject: String,
-}
-
-impl HubLink {
-    /// Asks once.
-    async fn ask(&self, request: &Request) -> Result<Reply, Error> {
-        let failed = |e: String| Error::Transport(format!("the Hub did not answer: {e}"));
-        let body = serde_json::to_vec(request).map_err(|e| failed(e.to_string()))?;
-        let answer = tokio::time::timeout(
-            ANSWER,
-            self.client.request(self.subject.clone(), body.into()),
-        )
-        .await
-        .map_err(|_| failed("timed out".into()))?
-        .map_err(|e| failed(e.to_string()))?;
-        match serde_json::from_slice(&answer.payload).map_err(|e| failed(e.to_string()))? {
-            Reply::Refused { code, message } => Err(Error::Refused { code, message }),
-            reply => Ok(reply),
-        }
-    }
-
-    /// Asks again while the Hub restarts.
-    async fn ask_patiently(&self, request: &Request) -> Result<Reply, Error> {
-        let (started, mut delay) = (Instant::now(), Duration::from_millis(250));
-        loop {
-            match self.ask(request).await {
-                Err(Error::Transport(_)) if started.elapsed() + delay < HUB_PATIENCE => {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(5));
-                }
-                answer => return answer,
-            }
-        }
-    }
-}
-
 /// This node's staged artifacts, for the peers that hold a ticket.
 struct Staged(Shelf);
 
@@ -129,7 +91,7 @@ impl Depot for Staged {
 /// This node's end of the lane.
 pub struct Lane {
     me: Principal,
-    hub: HubLink,
+    bus: Bus,
     hub_key: HubKey,
     identity: tokio::sync::Mutex<Option<(Identity, Instant)>>,
     out: Shelf,
@@ -142,15 +104,9 @@ pub struct Lane {
 
 impl Lane {
     #[must_use]
-    pub fn new(
-        node: &str,
-        client: async_nats::Client,
-        prefix: &str,
-        hub_key: HubKey,
-        state: &Path,
-    ) -> Arc<Self> {
+    pub fn new(bus: Bus, hub_key: HubKey, state: &Path) -> Arc<Self> {
         let transfers = state.join("transfers");
-        let me = Principal::Node(node.to_owned());
+        let me = Principal::Node(bus.node().to_owned());
         let out = Shelf::new(transfers.join("out"));
         let pinned = hub_key.clone();
         Arc::new(Self {
@@ -160,10 +116,7 @@ impl Lane {
                 Arc::new(Staged(out.clone())),
             ),
             me,
-            hub: HubLink {
-                client,
-                subject: orbit_proto::subject::object_read(prefix, node),
-            },
+            bus,
             hub_key,
             identity: tokio::sync::Mutex::default(),
             out,
@@ -217,7 +170,7 @@ impl Lane {
         }
     }
 
-    /// This node's certificate, over a key that never leaves this process. The Hub knows who asks by the NATS subject.
+    /// This node's certificate, over a key that never leaves this process. The Hub knows who asks by the subject.
     ///
     /// # Errors
     /// The Hub did not answer or refused.
@@ -232,7 +185,7 @@ impl Lane {
         let request = Request::Certify {
             public_key: key.public_pem(),
         };
-        let identity = match self.hub.ask_patiently(&request).await {
+        let identity = match self.ask(&request).await {
             Ok(Reply::Certificate { certificate, root }) => key.certified(&certificate, &root)?,
             Ok(_) => return Err("the Hub answered no certificate".into()),
             Err(error) => return Err(error.to_string()),
@@ -255,12 +208,21 @@ impl Lane {
         Verified::check(ticket, &key, orbit_bulk::now())
     }
 
+    /// Asks the Hub, again while it restarts.
+    async fn ask(&self, request: &Request) -> Result<Reply, Error> {
+        match self.bus.ask(ask::BULK, request, HUB_PATIENCE).await {
+            Ok(Reply::Refused { code, message }) => Err(Error::Refused { code, message }),
+            Ok(reply) => Ok(reply),
+            Err(error) => Err(Error::Transport(format!("the Hub did not answer: {error}"))),
+        }
+    }
+
     async fn hub_ticket(&self, artifact: &str, direction: Direction) -> Result<Verified, Error> {
         let request = Request::Ticket {
             artifact: artifact.to_owned(),
             direction,
         };
-        let ticket = match self.hub.ask_patiently(&request).await? {
+        let ticket = match self.ask(&request).await? {
             Reply::Ticket { ticket } => self.verify(&ticket)?,
             _ => return Err(Error::Transport("the Hub answered no ticket".into())),
         };
@@ -492,16 +454,20 @@ mod tests {
         ed25519_dalek::SigningKey,
     ) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let client = runtime
-            .block_on(
-                async_nats::ConnectOptions::new()
-                    .retry_on_initial_connect()
-                    .connect("nats://127.0.0.1:1"),
-            )
-            .unwrap();
+        let bus = {
+            let _runtime = runtime.enter();
+            Bus::start(crate::bus::Settings {
+                hub_url: "http://127.0.0.1:1".into(),
+                node: "b".into(),
+                key: Arc::new(orbit_proto::node_key::NodeKey::generate().unwrap()),
+                file: crate::bus::state_file(dir),
+                fleet_root: None,
+            })
+            .unwrap()
+        };
         let hub = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
         let key = HubKey::new(Some(hub.verifying_key().to_bytes()));
-        let lane = Lane::new("b", client, "orbit", key, dir);
+        let lane = Lane::new(bus, key, dir);
         (runtime, lane, hub)
     }
 

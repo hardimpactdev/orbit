@@ -376,7 +376,7 @@ mod tests {
     /// The stored Operation keeps the name the role is recorded under; its input and result show the public one.
     #[test]
     fn a_node_operation_shows_the_hub_role_under_its_public_name() {
-        let input = json!({"roles": ["gateway", "nats"], "role": "gateway", "node": "gateway"});
+        let input = json!({"roles": ["gateway", "bus"], "role": "gateway", "node": "gateway"});
         let mut op = sample("node.converge", input, Utc::now(), Status::Succeeded);
         op.result = Some(json!({"nodes": {"gateway": {
             "roles": {"gateway": {"status": "converged"}},
@@ -385,7 +385,7 @@ mod tests {
         let shown = view(op.clone());
         assert_eq!(
             shown["input"],
-            json!({"roles": ["hub", "nats"], "role": "hub", "node": "gateway"})
+            json!({"roles": ["hub", "bus"], "role": "hub", "node": "gateway"})
         );
         assert_eq!(
             shown["result"],

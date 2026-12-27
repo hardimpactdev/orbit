@@ -132,7 +132,7 @@ const STAGE_DEVICE: &str = "workspace-stage";
 /// Incus disk device name mounting `workspace-<id>-<sha12>` at `/srv/workspace` on web releases.
 pub(super) const WORKSPACE_DEVICE: &str = "workspace";
 
-/// Returns `true` when `split_web_deploy` is a JetStream redelivery of the same operation whose
+/// Returns `true` when `split_web_deploy` is the same operation sent again, whose
 /// switchover already committed `commit` on this web node.
 fn is_web_post_switch_redelivery(
     action: SplitWebAction,
@@ -1140,7 +1140,7 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
     };
 
     let ip = if already_switched {
-        // JetStream redelivery after switchover: ensure the switched web release is awake and
+        // Sent again after switchover: ensure the switched web release is awake and
         // enabled, skip materialize/switch, and finish post-switch steps idempotently.
         node.resume(&p.commit)?;
         node.enable(&p.commit, &[])?;

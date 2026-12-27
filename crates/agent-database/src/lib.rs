@@ -1230,50 +1230,21 @@ mod tests {
     }
 
     #[test]
-    fn sealed_database_create_order_opens_and_rejects_bad_passwords_without_echo() {
-        let key = orbit_proto::seal::SealKey::generate();
+    fn database_create_keeps_passwords_out_of_sql_and_rejects_bad_ones_without_echo() {
         let owner_password = "owner-secret-password-42";
-        let order = orbit_proto::Order::sealed(
-            "op-create.0".into(),
-            orbit_proto::action::DATABASE_CREATE.into(),
-            "db-node",
-            &json!({
-                "address": "10.0.0.7",
-                "root_password": "admin-secret-password-99",
-                "database": "shop_dev",
-                "username": "shop_dev",
-                "password": owner_password,
-                "locale": "C.UTF-8",
-                "attempt": ATTEMPT,
-            }),
-            chrono::Utc::now() + chrono::TimeDelta::minutes(5),
-            &key.public(),
-        )
-        .unwrap();
-        let wire = serde_json::to_string(&order).unwrap();
-        assert!(!wire.contains(owner_password), "wire order leaked password");
-        assert!(
-            !wire.contains("admin-secret-password-99"),
-            "wire order leaked root_password"
-        );
-        assert!(
-            !wire.contains("\"password\""),
-            "wire order exposed password key"
-        );
-        assert!(
-            !wire.contains("\"root_password\""),
-            "wire order exposed root_password key"
-        );
-
-        let opened = order.open("db-node", &key).unwrap();
-        assert_eq!(opened["password"], owner_password);
-        let verifier = scram(opened["password"].as_str().unwrap(), &salt().unwrap());
-        let role_sql = pg_user_create_role_sql(opened["username"].as_str().unwrap());
-        let install_sql = pg_install_verifier_sql(opened["username"].as_str().unwrap());
+        let params = json!({
+            "database": "shop_dev",
+            "username": "shop_dev",
+            "password": owner_password,
+            "locale": "C.UTF-8",
+        });
+        let verifier = scram(params["password"].as_str().unwrap(), &salt().unwrap());
+        let role_sql = pg_user_create_role_sql(params["username"].as_str().unwrap());
+        let install_sql = pg_install_verifier_sql(params["username"].as_str().unwrap());
         let db_sql = pg_create_database_sql(
-            opened["database"].as_str().unwrap(),
-            opened["username"].as_str().unwrap(),
-            opened["locale"].as_str(),
+            params["database"].as_str().unwrap(),
+            params["username"].as_str().unwrap(),
+            params["locale"].as_str(),
         );
         for sql in [&role_sql, &install_sql, &db_sql] {
             assert!(

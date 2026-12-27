@@ -1,9 +1,13 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
-use async_nats::jetstream;
 use laravel::{context::Context, crypt::Encrypted};
 use laravel_core::context::Internals as _;
 use orbit_extension::{Host, HostResult, Refusal, Secret};
+use orbit_hub_core::{
+    AppState,
+    conn_relay::catalog::{self as relay, Readiness},
+};
+use orbit_proto::rpc::ModelCatalog;
 use tokio::{
     sync::{Mutex, Notify, oneshot},
     time::Instant,
@@ -14,7 +18,8 @@ use crate::{
     SLUG,
     catalog::{Catalog, Pin, Release},
     collector::{Config, Management},
-    snapshot::{self, BUCKET, CATALOG_KEY, KEY, Snapshot, unavailable},
+    snapshot::{self, Snapshot, unavailable},
+    store::{self, Document},
 };
 
 // CodexBar rejects snapshots after three minutes. Leave room for collection.
@@ -51,7 +56,7 @@ impl Collector {
             stop(&mut worker).await;
             *worker = Some(Worker::start(
                 config,
-                self.publisher(host)?,
+                self.publisher().await?,
                 Arc::clone(&self.refresh),
             )?);
         }
@@ -59,10 +64,13 @@ impl Collector {
         Ok(())
     }
 
-    pub(crate) fn publisher(&self, host: &dyn Host) -> HostResult<Publisher> {
+    pub(crate) async fn publisher(&self) -> HostResult<Publisher> {
+        let state = laravel::resolve::<AppState>()
+            .await
+            .map_err(|_| unavailable())?;
         Ok(Publisher {
-            js: jetstream::new(host.nats().map_err(|_| unavailable())?),
             writer: Arc::clone(&self.writer),
+            catalogs: state.catalog_ready.clone(),
         })
     }
 
@@ -105,6 +113,7 @@ struct Worker {
 impl Worker {
     fn start(config: Config, publisher: Publisher, refresh: Arc<Notify>) -> HostResult<Self> {
         let config = Arc::new(config);
+        let catalogs = publisher.catalogs.clone();
         let cancel = CancellationToken::new();
         let (done, finished) = oneshot::channel();
         let stopping = Context::current()
@@ -118,7 +127,12 @@ impl Worker {
             stopping,
         );
         laravel::task::background(async move {
-            let relay = orbit_hub_core::conn_relay::catalog::follow(BUCKET, CATALOG_KEY);
+            if restore(&catalogs).await.is_err() {
+                tracing::warn!(
+                    "the stored model catalog could not be read; the next collection brings one"
+                );
+            }
+            let relay = relay::follow();
             tokio::pin!(task);
             tokio::select! {
                 () = &mut task => (),
@@ -196,7 +210,7 @@ async fn collect(
         };
         match result {
             Ok(snapshot) => {
-                // Let an admitted KV write settle before disable or destroy returns.
+                // Let an admitted write settle before disable or destroy returns.
                 if publisher.refresh(snapshot).await.is_err() {
                     tracing::warn!("AI Router snapshot could not be published");
                 }
@@ -207,29 +221,36 @@ async fn collect(
     }
 }
 
-// The private snapshot commits the rows, revision, pins and released versions together. Serialize
-// refresh, pin and release through publication so a slow fetch cannot overwrite either choice.
+// The private snapshot commits the rows, revision, pins and released versions together with the public catalog. Serialize
+// refresh, pin and release, so a slow fetch cannot overwrite either choice.
 pub(crate) struct Publisher {
-    js: jetstream::Context,
     writer: Arc<Mutex<()>>,
+    /// Hands each new catalog to the relay.
+    catalogs: Readiness,
 }
 
 impl Publisher {
-    async fn bucket(&self) -> HostResult<jetstream::kv::Store> {
-        self.js
-            .get_key_value(BUCKET)
-            .await
-            .map_err(|_| unavailable())
+    /// The stored snapshot, and the version a change of it names.
+    async fn load() -> HostResult<(Option<Snapshot>, Option<i64>)> {
+        let Some(held) = store::document(Document::Snapshot).await? else {
+            return Ok((None, None));
+        };
+        let snapshot = snapshot::decode(held.payload.as_bytes())?;
+        Ok((Some(snapshot), Some(held.version)))
+    }
+
+    async fn save(&self, snapshot: &Snapshot, expected: Option<i64>) -> HostResult<()> {
+        store::save_snapshot(&snapshot::encode(snapshot)?, expected).await?;
+        self.catalogs.publish(relayed(&snapshot.catalog)?);
+        Ok(())
     }
 
     async fn refresh(&self, mut next: Snapshot) -> HostResult<()> {
         let _guard = self.writer.lock().await;
-        let bucket = self.bucket().await?;
-        let (previous, released) = snapshot::load(&bucket)
-            .await?
-            .map_or_default(|s| (s.catalog, s.released));
+        let (held, version) = Self::load().await?;
+        let (previous, released) = held.map_or_default(|s| (s.catalog, s.released));
         next.refresh_catalog(&previous, released)?;
-        save(&bucket, &next).await
+        self.save(&next, version).await
     }
 
     pub(crate) async fn pin(&self, pin: &Pin) -> HostResult<Option<Snapshot>> {
@@ -254,33 +275,29 @@ impl Publisher {
         change: impl FnOnce(&mut Snapshot) -> HostResult<bool>,
     ) -> HostResult<Option<Snapshot>> {
         let _guard = self.writer.lock().await;
-        let bucket = self.bucket().await?;
-        let Some(mut current) = snapshot::load(&bucket).await? else {
+        let (held, version) = Self::load().await?;
+        let Some(mut current) = held else {
             // Validate against an empty catalog before the first collection.
             Catalog::default().validate(provider, family, model)?;
             return Ok(None);
         };
         if change(&mut current)? {
-            save(&bucket, &current).await?;
+            self.save(&current, version).await?;
         }
         Ok(Some(current))
     }
 }
 
-async fn save(bucket: &jetstream::kv::Store, snapshot: &Snapshot) -> HostResult<()> {
-    // Watch "catalog" with history for both replay and updates. Compare to the
-    // retained value so the next normal collection also repairs a missed publish.
-    let catalog = serde_json::to_vec(&snapshot.catalog).map_err(|_| unavailable())?;
-    let retained = bucket.get(CATALOG_KEY).await.map_err(|_| unavailable())?;
-    let payload = snapshot::encode(snapshot)?;
-    bucket
-        .put(KEY, payload.into())
-        .await
-        .map_err(|_| unavailable())?;
-    if retained.as_deref() != Some(&catalog)
-        && bucket.put(CATALOG_KEY, catalog.into()).await.is_err()
-    {
-        tracing::warn!("AI Router catalog update could not be published");
+/// The catalog as Conn Servers get it.
+fn relayed(catalog: &Catalog) -> HostResult<ModelCatalog> {
+    let catalog = serde_json::to_value(catalog).map_err(|_| unavailable())?;
+    serde_json::from_value(catalog).map_err(|_| unavailable())
+}
+
+/// Hands the stored catalog to the relay, which knows none after a restart of the Hub.
+async fn restore(catalogs: &Readiness) -> HostResult<()> {
+    if let Some(held) = store::document(Document::Catalog).await? {
+        catalogs.publish(serde_json::from_str(&held.payload).map_err(|_| unavailable())?);
     }
     Ok(())
 }

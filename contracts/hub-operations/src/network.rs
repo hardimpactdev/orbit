@@ -1,4 +1,4 @@
-//! Private network health a Node's agent observes: its WireGuard tunnel, its NATS broker connection, and whether its
+//! Private network health a Node's agent observes: its WireGuard tunnel, and whether its
 //! private and public DNS names resolve.
 //!
 //! These are observations, never configuration evidence: a value here never marks a Node out of sync and never
@@ -95,43 +95,6 @@ impl WireGuardObservation {
     }
 }
 
-/// The agent's own NATS client connection to its broker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum BrokerConnectionState {
-    /// The client holds a connection to a broker.
-    Connected,
-    /// The client lost its connection and is reconnecting.
-    Disconnected,
-    /// The client has not connected yet.
-    Pending,
-}
-
-/// The broker the agent connects to and the live state of that connection.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct BrokerObservation {
-    /// The live client connection state, or null when unknown.
-    #[serde(default)]
-    pub state: Option<BrokerConnectionState>,
-    /// The effective broker servers as `scheme://host:port`, comma separated. Never carries credentials, userinfo,
-    /// paths or queries.
-    #[serde(default)]
-    pub target: Option<String>,
-    /// UTC time of the local observation (RFC 3339).
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
-    pub observed_at: Option<String>,
-}
-
-impl BrokerObservation {
-    /// The observed facts without the sampling time, for state digests.
-    pub fn facts(&self) -> impl Serialize + Eq + std::fmt::Debug + '_ {
-        (self.state, &self.target)
-    }
-}
-
 /// Where the agent found the resolver a DNS probe asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -208,8 +171,8 @@ impl DnsProbeObservation {
 }
 
 /// The Node's continuous DNS resolution probes: a private name through its private resolver and a public name
-/// through its host resolver, asked independently so a private DNS outage, a public DNS outage and a broker outage
-/// read apart. Read-only: the probes never change resolver configuration.
+/// through its host resolver, asked independently so a private DNS outage and a public DNS outage read apart.
+/// Read-only: the probes never change resolver configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DnsResolutionObservation {
@@ -269,10 +232,6 @@ pub enum HealthReason {
     NoHandshake,
     /// Failing: the latest handshake is older than WireGuard keeps a session.
     HandshakeExpired,
-    /// Failing: the agent's NATS client lost its broker and is reconnecting.
-    Disconnected,
-    /// Failing: the agent's NATS client has not connected yet.
-    Pending,
     /// Unknown: the agent found no resolver to ask, so it sent no query.
     NoResolver,
     /// Failing: the DNS query got no address: an error answer, no answer in time, or an unreachable resolver.
@@ -332,29 +291,6 @@ pub struct WireGuardHealth {
     pub peers: Option<Vec<WireGuardPeerHealth>>,
 }
 
-/// The health of the agent's NATS broker connection as the Hub reads its latest report. An observation only: it
-/// never marks the Node out of sync and never triggers a repair. Neither target carries credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct BrokerHealth {
-    /// `ok` when connected, `failing` when disconnected or still connecting, else `unknown`. A target other than
-    /// the configured one (as during a hub switch) shows in `target_matches` only.
-    pub status: HealthStatus,
-    /// Why the connection is not `ok`; null when it is.
-    pub reason: Option<HealthReason>,
-    /// UTC time the agent sampled the connection (RFC 3339), or null without an observation.
-    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
-    pub observed_at: Option<String>,
-    /// The live client connection state, or null when unknown.
-    pub state: Option<BrokerConnectionState>,
-    /// The broker servers the agent uses as `scheme://host:port`, comma separated, or null when unknown.
-    pub target: Option<String>,
-    /// The broker servers the Hub tells agents to use, in the same form.
-    pub configured_target: Option<String>,
-    /// Whether `target` names the same servers as `configured_target`; null when either is unknown.
-    pub target_matches: Option<bool>,
-}
-
 /// One DNS resolution probe as the Hub reads the agent's latest report. An observation only: it never marks the Node
 /// out of sync and never triggers a repair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,8 +315,8 @@ pub struct DnsProbeHealth {
     pub addresses: Option<Vec<String>>,
 }
 
-/// The Node's private and public DNS resolution as the Hub reads them, each on its own: a private DNS outage, a
-/// public DNS outage and a broker outage (`broker`) read apart.
+/// The Node's private and public DNS resolution as the Hub reads them, each on its own, so a private DNS
+/// outage and a public one read apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DnsResolutionHealth {
@@ -458,9 +394,6 @@ mod tests {
     fn partial_observations_decode_as_unknown() {
         let wg: WireGuardObservation = serde_json::from_str("{}").unwrap();
         assert_eq!(wg, WireGuardObservation::default());
-        let broker: BrokerObservation = serde_json::from_str(r#"{"state":"connected"}"#).unwrap();
-        assert_eq!(broker.state, Some(BrokerConnectionState::Connected));
-        assert_eq!(broker.target, None);
         let dns: DnsResolutionObservation = serde_json::from_str("{}").unwrap();
         assert_eq!(dns, DnsResolutionObservation::default());
         let dns: DnsResolutionObservation =

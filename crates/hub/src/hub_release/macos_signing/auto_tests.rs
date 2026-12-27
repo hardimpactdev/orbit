@@ -1053,9 +1053,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     // 1. Mini is offline/unavailable -> WaitForMiniPresence, zero downloads, zero keys spent!
     register_mini(
         &app_state,
@@ -1825,9 +1823,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini(
         &app_state,
         true,
@@ -2094,9 +2090,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
     });
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini(
         &app_state,
         true,
@@ -2386,7 +2380,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         "pre-admission transient failed audit without keyed Operation must remain recoverable"
     );
 
-    // 4. Once NATS/object store recovers, retry succeeds using the EXACT SAME primary key (no :r1).
+    // 4. Once the store recovers, retry succeeds using the EXACT SAME primary key (no :r1).
     let mini_calls = Arc::new(AtomicUsize::new(0));
     let calls_cb = Arc::clone(&mini_calls);
     let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
@@ -2435,9 +2429,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
 
     let mut app_state = hub_no_store.clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     let seal_key = agent.seal_key(SIGNING_HOST);
     db::sql("UPDATE nodes SET seal_key = ?1 WHERE name = ?2")
         .unwrap()
@@ -3352,9 +3344,7 @@ async fn conn_mac_missing_or_corrupt_published_cef_runtime_never_downloads_never
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini_baseline(&app_state).await;
 
     let conn_server_zip =
@@ -4026,9 +4016,7 @@ async fn conn_mac_fleet_readiness_and_independent_recovery_preserve_key_until_mi
     *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     // Mini online reporting only `version = "0.1.0"` and `runtime_version = None` (old agent!).
     register_mini(
         &app_state,
@@ -4269,9 +4257,7 @@ async fn conn_mac_fleet_readiness_app_commit_cases(app: Application) {
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     seed_published_cef_runtime(
         &app_state,
         &db_path,
@@ -4595,9 +4581,7 @@ async fn conn_mac_cef_resolver_retries_transient_io_unavailable_and_keeps_tamper
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini(
         &app_state,
         true,
@@ -4863,9 +4847,7 @@ async fn conn_mac_cef_resolver_verifies_real_228_persisted_sqlite_record_and_liv
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini(
         &app_state,
         true,
@@ -5143,9 +5125,7 @@ async fn darwin_agent_bootstrap_cases(app: Application) {
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
 
     let tech_zip_1 = make_agent_outer_zip(COMMIT_1, &unsigned_1);
     let tech_cand_1 = verified_candidate(
@@ -5479,9 +5459,7 @@ async fn darwin_agent_rolled_back_mini_cases(app: Application) {
     let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
 
     register_mini(&app_state, true, None, None, None, None).await;
     let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)

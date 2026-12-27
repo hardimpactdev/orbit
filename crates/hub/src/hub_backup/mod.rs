@@ -28,7 +28,7 @@ use crate::db;
 
 /// One backup per hour bounds data loss after a restore to an hour.
 const PERIOD: Duration = Duration::from_hours(1);
-/// Leaves startup work, such as recovery and NATS, the first minutes.
+/// Leaves startup work, such as recovery and the message bus, the first minutes.
 const FIRST_DELAY: Duration = Duration::from_mins(2);
 /// Longest error text kept in the status row.
 const MAX_ERROR_CHARS: usize = 500;

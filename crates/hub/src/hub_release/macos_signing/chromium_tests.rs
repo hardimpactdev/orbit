@@ -253,9 +253,7 @@ async fn end_to_end_chromium_sign_retain_publish_verify_and_zero_api_steady_stat
     let agent = make_chromium_agent(Arc::clone(&mini_calls), None);
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     // Mini is already running NEWER_COMMIT (safe descendant of PIN_COMMIT on main).
     register_mini(
         &app_state,
@@ -409,9 +407,7 @@ async fn recovers_missing_upload_from_retained_bytes_without_resigning_and_fails
     let agent = make_chromium_agent(Arc::clone(&mini_calls), None);
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini(
         &app_state,
         true,
@@ -627,9 +623,7 @@ async fn guards_fresh_mini_readiness_without_spending_key_and_recovers_session_u
     );
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     // Start with mini reporting live `version = "0.1.0"`, `runtime_version = None` (old agent!).
     register_mini(
         &app_state,
@@ -902,9 +896,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_conn_s
     *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
 
     let mut app_state = (*state(&app).await).clone();
-    app_state.bus = Arc::new(
-        Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(Arc::clone(&agent)),
-    );
+    app_state.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     register_mini(
         &app_state,
         true,

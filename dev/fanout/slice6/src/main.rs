@@ -168,7 +168,7 @@ impl Fleet {
         };
         let status = fleet.get("hub/status").await?;
         ensure!(
-            status["database_ok"] == true && status["nats_connected"] == true,
+            status["database_ok"] == true && status["bus_connected"] == true,
             "isolated Hub is not ready"
         );
         Ok(fleet)

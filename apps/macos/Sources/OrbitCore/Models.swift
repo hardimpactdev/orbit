@@ -259,24 +259,24 @@ public struct AgentSnapshot: Codable, Sendable, Equatable {
 public struct WhoAmIData: Codable, Sendable, Equatable {
     public let node: String
     public let ip: String
-    public let natsUrl: String
+    public let hubUrl: String
     public let subjectPrefix: String
     /// The Hub's ed25519 public key, which the agent pins. A Hub from before the key answers none.
     public var hubPublicKey: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case node, ip
-        case natsUrl = "nats_url"
+        case hubUrl = "hub_url"
         case subjectPrefix = "subject_prefix"
         case hubPublicKey = "hub_public_key"
     }
 }
 
 public struct SelfEnrollCredentials: Codable, Sendable, Equatable {
-    public let natsSeed: String
+    public let nodeSeed: String
 
     enum CodingKeys: String, CodingKey {
-        case natsSeed = "nats_seed"
+        case nodeSeed = "node_seed"
     }
 }
 

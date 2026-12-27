@@ -144,7 +144,7 @@ fn testing() -> Application {
             action::PROCESS_STOP => Ok(json!({"state": "exited"})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -439,7 +439,7 @@ fn testing_exporters() -> Application {
                 _ => Ok(json!({})),
             }
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1103,7 +1103,7 @@ fn native_exporter_app(docker_available: bool) -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1566,8 +1566,9 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
         db::access::insert_operator_node(node, ip, platform, now)
             .await
             .unwrap();
-        let (key, _) = orbit_hub_core::nats_auth::issue_node_key();
-        db::enable_node_agent(node, &key).await.unwrap();
+        db::enable_node_agent(node, &format!("U{node}"))
+            .await
+            .unwrap();
         if platform != "macos" {
             assert!(
                 crate::presence::test_node_state_put(&state, node_state(node), now, true).await
@@ -1607,7 +1608,7 @@ fn testing_cadvisor_reconcile() -> Application {
             })),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 

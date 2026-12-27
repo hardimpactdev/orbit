@@ -1,6 +1,6 @@
 //! `node:update`, `node:settings`, and `node:role:relocate`.
 //!
-//! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
+//! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's identity on the message bus
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
 //!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key. Setting
 //!   `wireguard_ip` or `wireguard_public_key` needs Hub authority; a grant to the node is not enough.
@@ -1025,14 +1025,8 @@ async fn update_node(
     {
         reconcile(state.clone(), renamed.clone());
     }
-    if name.is_some()
-        && let Err(error) = crate::nats_auth::disconnect_node(state, &current.name).await
-    {
-        tracing::warn!(
-            node = %current.name,
-            %error,
-            "disconnecting the node's NATS connections after rename failed"
-        );
+    if name.is_some() {
+        crate::bus_link::changed(state, "a renamed node").await;
     }
     // The `dns` holder's `lan_ip` is a listen address of the private DNS: a change or a clear republishes it.
     let dns_lan_changed = lan_ip.is_some()
@@ -1524,7 +1518,7 @@ fn check_rename(node: &db::Node) -> ApiResult<()> {
         return Err(ApiError::conflict(
             "node.rename_managed",
             format!(
-                "node {name}'s agent connects as {name}: its name is the agent's NATS identity and stays"
+                "node {name}'s agent connects as {name}: its name is the agent's identity and stays"
             ),
         ));
     }

@@ -1252,7 +1252,7 @@ fn check_copy_in(
 }
 
 // A terminal cleanup must not race a local pull or be undone by a late delivery.
-// The agent journal outlives every possible JetStream redelivery, including across restart.
+// The agent journal outlives every time an order can be sent again, including across restart.
 static BUSY: std::sync::Mutex<std::collections::BTreeSet<uuid::Uuid>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 struct Claim(uuid::Uuid);

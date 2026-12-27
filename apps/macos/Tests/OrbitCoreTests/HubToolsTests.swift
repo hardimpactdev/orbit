@@ -48,7 +48,7 @@ private final class HubStub: URLProtocol, @unchecked Sendable {
             if url.host == "denied.invalid" {
                 return (403, #"{"error":{"message":"\#(marker)"}}"#)
             }
-            return (200, #"{"data":{"node":"local-mac","ip":"192.0.2.1","nats_url":"","subject_prefix":""}}"#)
+            return (200, #"{"data":{"node":"local-mac","ip":"192.0.2.1","hub_url":"","subject_prefix":""}}"#)
         }
         switch (method, url.path) {
         case ("GET", "/root/api/v1/tools/search"):

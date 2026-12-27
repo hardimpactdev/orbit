@@ -1,4 +1,4 @@
-//! Discovery and peer-bound WebSocket grants for Hub record events.
+//! How a person's app hears the Hub's notices: where the message bus is, and the ticket that lets the app in.
 
 use std::net::SocketAddr;
 
@@ -9,17 +9,21 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::{container::Inject, http::Request};
-use serde::Deserialize;
+use orbit_bus_proto::{Id, fleet, ticket::Claims};
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data, optional_json};
 use crate::AppState;
-use crate::access::Caller;
-use crate::{extensions, realtime};
-use realtime::replay;
+use crate::access::{self, Caller};
+use crate::{extensions, pki, realtime};
+use orbit_hub_core::bus_link;
 
 const AUTH_PATH: &str = "/realtime/auth";
+/// How long a ticket lets an app in, in seconds. The app asks for the next one before, and keeps its connection.
+const TICKET: i64 = 15 * 60;
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("realtime:show", "/realtime", show);
@@ -28,102 +32,68 @@ pub fn routes(route: &mut super::Api<'_>) {
 }
 
 async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
-    let subject = orbit_proto::subject::events_all(&state.subject_prefix);
-    let profile = match request.extension::<Caller>() {
-        Some(caller) => extensions::realtime_profile(&caller.node).await?,
-        None => None,
+    let bound = match request.extension::<Caller>() {
+        Some(caller) => extensions::realtime_profile(&caller.node).await?.is_some(),
+        None => false,
     };
     let mut events = realtime::EVENT_TYPES.to_vec();
     for slug in crate::db::extensions::enabled().await? {
         if let Some(extension) = extensions::registry().find(&slug) {
             let types = extension.live_event_types();
             events.extend_from_slice(types.fleet);
-            if profile.is_some() {
+            if bound {
                 events.extend_from_slice(types.profile);
             }
         }
     }
+    let endpoint = bus_link::endpoint(&state).await?;
+    let root = pki::root()
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
     Ok(data(json!({
-        "url": state.realtime_url.as_deref(),
-        "subject": subject,
-        "subjects": {
-            "fleet": subject,
-            "profile": profile.map(|id| orbit_proto::subject::profile_events(&state.subject_prefix, id, ">")),
-        },
+        "endpoints": endpoint.map(|endpoint| endpoint.to_string()).into_iter().collect::<Vec<_>>(),
+        "root": root.certificate,
+        "subject": fleet::CONN_EVENTS,
         "auth_endpoint": format!("/api/v1{AUTH_PATH}"),
         "events": events,
     })))
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrantInput {
-    profile: Option<i64>,
-    replay: Option<ReplayInput>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplayInput {
-    after: Option<u64>,
-}
-
+/// Signs the caller a ticket. The bus lets it in as the caller's node, and only while that node may read the Hub: a grant that
+/// ends cuts the app off, however long its ticket still counts.
 async fn authenticate(
     state: Inject<AppState>,
     caller: Option<Extension<Caller>>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let (Some(Extension(caller)), Some(Extension(ConnectInfo(peer)))) = (caller, peer) else {
+    let (Some(Extension(caller)), Some(_)) = (caller, peer) else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "peer.identity_unknown",
             "Active WireGuard peer identity required.",
         ));
     };
-    let input: GrantInput = optional_json(&body).map_err(|_| {
-        ApiError::validation(
-            "body",
-            "Expected a JSON object with optional profile and replay fields.",
-        )
-    })?;
-    if let Some(profile) = input.profile {
-        if profile <= 0 {
-            return Err(ApiError::validation(
-                "profile",
-                "The profile ID must be positive.",
-            ));
-        }
-        if extensions::realtime_profile(&caller.node).await? != Some(profile) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "realtime.profile_forbidden",
-                "The caller needs an active binding to the requested realtime profile.",
-            ));
-        }
+    let _: serde_json::Map<String, serde_json::Value> = optional_json(&body)
+        .map_err(|_| ApiError::validation("body", "Expected no body or a JSON object."))?;
+    if !access::has_hub_authority(&state, &caller.node).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "The caller needs a grant to the Hub.",
+        ));
     }
-    let (replay_id, replay) = if let Some(request) = input.replay {
-        let profile = input.profile.ok_or_else(|| {
-            ApiError::validation("profile", "A profile ID is required for replay.")
-        })?;
-        let id = uuid::Uuid::new_v4();
-        let replay = replay::provision(&state, profile, id, request.after).await?;
-        (Some(id), Some(replay))
-    } else {
-        (None, None)
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + TICKET;
+    let claims = Claims {
+        id: Id(*uuid::Uuid::new_v4().as_bytes()),
+        user: caller.node,
+        issued_at: now,
+        expires_at,
     };
-    let (token, expires_at) = state.nats_keys.mint_realtime_grant(
-        &caller.node,
-        peer.ip(),
-        &state.subject_prefix,
-        chrono::Utc::now().timestamp(),
-        input.profile,
-        replay_id,
-    );
-    let mut grant = json!({ "token": token, "expires_at": expires_at });
-    if let Some(replay) = replay {
-        grant["replay"] = json!(replay);
-    }
+    let key = crate::db::hub_key::signing_key().await?;
+    let ticket = URL_SAFE_NO_PAD.encode(claims.sign(&key));
+    let grant = json!({ "ticket": ticket, "expires_at": expires_at });
     Ok(([(header::CACHE_CONTROL, "no-store")], data(grant)).into_response())
 }
 
@@ -291,13 +261,16 @@ mod tests {
         let s = state(&app).await;
         let (status, body) = call(&s, Method::GET, "/api/v1/realtime", None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["data"]["subject"], "orbit.events.>");
-        assert_eq!(
-            body["data"]["subjects"],
-            json!({"fleet": "orbit.events.>", "profile": null})
-        );
+        assert_eq!(body["data"]["subject"], "conn.events");
         assert_eq!(body["data"]["auth_endpoint"], "/api/v1/realtime/auth");
-        assert_eq!(body["data"]["url"], serde_json::Value::Null);
+        // This Hub has no address in the fleet's network, and no node holds the `bus` role.
+        assert_eq!(body["data"]["endpoints"], json!([]));
+        assert!(
+            body["data"]["root"]
+                .as_str()
+                .unwrap()
+                .starts_with("-----BEGIN CERTIFICATE-----")
+        );
         assert!(
             body["data"]["events"]
                 .as_array()
@@ -309,7 +282,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn realtime_auth_mints_a_fifteen_minute_grant_with_no_store(app: Application) {
+    async fn realtime_auth_signs_a_fifteen_minute_ticket_with_no_store(app: Application) {
         let s = state(&app).await;
         let before = chrono::Utc::now().timestamp();
         let response = s
@@ -327,8 +300,8 @@ mod tests {
             "no-store"
         );
         let body: serde_json::Value = serde_json::from_str(&response.text()).unwrap();
-        let token = body["data"]["token"].as_str().unwrap();
-        assert!(!token.is_empty());
+        let ticket = body["data"]["ticket"].as_str().unwrap();
+        assert!(!ticket.is_empty());
         let expiration = body["data"]["expires_at"].as_i64().unwrap();
         assert!((before + 900..=after + 900).contains(&expiration));
         let attempts = crate::db::activities::list(
@@ -342,7 +315,11 @@ mod tests {
         .unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].properties["input"], serde_json::Value::Null);
-        assert!(!serde_json::to_string(&attempts[0]).unwrap().contains(token));
+        assert!(
+            !serde_json::to_string(&attempts[0])
+                .unwrap()
+                .contains(ticket)
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -356,60 +333,22 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A grant to the Hub is what lets an app hear the notices.
     #[laravel::test(app = crate::app::testing)]
-    async fn realtime_conn_grants_require_the_enabled_profile_binding(app: Application) {
+    async fn realtime_auth_needs_a_grant_to_the_hub(app: Application) {
         let s = state(&app).await;
-        let auth = "/api/v1/realtime/auth";
-        let forbidden = "realtime.profile_forbidden";
-        let (status, body) = call(&s, Method::POST, auth, Some(json!({"profile": 1}))).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["error"]["code"], forbidden);
-        s.app
-            .post("/api/v1/extensions/conn/enable")
-            .with_ip(crate::api::tests::SERVING_IP)
+        let now = chrono::Utc::now();
+        crate::db::access::insert_operator_node("phone", "10.44.0.13", "ipados", now)
             .await
-            .assert_ok();
-        let (status, created) = call(
-            &s,
-            Method::POST,
-            "/api/v1/conn/profiles",
-            Some(json!({"name": "office"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let profile = created["data"]["id"].as_i64().unwrap();
-        let (status, body) = call(&s, Method::POST, auth, Some(json!({"profile": profile}))).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["error"]["code"], forbidden);
-        s.app
-            .put("/api/v1/conn/me/profile")
-            .with_ip(crate::api::tests::SERVING_IP)
-            .json(json!({"profile_id": profile}))
+            .unwrap();
+        let ask = || s.app.post("/api/v1/realtime/auth").with_ip([10, 44, 0, 13]);
+        let refused = ask().await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(refused.json()["error"]["code"], "node_access.required");
+        crate::db::access::add_grant("phone", crate::api::tests::SERVING_NODE, now)
             .await
-            .assert_ok();
-
-        let (status, body) = call(&s, Method::GET, "/api/v1/realtime", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["data"]["subjects"]["profile"],
-            format!("orbit.profiles.{profile}.>")
-        );
-        for (requested, expected) in [
-            (profile, StatusCode::OK),
-            (profile + 1, StatusCode::FORBIDDEN),
-            (0, StatusCode::UNPROCESSABLE_ENTITY),
-        ] {
-            let (status, body) =
-                call(&s, Method::POST, auth, Some(json!({"profile": requested}))).await;
-            assert_eq!(status, expected, "{body}");
-        }
-    }
-
-    /// The request and grant fields `docs/openapi.json` documents for `realtime-auth`.
-    fn documented_auth() -> Value {
-        let openapi: Value =
-            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
-        openapi["paths"]["/api/v1/realtime/auth"]["post"].clone()
+            .unwrap();
+        assert_eq!(ask().await.status(), StatusCode::OK);
     }
 
     fn keys(value: &Value) -> Vec<&str> {
@@ -423,150 +362,45 @@ mod tests {
         keys
     }
 
-    /// The replay request Conn sends (`contracts/realtime-auth.json`) is one the Hub accepts.
-    #[test]
-    fn the_shared_replay_request_is_accepted() {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
-        let input: super::GrantInput =
-            serde_json::from_value(fixture["replay_request"].clone()).unwrap();
-        assert_eq!(input.profile, Some(1));
-        assert_eq!(input.replay.and_then(|replay| replay.after), Some(41));
-    }
-
-    #[test]
-    fn realtime_auth_documents_the_replay_cursor_and_grant() {
-        let operation = documented_auth();
-        let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-        assert_eq!(request["additionalProperties"], false);
-        assert_eq!(keys(&request["properties"]), ["profile", "replay"]);
-        let replay = &request["properties"]["replay"];
-        assert_eq!(replay["additionalProperties"], false);
-        assert_eq!(keys(&replay["properties"]), ["after"]);
-
-        let grant = &operation["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
-            ["data"];
-        assert_eq!(grant["required"], json!(["token", "expires_at"]));
-        let replay = &grant["properties"]["replay"];
-        assert_eq!(
-            replay["required"],
-            json!(["stream", "subject", "inbox_prefix", "after"])
-        );
-        // The documented grant is exactly what `replay::Replay` serializes.
-        assert_eq!(
-            keys(&replay["properties"]),
-            ["after", "inbox_prefix", "stream", "subject"]
-        );
-
-        assert_eq!(
-            keys(&operation["responses"]),
-            ["200", "403", "409", "422", "503"]
-        );
-        for (status, code) in [
-            ("403", "realtime.profile_forbidden"),
-            ("409", "realtime.cursor_unavailable"),
-            ("503", "realtime.replay_unavailable"),
-        ] {
-            let description = operation["responses"][status]["description"]
-                .as_str()
-                .unwrap();
-            assert!(description.contains(code), "{status} names {code}");
-        }
-    }
-
+    /// What the Hub answers, what `docs/openapi.json` documents and what Conn's tests read (`contracts/realtime-auth.json`)
+    /// have the same fields.
     #[laravel::test(app = crate::app::testing)]
-    async fn realtime_replay_grants_are_scoped_to_the_bound_profile(app: Application) {
+    async fn realtime_answers_are_the_documented_and_the_shared_ones(app: Application) {
         let s = state(&app).await;
-        let auth = "/api/v1/realtime/auth";
-        s.app
-            .post("/api/v1/extensions/conn/enable")
-            .with_ip(crate::api::tests::SERVING_IP)
-            .await
-            .assert_ok();
-        let mut profiles = Vec::new();
-        for name in ["bound", "other"] {
-            let (status, created) = call(
-                &s,
-                Method::POST,
-                "/api/v1/conn/profiles",
-                Some(json!({"name": name})),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CREATED, "{created}");
-            profiles.push(created["data"]["id"].as_i64().unwrap());
-        }
-        let (bound, other) = (profiles[0], profiles[1]);
-        s.app
-            .put("/api/v1/conn/me/profile")
-            .with_ip(crate::api::tests::SERVING_IP)
-            .json(json!({"profile_id": bound}))
-            .await
-            .assert_ok();
-
-        // Each refusal answers before the Hub touches JetStream, so none of them needs NATS.
-        for (body, status, code) in [
-            (
-                json!({"replay": {"after": 0}}),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation.failed",
-            ),
-            (
-                json!({"profile": other, "replay": {"after": 0}}),
-                StatusCode::FORBIDDEN,
-                "realtime.profile_forbidden",
-            ),
-            (
-                json!({"profile": other, "replay": {}}),
-                StatusCode::FORBIDDEN,
-                "realtime.profile_forbidden",
-            ),
-            (
-                json!({"profile": bound, "replay": {"before": 3}}),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation.failed",
-            ),
-            (
-                json!({"profile": bound, "replay": {"after": -1}}),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation.failed",
-            ),
-            (
-                json!({"profile": bound, "cursor": 3}),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation.failed",
-            ),
-        ] {
-            let (actual, reply) = call(&s, Method::POST, auth, Some(body.clone())).await;
-            assert_eq!(actual, status, "{body}: {reply}");
-            assert_eq!(reply["error"]["code"], code, "{body}");
-            assert!(reply["data"].is_null(), "{body} mints no grant");
-        }
-
-        // A profile grant without replay carries no replay consumer: the fields of the shared fixture's grant.
         let fixture: Value =
             serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
-        let (status, reply) = call(&s, Method::POST, auth, Some(json!({"profile": bound}))).await;
-        assert_eq!(status, StatusCode::OK, "{reply}");
-        assert_eq!(keys(&reply["data"]), ["expires_at", "token"]);
-        assert_eq!(
-            keys(&reply["data"]),
-            keys(&fixture["grant"]["answer"]["data"]),
-            "contracts/realtime-auth.json grant"
-        );
-        assert!(reply["data"]["expires_at"].is_i64() && reply["data"]["token"].is_string());
-        let (status, reply) = call(
-            &s,
-            Method::POST,
-            auth,
-            Some(json!({"profile": bound, "replay": null})),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "a null replay is no replay: {reply}"
-        );
-        assert!(reply["data"]["replay"].is_null());
+        let openapi: Value =
+            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+        let answer = "/responses/200/content/application~1json/schema/properties/data";
+        let auth = &openapi["paths"]["/api/v1/realtime/auth"]["post"];
+        for (method, path, documented, shared) in [
+            (
+                Method::GET,
+                "/api/v1/realtime",
+                &openapi["components"]["schemas"]["RealtimeInfo"],
+                "config",
+            ),
+            (
+                Method::POST,
+                "/api/v1/realtime/auth",
+                auth.pointer(answer).unwrap(),
+                "grant",
+            ),
+        ] {
+            let (status, body) = call(&s, method, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let served = keys(&body["data"]);
+            assert_eq!(served, keys(&documented["properties"]), "{path}");
+            assert_eq!(served, keys(&fixture[shared]["answer"]["data"]), "{path}");
+            let mut required: Vec<&str> = documented["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field.as_str().unwrap())
+                .collect();
+            required.sort_unstable();
+            assert_eq!(served, required, "{path}");
+        }
     }
 
     #[laravel::test(app = crate::app::testing)]

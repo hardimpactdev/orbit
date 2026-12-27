@@ -6,6 +6,16 @@ use laravel::db::Transaction;
 ///
 /// Additive only: a Hub rolled back to the previous release leaves the table unused.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    tx.query(crate::db::broker::CREATE_TABLE).statement().await?;
+    tx.query(
+        "CREATE TABLE hub_broker_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            owner TEXT NOT NULL,
+            hub_url TEXT NOT NULL,
+            agent_url TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .statement()
+    .await?;
     Ok(())
 }

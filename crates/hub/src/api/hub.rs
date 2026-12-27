@@ -41,12 +41,15 @@ async fn status(state: Inject<AppState>) -> ApiResult {
         });
         (ok, counts)
     };
-    let nats_connected = state.nats.connection_state() == async_nats::connection::State::Connected;
+    let bus_connected = state
+        .bus
+        .client()
+        .is_some_and(|bus| bus.status().borrow().connected.is_some());
     Ok(data(json!({
         "version": crate::hub_release::VERSION,
         "started_at": state.started_at,
         "uptime_secs": (now - state.started_at).num_seconds(),
-        "nats_connected": nats_connected,
+        "bus_connected": bus_connected,
         "database_ok": database_ok,
         "nodes": nodes.map(|(total, online)| json!({"total": total, "online": online})),
     })))

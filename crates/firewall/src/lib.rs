@@ -7,7 +7,7 @@
 //! - [`nft`], [`nl`], [`kernel`]: the one atomic netlink batch that replaces the table, and the dumps that read it
 //!   back. No `nft` CLI runs.
 //! - [`store`]: the rules file that survives a reboot, and the whole actions the agent runs (`allow`, `deny`, `remove`,
-//!   `list`, `sync`, and the restore at agent start before connecting to NATS).
+//!   `list`, `sync`, and the restore at agent start before it reaches the network).
 //! - [`ufw_shim`]: the single isolated coexistence shim for shared hosts where an external active `ufw` owns host
 //!   policy.
 

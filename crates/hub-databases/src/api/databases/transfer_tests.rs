@@ -71,9 +71,7 @@ fn retire_fails(node: &str, kind: &str, params: &Value) -> Result<Value, ActionE
 
 fn with(answer: fn(&str, &str, &Value) -> Result<Value, ActionError>, s: &mut crate::AppState) {
     let agent = crate::bus::fake::Agent::new_with_node(answer);
-    s.bus = std::sync::Arc::new(
-        crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-    );
+    s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
 }
 
 fn moving_app() -> Application {

@@ -153,7 +153,7 @@ fn app(conn: Arc<FakeConn>) -> Application {
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 

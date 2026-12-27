@@ -33,7 +33,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
-use super::{nats::ToolOrderParams, sync::MacSync};
+use super::{bus::ToolOrderParams, sync::MacSync};
 pub(super) use host::LiveHost;
 use host::{Host, Sdks, User};
 pub(crate) use job::user_main;
@@ -214,13 +214,7 @@ impl Supervisor {
     pub(super) fn unused() -> Arc<Self> {
         let dir = Path::new("/nonexistent/orbit-devices");
         let sync = Arc::new(MacSync::new(dir.display().to_string()));
-        let host = LiveHost::new(
-            None,
-            Arc::clone(&sync),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-        );
+        let host = LiveHost::new(None, Arc::clone(&sync), Arc::default(), Arc::default());
         Arc::new(Self::new(dir, "mac", sync, Arc::default(), host))
     }
 

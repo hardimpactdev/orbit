@@ -2,10 +2,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
 
@@ -14,9 +11,9 @@ use orbit_proto::{ActionError, managed};
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use super::super::{host, host_remote_control, ipc::NatsHandle, nats, sync::MacSync};
+use super::super::{bus, host, host_remote_control, ipc::BusSlot, sync::MacSync};
 use super::job::{self, Desired, Job, LABELS, Missing, NO_DOMAIN, NO_SERVICE, Tools};
-use nats::ToolOrderParams;
+use bus::ToolOrderParams;
 
 /// The account the device tools run under.
 #[derive(Clone, Debug)]
@@ -60,8 +57,7 @@ pub(in crate::macos) struct LiveHost {
     sync: Arc<MacSync>,
     /// Wakes the full node state, which lists the installed Tools.
     installed: Arc<Notify>,
-    connected: Arc<AtomicBool>,
-    hub: Arc<RwLock<Option<NatsHandle>>>,
+    hub: BusSlot,
     /// npm's global package folder. Asking npm takes a Node start, so it is asked again only after an install.
     npm_root: Mutex<Option<PathBuf>>,
 }
@@ -71,14 +67,12 @@ impl LiveHost {
         user: Option<String>,
         sync: Arc<MacSync>,
         installed: Arc<Notify>,
-        connected: Arc<AtomicBool>,
-        hub: Arc<RwLock<Option<NatsHandle>>>,
+        hub: BusSlot,
     ) -> Self {
         Self {
             user,
             sync,
             installed,
-            connected,
             hub,
             npm_root: Mutex::default(),
         }
@@ -146,7 +140,7 @@ impl Host for LiveHost {
 
     fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError> {
         let result =
-            nats::apply_tool_write(&self.sync.permissions, self.user.as_deref(), tool, false);
+            bus::apply_tool_write(&self.sync.permissions, self.user.as_deref(), tool, false);
         *self.npm_root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.installed.notify_one();
         result
@@ -175,12 +169,12 @@ impl Host for LiveHost {
     }
 
     fn policy(&self) -> Option<managed::Inventory> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.hub.get().is_some_and(|hub| *hub.connected().borrow()) {
             return None;
         }
-        let hub = self.hub.read().ok()?.clone()?;
+        let hub = self.hub.get()?;
         tokio::runtime::Handle::current()
-            .block_on(self.sync.sync_policy_from_hub(&hub))
+            .block_on(self.sync.sync_policy_from_hub(hub))
             .inspect_err(|err| tracing::debug!(%err, "no policy for the postponed Node update"))
             .ok()
     }

@@ -1,9 +1,3 @@
-use std::error::Error as _;
-
-use async_nats::jetstream::{
-    self, ErrorCode,
-    context::{DeleteStreamError, DeleteStreamErrorKind, KeyValueError},
-};
 use axum::{Json, body::Bytes};
 use laravel::{container::Inject, crypt::Encrypted, model::FillValue};
 use orbit_extension::{Host, HostResult, Refusal};
@@ -13,10 +7,10 @@ use url::Url;
 use crate::{
     api::{Data, Status},
     collector::router_origin,
-    node_access::{Responder, announce},
+    node_access::{announce, answer_nodes},
     router_keys,
     runtime::{Collector, load_config},
-    snapshot::BUCKET,
+    store,
 };
 
 pub(crate) const LOCK_KEY: &str = "setup";
@@ -78,7 +72,6 @@ fn invalid(message: impl Into<String>) -> Refusal {
 pub(super) async fn setup(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
-    responder: Inject<Responder>,
     body: Bytes,
 ) -> HostResult<Json<Data<Status>>> {
     let input = SetupInput::parse(&body)?;
@@ -94,15 +87,6 @@ pub(super) async fn setup(
         Some(key) => Some(encrypt(key).await?),
         None => None,
     };
-
-    // With the same config, JetStream create also succeeds for an existing bucket and keeps its entries.
-    jetstream::new(host.nats()?)
-        .create_key_value(jetstream::kv::Config {
-            bucket: BUCKET.to_owned(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|_| snapshot_unavailable())?;
 
     let save = async {
         host.database()?.query(
@@ -125,8 +109,8 @@ pub(super) async fn setup(
     } else {
         save.await?;
     }
-    responder.start(&host).await?;
-    announce(&*host).await?;
+    answer_nodes(&host).await?;
+    announce(&*host).await;
     collector.reconcile(&*host).await?;
     Ok(Data::json(Status::configured(&*host, None)))
 }
@@ -151,7 +135,7 @@ pub(super) async fn destroy(
     });
     let result = collector
         .while_stopped(async {
-            delete_snapshot(&*host).await?;
+            delete_snapshot().await?;
             let forget = async {
                 host.database()?
                     .query("DELETE FROM ai_router_setups WHERE id = 1")
@@ -168,17 +152,17 @@ pub(super) async fn destroy(
         let _ = collector.reconcile(&*host).await;
     }
     result?;
-    announce(&*host).await?;
+    announce(&*host).await;
     Ok(Data::json(Status::unconfigured(&*host)))
 }
 
-async fn delete_snapshot(host: &dyn Host) -> HostResult<()> {
-    // Clean up even without a row, in case a prior setup stopped after JetStream created the bucket.
-    match jetstream::new(host.nats()?).delete_key_value(BUCKET).await {
-        Ok(result) if result.success => Ok(()),
-        Err(error) if bucket_missing(&error) => Ok(()),
-        _ => Err(snapshot_unavailable()),
+/// Forgets what the router's collector found, also for the relay to the Conn Servers.
+async fn delete_snapshot() -> HostResult<()> {
+    store::clear_snapshot().await?;
+    if let Ok(state) = laravel::resolve::<orbit_hub_core::AppState>().await {
+        state.catalog_ready.withdraw();
     }
+    Ok(())
 }
 
 pub(crate) async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {
@@ -192,23 +176,6 @@ pub(crate) fn database_error(_: laravel::Error) -> Refusal {
         500,
         "internal",
         "The AI Router setup could not be stored or removed.",
-    )
-}
-
-fn bucket_missing(error: &KeyValueError) -> bool {
-    error
-        .source()
-        .and_then(|source| source.downcast_ref::<DeleteStreamError>())
-        .is_some_and(|source| {
-            matches!(source.kind(), DeleteStreamErrorKind::JetStream(err) if err.error_code() == ErrorCode::STREAM_NOT_FOUND)
-        })
-}
-
-fn snapshot_unavailable() -> Refusal {
-    Refusal::new(
-        503,
-        "ai_router.snapshot_unavailable",
-        "The AI Router snapshot bucket could not be changed.",
     )
 }
 

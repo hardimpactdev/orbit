@@ -10,6 +10,7 @@ use chrono::Utc;
 use laravel::Application;
 use orbit_ai_forwarder::NODE_PROOF;
 use orbit_hub_core::objects::screenshots::header::fixtures;
+use orbit_proto::node_key::{NodeKey, forwarder_proof};
 use serde_json::{Value, json};
 
 use super::annotations_tests::{MAC, capture, create, fleet, list, project_id, remove};
@@ -31,7 +32,7 @@ struct Call<'a> {
 }
 
 struct Fleet {
-    key: nkeys::KeyPair,
+    key: NodeKey,
     prefix: String,
     shop: i64,
     cafe: i64,
@@ -40,7 +41,7 @@ struct Fleet {
 
 impl Fleet {
     fn proof(&self) -> String {
-        orbit_ai_forwarder::node_proof(&self.key, &self.prefix, "sabre").unwrap()
+        forwarder_proof(&self.key, &self.prefix, "sabre")
     }
 
     /// A call vouched for `instance` with `sabre`'s proof.
@@ -67,11 +68,11 @@ async fn instance_of(slug: &str) -> i64 {
 async fn vouching_fleet(app: &Application) -> Fleet {
     fleet().await;
     let now = Utc::now();
-    let key = nkeys::KeyPair::new_user();
+    let key = NodeKey::generate().unwrap();
     db::set_role("sabre", "app-dev", "active", now)
         .await
         .unwrap();
-    db::set_nats_key("sabre", &key.public_key()).await.unwrap();
+    db::set_node_key("sabre", &key.public()).await.unwrap();
     // Annotation routes admit a caller with any access; the handlers check the rest.
     assert!(db::access::add_grant("sabre", "nick", now).await.unwrap());
     let cafe = crate::api::tests::instance_on("sabre", "cafe", "laravel-app", "active").await;
@@ -266,9 +267,9 @@ async fn count_annotations() -> i64 {
 #[laravel::test(app = crate::app::testing)]
 async fn vouched_forged_header_without_proof_is_refused(app: Application) {
     let f = vouching_fleet(&app).await;
-    let forger = nkeys::KeyPair::new_user();
-    let forged = orbit_ai_forwarder::node_proof(&forger, &f.prefix, "sabre").unwrap();
-    let wrong_node = orbit_ai_forwarder::node_proof(&f.key, &f.prefix, "shark").unwrap();
+    let forger = NodeKey::generate().unwrap();
+    let forged = forwarder_proof(&forger, &f.prefix, "sabre");
+    let wrong_node = forwarder_proof(&f.key, &f.prefix, "shark");
     for proof in [forged, wrong_node, "not-a-proof".to_owned()] {
         let call = Call {
             instance: Some(f.shop.to_string()),
@@ -922,9 +923,7 @@ mod delivery {
             Ok(json!({"posted": true}))
         });
         let app = crate::app::testing_builder(move |state| {
-            state.bus = Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(agent.clone())
-                .into();
+            state.bus = Bus::new().with_agent(agent.clone()).into();
         })
         .create();
         (app, Calls(rx))
@@ -1267,7 +1266,7 @@ async fn devices_vouch_signs_an_agent_token_for_the_host_address_only(app: Appli
     let public = app
         .resolve::<AppState>()
         .await
-        .nats_keys
+        .keys
         .remote_control_public_key();
     let token = answer["data"]["token"].as_str().unwrap();
     let claims = verify_device(token, &public, "mini", Utc::now().timestamp()).unwrap();
@@ -1345,8 +1344,7 @@ async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Applic
     let f = device_fleet(&app).await;
     let token = token_of("mini", "agent");
     let routes = [(Method::GET, DEVICE_NODES), (Method::POST, token.as_str())];
-    let forged =
-        orbit_ai_forwarder::node_proof(&nkeys::KeyPair::new_user(), &f.prefix, "sabre").unwrap();
+    let forged = forwarder_proof(&NodeKey::generate().unwrap(), &f.prefix, "sabre");
     for (method, uri) in &routes {
         for proof in [None, Some(forged.clone())] {
             let call = Call {

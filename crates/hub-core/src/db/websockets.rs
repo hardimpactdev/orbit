@@ -351,22 +351,6 @@ impl App {
     }
 }
 
-#[cfg(test)]
-async fn snapshot_page(
-    after: Option<&str>,
-    limit: usize,
-) -> Result<orbit_proto::websocket_apps::Page> {
-    crate::db::transaction(async |_| {
-        let v = version().await?;
-        let rows = sql(concat!("SELECT ", columns!(), " FROM websocket_apps a
-                        WHERE a.name <> ?3 AND (?1 IS NULL OR a.app_id > ?1) ORDER BY a.app_id LIMIT ?2"))?
-            .bind(after).bind((limit + 1) as i64).bind(STORED_HUB_APP).select().await?;
-        let apps: Vec<_> = rows.iter().take(limit).map(|r| row(r).map(|a| a.registry_entry())).collect::<Result<_>>()?;
-        let next = if rows.len() > limit { apps.last().map(|a| a.app_id.clone()) } else { None };
-        Ok(orbit_proto::websocket_apps::Page { epoch: v.epoch, revision: v.revision, apps, next })
-    }).await
-}
-
 /// A websocket node’s listener for Instances and the registry version when it was configured.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NodeRecord {
@@ -457,7 +441,7 @@ mod tests {
     use super::*;
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn changes_advance_the_revision_and_the_snapshot_holds_secrets() {
+    async fn changes_advance_the_revision_and_only_the_registry_holds_secrets() {
         let start = version().await.unwrap();
         assert_eq!(start.revision, 1);
         assert_eq!(start.epoch.len(), 32);
@@ -472,9 +456,8 @@ mod tests {
                 .unwrap(),
             Err(CreateRefused::NameTaken)
         );
-        let snap = snapshot_page(None, 128).await.unwrap();
-        assert_eq!(snap.revision, 2);
-        assert_eq!(snap.apps[0].secret, "sec1");
+        let app = get("app").await.unwrap().unwrap();
+        assert_eq!(app.registry_entry().secret, "sec1");
         assert!(
             !serde_json::to_string(&get("app").await.unwrap())
                 .unwrap()
@@ -482,7 +465,7 @@ mod tests {
         );
         assert_eq!(delete("app").await.unwrap().unwrap().revision, 3);
         assert!(delete("app").await.unwrap().is_none());
-        assert!(snapshot_page(None, 128).await.unwrap().apps.is_empty());
+        assert!(get("app").await.unwrap().is_none());
     }
 
     /// The reserved app is `hub` to callers and keeps the row name that every earlier Hub leaves out of the registry.

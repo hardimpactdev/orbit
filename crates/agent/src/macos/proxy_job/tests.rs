@@ -4,7 +4,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use orbit_ai_forwarder::{Access, InstanceCredential, SealedRouter, Snapshot, Version};
+use orbit_ai_forwarder::{Access, InstanceCredential, Router, RouterKey, Snapshot, Version};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -34,16 +34,16 @@ fn checks(
         },
         origin: Some(upstream),
         models: true,
-        router: Some(SealedRouter {
+        router: Some(Router {
             url: format!("http://{upstream}/router"),
-            sealed_key: ROUTER_KEY.into(),
+            key: RouterKey::new(ROUTER_KEY.into()),
         }),
         router_pending: false,
         credentials: [(7, InstanceCredential::new(KEY.into()).digest())].into(),
         unissued: Default::default(),
         instances: [7].into(),
     };
-    assert!(access.replace(state, &|sealed| Some(sealed.to_owned())));
+    assert!(access.replace(state));
     let checks = Checks {
         credentials: Arc::clone(&access),
         access,
@@ -482,10 +482,9 @@ fn proxy_job_state_folder_keeps_other_nobody_processes_out() {
 #[tokio::test]
 async fn proxy_job_no_secret_in_args_or_env() {
     let dir = tempfile::tempdir().unwrap();
-    let seed = nkeys::KeyPair::new_user().seed().unwrap();
-    let proof =
-        orbit_ai_forwarder::node_proof(&nkeys::KeyPair::from_seed(&seed).unwrap(), "test", "node")
-            .unwrap();
+    let key = orbit_proto::node_key::NodeKey::generate().unwrap();
+    let seed = key.seed().to_string();
+    let proof = orbit_proto::node_key::forwarder_proof(&key, "test", "node");
     let clones = Clones::new();
     let _listener = prepare(dir.path(), &clones, &proof).unwrap();
     let state = dir.path().join("proxy");

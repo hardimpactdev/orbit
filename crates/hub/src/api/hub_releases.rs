@@ -566,7 +566,7 @@ mod tests {
     async fn rollback_admits_the_previous_release_with_or_without_its_backup(
         app: laravel::Application,
     ) {
-        use orbit_hub_core::db::hub_names::MIGRATION;
+        use orbit_hub_core::db::bus_access::MIGRATION;
 
         record_serving().await;
         let state = crate::api::tests::state(&app).await;

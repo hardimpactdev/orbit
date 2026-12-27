@@ -1,16 +1,6 @@
-//! A node's Hub-managed (adopted) Tools and Processes, requested over Core NATS Request/Reply.
+//! A node's Hub-managed (adopted) Tools and Processes, which the node asks for ([`crate::ask::MANAGED`]).
 
 use serde::{Deserialize, Serialize};
-
-/// Subject on which node `node` requests its Hub-managed Tools and Processes.
-pub fn subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.managed")
-}
-
-/// Subject on which the Hub notifies node `node` that its managed policy changed.
-pub fn changed_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.managed.changed")
-}
 
 /// The Tools and Processes Orbit explicitly manages (adopted or installed) on a node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +46,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_subject_and_inventory_round_trip() {
-        assert_eq!(subject("orbit", "nick"), "orbit.agent.nick.managed");
-        assert_eq!(
-            changed_subject("orbit", "nick"),
-            "orbit.agent.nick.managed.changed"
-        );
+    fn an_inventory_round_trips() {
         let inv = Inventory {
             tools: vec![Tool {
                 id: 7,

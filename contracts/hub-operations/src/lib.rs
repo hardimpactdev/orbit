@@ -27,10 +27,10 @@ mod wire;
 
 pub use kernel::KernelObservation;
 pub use network::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsProbeHealth, DnsProbeObservation,
-    DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation, DnsResolverSource,
-    HealthReason, HealthStatus, PrivateRouteHealth, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
+    DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
+    DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus, PrivateRouteHealth,
+    WireGuardHealth, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
+    WireGuardPeerObservation, WireGuardPeerPath,
 };
 use orbit_hub_shared_operations::Operation;
 pub use orbit_hub_shared_operations::device_relay;

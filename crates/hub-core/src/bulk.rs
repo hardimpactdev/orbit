@@ -270,7 +270,7 @@ async fn certify(
     Ok((certificate, root.certificate))
 }
 
-/// Answers node `node`, whose name its NATS subject proved.
+/// Answers node `node`, whose name the message bus proved.
 pub(crate) async fn answer(state: &AppState, node: &str, payload: &[u8]) -> Reply {
     let refused = |error: &Error| {
         tracing::warn!(node, %error, "refused a bulk request");

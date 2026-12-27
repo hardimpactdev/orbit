@@ -266,14 +266,12 @@ fn schedule_agent() -> Application {
             }
             Ok(json!({"enabled": true, "active": true}))
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
 #[laravel::test(app = schedule_agent)]
-async fn schedule_logs_redact_instance_env_and_use_a_sealed_read(app: Application) {
+async fn schedule_logs_redact_instance_env_and_send_no_order(app: Application) {
     let s = state(&app).await;
     let i = instance("shop", instance_status::ACTIVE).await;
     let env = json!({"SERVICE_KEY": ENV_SECRET});
@@ -303,16 +301,10 @@ async fn schedule_logs_redact_instance_env_and_use_a_sealed_read(app: Applicatio
         assert!(!output.contains(secret), "{output}");
     }
     assert_eq!(operation_count().await, before);
-    let wire = agent
-        .wire_orders()
-        .into_iter()
-        .find(|w| w.order.kind == orbit_proto::rpc::kind::SCHEDULE_LOGS)
-        .unwrap();
-    assert!(
-        !serde_json::to_string(&wire.order)
-            .unwrap()
-            .contains(ENV_SECRET)
-    );
+    // It is a read: a call, never an order.
+    let kind = orbit_proto::rpc::kind::SCHEDULE_LOGS;
+    assert!(agent.runs().iter().any(|run| run.kind == kind));
+    assert!(agent.wire_orders().iter().all(|w| w.order.kind != kind));
 }
 
 async fn operation_count() -> i64 {
@@ -402,9 +394,7 @@ fn node_schedule_agent() -> Application {
                 _ => Ok(json!({})),
             }
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -494,9 +484,7 @@ fn split_schedule_agent() -> Application {
             orbit_proto::action::SCHEDULE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

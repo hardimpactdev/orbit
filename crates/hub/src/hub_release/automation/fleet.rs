@@ -15,6 +15,7 @@ use orbit_hub_core::{
 use orbit_proto::{
     InstallOutcome,
     macos_signing::{Sha256Hex, is_valid_source_commit},
+    rpc,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -679,9 +680,11 @@ fn until_due(due: DateTime<Utc>, now: DateTime<Utc>) -> Option<Duration> {
     (now < due).then(|| (due - now).to_std().unwrap_or_default())
 }
 
-/// Only skip a whole retry when every target refused for active orders and still
-/// has a delivery outstanding. A restarted Hub can lose the waiter, but the
-/// agent acknowledges the delivery only after publishing its receipt.
+/// How long a node may take to say how many orders it runs.
+const RUNNING_ORDERS_WAIT: Duration = Duration::from_secs(10);
+
+/// Only skip a whole retry when every target refused for active orders and still runs one. The node itself says so: a
+/// restarted Hub may have lost the call that waits for it.
 async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Duration> {
     let last = rollout.attempts.last()?;
     // Anchor the limit to durable history, never to the latest check or Hub boot.
@@ -691,22 +694,16 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
         || last.nodes.values().any(|node| {
             node.error_code != BUSY_SWAP || node.busy_reason.as_deref() != Some(ACTIVE_ORDERS)
         })
-        || app_state.nats.connection_state() != async_nats::connection::State::Connected
     {
         return None;
     }
-    // A resent duplicate can remain unacknowledged for up to ACK_WAIT (30 s)
-    // after the check finishes, adding at most one extra poll.
-    let counts = futures::future::join_all(
-        last.nodes
-            .keys()
-            .map(|name| app_state.bus.unfinished_orders(name)),
-    )
+    let counts = futures::future::join_all(last.nodes.keys().map(|name| {
+        app_state
+            .bus
+            .call(name, &rpc::RunningOrders {}, RUNNING_ORDERS_WAIT)
+    }))
     .await;
-    if counts
-        .into_iter()
-        .all(|count| matches!(count, Ok((_, 1..))))
-    {
+    if counts.into_iter().all(|count| matches!(count, Ok(1..))) {
         return until_due(limit, Utc::now()).map(|left| left.min(ACTIVE_ORDER_RETRY_DELAY));
     }
     None
@@ -740,7 +737,7 @@ async fn retry(
     if !deferred.is_busy_swap_deferred() {
         return Ok(None);
     }
-    // Read the broker outside the admission transaction. Pins, eligibility and
+    // Ask the nodes outside the admission transaction. Pins, eligibility and
     // an already admitted retry still take precedence over this hint.
     let order_wait = active_order_wait(app_state, deferred).await;
     let attempt = deferred.attempts.len();
@@ -1574,7 +1571,7 @@ fn risk(node: &db::Node, serving_node: Option<&str>) -> u8 {
         .map(|role| match role.role.as_str() {
             "ingress" => 4,
             "app-prod" => 3,
-            "database" | "websocket" | "vpn" | "dns" | "nats" => 2,
+            "database" | "websocket" | "vpn" | "dns" | "bus" => 2,
             "app-dev" => 0,
             _ => 1,
         })

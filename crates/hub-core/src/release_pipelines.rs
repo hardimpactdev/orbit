@@ -1473,7 +1473,7 @@ archive_filename = "acme-cli.zip"
             version: None,
             created_at: Utc::now(),
             roles: vec![],
-            nats_key: None,
+            node_key: None,
             seal_key: None,
             platform: "macos".into(),
             wireguard_public_key: None,

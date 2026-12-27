@@ -1,3 +1,4 @@
+use orbit_bus_proto::fleet::Notice;
 use orbit_extension::{AcceptedTaskTurn, Host, HostResult, Refusal};
 use orbit_proto::rpc::{TaskTurn, TaskTurnTarget};
 use uuid::Uuid;
@@ -59,24 +60,7 @@ fn unavailable() -> Refusal {
     )
 }
 
-pub(crate) async fn invalidate(host: &dyn Host) -> HostResult<()> {
-    host.nats()?
-        .publish(
-            orbit_proto::conn::inventory_changed(host.subject_prefix()),
-            axum::body::Bytes::new(),
-        )
-        .await
-        .map_err(|_| {
-            Refusal::new(
-                503,
-                "conn.inventory_unavailable",
-                "Could not notify the node agents.",
-            )
-        })
-}
-
+/// Tells the nodes that they may follow other Instances' chats now.
 pub(crate) async fn changed(host: &dyn Host) {
-    if let Err(error) = invalidate(host).await {
-        tracing::warn!(code = error.code, "Conn inventory notification failed");
-    }
+    host.notify(None, Notice::Instances).await;
 }

@@ -7,7 +7,7 @@
 //! Orbit's Instances are containers, so the archive is the container's Incus export, and the bulk lane carries it
 //! ([`orbit_agent::lane`]): the source agent stages it, immutable, the Hub signs a ticket for it, and the destination
 //! agent reads it from the source, checks the same SHA-256 and size, and imports it. The bytes never enter an action's
-//! answer and never pass through the Hub or NATS. The staged export goes with `bulk.release`.
+//! answer and never pass through the Hub or the message bus. The staged export goes with `bulk.release`.
 //!
 //! The Hub runs the flow: export on the source (the container stops; downtime starts), import on the destination,
 //! `instance.start` there (units with the destination's values), the Route moved to the destination, then
@@ -494,10 +494,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     if let Some(conn) = &p.conn {
         conn.check()?;
     }
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    ctx.bus()?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
     let claim = import_claim(ctx, p.instance_id)?;
@@ -521,7 +518,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
     let result = (|| {
         let file = receive(lane, &p.ticket, &p.sha256, p.bytes)?;
-        crate::egress_policy::before_import(ctx, nats, p.instance_id)?;
+        crate::egress_policy::before_import(ctx, p.instance_id)?;
         // The Instance's own ACL exists on the destination before the import: the exported container's eth0 names it
         // (`16de962`), and `instance.connection_environment` fills its egress rules right after. The export reserves
         // no address (see [`ready_for_export`]), so Incus accepts its NIC on this node's bridge.
@@ -613,10 +610,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
     let p: release::TransferStageParams = parse(params)?;
     check_import(&p.transfer, &p.sha256, p.bytes)?;
     p.check()?;
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    ctx.bus()?;
     let id = p.instance_id;
     let project = release::transfer_project(ctx);
     let name = release::transfer_container(id, &p.commit);
@@ -653,7 +647,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
                 content: span_reader(&file, span)?,
             })
         };
-        crate::egress_policy::before_import(ctx, nats, id)?;
+        crate::egress_policy::before_import(ctx, id)?;
         let staged = release::transfer_stage(
             ctx,
             &p,

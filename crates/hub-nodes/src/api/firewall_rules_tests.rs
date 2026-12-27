@@ -105,9 +105,7 @@ fn firewall_agent() -> Application {
             ),
             _ => panic!("unexpected action {kind}"),
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -205,7 +203,6 @@ async fn live_drift_is_stored_and_survives_an_unverifiable_read(app: Application
         4,
         "one read after each mutation and one live list"
     );
-    assert!(reads.iter().all(|run| run.order.starts_with("rpc-")));
     let live = &res["data"][0];
     assert_eq!(live["live"]["unmatched"][0]["drift"], "unmanaged_on_node");
     assert_eq!(live["live"]["unmatched"][0]["comment"], "operator-rule");
@@ -266,13 +263,14 @@ async fn create_validates_every_field(app: Application) {
 async fn a_deny_never_covers_a_protected_port(app: Application) {
     let state = state(&app).await;
     node("gw", &["gateway"]).await;
+    node("center", &["bus"]).await;
     node("n1", &[]).await;
     for (node, port) in [
         ("gw", "22"),
         ("gw", "20:30"),
         ("gw", "51820"),
         ("gw", "51819:51821"),
-        ("gw", "4222"),
+        ("center", "4470"),
     ] {
         let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
@@ -308,20 +306,13 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
         assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
     }
-    // NATS is the Hub node's port only.
-    let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "4222"})).await;
+    // The bus port is protected on the node that runs the bus only.
+    let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "4470"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
 }
 
 fn configured_ports() -> crate::firewall::HubPorts {
-    crate::firewall::HubPorts::from_config(
-        "[::1]:8452",
-        "nats://[::1]:4252",
-        "tls://nats.example:4253",
-        Some("wss://nats.example"),
-        51821,
-    )
-    .unwrap()
+    crate::firewall::HubPorts::from_config("[::1]:8452", 51821).unwrap()
 }
 
 fn configured_hub() -> Application {
@@ -332,7 +323,7 @@ fn configured_hub() -> Application {
 async fn configured_service_ports_are_managed_and_block_denies(app: Application) {
     let state = state(&app).await;
     node("gw", &["gateway"]).await;
-    node("broker", &["nats"]).await;
+    node("center", &["bus"]).await;
     node("ingress", &["ingress"]).await;
     node("vpn", &["vpn", "dns"]).await;
     node("reverb", &["websocket"]).await;
@@ -348,23 +339,8 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     assert_eq!(status, StatusCode::OK, "{res}");
     type ManagedPort = (&'static str, &'static str, &'static str);
     let expected: &[(&str, &[ManagedPort])] = &[
-        (
-            "gw",
-            &[
-                ("gateway-api", "8452", "tcp"),
-                ("nats", "4252", "tcp"),
-                ("nats-agent", "4253", "tcp"),
-                ("nats-ws", "443", "tcp"),
-            ],
-        ),
-        (
-            "broker",
-            &[
-                ("nats", "4252", "tcp"),
-                ("nats-agent", "4253", "tcp"),
-                ("nats-ws", "443", "tcp"),
-            ],
-        ),
+        ("gw", &[("gateway-api", "8452", "tcp")]),
+        ("center", &[("bus", "4470", "udp")]),
         (
             "ingress",
             &[
@@ -421,7 +397,11 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
             assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
         }
     }
-    for (node, port) in [("gw", "4251:4254"), ("gw", "8451:8453"), ("dev", "51821")] {
+    for (node, port) in [
+        ("center", "4469:4471"),
+        ("gw", "8451:8453"),
+        ("dev", "51821"),
+    ] {
         let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
         assert_eq!(
             status,
@@ -436,10 +416,10 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     for (node, port) in [
         ("gw", "4222"),
         ("gw", "8080"),
-        // The broker node never protects the Hub API or application HTTP.
-        ("broker", "8452"),
-        ("broker", "80"),
-        ("dev", "4252"),
+        // The node that runs the bus never protects the Hub API or application HTTP.
+        ("center", "8452"),
+        ("center", "80"),
+        ("dev", "4470"),
         ("dev", "1025"),
     ] {
         let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
@@ -529,7 +509,7 @@ async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
     let state = state(&app).await;
     online_firewall_node(&state, "web").await;
     let now = Utc::now();
-    for role in ["app-dev", "gateway", "database", "vpn", "nats"] {
+    for role in ["app-dev", "gateway", "database", "vpn", "bus"] {
         db::set_role("web", role, "active", now).await.unwrap();
     }
     let _server = db::databases::upsert_server("pg", "pgsql", "web", "18", 5432, now)
@@ -798,7 +778,7 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
         .collect();
     assert_eq!(
         managed,
-        ["ssh", "wireguard", "http", "https", "nats", "gateway-api"]
+        ["ssh", "wireguard", "http", "https", "gateway-api"]
     );
     assert_eq!(res["data"][0]["agent"]["state"], "not_seen");
     assert_eq!(res["data"][0]["live"]["possibly_outdated"], true);
@@ -869,7 +849,6 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
         dns: None,
         wireguard_peer: None,
         wireguard: None,
-        broker: None,
         dns_resolution: None,
         node: node_name.to_owned(),
         observed_at: Utc::now(),

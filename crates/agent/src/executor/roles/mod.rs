@@ -9,6 +9,7 @@ pub mod access;
 pub(crate) mod ai_forwarder;
 mod app_dev;
 mod app_prod;
+pub mod bus;
 pub mod caddy;
 pub mod check;
 pub mod database;
@@ -17,13 +18,11 @@ pub mod egress;
 mod instance_image;
 pub mod instances;
 pub mod mailpit;
-pub mod nats;
-#[cfg(test)]
-pub use orbit_agent::broker_handoff::transfer as nats_transfer;
 pub use orbit_agent::pins;
 mod prerequisites;
 pub(crate) mod runner;
 pub mod runtime;
+mod server;
 pub mod varnish;
 pub mod websocket;
 pub mod zram_swap;
@@ -73,8 +72,6 @@ impl Eq for EphemeralUrl {}
 pub struct Settings {
     /// Transport ports for the first firewall boot, before a Hub mutation stores them.
     pub firewall_ports: Option<orbit_proto::firewall::TransportPorts>,
-    /// Port in the agent's NATS URL, which supplies the bootstrap floor before Hub configuration.
-    pub agent_nats_port: std::num::NonZeroU16,
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
     pub prefix: String,
     /// Optional WireGuard interface name override (`ORBIT_WIREGUARD_INTERFACE`), defaulting to `prefix`.
@@ -135,9 +132,6 @@ pub struct Settings {
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
     pub pki: Option<orbit_proto::pki::NodePki>,
-    /// The broker config the Hub last sent a `nats` node (persisted under `<state>/nats.json`, mode 0600: it holds the
-    /// WebSocket leaf's key). `None` on every other node.
-    pub broker: Option<orbit_proto::nats::BrokerConfig>,
     /// The running agent binary, normally `<agent folder>/<version>/bin/orbit-agent`.
     pub agent: AgentBinary,
 }
@@ -157,9 +151,6 @@ impl AgentBinary {
         })
     }
 }
-
-/// Default NATS URL when `ORBIT_NATS_URL` is unset.
-pub const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 
 /// Keep deferred work beside the NIC records. Derive the sibling path from
 /// the existing host step so neither role's plan digest changes.
@@ -209,19 +200,15 @@ impl Settings {
                 "ORBIT_WIREGUARD_INTERFACE must be a valid Linux interface name (1-15 chars)"
             );
         }
-        let nats_url = get("ORBIT_NATS_URL").unwrap_or_else(|| DEFAULT_NATS_URL.into());
-        let agent_nats_port = crate::nats_port(&nats_url)
-            .context("ORBIT_NATS_URL must name a valid NATS server address")?;
         let firewall_ports = match get("ORBIT_FIREWALL_PORTS") {
             Some(raw) => Some(
-                serde_json::from_str(&raw)
+                crate::executor::firewall::stored_ports(&raw)
                     .context("ORBIT_FIREWALL_PORTS must contain the Hub's transport ports")?,
             ),
             None => None,
         };
         Ok(Self {
             firewall_ports,
-            agent_nats_port,
             http_port: DEFAULT_CADDY_HTTP_PORT,
             https_port: DEFAULT_CADDY_HTTPS_PORT,
             websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
@@ -247,7 +234,6 @@ impl Settings {
             conn_server: None,
             conn_server_url: EphemeralUrl::none(),
             provider_clis: None,
-            broker: None,
             pki: None,
             agent: AgentBinary::current().context("read the running agent binary")?,
             wireguard_interface,
@@ -355,11 +341,6 @@ impl Settings {
             out.provider_clis =
                 orbit_agent::provider_cli::load_approved(std::path::Path::new(&self.state));
         }
-        if out.broker.is_none() {
-            out.broker = std::fs::read(self.broker_path())
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&zeroize::Zeroizing::new(bytes)).ok());
-        }
         if out.role_settings.is_some() {
             return out;
         }
@@ -396,30 +377,6 @@ impl Settings {
         }
         let mut out = self.clone();
         out.pki = pki;
-        Ok(out)
-    }
-
-    /// Where the agent persists the Hub's [`orbit_proto::nats::BrokerConfig`] (mode 0600: it holds the WebSocket leaf's
-    /// key).
-    pub fn broker_path(&self) -> String {
-        format!("{}/nats.json", self.state)
-    }
-
-    /// Records `broker` as the node's broker config, or keeps the recorded one when the Hub sent none: only orders
-    /// that include the `nats` role carry it.
-    pub fn with_broker(
-        &self,
-        broker: Option<orbit_proto::nats::BrokerConfig>,
-    ) -> Result<Self, String> {
-        let Some(broker) = broker else {
-            return Ok(self.effective());
-        };
-        let bytes = zeroize::Zeroizing::new(
-            serde_json::to_vec(&broker).map_err(|e| format!("encode the broker config: {e}"))?,
-        );
-        write_private(&self.state, &self.broker_path(), &bytes)?;
-        let mut out = self.clone();
-        out.broker = Some(broker);
         Ok(out)
     }
 
@@ -808,8 +765,6 @@ pub enum Step {
     RemoveUser {
         name: String,
     },
-    /// The fleet's NATS broker, installed or adopted in place and reloaded with SIGHUP only ([`nats::apply`]).
-    NatsBroker(Box<nats::Broker>),
 }
 
 /// A path with its owner, group and mode.
@@ -904,8 +859,8 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "vpn" => Vec::new(),
         // `<prefix>-dns.service`, which owns port 53; `dns::activate` starts it, never the step runner.
         "dns" => dns::install(s),
-        // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
-        "nats" => nats::install(s),
+        // `<prefix>-bus.service`; `bus::apply` starts it, never the step runner.
+        "bus" => bus::install(s),
         // The Hub's node runs the Hub from its own bootstrap; its role (`hub`, or `gateway` from an older Hub) installs
         // nothing.
         _ => return Vec::new(),
@@ -963,6 +918,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
         "dns" => dns::uninstall(s),
+        "bus" => bus::uninstall(s),
         // A node's own Mailpit from before the fleet's, before the bridge it listens on.
         "app-dev" => mailpit::uninstall_own(s, remaining.iter().any(|r| r == mailpit::ROLE)),
         mailpit::ROLE => mailpit::uninstall_fleet(
@@ -1155,7 +1111,6 @@ pub(crate) mod tests {
     pub fn settings(prefix: &str) -> Settings {
         Settings {
             firewall_ports: None,
-            agent_nats_port: std::num::NonZeroU16::new(4253).unwrap(),
             prefix: prefix.into(),
             wireguard_interface: None,
             http_port: 80,
@@ -1179,7 +1134,6 @@ pub(crate) mod tests {
             conn_server: None,
             conn_server_url: EphemeralUrl::none(),
             provider_clis: None,
-            broker: None,
             pki: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
@@ -1259,9 +1213,6 @@ pub(crate) mod tests {
                 vec![b.file.path.clone(), b.database.clone()]
             }
             Step::Caddy(c) => c.names(),
-            // The broker keeps nats-server's own names (`nats`, `/etc/nats`, `/var/lib/nats`, `nats-server.service`),
-            // which the Hub's broker already uses, so the role adopts it in place. Its binary and download use the prefix.
-            Step::NatsBroker(b) => vec![b.binary.clone(), b.archive.clone()],
         }
     }
 
@@ -1486,8 +1437,8 @@ pub(crate) mod tests {
             "the hub needs no wireguard-tools"
         );
         assert!(
-            packages("nats", &s).is_empty(),
-            "the broker comes from its pinned release, not apt"
+            packages("bus", &s).is_empty(),
+            "the message bus comes from its pinned build, not apt"
         );
         assert!(packages("gateway", &s).is_empty());
     }

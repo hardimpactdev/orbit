@@ -4,12 +4,12 @@ import Testing
 
 @Test func decodesWhoAmIEnvelope() throws {
     let json = """
-    {"data":{"node":"nicks-macbook","ip":"10.20.0.42","nats_url":"nats://10.20.0.1:4222","subject_prefix":"orbit"}}
+    {"data":{"node":"nicks-macbook","ip":"10.20.0.42","hub_url":"http://10.20.0.1:8080","subject_prefix":"orbit"}}
     """
     let env = try JSONDecoder().decode(ApiEnvelope<WhoAmIData>.self, from: Data(json.utf8))
     #expect(env.data.node == "nicks-macbook")
     #expect(env.data.ip == "10.20.0.42")
-    #expect(env.data.natsUrl == "nats://10.20.0.1:4222")
+    #expect(env.data.hubUrl == "http://10.20.0.1:8080")
     #expect(env.data.subjectPrefix == "orbit")
 }
 

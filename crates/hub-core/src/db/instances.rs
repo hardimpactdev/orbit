@@ -723,7 +723,7 @@ pub async fn vm_create_refused(id: i64) -> Result<bool> {
 pub(crate) async fn inventory_ids(node: &str) -> Result<Vec<u64>> {
     let rows = sql(
         "SELECT i.id FROM nodes n LEFT JOIN instances i ON i.node = n.name
-         WHERE n.name = ?1 AND n.nats_key IS NOT NULL ORDER BY i.id",
+         WHERE n.name = ?1 AND n.node_key IS NOT NULL ORDER BY i.id",
     )?
     .bind(node)
     .select()

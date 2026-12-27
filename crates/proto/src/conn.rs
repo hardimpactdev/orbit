@@ -1,4 +1,4 @@
-//! Conn observations from a node and the inventory the node reconciles against.
+//! What a node reports of its Instances' chats, and the inventory the node reconciles against.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -7,21 +7,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
     pub instances: Vec<u64>,
-}
-
-/// A node requests its inventory from the Hub on its own subject.
-pub fn inventory_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.conn_inventory")
-}
-
-/// An invalidation after the Hub commits an inventory change.
-pub fn inventory_changed(prefix: &str) -> String {
-    format!("{prefix}.conn.inventory_changed")
-}
-
-/// The node that owns this subject supplies the observation. Consumers obtain the node from the subject.
-pub fn observation_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.conn_observations")
 }
 
 /// The one short real message a provider rollout asks of its first machine ([`crate::action::CONN_MESSAGE`]).
@@ -97,6 +82,53 @@ pub enum Event {
     Cleared {
         request_id: String,
     },
+    /// These are all the requests that are open. Any other one was answered, also when nobody saw that happen.
+    Open {
+        requests: Vec<String>,
+    },
+}
+
+/// Everything the Hub needs to know of one chat now ([`crate::ask::CHAT`]): how its last turn ended, and every question and
+/// approval that is open. The newest report replaces the one before, so one that is lost costs nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chat {
+    /// The end of the last turn, and then that the work after it settled or why nobody can tell. None before the first
+    /// turn ended.
+    pub ended: Vec<Observation>,
+    /// Every open [`Event::Input`] and [`Event::Approval`], oldest first.
+    pub open: Vec<Observation>,
+    /// The chat now, with [`Event::Open`].
+    pub now: Observation,
+}
+
+impl Chat {
+    /// What the chat comes to, in the order it happened. Whoever knew an earlier report finds only what is new in it.
+    pub fn observations(&self) -> impl Iterator<Item = &Observation> {
+        self.ended
+            .iter()
+            .chain(&self.open)
+            .chain(std::iter::once(&self.now))
+    }
+
+    /// Whether every part is of the one chat, and is what its place says.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let ends = |event: &Event| {
+            matches!(
+                event,
+                Event::TurnFinished { .. }
+                    | Event::TurnFailed { .. }
+                    | Event::WorkSettled { .. }
+                    | Event::WaitRefused { .. }
+            )
+        };
+        let waits = |event: &Event| matches!(event, Event::Input { .. } | Event::Approval { .. });
+        self.observations().all(|part| {
+            part.instance_id == self.now.instance_id && part.thread_id == self.now.thread_id
+        }) && self.ended.iter().all(|part| ends(&part.event))
+            && self.open.iter().all(|part| waits(&part.event))
+            && matches!(self.now.event, Event::Open { .. })
+    }
 }
 
 /// The largest receipt file a node reads, in bytes. A larger one reads as [`ReceiptFile::Invalid`].
@@ -218,7 +250,7 @@ pub struct LineDiff {
 
 /// The largest `GET /api/orbit/work` body an Orbit Agent passes on. Conn Server lists at most 32
 /// checkouts, each with at most 100 paths and 20 commits; the answer, encoded again, stays under
-/// 1 MiB, one NATS message. A larger body is refused, never cut.
+/// 1 MiB. A larger body is refused, never cut.
 pub const MAX_WORK_BYTES: usize = 768 * 1024;
 
 /// Conn Server's `GET /api/orbit/work` answer: the unsaved work of every checkout Conn knows in a task

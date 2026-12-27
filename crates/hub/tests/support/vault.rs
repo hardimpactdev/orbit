@@ -209,7 +209,7 @@ fn testing() -> Application {
     crate::app::with_mcp(
         crate::app::testing_builder(|s| {
             let agent = Agent::new(|_, _| Ok(json!({})));
-            s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+            s.bus = Arc::new(Bus::new().with_agent(agent));
         })
         .with_services(|services| {
             let fake = FakeBw::default();

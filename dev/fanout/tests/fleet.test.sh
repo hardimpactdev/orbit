@@ -1003,13 +1003,13 @@ export RT_TEST="$tmp/runtime" PATH="$tmp:$PATH"
 mkdir -p "$RT_TEST/cache" "$tmp/release"
 sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$tmp/release|" \
     -e "s|^GW_ENV=.*|GW_ENV=$tmp/etc/orbit/hub.env|" \
-    -e "s|^GW_UNIT=.*|GW_UNIT=$tmp/orbit-hub.service|" \
-    -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
-    -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
+    -e "s|^UNITS=.*|UNITS=$tmp/units|" \
+    -e "s|^BUS_CONFIG=.*|BUS_CONFIG=$tmp/etc/orbit/bus.json|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
     -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
-mkdir "$tmp/running"
-: >"$tmp/orbit-hub.service"
+mkdir -p "$tmp/running" "$tmp/units" "$tmp/etc/orbit"
+: >"$tmp/units/orbit-hub.service"
+: >"$tmp/units/orbit-bus.service"
 cat >"$tmp/chown" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >>"$RT_TEST/chown.log"
@@ -1040,177 +1040,99 @@ refresh() {
     : >"$RT_TEST/restarts"
     : >"$RT_TEST/events"
     : >"$RT_TEST/chown.log"
-    TEST_COMMIT="$RANDOM" inactive="${2:-}" disabled="${3:-}" bash "$tmp/refresh"
+    TEST_COMMIT="$RANDOM" inactive="${2:-}" disabled="${3:-}" bash "$tmp/refresh" ${4:-} >"$RT_TEST/out" 2>&1
     diff -u <(printf '%s' "$1") "$RT_TEST/restarts"
 }
-nats="$RT_TEST/cache/nats-server-v$(sed -n 's/^NATS_VERSION=//p' "$tmp/refresh")"
-echo nats >"$nats"; chmod +x "$nats"
-echo gateway >"$tmp/release/orbit-hub"
+# hub <build> [root] [body]: a Hub build whose bus-config makes a new key every time, as the real one does.
+hub() {
+    cat >"$tmp/release/orbit-hub" <<HUB
+#!/bin/sh
+# build=$1
+[ "\${1:-}" = bus-config ] || exit 0
+[ "\${ORBIT_SERVING_ADDRESS:-}" = 10.232.2.11 ] || { echo "no serving address" >&2; exit 1; }
+[ "\${CONFIG_FAIL:-0}" = 0 ] || { echo "simulated failure" >&2; exit 1; }
+printf '{"root":"${2:-root-1}","listen":"%s","key":"secret-%s"}' "\${LISTEN:-10.232.2.11:4470}" "\$(date +%s%N)"
+HUB
+    chmod +x "$tmp/release/orbit-hub"
+}
+config="$tmp/etc/orbit/bus.json"
+printf 'ORBIT_SERVING_ADDRESS=10.232.2.11\n' >"$tmp/etc/orbit/hub.env"
+hub one
+echo bus >"$tmp/release/orbit-bus"
 echo agent >"$tmp/release/orbit-agent"
-refresh $'nats-server\norbit-hub\n'
+
+# The first refresh writes the bus's config for root alone and starts the bus before the Hub.
+refresh $'orbit-bus\norbit-hub\n'
+[ "$(stat -c '%a' "$config")" = 600 ]
+grep -q '"root":"root-1"' "$config"
+if grep -q secret- "$RT_TEST/out"; then echo "FAIL: the bus's key reached the output" >&2; exit 1; fi
+first=$(cat "$config")
+
+# Under the same root and address the config stays, and only what changed restarts.
 echo newer >"$tmp/release/orbit-agent"
 refresh ''
-echo newer >"$tmp/release/orbit-hub"
+hub two
 refresh $'orbit-hub\n'
-echo newer >"$nats"
-refresh $'nats-server\n'
-# A fleet seeded with the former unit is refused before anything is published.
+echo newer >"$tmp/release/orbit-bus"
+refresh $'orbit-bus\n'
+[ "$(cat "$config")" = "$first" ]
+
+# A new Fleet Root CA or address, or a config nobody can read, brings a new one and restarts the bus.
+hub three root-2
+refresh $'orbit-bus\norbit-hub\n'
+grep -q '"root":"root-2"' "$config"
+LISTEN=10.232.2.99:4470 refresh $'orbit-bus\n'
+grep -q '"listen":"10.232.2.99:4470"' "$config"
+echo '{' >"$config"
+refresh $'orbit-bus\n'
+grep -q '"listen":"10.232.2.11:4470"' "$config"
+
+# A failed or unusable config changes nothing and restarts nothing.
+good=$(cat "$config")
+for failure in CONFIG_FAIL=1 'LISTEN="'; do
+    : >"$RT_TEST/restarts"
+    if env "$failure" TEST_COMMIT=failed bash "$tmp/refresh" 2>"$RT_TEST/err" >/dev/null; then
+        echo "FAIL: $failure must fail the refresh" >&2
+        exit 1
+    fi
+    grep -q 'bus-config' "$RT_TEST/err"
+    [ "$(cat "$config")" = "$good" ]
+    [ ! -s "$RT_TEST/restarts" ]
+    [ -z "$(find "$tmp/etc/orbit" -name '.bus.json.*')" ]
+done
+
+# `bus` publishes nothing: it only mends the config and the services.
 before=$(readlink "$RT_TEST/current")
-echo refused >"$tmp/release/orbit-hub"
-mv "$tmp/orbit-hub.service" "$tmp/former.service"
-if TEST_COMMIT=refused bash "$tmp/refresh" 2>"$RT_TEST/err"; then
-    echo "FAIL: a guest without orbit-hub.service must be refused" >&2
-    exit 1
-fi
-grep -q 'no orbit-hub.service' "$RT_TEST/err"
+hub four
+refresh '' '' '' bus
+rm "$config"
+refresh $'orbit-bus\n' '' '' bus
+[ -f "$config" ]
 [ "$(readlink "$RT_TEST/current")" = "$before" ]
-mv "$tmp/former.service" "$tmp/orbit-hub.service"
-echo newer >"$tmp/release/orbit-hub"
-for unit in nats-server orbit-hub; do
+hub three root-2
+refresh ''
+
+# A fleet seeded without one of the units is refused before anything is published.
+echo refused >"$tmp/release/orbit-hub"
+for unit in orbit-hub orbit-bus; do
+    mv "$tmp/units/$unit.service" "$tmp/former.service"
+    if TEST_COMMIT=refused bash "$tmp/refresh" 2>"$RT_TEST/err"; then
+        echo "FAIL: a guest without $unit.service must be refused" >&2
+        exit 1
+    fi
+    grep -q "no $unit.service" "$RT_TEST/err"
+    [ "$(readlink "$RT_TEST/current")" = "$before" ]
+    mv "$tmp/former.service" "$tmp/units/$unit.service"
+done
+hub three root-2
+for unit in orbit-bus orbit-hub; do
     refresh "$unit"$'\n' "$unit"
     refresh '' "$unit" "$unit"
     echo stale >"$tmp/running/$unit"
     refresh "$unit"$'\n'
 done
 
-# Broker config rendering, validation, atomic replacement, and restart ordering in orbit-runtime-refresh.
-mkdir -p "$tmp/etc/orbit" "$tmp/etc/nats"
-cat >"$tmp/etc/orbit/hub.env" <<ENV
-ORBIT_NATS_SEED=base64:dGVzdHNlZWQ=
-ORBIT_REALTIME_URL=wss://10.232.2.11:8443
-ORBIT_NATS_WS_PEM=$tmp/etc/nats/ws.pem
-ENV
-printf 'pem-v1\n' >"$tmp/etc/nats/ws.pem"
-chmod 0640 "$tmp/etc/nats/ws.pem"
-cat >"$tmp/etc/nats/nats.conf" <<'CONF'
-listen: 0.0.0.0:4222
-jetstream {
-  store_dir: "/var/lib/nats"
-}
-include nats-auth.conf
-CONF
-printf 'old-auth wss://10.232.2.11:8443\n' >"$tmp/etc/nats/nats-auth.conf"
-chmod 0640 "$tmp/etc/nats/nats-auth.conf"
-
-# Fake nats-server supporting `-t -c <temp/nats.conf>`.
-cat >"$nats" <<'NATS'
-#!/bin/sh
-set -eu
-if [ "${1:-}" = "-t" ] && [ "${2:-}" = "-c" ]; then
-  cfg=$3
-  dir=$(dirname "$cfg")
-  grep -q '^include "nats-auth\.conf"$' "$cfg" || { echo "missing rewritten include" >&2; exit 1; }
-  [ -f "$dir/nats-auth.conf" ] || { echo "missing candidate auth" >&2; exit 1; }
-  echo "validate" >>"$RT_TEST/events"
-  cp "$dir/nats-auth.conf" "$RT_TEST/validated-auth"
-  cp "$RT_TEST/../etc/nats/nats-auth.conf" "$RT_TEST/live-during-validate"
-  if grep -q "INVALID_CONFIG" "$dir/nats-auth.conf"; then
-    echo "syntax error in candidate" >&2
-    exit 1
-  fi
-  exit 0
-fi
-exit 0
-NATS
-chmod +x "$nats"
-
-write_hub_stub() {
-    local body=$1 tag=$2
-    cat >"$tmp/release/orbit-hub" <<GW
-#!/bin/sh
-# build=$tag
-if [ "\${1:-}" = "nats-config" ]; then
-  [ -n "\${ORBIT_NATS_SEED:-}" ] || { echo "ORBIT_NATS_SEED unset" >&2; exit 1; }
-  if [ "\${RENDER_FAIL:-0}" = 1 ]; then
-    echo "simulated render failure" >&2
-    exit 1
-  fi
-  if [ "\${RENEW_PEM:-0}" = 1 ]; then
-    printf 'pem-v2\n' >"\$ORBIT_NATS_WS_PEM"
-  fi
-  printf '%s %s\n' "$body" "\$ORBIT_REALTIME_URL"
-  exit 0
-fi
-exit 0
-GW
-    chmod +x "$tmp/release/orbit-hub"
-}
-
-# 1. Unchanged config: file is NOT rewritten (same inode), nats-server is NOT validated or restarted for config.
-write_hub_stub "old-auth" "v1"
-before_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
-refresh $'nats-server\norbit-hub\n'
-# First run restarted nats-server because we replaced the nats binary with the validator stub;
-# live auth must still be untouched (same inode) and no validation ran.
-[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
-[ ! -e "$RT_TEST/validated-auth" ]
-# Second run with only orbit-hub binary changing and still identical config: only orbit-hub restarts.
-write_hub_stub "old-auth" "v2"
-refresh $'orbit-hub\n'
-[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
-diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
-
-# 2. Changed config: validated against temp config before touching live file, replaced atomically keeping owner/mode,
-#    and nats-server restarts BEFORE orbit-hub even though nats-server binary did not change.
-want_owner=$(stat -c '%u:%g' "$tmp/etc/nats/nats-auth.conf")
-write_hub_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v3"
-refresh $'nats-server\norbit-hub\n'
-after_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
-[ "$after_ino" != "$before_ino" ]
-[ "$(stat -c '%a' "$tmp/etc/nats/nats-auth.conf")" = "640" ]
-grep -q "^$want_owner .*\\.nats-auth\\.conf\\." "$RT_TEST/chown.log"
-diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$tmp/etc/nats/nats-auth.conf"
-diff -u <(printf 'old-auth wss://10.232.2.11:8443\n') "$RT_TEST/live-during-validate"
-diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$RT_TEST/validated-auth"
-diff -u <(printf 'validate\nrestart nats-server\nrestart orbit-hub\n') "$RT_TEST/events"
-
-# 3. Renewed PEM with identical auth text: validates and restarts nats-server without rewriting nats-auth.conf.
-pem_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
-: >"$RT_TEST/restarts"
-: >"$RT_TEST/events"
-TEST_COMMIT="$RANDOM" RENEW_PEM=1 bash "$tmp/refresh"
-[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$pem_ino" ]
-diff -u <(printf 'nats-server\n') "$RT_TEST/restarts"
-diff -u <(printf 'validate\nrestart nats-server\n') "$RT_TEST/events"
-
-# 4. Validation failure: fails clearly, leaves live file untouched, restarts neither unit.
-good_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
-write_hub_stub "INVALID_CONFIG" "v4"
-: >"$RT_TEST/restarts"
-: >"$RT_TEST/events"
-if TEST_COMMIT="$RANDOM" bash "$tmp/refresh" 2>"$RT_TEST/err"; then
-    echo "FAIL: invalid config must fail refresh" >&2
-    exit 1
-fi
-grep -q "failed validation" "$RT_TEST/err"
-[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
-diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$tmp/etc/nats/nats-auth.conf"
-[ ! -s "$RT_TEST/restarts" ]
-
-# 5. Render failure: fails clearly, leaves live file untouched, restarts neither unit.
-write_hub_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v5"
-: >"$RT_TEST/restarts"
-: >"$RT_TEST/events"
-if TEST_COMMIT="$RANDOM" RENDER_FAIL=1 bash "$tmp/refresh" 2>"$RT_TEST/err"; then
-    echo "FAIL: render failure must fail refresh" >&2
-    exit 1
-fi
-grep -q "failed to render NATS broker config" "$RT_TEST/err"
-[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
-[ ! -s "$RT_TEST/restarts" ]
-
-# 6. Binary without nats-config subcommand (old runtime): render skipped, file untouched, only gateway restarts.
-cat >"$tmp/release/orbit-hub" <<'OLDGW'
-#!/bin/sh
-# legacy runtime without subcommand
-exit 0
-OLDGW
-chmod +x "$tmp/release/orbit-hub"
-refresh $'orbit-hub\n'
-[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
-diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
-
-# 7. fanout-common.sh runtime_install pushes tooling BEFORE invoking orbit-runtime-refresh.
+# fanout-common.sh runtime_install pushes tooling BEFORE invoking orbit-runtime-refresh.
 mkdir -p "$tmp/fanout"
 : >"$tmp/fanout/fanout-slots.sh"
 install_calls=$(
@@ -1230,8 +1152,8 @@ install_calls=$(
     tooling_push() { echo "tooling_push $1"; }
     cx() { echo "cx $*"; }
     hub_db_ready() { echo "hub_db_ready $1"; }
-    nats_auth_ensure() { echo "nats_auth_ensure $1"; }
+    inner_bus_ensure() { echo "inner_bus_ensure $1"; }
     eval "$fn"
     runtime_install orbit-base
 )
-diff -u <(printf 'hub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ntooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")
+diff -u <(printf 'hub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ntooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\ninner_bus_ensure orbit-base\n') <(printf '%s\n' "$install_calls")

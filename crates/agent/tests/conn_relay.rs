@@ -1375,7 +1375,7 @@ mod task_history {
         );
     }
 
-    /// A page past the NATS reply budget, counted after JSON escaping, is asked for again with
+    /// A page past the reply budget, counted after JSON escaping, is asked for again with
     /// the number of entries that fit.
     #[tokio::test]
     async fn a_page_past_the_reply_budget_is_asked_again_with_fewer_entries() {

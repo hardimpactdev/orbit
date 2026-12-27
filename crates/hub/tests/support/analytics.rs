@@ -31,7 +31,7 @@ fn testing() -> Application {
             action::PROCESS_CREATE | action::PROCESS_UPDATE => Ok(json!({"state": "running"})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 

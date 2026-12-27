@@ -63,8 +63,7 @@ fn test_opts(now: DateTime<Utc>) -> ReconcileOptions<'static> {
 
 async fn hub_with_agent(app: &Application, agent: Arc<Agent>) -> AppState {
     let mut app_state = (*state(app).await).clone();
-    app_state.bus =
-        Arc::new(Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(agent));
+    app_state.bus = Arc::new(Bus::new().with_agent(agent));
     app_state
 }
 

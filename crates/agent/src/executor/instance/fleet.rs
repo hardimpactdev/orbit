@@ -12,7 +12,7 @@
 //!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
 //!    ([`RUNTIME_REFRESH`]) from the recorded binaries, verified `builds-main` binaries and the local build of the rest;
 //!    a published runtime must then name the commit and the guest must hold and run exactly what was handed over.
-//! 3. The inner Hub answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
+//! 3. The inner Hub answers `/api/v1/hub/status` with its database and message bus up; a kept runtime from before that
 //!    route answers `/api/v1/gateway/status`.
 //! 4. **Agents:** every node runs the Hub's agent (the SHA-256 of its running process's executable is that of
 //!    `/opt/orbit-agent/current/bin/orbit-agent` in the Hub's guest). The agent puts it on every node that does not
@@ -35,11 +35,11 @@
 //! Only a deploy of hardimpactdev/orbit's main tip or a verified first-parent commit may update the helpers from
 //! Git. The agent reads the commit's regular files from the node's mirror, so workspace edits cannot run as root.
 //! Publishes without a trusted refresh script retain the agent's bundled
-//! `orbit-runtime-refresh`, which re-renders the inner broker's config with `orbit-hub nats-config` and restarts
-//! `nats-server` when it changes before restarting `orbit-hub`. Only the one-time host-side bootstrap steps
-//! (`hub_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
-//! them fails the Hub status check instead of being taken into a seed.
-//! The inner Hub is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
+//! `orbit-runtime-refresh`, which writes the inner message bus's config with `orbit-hub bus-config` when there is none or
+//! its address or root changed, and restarts `orbit-bus` before `orbit-hub`. Only the one-time host-side bootstrap step
+//! (`hub_db_ready`) stays outside the phase; a fleet that lacks it fails the Hub status check instead of being taken into
+//! a seed.
+//! The inner Hub is a separate fleet the outer agent has no connection to, so its health is read over its API with
 //! a bounded wait.
 
 mod published;
@@ -577,7 +577,7 @@ impl Budget {
     }
 }
 
-/// The inner Hub's own status: it answers, and its database and NATS are up. The runtime step may keep a recorded
+/// The inner Hub's own status: it answers, and its database and message bus are up. The runtime step may keep a recorded
 /// runtime from before `/hub/status`, which serves the same status at `/gateway/status`: only a 404 asks there.
 fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
     let status = match api_get(sh, fleet, "/hub/status") {
@@ -587,12 +587,12 @@ fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
         answer => answer?,
     };
     let data = &status["data"];
-    if data["database_ok"] == true && data["nats_connected"] == true {
+    if data["database_ok"] == true && data["bus_connected"] == true {
         Ok(())
     } else {
         Err(format!(
-            "database_ok {}, nats_connected {}",
-            data["database_ok"], data["nats_connected"]
+            "database_ok {}, bus_connected {}",
+            data["database_ok"], data["bus_connected"]
         ))
     }
 }
@@ -923,7 +923,7 @@ pub fn converge(
     let start_ms = lap(sh.now());
     // 2. The runtime for the commit, kept or published, and the Hub's guest then holding and running it.
     // Read once the Hub's guest has brought its units up: a guest just started is Running in Incus before systemd
-    // starts the Hub and NATS, and that moment must not count as an unfinished publish.
+    // starts the Hub and its bus, and that moment must not count as an unfinished publish.
     let before = settled(
         sh,
         &budget,
@@ -985,7 +985,7 @@ pub fn converge(
     }
 
     let runtime_ms = lap(sh.now());
-    // 3. The inner Hub answers with its database and NATS up.
+    // 3. The inner Hub answers with its database up.
     let mut ready = hub_ready(sh, fleet);
     for wait in ProbeBackoff::new(HUB_WAIT) {
         if ready.is_ok() {
@@ -1297,13 +1297,13 @@ mod tests {
     const PENDING: &str = "/var/lib/orbit/nested-fleet-runtime.pending";
     const MARKER: &str = "/var/lib/orbit/nested-fleet-converged";
     /// The SHA-256 of the Hub binaries in play: the one a fixture starts with, a local build, a published one; the
-    /// local and published agent; NATS.
+    /// local and published agent; the message bus.
     const G0: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const BUILT_GW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     const BUILT_AG: &str = "3333333333333333333333333333333333333333333333333333333333333333";
     const PUB_GW: &str = "4444444444444444444444444444444444444444444444444444444444444444";
     const PUB_AG: &str = "5555555555555555555555555555555555555555555555555555555555555555";
-    const NATS: &str = "6666666666666666666666666666666666666666666666666666666666666666";
+    const BUS: &str = "6666666666666666666666666666666666666666666666666666666666666666";
 
     fn records() -> Records {
         Records::of("orbit")
@@ -1382,7 +1382,7 @@ mod tests {
         fs::create_dir(root.join("bin")).unwrap();
         symlink(".", root.join("current")).unwrap();
         fs::write(root.join("old"), "old").unwrap();
-        for unit in ["orbit-gateway", "nats-server"] {
+        for unit in ["orbit-gateway", "orbit-bus"] {
             fs::write(root.join("bin").join(unit), "live").unwrap();
         }
         let script = format!(
@@ -1449,8 +1449,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         stopped: Vec<String>,
         /// Guests whose start or stop fails.
         stuck: Vec<String>,
-        /// The inner Hub's NATS stays down.
-        nats_down: bool,
+        /// The inner Hub's message bus stays down.
+        bus_down: bool,
         /// The inner Hub is a build from before `/hub/status`.
         former_routes: bool,
         stale_once_at_proof: bool,
@@ -1628,22 +1628,22 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 ["sh", "-c", runtime::IDENTITY] => {
                     let current = self.current_hub();
                     let files = format!(
-                        "runtime_id {}\ncurrent_orbit-gateway {current}\ncurrent_nats-server {NATS}\nagent {}\n",
+                        "runtime_id {}\ncurrent_orbit-gateway {current}\ncurrent_orbit-bus {BUS}\nagent {}\n",
                         self.runtime_id, self.hub_agent
                     );
                     if self.boots(guest) {
                         return Ok(format!(
-                            "system starting\n{files}state_orbit-gateway activating\nstate_nats-server activating\n"
+                            "system starting\n{files}state_orbit-gateway activating\nstate_orbit-bus activating\n"
                         ));
                     }
                     if self.units_failed {
                         return Ok(format!(
-                            "system degraded\n{files}state_orbit-gateway failed\nstate_nats-server failed\n"
+                            "system degraded\n{files}state_orbit-gateway failed\nstate_orbit-bus failed\n"
                         ));
                     }
                     let running = self.running_hub.clone().unwrap_or_else(|| current.clone());
                     Ok(format!(
-                        "system running\n{files}state_orbit-gateway active\nrunning_orbit-gateway {running}\nstate_nats-server active\nrunning_nats-server {NATS}\n"
+                        "system running\n{files}state_orbit-gateway active\nrunning_orbit-gateway {running}\nstate_orbit-bus active\nrunning_orbit-bus {BUS}\n"
                     ))
                 }
                 ["sh", "-c", RUNNING_AGENT] => {
@@ -1670,11 +1670,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     if url.ends_with("/hub/status")
                         || (self.former_routes && url.ends_with("/gateway/status"))
                     {
-                        let nats = !self.nats_down;
-                        return Ok(
-                            json!({"data": {"database_ok": true, "nats_connected": nats}})
-                                .to_string(),
-                        );
+                        let bus = !self.bus_down;
+                        return Ok(json!({"data": {"database_ok": true, "bus_connected": bus}})
+                            .to_string());
                     }
                     let node = url.rsplit('/').next().unwrap().to_owned();
                     let seen = if let Some(seen) = self.seen.get(&node) {
@@ -1764,6 +1762,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                                     self.set_target(Binary::Hub, BUILT_GW)
                                 }
                                 "orbit-agent" => self.set_target(Binary::Agent, BUILT_AG),
+                                // Built with every publish; no source of its own is recorded.
+                                "orbit-bus" => {}
                                 _ => panic!("unexpected fleet package {p}"),
                             }
                         }
@@ -2117,7 +2117,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     /// A copy of a seed taken before the Hub's routes moved keeps the seed's recorded runtime, which serves only the
-    /// former status route. Its database and NATS are still proved.
+    /// former status route. Its database and message bus are still proved.
     #[test]
     fn a_copy_of_a_recorded_seed_from_before_the_hub_routes_is_proved() {
         let mut sh = recorded();
@@ -2132,21 +2132,21 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
 
         let mut down = recorded();
         down.former_routes = true;
-        down.nats_down = true;
+        down.bus_down = true;
         let err = converge(&mut down, &fleet(), C1, &records(), Origin::local()).unwrap_err();
         assert_eq!(err.code(), UNHEALTHY);
-        assert!(err.message().contains("nats_connected false"), "{err}");
+        assert!(err.message().contains("bus_connected false"), "{err}");
     }
 
     #[test]
     fn hub_retries_exhaust_60_seconds_before_failing() {
         let mut sh = recorded();
-        sh.nats_down = true;
+        sh.bus_down = true;
         let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
         assert_eq!(err.code(), UNHEALTHY);
         assert_eq!(
             err.message(),
-            "instance.nested_fleet_unhealthy: gateway: database_ok true, nats_connected false"
+            "instance.nested_fleet_unhealthy: gateway: database_ok true, bus_connected false"
         );
         assert_eq!(sh.clock, Duration::from_secs(60));
         assert_eq!(sh.pauses, 16);
@@ -2191,7 +2191,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(out["changed"], json!(["runtime", "agents"]));
         assert_eq!(out["converged"], true);
         assert_eq!(out["started"], json!(["app-prod"]));
-        assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
+        assert_eq!(sh.built, ["orbit-gateway,orbit-agent,orbit-bus"]);
         assert_eq!(
             out["runtime"]["gateway"],
             json!({"from": "build", "commit": C2})
@@ -2257,14 +2257,14 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert!(!sh.ran.iter().any(|r| r.ends_with("converge")));
     }
 
-    /// A Hub whose NATS stays down after the switch fails the phase before any join, agent or converge.
+    /// A Hub whose message bus stays down after the switch fails the phase before any join, agent or converge.
     #[test]
-    fn a_hub_without_nats_fails_before_the_fleet_tooling() {
+    fn a_hub_without_its_bus_fails_before_the_fleet_tooling() {
         let mut sh = stale();
-        sh.nats_down = true;
+        sh.bus_down = true;
         let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
         assert_eq!(err.code(), UNHEALTHY);
-        assert!(err.message().contains("nats_connected false"), "{err}");
+        assert!(err.message().contains("bus_connected false"), "{err}");
         assert!(!sh.ran.iter().any(|r| r.starts_with(FLEET_TOOL)));
         assert!(!ran(&sh, "A=/opt/orbit-agent"));
         assert_eq!(sh.marker, format!("{LIVE}:{OLD}\n"));
@@ -2431,6 +2431,26 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(builds.reads, 0);
     }
 
+    /// The message bus is part of the runtime: a change to it alone publishes again, with the recorded binaries.
+    #[test]
+    fn a_change_to_the_message_bus_alone_builds_only_it() {
+        let mut sh = recorded();
+        sh.target = Some((G0.into(), NEW.into()));
+        sh.plans.insert(C1.into(), vec!["orbit-bus"]);
+        let mut builds = Builds::default();
+        converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(sh.built, ["orbit-bus"]);
+        assert!(builds.fetched.is_empty());
+        assert!(ran(&sh, RUNTIME_REFRESH));
+    }
+
     /// The normal fresh copy: a task or feature copy of a seed whose runtime was kept for the seed's commit. Its branch
     /// is not main and nothing is trusted, yet the record names the commit and the identity it runs: no planner, build,
     /// download, publish, agent switch or converge.
@@ -2467,7 +2487,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             moved.runtime_commit = C3.into();
             change(&mut moved);
             let err = converge(&mut moved, &fleet(), C1, &records(), Origin::local()).unwrap_err();
-            assert_eq!(moved.built, ["orbit-gateway,orbit-agent"]);
+            assert_eq!(moved.built, ["orbit-gateway,orbit-agent,orbit-bus"]);
             assert!(
                 err.message().contains("not c1c1"),
                 "the fake publishes its head, C2: {err}"
@@ -2476,7 +2496,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     /// The normal fresh copy from a docs-only seed: its inner guests were stopped for the seed, so the phase starts
-    /// them, and Incus reports them Running a few reads before systemd runs the Hub, NATS and the agents. The phase
+    /// them, and Incus reports them Running a few reads before systemd runs the Hub, its bus and the agents. The phase
     /// waits for the units, not a fixed time, and the copy keeps the recorded runtime with no download, build, publish,
     /// agent switch or converge.
     #[test]
@@ -2792,7 +2812,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             builds.fetched.is_empty(),
             "no pair at an untrusted commit is used"
         );
-        assert_eq!(untrusted.built, ["orbit-gateway,orbit-agent"]);
+        assert_eq!(untrusted.built, ["orbit-gateway,orbit-agent,orbit-bus"]);
         assert!(out["runtime"]["notes"].to_string().contains("not on main"));
     }
 
@@ -2820,7 +2840,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             )
             .unwrap();
             assert_eq!(sh.planned, [C1, C1], "record and ancestor");
-            assert_eq!(sh.built, ["orbit-agent"]);
+            assert_eq!(sh.built, ["orbit-agent,orbit-bus"]);
             assert_eq!(builds.fetched.len(), 1);
             assert_eq!(out["runtime"]["gateway"]["commit"], C2);
             assert_eq!(out["runtime"]["gateway"]["from"], "published");
@@ -2846,7 +2866,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             trusting(&[C1, C2], &mut builds),
         )
         .unwrap();
-        assert!(sh.built.is_empty(), "{:?}", sh.built);
+        assert_eq!(sh.built, ["orbit-bus"]);
         assert_eq!(out["runtime"]["gateway"]["from"], "published");
         assert_eq!(out["runtime"]["gateway"]["commit"], C2);
         assert_eq!(out["runtime"]["agent"]["commit"], C1);
@@ -2885,7 +2905,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             out["runtime"]["agent"],
             json!({"from": "build", "commit": C1})
         );
-        assert!(sh.built.is_empty());
+        assert_eq!(sh.built, ["orbit-bus"]);
 
         // The agent changed since its newest pair: only the agent builds.
         let mut sh = recorded();
@@ -2903,7 +2923,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             trusting(&[C1, C2], &mut builds),
         )
         .unwrap();
-        assert_eq!(sh.built, ["orbit-agent"]);
+        assert_eq!(sh.built, ["orbit-agent,orbit-bus"]);
         assert_eq!(
             out["runtime"]["agent"],
             json!({"from": "build", "commit": C2})
@@ -2936,7 +2956,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             trusting(&[C1, C2], &mut builds),
         )
         .unwrap();
-        assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
+        assert_eq!(sh.built, ["orbit-gateway,orbit-agent,orbit-bus"]);
         assert!(sh.installed.is_empty());
         let notes = out["runtime"]["notes"].to_string();
         assert!(
@@ -2966,7 +2986,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             )
             .unwrap();
             assert_eq!(builds.reads, 0);
-            assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
+            assert_eq!(sh.built, ["orbit-gateway,orbit-agent,orbit-bus"]);
             assert!(out["runtime"]["kept"].is_null());
             assert!(sh.planned.is_empty());
         }
@@ -3128,7 +3148,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     #[test]
     fn the_identity_counts_only_when_both_units_run_currents_binaries() {
         let text = format!(
-            "runtime_id {LIVE}\ncurrent_orbit-gateway {G0}\ncurrent_nats-server {NATS}\nrunning_orbit-gateway {G0}\nrunning_nats-server {NATS}\nagent {NEW}\n"
+            "runtime_id {LIVE}\ncurrent_orbit-gateway {G0}\ncurrent_orbit-bus {BUS}\nrunning_orbit-gateway {G0}\nrunning_orbit-bus {BUS}\nagent {NEW}\n"
         );
         let id = runtime::Identity::parse(&text);
         assert!(id.consistent());
@@ -3140,7 +3160,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             .consistent()
         );
         assert!(
-            !runtime::Identity::parse(&text.replace(&format!("running_nats-server {NATS}\n"), ""))
+            !runtime::Identity::parse(&text.replace(&format!("running_orbit-bus {BUS}\n"), ""))
                 .consistent()
         );
         assert!(

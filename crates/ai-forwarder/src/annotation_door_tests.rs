@@ -21,7 +21,7 @@ impl Door {
         let mut state = snapshot(1, &[&key(TASK, 'A')]);
         state.models = false;
         state.origin = Some(listener.local_addr().unwrap());
-        access.replace(state, &open);
+        access.replace(state);
         let bridge = Bridge::start(access).await;
         bridge.sent_by(TASK);
         Self { bridge, listener }
@@ -130,7 +130,7 @@ async fn annotation_door_routes_only_the_annotation_table() {
     }
     let mut unserved = snapshot(2, &[&key(TASK, 'A')]);
     unserved.models = false;
-    door.bridge.access.replace(unserved, &open);
+    door.bridge.access.replace(unserved);
     assert!(
         answer(door.request("GET", ROOT, "").await, 503)
             .await

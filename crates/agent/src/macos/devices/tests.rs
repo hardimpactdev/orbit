@@ -1,7 +1,7 @@
 //! A fixture Mac behind the real supervisor, user job, definitions and loopback probes.
 mod relay;
 
-use super::super::nats;
+use super::super::bus;
 use super::*;
 use orbit_proto::{
     ActionResult, action,
@@ -662,15 +662,15 @@ fn devices_lifecycle_off_order_does_not_wait_for_an_install() {
 }
 
 /// An Agent's context around `supervisor`, for the Hub's orders.
-fn agent(supervisor: &Arc<Supervisor>) -> nats::MacContext {
-    let mut ctx = nats::tests::ctx();
+fn agent(supervisor: &Arc<Supervisor>) -> bus::MacContext {
+    let mut ctx = bus::tests::ctx();
     ctx.node = "mini".into();
     ctx.devices = Arc::clone(supervisor);
     ctx
 }
 
 /// The `tool.converge` a Hub sends for a Mac's devices, with its own version of the driver.
-fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
+fn tool_order(ctx: &bus::MacContext, driver_version: &str) -> Vec<Value> {
     let [node, engine, driver] = &DEVICE_TOOLS;
     let versions = [None, engine.version, Some(driver_version)];
     let tools: Vec<_> = [node, engine, driver]
@@ -682,7 +682,7 @@ fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
         })
         .collect();
     let params = json!({"repositories": [], "tools": tools});
-    let result = nats::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
+    let result = bus::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
     assert!(result.ok, "{:?}", result.error);
     // The journal keeps this receipt and the Hub gets it.
     assert!(!serde_json::to_string(&result).unwrap().contains(SECRET));
@@ -697,7 +697,7 @@ fn devices_lifecycle_hub_orders_wait_for_the_console_user() {
     let pin = DEVICE_TOOLS[2].version.unwrap();
     for other in [LOGIN_WINDOW, mac.uid + 1] {
         mac.state().console = other;
-        let enabled = nats::dispatch_order(&ctx, action::DEVICES_CONVERGE, &json!(order(true)));
+        let enabled = bus::dispatch_order(&ctx, action::DEVICES_CONVERGE, &json!(order(true)));
         assert!(enabled.ok);
         let results = tool_order(&ctx, pin);
         for (id, result) in results.iter().enumerate() {
@@ -713,9 +713,9 @@ fn devices_lifecycle_hub_orders_wait_for_the_console_user() {
     // A caller's own Tool order does not wait. This one fails at its version, before any package manager runs.
     let tool =
         json!({"id": 1, "manager": "npm", "package": "agent-device", "desired_version": "^1"});
-    let refused = nats::dispatch_order(&ctx, action::TOOL_INSTALL, &tool);
+    let refused = bus::dispatch_order(&ctx, action::TOOL_INSTALL, &tool);
     assert_eq!(refused.error_code.as_deref(), Some("validation.failed"));
-    let refused = nats::dispatch_order(&ctx, action::TOOL_CONVERGE, &json!({"tools": [tool]}));
+    let refused = bus::dispatch_order(&ctx, action::TOOL_CONVERGE, &json!({"tools": [tool]}));
     assert_eq!(
         refused.output["tools"][0]["error_code"],
         "validation.failed"
@@ -791,7 +791,7 @@ fn devices_lifecycle_maintenance_updates_a_device_node_after_the_login() {
     let mac = Mac::new();
     let supervisor = mac.ready();
     let ctx = agent(&supervisor);
-    let update = |params: Value| nats::dispatch_order(&ctx, action::TOOL_UPDATE, &params);
+    let update = |params: Value| bus::dispatch_order(&ctx, action::TOOL_UPDATE, &params);
     let device_node = json!({"id": 7, "manager": "brew", "package": "node", "devices": true});
     let ready = Some((Status::Ready, Status::Ready));
     let writes = || mac.counts().0;
@@ -872,7 +872,7 @@ fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
         supervisor.sync.set_managed(node_policy(false));
         mac.state().console = LOGIN_WINDOW;
         let order = json!({"id": 7, "manager": "brew", "package": "node", "devices": true});
-        let waiting = nats::dispatch_order(&agent(&supervisor), action::TOOL_UPDATE, &order);
+        let waiting = bus::dispatch_order(&agent(&supervisor), action::TOOL_UPDATE, &order);
         assert_eq!(waiting.output["status"], "waiting");
         supervisor.supervise();
 
@@ -926,7 +926,7 @@ fn devices_lifecycle_node_removal_waits_until_both_services_stopped() {
     let mac = Mac::new();
     let supervisor = mac.ready();
     let ctx = agent(&supervisor);
-    let remove = || nats::dispatch_order(&ctx, action::NODE_REMOVE, &json!({}));
+    let remove = || bus::dispatch_order(&ctx, action::NODE_REMOVE, &json!({}));
     let running = || mac.state().services.keys().cloned().collect::<Vec<_>>();
 
     // The engine's failure neither spares the driver nor lets this Agent leave.
@@ -1005,13 +1005,13 @@ fn live_devices_run_the_pinned_tools_under_launchd() {
 
 /// The three ways this Mac reports its state, over one supervisor.
 struct Reports {
-    ctx: nats::MacContext,
+    ctx: bus::MacContext,
     cached: Mutex<NodeState>,
 }
 
 impl Reports {
     fn new(supervisor: &Arc<Supervisor>) -> Self {
-        let mut ctx = nats::tests::ctx();
+        let mut ctx = bus::tests::ctx();
         ctx.node = "mini".into();
         ctx.devices = Arc::clone(supervisor);
         // Skips the package manager scans. The full report keeps its real builder.
@@ -1136,10 +1136,10 @@ fn devices_reports_withhold_a_stale_or_exposed_driver_credential() {
 fn devices_lifecycle_order_reaches_the_supervisor_only_for_this_mac() {
     let mac = Mac::new();
     let supervisor = mac.supervisor();
-    let mut ctx = nats::tests::ctx();
+    let mut ctx = bus::tests::ctx();
     ctx.devices = Arc::clone(&supervisor);
-    let dispatch = |ctx: &nats::MacContext| -> ActionResult {
-        nats::dispatch_order(ctx, action::DEVICES_CONVERGE, &json!(order(true)))
+    let dispatch = |ctx: &bus::MacContext| -> ActionResult {
+        bus::dispatch_order(ctx, action::DEVICES_CONVERGE, &json!(order(true)))
     };
     let refused = dispatch(&ctx);
     assert_eq!(refused.error_code.as_deref(), Some("validation.failed"));

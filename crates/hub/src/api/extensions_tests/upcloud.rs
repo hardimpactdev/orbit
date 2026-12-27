@@ -99,7 +99,7 @@ fn fixture() -> Application {
             let rules = live.0.lock().unwrap();
             Ok(json!({"table":"orbit_firewall","present":true,"in_sync":true,"rules":[],"live":*rules}))
         });
-        state.bus = Arc::new(bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(bus::Bus::new().with_agent(agent));
     })
     .with_services(move |services| { services.instance(rules.clone()); });
     crate::app::testing_mcp_from(builder)

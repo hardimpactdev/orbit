@@ -2139,7 +2139,7 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(res["error"]["code"], "route.domain_conflict");
 
-        // The converge waits on NATS, which is down here; the Route stays pending meanwhile.
+        // The converge waits for the bus, which is not there; the Route stays pending meanwhile.
         let (_, r) = call(&s, Method::GET, "/api/v1/routes/1", None).await;
         assert_eq!(r["data"]["status"], "pending");
         assert_eq!(r["data"]["targets"], json!([]));

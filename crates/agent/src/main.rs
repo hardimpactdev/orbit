@@ -31,6 +31,8 @@ mod lan_peers;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(unix)]
+mod model_access;
+#[cfg(unix)]
 mod proxy_checks;
 // The macOS VMPal lifecycle is plain logic over a host trait: Linux builds it for its tests only.
 #[cfg(target_os = "linux")]
@@ -46,8 +48,10 @@ mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
 #[cfg(all(test, unix))]
-mod test_nats;
-// The library's `bus_orders` shares it.
+mod test_bus;
+// Only the test fixture names it by this path.
+#[cfg(all(test, unix))]
+use orbit_agent::bus;
 #[cfg(unix)]
 use orbit_agent::journal;
 // The macOS model forwarder's registry and wiring are plain logic too.
@@ -96,20 +100,25 @@ use anyhow::Context;
 #[cfg(target_os = "linux")]
 use chrono::{DateTime, Utc};
 #[cfg(target_os = "linux")]
-use orbit_proto::{
-    DEFAULT_AGENT_UNIT, DEFAULT_SUBJECT_PREFIX, is_name_prefix, is_subject_token, subject,
-};
+use orbit_agent::bus::Bus;
 #[cfg(target_os = "linux")]
-use std::time::Duration;
+use orbit_proto::{DEFAULT_AGENT_UNIT, DEFAULT_SUBJECT_PREFIX, is_name_prefix, is_subject_token};
+#[cfg(target_os = "linux")]
+use std::{path::Path, sync::Arc, time::Duration};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How long the agent looks for the message bus over the tunnel of an unconfirmed hub switch.
+#[cfg(target_os = "linux")]
+const HUB_SWITCH_REACH: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct Config {
-    pub nats_url: String,
-    /// `ORBIT_NATS_CREDENTIALS`: the file with the node's NATS nkey seed.
-    pub nats_credentials: std::path::PathBuf,
+    /// `ORBIT_HUB_URL`: the Hub's private HTTP address, which says where the message bus is.
+    pub hub_url: String,
+    /// `ORBIT_NATS_CREDENTIALS`: the file with the node's own key.
+    pub node_key: std::path::PathBuf,
     pub node: String,
     pub subject_prefix: String,
     pub agent_unit: String,
@@ -130,11 +139,11 @@ impl Config {
         let roles = executor::roles::Settings::from_env(&get)?;
         Ok(Self {
             roles,
-            nats_url: var("ORBIT_NATS_URL", executor::roles::DEFAULT_NATS_URL),
-            nats_credentials: get("ORBIT_NATS_CREDENTIALS")
-                .context(
-                    "ORBIT_NATS_CREDENTIALS is required: the file with the node's NATS nkey seed",
-                )?
+            hub_url: get("ORBIT_HUB_URL").context(
+                "ORBIT_HUB_URL is required: the Hub's private address, such as http://10.6.0.1:8080",
+            )?,
+            node_key: get("ORBIT_NATS_CREDENTIALS")
+                .context("ORBIT_NATS_CREDENTIALS is required: the file with the node's own key")?
                 .into(),
             node: get("ORBIT_NODE").context("ORBIT_NODE is required")?,
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
@@ -150,22 +159,18 @@ impl Config {
         })
     }
 
-    /// Connects to `url` instead of `ORBIT_NATS_URL`: the broker of an active staged hub switch.
-    fn use_nats_url(&mut self, url: String) -> anyhow::Result<()> {
-        self.roles.agent_nats_port =
-            nats_port(&url).context("the hub switch must name a valid NATS server address")?;
-        self.nats_url = url;
-        Ok(())
-    }
-
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             is_subject_token(&self.node),
-            "ORBIT_NODE must be a single NATS subject token"
+            "ORBIT_NODE must be a single subject token"
         );
         anyhow::ensure!(
             is_subject_token(&self.subject_prefix),
-            "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+            "ORBIT_SUBJECT_PREFIX must be a single subject token"
+        );
+        anyhow::ensure!(
+            self.hub_url.starts_with("http://") || self.hub_url.starts_with("https://"),
+            "ORBIT_HUB_URL must be an http or https address"
         );
         anyhow::ensure!(
             is_name_prefix(&self.roles.prefix),
@@ -183,13 +188,6 @@ impl Config {
         );
         Ok(())
     }
-}
-
-#[cfg(target_os = "linux")]
-fn nats_port(url: &str) -> Option<std::num::NonZeroU16> {
-    url.parse::<async_nats::ServerAddr>()
-        .ok()
-        .and_then(|addr| std::num::NonZeroU16::new(addr.port()))
 }
 
 #[cfg(target_os = "linux")]
@@ -305,128 +303,80 @@ fn init_service_tracing() {
         .init();
 }
 
+/// Restores the saved netlink firewall table BEFORE anything reaches the network, so host policy and saved deny rules are
+/// enforced at boot even if the message bus is unreachable.
 #[cfg(target_os = "linux")]
-fn retryable_nats_error(err: &async_nats::ConnectError) -> bool {
-    use async_nats::ConnectErrorKind;
-    use std::{
-        error::Error,
-        io,
-        io::ErrorKind::{ConnectionRefused, TimedOut},
-    };
-
-    match err.kind() {
-        ConnectErrorKind::TimedOut => true,
-        // async-nats also reports some TLS handshake failures as Io.
-        ConnectErrorKind::Io => std::iter::successors(err.source(), |&e| e.source()).any(|e| {
-            e.downcast_ref::<io::Error>()
-                .is_some_and(|e| matches!(e.kind(), ConnectionRefused | TimedOut))
-        }),
-        _ => false,
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn initial_nats_connect<T, F: Future<Output = Result<T, async_nats::ConnectError>>>(
-    mut connect: impl FnMut() -> F,
-    budget: Duration,
-    mut delay: Duration,
-) -> Result<T, async_nats::ConnectError> {
-    use tokio::time::{Instant, sleep_until, timeout_at};
-
-    let deadline = Instant::now() + budget;
-    let mut last = async_nats::ConnectError::new(async_nats::ConnectErrorKind::TimedOut);
-    while Instant::now() < deadline {
-        match timeout_at(deadline, connect()).await {
-            Ok(Err(err)) if retryable_nats_error(&err) => last = err,
-            Ok(result) => return result,
-            Err(_) => break,
-        }
-        sleep_until(deadline.min(Instant::now() + delay)).await;
-        delay = (delay * 2).min(Duration::from_secs(1));
-    }
-    Err(last)
-}
-
-#[cfg(target_os = "linux")]
-async fn connect_nats(
-    config: &Config,
-    connection: tokio::sync::watch::Sender<(u64, bool)>,
-    budget: Duration,
-) -> anyhow::Result<async_nats::Client> {
-    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
-    let seed = credentials::nats_seed(&config.nats_credentials)?;
-    let refresh = std::sync::Arc::new(orbit_ai_forwarder::PermissionRefresh::default());
-    let options = async_nats::ConnectOptions::with_nkey(seed)
-        .custom_inbox_prefix(subject::inbox(&config.node))
-        .name(format!("orbit-agent {}", config.node))
-        .event_callback({
-            let refresh = std::sync::Arc::clone(&refresh);
-            move |event| {
-                let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
-                async move {
-                    orbit_ai_forwarder::track_connection(&connection, &event);
-                    refresh.on_event(&event);
-                }
-            }
-        });
-    let client = initial_nats_connect(
-        || options.clone().connect(&config.nats_url),
-        budget,
-        Duration::from_millis(100),
-    )
-    .await
-    .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
-    refresh.attach(&client);
-    Ok(client)
-}
-
-/// Restores the saved netlink firewall table BEFORE connecting to NATS so host policy and saved deny rules are
-/// enforced immediately at boot even if NATS is unreachable.
-#[cfg(target_os = "linux")]
-async fn boot_connect<R, C, F>(
+fn boot<T>(
     roles: &executor::roles::Settings,
-    restore: R,
-    connect: C,
-) -> anyhow::Result<async_nats::Client>
-where
-    R: FnOnce(&executor::roles::Settings) -> Result<(), String>,
-    C: FnOnce() -> F,
-    F: std::future::Future<Output = anyhow::Result<async_nats::Client>>,
-{
+    restore: impl FnOnce(&executor::roles::Settings) -> Result<(), String>,
+    connect: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     restore(roles)
         .map_err(anyhow::Error::msg)
         .context("restore host firewall")?;
-    connect().await
+    connect()
+}
+
+#[cfg(target_os = "linux")]
+fn start_bus(config: &Config) -> anyhow::Result<Bus> {
+    Bus::start(orbit_agent::bus::Settings {
+        hub_url: config.hub_url.clone(),
+        node: config.node.clone(),
+        key: Arc::new(credentials::node_key(&config.node_key)?),
+        file: orbit_agent::bus::state_file(Path::new(&config.roles.state)),
+        fleet_root: Some(orbit_agent::conn_guest::register::linux_fleet_root_ca(
+            &config.roles.prefix,
+        )),
+    })
+    .map_err(anyhow::Error::msg)
+}
+
+/// Rolls an unconfirmed hub switch back when the message bus cannot be reached over the destination tunnel.
+#[cfg(target_os = "linux")]
+async fn confirm_reach(bus: Bus, store: hub_switch::Store, roles: executor::roles::Settings) {
+    let mut connected = bus.connected();
+    let reached = connected.wait_for(|connected| *connected);
+    if tokio::time::timeout(HUB_SWITCH_REACH, reached)
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    let rolled_back = tokio::task::spawn_blocking(move || {
+        hub_switch::Stager::new(store, hub_switch::HubTarget::system(&roles)).bus_unreachable()
+    });
+    match rolled_back.await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::error!(err = format!("{err:#}"), "roll back the hub switch"),
+        Err(err) => tracing::error!(%err, "roll back the hub switch"),
+    }
+}
+
+/// Why a part of the agent that never ends did.
+#[cfg(target_os = "linux")]
+fn ended(what: &str, result: Result<(), tokio::task::JoinError>) -> anyhow::Error {
+    match result {
+        Ok(()) => anyhow::anyhow!("{what} ended"),
+        Err(err) => anyhow::Error::from(err).context(format!("{what} ended")),
+    }
 }
 
 #[cfg(target_os = "linux")]
 async fn serve() -> anyhow::Result<()> {
-    let mut config = Config::from_env()?;
+    let config = Config::from_env()?;
     config.validate()?;
-    // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
+    // A staged hub switch is settled before the agent looks for the message bus over the tunnel it moves.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
-    // The broker observation resolves the effective broker from this and the switch state on every read.
-    let bootstrap_nats_url = config.nats_url.clone();
-    // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
-    executor::hub_switch::resume_broker_handoff(&config.roles);
     let hub_switch_active = match hub_switch::startup(
         &switch_store,
         hub_switch::HubTarget::system(&config.roles),
-        &config.nats_url,
         Utc::now(),
     ) {
-        Ok(start) => {
-            let active = start.active.is_some();
-            if active {
-                tracing::info!(nats = %start.nats_url, "an active hub switch decides the NATS broker");
-            }
-            config.use_nats_url(start.nats_url)?;
-            active
-        }
+        Ok(active) => active.is_some(),
         Err(err) => {
             tracing::error!(
                 err = format!("{err:#}"),
-                "ignore the unreadable hub switch state; ORBIT_NATS_URL decides"
+                "ignore the unreadable hub switch state"
             );
             false
         }
@@ -444,11 +394,10 @@ async fn serve() -> anyhow::Result<()> {
             "seeded role-settings.json from agent.env"
         );
     }
-    let seal = std::sync::Arc::new(credentials::seal_key(&credentials::seal_key_path(
+    let seal = Arc::new(credentials::seal_key(&credentials::seal_key_path(
         &config.roles.state,
     ))?);
     observer::websocket_apps::withdraw(&config.roles).context("withdraw old Reverb credentials")?;
-    let (connection, connected) = tokio::sync::watch::channel((0, false));
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async {
@@ -458,27 +407,16 @@ async fn serve() -> anyhow::Result<()> {
         }
     };
     tokio::pin!(shutdown);
-    let client = tokio::select! {
-        _ = &mut shutdown => return Ok(()),
-        result = boot_connect(&config.roles, executor::firewall::restore, || {
-            connect_nats(&config, connection, Duration::from_secs(10))
-        }) => match result {
-            Ok(client) => client,
-            Err(err) => {
-                // The switched broker cannot be reached: roll back locally (broker and WireGuard tunnel), so the restart
-                // uses the prior one.
-                if hub_switch_active {
-                    hub_switch::Stager::new(
-                        switch_store.clone(),
-                        hub_switch::HubTarget::system(&config.roles),
-                    )
-                    .broker_unreachable()
-                    .context("roll back the hub switch")?;
-                }
-                return Err(err);
-            }
-        },
-    };
+    let bus = boot(&config.roles, executor::firewall::restore, || {
+        start_bus(&config)
+    })?;
+    if hub_switch_active {
+        tokio::spawn(confirm_reach(
+            bus.clone(),
+            switch_store.clone(),
+            config.roles.clone(),
+        ));
+    }
     let hub_switch_watch = tokio::spawn(hub_switch::watch(
         switch_store,
         hub_switch::HubTarget::system(&config.roles),
@@ -486,8 +424,8 @@ async fn serve() -> anyhow::Result<()> {
     ));
     tracing::info!(
         node = %config.node,
-        nats = %config.nats_url,
-        subjects = %config.subject_prefix,
+        hub = %config.hub_url,
+        prefix = %config.subject_prefix,
         unit = %config.agent_unit,
         names = %config.roles.prefix,
         "orbit-agent started"
@@ -500,101 +438,82 @@ async fn serve() -> anyhow::Result<()> {
     })
     .await
     .context("settle an interrupted agent install")?;
-    // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
-    let js = async_nats::jetstream::new(client.clone());
-    let facts = observer::Facts::read(&config.node, started_at, &config.roles, seal.public());
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let facts = observer::Facts::read(started_at, &config.roles, seal.public());
     tokio::spawn(observer::run(
-        js.clone(),
-        orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
+        bus.clone(),
         facts.clone(),
+        Arc::clone(&changed),
     ));
-    let logs = {
-        let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
-        executor::logs::Hub::start(client.clone(), move |stream| {
-            subject::log_stream(&prefix, &node, stream)
-        })
-    };
     let enabled = !executor::role::websocket_removal_started(&config.roles)
         && std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
     let (websocket_enabled, enable) = tokio::sync::watch::channel(enabled);
     let (registry_ready, websocket_ready) = tokio::sync::watch::channel(false);
     let websocket_apps = tokio::spawn(observer::websocket_apps::run(
-        config.clone(),
-        std::sync::Arc::clone(&seal),
+        bus.clone(),
+        config.roles.clone(),
         enable,
         registry_ready,
     ));
     // Ended Schedule runs, as each Instance container reports them, for the Hub's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.
-    let runs_queued = std::sync::Arc::new(tokio::sync::Notify::new());
+    let runs_queued = Arc::new(tokio::sync::Notify::new());
     let reports_socket = schedule_reports::bind(&config.roles.prefix)
         .context("bind the Schedule run report socket")?;
     let reports = tokio::spawn(schedule_reports::serve(
         reports_socket,
         config.roles.clone(),
-        std::sync::Arc::clone(&runs_queued),
+        Arc::clone(&runs_queued),
     ));
     let host_reports = tokio::spawn(executor::schedules::host::watch_runs(
         config.roles.clone(),
-        std::sync::Arc::clone(&runs_queued),
+        Arc::clone(&runs_queued),
     ));
     tokio::spawn(schedule_reports::deliver(
-        client.clone(),
-        config.subject_prefix.clone(),
-        config.node.clone(),
+        bus.clone(),
         config.roles.clone(),
-        std::sync::Arc::clone(&runs_queued),
+        Arc::clone(&runs_queued),
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
-    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
-    let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
+    let lan_peers_trigger = Arc::new(tokio::sync::Notify::new());
     // The orders running now; the agent's own restart also waits for the background host changes
     // that hold it.
     let running = executor::bus::Running::default();
     // Each running Instance's Conn Server reconciliation outcome, which the observer reports.
-    let deferred_conn_servers =
-        std::sync::Arc::new(orbit_agent::conn_guest::DeferredConnServerSet::default());
+    let deferred_conn_servers = Arc::new(orbit_agent::conn_guest::DeferredConnServerSet::default());
     let lan_shutdown = tokio_util::sync::CancellationToken::new();
     let lan_peers = tokio::spawn(lan_peers::run(
         config.roles.clone(),
-        std::sync::Arc::clone(&lan_peers_trigger),
-        std::sync::Arc::clone(&changed),
+        Arc::clone(&lan_peers_trigger),
+        Arc::clone(&changed),
         lan_shutdown.clone(),
     ));
     tokio::spawn(observer::state::run(
-        js,
-        orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
+        bus.clone(),
         config.roles.clone(),
         config.node.clone(),
         session_key.clone(),
         changed.clone(),
         running.clone(),
-        std::sync::Arc::clone(&deferred_conn_servers),
-        observer::state::Broker::new(
-            &bootstrap_nats_url,
-            hub_switch::Store::in_state_dir(&config.roles.state),
-            client.clone(),
-        ),
+        Arc::clone(&deferred_conn_servers),
         facts,
-        connected.clone(),
     ));
     // The bulk lane: the offers a former run stored go on, and peers with a ticket may dial in. No order runs yet.
+    let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let lane = orbit_agent::lane::Lane::new(
-        &config.node,
-        client.clone(),
-        &config.subject_prefix,
-        orbit_agent::lane::HubKey::new(config.hub_public_key),
+        bus.clone(),
+        hub_key.clone(),
         std::path::Path::new(&config.roles.state),
     );
     {
-        let (lane, roles) = (std::sync::Arc::clone(&lane), config.roles.clone());
+        let (lane, roles) = (Arc::clone(&lane), config.roles.clone());
         tokio::task::spawn_blocking(move || executor::bulk::resume(&lane, &roles))
             .await
             .context("resume the bulk offers")?;
     }
     lane.keep_swept();
     if let Some(listener) = executor::bulk::bind(&config.roles) {
-        let lane = std::sync::Arc::clone(&lane);
+        let lane = Arc::clone(&lane);
         orbit_bulk::runtime().spawn(async move {
             if let Err(error) = lane.listen(listener).await {
                 tracing::error!(%error, "the bulk port closed");
@@ -613,24 +532,19 @@ async fn serve() -> anyhow::Result<()> {
         node: config.node.clone(),
         session_key,
         agent_unit: config.agent_unit,
-        nats_credentials: config.nats_credentials,
-        nats_url: config.nats_url.clone(),
+        node_key: config.node_key,
         journal_dir: journal_dir.clone(),
-        model_access: std::sync::Arc::default(),
+        model_access: Arc::default(),
         roles: config.roles,
-        nats: Some(executor::Nats {
-            client: client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        }),
+        bus: Some(bus.clone()),
         lane: Some(lane),
-        subject_prefix: config.subject_prefix.clone(),
         websocket_enabled,
         websocket_ready,
         schedule_runs_queued: runs_queued,
-        logs,
+        logs: Default::default(),
         running: running.clone(),
         hibernation: config.hibernation.clone(),
-        recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
+        recent_use: Arc::new(wake::idle::RecentUse::default()),
         deferred_conn_servers,
         lan_peers_trigger,
     };
@@ -641,49 +555,32 @@ async fn serve() -> anyhow::Result<()> {
         Ok(n) => tracing::info!(results = n, "pruned old journal results"),
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
-    let ctx = std::sync::Arc::new(ctx);
-    let conn_relay = std::sync::Arc::new(orbit_agent::conn_relay::Relay::new(
+    let ctx = Arc::new(ctx);
+    let conn_relay = Arc::new(orbit_agent::conn_relay::Relay::new(
         observer::conn::Guests(ctx.roles.clone()),
         executor::roles::instances::WORKSPACE,
     )?);
-    let conn_events = {
-        let relay = conn_relay.clone();
-        let client = client.clone();
-        let prefix = config.subject_prefix.clone();
-        let node = config.node.clone();
-        let connection = connected.clone();
-        tokio::spawn(async move { relay.follow(client, &prefix, &node, connection).await })
-    };
+    let conn_events = tokio::spawn(Arc::clone(&conn_relay).follow(bus.clone()));
     let egress_policy = tokio::spawn(egress_policy::follow(
-        client.clone(),
-        config.subject_prefix.clone(),
-        config.node.clone(),
-        connected.clone(),
+        bus.clone(),
         egress_policy::directory(&executor::roles::egress::user(&ctx.roles)),
     ));
-    let model_forwarding = tokio::spawn(ai_forwarder::run(
-        client.clone(),
-        std::sync::Arc::clone(&ctx),
-        connected,
-        std::sync::Arc::clone(&seal),
-    ));
-    let calls = {
-        let (client, prefix, node, seal, ctx, running, journal) = (
-            client.clone(),
-            config.subject_prefix.clone(),
-            config.node.clone(),
-            std::sync::Arc::clone(&seal),
-            std::sync::Arc::clone(&ctx),
-            running.clone(),
-            journal.clone(),
-        );
-        tokio::spawn(async move {
-            let handler =
-                std::sync::Arc::new(executor::calls::Calls(ctx, running, journal, conn_relay));
-            orbit_proto::rpc::serve(client, &prefix, &node, seal, handler).await?;
-            Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
-        })
-    };
+    let model_forwarding = tokio::spawn(ai_forwarder::run(bus.clone(), Arc::clone(&ctx)));
+    let orders = executor::bus::NodeOrders::new(
+        config.node.clone(),
+        hub_key,
+        journal,
+        executor::bus::LinuxOrders::new(Arc::clone(&ctx), changed),
+    );
+    let _calls = bus.serve_rpc(Arc::new(executor::calls::Calls(
+        Arc::clone(&ctx),
+        Arc::clone(&orders),
+        conn_relay,
+    )));
+    let _logs = bus.serve_logs(orbit_bus_proto::fleet::LOG, {
+        let ctx = Arc::clone(&ctx);
+        move |request, log| executor::logs::follow(Arc::clone(&ctx), request, log)
+    });
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
     // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
     let host_conn_server_registration = {
@@ -708,48 +605,34 @@ async fn serve() -> anyhow::Result<()> {
     let (deferred_shutdown_tx, deferred_shutdown_rx) = tokio::sync::watch::channel(false);
     let deferred_conn_server_sweep =
         tokio::spawn(executor::instance::conn::run_deferred_conn_server_sweep(
-            std::sync::Arc::clone(&ctx),
+            Arc::clone(&ctx),
             deferred_shutdown_rx,
         ));
     // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
-    let wake = tokio::spawn(wake::run(
-        std::sync::Arc::clone(&ctx),
-        config.hibernation.clone(),
-    ));
+    let wake = tokio::spawn(wake::run(Arc::clone(&ctx), config.hibernation.clone()));
     let github_socket =
         github_credentials::bind(&ctx.roles.prefix).context("bind the GitHub credential socket")?;
     let github = tokio::spawn(github_credentials::run(
         github_socket,
-        std::sync::Arc::clone(&ctx),
-        std::sync::Arc::clone(&seal),
+        Arc::clone(&ctx),
+        Arc::clone(&seal),
     ));
     let shutdown_roles = ctx.roles.clone();
-    let executor = tokio::spawn(executor::bus::run(
-        executor::bus::Bus {
-            client: client.clone(),
-            prefix: config.subject_prefix.clone(),
-            node: config.node.clone(),
-            journal,
-            changed,
-            running,
-            seal,
-        },
-        ctx,
-    ));
+    // Last: whatever an order needs of the agent runs by now.
+    let _orders = orders.serve(&bus);
 
     let result = tokio::select! {
-        res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
-        res = conn_events => res.map_err(anyhow::Error::from).and_then(|res| res),
-        res = egress_policy => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = conn_events => Err(ended("the Conn relay", res)),
+        res = egress_policy => Err(ended("the internet policy", res)),
         res = model_forwarding => res.map_err(anyhow::Error::from).and_then(|res| res),
-        res = calls => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = github => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = host_reports => res.map_err(anyhow::Error::from).and_then(|res| res),
-        res = hub_switch_watch => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = hub_switch_watch => Err(ended("the hub switch watch", res)),
         _ = &mut shutdown => Ok(()),
     };
+    bus.close().await;
     let _ = deferred_shutdown_tx.send(true);
     deferred_conn_server_sweep.abort();
     let _ = deferred_conn_server_sweep.await;
@@ -780,103 +663,14 @@ pub(crate) fn standard_test_umask() {
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::{fs, future::ready, io};
 
-    use async_nats::{ConnectError, ConnectErrorKind};
     use orbit_proto::firewall::PolicyMode;
-    use tokio::time::Instant;
+    use orbit_proto::node_key::NodeKey;
 
     use super::*;
     use crate::executor::firewall::tests::TestKernel;
-
-    #[tokio::test(start_paused = true)]
-    async fn initial_nats_retries_transient_errors_until_connected() {
-        let mut results = [
-            Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
-            Err(io::Error::from(io::ErrorKind::TimedOut).into()),
-            Err(ConnectErrorKind::TimedOut.into()),
-            Ok(()),
-        ]
-        .into_iter();
-        let start = Instant::now();
-        initial_nats_connect(
-            || ready(results.next().unwrap()),
-            Duration::from_millis(20),
-            Duration::from_millis(1),
-        )
-        .await
-        .unwrap();
-        assert_eq!(start.elapsed(), Duration::from_millis(7));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn initial_nats_rejects_permanent_errors_immediately() {
-        for error in [
-            ConnectError::from(io::Error::other("TLS handshake failed")),
-            ConnectErrorKind::Authentication.into(),
-            ConnectErrorKind::AuthorizationViolation.into(),
-        ] {
-            let kind = error.kind();
-            let mut once = Some(error);
-            let err = initial_nats_connect(
-                || ready(Err::<(), _>(once.take().unwrap())),
-                Duration::from_millis(20),
-                Duration::from_millis(1),
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(err.kind(), kind);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn initial_nats_returns_last_error_at_deadline() {
-        let start = Instant::now();
-        let mut attempts = 0;
-        let err = initial_nats_connect(
-            || {
-                attempts += 1;
-                let err = io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("attempt {attempts}"),
-                );
-                ready(Err::<(), _>(err.into()))
-            },
-            Duration::from_millis(5),
-            Duration::from_millis(1),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(attempts, 3);
-        assert!(err.to_string().contains("attempt 3"));
-        assert_eq!(start.elapsed(), Duration::from_millis(5));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn initial_nats_deadline_bounds_a_stalled_attempt() {
-        let start = Instant::now();
-        let budget = Duration::from_millis(5);
-        let err =
-            initial_nats_connect::<(), _>(std::future::pending, budget, Duration::from_millis(1))
-                .await
-                .unwrap_err();
-        assert_eq!(err.kind(), ConnectErrorKind::TimedOut);
-        assert_eq!(start.elapsed(), budget);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn initial_nats_can_be_cancelled_during_backoff() {
-        let mut attempts = 0;
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(1)) => (),
-            _ = initial_nats_connect(|| {
-                attempts += 1;
-                ready(Err::<(), _>(ConnectErrorKind::TimedOut.into()))
-            }, Duration::from_millis(20), Duration::from_millis(5)) => panic!("unexpected completion"),
-        }
-        assert_eq!(attempts, 1);
-    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -901,26 +695,45 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_failed_firewall_restore_prevents_nats_connection() {
+    #[test]
+    fn a_failed_firewall_restore_prevents_the_connection() {
         let roles = executor::roles::tests::settings("orbit");
-        let err = boot_connect(
+        let err = boot(
             &roles,
             |_| Err("firewall.apply_failed".into()),
-            || async { panic!("NATS must wait for the firewall table") },
+            || -> anyhow::Result<()> { panic!("the bus must wait for the firewall table") },
         )
-        .await
         .unwrap_err();
         assert_eq!(err.to_string(), "restore host firewall");
     }
 
+    #[test]
+    fn the_hubs_address_is_required_and_checked() {
+        let env = |url: Option<&'static str>| {
+            move |name: &str| match name {
+                "ORBIT_HUB_URL" => url.map(str::to_owned),
+                "ORBIT_NATS_CREDENTIALS" => Some("/etc/orbit/nats.nkey".into()),
+                "ORBIT_NODE" => Some("n1".into()),
+                _ => None,
+            }
+        };
+        let missing = Config::from_env_with(env(None)).err().unwrap().to_string();
+        assert!(
+            missing.starts_with("ORBIT_HUB_URL is required"),
+            "{missing}"
+        );
+        let config = |url| Config::from_env_with(env(Some(url))).unwrap();
+        assert!(config("http://10.6.0.1:8080").validate().is_ok());
+        assert!(config("quic://10.6.0.1:4470").validate().is_err());
+    }
+
     #[tokio::test]
-    async fn firewall_restore_runs_before_nats_and_enforces_deny_when_nats_connect_fails() {
+    async fn firewall_restore_runs_first_and_enforces_deny_while_the_bus_is_unreachable() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let nkey_path = dir.path().join("nats.nkey");
-        let seed = nkeys::KeyPair::new_user().seed().unwrap();
-        fs::write(&nkey_path, format!("{seed}\n")).unwrap();
+        let seed = NodeKey::generate().unwrap().seed();
+        fs::write(&nkey_path, format!("{}\n", *seed)).unwrap();
         fs::set_permissions(&nkey_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -930,14 +743,13 @@ mod tests {
         let config = Config {
             hibernation: wake::idle::Settings::default(),
             hub_public_key: None,
-            nats_url: format!("nats://127.0.0.1:{closed_port}"),
-            nats_credentials: nkey_path,
+            hub_url: format!("http://127.0.0.1:{closed_port}"),
+            node_key: nkey_path,
             node: "n1".into(),
             subject_prefix: DEFAULT_SUBJECT_PREFIX.into(),
             agent_unit: DEFAULT_AGENT_UNIT.into(),
             roles: executor::roles::Settings {
                 firewall_ports: None,
-                agent_nats_port: std::num::NonZeroU16::new(closed_port).unwrap(),
                 http_port: 80,
                 https_port: 443,
                 websocket_port: 8790,
@@ -960,7 +772,6 @@ mod tests {
                 conn_server: None,
                 conn_server_url: executor::roles::EphemeralUrl::none(),
                 provider_clis: None,
-                broker: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
                 wireguard_interface: None,
@@ -975,18 +786,17 @@ mod tests {
         kernel.save_deny(&config.roles);
         kernel.reboot();
 
-        let (connection, _connected) = tokio::sync::watch::channel((0, false));
-        let result = boot_connect(
+        let bus = boot(
             &config.roles,
             |roles| kernel.restore(roles, || Err(std::io::Error::other("ufw status failed"))),
             || {
                 kernel.assert_deny();
-                connect_nats(&config, connection, Duration::from_millis(20))
+                start_bus(&config)
             },
         )
-        .await;
-
-        assert!(result.is_err(), "NATS connect should fail on closed port");
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!*bus.connected().borrow());
         kernel.assert_deny();
     }
 }

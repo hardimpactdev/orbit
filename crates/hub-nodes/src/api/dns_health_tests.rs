@@ -1,4 +1,4 @@
-//! The DNS health regression matrix over `node:show` and `doctor`: private DNS, public DNS, the broker and the active
+//! The DNS health regression matrix over `node:show` and `doctor`: private DNS, public DNS and the active
 //! private route read apart, and none of them is claimed healthy or verified without fresh evidence.
 
 use axum::http::{Method, StatusCode};
@@ -40,12 +40,11 @@ fn public(outcome: &str, at: DateTime<Utc>) -> Value {
     })
 }
 
-fn report(broker: &str, dns_resolution: Value, at: DateTime<Utc>) -> NodeState {
+fn report(dns_resolution: Value, at: DateTime<Utc>) -> NodeState {
     serde_json::from_value(json!({
         "node": NODE, "observed_at": at, "roles": {}, "tools": {}, "settings": "",
         "role_settings": orbit_proto::RoleSettings::default().digest(),
         "reboot_required": false,
-        "broker": {"state": broker, "target": "nats://10.44.0.1:4222", "observed_at": stamp(at)},
         "dns_resolution": dns_resolution,
     }))
     .unwrap()
@@ -76,7 +75,7 @@ async fn read(state: &TestState) -> Value {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doctor}");
-    for field in ["broker", "dns_resolution", "private_route"] {
+    for field in ["dns_resolution", "private_route"] {
         assert_eq!(show["data"][field], doctor["data"][field], "{field}");
     }
     // Network and DNS observations never become drift: an online node stays healthy whatever they read.
@@ -88,7 +87,7 @@ async fn read(state: &TestState) -> Value {
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| !["dns_resolution", "private_route", "broker"]
+            .all(|item| !["dns_resolution", "private_route"]
                 .contains(&item["family"].as_str().unwrap_or_default())),
         "{doctor}"
     );
@@ -100,14 +99,13 @@ fn read_of(signal: &Value) -> (&str, &Value) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn dns_health_broker_connected_private_dns_failed(app: Application) {
+async fn dns_health_private_dns_failed(app: Application) {
     let state = online(&app).await;
     let now = Utc::now();
     let dns = json!({"private": private("timeout", None, now), "public": public("resolved", now)});
-    state.node_states.record(report("connected", dns, now), now);
+    state.node_states.record(report(dns, now), now);
     let node = read(&state).await;
 
-    assert_eq!(read_of(&node["broker"]), ("ok", &Value::Null));
     let private = &node["dns_resolution"]["private"];
     assert_eq!(read_of(private), ("failing", &json!("resolution_failed")));
     assert_eq!(private["outcome"], "timeout");
@@ -126,7 +124,7 @@ async fn dns_health_broker_connected_private_dns_failed(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn dns_health_broker_connected_public_dns_failed_independently(app: Application) {
+async fn dns_health_public_dns_failed_independently(app: Application) {
     let state = online(&app).await;
     let now = Utc::now();
     let serving = SERVING_IP.to_string();
@@ -135,9 +133,8 @@ async fn dns_health_broker_connected_public_dns_failed_independently(app: Applic
             "private": private("resolved", Some(&[serving.as_str()]), now),
             "public": public(outcome, now),
         });
-        state.node_states.record(report("connected", dns, now), now);
+        state.node_states.record(report(dns, now), now);
         let node = read(&state).await;
-        assert_eq!(read_of(&node["broker"]), ("ok", &Value::Null));
         let public = &node["dns_resolution"]["public"];
         assert_eq!(
             read_of(public),
@@ -157,35 +154,6 @@ async fn dns_health_broker_connected_public_dns_failed_independently(app: Applic
         assert_eq!(route["verified"], true);
         assert_eq!(route["observed"], json!([serving]));
         assert_eq!(route["resolver"], "10.44.0.2:53");
-    }
-}
-
-#[laravel::test(app = crate::app::testing)]
-async fn dns_health_broker_disconnected_preserves_healthy_dns(app: Application) {
-    let state = online(&app).await;
-    let now = Utc::now();
-    let serving = SERVING_IP.to_string();
-    let dns = json!({
-        "private": private("resolved", Some(&[serving.as_str()]), now),
-        "public": public("resolved", now),
-    });
-    for broker in ["disconnected", "pending"] {
-        state
-            .node_states
-            .record(report(broker, dns.clone(), now), now);
-        let node = read(&state).await;
-        assert_eq!(read_of(&node["broker"]).0, "failing", "{broker}");
-        assert_eq!(node["broker"]["state"], broker);
-        // A broker outage is not a DNS outage: both probes and the route stay healthy.
-        for side in ["private", "public"] {
-            assert_eq!(
-                read_of(&node["dns_resolution"][side]),
-                ("ok", &Value::Null),
-                "{broker} {side}"
-            );
-        }
-        assert_eq!(read_of(&node["private_route"]), ("ok", &Value::Null));
-        assert_eq!(node["private_route"]["verified"], true);
     }
 }
 
@@ -216,16 +184,14 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
 
     // Probes sampled long before their report are stale.
     let old = now - TimeDelta::seconds(75);
-    state
-        .node_states
-        .record(report("connected", healthy(old), now), now);
+    state.node_states.record(report(healthy(old), now), now);
     assert_unknown(&read(&state).await, "stale_observation");
 
     // A report older than 75 s still counts as current while the node is online.
     let since = now - TimeDelta::hours(1);
     state
         .node_states
-        .record(report("connected", healthy(since), since), since);
+        .record(report(healthy(since), since), since);
     let quiet = read(&state).await;
     assert_eq!(
         read_of(&quiet["dns_resolution"]["private"]),
@@ -243,7 +209,7 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
     assert_unknown(&read(&state).await, "no_report");
 
     // A report without probes, from an older Orbit Agent, is not reported.
-    let mut legacy = report("connected", Value::Null, now);
+    let mut legacy = report(Value::Null, now);
     legacy.dns_resolution = None;
     state.node_states.record(legacy, now);
     assert_unknown(&read(&state).await, "not_reported");
@@ -253,7 +219,7 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
         "private": {"name": "hub.orbit", "observed_at": stamp(now)},
         "public": {"name": "example.com", "observed_at": stamp(now)},
     });
-    state.node_states.record(report("connected", dns, now), now);
+    state.node_states.record(report(dns, now), now);
     let node = read(&state).await;
     for side in ["private", "public"] {
         assert_eq!(
@@ -264,9 +230,7 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
     assert_eq!(node["private_route"]["verified"], false);
 
     // A fresh report behind an expired presence heartbeat is unknown too.
-    state
-        .node_states
-        .record(report("connected", healthy(now), now), now);
+    state.node_states.record(report(healthy(now), now), now);
     state.presence.forget(NODE);
     assert_unknown(&read(&state).await, "offline");
 }
@@ -279,7 +243,6 @@ async fn dns_health_private_route_transition_mismatch_is_not_verified(app: Appli
     let previous = "10.44.0.9";
     let with = |addresses: &[&str]| {
         report(
-            "connected",
             json!({
                 "private": private("resolved", Some(addresses), now),
                 "public": public("resolved", now),

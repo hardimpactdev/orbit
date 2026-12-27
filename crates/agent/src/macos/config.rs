@@ -1,10 +1,11 @@
 //! Persistent macOS agent configuration stored in `<state>/config.json` and private
-//! NATS nkey seed stored in `<state>/nats.nkey` (mode `0600`).
+//! key of the node stored in `<state>/nats.nkey` (mode `0600`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use orbit_proto::managed;
+use orbit_proto::node_key::NodeKey;
 use serde::{Deserialize, Serialize};
 
 /// Explicit opt-in configuration for native macOS CI Scale Set execution (`nick` only, default off).
@@ -31,8 +32,9 @@ pub struct NativeScalesetConfig {
 pub struct SavedConfig {
     #[serde(default)]
     pub node: Option<String>,
+    /// The Hub's private HTTP address, such as `http://10.6.0.1:8080`.
     #[serde(default)]
-    pub nats_url: Option<String>,
+    pub hub_url: Option<String>,
     #[serde(default)]
     pub subject_prefix: Option<String>,
     #[serde(default)]
@@ -50,7 +52,7 @@ impl Default for SavedConfig {
     fn default() -> Self {
         Self {
             node: None,
-            nats_url: None,
+            hub_url: None,
             subject_prefix: None,
             primary_user: None,
             hub_public_key: None,
@@ -68,7 +70,7 @@ pub fn config_path(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("config.json")
 }
 
-pub fn nats_key_path(state_dir: &str) -> PathBuf {
+pub fn node_key_path(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("nats.nkey")
 }
 
@@ -103,6 +105,29 @@ pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {
     serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))
 }
 
+/// Where the Hub is: the address this Mac stored, else the one in the daemon's environment, which is stored then. launchd
+/// keeps the environment of the day the daemon was installed, so it never replaces what was learned later.
+pub fn hub_url(
+    state_dir: &str,
+    saved: &SavedConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if saved.hub_url.is_some() {
+        return saved.hub_url.clone();
+    }
+    let url = env("ORBIT_HUB_URL").filter(|url| !url.is_empty())?;
+    if saved.node.is_some() {
+        let cfg = SavedConfig {
+            hub_url: Some(url.clone()),
+            ..saved.clone()
+        };
+        if let Err(err) = save(state_dir, &cfg) {
+            tracing::warn!(%err, "could not store the Hub's address");
+        }
+    }
+    Some(url)
+}
+
 pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
     let p = config_path(state_dir);
     let body = serde_json::to_vec_pretty(cfg).map_err(|e| format!("encode config: {e}"))?;
@@ -117,16 +142,13 @@ pub fn save_hub_key(state_dir: &str, key: &str) -> Result<(), String> {
     save(state_dir, &cfg)
 }
 
-/// Writes the node's NATS nkey seed privately (mode `0600`), validating it first. The old seed stays in place until
-/// the new one replaces it whole.
-pub fn write_nats_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
-    let trimmed = seed.trim();
-    match nkeys::KeyPair::from_seed(trimmed) {
-        Ok(k) if k.key_pair_type() == nkeys::KeyPairType::User => {}
-        _ => return Err("invalid NATS user nkey seed".into()),
-    }
-    let p = nats_key_path(state_dir);
-    orbit_atomic_file::publish_file(&p, format!("{trimmed}\n").as_bytes(), 0o600)
+/// Writes the node's own key privately (mode `0600`), validating it first. The old key stays in place until the new one
+/// replaces it whole.
+pub fn write_node_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
+    let key = NodeKey::from_seed(seed.trim()).ok_or("invalid node key")?;
+    let text = zeroize::Zeroizing::new(format!("{}\n", *key.seed()));
+    let p = node_key_path(state_dir);
+    orbit_atomic_file::publish_file(&p, text.as_bytes(), 0o600)
         .map_err(|e| format!("replace {}: {e}", p.display()))?;
     Ok(p)
 }
@@ -159,15 +181,33 @@ mod tests {
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(config_path(state_dir)), 0o600);
 
-        let first = nkeys::KeyPair::new_user().seed().unwrap();
-        let second = nkeys::KeyPair::new_user().seed().unwrap();
-        write_nats_seed(state_dir, &first).unwrap();
+        let new_seed = || NodeKey::generate().unwrap().seed();
+        let (first, second) = (new_seed(), new_seed());
+        write_node_seed(state_dir, &first).unwrap();
         // A rejected seed keeps the node's identity.
-        assert!(write_nats_seed(state_dir, "not a seed").is_err());
-        let path = write_nats_seed(state_dir, &second).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{second}\n"));
+        assert!(write_node_seed(state_dir, "not a seed").is_err());
+        let path = write_node_seed(state_dir, &second).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}\n", *second));
         assert_eq!(mode(path), 0o600);
         assert_eq!(fs::read_dir(state_dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn the_stored_hub_address_wins_over_a_stale_launchd_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let stale = |name: &str| (name == "ORBIT_HUB_URL").then(|| "http://10.6.0.9:8080".into());
+        let mut cfg = SavedConfig {
+            node: Some("mac".into()),
+            ..SavedConfig::default()
+        };
+        // A Mac that knows none takes and keeps the environment's.
+        let first = hub_url(state_dir, &cfg, stale);
+        assert_eq!(first.as_deref(), Some("http://10.6.0.9:8080"));
+        assert_eq!(load(state_dir).unwrap().hub_url, first);
+        cfg.hub_url = Some("http://10.6.0.1:8080".into());
+        assert_eq!(hub_url(state_dir, &cfg, stale), cfg.hub_url);
+        assert_eq!(hub_url(state_dir, &SavedConfig::default(), |_| None), None);
     }
 
     #[test]

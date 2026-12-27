@@ -925,15 +925,11 @@ fn with(body: &Value, fields: Value) -> Value {
 /// The annotation change log's head and the `annotation.invalidated` events queued since the last call.
 async fn changes(state: &crate::api::tests::TestState) -> (i64, usize) {
     let head = db::annotations::change_log().await.unwrap().head;
-    let mut events = 0;
-    crate::realtime::drain(state, |subject, _| {
-        if subject == "orbit.events.annotation.invalidated" {
-            events += 1;
-        }
-        std::future::ready(true)
-    })
-    .await;
-    (head, events)
+    let events = crate::realtime::drain(state);
+    let invalidated = events
+        .iter()
+        .filter(|event| event["type"] == "annotation.invalidated");
+    (head, invalidated.count())
 }
 
 /// Completion finishes a claim with its trimmed summary and replays a `done` annotation unchanged; only the named

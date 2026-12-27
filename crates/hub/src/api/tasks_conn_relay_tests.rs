@@ -14,18 +14,22 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use futures::StreamExt as _;
 use orbit_agent::conn_relay::{Access, Instances, Relay, Session};
 use orbit_proto::{
-    conn::{self, Event, Observation, ReceiptFile},
+    ask,
+    conn::{Chat, Event, Observation, ReceiptFile},
+    node_key::{CERTIFY_PATH, Certify, NodeKey},
     rpc::{self, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget},
 };
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::{T, call, create, ready, usage_sample};
-use crate::{bus::Bus, db};
+use crate::{
+    api::tests::{Events, report_chat},
+    db,
+};
 
 const NODE: &str = "tasks-dev";
 const THREAD: &str = "mcp:launch:task";
@@ -282,27 +286,46 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
     instance.id
 }
 
+/// One chat's whole report: `events` are open, or the answered ones when none is.
+fn chat(instance: i64, id: &str, open: Vec<Event>) -> Chat {
+    let part = |n: usize, event| Observation {
+        instance_id: instance.try_into().unwrap(),
+        event_id: format!("{id}-{n}"),
+        thread_id: THREAD.into(),
+        project_id: "p".into(),
+        delegated: false,
+        occurred_at: chrono::Utc::now(),
+        initial: false,
+        event,
+    };
+    let requests = open
+        .iter()
+        .filter_map(|event| match event {
+            Event::Input { request_id, .. } | Event::Approval { request_id, .. } => {
+                Some(request_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    Chat {
+        ended: Vec::new(),
+        now: part(open.len(), Event::Open { requests }),
+        open: open
+            .into_iter()
+            .enumerate()
+            .map(|(n, event)| part(n, event))
+            .collect(),
+    }
+}
+
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task_is_locked() {
-    let live = crate::nats_auth::tests::Live::start(&[]).await;
-    let nats = live.hub.clone();
-    let app = crate::app::testing_mcp_with(move |state| {
-        state.nats = nats.clone();
-        state.bus = Arc::new(Bus::new(nats.clone(), &state.subject_prefix));
-    });
+async fn tasks_conn_observations_and_reads_progress_while_another_task_is_locked() {
+    let app = crate::app::testing_mcp();
     tokio::time::timeout(Duration::from_secs(10), app.scope(async || {
         let (s, project) = ready(&app).await;
-        s.bus.setup().await.unwrap();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], chrono::Utc::now()).await.unwrap();
-        let state = app.resolve::<crate::AppState>().await;
-        let _replay = crate::realtime::replay::start(&state).await.unwrap();
-        let publisher = laravel::task::spawn(crate::realtime::run((*state).clone()));
-        let observer = laravel::task::spawn(async move {
-            crate::conn_relay::observations(&state).await.unwrap();
-        });
-        let mut events = s.nats.subscribe(format!("{}.events.task.updated", s.subject_prefix)).await.unwrap();
-        s.nats.flush().await.unwrap();
+        crate::conn_relay::answer_chats(&s);
+        let mut events = Events::from_now(&s);
 
         let mut instances = Vec::new();
         for name in ["busy", "free"] {
@@ -332,26 +355,13 @@ async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task
         let host = app.resolve::<dyn orbit_extension::Host>().await;
         let lock = host.try_lock("tasks", &busy.to_string()).unwrap();
 
-        let stream = async_nats::jetstream::new(s.nats.clone());
-        for (instance, event_id, event) in [
-            (first, "busy-input", Event::Input { request_id: "question".into(), run_id: Some(RUN.into()) }),
-            (first, "busy-clear", Event::Cleared { request_id: "question".into() }),
-            (second, "free-input", Event::Input { request_id: "question".into(), run_id: Some(RUN.into()) }),
-        ] {
-            let observation = Observation {
-                instance_id: instance.try_into().unwrap(), event_id: event_id.into(),
-                thread_id: THREAD.into(), project_id: "p".into(), delegated: false,
-                occurred_at: chrono::Utc::now(), initial: false, event,
-            };
-            stream.publish(conn::observation_subject(&s.subject_prefix, NODE), serde_json::to_vec(&observation).unwrap().into())
-                .await.unwrap().await.unwrap();
-        }
-        loop {
-            let event: Value = serde_json::from_slice(&events.next().await.unwrap().payload).unwrap();
-            if event["id"] == free && event["data"]["attention"]["reason"] == "agent_question" {
-                break;
-            }
-        }
+        let question = || Event::Input { request_id: "question".into(), run_id: Some(RUN.into()) };
+        // The busy task's report waits for its lock. The other task's does not.
+        let asked_busy = chat(first, "busy-input", vec![question()]);
+        let progress = async {
+        report_chat(&s, NODE, &chat(second, "free-input", vec![question()])).await.unwrap();
+        events.next(|event| event["type"] == "task.updated" && event["id"] == free
+            && event["data"]["attention"]["reason"] == "agent_question").await;
         let (status, task) = call(&s, Method::GET, &format!("{T}/{busy}"), None).await;
         assert_eq!(status, StatusCode::OK, "{task}");
         assert_eq!(task["data"]["needs_attention"], false);
@@ -359,43 +369,64 @@ async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task
         assert_eq!(status, StatusCode::OK, "{agents}");
         assert_eq!(agents["data"][0]["state"], "working");
         drop(lock);
-
-        for reason in [Some("agent_question"), None] {
-            loop {
-                let event: Value = serde_json::from_slice(&events.next().await.unwrap().payload).unwrap();
-                if event["id"] == busy {
-                    assert_eq!(event["data"]["attention"]["reason"].as_str(), reason, "{event}");
-                    break;
-                }
-            }
-        }
-        observer.abort();
-        publisher.abort();
+        };
+        let (taken, ()) = tokio::join!(report_chat(&s, NODE, &asked_busy), progress);
+        taken.unwrap();
+        let of_busy = |event: &Value| event["type"] == "task.updated" && event["id"] == busy;
+        let asked = events.next(of_busy).await;
+        assert_eq!(asked["data"]["attention"]["reason"], "agent_question", "{asked}");
+        report_chat(&s, NODE, &chat(first, "busy-clear", Vec::new())).await.unwrap();
+        let cleared = events.next(of_busy).await;
+        assert!(cleared["data"]["attention"]["reason"].is_null(), "{cleared}");
     })).await.expect("unlocked tasks and read endpoints must make progress under contention");
 }
 
+/// The Hub's HTTP address for the agent: it certifies the node, and says that the bus is at `endpoint`.
+async fn certifier(state: &crate::AppState, endpoint: String) -> String {
+    let context = laravel::context::Context::current().unwrap();
+    let state = state.clone();
+    let certify = move |Json(request): Json<Certify>| {
+        let (context, state, endpoint) = (context.clone(), state.clone(), endpoint.clone());
+        async move {
+            let work = async move {
+                let peer = "10.44.0.42".parse().unwrap();
+                let mut certified =
+                    orbit_hub_core::bus_link::certify(&state, &request, peer, chrono::Utc::now())
+                        .await
+                        .unwrap();
+                certified.endpoints = vec![endpoint];
+                Json(json!({"data": certified}))
+            };
+            context.scope(work).await
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(CERTIFY_PATH, post(certify));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// The real relay of the Orbit Agent on a real bus. It gets its certificate from the Hub over HTTP, as on a node.
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconnects() {
-    let node_key = nkeys::KeyPair::new_user();
-    let live = crate::nats_auth::tests::Live::start(&[(NODE, &node_key)]).await;
-    let nats = live.hub.clone();
-    let app = crate::app::testing_mcp_with(move |state| {
-        state.nats = nats.clone();
-        state.subject_prefix = "alt".into();
-        state.bus = Arc::new(Bus::new(nats.clone(), &state.subject_prefix));
-    });
+async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconnects() {
+    let app = crate::app::testing_mcp();
     tokio::time::timeout(Duration::from_secs(30), app.scope(async || {
         let (state, project) = ready(&app).await;
-        state.bus.setup().await.unwrap();
 
-        let seal = Arc::new(orbit_proto::seal::SealKey::generate());
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now).await.unwrap();
-        db::record_seal_key(NODE, &seal.public()).await.unwrap();
+        db::record_seal_key(NODE, "seal").await.unwrap();
         let first = task_instance(&state, project, "first").await;
-        let requests = crate::conn_relay::start(&state).await.unwrap();
-        let inventory = laravel::task::spawn(crate::conn_relay::serve(requests));
+        let live = crate::live_bus::LiveBus::start(&state).await;
+        crate::conn_relay::answer_inventory(&state);
+        let (told, mut chats) = mpsc::unbounded_channel();
+        state.asks.on(ask::CHAT, move |node, payload| {
+            assert_eq!(node, NODE);
+            let chat: Chat = serde_json::from_slice(&payload).unwrap();
+            told.send(chat).unwrap();
+            async { Ok::<_, orbit_hub_core::asks::Failure>(()) }
+        });
 
         let (opened, mut streams) = mpsc::unbounded_channel();
         let (prompts, mut received) = mpsc::unbounded_channel();
@@ -410,31 +441,28 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         let relay = Arc::new(Relay::new(MockGuest(format!("http://{}", listener.local_addr().unwrap())), "/srv/workspace").unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-        let (connection, mut connected) = watch::channel((0, false));
-        let client = async_nats::ConnectOptions::with_nkey(node_key.seed().unwrap())
-            .custom_inbox_prefix(orbit_proto::subject::inbox(NODE))
-            .event_callback(move |event| {
-                let connection = connection.clone();
-                async move { orbit_ai_forwarder::track_connection(&connection, &event); }
-            })
-            .connect(&live.url).await.unwrap();
-        let rpc = {
-            let client = client.clone();
-            let relay = relay.clone();
-            tokio::spawn(async move { rpc::serve(client, "alt", NODE, seal, Arc::new(Calls(relay))).await.unwrap() })
+        let key = Arc::new(NodeKey::generate().unwrap());
+        db::set_node_key(NODE, &key.public()).await.unwrap();
+        orbit_hub_core::bus_link::sync(&state).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let agent = orbit_agent::bus::Bus::start(orbit_agent::bus::Settings {
+            hub_url: certifier(&live.serving(&state), live.endpoint().to_string()).await,
+            node: NODE.into(),
+            key,
+            file: orbit_agent::bus::state_file(folder.path()),
+            fleet_root: None,
+        }).unwrap();
+        let _calls = agent.serve_rpc(Arc::new(Calls(relay.clone())));
+        let subscriptions = tokio::spawn(relay.follow(agent.clone()));
+        // The newest report of the chat replaces the ones before, so only what it comes to is certain to be told.
+        let mut comes_to = async |wanted: &dyn Fn(&Chat) -> bool| loop {
+            let chat = chats.recv().await.unwrap();
+            assert!(chat.is_valid(), "{chat:?}");
+            assert_eq!((chat.now.instance_id, chat.now.thread_id.as_str()), (first as u64, THREAD));
+            if wanted(&chat) {
+                return chat;
+            }
         };
-        let subscriptions = tokio::spawn(relay.follow(client.clone(), "alt", NODE, connected.clone()));
-        let mut consumer = async_nats::jetstream::new(state.nats.clone())
-            .get_stream(orbit_proto::stream::conn_observations("alt")).await.unwrap()
-            .create_consumer(async_nats::jetstream::consumer::pull::Config::default()).await.unwrap()
-            .messages().await.unwrap();
-        macro_rules! observation {
-            () => {{
-                let message = consumer.next().await.unwrap().unwrap();
-                assert_eq!(message.subject.as_str(), conn::observation_subject("alt", NODE));
-                serde_json::from_slice::<Observation>(&message.payload).unwrap()
-            }};
-        }
 
         let (instance, first_stream) = streams.recv().await.unwrap();
         assert_eq!(instance, first as u64);
@@ -494,10 +522,13 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
             json!({"runId":"run:previous:2","errorClass":"provider","errorCode":"test"}));
         frame(&first_stream, "approval-1", "waiting_for_input", false,
             json!({"kind":"approval","requestId":"a1","runId":RUN}));
-        assert!(matches!(observation!().event, Event::Input { request_id, .. } if request_id == "q1"));
-        assert!(matches!(observation!().event, Event::Cleared { request_id } if request_id == "q1"));
-        assert!(matches!(observation!().event, Event::TurnFailed { error_code: Some(code), .. } if code == "test"));
-        assert!(matches!(observation!().event, Event::Approval { request_id, .. } if request_id == "a1"));
+        let asked = comes_to(&|chat| chat.open.iter().any(|part| {
+            matches!(&part.event, Event::Approval { request_id, .. } if request_id == "a1")
+        })).await;
+        assert_eq!(asked.open.len(), 1, "the question was answered: {asked:?}");
+        assert!(asked.ended.iter().any(|part| {
+            matches!(&part.event, Event::TurnFailed { error_code: Some(code), .. } if code == "test")
+        }), "{asked:?}");
         drop(first_stream);
 
         let (instance, next_stream) = streams.recv().await.unwrap();
@@ -505,37 +536,31 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         frame(&next_stream, "failed-1", "turn_failed", true, json!({"runId":"run:previous:2"}));
         frame(&next_stream, "finished-1", "turn_finished", true, json!({"runId":RUN}));
         frame(&next_stream, "sync-2", "synchronized", false, json!({}));
-        let cleared = observation!();
-        assert!(matches!(cleared.event, Event::Cleared { request_id } if request_id == "a1"));
-        assert!(cleared.initial);
-        let finished = observation!();
-        assert_eq!(finished.instance_id, first as u64);
-        assert_eq!(finished.thread_id, THREAD);
-        assert_eq!(finished.event, Event::TurnFinished {run_id:RUN.into()});
+        let finished = comes_to(&|chat| {
+            chat.ended.iter().any(|part| part.event == Event::TurnFinished { run_id: RUN.into() })
+        }).await;
+        assert!(finished.open.is_empty(), "the approval was answered meanwhile: {finished:?}");
         // The relay asks Conn when the work settles; the Hub then reads the turn's receipt by its handoff ID, over
-        // the node's sealed call subject.
+        // the bus.
         settle.send(true).unwrap();
-        let settled = observation!();
-        assert_eq!(settled.event, Event::WorkSettled { run_id: RUN.into() });
+        comes_to(&|chat| {
+            chat.ended.iter().any(|part| part.event == Event::WorkSettled { run_id: RUN.into() })
+        }).await;
         let read = crate::conn_relay::receipt(&state, &rpc::TaskReceipt { instance_id: first as u64, handoff: HANDOFF })
             .await
             .unwrap();
         assert_eq!(read, ReceiptFile::Present(RECEIPT.into()));
 
-        // Change the committed inventory without notifying the agent. Its NATS reconnect reads it again.
+        // Change the committed inventory without a notice. The agent reads it again when the Hub comes back.
         db::instances::set_power(first, "asleep", chrono::Utc::now()).await.unwrap();
         let second = task_instance(&state, project, "second").await;
-        let before = connected.borrow_and_update().0;
-        client.force_reconnect().await.unwrap();
-        connected.wait_for(|(generation, online)| *online && *generation > before).await.unwrap();
+        state.bus.close().await;
+        orbit_hub_core::bus_link::test_connect(&state, live.endpoint()).await;
         let (instance, _) = streams.recv().await.unwrap();
         assert_eq!(instance, second as u64);
         next_stream.closed().await;
-        assert!(live.violations().is_empty(), "{:?}", live.violations());
 
         subscriptions.abort();
-        rpc.abort();
         server.abort();
-        inventory.abort();
     })).await.expect("the relay and reconnect completed");
 }

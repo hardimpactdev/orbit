@@ -17,7 +17,7 @@ use std::{
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, service::service_fn};
 use orbit_http1_server::Limits;
-use orbit_proto::{github_credentials as wire, seal::SealKey, subject};
+use orbit_proto::{ask, github_credentials as wire, seal::SealKey};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::executor::roles::Settings;
@@ -29,6 +29,8 @@ const LIMITS: Limits = Limits::new(32, Duration::from_secs(5))
     .one_request_per_connection();
 // The owner and repository each fit in 100 bytes, with a slash and optional .git.
 const MAX_REPOSITORY_PATH: usize = 205;
+/// How long the Hub may take: well within one connection's time.
+const ANSWER: Duration = Duration::from_secs(9);
 
 pub fn bind(prefix: &str) -> io::Result<UnixListener> {
     crate::wake::bind_container_socket(&format!(
@@ -140,33 +142,10 @@ pub(crate) enum Credential {
 }
 
 async fn relay(ctx: &Context, key: &SealKey, request: wire::Request) -> Credential {
-    let Some(nats) = &ctx.nats else {
+    let Some(bus) = &ctx.bus else {
         return Credential::Unavailable;
     };
-    let Ok(payload) = serde_json::to_vec(&request) else {
-        return Credential::Unavailable;
-    };
-    let mut headers = async_nats::HeaderMap::new();
-    headers.insert(wire::REQUEST_HEADER, wire::VERSION);
-    let response = nats
-        .client
-        .request_with_headers(
-            subject::object_read(&ctx.subject_prefix, &ctx.node),
-            headers,
-            payload.into(),
-        )
-        .await;
-    let Ok(message) = response else {
-        return Credential::Unavailable;
-    };
-    if !message.headers.as_ref().is_some_and(|headers| {
-        headers
-            .get(wire::REQUEST_HEADER)
-            .is_some_and(|version| version.as_str() == wire::VERSION)
-    }) {
-        return Credential::Unavailable;
-    }
-    match serde_json::from_slice(&message.payload) {
+    match bus.ask(ask::GITHUB_CREDENTIAL, &request, ANSWER).await {
         Ok(wire::Reply::SealedToken(sealed)) => key
             .open_sealed(&sealed)
             .ok()

@@ -2,7 +2,7 @@
 //!
 //! `2026_12_26_120000_hub_release_names` renames records that an earlier release cannot find under their new names, and
 //! that release's own helper switches back to it when this Hub does not become healthy. So this Hub leaves the database
-//! alone while the helper decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.
+//! alone while the helper decides: it rehearses the upgrade on a copy, reads its own settings and answers `/health`.
 //!
 //! That verdict is provisional. This Hub then upgrades the database and starts in full, and only a start that ends and
 //! serves confirms it. When the start fails, does not end, or this Hub stops before that, it undoes the upgrade, which
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{Json, Router, http::StatusCode, routing::get};
-use orbit_hub_core::db::hub_names;
+use orbit_hub_core::db::{bus_access, hub_names};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use uuid::Uuid;
 
@@ -26,7 +26,7 @@ use super::swap::{self, Plan, Upgrade};
 use super::{Health, Outcome, ResultRecord, VERSION, backup};
 use crate::{app, db};
 
-/// The most a start may take after the upgrade. It retries the broker's presence seed for 20 s.
+/// The most a start may take after the upgrade. It waits up to 15 s for the message bus and its nodes.
 const START_DEADLINE: Duration = Duration::from_secs(90);
 
 /// An upgrade that this Hub undoes unless its start confirms it.
@@ -41,7 +41,7 @@ pub(crate) async fn stand_by(
     listen: &str,
     database: &Path,
     serving: Option<&orbit_hub_core::Serving>,
-    broker: impl AsyncFnOnce() -> Result<()>,
+    settings: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<Option<Provisional>> {
     forget_rehearsals(database)?;
     let Some(plan) = open_release(&LAYOUTS).await? else {
@@ -67,7 +67,7 @@ pub(crate) async fn stand_by(
         tokio::net::TcpListener::bind(address).await?,
         database,
         serving,
-        broker,
+        settings,
         swap::dispatch,
     )
     .await?;
@@ -248,13 +248,13 @@ async fn prove(
     listener: tokio::net::TcpListener,
     database: &Path,
     serving: Option<&orbit_hub_core::Serving>,
-    broker: impl AsyncFnOnce() -> Result<()>,
+    settings: impl AsyncFnOnce() -> Result<()>,
     verdict: impl AsyncFnOnce(&Plan) -> Result<ResultRecord>,
 ) -> Result<()> {
     rehearse(database, serving)
         .await
         .context("rehearse the database upgrade")?;
-    broker().await?;
+    settings().await?;
     let health = Router::new()
         .route(
             "/health",
@@ -340,23 +340,34 @@ async fn rehearse(database: &Path, serving: Option<&orbit_hub_core::Serving>) ->
     undo_upgrade(&copy, &upgraded.map_err(laravel_error)?)
 }
 
+/// The migrations after which an earlier Hub cannot use the database, newest first, each with a table it adds.
+const ONE_WAY: [(&str, &str); 2] = [
+    (bus_access::MIGRATION, "node_certificates"),
+    (hub_names::MIGRATION, "hub_releases"),
+];
+
 /// Whether the Hub `binary` can start on the database it would get: the backup `restore_from`, or the one that serves
-/// now. A Hub from before the present names finds no records under them. A binary holds the names of its migrations.
+/// now, which has every migration. A binary holds the names of its migrations.
 pub(super) fn reads_database(binary: &Path, restore_from: Option<&Path>) -> Result<bool> {
+    let mut needed = Some(ONE_WAY[0].0);
     if let Some(source) = restore_from {
         let saved = Connection::open_with_flags(
             backup::saved_database(source)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        if !saved.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'hub_releases')",
-            [],
-            |row| row.get(0),
-        )? {
-            return Ok(true);
+        needed = None;
+        for (migration, table) in ONE_WAY {
+            if saved.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )? {
+                needed = Some(migration);
+                break;
+            }
         }
     }
-    contains(binary, hub_names::MIGRATION.as_bytes())
+    needed.map_or(Ok(true), |migration| contains(binary, migration.as_bytes()))
 }
 
 fn contains(file: &Path, needle: &[u8]) -> Result<bool> {
@@ -547,67 +558,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A NATS server that answers the `JetStream` account query and has no one to answer any other request, as a broker
-    /// that fails between the two.
-    async fn broker_with_an_account_only() -> String {
-        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-
-        const ACCOUNT: &str = r#"{"type":"io.nats.jetstream.api.v1.account_info_response","memory":0,"storage":0,
-            "reserved_memory":0,"reserved_storage":0,"streams":0,"consumers":0,"limits":{"max_memory":-1,"max_storage":-1,
-            "max_streams":-1,"max_consumers":-1,"max_bytes_required":false,"max_ack_pending":-1,
-            "memory_max_stream_bytes":-1,"storage_max_stream_bytes":-1},"api":{"total":0,"errors":0}}"#;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut stream = BufReader::new(stream);
-                    let info = "INFO {\"server_id\":\"t\",\"version\":\"2.11.0\",\"max_payload\":1048576,\"proto\":1,\
-                                \"headers\":true,\"jetstream\":true}\r\n";
-                    stream.write_all(info.as_bytes()).await.unwrap();
-                    let mut inbox = String::new();
-                    let mut line = String::new();
-                    while stream.read_line(&mut line).await.is_ok_and(|read| read > 0) {
-                        let words: Vec<String> =
-                            line.split_whitespace().map(str::to_owned).collect();
-                        line.clear();
-                        match words.first().map(String::as_str) {
-                            Some("PING") => stream.write_all(b"PONG\r\n").await.unwrap(),
-                            Some("SUB") if words[1].starts_with("_INBOX") => {
-                                inbox.clone_from(&words[2])
-                            }
-                            Some("PUB" | "HPUB") => {
-                                let size: usize = words.last().unwrap().parse().unwrap();
-                                let mut payload = vec![0; size + 2];
-                                stream.read_exact(&mut payload).await.unwrap();
-                                let Some(reply) =
-                                    words.get(2).filter(|reply| reply.starts_with("_INBOX"))
-                                else {
-                                    continue;
-                                };
-                                let answer = if words[1] == "$JS.API.INFO" {
-                                    format!(
-                                        "MSG {reply} {inbox} {}\r\n{ACCOUNT}\r\n",
-                                        ACCOUNT.len()
-                                    )
-                                } else {
-                                    format!(
-                                        "HMSG {reply} {inbox} 16 16\r\nNATS/1.0 503\r\n\r\n\r\n"
-                                    )
-                                };
-                                stream.write_all(answer.as_bytes()).await.unwrap();
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-            }
-        });
-        format!("nats://{address}")
-    }
-
-    /// The helper verified the release on the strength of the account query, and then the presence seed of the full start
-    /// fails. The previous Hub gets back the schema it knows with every row, also those written since the upgrade, and a
+    /// The helper verified the release, and then the full start fails. The previous Hub gets back the schema it knows with every row, also those written since the upgrade, and a
     /// withdrawn verdict to settle. The release after that upgrades the same database.
     #[tokio::test]
     async fn a_start_that_fails_after_the_verdict_gives_the_previous_hub_its_database_back() {
@@ -619,16 +570,10 @@ mod tests {
             .scope(async || {
                 released(layouts, database, operation).await?;
                 let (former, reads) = (schema(database), previous_reads(database));
-                let mut state = crate::AppState::offline().await;
-                state.nats = async_nats::connect(broker_with_an_account_only().await).await.unwrap();
 
                 let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let account = async || {
-                    async_nats::jetstream::new(state.nats.clone()).query_account().await?;
-                    Ok(())
-                };
-                prove(&candidate.plan, listener, database, None, account, async |plan| {
+                prove(&candidate.plan, listener, database, None, async || Ok(()), async |plan| {
                     verified(plan);
                     Ok(ended(Outcome::Verified))
                 })
@@ -649,9 +594,7 @@ mod tests {
                                  INSERT INTO activities (id, request_id, command, method, path, status, properties, created_at)
                                     VALUES (7, 'r7', 'hub:release:show', 'GET', '/p', 'succeeded', '{}', 't');",
                             );
-                            crate::presence::start(&state)
-                                .await
-                                .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))
+                            Err(laravel::Error::msg("bulk lane: the address is taken"))
                         },
                         async |plan| {
                             assert_eq!(schema(database), former, "the database first");
@@ -661,9 +604,9 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string();
-                assert!(failed.contains("did not start: NATS KV"), "{failed}");
+                assert!(failed.contains("did not start: bulk lane"), "{failed}");
                 assert!(failed.ends_with("the previous Hub serves"), "{failed}");
-                assert!(fs::read_to_string(journal.join("boot.json")).unwrap().contains("NATS KV"));
+                assert!(fs::read_to_string(journal.join("boot.json")).unwrap().contains("bulk lane"));
 
                 let mut kept = reads;
                 kept[4][0] = "1 on on".into();
@@ -986,7 +929,7 @@ mod tests {
         assert!(database.is_file());
     }
 
-    /// An upgrade that would fail, or a broker out of reach, ends the attempt before `/health` ever answers.
+    /// An upgrade that would fail, or settings that do not hold, end the attempt before `/health` ever answers.
     #[tokio::test]
     async fn a_hub_that_cannot_upgrade_never_answers_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1008,16 +951,16 @@ mod tests {
                 );
                 launch(layouts, database, operation, TARGET);
                 let plan = waiting(layouts, database, TARGET).await.unwrap().unwrap().plan;
-                let attempt = async |broker: Result<()>| {
+                let attempt = async |settings: Result<()>| {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    prove(&plan, listener, database, None, async || broker, async |_| {
+                    prove(&plan, listener, database, None, async || settings, async |_| {
                         panic!("the helper must not see this Hub healthy")
                     })
                     .await
                     .unwrap_err()
                     .to_string()
                 };
-                assert_eq!(attempt(Err(anyhow::anyhow!("no broker"))).await, "no broker");
+                assert_eq!(attempt(Err(anyhow::anyhow!("no seed"))).await, "no seed");
                 write(database, "CREATE TABLE hub_fleet_rollout (id INTEGER)");
                 assert_eq!(attempt(Ok(())).await, "rehearse the database upgrade");
                 assert_eq!(rows(database, "SELECT outcome FROM gateway_releases"), ["running"]);
@@ -1027,10 +970,10 @@ mod tests {
             .unwrap();
     }
 
-    /// The helper renders the broker's config with this Hub's binary while the previous Hub still serves: making the
-    /// missing Fleet Root CA must not upgrade its database.
+    /// `bus-config` runs with this Hub's binary while the previous Hub still serves: making the missing Fleet Root CA must not
+    /// upgrade its database.
     #[test]
-    fn rendering_the_broker_config_does_not_upgrade_the_previous_hubs_database() {
+    fn a_config_for_the_bus_does_not_upgrade_the_previous_hubs_database() {
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
         let app = hub(database);
@@ -1042,23 +985,32 @@ mod tests {
         let schema = "SELECT ifnull(sql, name) FROM sqlite_schema ORDER BY name";
         let former = rows(database, schema);
         assert_eq!(rows(database, "SELECT certificate FROM fleet_ca"), [""; 0]);
-        let root = crate::nats_config::testing::root_of(&hub(database), database).unwrap();
+        let config = laravel::testing::__run(hub(database).scope(async || {
+            let address = "10.6.0.1".parse().unwrap();
+            orbit_hub_core::bus_role::server("hub", address, chrono::Utc::now())
+                .await
+                .unwrap()
+        }));
         assert_eq!(
             rows(database, "SELECT certificate FROM fleet_ca"),
-            [root.certificate]
+            [config.root]
         );
         assert_eq!(rows(database, schema), former);
     }
 
-    /// A release from before the present names is a target only with a backup it knows.
+    /// An earlier release is a target only with a backup it knows: from before the present names, or from before the
+    /// message bus.
     #[test]
-    fn an_earlier_binary_reads_only_a_backup_from_before_the_present_names() {
+    fn an_earlier_binary_reads_only_a_backup_it_knows() {
         let dir = tempfile::tempdir().unwrap();
-        let [earlier, present] = ["earlier", "present"].map(|name| dir.path().join(name));
+        let [earlier, named, present] =
+            ["earlier", "named", "present"].map(|name| dir.path().join(name));
         // Across a block boundary, among other bytes.
         let mut bytes = vec![b'x'; 1024 * 1024 - 7];
         fs::write(&earlier, &bytes).unwrap();
         bytes.extend_from_slice(hub_names::MIGRATION.as_bytes());
+        fs::write(&named, &bytes).unwrap();
+        bytes.extend_from_slice(bus_access::MIGRATION.as_bytes());
         bytes.push(b'x');
         fs::write(&present, bytes).unwrap();
         let backup = |table: &str| {
@@ -1071,11 +1023,17 @@ mod tests {
             source
         };
         let (former, renamed) = (backup("gateway_releases"), backup("hub_releases"));
+        let bus = backup("node_certificates");
         for (binary, restore_from, reads) in [
             (&earlier, None, false),
             (&earlier, Some(&renamed), false),
             (&earlier, Some(&former), true),
+            (&named, None, false),
+            (&named, Some(&bus), false),
+            (&named, Some(&renamed), true),
+            (&named, Some(&former), true),
             (&present, None, true),
+            (&present, Some(&bus), true),
             (&present, Some(&renamed), true),
             (&present, Some(&former), true),
         ] {

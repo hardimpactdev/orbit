@@ -2480,7 +2480,7 @@ fn extract_ios_unsigned_zip(
 }
 
 /// Validates the inner unsigned iOS `.app` ZIP on the Hub before staging it to the delivery
-/// host's JetStream object store.
+/// host over the bulk lane.
 ///
 /// Enforces bounded entry count and uncompressed byte total, strict path containment, single
 /// top-level `<App>.app/` root with `<App>.app/Info.plist`, refusal of symlinks, non-regular

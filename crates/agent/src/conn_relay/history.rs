@@ -2,7 +2,7 @@
 //! `/export` and `/children` routes with the observer session (`docs/orbit-sidecar.md`, section 4).
 //!
 //! Conn may send up to 1 MiB of entries per page, and a single entry can be larger still. One
-//! NATS message holds 1 MiB, so the node budgets the JSON-encoded answer to
+//! answer on the message bus holds little more than that, so the node budgets the JSON-encoded answer to
 //! [`TASK_HISTORY_MAX_REPLY_BYTES`]: when a page does not fit, it asks Conn again for just the
 //! entries that do. An entry too large to fit by itself is left out and named, and the cursor
 //! moves past it. Every page is decoded into the typed mirror in `orbit_proto::conn` and checked

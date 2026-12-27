@@ -15,8 +15,7 @@ pub mod actions;
 pub mod activities;
 pub mod annotation_assets;
 pub mod annotations;
-pub mod broker;
-pub mod bus_enrollments;
+pub mod bus_access;
 pub mod capacity;
 pub mod clusters;
 pub mod conn;
@@ -32,7 +31,6 @@ pub mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;
 pub mod instances;
-pub mod nats_user;
 pub mod nested_fleets;
 pub mod node_removal;
 pub mod node_services;
@@ -136,7 +134,7 @@ pub struct Node {
     pub created_at: DateTime<Utc>,
     pub roles: Vec<Role>,
     /// The public half of the nkey node add issued the node.
-    pub nats_key: Option<String>,
+    pub node_key: Option<String>,
     /// The public seal key the node's first heartbeat reported.
     pub seal_key: Option<String>,
     /// `linux`, or `macos` or `ipados` for an operator device.
@@ -285,7 +283,7 @@ pub async fn reenroll_node_with_settings(
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     crate::db::transaction(async |_| {
-        sql("UPDATE nodes SET host = ?2, nats_key = NULL, offline_since = NULL, settings = ?3, wireguard_ip = ?4 WHERE name = ?1")?
+        sql("UPDATE nodes SET host = ?2, node_key = NULL, offline_since = NULL, settings = ?3, wireguard_ip = ?4 WHERE name = ?1")?
             .bind(name)
             .bind(host)
             .bind(&settings_json)
@@ -317,10 +315,10 @@ pub async fn reenroll_node_with_settings(
     .await
 }
 
-/// Admits a presence put from a node, only while the node holds an active NATS key (`nats_key IS NOT NULL`): records
+/// Admits a presence put from a node, only while the node holds an active key (`node_key IS NOT NULL`): records
 /// its seal key once, and its agent build and installed runtime versions when they change. A node whose enrollment key was revoked (or not yet
-/// issued) cannot check in even if an earlier NATS connection lingers. Returns `Ok(None)` when the node is unknown or
-/// has no active NATS key.
+/// issued) cannot check in even if an earlier connection lingers. Returns `Ok(None)` when the node is unknown or
+/// has no active key.
 pub async fn admit_presence(
     name: &str,
     seal_key: &str,
@@ -328,7 +326,7 @@ pub async fn admit_presence(
     runtime_version: Option<&str>,
 ) -> Result<Option<SealKeyRecord>> {
     crate::db::transaction(async |_| {
-        let keyed = sql("SELECT 1 FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
+        let keyed = sql("SELECT 1 FROM nodes WHERE name = ?1 AND node_key IS NOT NULL")?
             .bind(name)
             .scalar::<i64>()
             .await?;
@@ -379,7 +377,7 @@ fn node_row(r: &Row) -> Result<Node> {
         version: r.try_get(2)?,
         created_at: time(r, 3)?,
         roles: Vec::new(),
-        nats_key: r.try_get(4)?,
+        node_key: r.try_get(4)?,
         seal_key: r.try_get(5)?,
         platform: r.try_get(6)?,
         wireguard_public_key: r.try_get(7)?,
@@ -394,7 +392,7 @@ fn node_row(r: &Row) -> Result<Node> {
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, node_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -411,7 +409,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes
+        "SELECT name, host, version, created_at, node_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -441,13 +439,13 @@ pub async fn node_names() -> Result<Vec<String>> {
     rows.iter().map(|r| r.try_get(0)).collect()
 }
 
-/// Gives the node a new NATS key (the public half of the nkey just issued) and forgets its seal
+/// Gives the node a new key (its public half) and forgets its seal
 /// key, so its next heartbeat records the key its agent holds now. Returns false for an unknown
 /// node.
-pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
-    let n = sql("UPDATE nodes SET nats_key = ?2, seal_key = NULL WHERE name = ?1")?
+pub async fn set_node_key(name: &str, node_key: &str) -> Result<bool> {
+    let n = sql("UPDATE nodes SET node_key = ?2, seal_key = NULL WHERE name = ?1")?
         .bind(name)
-        .bind(nats_key)
+        .bind(node_key)
         .update()
         .await?;
     if n > 0 {
@@ -456,14 +454,14 @@ pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Marks a registered node as running a managed agent and stores its fresh NATS nkey public key
+/// Marks a registered node as running a managed agent and stores the public half of its new key
 /// (clearing any prior seal key so the next presence put binds the agent's current seal key).
 /// A node with an agent has the core agent Tool.
-pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
+pub async fn enable_node_agent(name: &str, node_key: &str) -> Result<bool> {
     crate::db::transaction(async |_| {
-        let n = sql("UPDATE nodes SET agent = 1, nats_key = ?2, seal_key = NULL WHERE name = ?1")?
+        let n = sql("UPDATE nodes SET agent = 1, node_key = ?2, seal_key = NULL WHERE name = ?1")?
             .bind(name)
-            .bind(nats_key)
+            .bind(node_key)
             .update()
             .await?;
         if n == 0 {
@@ -486,7 +484,7 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
 
 /// Prepares the serving host's existing agentless record for Orbit Agent adoption in place: keeps
 /// its name, host, WireGuard address and public key, `agent = 0`, and existing roles, clears any
-/// stale NATS key, applies non-empty settings, and queues any requested non-active roles.
+/// stale key, applies non-empty settings, and queues any requested non-active roles.
 pub async fn prepare_serving_adoption(
     name: &str,
     roles: &[String],
@@ -496,7 +494,7 @@ pub async fn prepare_serving_adoption(
     let now = ts(now);
     crate::db::transaction(async |_| {
         if settings.is_empty() {
-            sql("UPDATE nodes SET nats_key = NULL, offline_since = NULL WHERE name = ?1")?
+            sql("UPDATE nodes SET node_key = NULL, offline_since = NULL WHERE name = ?1")?
                 .bind(name)
                 .update()
                 .await?;
@@ -504,7 +502,7 @@ pub async fn prepare_serving_adoption(
             let settings_json = serde_json::to_string(settings)
                 .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
             sql(
-                "UPDATE nodes SET nats_key = NULL, offline_since = NULL, settings = ?2 WHERE name = ?1",
+                "UPDATE nodes SET node_key = NULL, offline_since = NULL, settings = ?2 WHERE name = ?1",
             )?
             .bind(name)
             .bind(&settings_json)
@@ -530,7 +528,7 @@ pub async fn prepare_serving_adoption(
 }
 
 /// Marks an adopted serving host as running Orbit Agent (`agent = 1`) and ensures its core
-/// `orbit-agent` Tool row exists. Keeps its recorded NATS key, seal key, WireGuard identity, and
+/// `orbit-agent` Tool row exists. Keeps its recorded key, seal key, WireGuard identity, and
 /// roles untouched.
 pub async fn activate_adopted_agent(name: &str) -> Result<bool> {
     crate::db::transaction(async |_| {
@@ -556,12 +554,12 @@ pub async fn activate_adopted_agent(name: &str) -> Result<bool> {
     .await
 }
 
-/// Returns the serving host's record to agentless: clears agent state, its NATS key, and Tool
+/// Returns the serving host's record to agentless: clears agent state, its key, and Tool
 /// rows while keeping its name, address, WireGuard public key, roles, and access grants.
 pub async fn return_node_to_agentless(name: &str) -> Result<bool> {
     crate::db::transaction(async |_| {
         let n = sql(
-            "UPDATE nodes SET agent = 0, nats_key = NULL, seal_key = NULL, version = NULL,
+            "UPDATE nodes SET agent = 0, node_key = NULL, seal_key = NULL, version = NULL,
                offline_since = NULL
              WHERE name = ?1",
         )?
@@ -581,10 +579,10 @@ pub async fn return_node_to_agentless(name: &str) -> Result<bool> {
     .await
 }
 
-/// Revokes a failed, unjoined node's NATS and WireGuard access and clears its check-in fields.
+/// Revokes a failed, unjoined node's bus and WireGuard access and clears its check-in fields.
 pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
     let n = sql(
-        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL, offline_since = NULL,
+        "UPDATE nodes SET node_key = NULL, seal_key = NULL, version = NULL, offline_since = NULL,
            wireguard_public_key = NULL WHERE name = ?1",
     )?
     .bind(name)
@@ -596,11 +594,11 @@ pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Revokes a failed, unjoined serving host's NATS access and check-in fields while keeping its
+/// Revokes a failed, unjoined serving host's bus access and check-in fields while keeping its
 /// externally managed `wireguard_public_key` intact.
 pub async fn revoke_unjoined_serving_node(name: &str) -> Result<bool> {
     let n = sql(
-        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL, offline_since = NULL
+        "UPDATE nodes SET node_key = NULL, seal_key = NULL, version = NULL, offline_since = NULL
          WHERE name = ?1",
     )?
     .bind(name)
@@ -612,10 +610,10 @@ pub async fn revoke_unjoined_serving_node(name: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// The node the Hub issued `nats_key` to.
-pub async fn node_by_nats_key(nats_key: &str) -> Result<Option<String>> {
-    sql("SELECT name FROM nodes WHERE nats_key = ?1")?
-        .bind(nats_key)
+/// The node the Hub issued `node_key` to.
+pub async fn node_by_key(node_key: &str) -> Result<Option<String>> {
+    sql("SELECT name FROM nodes WHERE node_key = ?1")?
+        .bind(node_key)
         .scalar::<String>()
         .await
 }
@@ -695,8 +693,7 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
 /// Another node holding `role`, ordered by name, or `None` when no other node holds it.
 /// Counts every non-`failed` role (including `active`, in-flight `pending`, and `removing`) and
 /// any role on a node that has checked in (`Node::has_checked_in`), so a `failed` role left by a
-/// failed enrollment on a node that never checked in does not block the fleet. `nats` counts every
-/// row: the `node_roles_single_nats` index ([`broker::NATS_SINGLETON_INDEX`]) keeps one at most. The Hub's role counts
+/// failed enrollment on a node that never checked in does not block the fleet. The Hub's role counts
 /// under either of its names ([`orbit_proto::other_hub_role_name`]).
 pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<String>> {
     sql("SELECT r.node
@@ -708,7 +705,6 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
              r.status != 'failed'
              OR n.seal_key IS NOT NULL
              OR n.version IS NOT NULL
-             OR r.role = 'nats'
            )
          ORDER BY r.node
          LIMIT 1")?
@@ -1649,10 +1645,10 @@ mod tests {
         assert_eq!(
             admit_presence("a", "k1", "v1", None).await.unwrap(),
             None,
-            "no NATS key yet"
+            "no key yet"
         );
         assert!(!get_node("a").await.unwrap().unwrap().has_checked_in());
-        assert!(set_nats_key("a", "nkey").await.unwrap());
+        assert!(set_node_key("a", "nkey").await.unwrap());
         assert_eq!(
             admit_presence("a", "k1", "v1", None).await.unwrap(),
             Some(SealKeyRecord::Recorded)
@@ -1666,7 +1662,7 @@ mod tests {
         assert_eq!(n.version.as_deref(), Some("v2"));
         assert!(n.has_checked_in());
         // New credentials clear the seal key; the node still checked in before.
-        assert!(set_nats_key("a", "nkey2").await.unwrap());
+        assert!(set_node_key("a", "nkey2").await.unwrap());
         assert!(get_node("a").await.unwrap().unwrap().has_checked_in());
         assert_eq!(n.roles[0].status, "pending");
         assert!(node_removal::delete("a", false).await.unwrap());

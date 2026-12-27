@@ -2657,7 +2657,7 @@ fn run_prepare(
         });
     }
 
-    // Download unsigned ZIP from JetStream object store and verify exact (bytes, sha256).
+    // Download unsigned ZIP from the Hub's object store and verify exact (bytes, sha256).
     check_not_fenced(tools.controls)?;
     let in_zip_path = scratch.in_file_path("input.zip");
     let (downloaded_bytes, downloaded_sha) = objects

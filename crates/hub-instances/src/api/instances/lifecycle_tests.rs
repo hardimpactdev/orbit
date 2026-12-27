@@ -1,4 +1,4 @@
-//! Sleep, wake, transfer, rename and logs against an in-memory database. NATS is not running, so
+//! Sleep, wake, transfer, rename and logs against an in-memory database. There is no message bus, so
 //! node contact is tested through the offline paths; the end-to-end run covers the agent paths.
 
 use axum::http::{Method, StatusCode};
@@ -87,9 +87,7 @@ fn sleeping_agent() -> Application {
                 "the freeze failed",
             )),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -146,9 +144,7 @@ fn transfer_admission_app() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new(|_, _| Err("transfer test".into()));
         agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -534,7 +530,7 @@ fn transfer_agent_app() -> Application {
             })),
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -842,7 +838,7 @@ fn rename_agent_app() -> Application {
             }
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1002,7 +998,7 @@ fn sleeping_lifecycle_app() -> Application {
             action::ROUTE_CADDY_CONVERGE => Ok(json!({})),
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1288,7 +1284,7 @@ fn failing_transfer_app() -> Application {
                 _ => Ok(json!({})),
             }
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1492,7 +1488,7 @@ fn clone_hold_app() -> Application {
             })),
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1505,7 +1501,7 @@ fn logs_app() -> Application {
             action::INSTANCE_LOGS => Err("container instance-1 not found".into()),
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1668,7 +1664,7 @@ fn failing_restore_transfer_app() -> Application {
                 _ => Ok(json!({})),
             }
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1846,9 +1842,7 @@ fn default_auto_sleep_app() -> Application {
             }
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -2202,9 +2196,7 @@ fn legacy_agent_app() -> Application {
             }
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -2429,7 +2421,7 @@ fn task_sleep_app() -> Application {
             }
             _ => Ok(json!({})),
         });
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -2656,7 +2648,7 @@ fn production_transfer_answer(
 fn production_transfer_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(production_transfer_answer);
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -3190,7 +3182,7 @@ fn split_transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_prot
 fn split_transfer_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(split_transfer_answer);
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 

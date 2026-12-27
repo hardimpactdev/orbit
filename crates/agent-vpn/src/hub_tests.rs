@@ -368,7 +368,7 @@ fn a_wg_quick_hub_moves_to_the_boot_unit_without_dropping_its_tunnel() {
         &crate::HubInput::parse(&json!({
             "address": "10.6.0.1/24", "listen_port": 51820,
             "peers": [{"name": "beast", "public_key": key('E'), "address": "10.6.0.5"}],
-            "dns": {}, "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
+            "dns": {}, "transport_ports": {"bus": 4470, "wireguard": 51820},
         }))
         .unwrap(),
         |_| Ok(()),

@@ -1,4 +1,4 @@
-//! The control messages of the bulk lane. The bytes never cross NATS: they go over mutual TLS between the two ends of a
+//! The control messages of the bulk lane. The bytes never cross the message bus: they go over mutual TLS between the two ends of a
 //! signed ticket (`crates/bulk`).
 //!
 //! A node asks the Hub on its own subject ([`crate::subject::object_read`]), so the Hub knows who asks. It asks for a

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
+use orbit_proto::server_binary::BinaryPin;
 use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 
@@ -115,16 +116,15 @@ fn agent(mode: u8) -> std::sync::Arc<Agent> {
 
 fn app<const MODE: u8>() -> Application {
     crate::app::testing_with(|state| {
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent(MODE)),
-        );
-        state.hooks.dns_pin = Some(|state, node| {
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent(MODE)));
+        state.hooks.server_pin = Some(|state, _, node| {
             let node = node.to_owned();
             let pinned = !UNPINNED.lock().unwrap().contains(&hub_id(state));
             Box::pin(async move {
-                pinned.then(|| {
-                    json!({"commit": "c".repeat(40), "sha256": "a".repeat(64),
-                        "url": format!("https://gateway.test/dns/{node}")})
+                pinned.then(|| BinaryPin {
+                    commit: "c".repeat(40),
+                    sha256: "a".repeat(64),
+                    url: format!("https://hub.test/dns/{node}"),
                 })
             })
         });

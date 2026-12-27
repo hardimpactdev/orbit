@@ -51,7 +51,7 @@ impl Status {
 
 pub(super) async fn status(host: Inject<dyn Host>) -> HostResult<Json<Data<Status>>> {
     let status = if configured(&*host).await? {
-        let collected_at = snapshot::read(&*host)
+        let collected_at = snapshot::read()
             .await?
             .map(|snapshot| snapshot.collected_at);
         Status::configured(&*host, collected_at)
@@ -74,7 +74,7 @@ pub(super) async fn read_snapshot(host: &dyn Host) -> HostResult<Option<Snapshot
     if !configured(host).await? {
         return Err(not_configured());
     }
-    snapshot::read(host).await
+    snapshot::read().await
 }
 
 fn not_configured() -> Refusal {
@@ -186,7 +186,7 @@ pub(super) async fn pin(
     }
     let _lock = host.try_lock(SLUG, LOCK_KEY)?;
     let pin = Pin::parse(&body)?;
-    Ok(Json(collector.publisher(&*host)?.pin(&pin).await?.into()))
+    Ok(Json(collector.publisher().await?.pin(&pin).await?.into()))
 }
 
 pub(super) async fn release(
@@ -199,7 +199,7 @@ pub(super) async fn release(
     }
     let _lock = host.try_lock(SLUG, LOCK_KEY)?;
     let release = Release::parse(&body)?;
-    let publisher = collector.publisher(&*host)?;
+    let publisher = collector.publisher().await?;
     Ok(Json(publisher.release(&release).await?.into()))
 }
 
@@ -212,7 +212,7 @@ pub(super) async fn unreleased(models: &ApprovedModels) -> HostResult<Option<Vec
     if !host.extension_enabled(SLUG).await? || !configured(&*host).await? {
         return Ok(None);
     }
-    let snapshot = snapshot::read(&*host).await?.ok_or_else(|| {
+    let snapshot = snapshot::read().await?.ok_or_else(|| {
         Refusal::new(
             503,
             "ai_router.snapshot_unavailable",
@@ -255,7 +255,7 @@ pub(super) async fn release_approved(model: &ApprovedModel) -> HostResult<bool> 
         family: model.family.clone(),
         model: model.model.clone(),
     };
-    match collector.publisher(&*host)?.release(&release).await {
+    match collector.publisher().await?.release(&release).await {
         Ok(_) => Ok(true),
         // The router stopped offering it since the caller looked.
         Err(refusal) if refusal.status == 422 => {
@@ -290,7 +290,7 @@ async fn switch_account(
 ) -> HostResult<Json<Data<AccountView>>> {
     let _lock = host.try_lock(SLUG, LOCK_KEY)?;
     let config = load_config(host).await?.ok_or_else(not_configured)?;
-    let mut account = snapshot::read(host)
+    let mut account = snapshot::read()
         .await?
         .and_then(|snapshot| {
             snapshot

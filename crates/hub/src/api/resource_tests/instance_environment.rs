@@ -61,9 +61,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
 
 fn with_agent() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Agent::new(answer)),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(Agent::new(answer)));
     })
 }
 
@@ -81,7 +79,7 @@ fn keeping_agent() -> Application {
             out["environment"]["kept"] = json!(["MAIL_FROM_ADDRESS"]);
             Ok(out)
         });
-        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -354,16 +352,12 @@ async fn environment_changes_hold_the_instance_until_completion(app: Application
 
 fn failing_agent() -> Application {
     crate::app::testing_with(|s| {
-        s.bus = Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Agent::new(
-                |_, _| {
-                    Err(orbit_proto::ActionError::coded(
-                        "instance.env_write_failed",
-                        ".env is read-only",
-                    ))
-                },
-            )),
-        );
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(Agent::new(|_, _| {
+            Err(orbit_proto::ActionError::coded(
+                "instance.env_write_failed",
+                ".env is read-only",
+            ))
+        })));
     })
 }
 

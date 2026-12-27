@@ -72,7 +72,7 @@ fn testing_with_darwin_origin() -> Application {
             Ok(json!({"roles": {}}))
         });
         state.bus = Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            crate::bus::Bus::new().with_agent(agent),
         );
         state.hooks.verify_darwin_agent_pin = Some(|_, version, release| {
             let version = version.to_owned();
@@ -145,9 +145,7 @@ fn testing() -> Application {
             }
             Ok(json!({"roles": {}}))
         });
-        state.bus = Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -462,7 +460,7 @@ async fn batch_uses_highest_role_risk_and_breaks_ties_by_node_name(app: Applicat
         ("database", &["database", "app-dev"]),
         ("a-vpn", &["vpn", "dns"]),
         ("a-dns", &["dns"]),
-        ("b-nats", &["nats"]),
+        ("b-bus", &["bus"]),
         ("websocket", &["websocket"]),
         ("ci", &["ci-runner"]),
         ("sabre", &["app-dev"]),
@@ -479,7 +477,7 @@ async fn batch_uses_highest_role_risk_and_breaks_ties_by_node_name(app: Applicat
             "ci",
             "a-dns",
             "a-vpn",
-            "b-nats",
+            "b-bus",
             "database",
             "websocket",
             "app-prod",
@@ -508,7 +506,7 @@ async fn serving_host_always_ranks_last_for_every_role_combination(app: Applicat
         &[][..],
         &["app-dev"][..],
         &["gateway"][..],
-        &["gateway", "nats"][..],
+        &["gateway", "bus"][..],
         &["database", "vpn", "dns", "websocket"][..],
         &["app-prod"][..],
         &["ingress"][..],
@@ -586,7 +584,7 @@ async fn fleet_rollout_converges_serving_host_last_after_other_nodes_succeed(app
             .into_iter()
             .rev()
             .find(|run| run.order.kind == action::TOOL_CONVERGE)
-            .map(|run| run.order.id)
+            .map(|run| run.order.id.clone())
             .expect("expected a held tool.converge order")
     };
 
@@ -1267,10 +1265,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
             }))
         });
         let mut app_state = (*app_state).clone();
-        app_state.bus = Arc::new(
-            crate::bus::Bus::new(app_state.nats.clone(), &app_state.subject_prefix)
-                .with_agent(agent),
-        );
+        app_state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
 
         register_baseline_mac(&app_state, CANARY_MAC_HOST).await;
         register_baseline_mac(&app_state, SIGNING_HOST).await;
@@ -2171,9 +2166,23 @@ type Scripts = Arc<Mutex<std::collections::HashMap<String, std::collections::Vec
 /// report it in their heartbeat, as `wait_for_swap` reads it. Every other Tool converges unchanged,
 /// except an apt Tool named `held`, which fails.
 fn scripted(app_state: &AppState, scripts: &Scripts) -> AppState {
+    scripted_with_orders(app_state, scripts, &Arc::default())
+}
+
+/// [`scripted`], where the agent of `prod1` answers that it runs `orders` orders.
+fn scripted_with_orders(
+    app_state: &AppState,
+    scripts: &Scripts,
+    orders: &Arc<std::sync::atomic::AtomicUsize>,
+) -> AppState {
+    let orders = Arc::clone(orders);
     let presence = app_state.presence.clone();
     let scripts = Arc::clone(scripts);
     let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
+        if kind == <rpc::RunningOrders as rpc::Call>::KIND {
+            let running = orders.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok(json!(if node_name == "prod1" { running } else { 0 }));
+        }
         if kind == action::NODE_CONVERGE && params["host_station"] == true {
             return Ok(
                 json!({"roles":{}, "host_station_error":"conn.host_station_restart_failed"}),
@@ -2236,9 +2245,7 @@ fn scripted(app_state: &AppState, scripts: &Scripts) -> AppState {
         Ok(json!({"tools": results}))
     });
     let mut app_state = app_state.clone();
-    app_state.bus = Arc::new(
-        crate::bus::Bus::new(app_state.nats.clone(), &app_state.subject_prefix).with_agent(agent),
-    );
+    app_state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     app_state
 }
 
@@ -2616,36 +2623,15 @@ async fn active_orders_defer_only_the_busy_canary(app: Application) {
     assert!(!paused().await);
 }
 
-/// A check survives the Hub that sent it. Only JetStream and the agent still know it is running.
+/// A check survives the Hub that sent it. Only the agent still knows that it is running.
 #[laravel::test(app = testing)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_active_orders_retry_waits_for_the_taken_check(app: Application) {
-    use futures::StreamExt as _;
-    use orbit_proto::{stream, subject};
-
-    let server = crate::nats_auth::tests::Live::boot().await;
-    let mut base = (*hub_state(&app).await).clone();
-    base.nats = server.hub.clone();
+async fn an_active_orders_retry_waits_for_the_running_check(app: Application) {
+    let base = hub_state(&app).await;
     let busy = Swap::Busy(Some(ACTIVE_ORDERS));
-    let state = scripted(&base, &script(&[("prod1", &[busy, Swap::Install])]));
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let scripts = script(&[("prod1", &[busy, Swap::Install])]);
+    let state = scripted_with_orders(&base, &scripts, &running);
     three_outdated_agents(&state).await;
-    let prefix = &state.subject_prefix;
-    state.bus.setup().await.unwrap();
-    state.bus.ensure_node("prod1").await.unwrap();
-    let js = async_nats::jetstream::new(server.hub.clone());
-    let consumer: async_nats::jetstream::consumer::PullConsumer = js
-        .get_consumer_from_stream(stream::node_consumer("prod1"), stream::orders(prefix))
-        .await
-        .unwrap();
-    let check = operations::first_order_id(Uuid::new_v4(), action::INSTANCE_CHECK);
-    js.publish(subject::orders(prefix, "prod1"), check.into())
-        .await
-        .unwrap()
-        .await
-        .unwrap();
-    let mut deliveries = consumer.fetch().max_messages(1).messages().await.unwrap();
-    let taken = deliveries.next().await.unwrap().unwrap();
-    assert_eq!(state.bus.unfinished_orders("prod1").await.unwrap(), (0, 1));
 
     defer_first(&state).await;
     assert_eq!(agent_swaps(&state, "db"), 1);
@@ -2671,7 +2657,7 @@ async fn live_nats_active_orders_retry_waits_for_the_taken_check(app: Applicatio
     deferred.attempts[0].finished_at -= orbit_proto::instance_check::CHECK_BUDGET;
     assert_eq!(active_order_wait(&state, &deferred).await, None);
 
-    taken.double_ack().await.unwrap();
+    running.store(0, std::sync::atomic::Ordering::SeqCst);
     let retry = run_fleet(
         &state,
         agent_tick(&state, AGENT).await,
@@ -2816,10 +2802,8 @@ async fn a_restart_between_attempts_resumes_from_the_stored_retry_time(app: Appl
 
     // A new process: a fresh bus and no wait state, the same database and agents.
     let mut restarted = app_state.clone();
-    restarted.bus = Arc::new(
-        crate::bus::Bus::new(base.nats.clone(), &base.subject_prefix)
-            .with_agent(Arc::clone(app_state.bus.agent().unwrap())),
-    );
+    restarted.bus =
+        Arc::new(crate::bus::Bus::new().with_agent(Arc::clone(app_state.bus.agent().unwrap())));
     let due = failed.finished_at.unwrap() + TimeDelta::seconds(30);
     let Work::RetryFleet(deadline) = agent_tick(&restarted, AGENT).await else {
         panic!("the stored retry waits after a restart");

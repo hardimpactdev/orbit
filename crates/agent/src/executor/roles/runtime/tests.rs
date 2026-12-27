@@ -5,7 +5,6 @@ use std::process::Command;
 
 use super::*;
 use crate::executor::roles::tests::settings;
-use orbit_proto::nats::NATS_SERVER_VERSION;
 
 fn with_runtimes(prefix: &str, php: &[&str], bun: &[&str]) -> Settings {
     let mut s = settings(prefix);
@@ -962,7 +961,6 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
             .map(|(cli, version)| (cli.to_owned(), version.to_owned())),
         ),
         conn_server: None,
-        nats_server: Some("2.15.2".into()),
         actionlint: Some("1.7.12".into()),
         mold: Some("3.0.0".into()),
         cargo_nextest: Some("0.9.154".into()),
@@ -1016,9 +1014,6 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "grok/2.0.21",
             "grok/2.0.20",
             "grok/2.0.19",
-            "nats-server/2.15.2",
-            "nats-server/2.15.1",
-            "nats-server/2.14.0",
             "actionlint/1.7.12",
             "actionlint/1.7.11",
             "mold/3.0.0",
@@ -1054,7 +1049,6 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("codex/current", "0.177.1"),
         ("agy/current", "1.5.30"),
         ("grok/current", "2.0.21"),
-        ("nats-server/current", "2.15.2"),
         ("actionlint/current", "1.7.12"),
         ("mold/current", "3.0.0"),
         ("cargo-nextest/current", "0.9.154"),
@@ -1092,8 +1086,6 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     // A Conn Server's Antigravity and Grok still run the releases they started with.
     refs.record_path(&root, &at("agy/1.5.13/agy"));
     refs.record_path(&root, &at("grok/2.0.20/grok"));
-    // A live NATS test still runs the `nats-server` it started with.
-    refs.record_path(&root, &at("nats-server/2.15.1/nats-server"));
     refs.record_path(&root, &at("mold/2.1.0/bin/mold"));
     refs.record_path(&root, &at("cargo-nextest/0.9.152/cargo-nextest"));
 
@@ -1133,9 +1125,6 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "grok/2.0.21",
         "grok/current",
         "grok/2.0.20",
-        "nats-server/2.15.2",
-        "nats-server/current",
-        "nats-server/2.15.1",
         "actionlint/1.7.12",
         "actionlint/current",
         "mold/3.0.0",
@@ -1173,7 +1162,6 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "codex/0.175.0",
         "agy/1.5.10",
         "grok/2.0.19",
-        "nats-server/2.14.0",
         "actionlint/1.7.11",
         "mold/2.0.0",
         "cargo-nextest/0.9.153",
@@ -2837,119 +2825,6 @@ fn conn_server_prune_preserves_last_usable_installation() {
     prune(&pin_missing);
     assert!(conn_server::conn_server_installed(&root, &pinned));
     assert!(!conn_servers.join(&digest).exists());
-}
-
-/// `app-dev` fetches the pinned `nats-server` ([`ServerBinary::pinned`]) into the parts cache, unpacks it, then links
-/// `nats-server/current` and `bin/nats-server`, which development containers' `ORBIT_TEST_NATS_SERVER` names; `app-prod`
-/// installs none of it.
-#[test]
-fn only_app_dev_installs_the_pinned_nats_server_for_live_tests() {
-    let s = settings("orbit");
-    let nats = ServerBinary::pinned();
-    let archive = format!("/var/cache/orbit/runtime-parts/{}", nats.sha256);
-    let steps = install_dev(&s);
-    let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
-    let unpack = at(&|st| {
-        *st == Step::RuntimeTool(Tool::NatsServer {
-            root: "/opt/orbit-runtime".into(),
-            version: NATS_SERVER_VERSION.into(),
-            archive: Download {
-                url: nats.url.to_owned(),
-                sha256: nats.sha256.to_owned(),
-                dest: archive.clone(),
-            },
-        })
-    })
-    .expect("app-dev unpacks the pinned nats-server");
-    let current = at(&|st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/nats-server/current"))
-        .unwrap();
-    assert!(unpack < current);
-    let links = links(&steps);
-    assert_eq!(
-        links["/opt/orbit-runtime/nats-server/current"],
-        NATS_SERVER_VERSION
-    );
-    assert_eq!(
-        links["/opt/orbit-runtime/bin/nats-server"],
-        "../nats-server/current/nats-server"
-    );
-    // Tree pruning keeps the release.
-    let Some(Step::RuntimePrune { keep, .. }) = steps.last() else {
-        panic!("the plan ends with the prune");
-    };
-    assert_eq!(keep.nats_server.as_deref(), Some(NATS_SERVER_VERSION));
-
-    let prod = install(&s);
-    assert!(!prod.iter().any(
-        |st| matches!(st, Step::Fetch { url, .. } if *url == nats.url)
-            || matches!(st, Step::RuntimeTool(Tool::NatsServer { .. }))
-            || matches!(st, Step::Link { path, .. } if path.contains("nats-server"))
-    ));
-    assert_eq!(Layout::of(&NodeRuntimes::default()).nats_server, None);
-}
-
-/// The `nats-server` release unpacks without its top folder, proves its version in a scratch home and publishes once; an
-/// archive that holds another version, or no executable, publishes nothing.
-#[test]
-fn nats_server_unpacks_once_and_refuses_another_version() {
-    let _serial = stub_runs();
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let root = dir.join("opt/orbit-runtime");
-    let archive = |name: &str, version: &str, line: &str, executable: bool| {
-        let top = super::super::nats::release_folder(version);
-        let src = dir.join(format!("{name}.src"));
-        let binary = src.join(&top).join("nats-server");
-        write_exec(
-            &binary,
-            &format!(
-                "#!/bin/sh\n[ \"$1\" = --version ] || exit 6\n[ \"$HOME\" != \"{}\" ] || exit 5\necho '{line}'\n",
-                std::env::var("HOME").unwrap_or_default()
-            ),
-        );
-        if !executable {
-            fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        fs::write(src.join(&top).join("LICENSE"), "license").unwrap();
-        let path = dir.join(name);
-        tar(&["-czf"], &path, &src, &top);
-        path
-    };
-    let tool = |version: &str, archive: &Path| Tool::NatsServer {
-        root: root.to_str().unwrap().to_owned(),
-        version: version.to_owned(),
-        archive: fixture_download(archive),
-    };
-    let release = |version: &str| root.join("nats-server").join(version);
-
-    let good = archive("good.tgz", "2.15.2", "nats-server: v2.15.2", true);
-    assert_eq!(install_tool(&tool("2.15.2", &good)), Ok(true));
-    assert_eq!(names(&release("2.15.2")), ["LICENSE", "nats-server"]);
-    assert_eq!(mode(&release("2.15.2").join("nats-server")), 0o755);
-    assert!(!root.join("nats-server/.2.15.2.stage").exists());
-    // A complete release is not unpacked again.
-    assert_eq!(install_tool(&tool("2.15.2", &good)), Ok(false));
-
-    for (name, line, executable, why) in [
-        (
-            "wrong.tgz",
-            "nats-server: v2.15.1",
-            true,
-            "holds nats-server: v2.15.1",
-        ),
-        (
-            "plain.tgz",
-            "nats-server: v2.15.3",
-            false,
-            "no executable nats-server",
-        ),
-    ] {
-        let bad = archive(name, "2.15.3", line, executable);
-        let error = install_tool(&tool("2.15.3", &bad)).unwrap_err();
-        assert!(error.contains(why), "{name}: {error}");
-        assert!(!release("2.15.3").exists(), "{name} publishes nothing");
-        assert!(!root.join("nats-server/.2.15.3.stage").exists());
-    }
 }
 
 /// `app-dev` fetches the pinned `actionlint` ([`ACTIONLINT`], the release CI's tooling job lints with) into the parts

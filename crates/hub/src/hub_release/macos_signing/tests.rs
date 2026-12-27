@@ -144,7 +144,7 @@ fn signing_app_with_version(
             Ok(serde_json::to_value(receipt).expect("receipt json"))
         });
         *slot.lock().expect("slot") = Some(Arc::clone(&agent));
-        s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(Bus::new().with_agent(agent));
     });
     if let Some(proxies) = trusted_proxies {
         let parsed = TrustedProxies::parse(proxies).expect("valid trusted proxies");
@@ -1633,8 +1633,7 @@ async fn proof_route_failure_and_timeout_prevent_arbitrary_retries(app: Applicat
 
     // Install custom failing agent on a fresh test application.
     let failing_app = crate::app::testing_builder(move |s| {
-        s.bus =
-            Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Arc::clone(&agent)));
+        s.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     })
     .create();
     let _ = app;
@@ -2010,7 +2009,7 @@ async fn repeated_failed_signing_returns_original_code_and_http_status(app: Appl
 
     let ts = state(&app).await;
     let mut s = (*ts).clone();
-    s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Arc::clone(&agent)));
+    s.bus = Arc::new(Bus::new().with_agent(Arc::clone(&agent)));
     seed_mini(&s, &agent).await;
     let hub = hub_caller(&s).await.expect("hub caller");
 

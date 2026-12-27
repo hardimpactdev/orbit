@@ -1,39 +1,29 @@
-//! The phase progress of running Operations. Agents report each phase of a whole action on
-//! `<prefix>.agent.<node>.progress`; the Hub keeps the latest state of each phase per Operation, in the order the
-//! phases started, and `GET /operations/{id}` shows it. Reports are plain NATS: a lost one changes nothing, as the receipt
+//! The phase progress of running Operations. Agents report each phase of a whole action
+//! ([`ask::PROGRESS`]); the Hub keeps the latest state of each phase per Operation, in the order the
+//! phases started, and `GET /operations/{id}` shows it. A lost report changes nothing, as the result
 //! names every phase again.
 
+use bytes::Bytes;
 use chrono::Utc;
-use futures::StreamExt;
 use orbit_hub_shared_operations::ProgressPhase;
-use orbit_proto::{Progress, subject};
+use orbit_proto::{Progress, ask};
 use uuid::Uuid;
 
 use crate::{
     AppState,
+    asks::{self, Failure},
     db::{self, Result, sql, ts},
 };
 
-/// Records reports until the subscription ends.
-pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let mut sub = state
-        .nats
-        .subscribe(subject::progress_all(&state.subject_prefix))
-        .await?;
-    state.nats.flush().await?;
-    while let Some(msg) = sub.next().await {
-        let Some(node) = subject::progress_node(&state.subject_prefix, &msg.subject) else {
-            continue;
-        };
-        let Ok(p) = serde_json::from_slice::<Progress>(&msg.payload) else {
-            tracing::warn!(subject = %msg.subject, "bad progress report");
-            continue;
-        };
-        if let Err(err) = record(node, &p).await {
-            tracing::error!(%err, order = %p.order, "store progress");
-        }
-    }
-    anyhow::bail!("progress subscription ended")
+/// Records reports from now on. A lost one changes nothing, so the node waits for no answer.
+pub fn answer(state: &AppState) {
+    state
+        .asks
+        .on(ask::PROGRESS, async |node: String, payload: Bytes| {
+            let progress: Progress = asks::read(&payload)?;
+            record(&node, &progress).await?;
+            Ok::<_, Failure>(())
+        });
 }
 
 /// Stores one report of a running Operation on `node`. Answers whether it was taken: a report for another node's

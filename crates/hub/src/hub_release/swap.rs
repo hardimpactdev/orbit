@@ -12,7 +12,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
 use super::install::{self, LAYOUTS, Layout};
-use super::{Outcome, ResultRecord, backup, broker_config, records};
+use super::{Outcome, ResultRecord, backup, records};
 
 pub(super) const ARG: &str = "release-swap";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(30);
@@ -398,7 +398,6 @@ impl UnitState {
 trait Host {
     async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState>;
     async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()>;
-    async fn apply_broker_config(&mut self, commit: &str) -> Result<()>;
     fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()>;
     async fn stop(&mut self, layout: &Layout) -> Result<()>;
     async fn restore(&mut self, source: &Path) -> Result<()>;
@@ -421,20 +420,6 @@ async fn select_boot(host: &mut impl Host, selected: &Layout, other: &Layout) ->
 
 /// `interrupted` says why an already started swap only recovers the previous Hub.
 async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) -> ResultRecord {
-    // Apply and reload the Hub host's own NATS broker config before flipping the Hub symlink
-    // or starting the new Hub. Rolling back the Hub does not revert the broker config because
-    // the newer broker config is a superset that the older Hub accepts.
-    if interrupted.is_none()
-        && !plan.rollback
-        && let Err(err) = host.apply_broker_config(&plan.target).await
-    {
-        return ResultRecord::error(
-            Outcome::Failed,
-            "hub.release_swap_failed",
-            format!("Could not apply the Hub's NATS broker config. {err:#}"),
-            Some(plan.snapshot.clone()),
-        );
-    }
     let previous = plan.previous_layout();
     let target = plan.target_layout();
     let candidate = async {
@@ -457,8 +442,6 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
     let Err(err) = candidate else {
         return ResultRecord::verified(plan.snapshot.clone());
     };
-    // Switching back to the previous Hub intentionally keeps any applied broker config in place:
-    // the newer broker config is a superset that the previous Hub accepts.
     let recovery: Result<()> = async {
         // A unit can disappear after preflight. If stop fails, confirm the
         // target is down before replacing SQLite or starting another writer.
@@ -498,7 +481,6 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
 struct System<'a> {
     plan: &'a Plan,
     http: reqwest::Client,
-    hub_pid: Option<u32>,
 }
 
 impl Host for System<'_> {
@@ -516,22 +498,11 @@ impl Host for System<'_> {
     }
 
     async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
-        self.hub_pid = Some(
-            service_pid(layout)
-                .await
-                .filter(|&pid| runs_binary(pid, &install::binary(layout, commit)))
-                .context("the previous unit is not running the selected Hub binary")?,
-        );
-        Ok(())
-    }
-
-    async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
-        let pid = self
-            .hub_pid
-            .context("running Hub process ID is unavailable")?;
-        let new_binary = install::binary(self.plan.target_layout(), commit);
-        broker_config::apply_on_host(&new_binary, pid, &self.plan.database, false).await?;
-        Ok(())
+        service_pid(layout)
+            .await
+            .filter(|&pid| runs_binary(pid, &install::binary(layout, commit)))
+            .context("the previous unit is not running the selected Hub binary")
+            .map(drop)
     }
 
     fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()> {
@@ -589,7 +560,6 @@ impl<'a> System<'a> {
             http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
                 .timeout(Duration::from_secs(2))
                 .build()?,
-            hub_pid: None,
         })
     }
 
@@ -649,15 +619,6 @@ async fn service_pid(layout: &Layout) -> Option<u32> {
         .filter(|&pid| pid != 0)
 }
 
-/// The unit whose main process is this Hub: `<prefix>-hub.service` or `<prefix>-gateway.service`.
-pub(crate) async fn serving_unit() -> Result<&'static str> {
-    let main_pids = [
-        service_pid(&LAYOUTS[0]).await,
-        service_pid(&LAYOUTS[1]).await,
-    ];
-    unit_of(&LAYOUTS, main_pids, std::process::id())
-}
-
 /// The one Hub unit that runs on this host and its main process, for a command that is not the Hub itself.
 pub(crate) async fn running_unit() -> Result<(&'static str, u32)> {
     let mut running = Vec::new();
@@ -674,20 +635,6 @@ pub(crate) async fn running_unit() -> Result<(&'static str, u32)> {
         running.len()
     );
     Ok(running[0])
-}
-
-fn unit_of(layouts: &[Layout; 2], main_pids: [Option<u32>; 2], pid: u32) -> Result<&str> {
-    layouts
-        .iter()
-        .zip(main_pids)
-        .find(|(_, main)| *main == Some(pid))
-        .map(|(layout, _)| layout.service.as_str())
-        .with_context(|| {
-            format!(
-                "neither {} nor {} runs this Hub",
-                layouts[0].service, layouts[1].service
-            )
-        })
 }
 
 fn runs_binary(pid: u32, binary: &Path) -> bool {
@@ -893,18 +840,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_hub_restarts_only_the_prefixed_unit_that_runs_it() {
-        let layouts = install::layouts(Path::new("/opt"), "orbit-alt");
-        let unit = |main_pids| unit_of(&layouts, main_pids, 42);
-        assert_eq!(unit([Some(42), None]).unwrap(), "orbit-alt-hub.service");
-        assert_eq!(
-            unit([Some(7), Some(42)]).unwrap(),
-            "orbit-alt-gateway.service"
-        );
-        assert!(unit([Some(7), None]).is_err());
-    }
-
     /// The helper's unit has no Hub environment, so a coexisting Hub hands it the prefix.
     #[test]
     fn a_prefixed_hub_launches_a_helper_that_accepts_its_plan() {
@@ -1042,7 +977,6 @@ mod tests {
         stop_failure: Option<String>,
         database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
-        broker_config_error: Option<String>,
         /// The units that start at boot, and the one systemctl call about them that fails once.
         enabled: std::collections::BTreeSet<String>,
         boot_failure: Option<&'static str>,
@@ -1104,15 +1038,6 @@ mod tests {
         async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
             assert!(install::binary(layout, commit).is_file());
             self.units.push(format!("show {}", layout.service));
-            Ok(())
-        }
-
-        async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
-            self.events.push(format!("broker_config:{commit}"));
-            if let Some(err) = &self.broker_config_error {
-                anyhow::bail!("{err}");
-            }
-            self.events.push("broker_reload".into());
             Ok(())
         }
 
@@ -1642,50 +1567,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_release_applies_and_reloads_broker_config_before_starting_new_hub() {
-        let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
-        let mut host = Fake::default();
-        let outcome = switch(&plan, &mut host, None).await;
-        assert_eq!(outcome.outcome, Outcome::Verified);
-        assert_eq!(
-            host.events,
-            [
-                format!("broker_config:{}", plan.target),
-                "broker_reload".into(),
-                format!("flip:{}", plan.target),
-                format!("probe:{}", plan.target),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn broker_config_failure_fails_before_swap_so_old_hub_keeps_running() {
-        let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
-        let mut host = Fake {
-            broker_config_error: Some("nats-server -t failed Bearer synthetic-bridge-value".into()),
-            ..Fake::default()
-        };
-        let outcome = switch(&plan, &mut host, None).await;
-        assert_eq!(outcome.outcome, Outcome::Failed);
-        assert_eq!(
-            outcome.error_code.as_deref(),
-            Some("hub.release_swap_failed")
-        );
-        assert!(
-            outcome
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("nats-server -t failed")
-        );
-        assert!(!outcome.message.unwrap().contains("synthetic-bridge-value"));
-        assert_eq!(host.events, [format!("broker_config:{}", plan.target)]);
-    }
-
-    #[tokio::test]
-    async fn explicit_rollback_does_not_revert_broker_config() {
+    async fn an_explicit_rollback_only_flips_and_probes() {
         let root = tempfile::tempdir().unwrap();
         let mut plan = plan(root.path());
         plan.rollback = true;
@@ -1714,8 +1596,6 @@ mod tests {
         assert_eq!(
             host.events,
             [
-                format!("broker_config:{}", plan.target),
-                "broker_reload".into(),
                 format!("flip:{}", plan.target),
                 format!("probe:{}", plan.target),
                 format!("flip:{}", plan.previous),

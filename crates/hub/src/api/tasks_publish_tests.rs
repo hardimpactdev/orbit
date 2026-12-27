@@ -541,30 +541,24 @@ async fn parked(app: &Application, instance: i64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review() {
-    let live = crate::nats_auth::tests::Live::start(&[]).await;
+async fn tasks_publication_publishes_the_checked_draft_before_review() {
     let git = Git::new();
     let (github, api) = GitHub::start(Arc::clone(&git)).await;
-    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_with({
         let git = Arc::clone(&git);
         move |state| {
             state.github_api = api.as_str().into();
             state.task_git_remote = Some(git.remote.clone());
-            state.nats = nats.clone();
             let agent = bus::fake::Agent::new({
                 let store = state.artifacts.clone();
                 let git = Arc::clone(&git);
                 move |kind, params| git.order(&store, kind, params)
             });
-            state.bus =
-                Arc::new(bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+            state.bus = Arc::new(bus::Bus::new().with_agent(agent));
         }
     });
     app.scope(async || {
         let (s, project) = ready(&app).await;
-        s.bus.setup().await.unwrap();
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
             .await

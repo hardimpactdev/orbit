@@ -29,9 +29,8 @@ use crate::{
 /// How long the Hub waits for an agent to answer an action.
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the Hub waits for `conn.session_issue` and `conn.session_revoke`: covers one full
-/// JetStream [`orbit_proto::jetstream::ACK_WAIT`] redelivery (30 s) if `orbit-agent` restarts right after
-/// pulling the order during a swap, plus normal execution margin.
+/// How long the Hub waits for `conn.session_issue` and `conn.session_revoke`: covers a restart of `orbit-agent` in the middle
+/// of a swap, after which the Hub calls the same order again.
 pub const CONN_SESSION_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the Hub waits for `role.add` and `role.remove`, which download and install software.
@@ -1340,7 +1339,6 @@ pub async fn require_online(
     }
 }
 
-/// Sends one action to a node over NATS and returns its output.
 /// Makes `node` serve the PHP and Bun minors its Instances run before an Instance create or deploy sends a selection:
 /// converges the node's app roles when the runtime set it reports differs ([`crate::state::ConvergeRuntimes`]).
 pub async fn ensure_runtimes(state: &AppState, node: &str) -> Result<(), JobError> {
@@ -1376,7 +1374,7 @@ pub async fn send_step(
     send_order(state, node, kind, params, order_id(kind, Some(step))).await
 }
 
-/// Retry budget for transient NATS `NoResponders` on `node`.
+/// Retry budget for transient `NoResponders` on `node`.
 ///
 /// Returns [`crate::bus::NO_RESPONDERS_RETRY_BUDGET`] while the node is online in presence (e.g.
 /// mid-restart within the 15 s presence TTL) or has an active node-level lock (such as an in-flight
@@ -1390,27 +1388,21 @@ pub fn call_retry_window(state: &AppState, node: &str) -> Duration {
     }
 }
 
-/// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
-/// node's key, as an order is.
+/// Why nothing can be ordered of `node`: with its first report it tells the Hub its seal key.
+pub fn never_checked_in(node: &str) -> String {
+    format!("node {node} has not checked in yet: its agent reports once it is connected")
+}
+
+/// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`].
 pub async fn call<C: rpc::Call>(
     state: &AppState,
     node: &str,
     call: &C,
 ) -> Result<C::Reply, String> {
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found")),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            ));
-        }
-        Some(Some(key)) => key,
-    };
     state
         .bus
         .call_retrying(
             node,
-            &recipient,
             call,
             call_timeout(C::KIND),
             call_retry_window(state, node),
@@ -1423,7 +1415,7 @@ struct ZeroizingParams(Value);
 
 impl Drop for ZeroizingParams {
     fn drop(&mut self) {
-        orbit_proto::seal::zeroize_value(&mut self.0);
+        orbit_proto::zeroize_value(&mut self.0);
     }
 }
 
@@ -1481,34 +1473,23 @@ pub async fn send_order_receipt_outcome(
     if !state.node_states.reads_present_names(node) {
         former_names::apply(kind, &mut params.0);
     }
-    // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
+    // Nobody can answer yet, so the order is refused here instead of waited out.
+    match db::node_seal_key(node).await.map_err(db_err)? {
         None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
-        }
-        Some(Some(key)) => key,
-    };
-    let order = Order::sealed(
+        Some(None) => return Err(never_checked_in(node).into()),
+        Some(Some(_)) => {}
+    }
+    let order = Order {
         id,
-        kind.into(),
-        node,
-        &params.0,
-        Utc::now() + timeout,
-        &recipient,
-    )
-    .map_err(|err| format!("seal the order for node {node}: {err}"))?;
-    // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
-    drop(params);
+        kind: kind.into(),
+        params: std::mem::take(&mut params.0),
+        expires_at: Utc::now() + timeout,
+    };
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
     let retry_budget = call_retry_window(state, node);
     Box::pin(cancel::send_outcome(
         &state.bus,
         node,
-        &recipient,
         &order,
         timeout,
         retry_budget,
@@ -1533,14 +1514,11 @@ pub async fn wait_order_receipt(
     state.bus.wait_receipt(node, order_id, timeout).await
 }
 
-/// Recalls a finished order's authoritative result from the Orbit Agent's durable journal without
-/// ever executing or replaying the action. Sends an already-expired, secret-free empty-params
-/// order under the exact persisted `(order_id, kind)` so the agent's journal answers stored
-/// results directly and refuses execution if no journal entry exists.
+/// Recalls a finished order's authoritative result from the Orbit Agent's journal ([`rpc::OrderOutcome`]). Nothing runs: an
+/// order the node never began, or has not ended, is refused as `operation.no_result`.
 pub async fn recall_order_journal(
     state: &AppState,
     node: &str,
-    kind: &str,
     order_id: &str,
     timeout: Duration,
 ) -> Result<orbit_proto::ActionResult, JobError> {
@@ -1550,27 +1528,18 @@ pub async fn recall_order_journal(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
-        }
-        Some(Some(key)) => key,
+    let call = rpc::OrderOutcome {
+        id: order_id.to_owned(),
+        wait_seconds: 0,
     };
-    let expired_at = Utc::now() - chrono::Duration::seconds(60);
-    let probe = Order::sealed(
-        order_id.to_owned(),
-        kind.to_owned(),
-        node,
-        &serde_json::json!({}),
-        expired_at,
-        &recipient,
-    )
-    .map_err(|err| format!("seal journal recall probe for node {node}: {err}"))?;
-    state.bus.send(node, &probe, timeout).await
+    let retry = call_retry_window(state, node);
+    match state.bus.call_retrying(node, &call, timeout, retry).await? {
+        rpc::OrderOutcomeReply::Ended(result) => Ok(result),
+        _ => Err(JobError::coded(
+            "operation.no_result",
+            format_args!("node {node} has no result of order {order_id}"),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1984,10 +1953,6 @@ mod tests {
         assert_eq!(
             action_timeout(action::CONN_SESSION_REVOKE),
             CONN_SESSION_ACTION_TIMEOUT
-        );
-        assert!(
-            CONN_SESSION_ACTION_TIMEOUT > orbit_proto::jetstream::ACK_WAIT,
-            "conn session actions must survive a mid-swap ACK_WAIT redelivery"
         );
     }
 
@@ -2429,10 +2394,8 @@ mod order_id_tests {
     ) {
         let mut s = (*crate::api::tests::state(&app).await).clone();
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"managers": []})));
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
-                .with_agent(std::sync::Arc::clone(&agent)),
-        );
+        s.bus =
+            std::sync::Arc::new(crate::bus::Bus::new().with_agent(std::sync::Arc::clone(&agent)));
         crate::db::insert_node("nick", "h", &[], Utc::now())
             .await
             .unwrap();

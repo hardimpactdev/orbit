@@ -468,7 +468,7 @@ pub async fn require_access(
         })
 }
 
-/// Node names are one NATS subject token: letters, digits, `-` and `_`, at most 63.
+/// Node names are one token of a bus subject: letters, digits, `-` and `_`, at most 63.
 pub fn valid_node_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name

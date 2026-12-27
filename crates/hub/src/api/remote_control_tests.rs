@@ -148,7 +148,7 @@ async fn granted(app: &Application, answer: &Http, instance: i64, node: &str, ip
     let Ok(Reply::Answer(token)) = token_op::decode(200, &answer.bytes) else {
         panic!("a 200 token decodes");
     };
-    let public = state(app).await.nats_keys.remote_control_public_key();
+    let public = state(app).await.keys.remote_control_public_key();
     let now = Utc::now().timestamp();
     let claims = verify(&token.token, &public, instance, now).expect("the guest accepts it");
     assert_eq!(claims.v, 1);
@@ -398,7 +398,7 @@ async fn node_remote_control_checks_access_platform_and_opt_in_before_minting(ap
     .unwrap();
     node_refused(&issue("mini", OUTSIDER_IP).await, &NODE_ACCESS_REQUIRED);
     node_refused(&issue("mini", STRANGER_IP).await, &PEER_IDENTITY_UNKNOWN);
-    let public = state(&app).await.nats_keys.remote_control_public_key();
+    let public = state(&app).await.keys.remote_control_public_key();
     for (ip, name, address) in [
         (VIEWER_IP, VIEWER, "10.44.0.42"),
         (ADMIN_IP, ADMIN, "10.44.0.41"),
@@ -568,7 +568,7 @@ async fn devices_token_needs_a_grant_the_switch_and_an_online_mac(app: Applicati
         &UNAVAILABLE,
     );
     let before = operation_count().await;
-    let public = state(&app).await.nats_keys.remote_control_public_key();
+    let public = state(&app).await.keys.remote_control_public_key();
     for (query, scope) in [
         (read, DeviceScope::Read),
         ("?scope=operate", DeviceScope::Operate),
@@ -669,9 +669,7 @@ async fn devices_switch_waits_for_a_reserved_relay_port(app: Application) {
 fn with_mac_agent() -> Application {
     crate::app::testing_mcp_with(|state| {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"dropped": 0})));
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

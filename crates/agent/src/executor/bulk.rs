@@ -28,7 +28,7 @@ const FETCH: Duration = Duration::from_secs(3600);
 pub(super) fn lane(ctx: &Context) -> Result<&Arc<Lane>, String> {
     ctx.lane
         .as_ref()
-        .ok_or_else(|| "NATS is not available on this agent".to_owned())
+        .ok_or_else(|| "the bulk lane is not available on this agent".to_owned())
 }
 
 pub(super) fn error(error: &Error) -> ActionError {

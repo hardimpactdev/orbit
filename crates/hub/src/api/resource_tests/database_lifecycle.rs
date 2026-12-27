@@ -9,9 +9,7 @@ use serde_json::json;
 fn scripted_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 /// Destroying an Instance clears it as owner of its databases in the same transaction, so their test pools keep

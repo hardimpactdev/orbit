@@ -5,12 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-egress = ["dep:flate2"]
+egress = []
 macos-signing-plist = ["dep:plist"]
 
 [dependencies]
 plist = { version = "1", optional = true }
-async-nats.workspace = true
+orbit-bus-proto.workspace = true
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-hub-operations.workspace = true
 bytes = "1"
@@ -19,9 +19,6 @@ semver = "1"
 serde_yaml_ng = "0.10"
 toml = "0.8"
 tokio = { workspace = true, features = ["io-util", "sync", "time", "macros"] }
-flate2 = { version = "1", optional = true }
-futures.workspace = true
-tracing.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,7 +26,9 @@ uuid.workspace = true
 base64.workspace = true
 crypto_box = { version = "0.9", features = ["seal"] }
 curve25519-dalek = "4"
+data-encoding = "2"
 ed25519-dalek = { version = "2", default-features = false }
+getrandom = "0.4"
 sha1_smol = "1"
 sha2.workspace = true
 zeroize = { workspace = true, features = ["serde"] }

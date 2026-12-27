@@ -12,10 +12,10 @@
 
 mod app_dev;
 mod app_prod;
+mod bus;
 mod database;
 mod dns;
 mod ingress;
-pub(crate) mod nats;
 mod vpn;
 mod websocket;
 
@@ -46,7 +46,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &app_dev::AppDev,
     &app_prod::AppProd,
     &database::Database,
-    &nats::Nats,
+    &bus::Bus,
     &vpn::Vpn,
     &dns::Dns,
     &Hub,
@@ -85,13 +85,6 @@ pub(crate) trait Playbook: Sync {
     /// ([`orbit_proto::IMMUTABLE_ROLES`]). `node:role:relocate` skips the generic refusal for it only; `node:role:add`
     /// and `node:role:remove` still refuse the role.
     fn overrides_immutability(&self) -> bool {
-        false
-    }
-
-    /// Whether the role's one `node_roles` row moves from the source to the target at the cutover, instead of the
-    /// target holding its own `pending` row meanwhile: SQLite keeps a singleton such as `nats` on one row
-    /// (`node_roles_single_nats`). A continuation then names a source that no longer holds the role.
-    fn moves_row(&self) -> bool {
         false
     }
 
@@ -278,16 +271,14 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
 pub async fn job(state: AppState, op: Operation) -> JobResult {
     let movement = Movement::of(state, &op)?;
     // A queued relocation defers recording `continued` or marking the target role `pending` until
-    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Hub restart). A playbook that
-    // moves the role's one row at the cutover ([`Playbook::moves_row`]) gives the target no `pending` row.
+    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Hub restart).
     if load_step(CUTOVER).await?.is_none() && load_step(ROLLBACK).await?.is_none() {
         if op.input["continued"] == Value::Bool(true) {
             record_continued(&op).await.map_err(db_err)?;
-        } else if !movement.playbook.moves_row()
-            && db::get_role(&op.node, movement.playbook.role())
-                .await
-                .map_err(db_err)?
-                .is_none()
+        } else if db::get_role(&op.node, movement.playbook.role())
+            .await
+            .map_err(db_err)?
+            .is_none()
         {
             db::set_role(&op.node, movement.playbook.role(), "pending", Utc::now())
                 .await
@@ -396,9 +387,6 @@ impl Movement {
         db::transaction(async |_| {
             let now = Utc::now();
             self.playbook.cutover(self, now).await?;
-            if self.playbook.moves_row() {
-                db::delete_role(from, role).await?;
-            }
             db::set_role(to, role, "active", now).await?;
             if self.playbook.exclusive() {
                 ensure_one_active(role).await?;
@@ -452,13 +440,7 @@ impl Movement {
         // goes: a `failed` row left behind would block `node:converge` and a retry. Only a rollback that may have
         // left the role on the host keeps it, `failed`, for an operator to remove.
         match rollback {
-            // A moved row never reached the target: the source keeps it.
-            Ok(()) if self.playbook.moves_row() => {}
             Ok(()) => db::delete_role(&self.to, self.role).await.map_err(db_err)?,
-            Err(cleanup) if self.playbook.moves_row() => {
-                error =
-                    error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));
-            }
             Err(cleanup) => {
                 error =
                     error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));

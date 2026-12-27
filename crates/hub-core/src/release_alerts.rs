@@ -1,5 +1,5 @@
 //! Release alerts for automatic production deployments: records a `release:alert` Activity entry (which also publishes
-//! `activity.created` over NATS realtime events) and optionally posts a signed webhook when
+//! `activity.created` as a notice on the message bus) and optionally posts a signed webhook when
 //! `ORBIT_RELEASE_ALERT_WEBHOOK_URL` and `ORBIT_RELEASE_ALERT_WEBHOOK_SECRET` are configured.
 //!
 //! Ported from Orbit's `App\Domain\Releases\{ReleaseAlertKind, GatewayReleaseAlertNotifier}`,

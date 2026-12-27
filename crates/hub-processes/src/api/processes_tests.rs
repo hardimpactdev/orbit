@@ -1,4 +1,4 @@
-//! Process handler tests against an in-memory database. NATS is not running, so agent contact
+//! Process handler tests against an in-memory database. There is no message bus, so agent contact
 //! is tested through the offline paths; the local run covers the agent paths.
 
 use laravel::Application;
@@ -251,9 +251,7 @@ fn busy_process_app() -> Application {
     crate::app::testing_with(|state| {
         let agent = crate::bus::fake::Agent::new(|_, _| Err("process test".into()));
         agent.hold_kind(orbit_proto::action::PROCESS_CREATE);
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -522,9 +520,7 @@ async fn recorded_named(name: &str, runtime: &str, spec: Value) -> i64 {
 fn with_online_agent() -> Application {
     crate::app::testing_with(|s| {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"state": "active"})));
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -753,9 +749,7 @@ fn without_containers() -> Application {
             )),
             _ => Ok(json!({"state": "running"})),
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -778,9 +772,7 @@ fn judging_units() -> Application {
             )),
             _ => Ok(json!({"state": "active"})),
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -866,52 +858,6 @@ async fn a_failed_docker_process_without_a_container_is_repaired_by_its_update(a
     let p = db::processes::get_process(id).await.unwrap().unwrap();
     assert_eq!(p.status, "active");
     assert_eq!(p.spec["image"], image);
-}
-
-#[laravel::test(app = without_containers)]
-async fn logs_follow_names_the_instances_container_journal(app: Application) {
-    let s = with_node(&app).await;
-    mark_online(&s, "n1").await;
-    with_instance().await;
-    let (_, res) = call(
-        &s,
-        Method::POST,
-        P,
-        Some(
-            json!({"target_type": "instance", "target_id": 5, "name": "queue", "runtime": "systemd",
-                    "command": ["php", "artisan", "queue:work"]}),
-        ),
-    )
-    .await;
-    let id = res["data"]["input"]["process"].as_i64().unwrap();
-    let response = super::logs(
-        app.resolve::<crate::AppState>().await,
-        axum::extract::Path(id.to_string()),
-        Ok(axum::extract::Query(super::LogsQuery {
-            lines: Some(5),
-            follow: Some(true),
-        })),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        response.headers()[axum::http::header::CONTENT_TYPE],
-        "application/x-ndjson"
-    );
-    let agent = s.bus.agent().unwrap();
-    let sent = agent
-        .runs()
-        .into_iter()
-        .find(|r| r.kind == orbit_proto::action::LOG_STREAMS_APPLY)
-        .expect("an agent log stream");
-    assert_eq!(sent.params["streams"][0]["lines"], 5);
-    assert_eq!(
-        sent.params["streams"][0]["source"],
-        json!({
-            "type": "process", "process_id": id, "name": "queue",
-            "instance_id": 5, "production": false,
-        })
-    );
 }
 
 fn docker_body() -> Value {

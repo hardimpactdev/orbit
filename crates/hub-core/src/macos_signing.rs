@@ -32,7 +32,7 @@
 //! [`ApprovedRelease`], [`ApprovedBinaryRelease`], or [`ApprovedChromiumRelease`] binding an
 //! immutable `expected_input_sha256`.
 //!
-//! Artifacts travel exclusively through the existing JetStream object channels (`<prefix>-in-<node>`
+//! Artifacts travel exclusively through the bulk lane (`<prefix>-in-<node>`
 //! and `<prefix>-out-<node>`) with immutable byte-count and SHA-256 verification on both ends.
 //! Sealed [`SignOrder`] payloads and SQLite `operations` records never store raw archive bytes.
 //!
@@ -2210,7 +2210,7 @@ pub struct SigningTimeouts {
     /// Overall budget for the spawned Operation (agent order + transfers + signed output readback
     /// + durable retention when enabled).
     pub operation: Duration,
-    /// Best-effort budget for each post-run JetStream object deletion.
+    /// Best-effort budget for each post-run object deletion.
     pub cleanup: Duration,
 }
 
@@ -3155,7 +3155,7 @@ fn validate_idempotency_key(key: &str) -> Result<(), SignError> {
 
 /// Hub internal release entry point: signs one approved unsigned macOS `.app` ZIP on `mini`
 /// using the existing Hub authorization, idempotency, Operation, sealed order bus, and
-/// JetStream object transfer channels.
+/// the bulk lane.
 ///
 /// Repeated requests with an already-seen `(caller, idempotency_key)` never return a new
 /// [`SignedRelease`]: concurrent or running/queued repeats fail with [`SignError::InProgress`],
@@ -3339,7 +3339,7 @@ pub async fn sign_artifact_bytes(
 /// Conn Server `.app` ZIP or Darwin Agent standalone arm64 `orbit-agent` `tar.gz`).
 ///
 /// Reuses the exact same Hub authorization, static policy, `mini` locking, sealed order bus, and
-/// JetStream transfer pipeline as [`sign_artifact`], and durably persists the verified signed
+/// bulk-lane pipeline as [`sign_artifact`], and durably persists the verified signed
 /// output, its `.sha256` sidecar, and an authenticated `binding.json` under
 /// `<storage_root>/<operation_id>/` **before** settling the Operation as `succeeded`.
 ///
@@ -3487,7 +3487,7 @@ pub async fn sign_artifact_retained_bytes(
 /// Orbit Agent (`orbit-agent`) archive matching an exact 40-character lowercase Git `source_commit`
 /// SHA.
 ///
-/// Never mutates SQLite, never creates directories, never touches GitHub or NATS, and never
+/// Never mutates SQLite, never creates directories, never touches GitHub or a node, and never
 /// triggers signing on `mini`. Returns `Ok(None)` when no `Status::Succeeded` Darwin Agent
 /// signing Operation exists for `source_commit` (including missing, queued, running, cancelled,
 /// failed, or unreconciled `retained_pending` records, as well as records belonging to other
@@ -4340,7 +4340,7 @@ where
         try_acquire_idempotency_key(state, &caller.idempotency_scope, &request.idempotency_key)
             .await?;
 
-    // Check idempotency before touching NATS object storage, retained storage creation, or node locks.
+    // Check idempotency before touching the bulk lane, retained storage creation, or node locks.
     if let Some(existing) = idb::find(
         &caller.idempotency_scope,
         action::MACOS_APP_SIGN,
@@ -4371,7 +4371,7 @@ where
     ensure_signing_node_ready(state, &signing_node).await?;
 
     // Validate/prepare the caller-supplied Hub private storage root before claiming the signing
-    // node or staging bytes into NATS so unsafe or unwritable roots fail fast without side effects.
+    // node or staging bytes for it so unsafe or unwritable roots fail fast without side effects.
     if let Some(root) = storage_root {
         let root_owned = root.to_path_buf();
         match tokio::time::timeout(
@@ -6028,7 +6028,7 @@ async fn ensure_signing_node_ready(state: &AppState, signing_node: &str) -> Resu
     if node.seal_key.is_none() {
         return Err(SignError::NodeUnavailable {
             code: "node.offline",
-            message: format!("signing node {signing_node} has no seal key yet"),
+            message: crate::operations::never_checked_in(signing_node),
         });
     }
     if !state.presence.is_online(&node.name) {

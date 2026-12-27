@@ -1,17 +1,14 @@
-//! A single writer publishes committed policy and placement changes, including empty nodes.
+//! Answers each node its internet policy, and tells the nodes when it changed.
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     time::Duration,
 };
 
-use async_nats::jetstream::{self, kv};
-use orbit_proto::egress::{self, Instance, Manifest, Request, Snapshot};
+use orbit_bus_proto::fleet::Notice;
+use orbit_proto::{ask, egress};
 
-use crate::{
-    AppState, db,
-    node_requests::{NodeRequest, NodeRequests},
-};
+use crate::{AppState, asks::Failure, db};
 
 /// Keep membership and source lists for change detection even when their union is unchanged.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -22,7 +19,7 @@ struct Policy {
 }
 
 impl Policy {
-    fn snapshot(&self, revision: u64, origin: Option<SocketAddr>) -> Snapshot {
+    fn answer(&self, origin: Option<SocketAddr>) -> egress::Policy {
         let instances = self
             .members
             .iter()
@@ -35,14 +32,10 @@ impl Policy {
                     .filter(|host| seen.insert(*host))
                     .cloned()
                     .collect();
-                (id, Instance { allow })
+                (id, egress::Instance { allow })
             })
             .collect();
-        Snapshot {
-            revision,
-            origin,
-            instances,
-        }
+        egress::Policy { origin, instances }
     }
 }
 
@@ -92,171 +85,51 @@ async fn inventory() -> db::Result<BTreeMap<String, Policy>> {
     Ok(nodes)
 }
 
-/// Node-scoped bootstrap requests and the durable last revision for each node.
-pub struct Publisher {
-    requests: NodeRequests,
-    store: kv::Store,
-    max_payload: usize,
-    previous: BTreeMap<String, Policy>,
+/// Answers the nodes from now on. The answer is read when a node asks, so one that imports an Instance gets it with that
+/// Instance in it, whether or not it heard of the change yet.
+pub fn answer(state: &AppState) {
+    let origin = state.node_http_address;
+    state.asks.on(ask::EGRESS, move |node, _| async move {
+        let policies = inventory().await?;
+        // A node the Hub no longer records may do nothing any more, and asks nothing any more either.
+        let policy = policies
+            .get(&node)
+            .ok_or_else(|| anyhow::anyhow!("no such node"))?;
+        Ok::<_, Failure>(policy.answer(origin))
+    });
 }
 
-/// Subscribe before publishing so reconnecting nodes cannot miss the bootstrap.
-///
-/// # Errors
-/// Returns an error when the broker cannot establish the subscription or bucket.
-pub async fn start(state: &AppState) -> anyhow::Result<Publisher> {
-    let requests =
-        NodeRequests::subscribe(&state.nats, egress::request(&state.subject_prefix, "*")).await?;
-    let store = jetstream::new(state.nats.clone())
-        .create_key_value(kv::Config {
-            bucket: egress::bucket(&state.subject_prefix),
-            ..Default::default()
-        })
-        .await?;
-    Ok(Publisher {
-        requests,
-        store,
-        max_payload: state.nats.max_payload().saturating_sub(1024),
-        previous: BTreeMap::new(),
-    })
-}
-
-fn next_revision(stored: Option<&[u8]>) -> anyhow::Result<u64> {
-    let revision = match stored {
-        None => 0,
-        Some(head) => match Manifest::parse(head) {
-            Some(manifest) => manifest.revision,
-            None => Snapshot::decode(head)?.revision,
-        },
-    };
-    revision
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("egress revision exhausted"))
-}
-
-impl Publisher {
-    async fn publish(&mut self, origin: Option<SocketAddr>) -> anyhow::Result<()> {
-        let current = inventory()
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        self.previous.retain(|node, _| current.contains_key(node));
-        let mut failure = None;
-        for (node, policy) in current {
-            if self.previous.get(&node) == Some(&policy) {
-                continue;
-            }
-            match self.write(&node, &policy, origin).await {
-                Ok(()) => {
-                    self.previous.insert(node, policy);
-                }
-                Err(error) => {
-                    tracing::warn!(%node, %error, "publish egress policy");
-                    self.previous.remove(&node);
-                    failure = Some(error);
-                }
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
-
-    async fn write(
-        &self,
-        node: &str,
-        policy: &Policy,
-        origin: Option<SocketAddr>,
-    ) -> anyhow::Result<()> {
-        let key = format!("state.{node}");
-        let entry = self.store.entry(&key).await?;
-        let expected = entry.as_ref().map_or(0, |entry| entry.revision);
-        let next = next_revision(entry.as_ref().map(|entry| entry.value.as_ref()))?;
-        let (body, parts) = policy.snapshot(next, origin).encode(self.max_payload)?;
-        if !parts.is_empty() {
-            let manifest: Manifest = serde_json::from_slice(&body)?;
-            for (index, part) in parts.into_iter().enumerate() {
-                self.store.put(manifest.key(node, index), part).await?;
-            }
-        }
-        // Core NATS delivers a CAS attempt before JetStream can reject it. Only
-        // announce a snapshot on the node's key after its revision has committed.
-        self.store.update(&key, body.clone(), expected).await?;
-        let announced = self.store.put(node, body).await;
-        // A reader racing this replacement restarts its fetch from the committed head.
-        if let Some(old) = entry.and_then(|entry| Manifest::parse(&entry.value)) {
-            for index in 0..old.parts {
-                if let Err(error) = self.store.purge(&old.key(node, index)).await {
-                    tracing::warn!(%error, %node, "remove superseded egress part");
-                }
-            }
-        }
-        announced?;
-        Ok(())
-    }
-
-    async fn answer(&mut self, state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
-        let node = &request.node;
-        let action = if request.payload.is_empty() {
-            None
-        } else {
-            Some(serde_json::from_slice::<Request>(&request.payload)?)
-        };
-        // An import can beat the post-commit notification. Reconcile under the same
-        // single writer before letting the destination start the guest.
-        if matches!(action, Some(Request::Import)) {
-            self.publish(state.node_http_address).await?;
-        }
-        let head = self
-            .store
-            .get(format!("state.{node}"))
-            .await?
-            .unwrap_or_default();
-        let reply = match action {
-            Some(Request::Part { revision, index }) => match Manifest::parse(&head) {
-                Some(m) if m.revision == revision && index < m.parts => self
-                    .store
-                    .get(m.key(node, index))
-                    .await?
-                    .unwrap_or_default(),
-                _ => Default::default(),
-            },
-            _ => head,
-        };
-        request.reply.bytes(reply).await
-    }
-
-    /// Reconcile on startup, committed changes and broker reconnects. Retry only failed writes.
-    pub async fn serve(mut self, state: AppState) {
-        let mut connection = state.nats_connection.subscribe();
-        loop {
-            let failed = self
-                .publish(state.node_http_address)
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "retrying egress reconciliation");
-                })
-                .is_err();
-            let retry = tokio::time::sleep(Duration::from_secs(2));
-            tokio::pin!(retry);
-            loop {
-                tokio::select! {
-                    () = state.egress_changed.notified() => break,
-                    () = &mut retry, if failed => break,
-                    change = connection.changed() => {
-                        if change.is_err() { return; }
-                        if connection.borrow().1 {
-                            self.previous.clear();
-                            break;
-                        }
-                    }
-                    request = self.requests.next() => {
-                        let Some(request) = request else { return };
-                        if let Err(error) = self.answer(&state, request).await {
-                            tracing::warn!(%error, "answer egress snapshot request");
-                        }
+/// Tells each node whose policy changed, after the change was committed.
+pub async fn announce(state: AppState) {
+    // Nobody was told anything yet: every node asks when it connects.
+    let mut told = None;
+    loop {
+        match inventory().await {
+            Ok(current) => {
+                if let Some(told) = &told {
+                    for node in changed(told, &current) {
+                        state.bus.notify(node, Notice::Egress).await;
                     }
                 }
+                told = Some(current);
+                state.egress_changed.notified().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "read the internet policies; trying again");
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     }
+}
+
+/// The nodes whose policy is another one now.
+fn changed<'a>(
+    before: &'a BTreeMap<String, Policy>,
+    now: &'a BTreeMap<String, Policy>,
+) -> impl Iterator<Item = &'a String> {
+    now.iter()
+        .filter(|(node, policy)| before.get(*node) != Some(*policy))
+        .map(|(node, _)| node)
 }
 
 #[cfg(test)]
@@ -267,7 +140,7 @@ mod tests {
         testing::instance,
     };
     use chrono::Utc;
-    use futures::{FutureExt as _, StreamExt as _};
+    use futures::FutureExt as _;
     use laravel::Application;
 
     #[laravel::test(app = crate::testing::testing)]
@@ -282,7 +155,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let node = inventory().await.unwrap()["n1"].snapshot(1, None);
+        let node = inventory().await.unwrap()["n1"].answer(None);
         assert_eq!(
             node.instances[&id.cast_unsigned()].allow,
             ["global.org", "*.shop.org"]
@@ -293,7 +166,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn egress_snapshot_empty_union_allows_all() {
         let id = instance("shop").await;
-        let node = inventory().await.unwrap()["n1"].snapshot(1, None);
+        let node = inventory().await.unwrap()["n1"].answer(None);
         assert!(node.instances[&id.cast_unsigned()].allow.is_empty());
     }
 
@@ -329,6 +202,9 @@ mod tests {
         db::instances::delete(id).await.unwrap();
         assert!(state.egress_changed.notified().now_or_never().is_some());
         assert!(inventory().await.unwrap()["dest"].members.is_empty());
+        let emptied = inventory().await.unwrap();
+        assert!(changed(&nodes, &emptied).eq(["dest"]));
+        assert_eq!(changed(&emptied, &emptied).count(), 0);
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -364,7 +240,7 @@ mod tests {
         let before = inventory().await.unwrap();
         for node in ["n1", "dest"] {
             assert_eq!(
-                before[node].snapshot(1, None).instances[&id.cast_unsigned()].allow,
+                before[node].answer(None).instances[&id.cast_unsigned()].allow,
                 ["example.org"]
             );
         }
@@ -387,163 +263,5 @@ mod tests {
         op.finished_at = None;
         db::insert_operation(&op).await.unwrap();
         assert_eq!(inventory().await.unwrap()["dest"], before["dest"]);
-    }
-
-    #[test]
-    fn egress_snapshot_revision_survives_restart() {
-        let first = Policy::default().snapshot(next_revision(None).unwrap(), None);
-        let stored = serde_json::to_vec(&first).unwrap();
-        assert_eq!(next_revision(Some(&stored)).unwrap(), first.revision + 1);
-        assert!(next_revision(Some(b"invalid")).is_err());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_egress_snapshot_multipart_update_and_bootstrap() {
-        let key = nkeys::KeyPair::new_user();
-        let live = crate::nats_auth::tests::Live::start(&[("n1", &key)]).await;
-        let app = crate::testing::testing();
-        app.scope(async || {
-            let mut state = (*app.resolve::<AppState>().await).clone();
-            state.nats = live.hub.clone();
-            state.subject_prefix = "alt".into();
-            let id = instance("shop").await;
-            let project_id = db::instances::get(id).await.unwrap().unwrap().project_id;
-            for index in 1..32 {
-                db::instances::insert(
-                    &db::instances::NewInstance {
-                        project_id,
-                        node: "n1".into(),
-                        worker_node: None,
-                        name: format!("dev-{index}"),
-                        branch: None,
-                        root: None,
-                        domain: None,
-                        source_instance_id: None,
-                        environment: Default::default(),
-                    },
-                    Utc::now(),
-                )
-                .await
-                .unwrap();
-            }
-            let mut seed = 42_u64;
-            let domains: Vec<String> = (0..256)
-                .map(|_| {
-                    (0..4)
-                        .map(|_| {
-                            (0..62)
-                                .map(|_| {
-                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                                    char::from(b'a' + ((seed >> 32) % 26) as u8)
-                                })
-                                .collect::<String>()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(".")
-                })
-                .collect();
-            let client = live.node("n1", &key).await;
-            let mut updates = client
-                .subscribe(egress::updates("alt", "n1"))
-                .await
-                .unwrap();
-            client.flush().await.unwrap();
-            let publisher = start(&state).await.unwrap();
-            let check = async {
-                let subject = egress::request("alt", "n1");
-                let initial = updates.next().await.unwrap();
-                assert_eq!(
-                    Snapshot::decode(&initial.payload).unwrap().instances.len(),
-                    32
-                );
-                replace(Scope::Hub, &domains).await.unwrap();
-                let update = updates.next().await.unwrap().payload;
-                let manifest = Manifest::parse(&update).unwrap();
-                assert!(manifest.parts > 1);
-                let full = egress::assemble(&client, &subject, update.clone())
-                    .await
-                    .unwrap();
-                let snapshot = Snapshot::decode(&full).unwrap();
-                assert_eq!(snapshot.instances.len(), 32);
-                assert!(snapshot.instances.values().all(|i| i.allow == domains));
-                let bootstrap = client
-                    .request(subject.clone(), Default::default())
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    egress::assemble(&client, &subject, bootstrap.payload)
-                        .await
-                        .unwrap(),
-                    full
-                );
-                replace(Scope::Hub, &[]).await.unwrap();
-                let cleared = updates.next().await.unwrap();
-                assert!(Snapshot::decode(&cleared.payload).unwrap().revision > manifest.revision);
-                assert!(egress::assemble(&client, &subject, update).await.is_err());
-            };
-            tokio::select! {
-                () = publisher.serve(state.clone()) => panic!("publisher stopped"),
-                result = tokio::time::timeout(Duration::from_secs(30), check) => result.unwrap(),
-            }
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_egress_snapshot_revision_survives_restart() {
-        let key = nkeys::KeyPair::new_user();
-        let live = crate::nats_auth::tests::Live::start(&[("n1", &key)]).await;
-        let app = crate::testing::testing();
-        app.scope(async || {
-            let mut state = (*app.resolve::<AppState>().await).clone();
-            state.nats = live.hub.clone();
-            state.subject_prefix = "alt".into();
-            state.node_http_address = Some("10.0.0.1:8080".parse().unwrap());
-            let id = instance("shop").await;
-            let client = live.node("n1", &key).await;
-            let mut updates = client
-                .subscribe(egress::updates("alt", "n1"))
-                .await
-                .unwrap();
-            client.flush().await.unwrap();
-            let mut first = start(&state).await.unwrap();
-            first.publish(state.node_http_address).await.unwrap();
-            drop(first);
-            let publisher = start(&state).await.unwrap();
-            let check = async {
-                let mut next = async || {
-                    let msg = updates.next().await.unwrap();
-                    serde_json::from_slice::<Snapshot>(&msg.payload).unwrap()
-                };
-                let before = next().await;
-                let after = next().await;
-                assert!(after.revision > before.revision);
-                assert_eq!(after.origin, state.node_http_address);
-                let reply = client
-                    .request(egress::request("alt", "n1"), Default::default())
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Snapshot>(&reply.payload).unwrap(),
-                    after
-                );
-                replace(Scope::Hub, &["example.org".into()]).await.unwrap();
-                let changed = next().await;
-                assert!(changed.revision > after.revision);
-                assert_eq!(
-                    changed.instances[&id.cast_unsigned()].allow,
-                    ["example.org"]
-                );
-                db::instances::delete(id).await.unwrap();
-                assert!(next().await.instances.is_empty());
-            };
-            tokio::select! {
-                () = publisher.serve(state.clone()) => panic!("publisher stopped"),
-                result = tokio::time::timeout(Duration::from_secs(10), check) => result.unwrap(),
-            }
-        })
-        .await;
     }
 }

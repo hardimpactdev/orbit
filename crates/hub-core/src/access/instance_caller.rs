@@ -100,10 +100,10 @@ async fn forwarder(prefix: &str, name: &str, proof: &str) -> db::Result<bool> {
     let Some(node) = db::get_node(name).await? else {
         return Ok(false);
     };
-    let Some(key) = node.nats_key.as_deref() else {
+    let Some(key) = node.node_key.as_deref() else {
         return Ok(false);
     };
-    if !orbit_ai_forwarder::verify_node_proof(key, prefix, name, proof) {
+    if !orbit_proto::node_key::verify_forwarder(key, prefix, name, proof) {
         return Ok(false);
     }
     Ok(node.platform == "macos" || db::access::has_active_role(name, "app-dev").await?)

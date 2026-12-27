@@ -3,7 +3,7 @@
 //!
 //! Each container's reporter ([`crate::executor::schedules::reporter`]) posts its held records to `reports.sock` as they land.
 //! [`serve`] names the container by the caller's cgroup, queues each run on the node ([`runs::accept`]) and answers what
-//! it now holds. [`deliver`] sends the queue to the Hub on `<prefix>.agent.<node>.schedule_runs` and keeps each run
+//! it now holds. [`deliver`] sends the queue to the Hub ([`ask::SCHEDULE_RUN`]) and keeps each run
 //! until the Hub answers `ok`; the Hub keeps a run it already holds once.
 //!
 //! The agent never execs into a container for this. It sends when a report arrives or the agent starts; only a send that
@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, service::service_fn};
+use orbit_agent::bus::Bus;
 use orbit_http1_server::Limits;
-use orbit_proto::{ScheduleRunReply, subject};
+use orbit_proto::{ScheduleRunReply, ask};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
@@ -156,33 +157,30 @@ fn response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     response
 }
 
-/// Sends the queued runs to the Hub now, then each time a report queues more. A send that failed is tried again
-/// after [`RETRY_FIRST`], doubling to [`RETRY_MAX`], or sooner when a report arrives.
-pub async fn deliver(
-    client: async_nats::Client,
-    prefix: String,
-    node: String,
-    settings: Settings,
-    queued: Arc<Notify>,
-) {
-    let subject = subject::schedule_runs(&prefix, &node);
+/// Sends the queued runs to the Hub when it can be reached, then each time a report queues more. A send that failed is
+/// tried again after [`RETRY_FIRST`], doubling to [`RETRY_MAX`], or sooner when a report arrives or the Hub is back.
+pub async fn deliver(bus: Bus, settings: Settings, queued: Arc<Notify>) {
     let mut retry = RETRY_FIRST;
+    let mut again = bus.again();
+    again.wait().await;
     loop {
-        if send_queue(&client, &subject, &settings).await {
+        let sent = send_queue(&bus, &settings).await;
+        if sent {
             retry = RETRY_FIRST;
-            queued.notified().await;
-        } else {
-            tokio::select! {
-                () = queued.notified() => {}
-                () = tokio::time::sleep(retry) => {}
-            }
+        }
+        tokio::select! {
+            () = queued.notified() => {}
+            () = again.wait() => {}
+            () = tokio::time::sleep(retry), if !sent => {}
+        }
+        if !sent {
             retry = (retry * 2).min(RETRY_MAX);
         }
     }
 }
 
 /// Whether the Hub now holds every queued run.
-async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Settings) -> bool {
+async fn send_queue(bus: &Bus, settings: &Settings) -> bool {
     let read = settings.effective();
     let pending = match tokio::task::spawn_blocking(move || runs::pending(&read)).await {
         Ok(Ok(pending)) => pending,
@@ -197,7 +195,7 @@ async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Setti
     };
     let mut all = true;
     for ended in pending {
-        if !report(client, subject, &ended).await {
+        if !report(bus, &ended).await {
             all = false;
             continue;
         }
@@ -218,30 +216,14 @@ async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Setti
 }
 
 /// Whether the Hub holds the run.
-async fn report(client: &async_nats::Client, subject: &str, e: &Ended) -> bool {
-    let payload = match serde_json::to_vec(&e.run) {
-        Ok(p) => p,
+async fn report(bus: &Bus, e: &Ended) -> bool {
+    match bus
+        .ask::<ScheduleRunReply>(ask::SCHEDULE_RUN, &e.run, REPLY)
+        .await
+    {
+        Ok(reply) => reply.ok,
         Err(err) => {
-            tracing::warn!(%err, "encode Schedule run");
-            return false;
-        }
-    };
-    let reply =
-        tokio::time::timeout(REPLY, client.request(subject.to_owned(), payload.into())).await;
-    match reply {
-        Ok(Ok(msg)) => match serde_json::from_slice::<ScheduleRunReply>(&msg.payload) {
-            Ok(r) => r.ok,
-            Err(err) => {
-                tracing::warn!(%err, "bad Schedule run reply");
-                false
-            }
-        },
-        Ok(Err(err)) => {
             tracing::debug!(%err, schedule = %e.run.schedule_id, "Schedule run report not answered");
-            false
-        }
-        Err(_) => {
-            tracing::debug!(schedule = %e.run.schedule_id, "Schedule run report timed out");
             false
         }
     }

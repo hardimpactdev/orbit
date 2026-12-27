@@ -1,4 +1,4 @@
-//! Process handler tests against an in-memory database. NATS is not running, so agent contact
+//! Process handler tests against an in-memory database. There is no message bus, so agent contact
 //! is tested through the offline paths; the local run covers the agent paths.
 
 use laravel::Application;

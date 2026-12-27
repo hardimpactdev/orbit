@@ -61,7 +61,7 @@ dd if=/dev/zero of="$p_root/cargo-target/lru-old/debug/a" bs=1024 count=2048 2>/
 dd if=/dev/zero of="$p_root/cargo-target/lru-newer/debug/a" bs=1024 count=2048 2>/dev/null
 dd if=/dev/zero of="$p_root/orbit-builds/stale-task/target/debug/a" bs=1024 count=64 2>/dev/null
 dd if=/dev/zero of="$p_root/tmp/dead-s6-target/debug/a" bs=1024 count=64 2>/dev/null
-touch "$p_root/orbit-builds/bin/nats-server"
+touch "$p_root/orbit-builds/bin/orbit-bus"
 touch "$p_root/tmp/not-cargo-target/keep.txt"
 
 python3 - "$p_root" <<'PY'
@@ -99,7 +99,7 @@ check "prune removed old-branch target (>6h)" "$( [ -e "$p_root/cargo-target/old
 check "prune kept fresh-branch target (<30m)" "$( [ -d "$p_root/cargo-target/fresh-branch" ] && echo kept || echo gone )" kept
 check "prune evicted lru-old over budget" "$( [ -e "$p_root/cargo-target/lru-old" ] && echo exists || echo gone )" gone
 check "prune kept lru-newer within budget" "$( [ -d "$p_root/cargo-target/lru-newer" ] && echo kept || echo gone )" kept
-check "prune preserved orbit-builds/bin" "$( [ -f "$p_root/orbit-builds/bin/nats-server" ] && echo kept || echo gone )" kept
+check "prune preserved orbit-builds/bin" "$( [ -f "$p_root/orbit-builds/bin/orbit-bus" ] && echo kept || echo gone )" kept
 check "prune removed stale-task mirror (>24h)" "$( [ -e "$p_root/orbit-builds/stale-task" ] && echo exists || echo gone )" gone
 check "prune kept recent-task mirror (<30m)" "$( [ -d "$p_root/orbit-builds/recent-task/target" ] && echo kept || echo gone )" kept
 check "prune removed /tmp cargo target" "$( [ -e "$p_root/tmp/dead-s6-target" ] && echo exists || echo gone )" gone

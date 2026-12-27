@@ -15,7 +15,7 @@ orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
-async-nats.workspace = true
+orbit-bus-proto.workspace = true
 axum.workspace = true
 base64 = "0.22"
 chrono.workspace = true

@@ -6,8 +6,8 @@
 //! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
 //! one node first. Active orders defer that node and pass the canary to the next candidate.
 //! The rest follow only when the canary runs the new agent and passes its checks. A node whose work
-//! converges `nats` reloads the broker every order travels through, so it goes alone, after every other node, one
-//! broker host at a time; a broker that is in sync gets no order and no reload. The Hub's serving host
+//! converges `bus` may restart the message bus every order travels through, so it goes alone, after every other node. A bus
+//! that is in sync gets no order and no restart. The Hub's serving host
 //! always converges alone last, after every other non-deferred node has succeeded.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
@@ -32,6 +32,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use orbit_hub_core::development_mail;
+use orbit_proto::server_binary::{BinaryPin, Server};
 use orbit_proto::{
     action, firewall::PolicyMode, is_singleton_role, ownership_name, state::NodeState,
 };
@@ -182,10 +183,10 @@ fn needs_runtime_converge(report: Option<&NodeState>, digest: &str) -> bool {
         .is_some_and(|reported| reported != digest)
 }
 
-/// Whether a node's work converges the `nats` role, which reloads or restarts its broker. An in-sync broker is
+/// Whether a node's work converges the `bus` role, which may restart the message bus. An in-sync one is
 /// not in the plan's roles, so it gets no order and no reload.
-fn reloads_broker(p: &Prepared) -> bool {
-    p.work.roles.iter().any(|role| role == "nats")
+fn restarts_bus(p: &Prepared) -> bool {
+    p.work.roles.iter().any(|role| role == "bus")
 }
 
 /// Whether a node's work changes its agent Tool.
@@ -302,10 +303,10 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     let (serving, ready): (Vec<_>, Vec<_>) = ready
         .into_iter()
         .partition(|(i, _)| serving_node == Some(targets[*i].node.as_str()));
-    // A broker host reloads `nats-server`, which every other node's orders travel through: it converges alone,
-    // after every other node, one broker host at a time.
-    let (brokers, ready): (Vec<_>, Vec<_>) =
-        ready.into_iter().partition(|(_, p)| reloads_broker(p));
+    // The node that runs the message bus may restart it, and every other node's orders travel through it: it converges
+    // alone, after every other node.
+    let (bus_hosts, ready): (Vec<_>, Vec<_>) =
+        ready.into_iter().partition(|(_, p)| restarts_bus(p));
     let (agent_changes, other_nodes): (Vec<_>, Vec<_>) =
         ready.into_iter().partition(|(_, p)| changes_agent(p));
     // A swap refused for active orders never tested the new agent. Keep its failure for
@@ -338,7 +339,7 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     );
     let mut out: Vec<_> = ordinary.into_iter().chain(agent).collect();
     let mut held_by = held_by;
-    for (j, p) in brokers {
+    for (j, p) in bus_hosts {
         if changes_agent(&p) {
             if let Some((i, cause)) = &held_by {
                 out.push((j, Err(held(targets, *i, cause))));
@@ -852,9 +853,9 @@ async fn apply(
         if work.provider_cli || work.host_conn_server {
             attach_provider_clis(&mut params, &target.node).await?;
         }
-        attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
-        if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
-            params["nats"] = broker;
+        attach_dns_pin(&mut params, &work.roles, &target.node, state).await;
+        if let Some(bus) = bus_params(state, &target.node, &work.roles).await? {
+            params["bus"] = bus;
         }
         let start = Instant::now();
         let res = send_order(
@@ -916,7 +917,7 @@ fn mac_identity(
     service: &str,
 ) -> Result<orbit_proto::host_link::Identity, JobError> {
     state
-        .nats_keys
+        .keys
         .mac_identity(node)
         .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
 }
@@ -981,7 +982,7 @@ async fn converge_devices(
     if node.settings.offers_devices() {
         mac_identity(state, node, "Simulators")?;
     }
-    let wanted = state.nats_keys.devices_order(node);
+    let wanted = state.keys.devices_order(node);
     let pending = crate::converge::mac_devices_pending(wanted.as_ref(), report, &known);
     if pending {
         let params = json!(wanted);
@@ -1219,53 +1220,49 @@ async fn attach_conn_server(
 /// The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build, so a converge that sends
 /// `dns` carries the `orbit-dns` pin. Without one the payload carries no `dns` and the node keeps the private DNS it
 /// serves: a missing pin never fails converge.
-async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github_api: &str) {
+async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, state: &AppState) {
     if !roles.iter().any(|r| r == "dns") {
         return;
     }
-    if let Some(pin) = dns_pin_for(node, github_api).await {
-        params["dns"] = pin;
+    if let Some(pin) = server_pin(state, Server::Dns, node).await {
+        params["dns"] = json!(pin);
     }
 }
 
-/// The `orbit-dns` pin for the managed Linux `node`, signed for it alone; `None` without a verified build. Only an
-/// order that installs or converges the `dns` role carries it: `dns.converge` zone updates never mint a download grant.
-async fn dns_pin_for(node: &str, github_api: &str) -> Option<Value> {
+/// The build of `server` for the managed Linux `node`, signed for it alone; `None` without a verified one
+/// ([`orbit_hub_core::state::Hooks::server_pin`]). Only an order that installs or converges the server's role carries it:
+/// `dns.converge` zone updates never mint a download grant.
+pub(crate) async fn server_pin(state: &AppState, server: Server, node: &str) -> Option<BinaryPin> {
     match db::get_node(node).await {
         Ok(Some(n)) if n.agent && n.platform == "linux" => {}
         _ => return None,
     }
-    match crate::hub_release::agent_assets::dns_pin(github_api, node).await {
-        Ok(pin) => pin.map(|pin| json!(pin)),
+    match crate::hub_release::agent_assets::server_pin(&state.github_api, server, node).await {
+        Ok(pin) => pin,
         Err(err) => {
-            tracing::warn!(%node, "dns order carries no orbit-dns pin: {err}");
+            let binary = server.binary();
+            tracing::warn!(%node, binary, "the order carries no build of the server: {err}");
             None
         }
     }
 }
 
-/// The `dns` role install's pin (`role.add dns`, [`orbit_hub_core::state::Hooks::dns_pin`]).
-pub(crate) async fn dns_pin_params(state: &AppState, node: &str) -> Option<Value> {
-    dns_pin_for(node, &state.github_api).await
-}
-
-/// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,
-/// prepared on the Hub ([`orbit_hub_core::nats_config::broker_config`]). It goes only into the sealed `node.converge` params:
-/// the WebSocket leaf's key is in it, so it is never logged or recorded.
-pub(crate) async fn broker_params(
+/// The message bus's part ([`orbit_hub_core::bus_role::params`]) of a converge of `roles` on `node` that includes `bus`. The
+/// server's key is in it, so it is never logged or recorded.
+async fn bus_params(
     state: &AppState,
     node: &str,
     roles: &[String],
 ) -> Result<Option<Value>, String> {
-    if !roles.iter().any(|r| r == "nats") {
+    if !roles.iter().any(|r| r == orbit_proto::BUS_ROLE) {
         return Ok(None);
     }
     let Some(record) = db::get_node(node).await.map_err(db_err)? else {
         return Err("node was removed".into());
     };
-    Ok(orbit_hub_core::nats_config::broker_config(state, &record)
-        .await?
-        .map(|broker| json!(broker)))
+    orbit_hub_core::bus_role::params(state, &record)
+        .await
+        .map(Some)
 }
 
 /// The PKI `node` holds when one of its roles serves sites ([`crate::pki::for_roles`]): the root and the node's
@@ -1773,13 +1770,13 @@ mod tests {
         (results, events.take())
     }
 
-    /// A node that converges `nats` reloads the broker the other nodes' orders travel through: it starts only after
+    /// A node that converges `bus` may restart what the other nodes' orders travel through: it starts only after
     /// every other node finished, and alone.
     #[tokio::test]
-    async fn broker_work_converges_alone_after_every_other_node() {
+    async fn bus_work_converges_alone_after_every_other_node() {
         let (results, events) = sequence(
             vec![
-                prepared(&["nats", "vpn"], false),
+                prepared(&["bus", "vpn"], false),
                 prepared(&["database"], false),
                 prepared(&["app-dev"], false),
             ],
@@ -1787,17 +1784,17 @@ mod tests {
         )
         .await;
         assert!(results.values().all(Result::is_ok));
-        let broker_start = events.iter().position(|e| e == "start n0").unwrap();
-        assert_eq!(broker_start, events.len() - 2, "{events:?}");
+        let bus_start = events.iter().position(|e| e == "start n0").unwrap();
+        assert_eq!(bus_start, events.len() - 2, "{events:?}");
         assert_eq!(events.last().unwrap(), "end n0");
     }
 
-    /// The broker host keeps the agent canary order: a failed agent change on a node before it holds its own agent
-    /// change, and a broker host whose agent change fails holds the others.
+    /// The bus host keeps the agent canary order: a failed agent change on a node before it holds its own agent
+    /// change, and a bus host whose agent change fails holds the others.
     #[tokio::test]
-    async fn a_broker_host_keeps_the_agent_canary_hold() {
+    async fn a_bus_host_keeps_the_agent_canary_hold() {
         let (results, events) = sequence(
-            vec![prepared(&["app-dev"], true), prepared(&["nats"], true)],
+            vec![prepared(&["app-dev"], true), prepared(&["bus"], true)],
             Some(0),
         )
         .await;
@@ -1806,7 +1803,7 @@ mod tests {
         assert_eq!(held["held_by"]["node"], "n0");
         assert!(!events.contains(&"start n1".to_owned()), "{events:?}");
 
-        let (results, _) = sequence(vec![prepared(&["nats"], true)], Some(0)).await;
+        let (results, _) = sequence(vec![prepared(&["bus"], true)], Some(0)).await;
         assert_eq!(results[&0].as_ref().unwrap_err().message(), "failed");
     }
 
@@ -1840,11 +1837,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_orders_do_not_hold_brokers_or_the_serving_host() {
+    async fn active_orders_do_not_hold_the_bus_or_the_serving_host() {
         let (results, events) = sequence_with_failures(
             vec![
                 prepared(&[], true),
-                prepared(&["nats"], true),
+                prepared(&["bus"], true),
                 prepared(&["gateway"], true),
             ],
             Some("n2"),
@@ -1862,12 +1859,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_replacement_canary_holds_broker_and_serving_host() {
+    async fn a_failed_replacement_canary_holds_the_bus_and_serving_host() {
         let (results, events) = sequence_with_failures(
             vec![
                 prepared(&[], true),
                 prepared(&[], true),
-                prepared(&["nats"], true),
+                prepared(&["bus"], true),
                 prepared(&["gateway"], true),
             ],
             Some("n3"),
@@ -1891,7 +1888,7 @@ mod tests {
     }
 
     /// The serving host runs alone last, after canary, peer agent changes, ordinary nodes, and
-    /// broker reloads have all succeeded, even when it appears first in the target list.
+    /// the bus have all succeeded, even when it appears first in the target list.
     #[tokio::test]
     async fn serving_host_converges_alone_last_after_every_other_node() {
         let (results, events) = sequence_with_serving(
@@ -1900,7 +1897,7 @@ mod tests {
                 prepared(&["app-dev"], true),
                 prepared(&["app-prod"], true),
                 prepared(&["database"], false),
-                prepared(&["nats"], false),
+                prepared(&["bus"], false),
             ],
             Some("n0"),
             None,
@@ -1994,13 +1991,13 @@ mod tests {
         assert_eq!(events, ["start n0", "end n0"]);
     }
 
-    /// A second pass after the broker converged: it reports `nats` in sync, so the plan holds no role, the node is not
-    /// sequenced as a broker host and it gets no order, so the broker gets no reload.
+    /// A second pass after the bus converged: it reports `bus` in sync, so the plan holds no role, the node is not
+    /// sequenced as a bus host and it gets no order, so the bus is not restarted.
     #[test]
-    fn an_in_sync_broker_plans_no_reload_on_a_second_pass() {
+    fn an_in_sync_bus_plans_no_restart_on_a_second_pass() {
         use orbit_hub_core::converge::{Desired, plan};
         let desired = Desired {
-            roles: vec!["nats".into(), "vpn".into()],
+            roles: vec!["bus".into(), "vpn".into()],
             ..Default::default()
         };
         let mut state = report(None, true);
@@ -2017,8 +2014,8 @@ mod tests {
             })
             .collect();
         let first = plan(&desired, Some(&state), None, false);
-        assert_eq!(first.roles, ["vpn", "nats"]);
-        assert!(super::reloads_broker(&Prepared {
+        assert_eq!(first.roles, ["vpn", "bus"]);
+        assert!(super::restarts_bus(&Prepared {
             started: Instant::now(),
             work: first,
             observed_at: None,
@@ -2029,8 +2026,8 @@ mod tests {
         }
         let second = plan(&desired, Some(&state), None, false);
         assert!(second.is_empty(), "{second:?}");
-        assert_eq!(second.unchanged, ["role:vpn", "role:nats"]);
-        assert!(!super::reloads_broker(&Prepared {
+        assert_eq!(second.unchanged, ["role:vpn", "role:bus"]);
+        assert!(!super::restarts_bus(&Prepared {
             started: Instant::now(),
             work: second,
             observed_at: None,

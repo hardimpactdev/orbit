@@ -1015,7 +1015,7 @@ pub(super) fn release_visits(
 
 /// Refreshes the runtime environment of a container the wake resumed from Frozen: `node.converge` skips a frozen
 /// container, so a task instance parked through a converge would otherwise keep the files it froze with (without
-/// `ORBIT_TEST_NATS_SERVER`, say). A booted container got this node's files from [`super::rebind::rewrite`] before its
+/// `CONN_OVERLAY_TEST_CHROME`, say). A booted container got this node's files from [`super::rebind::rewrite`] before its
 /// boot. Best effort, as the converge's own pass: the next converge writes them into the running container.
 fn refresh_resumed(how: &str, instance_id: u64, refresh: impl FnOnce() -> Result<bool, String>) {
     if how != "resumed" {

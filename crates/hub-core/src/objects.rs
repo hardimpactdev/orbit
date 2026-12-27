@@ -1,5 +1,5 @@
 //! The Hub's artifact store: seed archives, database dumps, task bundles, signing and iOS archives, as files under
-//! `<data dir>/artifacts`. They move to and from nodes over the bulk lane ([`crate::bulk`]), never through NATS.
+//! `<data dir>/artifacts`. They move to and from nodes over the bulk lane ([`crate::bulk`]), never through the message bus.
 //!
 //! - [`Place::In`]: what the Hub hands one node. Only that node gets a ticket to read it.
 //! - [`Place::Out`]: what one node hands the Hub. The Hub first says which name it expects ([`expect_upload`]); a node
@@ -21,22 +21,18 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use async_nats::HeaderMap;
 use data_encoding::HEXLOWER;
 use orbit_bulk::session::{Block, Depot, Sink};
 use orbit_bulk::staging::{Incoming, Shelf, Stored};
 use orbit_bulk::ticket::{Kind, Mode, Verified};
 use orbit_bulk::{Error, code, identity::Principal};
-use orbit_proto::{github_credentials, object, subject};
+use orbit_proto::{ask, github_credentials, object};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::AppState;
-use crate::node_requests::{NodeRequest, NodeRequests};
-
-/// How many node requests the Hub answers at once.
-const RELAY_CONCURRENCY: usize = 16;
+use crate::asks::{self, Failure};
 
 /// The store's directory under the Hub's data directory.
 const DIR: &str = "artifacts";
@@ -698,68 +694,21 @@ pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
     }
 }
 
-/// Answers the nodes' requests for bulk certificates and tickets and for GitHub credentials, on the subscription
-/// [`node_requests`] made.
-pub async fn serve_node_requests(
-    state: AppState,
-    credentials: Credentials,
-    requests: NodeRequests,
-) -> anyhow::Result<()> {
-    relay(Some(&state), &state.github_api, credentials, requests).await
-}
-
-pub async fn node_requests(
-    nats: &async_nats::Client,
-    prefix: &str,
-) -> anyhow::Result<NodeRequests> {
-    NodeRequests::subscribe(nats, subject::object_read_all(prefix)).await
-}
-
-pub async fn relay(
-    state: Option<&AppState>,
-    github_api: &str,
-    credentials: Credentials,
-    mut requests: NodeRequests,
-) -> anyhow::Result<()> {
-    requests
-        .serve(RELAY_CONCURRENCY, |request| async move {
-            let (headers, payload) = answer(state, github_api, credentials, &request).await?;
-            request.reply.with_headers(headers, payload).await
-        })
-        .await;
-    anyhow::bail!("node relay subscription ended")
-}
-
-/// The headers and bytes for a validated node request.
-pub async fn answer(
-    state: Option<&AppState>,
-    github_api: &str,
-    credentials: Credentials,
-    msg: &NodeRequest,
-) -> anyhow::Result<(HeaderMap, axum::body::Bytes)> {
-    let node = &msg.node;
-    let mut headers = HeaderMap::new();
-    if let Some(version) = msg
-        .headers
-        .as_ref()
-        .and_then(|headers| headers.get(github_credentials::REQUEST_HEADER))
-    {
-        let response = match (
-            version.as_str() == github_credentials::VERSION,
-            serde_json::from_slice::<github_credentials::Request>(&msg.payload),
-        ) {
-            (true, Ok(request)) => credentials(github_api, node, request).await,
-            _ => github_credentials::Reply::Unavailable,
-        };
-        headers.insert(
-            github_credentials::REQUEST_HEADER,
-            github_credentials::VERSION,
-        );
-        return Ok((headers, serde_json::to_vec(&response)?.into()));
-    }
-    let state = state.ok_or_else(|| anyhow::anyhow!("no artifact store answers {node}"))?;
-    let reply = crate::bulk::answer(state, node, &msg.payload).await;
-    Ok((headers, serde_json::to_vec(&reply)?.into()))
+/// Answers the nodes' requests for bulk certificates and tickets, and for GitHub credentials, from now on.
+pub fn answer_nodes(state: &AppState, credentials: Credentials) {
+    let app = state.clone();
+    state.asks.on(ask::BULK, move |node, payload| {
+        let state = app.clone();
+        async move { Ok::<_, Failure>(crate::bulk::answer(&state, &node, &payload).await) }
+    });
+    let api = state.github_api.clone();
+    state.asks.on(ask::GITHUB_CREDENTIAL, move |node, payload| {
+        let api = api.clone();
+        async move {
+            let request = asks::read(&payload)?;
+            Ok::<_, Failure>(credentials(&api, &node, request).await)
+        }
+    });
 }
 
 pub type Credentials = for<'a> fn(

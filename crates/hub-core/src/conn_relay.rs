@@ -2,26 +2,20 @@
 
 pub mod catalog;
 
-use std::{
-    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
-    future::Future,
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
-use async_nats::jetstream::Message;
-use futures::{StreamExt as _, stream::FuturesUnordered};
+use bytes::Bytes;
+use orbit_bus_proto::Refusal as BusRefusal;
 use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
-    conn,
-    jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
+    ask, conn,
     rpc::{
         self, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
         TaskWork,
     },
-    stream,
 };
 
-use crate::node_requests::NodeRequests;
+use crate::asks::{self, Failure};
 use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
@@ -31,29 +25,32 @@ const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 const WORK_TIMEOUT: Duration = Duration::from_secs(25);
 /// A `task.history` call: the Orbit Agent's own 25 s deadline for the session and Conn's pages, and a little more.
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often JetStream delivers an observation that an extension keeps refusing, before the
-/// relay drops it. A refused observation must not hold the consumer's pending window.
-const HOOK_DELIVERIES: i64 = 5;
 
-pub async fn start(state: &AppState) -> anyhow::Result<NodeRequests> {
-    let requests = NodeRequests::subscribe(
-        &state.nats,
-        conn::inventory_subject(&state.subject_prefix, "*"),
-    )
-    .await?;
-    state.nats.flush().await?;
-    Ok(requests)
+/// Answers the nodes from now on which Instances' chats they follow.
+pub fn answer_inventory(state: &AppState) {
+    state.asks.on(ask::CONN_INVENTORY, async |node: String, _| {
+        Ok::<_, Failure>(inventory(&node).await?)
+    });
 }
 
-pub async fn serve(mut requests: NodeRequests) {
-    requests
-        .serve(1, |request| async move {
-            let inventory = inventory(&request.node)
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            request.reply.json(&inventory).await
-        })
-        .await;
+/// Takes the nodes' chats from now on. The Hub starts this once the extensions reconciled their interrupted Operations.
+///
+/// The answer comes after every extension took the report. Otherwise the node tells the chat again a few times, as it is
+/// then: an extension can refuse for a moment, such as while another change holds the task.
+pub fn answer_chats(state: &AppState) {
+    state
+        .asks
+        .on(ask::CHAT, async |node: String, payload: Bytes| {
+            let chat: conn::Chat = asks::read(&payload)?;
+            if !chat.is_valid() {
+                return Err(BusRefusal::new(asks::INVALID, "the report is not of one chat").into());
+            }
+            if chat_observed(&node, &chat).await? {
+                Ok(())
+            } else {
+                Err(Failure::Failed("an extension refused the chat".into()))
+            }
+        });
 }
 
 async fn inventory(node: &str) -> db::Result<conn::Inventory> {
@@ -99,9 +96,6 @@ pub(crate) async fn annotation_deliver(
     let Some(node) = db::conn::serving_node(&call.environment_id).await? else {
         return Ok(Err("conn.node_unavailable".into()));
     };
-    let Some(seal) = db::node_seal_key(&node).await?.flatten() else {
-        return Ok(Err("conn.node_unavailable".into()));
-    };
     call.instance_id = db::conn::by_environment(&call.environment_id)
         .await?
         .map(|env| u64::try_from(env.instance_id))
@@ -111,7 +105,6 @@ pub(crate) async fn annotation_deliver(
         .bus
         .call_retrying(
             &node,
-            &seal,
             call,
             PROMPT_TIMEOUT,
             crate::operations::call_retry_window(state, &node),
@@ -151,7 +144,6 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
                 .bus
                 .call_answer_retrying(
                     &target.node,
-                    &target.seal,
                     &rpc::TaskReviewReady {},
                     PROMPT_TIMEOUT,
                     retry,
@@ -161,7 +153,7 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
     }
     let reply = state
         .bus
-        .call_retrying(&target.node, &target.seal, call, PROMPT_TIMEOUT, retry)
+        .call_retrying(&target.node, call, PROMPT_TIMEOUT, retry)
         .await
         .map_err(|message| {
             task_refusal(&message)
@@ -257,7 +249,6 @@ pub async fn metrics(
         .bus
         .call_retrying(
             &target.node,
-            &target.seal,
             call,
             METRICS_TIMEOUT,
             crate::operations::call_retry_window(state, &target.node),
@@ -280,7 +271,7 @@ pub async fn history(
     }
     state
         .bus
-        .call(&target.node, &target.seal, call, HISTORY_TIMEOUT)
+        .call(&target.node, call, HISTORY_TIMEOUT)
         .await
         .map_err(|message| Refusal::new(502, "conn.history_failed", message))
 }
@@ -291,13 +282,13 @@ pub async fn receipt(state: &AppState, call: &TaskReceipt) -> HostResult<conn::R
     let target = target(call.instance_id).await?;
     state
         .bus
-        .call(&target.node, &target.seal, call, RECEIPT_TIMEOUT)
+        .call(&target.node, call, RECEIPT_TIMEOUT)
         .await
         .map_err(|message| Refusal::new(502, "conn.receipt_failed", message))
 }
 
 /// Reads Conn Server's unsaved-work snapshot of an awake restricted Instance from its node. The Orbit Agent finds the
-/// Instance's Conn session itself, so only the node and its seal key are needed here; an Instance without a Conn
+/// Instance's Conn session itself, so only the node is needed here; an Instance without a Conn
 /// session answers an error, never clean work.
 pub async fn work(state: &AppState, call: &TaskWork) -> HostResult<conn::Work> {
     let id = i64::try_from(call.instance_id).map_err(|_| unavailable())?;
@@ -316,21 +307,15 @@ pub async fn work(state: &AppState, call: &TaskWork) -> HostResult<conn::Work> {
     {
         return Err(unavailable());
     }
-    let seal = db::node_seal_key(&instance.node)
-        .await
-        .map_err(api::ApiError::from)?
-        .flatten()
-        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
     state
         .bus
-        .call(&instance.node, &seal, call, WORK_TIMEOUT)
+        .call(&instance.node, call, WORK_TIMEOUT)
         .await
         .map_err(|message| Refusal::new(502, "conn.work_failed", message))
 }
 
 struct Target {
     node: String,
-    seal: String,
     environment_node: String,
     environment_id: String,
 }
@@ -400,14 +385,8 @@ async fn target(instance_id: u64) -> HostResult<Target> {
         .map_err(api::ApiError::from)?
         .ok_or_else(unavailable)?;
     let environment_id = environment.environment_id.ok_or_else(unavailable)?;
-    let seal = db::node_seal_key(&instance.node)
-        .await
-        .map_err(api::ApiError::from)?
-        .flatten()
-        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
     Ok(Target {
         node: instance.node,
-        seal,
         environment_node: environment.node,
         environment_id,
     })
@@ -420,485 +399,18 @@ fn unavailable() -> Refusal {
     )
 }
 
-/// The Conn observations consumer's resilient durable pull stream, and the consumer it replaces while that one exists.
-pub struct ObservationMessages {
-    messages: ConsumerPullStream,
-    cutover: Option<Cutover>,
-}
-
-/// The replay that ends the consumer under its former name.
-struct Cutover {
-    stream: async_nats::jetstream::stream::Stream,
-    /// The last observation the former consumer delivered.
-    delivered: u64,
-}
-
-impl Cutover {
-    /// Deletes the former consumer once [`stream::HUB_CONN`] acknowledged everything that one had delivered. Answers
-    /// whether it is gone.
-    async fn finish(&self) -> anyhow::Result<bool> {
-        let info = self
-            .stream
-            .consumer_info(stream::HUB_CONN)
-            .await
-            .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
-        if info.num_pending + info.num_ack_pending as u64 > 0
-            && info.ack_floor.stream_sequence < self.delivered
-        {
+/// Hands a chat of `node` to the enabled extensions. Answers whether each of them took all of it. What follows a part that
+/// was refused waits for the next report, so an extension sees a chat only in its order.
+///
+/// # Errors
+/// The records could not be read.
+pub async fn chat_observed(node: &str, chat: &conn::Chat) -> anyhow::Result<bool> {
+    for observation in chat.observations() {
+        if !deliver(node, observation).await? {
             return Ok(false);
         }
-        use async_nats::jetstream::{ErrorCode, stream::ConsumerErrorKind};
-        match self.stream.delete_consumer(stream::LEGACY_HUB_CONN).await {
-            Ok(_) => {}
-            // An earlier try whose answer was lost.
-            Err(error)
-                if matches!(error.kind(), ConsumerErrorKind::JetStream(error)
-                    if error.error_code() == ErrorCode::CONSUMER_NOT_FOUND) => {}
-            Err(error) => anyhow::bail!("delete {}: {error}", stream::LEGACY_HUB_CONN),
-        }
-        tracing::info!(
-            delivered = self.delivered,
-            "Conn observations replayed; former consumer deleted"
-        );
-        Ok(true)
     }
-
-    /// [`Self::finish`] after each observation the relay settled, until the former consumer is gone. JetStream may count
-    /// an acknowledgement only after it answered, so the last one is looked at again.
-    async fn run(self, settled: &tokio::sync::Notify) {
-        loop {
-            match self.finish().await {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "Conn observation cutover not finished"),
-            }
-            let _ = tokio::time::timeout(REDELIVER_AFTER, settled.notified()).await;
-        }
-    }
-}
-
-/// Makes or keeps the Hub's durable Conn observations consumer and opens its pull stream.
-///
-/// The stream keeps observations by its limits, so both consumers can exist at once. A new one starts after the last
-/// observation the one under the former name acknowledged. What that one settled out of order comes again, and the
-/// extensions know those observations by their event ID.
-///
-/// # Errors
-///
-/// Returns the JetStream error when the stream, consumer or initial pull cannot be opened.
-pub async fn start_observations(state: &AppState) -> anyhow::Result<ObservationMessages> {
-    open_observations(&state.nats, &state.subject_prefix).await
-}
-
-async fn open_observations(
-    nats: &async_nats::Client,
-    prefix: &str,
-) -> anyhow::Result<ObservationMessages> {
-    use async_nats::jetstream::{
-        consumer::{self, AckPolicy, DeliverPolicy},
-        context::ConsumerInfoErrorKind,
-    };
-
-    let stream = async_nats::jetstream::new(nats.clone())
-        .get_stream(stream::conn_observations(prefix))
-        .await
-        .map_err(|error| anyhow::anyhow!("Conn observations stream: {error}"))?;
-    let info = async |name: &str| match stream.consumer_info(name).await {
-        Ok(info) => Ok(Some(info)),
-        Err(error) if error.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
-        Err(error) => Err(anyhow::anyhow!(
-            "Conn observations consumer {name}: {error}"
-        )),
-    };
-    let former = info(stream::LEGACY_HUB_CONN).await?;
-    // The server refuses to change where a consumer started.
-    let deliver_policy = match (info(stream::HUB_CONN).await?, &former) {
-        (Some(current), _) => current.config.deliver_policy,
-        (None, Some(former)) => DeliverPolicy::ByStartSequence {
-            start_sequence: former.ack_floor.stream_sequence + 1,
-        },
-        (None, None) => DeliverPolicy::All,
-    };
-    let consumer = stream
-        .create_consumer(consumer::pull::Config {
-            durable_name: Some(stream::HUB_CONN.into()),
-            deliver_policy,
-            ack_policy: AckPolicy::Explicit,
-            ack_wait: OBSERVATION_ACK_WAIT,
-            max_ack_pending: 256,
-            ..Default::default()
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
-    let messages = ConsumerPullStream::open_consumer(consumer)
-        .await
-        .map_err(|error| anyhow::anyhow!("Conn observations pull: {error}"))?;
-    Ok(ObservationMessages {
-        messages,
-        cutover: former.map(|former| Cutover {
-            delivered: former.delivered.stream_sequence,
-            stream,
-        }),
-    })
-}
-
-/// Relays Conn observations to the extensions until the consumer ends.
-///
-/// # Errors
-///
-/// Returns why the consumer could not open or ended.
-pub async fn observations(state: &AppState) -> anyhow::Result<()> {
-    serve_observations(start_observations(state).await?).await
-}
-
-/// Relays the observations [`start_observations`] opened until the pull stream ends fatally.
-/// Transient pull errors are recovered inside [`ObservationMessages`]; a failed observation is
-/// settled on its own and never ends the relay.
-///
-/// # Errors
-///
-/// Always returns why the pull stream ended.
-pub async fn serve_observations(observations: ObservationMessages) -> anyhow::Result<()> {
-    relay_observations(observations, |node, observation| async move {
-        deliver(&node, &observation).await
-    })
-    .await
-}
-
-async fn relay_observations<D, F>(
-    observations: ObservationMessages,
-    deliver: D,
-) -> anyhow::Result<()>
-where
-    D: Fn(String, conn::Observation) -> F,
-    F: Future<Output = anyhow::Result<bool>>,
-{
-    let ObservationMessages { messages, cutover } = observations;
-    let settled = tokio::sync::Notify::new();
-    let relay = relay_with(
-        messages,
-        HELD_TIMEOUT,
-        |_| PullFailure::Fatal,
-        deliver,
-        || settled.notify_one(),
-    );
-    let cutover = async {
-        if let Some(cutover) = cutover {
-            cutover.run(&settled).await;
-        }
-        std::future::pending::<()>().await;
-    };
-    tokio::select! {
-        relayed = relay => relayed?,
-        () = cutover => {}
-    }
-    anyhow::bail!("Conn observation subscription ended")
-}
-
-/// How long JetStream waits for an observation's acknowledgement. Delivery sends progress acknowledgements, so a long
-/// extension hook (a task store lock) does not use it up.
-const OBSERVATION_ACK_WAIT: Duration = Duration::from_secs(120);
-/// When JetStream sends a refused or failed observation again. Later observations of its Instance wait for it.
-const REDELIVER_AFTER: Duration = Duration::from_secs(15);
-/// Longest time a lane waits for a held sequence to be redelivered before releasing the hold.
-/// Covers both normal NAK redelivery and a lost NAK falling back to [`OBSERVATION_ACK_WAIT`], while
-/// guaranteeing a sequence evicted from the limits-retained stream cannot deadlock the lane.
-const HELD_TIMEOUT: Duration = Duration::from_secs(135);
-
-/// What the relay reads from one JetStream delivery.
-trait Delivery: Acknowledge + Send + Sync + 'static {
-    fn subject(&self) -> &str;
-    fn payload(&self) -> &[u8];
-    /// The stream sequence and how often JetStream delivered the message.
-    fn position(&self) -> anyhow::Result<(u64, i64)>;
-}
-
-impl Delivery for Message {
-    fn subject(&self) -> &str {
-        self.message.subject.as_str()
-    }
-
-    fn payload(&self) -> &[u8] {
-        &self.message.payload
-    }
-
-    fn position(&self) -> anyhow::Result<(u64, i64)> {
-        let info = self.info().map_err(|error| anyhow::anyhow!("{error}"))?;
-        Ok((info.stream_sequence, info.delivered))
-    }
-}
-
-/// A held stream sequence waiting for redelivery, bounded by `until` so an evicted sequence cannot
-/// deadlock its Instance's lane forever.
-#[derive(Debug, Clone, Copy)]
-struct Held {
-    sequence: u64,
-    until: tokio::time::Instant,
-}
-
-/// Whose observations a [`Lane`] holds: the node that published them, from the subject NATS lets only that node publish
-/// on, and the Instance they name. A node may name any Instance, so another node's observations never hold up, or stand
-/// in for, those of the node the Instance is on.
-type LaneKey = (String, u64);
-
-/// One Instance's observations from one node, in stream order.
-struct Lane<M> {
-    /// An observation of this Instance is being delivered.
-    applying: bool,
-    /// The sequence of an observation that waits for redelivery. Later observations wait behind it.
-    held: Option<Held>,
-    queue: VecDeque<PendingObservation<M>>,
-}
-
-impl<M> Default for Lane<M> {
-    fn default() -> Self {
-        Self {
-            applying: false,
-            held: None,
-            queue: VecDeque::new(),
-        }
-    }
-}
-
-impl<M> Lane<M> {
-    fn idle(&self) -> bool {
-        !self.applying && self.held.is_none() && self.queue.is_empty()
-    }
-}
-
-struct PendingObservation<M> {
-    node: String,
-    sequence: u64,
-    deliveries: i64,
-    message: M,
-    observation: conn::Observation,
-}
-
-impl<M> PendingObservation<M> {
-    fn lane(&self) -> LaneKey {
-        (self.node.clone(), self.observation.instance_id)
-    }
-}
-
-fn next_hold_deadline<M>(lanes: &HashMap<LaneKey, Lane<M>>) -> Option<tokio::time::Instant> {
-    lanes
-        .values()
-        .filter_map(|lane| lane.held.map(|held| held.until))
-        .min()
-}
-
-/// Reads `messages` until the stream ends or returns a fatal pull error. Each [`LaneKey`]'s
-/// observations are delivered one at a time in stream order; an observation that must come back
-/// holds back later observations of its lane up to `held_timeout` so an evicted sequence can
-/// never deadlock the lane. `settled` is called after each observation was answered.
-async fn relay_with<M, E, C, D, F>(
-    mut messages: impl futures::Stream<Item = Result<M, E>> + Unpin,
-    held_timeout: Duration,
-    classify: C,
-    deliver: D,
-    settled: impl Fn(),
-) -> anyhow::Result<()>
-where
-    M: Delivery,
-    E: std::fmt::Display,
-    C: Fn(&E) -> PullFailure,
-    D: Fn(String, conn::Observation) -> F,
-    F: Future<Output = anyhow::Result<bool>>,
-{
-    let mut applying = FuturesUnordered::new();
-    let mut lanes = HashMap::<LaneKey, Lane<M>>::new();
-    let mut started = HashSet::new();
-    let apply = |pending| apply_observation(pending, &deliver);
-    loop {
-        let next_expiry = next_hold_deadline(&lanes);
-        tokio::select! {
-            Some((key, sequence, outcome)) = applying.next() => {
-                settled();
-                started.remove(&sequence);
-                let Entry::Occupied(mut lane) = lanes.entry(key) else { continue };
-                let lane_state = lane.get_mut();
-                lane_state.applying = false;
-                if outcome == Settle::Redeliver {
-                    lane_state.held = Some(Held {
-                        sequence,
-                        until: tokio::time::Instant::now() + held_timeout,
-                    });
-                } else if let Some(next) = lane_state.queue.pop_front() {
-                    lane_state.applying = true;
-                    started.insert(next.sequence);
-                    applying.push(apply(next));
-                }
-                if lane.get().idle() {
-                    lane.remove();
-                }
-            }
-            () = async {
-                match next_expiry {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let now = tokio::time::Instant::now();
-                let expired: Vec<LaneKey> = lanes
-                    .iter()
-                    .filter_map(|(key, lane)| {
-                        lane.held
-                            .filter(|held| held.until <= now)
-                            .map(|_| key.clone())
-                    })
-                    .collect();
-                for key in expired {
-                    let (node, instance) = key.clone();
-                    let Entry::Occupied(mut lane) = lanes.entry(key) else { continue };
-                    let lane_state = lane.get_mut();
-                    if let Some(held) = lane_state.held.take() {
-                        tracing::warn!(
-                            %node,
-                            instance,
-                            sequence = held.sequence,
-                            "held Conn observation missed redelivery window; releasing lane"
-                        );
-                    }
-                    if !lane_state.applying
-                        && let Some(next) = lane_state.queue.pop_front()
-                    {
-                        lane_state.applying = true;
-                        started.insert(next.sequence);
-                        applying.push(apply(next));
-                    }
-                    if lane.get().idle() {
-                        lane.remove();
-                    }
-                }
-            }
-            message = messages.next() => {
-                let Some(message) = message else { return Ok(()) };
-                let message = match message {
-                    Ok(message) => message,
-                    Err(error) => {
-                        if classify(&error) == PullFailure::Fatal {
-                            anyhow::bail!("Conn observation pull failed: {error}");
-                        }
-                        tracing::warn!(%error, "Conn observation pull failed");
-                        continue;
-                    }
-                };
-                let Some(pending) = pending_observation(message).await else {
-                    settled();
-                    continue;
-                };
-                // JetStream may redeliver an observation that is still being delivered.
-                if started.contains(&pending.sequence) {
-                    continue;
-                }
-                let lane = lanes.entry(pending.lane()).or_default();
-                if lane.held.is_some_and(|held| held.sequence == pending.sequence) {
-                    lane.held = None;
-                } else if let Some(queued) = lane.queue.iter_mut().find(|queued| queued.sequence == pending.sequence) {
-                    // Keep the newest delivery, whose acknowledgement JetStream expects.
-                    *queued = pending;
-                    continue;
-                } else if lane.applying || lane.held.is_some() || !lane.queue.is_empty() {
-                    lane.queue.push_back(pending);
-                    continue;
-                }
-                lane.applying = true;
-                started.insert(pending.sequence);
-                applying.push(apply(pending));
-            }
-        }
-    }
-}
-
-/// Reads one delivery. A message that can never be delivered is terminated, so JetStream does not send it again.
-async fn pending_observation<M: Delivery>(message: M) -> Option<PendingObservation<M>> {
-    let observation = match serde_json::from_slice::<conn::Observation>(message.payload()) {
-        Ok(observation) => observation,
-        Err(error) => {
-            tracing::warn!(%error, "invalid Conn observation terminated");
-            settle_logged(&message, Verdict::Term).await;
-            return None;
-        }
-    };
-    let Some(node) = message.subject().split('.').nth(2).map(str::to_owned) else {
-        tracing::warn!("Conn observation on a subject without a node terminated");
-        settle_logged(&message, Verdict::Term).await;
-        return None;
-    };
-    match message.position() {
-        Ok((sequence, deliveries)) => Some(PendingObservation {
-            node,
-            sequence,
-            deliveries,
-            message,
-            observation,
-        }),
-        Err(error) => {
-            tracing::warn!(%error, "Conn observation without JetStream metadata terminated");
-            settle_logged(&message, Verdict::Term).await;
-            None
-        }
-    }
-}
-
-/// Delivers one observation to the extensions while keeping it alive, and settles it. Answers its lane, its
-/// sequence and how it was settled.
-async fn apply_observation<M, D, F>(
-    pending: PendingObservation<M>,
-    deliver: &D,
-) -> (LaneKey, u64, Settle)
-where
-    M: Delivery,
-    D: Fn(String, conn::Observation) -> F,
-    F: Future<Output = anyhow::Result<bool>>,
-{
-    let key = pending.lane();
-    let PendingObservation {
-        node,
-        sequence,
-        deliveries,
-        message,
-        observation,
-    } = pending;
-    let instance = observation.instance_id;
-    let event = observation.event_id.clone();
-    let delivered =
-        with_progress_ack(&message, OBSERVATION_ACK_WAIT, deliver(node, observation)).await;
-    let taken = delivered.unwrap_or_else(|error| {
-        tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
-        false
-    });
-    let settled = settle(taken, deliveries);
-    let verdict = match settled {
-        Settle::Acknowledge => Verdict::Ack,
-        Settle::Redeliver => Verdict::Nak(REDELIVER_AFTER),
-    };
-    settle_logged(&message, verdict).await;
-    (key, sequence, settled)
-}
-
-/// What the relay does with an observation after the extensions saw it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settle {
-    Acknowledge,
-    Redeliver,
-}
-
-/// An observation every extension took is acknowledged. A refused or failed one is delivered again, up to
-/// [`HOOK_DELIVERIES`] times, and is then dropped.
-fn settle(taken: bool, deliveries: i64) -> Settle {
-    if taken || deliveries >= HOOK_DELIVERIES {
-        Settle::Acknowledge
-    } else {
-        Settle::Redeliver
-    }
-}
-
-/// Answers a delivery. A lost answer is logged: JetStream sends the message again after its acknowledgement wait.
-async fn settle_logged(message: &impl Acknowledge, verdict: Verdict) {
-    if let Err(error) = jetstream::settle(message, verdict).await {
-        tracing::warn!(%error, ?verdict, "Conn observation acknowledgement failed");
-    }
+    Ok(true)
 }
 
 /// Hands an observation from `node` to the enabled extensions. An extension's refusal is logged
@@ -957,13 +469,9 @@ async fn notify<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::future::BoxFuture;
-    use orbit_proto::jetstream::testing::{Recorder, Sent};
 
     use super::*;
 
@@ -1029,463 +537,75 @@ mod tests {
         }
     }
 
-    /// A delivery as the relay reads it, recording its acknowledgements.
-    struct Fake {
-        subject: String,
-        payload: Vec<u8>,
-        sequence: u64,
-        deliveries: i64,
-        acks: Recorder,
-    }
-
-    impl Acknowledge for Fake {
-        async fn acknowledge(
-            &self,
-            kind: async_nats::jetstream::AckKind,
-        ) -> Result<(), async_nats::Error> {
-            self.acks.acknowledge(kind).await
-        }
-
-        async fn acknowledge_confirmed(&self) -> Result<(), async_nats::Error> {
-            self.acks.acknowledge_confirmed().await
-        }
-    }
-
-    impl Delivery for Fake {
-        fn subject(&self) -> &str {
-            &self.subject
-        }
-
-        fn payload(&self) -> &[u8] {
-            &self.payload
-        }
-
-        fn position(&self) -> anyhow::Result<(u64, i64)> {
-            Ok((self.sequence, self.deliveries))
-        }
-    }
-
-    fn observation(instance_id: u64, event_id: &str) -> conn::Observation {
+    fn observation(event_id: &str, event: conn::Event) -> conn::Observation {
         conn::Observation {
-            instance_id,
+            instance_id: 7,
             event_id: event_id.into(),
             thread_id: "thread".into(),
             project_id: "project".into(),
             delegated: false,
             occurred_at: chrono::Utc::now(),
             initial: false,
-            event: conn::Event::TurnFailed {
+            event,
+        }
+    }
+
+    /// Every extension gets the observation, whatever another one says, and the node learns that one refused it.
+    #[tokio::test]
+    async fn a_refusing_extension_keeps_nothing_from_the_others() {
+        let observation = observation(
+            "ended",
+            conn::Event::TurnFinished {
                 run_id: "run".into(),
-                error_class: None,
-                error_code: None,
             },
-        }
-    }
-
-    /// The `deliveries`th delivery of stream message `sequence`, and the acknowledgements sent for it.
-    fn delivery(sequence: u64, deliveries: i64, payload: Vec<u8>) -> (Fake, Recorder) {
-        delivery_from("node-1", sequence, deliveries, payload)
-    }
-
-    fn delivery_from(
-        node: &str,
-        sequence: u64,
-        deliveries: i64,
-        payload: Vec<u8>,
-    ) -> (Fake, Recorder) {
-        let acks = Recorder::default();
-        let fake = Fake {
-            subject: conn::observation_subject("orbit", node),
-            payload,
-            sequence,
-            deliveries,
-            acks: acks.clone(),
-        };
-        (fake, acks)
-    }
-
-    fn observed(sequence: u64, deliveries: i64, instance: u64, event: &str) -> (Fake, Recorder) {
-        delivery(
-            sequence,
-            deliveries,
-            serde_json::to_vec(&observation(instance, event)).unwrap(),
-        )
-    }
-
-    type Sender = futures::channel::mpsc::UnboundedSender<Result<Fake, String>>;
-    type RelayHandle = (
-        Sender,
-        Arc<Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<anyhow::Result<()>>,
-    );
-
-    /// Runs the relay on a channel of deliveries. `deliver` answers each delivery in turn and records the events it saw.
-    fn relay_with(
-        answers: impl Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync + 'static,
-    ) -> RelayHandle {
-        relay_with_timeout(HELD_TIMEOUT, answers)
-    }
-
-    fn relay_with_timeout(
-        held_timeout: Duration,
-        answers: impl Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync + 'static,
-    ) -> RelayHandle {
-        let (send, receive) = futures::channel::mpsc::unbounded();
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let answers = Arc::new(answers);
-        let log = Arc::clone(&seen);
-        let relay = tokio::spawn(super::relay_with(
-            receive,
-            held_timeout,
-            |err: &String| jetstream::classify_status_text(err),
-            move |_, observation| {
-                let log = Arc::clone(&log);
-                let answers = Arc::clone(&answers);
-                async move {
-                    let attempt = {
-                        let mut log = log.lock().unwrap();
-                        log.push(observation.event_id.clone());
-                        log.iter()
-                            .filter(|event| **event == observation.event_id)
-                            .count()
-                    };
-                    answers(&observation.event_id, attempt)
-                }
-            },
-            || {},
-        ));
-        (send, seen, relay)
-    }
-
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        for _ in 0..200 {
-            if done() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("timed out waiting until {what}");
-    }
-
-    /// An observation an extension refuses comes back after a delay. Until it does, the later observation of the same
-    /// Instance waits, so the extensions see one Instance's observations in stream order. Another Instance goes on.
-    #[tokio::test]
-    async fn a_refused_observation_holds_back_later_observations_of_its_instance() {
-        let (send, seen, relay) = relay_with(|event, attempt| Ok(!(event == "s1" && attempt == 1)));
-        let (first, first_acks) = observed(1, 1, 7, "s1");
-        let (second, second_acks) = observed(2, 1, 7, "s2");
-        let (other, other_acks) = observed(3, 1, 8, "other");
-        for delivery in [first, second, other] {
-            send.unbounded_send(Ok(delivery)).unwrap();
-        }
-        until("the refused observation is sent back", || {
-            first_acks.sent() == [Sent::Nak(Some(REDELIVER_AFTER))]
-        })
-        .await;
-        until("the other Instance is delivered", || {
-            other_acks.sent() == [Sent::Ack]
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(second_acks.sent().is_empty(), "s2 overtook s1");
-        assert!(!seen.lock().unwrap().contains(&"s2".to_owned()));
-
-        let (again, again_acks) = observed(1, 2, 7, "s1");
-        send.unbounded_send(Ok(again)).unwrap();
-        until("s2 follows s1", || second_acks.sent() == [Sent::Ack]).await;
-        assert_eq!(again_acks.sent(), [Sent::Ack]);
-        let order: Vec<_> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|event| *event != "other")
-            .cloned()
-            .collect();
-        assert_eq!(order, ["s1", "s1", "s2"]);
-
-        drop(send);
-        tokio::time::timeout(Duration::from_secs(1), relay)
-            .await
-            .expect("the relay ends with its subscription")
-            .unwrap()
-            .unwrap();
-    }
-
-    /// Two nodes that name the same Instance have a lane each: one node's refused observation holds back its own later
-    /// one, never the other node's.
-    #[tokio::test]
-    async fn two_nodes_naming_one_instance_have_a_lane_each() {
-        let (send, seen, relay) = relay_with(|event, _| Ok(event != "refused"));
-        let from = |node, sequence, event: &str| {
-            let payload = serde_json::to_vec(&observation(7, event)).unwrap();
-            delivery_from(node, sequence, 1, payload)
-        };
-        let (refused, refused_acks) = from("node-2", 1, "refused");
-        let (held, held_acks) = from("node-2", 2, "held");
-        let (real, real_acks) = from("node-1", 3, "real");
-        send.unbounded_send(Ok(refused)).unwrap();
-        until("node-2's observation is refused", || {
-            refused_acks.sent() == [Sent::Nak(Some(REDELIVER_AFTER))]
-        })
-        .await;
-        send.unbounded_send(Ok(held)).unwrap();
-        send.unbounded_send(Ok(real)).unwrap();
-        until("node-1's observation is delivered", || {
-            real_acks.sent() == [Sent::Ack]
-        })
-        .await;
-        assert!(held_acks.sent().is_empty());
-        assert_eq!(*seen.lock().unwrap(), ["refused", "real"]);
-        relay.abort();
-    }
-
-    /// A database or NATS failure while delivering one observation sends it back later; it never ends the relay. A
-    /// failed pull or an unreadable payload does not either: the payload is terminated so it never comes back.
-    #[tokio::test]
-    async fn transient_failures_and_corrupt_payloads_do_not_end_the_relay() {
-        let (send, seen, relay) = relay_with(|event, attempt| {
-            if event == "flaky" && attempt == 1 {
-                anyhow::bail!("database is locked")
-            }
-            Ok(true)
-        });
-        let (flaky, flaky_acks) = observed(1, 1, 7, "flaky");
-        let (corrupt, corrupt_acks) = delivery(2, 1, b"{not json".to_vec());
-        send.unbounded_send(Ok(flaky)).unwrap();
-        send.unbounded_send(Err("missed idle heartbeat".into()))
-            .unwrap();
-        send.unbounded_send(Ok(corrupt)).unwrap();
-        until("the failed observation is sent back", || {
-            flaky_acks.sent() == [Sent::Nak(Some(REDELIVER_AFTER))]
-        })
-        .await;
-        until("the corrupt payload is terminated", || {
-            corrupt_acks.sent() == [Sent::Term]
-        })
-        .await;
-        assert!(!relay.is_finished());
-
-        let (again, again_acks) = observed(1, 2, 7, "flaky");
-        let (next, next_acks) = observed(3, 1, 7, "next");
-        send.unbounded_send(Ok(again)).unwrap();
-        send.unbounded_send(Ok(next)).unwrap();
-        until("both are delivered", || {
-            again_acks.sent() == [Sent::Ack] && next_acks.sent() == [Sent::Ack]
-        })
-        .await;
-        assert_eq!(*seen.lock().unwrap(), ["flaky", "flaky", "next"]);
-        drop(send);
-        tokio::time::timeout(Duration::from_secs(1), relay)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    /// An observation that is refused on its last delivery is acknowledged and dropped, and frees its Instance.
-    #[tokio::test]
-    async fn the_last_refused_delivery_is_dropped_and_frees_the_instance() {
-        let (send, _seen, relay) = relay_with(|event, _| Ok(event != "stuck"));
-        let (stuck, stuck_acks) = observed(1, HOOK_DELIVERIES, 7, "stuck");
-        let (next, next_acks) = observed(2, 1, 7, "next");
-        send.unbounded_send(Ok(stuck)).unwrap();
-        send.unbounded_send(Ok(next)).unwrap();
-        until("both settle", || {
-            stuck_acks.sent() == [Sent::Ack] && next_acks.sent() == [Sent::Ack]
-        })
-        .await;
-        drop(send);
-        tokio::time::timeout(Duration::from_secs(1), relay)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    /// If a held sequence is evicted from the stream and never redelivered, the lane releases the
-    /// hold once the hold timeout expires so later observations for that Instance are delivered.
-    #[tokio::test]
-    async fn an_evicted_held_sequence_recovers_after_timeout() {
-        let (send, seen, relay) =
-            relay_with_timeout(Duration::from_millis(60), |event, _| Ok(event != "evicted"));
-        let (first, first_acks) = observed(1, 1, 7, "evicted");
-        let (second, second_acks) = observed(2, 1, 7, "after-eviction");
-        send.unbounded_send(Ok(first)).unwrap();
-        send.unbounded_send(Ok(second)).unwrap();
-        until("the refused observation is sent back", || {
-            first_acks.sent() == [Sent::Nak(Some(REDELIVER_AFTER))]
-        })
-        .await;
-        // Sequence 1 is never redelivered (simulating eviction from the Limits stream).
-        until(
-            "the queued observation is released after hold timeout",
-            || second_acks.sent() == [Sent::Ack],
-        )
-        .await;
-        assert_eq!(*seen.lock().unwrap(), ["evicted", "after-eviction"]);
-        drop(send);
-        tokio::time::timeout(Duration::from_secs(1), relay)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    /// A refusing hook used to end the consumer, and with it the Hub. Now it costs one
-    /// redelivery: the relay returns, the next extension still sees the observation and the next
-    /// observation is delivered as usual.
-    #[tokio::test]
-    async fn a_refusing_extension_hook_does_not_end_the_relay() {
-        let observation = conn::Observation {
-            instance_id: 7,
-            event_id: "event-1".into(),
-            thread_id: "thread".into(),
-            project_id: "project".into(),
-            delegated: false,
-            occurred_at: chrono::Utc::now(),
-            initial: false,
-            event: conn::Event::TurnFailed {
-                run_id: "run".into(),
-                error_class: None,
-                error_code: None,
-            },
-        };
-        let (refusing, healthy) = (Hook::new("refusing", true), Hook::new("healthy", false));
-        let hooks = || [&refusing as &dyn Extension, &healthy].into_iter();
-
-        assert!(!notify(hooks(), &observation).await);
-        assert!(!notify(hooks(), &observation).await);
-        assert_eq!(refusing.seen.load(Ordering::SeqCst), 2);
-        assert_eq!(healthy.seen.load(Ordering::SeqCst), 2);
-        assert!(notify([&healthy as &dyn Extension].into_iter(), &observation).await);
-
-        // The refused observation comes back, and leaves the consumer after the last delivery.
-        assert_eq!(settle(false, 1), Settle::Redeliver);
-        assert_eq!(settle(false, HOOK_DELIVERIES - 1), Settle::Redeliver);
-        assert_eq!(settle(false, HOOK_DELIVERIES), Settle::Acknowledge);
-        assert_eq!(settle(true, 1), Settle::Acknowledge);
-    }
-
-    async fn eventually(reached: impl AsyncFn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !reached().await {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("reached in time");
-    }
-
-    /// The rename of the observations consumer: the present one starts after what the former one had acknowledged without a
-    /// gap, so nothing is lost and only what that one had settled out of order comes twice. The former one goes once
-    /// everything it had delivered was replayed, and not before.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_observations_replay_on_the_renamed_consumer_before_the_former_one_goes() {
-        use async_nats::jetstream::{AckKind, consumer};
-
-        let nats = crate::bus::test_nats::Nats::start().await;
-        let client = nats.connect().await;
-        crate::bus::Bus::new(client.clone(), "orbit")
-            .setup()
-            .await
-            .unwrap();
-        let js = async_nats::jetstream::new(client.clone());
-        let stream = js
-            .get_stream(stream::conn_observations("orbit"))
-            .await
-            .unwrap();
-        let store = async |event: &str| {
-            js.publish(
-                conn::observation_subject("orbit", "node-1"),
-                serde_json::to_vec(&observation(7, event)).unwrap().into(),
-            )
-            .await
-            .unwrap()
-            .await
-            .unwrap();
-        };
-        for event in ["done", "in-flight", "out-of-order", "waiting"] {
-            store(event).await;
-        }
-        let former: consumer::PullConsumer = stream
-            .create_consumer(consumer::pull::Config {
-                durable_name: Some(stream::LEGACY_HUB_CONN.into()),
-                ack_policy: consumer::AckPolicy::Explicit,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let mut delivered = former.fetch().max_messages(3).messages().await.unwrap();
-        for settle in [true, false, true] {
-            let message = delivered.next().await.unwrap().unwrap();
-            if settle {
-                message.double_ack().await.unwrap();
-            } else {
-                message.ack_with(AckKind::Progress).await.unwrap();
-            }
-        }
-        let former_exists = async || stream.consumer_info(stream::LEGACY_HUB_CONN).await.is_ok();
-
-        let relay = |hold: &'static str, seen: Arc<Mutex<Vec<String>>>| {
-            let client = client.clone();
-            tokio::spawn(async move {
-                let observations = open_observations(&client, "orbit").await.unwrap();
-                relay_observations(observations, move |_, observation| {
-                    seen.lock().unwrap().push(observation.event_id.clone());
-                    async move {
-                        if observation.event_id == hold {
-                            std::future::pending::<()>().await;
-                        }
-                        Ok(true)
-                    }
-                })
-                .await
-            })
-        };
-        // The first Hub stops while it replays: the former consumer stays.
-        let first = Arc::new(Mutex::new(Vec::new()));
-        let stopped = relay("out-of-order", Arc::clone(&first));
-        eventually(async || first.lock().unwrap().len() == 2).await;
-        assert_eq!(*first.lock().unwrap(), ["in-flight", "out-of-order"]);
-        assert!(former_exists().await);
-        stopped.abort();
-        let _ = stopped.await;
-        // Its held delivery comes back at once, not after the acknowledgement wait.
-        let present: consumer::PullConsumer = stream.get_consumer(stream::HUB_CONN).await.unwrap();
-        assert_eq!(present.cached_info().ack_floor.stream_sequence, 2);
-        stream.delete_consumer(stream::HUB_CONN).await.unwrap();
-
-        let second = Arc::new(Mutex::new(Vec::new()));
-        let serving = relay("", Arc::clone(&second));
-        eventually(async || !former_exists().await).await;
-        store("later").await;
-        eventually(async || {
-            second
-                .lock()
-                .unwrap()
-                .last()
-                .is_some_and(|event| event == "later")
-        })
-        .await;
-        assert_eq!(
-            *second.lock().unwrap(),
-            ["in-flight", "out-of-order", "waiting", "later"]
         );
-        serving.abort();
-        let _ = serving.await;
-
-        // A restart keeps the present consumer and its place.
-        let third = Arc::new(Mutex::new(Vec::new()));
-        let restarted = relay("", Arc::clone(&third));
-        store("after-restart").await;
-        eventually(async || !third.lock().unwrap().is_empty()).await;
-        assert_eq!(*third.lock().unwrap(), ["after-restart"]);
-        restarted.abort();
+        let (refusing, healthy) = (Hook::new("refusing", true), Hook::new("healthy", false));
+        let hooks = [&refusing as &dyn Extension, &healthy];
+        assert!(!notify(hooks.into_iter(), &observation).await);
+        assert_eq!(refusing.seen.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy.seen.load(Ordering::SeqCst), 1);
+        assert!(notify([&healthy as &dyn Extension].into_iter(), &observation).await);
     }
 
-    /// Only the exact coded relay of a safe text keeps its code and text; every other error,
-    /// including a malformed or oversized refusal, takes `conn.prompt_failed`.
+    #[test]
+    fn a_report_is_of_one_chat_and_each_part_is_in_its_place() {
+        let part = |id: &str, event| observation(id, event);
+        let question = || conn::Event::Input {
+            request_id: "q".into(),
+            run_id: Some("run".into()),
+        };
+        let chat = conn::Chat {
+            ended: vec![part(
+                "end",
+                conn::Event::TurnFinished {
+                    run_id: "run".into(),
+                },
+            )],
+            open: vec![part("q", question())],
+            now: part(
+                "open",
+                conn::Event::Open {
+                    requests: vec!["q".into()],
+                },
+            ),
+        };
+        assert!(chat.is_valid());
+        let order: Vec<_> = chat
+            .observations()
+            .map(|part| part.event_id.as_str())
+            .collect();
+        assert_eq!(order, ["end", "q", "open"]);
+        let changed = |change: fn(&mut conn::Chat)| {
+            let mut other = chat.clone();
+            change(&mut other);
+            other.is_valid()
+        };
+        assert!(!changed(|chat| chat.open[0].thread_id = "other".into()));
+        assert!(!changed(|chat| chat.ended[0].instance_id = 8));
+        assert!(!changed(|chat| chat.ended.push(chat.open[0].clone())));
+        assert!(!changed(|chat| chat.now = chat.open[0].clone()));
+    }
+
     #[test]
     fn only_a_safe_coded_conn_refusal_keeps_its_code_and_text() {
         let text = "The Conn Server does not accept the task's model.";

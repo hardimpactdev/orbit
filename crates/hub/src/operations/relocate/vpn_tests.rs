@@ -48,7 +48,7 @@ fn agent(mode: u8) -> Arc<Agent> {
                     DST_KEY
                 };
                 json!({"phase": "prepared", "replay": false,
-                    "nats_url": params["destination"]["nats_url"], "wireguard": {"public_key": key}})
+                    "wireguard": {"public_key": key}})
             }
             action::HUB_SWITCH_CONFIRM
                 if mode == SOURCE_CONFIRM_FAILS
@@ -57,7 +57,7 @@ fn agent(mode: u8) -> Arc<Agent> {
             {
                 return Err(ActionError::coded(
                     "hub_switch.failed",
-                    "persist the confirmed NATS broker",
+                    "persist the confirmed hub",
                 ));
             }
             action::HUB_SWITCH_EXECUTE | action::HUB_SWITCH_CONFIRM => {
@@ -80,9 +80,7 @@ fn agent(mode: u8) -> Arc<Agent> {
 
 fn app<const MODE: u8>() -> Application {
     crate::app::testing_with(|state| {
-        state.bus = Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent(MODE)),
-        );
+        state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent(MODE)));
     })
 }
 
@@ -198,11 +196,10 @@ async fn relocations() -> i64 {
 }
 
 #[laravel::test(app = app::<OK>)]
-async fn moves_the_hub_with_one_active_holder_and_keeps_dns_and_the_broker(app: Application) {
+async fn moves_the_hub_with_one_active_holder_and_keeps_dns(app: Application) {
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     fleet(&agent).await;
-    let broker = s.broker.agent_url().to_owned();
 
     let (status, reply) = relocate(&s, "dst").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
@@ -238,9 +235,9 @@ async fn moves_the_hub_with_one_active_holder_and_keeps_dns_and_the_broker(app: 
         ]
     );
     none_removes_a_role(&runs);
-    // The target stages passively as the hub of the source (at its old hub address) and the peer, on the same broker.
+    // The target stages passively as the hub of the source (at its old hub address) and the peer.
     let target = &runs[0].params;
-    assert_eq!(target["destination"], json!({"nats_url": broker}));
+    assert_eq!(target["destination"], json!({}));
     assert_eq!(target["wireguard_hub"]["address"], "10.44.0.5/24");
     assert_eq!(
         target["wireguard_hub"]["peers"],
@@ -252,7 +249,7 @@ async fn moves_the_hub_with_one_active_holder_and_keeps_dns_and_the_broker(app: 
     for mover in &runs[1..3] {
         assert_eq!(
             mover.params["destination"],
-            json!({"nats_url": broker, "vpn_hub_endpoint": "10.0.0.11:51820", "vpn_hub_public_key": DST_KEY})
+            json!({"vpn_hub_endpoint": "10.0.0.11:51820", "vpn_hub_public_key": DST_KEY})
         );
         assert_eq!(mover.params["deadline"], target["deadline"]);
     }

@@ -5,7 +5,6 @@ pub(crate) mod agent_assets;
 pub(crate) mod app_delivery;
 pub(crate) mod automation;
 pub(crate) mod backup;
-pub(crate) mod broker_config;
 pub(crate) mod candidate;
 pub(crate) mod conn_server;
 mod install;
@@ -22,7 +21,6 @@ use std::path::PathBuf;
 use crate::operations::JobResult;
 use anyhow::{Context as _, Result, ensure};
 use chrono::Utc;
-use orbit_proto::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -37,7 +35,7 @@ pub(crate) use install::{Version, is_hex, release_id};
 pub use orbit_hub_core::operations::kinds::HUB_RELEASE as KIND;
 pub(crate) const FAILED: &str = "hub.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
-pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};
+pub(crate) use swap::{main as run_helper, running_unit, systemctl};
 
 pub(crate) const VERSION: &str = match orbit_hub_core::BUILD_COMMIT {
     Some(commit) => commit,
@@ -262,7 +260,7 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
             candidate::reads_database(&binary, restore_from.as_deref())
         })
         .await??,
-        "release {} is from before the Hub's records were renamed and cannot read the current database; roll back to it \
+        "release {} is too old to read the current database; roll back to it \
          with restore_database",
         release_id(&rec.sha)
     );
@@ -405,40 +403,9 @@ pub(crate) fn job(state: &AppState, operation: &db::Operation) -> Job {
         })
         .await
         .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
-        // An automatic release only moves forward. Any other target may be a Hub from before the rename, which cannot
-        // start while the receipts are read under their present name.
-        let result = if rec.trigger != records::Trigger::Auto
-            && rec.previous == VERSION
-            && let Err(err) = state
-                .bus
-                .read_receipts_from(stream::LEGACY_HUB_RECEIPTS)
-                .await
-        {
-            ResultRecord::failed("hub.release_prepare_failed", err)
-        } else {
-            release(&release_service, &state.github_api, &rec).await
-        };
-        // Whoever gets here serves on: the verified target, or the Hub that keeps or takes its place back.
-        settle_receipts(&state).await;
+        let result = release(&release_service, &state.github_api, &rec).await;
         serde_json::to_value(result).map_err(|err| JobError::coded(FAILED, err))
     })
-}
-
-/// Hands the receipts over to [`stream::HUB_RECEIPTS`], now that no release can switch back to a Hub that reads them under
-/// the former name. When it does not work out, this Hub keeps reading them there; its next start or release tries again.
-async fn settle_receipts(state: &AppState) {
-    if let Err(err) = state.bus.read_receipts_from(stream::HUB_RECEIPTS).await {
-        tracing::warn!(%err, "could not hand the receipts over");
-    }
-}
-
-/// [`settle_receipts`] at start, unless a release is still open: its Operation does it once it settled.
-pub(crate) async fn settle_receipts_at_start(state: AppState) {
-    match records::active().await {
-        Ok(false) => settle_receipts(&state).await,
-        Ok(true) => {}
-        Err(err) => tracing::warn!(%err, "could not read the open Hub release"),
-    }
 }
 
 async fn begin<F>(record: &records::Record, node: &str, older: F) -> db::Result<()>

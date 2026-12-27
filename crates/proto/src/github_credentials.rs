@@ -1,13 +1,8 @@
-//! An authenticated node's Core NATS request for an Instance's GitHub credentials.
+//! A node's request for an Instance's GitHub credentials.
 
 use serde::{Deserialize, Serialize};
 
-/// Marks a credential request on the node's existing, publish-scoped Hub relay subject.
-pub const REQUEST_HEADER: &str = "Orbit-GitHub-Credentials";
-/// The version of the credential request and reply.
-pub const VERSION: &str = "1";
-
-/// A repository credential request. The node identity comes from the NATS subject.
+/// A repository credential request. The message bus proves the node.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     /// The Instance identified by the host agent.

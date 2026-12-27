@@ -1,50 +1,24 @@
-//! Records each ended Schedule run a node reports on `<prefix>.agent.<node>.schedule_runs` (Orbit's
+//! Records each ended Schedule run a node reports ([`ask::SCHEDULE_RUN`]; Orbit's
 //! `CompleteScheduleAction`, which took `POST /schedules/{id}/complete` from the old agent).
 //!
 //! Orbit's rules: only the Schedule's host node may report its runs, and a Schedule being removed takes none. A run is
 //! recorded once: the node keeps its record until the Hub answers `ok`, so a run can arrive again.
 
 use chrono::Utc;
-use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
-use orbit_proto::{ScheduleRun, ScheduleRunReply, subject};
+use orbit_hub_core::asks::Failure;
+use orbit_proto::{ScheduleRun, ScheduleRunReply, ask};
 
 use crate::{
     AppState,
     db::{instances as idb, schedules as sdb},
 };
 
-pub async fn run(state: AppState) -> anyhow::Result<()> {
-    serve(subscribe(&state).await?).await
-}
-
-/// Answers Schedule run reports on a subscription [`subscribe`] made, until it ends.
-pub async fn serve(requests: NodeRequests) -> anyhow::Result<()> {
-    receive(requests).await;
-    anyhow::bail!("Schedule run subscription ended")
-}
-
-/// Subscribes to every node's Schedule run reports and flushes the subscription.
-pub async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
-    let sub = NodeRequests::subscribe(
-        &state.nats,
-        subject::schedule_runs_all(&state.subject_prefix),
-    )
-    .await?;
-    state.nats.flush().await?;
-    Ok(sub)
-}
-
-async fn receive(
-    mut requests: NodeRequests<impl futures::Stream<Item = async_nats::Message> + Unpin>,
-) {
-    requests.serve(1, handle).await;
-}
-
-async fn handle(request: NodeRequest) -> anyhow::Result<()> {
-    request
-        .reply
-        .json(&answer(&request.node, &request.payload).await)
-        .await
+/// Records the nodes' runs from now on.
+pub fn answer_nodes(state: &AppState) {
+    state.asks.on(
+        ask::SCHEDULE_RUN,
+        async |node: String, payload: bytes::Bytes| Ok::<_, Failure>(answer(&node, &payload).await),
+    );
 }
 
 /// The answer to one report: `ok` once the run is recorded, or when it can never be recorded (an unknown Schedule,
@@ -102,8 +76,6 @@ mod tests {
 
     use super::*;
 
-    const PREFIX: &str = "alt";
-
     async fn schedule() -> sdb::Schedule {
         let i = crate::app::shop_instance().await;
         let now = Utc::now();
@@ -153,24 +125,6 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn a_schedule_report_with_a_foreign_inbox_cannot_record_a_run(app: laravel::Application) {
-        let state = crate::api::tests::state(&app).await;
-        let schedule = schedule().await;
-        let message = orbit_hub_core::node_requests::test_message(
-            subject::schedule_runs(PREFIX, "n1"),
-            Some("_INBOX.other.abc"),
-            report(&schedule, 1_765_000_000, Some(0)),
-        );
-        let requests =
-            NodeRequests::fixture(&state.nats, subject::schedule_runs_all(PREFIX), [message]);
-        receive(requests).await;
-        assert_eq!(
-            sdb::get(&schedule.id).await.unwrap().unwrap().last_run,
-            schedule.last_run
-        );
-    }
-
-    #[laravel::test(app = crate::app::testing)]
     async fn the_host_node_records_a_run_and_others_do_not() {
         let s = schedule().await;
         assert!(answer("n1", &report(&s, 1_765_000_000, Some(2))).await.ok);
@@ -201,37 +155,5 @@ mod tests {
 
         // A report that does not parse stays with the node.
         assert!(!answer("n1", b"{}").await.ok);
-    }
-    #[laravel::test(app = crate::app::testing)]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_schedule_run_reaches_the_database_before_the_ack(app: laravel::Application) {
-        use crate::api::tests::state;
-        use crate::nats_auth::tests::Live;
-        let key = nkeys::KeyPair::new_user();
-        let live = Live::start(&[("n1", &key)]).await;
-        let node = live.node("n1", &key).await;
-        let mut app_state = (*state(&app).await).clone();
-        app_state.nats = live.hub.clone();
-        app_state.subject_prefix = PREFIX.into();
-        let sub = subscribe(&app_state).await.unwrap();
-        let listener = laravel::task::spawn(receive(sub));
-
-        let s = schedule().await;
-        let msg = node
-            .request(
-                subject::schedule_runs(PREFIX, "n1"),
-                report(&s, 1_765_000_000, Some(2)).into(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            serde_json::from_slice::<ScheduleRunReply>(&msg.payload)
-                .unwrap()
-                .ok
-        );
-        let persisted = sdb::get(&s.id).await.unwrap().unwrap().last_run;
-        assert_eq!(persisted.last_run_exit_code, Some(2));
-        assert_eq!(persisted.last_run_status.as_deref(), Some("error"));
-        listener.abort();
     }
 }

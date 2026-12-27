@@ -121,7 +121,7 @@ async fn cluster_keyed_retries_replay_the_committed_response_after_deletion(app:
 async fn cluster_events_publish_committed_snapshots_and_audit_records_targets(app: Application) {
     let s = state(&app).await;
     node("a", None).await;
-    realtime::drain(&s, |_, _| ready(true)).await;
+    realtime::drain(&s);
 
     let rolled_back: db::Result<()> = db::transaction(async |_| {
         let id = clusters::insert(
@@ -134,12 +134,12 @@ async fn cluster_events_publish_committed_snapshots_and_audit_records_targets(ap
         .await?;
         realtime::cluster_changed(&clusters::get(id).await?.unwrap(), ClusterChange::Created)
             .await?;
-        assert_eq!(realtime::drain(&s, |_, _| ready(true)).await, 0);
+        assert!(realtime::drain(&s).is_empty());
         Err(laravel::Error::msg("test rollback"))
     })
     .await;
     assert!(rolled_back.is_err());
-    assert_eq!(realtime::drain(&s, |_, _| ready(true)).await, 0);
+    assert!(realtime::drain(&s).is_empty());
 
     let created = create(&s, json!({"name": "Lab", "tld": "test"})).await;
     let (status, added) = call(&s, Method::PUT, NODE_A, None).await;
@@ -151,22 +151,13 @@ async fn cluster_events_publish_committed_snapshots_and_audit_records_targets(ap
     assert_eq!(status, StatusCode::OK);
 
     let mut events = Vec::new();
-    realtime::drain(&s, |subject, bytes| {
-        if subject.starts_with("orbit.events.cluster.") {
-            let event: Value = serde_json::from_slice(&bytes).unwrap();
+    for event in realtime::drain(&s) {
+        let kind = event["type"].as_str().unwrap();
+        if kind.starts_with("cluster.") {
             assert_eq!(event["id"], created["id"]);
-            assert_eq!(
-                subject,
-                format!("orbit.events.{}", event["type"].as_str().unwrap())
-            );
-            events.push((
-                event["type"].as_str().unwrap().to_owned(),
-                event["data"].clone(),
-            ));
+            events.push((kind.to_owned(), event["data"].clone()));
         }
-        ready(true)
-    })
-    .await;
+    }
     assert_eq!(
         events,
         [
@@ -496,7 +487,7 @@ impl crate::access::AccessRemovalHook for CountingRevoke {
         Box::pin(ready(
             if FAIL_REVOKE.load(std::sync::atomic::Ordering::SeqCst) {
                 Err(vec![crate::access::RevokeFailure::new(
-                    crate::access::RevokeTargetKind::Nats,
+                    crate::access::RevokeTargetKind::Bus,
                     node,
                     None,
                     crate::access::RevokeFailureCode::Unreachable,
@@ -630,7 +621,7 @@ fn router_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
         Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(CountingRevoke));
     })
     .with_services(move |services| {
@@ -1539,11 +1530,12 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
             .1["meta"]["skipped"],
         "cluster.router_unchanged"
     );
-    assert!(agent.wire_orders().iter().all(|wire| {
-        !serde_json::to_string(&wire.order)
-            .unwrap()
-            .contains("PRIVATE KEY")
-    }));
+    assert!(
+        agent
+            .wire_orders()
+            .iter()
+            .all(|wire| { !format!("{:?}", wire.order).contains("PRIVATE KEY") })
+    );
     crate::api::tests::assert_operations_hold_none_of(&["PRIVATE KEY"]).await;
 }
 

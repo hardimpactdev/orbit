@@ -8,7 +8,7 @@ license.workspace = true
 orbit-hub-core = { path = "../hub-core" }
 orbit-proto = { path = "../proto" }
 anyhow.workspace = true
-async-nats.workspace = true
+bytes = "1"
 laravel-rust.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -20,6 +20,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 orbit-hub-test-support = { path = "../hub-test-support" }
-nkeys.workspace = true
 
 [lints]

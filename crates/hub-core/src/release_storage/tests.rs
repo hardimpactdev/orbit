@@ -2704,7 +2704,6 @@ async fn conn_server_prune(standalone: bool, key: ArtifactKey) {
                 dns: None,
                 wireguard_peer: None,
                 wireguard: None,
-                broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
                 remote_control: None,

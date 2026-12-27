@@ -1,6 +1,6 @@
 //! What a node's forwarder may do, kept in memory on the node: the AI router with the node's own key, and the active
-//! credentials of the Instances the node runs. The Hub sends it as one [`Snapshot`] and then as ordered [`Update`]s, and
-//! no request asks the Hub. [`Access`] does not know how either arrives: [`crate::follow`] is the transport.
+//! credentials of the Instances the node runs. The node asks the Hub for all of it as one [`Snapshot`]: when it connects, when
+//! the Hub came back, and when the Hub says that something changed. No model request asks the Hub.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,9 +15,22 @@ use uuid::Uuid;
 
 use crate::{CredentialVerifier, InstanceCredential, Pending};
 
-/// The node's own client key at the AI router. It is never serialized and never printed.
+/// The node's own client key at the AI router. It is never printed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RouterKey(String);
+
+/// It travels only inside the message bus's TLS, from the Hub to the one node.
+impl Serialize for RouterKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RouterKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self)
+    }
+}
 
 impl RouterKey {
     /// Wraps the key.
@@ -38,7 +51,7 @@ impl fmt::Debug for RouterKey {
 }
 
 /// Where a node sends model requests, and the key it sends them with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Router {
     /// The AI router's base URL, without a trailing slash.
     pub url: String,
@@ -46,16 +59,7 @@ pub struct Router {
     pub key: RouterKey,
 }
 
-/// A [`Router`] on the wire, with the key sealed to the node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealedRouter {
-    /// The AI router's base URL.
-    pub url: String,
-    /// The node's key, sealed to the node's seal key.
-    pub sealed_key: String,
-}
-
-/// The place of a message in one Hub process's sequence for all nodes.
+/// The place of a snapshot among those one Hub process answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     /// The Hub process. Another process starts another sequence.
@@ -67,15 +71,15 @@ pub struct Version {
 /// A node's complete access state. It replaces everything the node held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// Orders the snapshot against the updates.
+    /// Orders the snapshots.
     pub version: Version,
     /// The Hub's private HTTP origin for the annotation routes. None until the Hub has a serving address.
     pub origin: Option<SocketAddr>,
     /// The AI Router extension is on and set up.
     pub models: bool,
     /// The AI router with the node's key.
-    pub router: Option<SealedRouter>,
-    /// The node should have a router key and has none yet. The Hub sends it when it exists.
+    pub router: Option<Router>,
+    /// The node should have a router key and has none yet. The Hub says so when it exists.
     pub router_pending: bool,
     /// The [`InstanceCredential::digest`] of every active credential, by Instance.
     pub credentials: BTreeMap<i64, String>,
@@ -84,41 +88,6 @@ pub struct Snapshot {
     pub unissued: BTreeSet<i64>,
     /// Every development Instance the Hub records on this node, whatever its state.
     pub instances: BTreeSet<i64>,
-}
-
-/// One change to a node's access state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Update {
-    /// Orders the update.
-    pub version: Version,
-    /// What changed.
-    pub change: Change,
-}
-
-/// What an [`Update`] changes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "change", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum Change {
-    /// The node's router or its key.
-    Router {
-        /// The router the node uses from now on.
-        router: SealedRouter,
-    },
-    /// An Instance got its first credential, or a new one in place of the old.
-    Issued {
-        /// The Instance.
-        instance_id: i64,
-        /// The new credential's [`InstanceCredential::digest`].
-        digest: String,
-    },
-    /// An Instance's credential ended: its container is gone.
-    Revoked {
-        /// The Instance.
-        instance_id: i64,
-    },
-    /// The node should ask for a new [`Snapshot`].
-    Resync,
 }
 
 /// Whether a presented credential admits its request.
@@ -168,36 +137,25 @@ impl Default for Access {
     }
 }
 
-/// Opens a sealed router key with the node's seal key. None when it was sealed to another key.
-pub type OpenKey<'a> = dyn Fn(&str) -> Option<String> + Send + Sync + 'a;
-
-fn opened(router: SealedRouter, open: &OpenKey<'_>) -> Option<Router> {
-    let key = open(&router.sealed_key);
-    if key.is_none() {
-        tracing::warn!("the node's AI router key does not open with its seal key");
-    }
-    Some(Router {
-        url: router.url,
-        key: RouterKey::new(key?),
-    })
-}
-
 impl Access {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the Hub's complete state. Answers whether the node now has everything it should: a router key can still
-    /// be on its way.
-    pub fn replace(&self, snapshot: Snapshot, open: &OpenKey<'_>) -> bool {
-        let expected = snapshot.router_pending || snapshot.router.is_some();
-        let router = snapshot.router.and_then(|router| opened(router, open));
-        let complete = router.is_some() || !expected;
+    /// Takes the Hub's complete state. One that the same Hub answered before the state the node holds changes nothing.
+    /// Answers whether the node now has everything it should: a router key can still be on its way.
+    pub fn replace(&self, snapshot: Snapshot) -> bool {
+        let complete = !snapshot.router_pending;
         {
             let mut state = self.state();
+            if state.version.is_some_and(|held| {
+                held.hub == snapshot.version.hub && snapshot.version.revision < held.revision
+            }) {
+                return true;
+            }
             state.version = Some(snapshot.version);
             state.origin = snapshot.origin;
-            state.router = router;
+            state.router = snapshot.router;
             state.credentials = snapshot.credentials;
             state.unissued = snapshot.unissued;
             // The Hub no longer records these here, so nothing it sends can admit them again.
@@ -205,41 +163,6 @@ impl Access {
         }
         self.models.send_replace(Some(snapshot.models));
         complete
-    }
-
-    /// Applies one change. False when it does not follow the state the node holds, which then needs a new snapshot.
-    pub fn apply(&self, update: Update, open: &OpenKey<'_>) -> bool {
-        let mut state = self.state();
-        let Some(current) = state.version.filter(|v| v.hub == update.version.hub) else {
-            return false;
-        };
-        if update.version.revision <= current.revision {
-            // The snapshot already holds it.
-            return true;
-        }
-        state.version = Some(update.version);
-        match update.change {
-            Change::Router { router } => {
-                let Some(router) = opened(router, open) else {
-                    return false;
-                };
-                state.router = Some(router);
-            }
-            Change::Issued {
-                instance_id,
-                digest,
-            } => {
-                state.unissued.remove(&instance_id);
-                state.credentials.insert(instance_id, digest);
-            }
-            Change::Revoked { instance_id } => {
-                state.unissued.remove(&instance_id);
-                state.credentials.remove(&instance_id);
-                state.evicted.remove(&instance_id);
-            }
-            Change::Resync => return false,
-        }
-        true
     }
 
     /// Refuses the Instance from now on, whatever the Hub still sends: its destroy started on this node.
@@ -325,69 +248,41 @@ pub(crate) mod tests {
         }
     }
 
-    fn update(revision: u64, change: Change) -> Update {
-        Update {
-            version: Version { hub: HUB, revision },
-            change,
-        }
-    }
-
-    fn open(sealed: &str) -> Option<String> {
-        sealed.strip_prefix("sealed:").map(str::to_owned)
-    }
-
-    fn sealed(key: &str) -> SealedRouter {
-        SealedRouter {
-            url: "https://router.test".into(),
-            sealed_key: key.into(),
-        }
-    }
-
     #[test]
-    fn a_credential_is_admitted_only_while_the_node_holds_it() {
+    fn a_credential_is_admitted_only_while_the_hub_lists_it() {
         let access = Access::default();
         let (first, second) = (key(7, 'A'), key(7, 'B'));
         assert_eq!(access.admit(&first), Admission::Unavailable);
-        assert!(access.replace(snapshot(5, &[&first]), &open));
+        assert!(access.replace(snapshot(5, &[&first])));
         assert_eq!(access.admit(&first), Admission::Admitted(7));
         assert_eq!(access.admit(&second), Admission::Refused);
         assert_eq!(access.admit(&key(8, 'A')), Admission::Refused);
 
         // A rotation replaces the credential, and a revocation ends it.
-        let issued = |key: &InstanceCredential| Change::Issued {
-            instance_id: 7,
-            digest: key.digest(),
-        };
-        assert!(access.apply(update(6, issued(&second)), &open));
+        access.replace(snapshot(6, &[&second]));
         assert_eq!(access.admit(&first), Admission::Refused);
         assert_eq!(access.admit(&second), Admission::Admitted(7));
-        assert!(access.apply(update(7, Change::Revoked { instance_id: 7 }), &open));
+        access.replace(snapshot(8, &[]));
         assert_eq!(access.admit(&second), Admission::Refused);
 
-        // An update from before the snapshot changes nothing, and one from another Hub process asks for a snapshot.
-        assert!(access.apply(update(6, issued(&second)), &open));
+        // An answer that was on its way before the revocation brings nothing back. A new Hub counts anew.
+        access.replace(snapshot(7, &[&second]));
         assert_eq!(access.admit(&second), Admission::Refused);
-        let mut foreign = update(99, issued(&second));
-        foreign.version.hub = Uuid::from_u128(2);
-        assert!(!access.apply(foreign, &open));
-        assert_eq!(access.admit(&second), Admission::Refused);
+        let mut restarted = snapshot(1, &[&first]);
+        restarted.version.hub = Uuid::from_u128(2);
+        access.replace(restarted);
+        assert_eq!(access.admit(&first), Admission::Admitted(7));
     }
 
-    /// Neither an update nor a whole snapshot that the Hub sent before it knew of the destroy admits the Instance again.
+    /// No snapshot that the Hub made before it knew of the destroy admits the Instance again.
     #[test]
     fn a_destroyed_instance_stays_refused_whatever_arrives_late() {
         let access = Access::default();
         let (gone, sibling) = (key(7, 'A'), key(8, 'A'));
-        access.replace(snapshot(1, &[&gone, &sibling]), &open);
+        access.replace(snapshot(1, &[&gone, &sibling]));
         access.evict(7);
         assert_eq!(access.admit(&gone), Admission::Refused);
-        let late = Change::Issued {
-            instance_id: 7,
-            digest: gone.digest(),
-        };
-        assert!(access.apply(update(2, late), &open));
-        assert_eq!(access.admit(&gone), Admission::Refused);
-        access.replace(snapshot(3, &[&gone, &sibling]), &open);
+        access.replace(snapshot(3, &[&gone, &sibling]));
         assert_eq!(access.admit(&gone), Admission::Refused);
         assert_eq!(access.admit(&sibling), Admission::Admitted(8));
         // An Instance that moved back to this node is provisioned here again.
@@ -400,57 +295,57 @@ pub(crate) mod tests {
     #[test]
     fn an_eviction_lasts_until_the_hub_no_longer_records_the_instance() {
         let access = Access::default();
-        let (failed, moved, revoked) = (key(7, 'A'), key(8, 'A'), key(9, 'A'));
-        access.replace(snapshot(1, &[&failed, &moved, &revoked]), &open);
-        for id in [7, 8, 9] {
-            access.evict(id);
-        }
+        let (failed, moved) = (key(7, 'A'), key(8, 'A'));
+        access.replace(snapshot(1, &[&failed, &moved]));
+        access.evict(7);
+        access.evict(8);
         // 7 is being destroyed, 8 is gone from this node.
-        let mut destroying = snapshot(2, &[&revoked]);
+        let mut destroying = snapshot(2, &[]);
         destroying.instances.insert(7);
-        access.replace(destroying, &open);
-        assert_eq!(access.state().evicted, [7, 9].into());
-        // The destroy of 7 failed: the Hub serves its credential again, and this node still refuses it.
-        access.replace(snapshot(3, &[&failed, &revoked]), &open);
-        let again = Change::Issued {
-            instance_id: 7,
-            digest: failed.digest(),
-        };
-        assert!(access.apply(update(4, again), &open));
-        assert_eq!(access.admit(&failed), Admission::Refused);
-        assert!(access.apply(update(5, Change::Revoked { instance_id: 9 }), &open));
+        access.replace(destroying);
         assert_eq!(access.state().evicted, [7].into());
-        assert!(!access.apply(update(6, Change::Resync), &open));
-        access.replace(snapshot(7, &[]), &open);
+        // The destroy of 7 failed: the Hub serves its credential again, and this node still refuses it.
+        access.replace(snapshot(3, &[&failed]));
+        assert_eq!(access.admit(&failed), Admission::Refused);
+        access.replace(snapshot(4, &[]));
         assert!(access.state().evicted.is_empty());
         assert_eq!(access.admit(&failed), Admission::Refused);
     }
 
     #[test]
-    fn the_router_key_opens_from_its_seal_and_is_never_printed() {
+    fn a_disabled_switch_stays_off_until_a_newer_snapshot() {
         let access = Access::default();
-        let mut waiting = snapshot(1, &[]);
-        waiting.router_pending = true;
-        assert!(!access.replace(waiting, &open), "the key is on its way");
-        let router = Change::Router {
-            router: sealed("sealed:node-secret"),
-        };
-        assert!(access.apply(update(2, router), &open));
-        let (_, router) = access.upstreams();
-        let router = router.unwrap();
+        assert!(
+            access.serves_models(),
+            "a node that knows nothing does not know that they are off"
+        );
+        let mut off = snapshot(2, &[]);
+        off.models = false;
+        access.replace(off);
+        access.replace(snapshot(1, &[]));
+        assert!(!access.serves_models());
+        access.replace(snapshot(3, &[]));
+        assert!(access.serves_models());
+    }
+
+    #[test]
+    fn the_router_key_is_never_printed() {
+        let access = Access::default();
+        let mut state = snapshot(1, &[]);
+        state.router_pending = true;
+        assert!(!access.replace(state.clone()), "the key is on its way");
+        state.version.revision = 2;
+        state.router_pending = false;
+        state.router = Some(Router {
+            url: "https://router.test".into(),
+            key: RouterKey::new("node-secret".into()),
+        });
+        let sent = serde_json::to_vec(&state).unwrap();
+        assert!(!format!("{state:?}").contains("node-secret"));
+        assert!(access.replace(serde_json::from_slice(&sent).unwrap()));
+        let router = access.upstreams().1.unwrap();
         assert_eq!(router.key.expose(), "node-secret");
         assert!(!format!("{router:?} {access:?}").contains("node-secret"));
-
-        // A key sealed to another node never replaces the working one, and asks for a new snapshot.
-        let foreign = Change::Router {
-            router: sealed("for another node"),
-        };
-        assert!(!access.apply(update(3, foreign), &open));
-        assert_eq!(access.upstreams().1, Some(router));
-        let mut unreadable = snapshot(4, &[]);
-        unreadable.router = Some(sealed("for another node"));
-        assert!(!access.replace(unreadable, &open));
-        assert_eq!(access.upstreams().1, None);
     }
 
     #[test]
@@ -458,13 +353,9 @@ pub(crate) mod tests {
         let access = Access::default();
         let mut mac = snapshot(1, &[]);
         mac.unissued.insert(7);
-        access.replace(mac, &open);
+        access.replace(mac);
         assert_eq!(access.admit(&key(7, 'A')), Admission::Unissued(7));
-        let first = Change::Issued {
-            instance_id: 7,
-            digest: key(7, 'B').digest(),
-        };
-        assert!(access.apply(update(2, first), &open));
+        access.replace(snapshot(2, &[&key(7, 'B')]));
         assert_eq!(access.admit(&key(7, 'A')), Admission::Refused);
     }
 }

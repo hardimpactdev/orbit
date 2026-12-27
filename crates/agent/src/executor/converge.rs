@@ -84,10 +84,10 @@ struct Params {
     fleet_root_ca: Option<String>,
     /// The verified `orbit-dns` build for the `dns` role owner ([`roles::dns::activate`]).
     #[serde(default)]
-    dns: Option<orbit_proto::dns_binary::DnsBinaryPin>,
-    /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
+    dns: Option<orbit_proto::server_binary::BinaryPin>,
+    /// The build and config of the message bus, with a converge that includes the `bus` role ([`role::parse_bus`]).
     #[serde(default)]
-    nats: Option<Value>,
+    bus: Option<Value>,
     /// The active `mail-dev` holder's SMTP listener. An `app-dev` node switches to it
     /// ([`super::instance::mail_target::switch`]); without one, its development mail stays as it is.
     #[serde(default)]
@@ -96,7 +96,7 @@ struct Params {
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
-/// "dns"?: {commit, sha256, url}, "nats"?: broker config, "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
+/// "dns"?: {commit, sha256, url}, "bus"?: {release?, server}, "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     super::bulk::pin_hub_key(ctx, params)?;
     converge_with_post_app_dev(
@@ -196,8 +196,8 @@ pub(super) fn converge_with_hooks(
         set.validate()
             .map_err(|e| format!("invalid provider_clis: {e}"))?;
     }
-    let broker = match &p.nats {
-        Some(nats) => role::parse_broker(&json!({ "nats": nats }))?,
+    let bus = match &p.bus {
+        Some(bus) => role::parse_bus(&json!({ "bus": bus }))?,
         None => None,
     };
     let fleet_root_ca = p
@@ -216,7 +216,6 @@ pub(super) fn converge_with_hooks(
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?
-        .with_broker(broker)?
         .with_provider_clis(p.provider_clis)?
         .effective();
     // Stage any incoming ConnServerPin in memory only; `<state>/conn-server.json` is written only after
@@ -270,7 +269,9 @@ pub(super) fn converge_with_hooks(
         if let Some(role) = before.roles.get_mut(name) {
             role.drift.retain(|d| d != RUNTIME_PARTS_DRIFT);
         }
-        if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
+        // The bus role itself knows whether the ordered build and config are the ones it runs.
+        let ordered = name == "bus" && bus.is_some();
+        if !p.full && !ordered && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             if name == "app-dev" {
                 if let Some(pin) = &p.conn_server
                     && s.read_persisted_conn_server().as_ref() != Some(&pin.identity)
@@ -294,6 +295,8 @@ pub(super) fn converge_with_hooks(
                 }
                 report
             })
+        } else if name == "bus" {
+            roles::bus::apply(&plan_settings, bus.as_ref(), &steps)
         } else {
             apply_role(&plan_settings, name, &steps, &mut run)
         };
@@ -506,7 +509,7 @@ mod tests {
         ctx.roles.state = dir.path().to_str().unwrap().into();
         let marks = ctx.roles.role_marks();
         fs::create_dir_all(&marks).unwrap();
-        fs::write(Path::new(&marks).join("gateway"), "installed").unwrap();
+        fs::write(Path::new(&marks).join("bus"), "installed").unwrap();
 
         TestKernel::install_vpn(&ctx.roles);
         let kernel = TestKernel::default();
@@ -515,28 +518,27 @@ mod tests {
             .unwrap();
         let rules = dir.path().join("firewall/rules.json");
         fs::create_dir_all(rules.parent().unwrap()).unwrap();
-        let old_rules =
-            br#"{"rules":[],"ports":{"nats":4222,"agent_nats":4222,"wireguard":51820}}"#;
+        let old_rules = br#"{"rules":[],"ports":{"wireguard":51820}}"#;
         fs::write(&rules, old_rules).unwrap();
 
-        let run = |nats, agent, realtime, wireguard| {
-            converge_with(&ctx, &json!({
-                "roles": [],
-                "transport_ports": {
-                    "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
-                },
-            }), || Ok(()), |_, _| unreachable!(), |roles, ports| kernel.configure(roles, ports)).unwrap()
+        let run = |bus, wireguard| {
+            converge_with(
+                &ctx,
+                &json!({
+                    "roles": [],
+                    "transport_ports": {"bus": bus, "wireguard": wireguard},
+                }),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |roles, ports| kernel.configure(roles, ports),
+            )
+            .unwrap()
         };
-        run(4252, 4253, 4254, 51821);
+        run(4471, 51821);
         let before = kernel.ruleset();
-        run(4352, 4353, 4354, 51822);
+        run(4472, 51822);
         let after = kernel.ruleset();
-        for label in [
-            "floor:role-nats",
-            "floor:role-nats-agent",
-            "floor:role-nats-realtime",
-            "floor:wireguard",
-        ] {
+        for label in ["floor:bus", "floor:wireguard"] {
             let exprs = |ruleset: &orbit_firewall::nft::Ruleset| {
                 ruleset
                     .rules
@@ -552,9 +554,7 @@ mod tests {
             serde_json::from_slice::<Value>(&fs::read(dir.path().join("firewall.json")).unwrap())
                 .and_then(|v| serde_json::from_value(v["transport_ports"].clone()))
                 .unwrap();
-        assert_eq!(stored.nats.get(), 4352);
-        assert_eq!(stored.agent_nats.get(), 4353);
-        assert_eq!(stored.realtime.unwrap().get(), 4354);
+        assert_eq!(stored.bus.get(), 4472);
         assert_eq!(stored.wireguard.unwrap().get(), 51822);
         assert_eq!(fs::read(rules).unwrap(), old_rules);
 

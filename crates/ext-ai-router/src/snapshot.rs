@@ -5,15 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     aliases,
     catalog::{self, Catalog, Released},
+    store::{self, Document},
 };
-use async_nats::jetstream;
 use chrono::{DateTime, Utc};
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_extension::{HostResult, Refusal};
 use serde::{Deserialize, Serialize};
-
-pub(crate) const BUCKET: &str = "orbit_ai_router_snapshot";
-pub(crate) const KEY: &str = "snapshot";
-pub(crate) const CATALOG_KEY: &str = "catalog";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -277,7 +273,7 @@ impl Snapshot {
     }
 }
 
-pub(crate) async fn read(host: &dyn Host) -> HostResult<Option<Snapshot>> {
+pub(crate) async fn read() -> HostResult<Option<Snapshot>> {
     #[cfg(feature = "test-fixtures")]
     if let Ok(fixture) = laravel::resolve::<orbit_hub_core::testing::SnapshotFixture>().await {
         return fixture
@@ -288,21 +284,15 @@ pub(crate) async fn read(host: &dyn Host) -> HostResult<Option<Snapshot>> {
             .map(decode)
             .transpose();
     }
-    let js = jetstream::new(host.nats().map_err(|_| unavailable())?);
-    let bucket = js.get_key_value(BUCKET).await.map_err(|_| unavailable())?;
-    load(&bucket).await
-}
-
-pub(crate) async fn load(bucket: &jetstream::kv::Store) -> HostResult<Option<Snapshot>> {
-    let entry = bucket.get(KEY).await.map_err(|_| unavailable())?;
-    entry.map(|payload| decode(&payload)).transpose()
+    let held = store::document(Document::Snapshot).await?;
+    held.map(|held| decode(held.payload.as_bytes())).transpose()
 }
 
 // A committed snapshot is the starting point for both refresh and PATCH.
 // Check the actual bytes before replacing the last readable revision.
-pub(crate) fn encode(snapshot: &Snapshot) -> HostResult<Vec<u8>> {
-    let payload = serde_json::to_vec(snapshot).map_err(|_| unavailable())?;
-    let stored = decode(&payload)?;
+pub(crate) fn encode(snapshot: &Snapshot) -> HostResult<String> {
+    let payload = serde_json::to_string(snapshot).map_err(|_| unavailable())?;
+    let stored = decode(payload.as_bytes())?;
     if stored.catalog != snapshot.catalog || stored.released != snapshot.released {
         return Err(unavailable());
     }
@@ -373,7 +363,7 @@ mod tests {
         )]);
         let mut next = Snapshot::new(Utc::now(), vec![], models, offered);
         let (catalog, released) = stored.map_or_default(|s| {
-            let s = decode(&encode(s).unwrap()).unwrap();
+            let s = decode(encode(s).unwrap().as_bytes()).unwrap();
             (s.catalog, s.released)
         });
         next.refresh_catalog(&catalog, released).unwrap();
@@ -476,7 +466,7 @@ mod tests {
         pin(&mut hub, Some(OLD));
         assert!(release(&mut hub, "codex", "astra", NEW).unwrap());
         assert_eq!(astra(&hub), json!([NEW, OLD, OLD, 3]));
-        let mut hub = decode(&encode(&hub).unwrap()).unwrap();
+        let mut hub = decode(encode(&hub).unwrap().as_bytes()).unwrap();
         pin(&mut hub, None);
         assert_eq!(astra(&hub), json!([NEW, NEW, null, 4]));
 

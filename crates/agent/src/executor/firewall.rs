@@ -190,27 +190,13 @@ pub fn host_policy_for(
         }
     }
     let mut role_ports = Vec::new();
-    // The Hub's role keeps the broker transport ports until the broker cutover (`broker_external`), after which the `nats`
-    // node owns the agent and WebSocket ports. A node holding both opens each port once.
-    let mut transport = BTreeSet::new();
+    // The agents reach the bus over the fleet's own network, whatever an operator's rules say.
+    let bus_port = installed_roles
+        .iter()
+        .any(|role| role == orbit_proto::BUS_ROLE)
+        .then_some(ports.bus.get());
     for installed in installed_roles {
         match installed.as_str() {
-            role @ ("hub" | "gateway" | "nats") => {
-                let broker = role == "nats" || !ports.broker_external;
-                for (label, port) in [
-                    ("nats", Some(ports.nats)),
-                    ("nats-agent", broker.then_some(ports.agent_nats)),
-                    ("nats-realtime", ports.realtime.filter(|_| broker)),
-                ] {
-                    if let Some(port) = port.filter(|&p| transport.insert(p)) {
-                        role_ports.push(ServicePort {
-                            label: label.into(),
-                            protocol: Protocol::Tcp,
-                            port: port.get(),
-                        });
-                    }
-                }
-            }
             "ingress" | "app-dev" | "app-prod" | "websocket" => {
                 role_ports.push(ServicePort {
                     label: "http".into(),
@@ -241,6 +227,7 @@ pub fn host_policy_for(
         wireguard_interface,
         wireguard_ports,
         protected_wireguard_ports,
+        bus_port,
         incus_bridge,
         bridge_input_ports,
         role_ports,
@@ -298,20 +285,43 @@ fn wireguard_listen_port(path: &Path) -> io::Result<Option<NonZeroU16>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Configuration {
     mode: PolicyMode,
+    #[serde(deserialize_with = "read_ports")]
     transport_ports: Option<TransportPorts>,
+}
+
+/// The ports a node stored, also from before it knew the message bus: its listener for WireGuard must stay open.
+#[derive(Deserialize)]
+struct StoredPorts {
+    bus: Option<NonZeroU16>,
+    wireguard: Option<NonZeroU16>,
+    bulk: Option<NonZeroU16>,
+}
+
+impl From<StoredPorts> for TransportPorts {
+    fn from(stored: StoredPorts) -> Self {
+        let first = Self::default();
+        Self {
+            bus: stored.bus.unwrap_or(first.bus),
+            wireguard: stored.wireguard,
+            bulk: stored.bulk.or(first.bulk),
+        }
+    }
+}
+
+fn read_ports<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Option<TransportPorts>, D::Error> {
+    Option::<StoredPorts>::deserialize(from).map(|ports| ports.map(Into::into))
+}
+
+/// Reads the ports in `ORBIT_FIREWALL_PORTS`.
+pub(crate) fn stored_ports(text: &str) -> serde_json::Result<TransportPorts> {
+    serde_json::from_str::<StoredPorts>(text).map(Into::into)
 }
 
 #[derive(Deserialize)]
 struct LegacyRules {
-    ports: Option<LegacyPorts>,
-}
-
-#[derive(Deserialize)]
-struct LegacyPorts {
-    nats: Option<NonZeroU16>,
-    agent_nats: NonZeroU16,
-    realtime: Option<NonZeroU16>,
-    wireguard: Option<NonZeroU16>,
+    ports: Option<StoredPorts>,
 }
 
 /// Joins the node's persisted configuration with its rules and netlink table.
@@ -581,16 +591,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             Err(err) => return Err(fail(&err)),
         };
         let legacy: LegacyRules = serde_json::from_slice(&bytes).map_err(|err| fail(&err))?;
-        Ok(legacy.ports.map(|ports| TransportPorts {
-            nats: ports
-                .nats
-                .unwrap_or(TransportPorts::bootstrap(ports.agent_nats).nats),
-            agent_nats: ports.agent_nats,
-            realtime: ports.realtime,
-            wireguard: ports.wireguard,
-            broker_external: false,
-            bulk: Some(orbit_proto::firewall::BULK_PEER_PORT),
-        }))
+        Ok(legacy.ports.map(Into::into))
     }
 
     fn rules_dir(&self) -> PathBuf {
@@ -665,7 +666,7 @@ impl<N: Copy> HostFirewall<'_, N> {
         ports: Option<TransportPorts>,
         local_wg: Option<NonZeroU16>,
     ) -> Firewall<N> {
-        let ports = ports.unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
+        let ports = ports.unwrap_or_default();
         let mut policy = host_policy_for(
             self.roles,
             mode,
@@ -1325,7 +1326,7 @@ pub fn list(ctx: &Context) -> Result<Report, String> {
     with_firewall(&ctx.roles, |fw| fw.list()).map_err(|error| error.to_string())
 }
 
-/// Loads the persisted policy and rules before connecting to NATS.
+/// Loads the persisted policy and rules before the agent reaches the network.
 pub fn restore(roles: &roles::Settings) -> Result<(), String> {
     let changed = HostFirewall::system(roles).restore_on_start(probe_mode, || {
         if !super::processes::egress::descriptor(roles)
@@ -1419,7 +1420,7 @@ fn load_render_settings(
     if !has_agent_env
         && !state_dir.is_dir()
         && process_env("ORBIT_FIREWALL_PORTS").is_none()
-        && process_env("ORBIT_NATS_URL").is_none()
+        && process_env("ORBIT_HUB_URL").is_none()
     {
         return Err(format!(
             "no Orbit agent configuration found: neither {} nor {} exists",
@@ -1435,24 +1436,6 @@ fn load_render_settings(
     };
 
     let mut roles = roles::Settings::from_env_in(state_root, env).map_err(|e| format!("{e:#}"))?;
-
-    // Match `serve()`'s hub-switch broker resolution read-only (never calls `startup()`, which writes).
-    let bootstrap_nats_url =
-        env("ORBIT_NATS_URL").unwrap_or_else(|| roles::DEFAULT_NATS_URL.to_owned());
-    let switch_store = crate::hub_switch::Store::in_state_dir(&roles.state);
-    let switch_state = switch_store.load().map_err(|err| {
-        format!(
-            "invalid {}: {err:#} (agent startup ignores unreadable hub-switch state and falls back to ORBIT_NATS_URL)",
-            switch_store.path().display()
-        )
-    })?;
-    let effective_nats =
-        crate::hub_switch::effective_nats_url(&bootstrap_nats_url, switch_state.as_ref());
-    if effective_nats != bootstrap_nats_url {
-        roles.agent_nats_port = crate::nats_port(effective_nats).ok_or_else(|| {
-            format!("hub switch NATS URL must name a valid NATS server address: {effective_nats}")
-        })?;
-    }
 
     // Validate `role-settings.json` strictly when present (letting `effective()` read it as apply does);
     // when absent, compute the same seed `serve()` would write without creating any file.
@@ -1915,51 +1898,39 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         fs::create_dir_all(settings.role_marks()).unwrap();
-        fs::write(
-            Path::new(&settings.role_marks()).join("gateway"),
-            "installed",
-        )
-        .unwrap();
+        fs::write(Path::new(&settings.role_marks()).join("bus"), "installed").unwrap();
         fs::create_dir(dir.path().join("firewall")).unwrap();
         let rules_path = dir.path().join("firewall/rules.json");
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
 
-        // The original transport format had no realtime field. An operator allow for it still applies.
-        for realtime in [Some(4254), None] {
-            let mut ports =
-                serde_json::json!({"nats": 4252, "agent_nats": 4253, "wireguard": 51821});
-            let rules = if let Some(port) = realtime {
-                ports["realtime"] = serde_json::json!(port);
-                serde_json::json!([])
-            } else {
-                serde_json::json!([{"id": 1, "action": "allow", "port": "4254", "protocol": "tcp", "source": "any"}])
-            };
+        // What the node stored before it knew the message bus: the WireGuard port still counts.
+        for old in [
+            serde_json::json!({"client": 4252, "wireguard": 51821}),
+            serde_json::json!({"wireguard": 51821, "bulk": 4461}),
+        ] {
             let legacy =
-                serde_json::to_vec(&serde_json::json!({"rules": rules, "ports": ports})).unwrap();
+                serde_json::to_vec(&serde_json::json!({"rules": [], "ports": old})).unwrap();
             fs::write(&rules_path, &legacy).unwrap();
             host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
             let expected = TransportPorts {
-                realtime: realtime.and_then(NonZeroU16::new),
-                bulk: Some(orbit_proto::firewall::BULK_PEER_PORT),
-                ..test_ports()
+                bus: orbit_proto::firewall::BUS_PORT,
+                wireguard: NonZeroU16::new(51821),
+                bulk: old["bulk"]
+                    .as_u64()
+                    .map_or(Some(orbit_proto::firewall::BULK_PEER_PORT), |port| {
+                        NonZeroU16::new(u16::try_from(port).unwrap())
+                    }),
             };
-            let stored = host.configured().unwrap();
-            assert_eq!(stored.transport_ports, Some(expected));
+            assert_eq!(host.configured().unwrap().transport_ports, Some(expected));
             let applied = kernel.ruleset();
-            assert!(
-                applied
-                    .rules
-                    .iter()
-                    .any(|rule| rule.comment == "floor:role-nats")
-            );
-            assert!(applied.rules.iter().any(|rule| rule.comment
-                == if realtime.is_some() {
-                    "floor:role-nats-realtime"
-                } else {
-                    "orbit:rule-1"
-                }));
+            assert!(applied.rules.iter().any(|rule| rule.comment == "floor:bus"));
             assert_eq!(fs::read(&rules_path).unwrap(), legacy);
+
+            // The same for the configuration it wrote itself.
+            let stored = serde_json::json!({"mode": "enforce", "transport_ports": old});
+            fs::write(host.config_path(), stored.to_string()).unwrap();
+            assert_eq!(host.configured().unwrap().transport_ports, Some(expected));
 
             kernel.reboot();
             host.restore(|| panic!("boot must use the migrated configuration"))
@@ -2027,12 +1998,9 @@ pub(crate) mod tests {
 
     fn test_ports() -> TransportPorts {
         TransportPorts {
-            nats: NonZeroU16::new(4252).unwrap(),
-            agent_nats: NonZeroU16::new(4253).unwrap(),
-            realtime: NonZeroU16::new(4254),
+            bus: NonZeroU16::new(4471).unwrap(),
             wireguard: NonZeroU16::new(51821),
-            broker_external: false,
-            bulk: NonZeroU16::new(4470),
+            bulk: NonZeroU16::new(4461),
         }
     }
 
@@ -2128,15 +2096,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_boot_uses_local_nats_and_wireguard_configuration() {
+    fn first_boot_uses_the_default_bus_port_and_local_wireguard_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         fs::create_dir_all(settings.role_marks()).unwrap();
-        fs::write(
-            Path::new(&settings.role_marks()).join("gateway"),
-            "installed",
-        )
-        .unwrap();
+        fs::write(Path::new(&settings.role_marks()).join("bus"), "installed").unwrap();
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
         assert!(
@@ -2153,80 +2117,31 @@ pub(crate) mod tests {
         let policy = host.firewall(PolicyMode::Enforce, None).policy;
         assert!(policy.wireguard_ports.is_empty());
         assert_eq!(policy.protected_wireguard_ports, [51821]);
-        assert!(
-            policy
-                .role_ports
-                .iter()
-                .any(|port| port.label == "nats-agent" && port.port == 4253)
-        );
-    }
-
-    #[test]
-    fn hub_drops_the_broker_agent_and_websocket_ports_after_the_broker_cutover() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = settings(&dir);
-        fs::create_dir_all(settings.role_marks()).unwrap();
-        let mark = |role: &str| {
-            fs::write(Path::new(&settings.role_marks()).join(role), "installed").unwrap();
-        };
-        mark("gateway");
-        let kernel = TestKernel::default();
-        let host = kernel.host(&settings);
-        let labels = |ports: TransportPorts| {
-            let mut labels: Vec<(String, u16)> = host
-                .firewall(PolicyMode::Enforce, Some(ports))
-                .policy
-                .role_ports
-                .iter()
-                .filter(|p| p.label.starts_with("nats"))
-                .map(|p| (p.label.clone(), p.port))
-                .collect();
-            labels.sort();
-            labels
-        };
-        let all = vec![
-            ("nats".to_owned(), 4252),
-            ("nats-agent".to_owned(), 4253),
-            ("nats-realtime".to_owned(), 4254),
-        ];
-        assert_eq!(labels(test_ports()), all);
-        let cut_over = TransportPorts {
-            broker_external: true,
-            ..test_ports()
-        };
-        assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
-        // The role under its newer name opens the same ports.
-        fs::remove_file(Path::new(&settings.role_marks()).join("gateway")).unwrap();
-        mark("hub");
-        assert_eq!(labels(test_ports()), all);
-        assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
-        // The `nats` node itself keeps every broker port.
-        mark("nats");
-        assert_eq!(labels(cut_over), all);
+        assert_eq!(policy.bus_port, Some(orbit_proto::firewall::BUS_PORT.get()));
     }
 
     /// A Hub restart loses the answer to a rename the node carried out: the Hub keeps the former name while the node holds
-    /// the new one. Removing the role by the Hub's name, in either direction, leaves no record and no broker port.
+    /// the new one. Removing the role by the Hub's name, in either direction, leaves no record. The role itself
+    /// opens no port.
     #[test]
-    fn removing_the_hub_role_after_an_interrupted_rename_closes_its_broker_ports() {
+    fn removing_the_hub_role_after_an_interrupted_rename_leaves_no_record() {
         use crate::executor::role;
         use serde_json::json;
 
         for (held, renamed) in [("gateway", "hub"), ("hub", "gateway")] {
             let ctx = crate::executor::tests::ctx();
             let kernel = TestKernel::default();
-            let ports = || {
-                kernel
-                    .host(&ctx.roles)
+            let opened = || {
+                let host = kernel.host(&ctx.roles);
+                let policy = host
                     .firewall(PolicyMode::Enforce, Some(test_ports()))
-                    .policy
-                    .role_ports
-                    .len()
+                    .policy;
+                policy.role_ports.len() + usize::from(policy.bus_port.is_some())
             };
             role::add(&ctx, &json!({"role": held})).unwrap();
             role::add(&ctx, &json!({"role": renamed})).unwrap();
             assert_eq!(role::installed_roles(&ctx.roles.role_marks()), [renamed]);
-            assert_eq!(ports(), 3, "a rename keeps the broker ports open");
+            assert_eq!(opened(), 0, "{renamed}");
 
             let removed = role::remove(&ctx, &json!({"role": held})).unwrap();
             assert_eq!(removed["kept_for"], json!([]), "{held}");
@@ -2234,7 +2149,6 @@ pub(crate) mod tests {
                 role::installed_roles(&ctx.roles.role_marks()).is_empty(),
                 "{held}"
             );
-            assert_eq!(ports(), 0, "{held}");
             fs::remove_dir_all(&ctx.roles.state).unwrap();
         }
     }
@@ -2297,7 +2211,7 @@ Port invalid
         s.https_port = 443;
         let marks = s.role_marks();
         fs::create_dir_all(&marks).unwrap();
-        for r in ["gateway", "app-dev", "database", "vpn", "nats"] {
+        for r in ["gateway", "app-dev", "database", "vpn", "bus"] {
             fs::write(format!("{marks}/{r}"), "digest").unwrap();
         }
 
@@ -2326,23 +2240,9 @@ Port invalid
                     protocol: Protocol::Udp,
                     port: 443,
                 },
-                ServicePort {
-                    label: "nats".into(),
-                    protocol: Protocol::Tcp,
-                    port: 4252,
-                },
-                ServicePort {
-                    label: "nats-agent".into(),
-                    protocol: Protocol::Tcp,
-                    port: 4253,
-                },
-                ServicePort {
-                    label: "nats-realtime".into(),
-                    protocol: Protocol::Tcp,
-                    port: 4254,
-                },
             ]
         );
+        assert_eq!(policy.bus_port, Some(4471));
         assert!(
             !policy
                 .role_ports
@@ -2359,29 +2259,35 @@ Port invalid
         assert_eq!(coexist, HostPolicy::coexist());
     }
 
+    /// Every role but `bus` leaves the bus's port to the floor's default drop, and `bus` opens it to nobody outside the
+    /// fleet's network.
     #[test]
-    fn a_standalone_nats_node_opens_only_the_broker_transport_ports() {
+    fn only_the_bus_role_opens_the_message_bus_and_only_on_wireguard() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = roles::tests::settings("orbit");
-        s.state = dir.path().to_string_lossy().into_owned();
-        let marks = s.role_marks();
-        fs::create_dir_all(&marks).unwrap();
-        fs::write(format!("{marks}/nats"), "digest").unwrap();
-
-        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports(), None);
-        let ports: Vec<_> = policy
-            .role_ports
-            .iter()
-            .map(|p| (p.label.as_str(), p.protocol, p.port))
-            .collect();
-        assert_eq!(
-            ports,
-            [
-                ("nats", Protocol::Tcp, 4252),
-                ("nats-agent", Protocol::Tcp, 4253),
-                ("nats-realtime", Protocol::Tcp, 4254),
-            ]
-        );
+        let settings = settings(&dir);
+        fs::create_dir_all(settings.role_marks()).unwrap();
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        let policy = || {
+            host.firewall(PolicyMode::Enforce, Some(test_ports()))
+                .policy
+        };
+        let mark = Path::new(&settings.role_marks()).join("bus");
+        for other in ["hub", "vpn", "dns"] {
+            fs::write(mark.with_file_name(other), "digest").unwrap();
+        }
+        assert_eq!(policy().bus_port, None);
+        fs::write(mark, "digest").unwrap();
+        assert_eq!(policy().bus_port, Some(4471));
+        assert_eq!(policy().role_ports, Vec::new());
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        let text = orbit_firewall::format::ruleset(&kernel.ruleset());
+        let rules: Vec<_> = text.lines().filter(|l| l.contains("floor:bus")).collect();
+        let [rule] = rules[..] else {
+            panic!("expected one rule, found {rules:?}")
+        };
+        assert!(rule.contains("iifname") && rule.contains("orbit"), "{rule}");
+        assert!(rule.contains("udp dport 4470"), "{rule}");
     }
 
     #[test]
@@ -2494,7 +2400,7 @@ Port invalid
         let mut s = settings(&dir);
         s.firewall_ports = Some(test_ports());
         fs::create_dir_all(s.role_marks()).unwrap();
-        for r in ["gateway", "ingress", "dns"] {
+        for r in ["gateway", "bus", "ingress", "dns"] {
             fs::write(Path::new(&s.role_marks()).join(r), "installed").unwrap();
         }
         fs::write(
@@ -2555,14 +2461,14 @@ Port invalid
         let text = report.format_text();
         assert!(text.contains("# table: inet orbit_firewall"));
         assert!(text.contains("# mode: enforce (probed (no active external ufw))"));
-        assert!(text.contains("# roles: dns, gateway, ingress"));
+        assert!(text.contains("# roles: bus, dns, gateway, ingress"));
         assert!(text.contains("22/tcp (default)"));
         assert!(text.contains("2200/tcp ("));
         assert!(text.contains("2222/tcp ("));
         assert!(text.contains("2223/tcp (ORBIT_SSH_PORT)"));
         assert!(text.contains("# wireguard_ports: (none)"));
         assert!(text.contains("8080/tcp [http]"));
-        assert!(text.contains("4252/tcp [nats]"));
+        assert!(text.contains("udp dport 4471"), "the message bus: {text}");
         assert!(text.contains("# operator_rules: 2 ("));
         assert!(text.contains(&format!("# table_comment: {}", rendered_ruleset.comment)));
         assert!(text.contains("Hub converge sending different transport_ports"));
@@ -2630,84 +2536,14 @@ Port invalid
     }
 
     #[test]
-    fn render_uses_active_hub_switch_broker_port_without_transport_ports() {
-        use chrono::{DateTime, Duration};
-        use orbit_proto::hub_switch::{
-            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState,
-        };
-
-        let root = tempfile::tempdir().unwrap();
-        let etc = root.path().join("etc");
-        let state = root.path().join("var/lib");
-        let agent_state = state.join("orbit/agent");
-        fs::create_dir_all(etc.join("orbit")).unwrap();
-        fs::create_dir_all(agent_state.join("roles")).unwrap();
-        fs::write(agent_state.join("roles/gateway"), "installed").unwrap();
-        fs::write(
-            etc.join("orbit/agent.env"),
-            "ORBIT_NATS_URL=nats://10.9.0.1:4222\n",
-        )
-        .unwrap();
-
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let mut switch = HubSwitchState::new(
-            HubSwitchPrepare {
-                operation_id: uuid::Uuid::from_u128(7),
-                step_id: "relocate-nats".into(),
-                destination: HubEndpoints::nats("nats://10.9.0.2:4299"),
-                deadline: now + Duration::seconds(300),
-                wireguard_hub: None,
-            },
-            HubEndpoints::nats("nats://10.9.0.1:4222"),
-            now,
-        );
-        switch.phase = HubSwitchPhase::Switched;
-        fs::write(
-            agent_state.join(crate::hub_switch::STATE_FILE),
-            serde_json::to_vec(&switch).unwrap(),
-        )
-        .unwrap();
-
-        let before = dir_snapshot(root.path());
-        let (roles, ssh_port_env) = load_render_settings(&etc, &state, |_| None).unwrap();
-        let ro_host = HostFirewall {
-            roles: &roles,
-            netfilter: PanicNetfilter,
-            wg_config: root.path().join("wg.conf"),
-            etc_ssh: root.path().join("etc_ssh"),
-            ssh_port_env,
-            process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
-        };
-        let (report, _) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
-        assert_eq!(
-            dir_snapshot(root.path()),
-            before,
-            "render must never mutate hub-switch.json"
-        );
-        assert!(
-            report
-                .policy
-                .role_ports
-                .iter()
-                .any(|p| p.label == "nats-agent" && p.port == 4299),
-            "expected nats-agent port 4299 from active hub switch, got {:?}",
-            report.policy.role_ports
-        );
-    }
-
-    #[test]
     fn settings_from_env_matches_between_daemon_config_and_render() {
         let root = tempfile::tempdir().unwrap();
         let etc = root.path().join("etc");
         let state = root.path().join("var/lib");
         let env_map = BTreeMap::from([
             ("ORBIT_NAME_PREFIX", "orbit-alt"),
-            ("ORBIT_NATS_URL", "nats://10.0.0.5:4253"),
-            (
-                "ORBIT_FIREWALL_PORTS",
-                r#"{"nats":4252,"agent_nats":4253,"realtime":4254,"wireguard":51821}"#,
-            ),
+            ("ORBIT_HUB_URL", "http://10.0.0.5:8080"),
+            ("ORBIT_FIREWALL_PORTS", r#"{"bus":4471,"wireguard":51821}"#),
             ("ORBIT_WIREGUARD_INTERFACE", "orbit"),
             ("ORBIT_WEBSOCKET_PORT", "8795"),
             ("ORBIT_POSTGRES_PORT", "5439"),
@@ -2730,14 +2566,13 @@ Port invalid
         // Empty process-env values must fall back to agent.env, matching startup seeding.
         let (rendered, _) = load_render_settings(&etc, &state, |k| match k {
             "ORBIT_NAME_PREFIX" => Some("orbit-alt".into()),
-            "ORBIT_NATS_URL" | "ORBIT_WEBSOCKET_PORT" => Some(String::new()),
+            "ORBIT_WEBSOCKET_PORT" => Some(String::new()),
             _ => None,
         })
         .unwrap();
 
         assert_eq!(rendered.prefix, daemon.prefix);
         assert_eq!(rendered.wireguard_interface, daemon.wireguard_interface);
-        assert_eq!(rendered.agent_nats_port, daemon.agent_nats_port);
         assert_eq!(rendered.firewall_ports, daemon.firewall_ports);
         assert_eq!(rendered.http_port, daemon.http_port);
         assert_eq!(rendered.https_port, daemon.https_port);
@@ -2825,12 +2660,12 @@ Port invalid
             load_render_settings(&etc, &state, no_env).expect_err("missing config must error");
         assert!(err.contains("no Orbit agent configuration found"), "{err}");
 
-        // Works with only agent.env present (no NATS credentials, no ORBIT_NODE, no state dir).
+        // Works with only agent.env present (no node key, no ORBIT_NODE, no state dir).
         fs::create_dir_all(etc.join("orbit")).unwrap();
         fs::write(
             etc.join("orbit/agent.env"),
-            "ORBIT_FIREWALL_PORTS='{\"nats\":4222,\"agent_nats\":4222,\"realtime\":8443,\"wireguard\":51820}'\n\
-             ORBIT_NATS_URL=nats://10.0.0.1:4222\n\
+            "ORBIT_FIREWALL_PORTS='{\"bus\":4471,\"wireguard\":51820}'\n\
+             ORBIT_HUB_URL=http://10.0.0.1:8080\n\
              ORBIT_SSH_PORT=2222\n\
              ORBIT_HTTP_PORT=8080\n",
         )
@@ -2838,7 +2673,7 @@ Port invalid
         let (roles, ssh_port_env) = load_render_settings(&etc, &state, no_env).unwrap();
         assert_eq!(ssh_port_env, Some(2222));
         assert_eq!(roles.http_port, 8080);
-        assert_eq!(roles.firewall_ports.unwrap().nats.get(), 4222);
+        assert_eq!(roles.firewall_ports.unwrap().bus.get(), 4471);
         assert!(
             !state.join("orbit/agent/role-settings.json").exists(),
             "loading env for render must never write role-settings.json"

@@ -18,7 +18,7 @@ use orbit_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{host, nats::MacContext};
+use super::{bus::MacContext, host};
 
 const FORMULA: &str = "node_exporter";
 const HOMEBREW_LABEL: &str = "homebrew.mxcl.node_exporter";
@@ -421,7 +421,7 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::macos::nats::dispatch_order;
+    use crate::macos::bus::dispatch_order;
     use orbit_proto::action;
     use std::os::unix::fs::symlink;
 

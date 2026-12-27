@@ -9,10 +9,10 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::crypt::Encrypted;
-use orbit_ai_forwarder::{Change, CredentialDecision, InstanceCredential, Snapshot};
+use orbit_ai_forwarder::{CredentialDecision, InstanceCredential, Snapshot};
 use orbit_extension::{Host, HostResult, InstanceFacts, NodeFacts, Refusal};
 
-use crate::node_access::{announce, linux_app_dev, push, runs_instances, serves_models};
+use crate::node_access::{announce, changed, linux_app_dev, runs_instances, serves_models};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -44,7 +44,7 @@ impl InstanceCredentials {
         };
         // Before the answer, so the node admits the credential by the time the container has it. A repeated fetch can
         // come from a node the Instance moved to.
-        push_issued(host, &instance, &credential).await;
+        changed(host, &instance.node).await;
         Ok(CredentialDecision::Issued {
             instance_id: id,
             credential,
@@ -114,8 +114,8 @@ impl InstanceCredentials {
                 "A credential requires an active or creating development Instance.",
             ));
         }
-        let credential = issue(host, &instance).await?;
-        push_issued(host, &instance, &credential).await;
+        issue(host, &instance).await?;
+        changed(host, &instance.node).await;
         Ok(())
     }
 
@@ -259,14 +259,6 @@ async fn issue(host: &dyn Host, instance: &InstanceFacts) -> HostResult<Instance
     Ok(credential)
 }
 
-async fn push_issued(host: &dyn Host, instance: &InstanceFacts, credential: &InstanceCredential) {
-    let change = Change::Issued {
-        instance_id: instance.id,
-        digest: credential.digest(),
-    };
-    push(host, &instance.node, change).await;
-}
-
 /// Records the revocation and tells the Instance's node. Called with the Instance's lock held.
 async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
     host.database()?
@@ -281,14 +273,13 @@ async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
         .statement()
         .await
         .map_err(|_| unavailable())?;
-    match host.instance(id).await? {
-        Some(instance) => {
-            push(host, &instance.node, Change::Revoked { instance_id: id }).await;
-            Ok(())
-        }
+    if let Some(instance) = host.instance(id).await? {
+        changed(host, &instance.node).await;
+    } else {
         // Without the Instance its node is unknown, so every node reads its state again.
-        None => announce(host).await,
+        announce(host).await;
     }
+    Ok(())
 }
 
 fn lock_key(id: i64) -> String {

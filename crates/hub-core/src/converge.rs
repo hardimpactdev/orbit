@@ -22,11 +22,10 @@ use orbit_proto::{
     InstallOutcome, ROLES,
     host_link::DevicesOrder,
     state::{
-        AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
-        DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
-        DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
-        NodeDevices, NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth,
-        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
+        AgentState, DesiredTool, DnsObservation, DnsProbeHealth, DnsProbeObservation,
+        DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation, HealthReason, HealthStatus,
+        KernelObservation, KnownRoles, NodeDevices, NodeState, PrivateRouteHealth, TimeObservation,
+        WireGuardHealth, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
     },
     tool_pins::{DEVICE_TOOLS, DeviceTool},
 };
@@ -443,7 +442,6 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         wireguard_peer: Option<&'a orbit_proto::state::WireGuardPeerState>,
         lan_addresses: &'a [Ipv4Addr],
         wireguard: Option<(Option<serde_json::Value>, Option<Vec<HealthStatus>>)>,
-        broker: Option<serde_json::Value>,
         dns_resolution: Option<serde_json::Value>,
         instance_power: &'a std::collections::BTreeMap<u64, orbit_proto::PowerState>,
         #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -487,7 +485,6 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         wireguard_peer,
         lan_addresses,
         wireguard,
-        broker,
         dns_resolution,
         instance_power,
         remote_control,
@@ -538,9 +535,6 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         wireguard_peer: wireguard_peer.as_ref(),
         lan_addresses,
         wireguard: wireguard.as_ref().map(wireguard_facts),
-        broker: broker
-            .as_ref()
-            .and_then(|b| serde_json::to_value(b.facts()).ok()),
         dns_resolution: dns_resolution
             .as_ref()
             .and_then(|d| serde_json::to_value(d.facts()).ok()),
@@ -582,7 +576,7 @@ pub fn mac_screen_pending(node: &db::Node, report: Option<&NodeState>) -> bool {
             != Some(node.settings.digest().as_str())
 }
 
-/// Whether a Mac must still apply its device order `wanted` ([`crate::nats_auth::Keys::devices_order`]): it does not
+/// Whether a Mac must still apply its device order `wanted` ([`crate::hub_keys::Keys::devices_order`]): it does not
 /// report exactly that order, and its agent said it carries out `devices.converge`.
 pub fn mac_devices_pending(
     wanted: Option<&DevicesOrder>,
@@ -691,7 +685,7 @@ fn wireguard_facts(
     (serde_json::to_value(observation.facts()).ok(), statuses)
 }
 
-// Observed health signals: WireGuard, the NATS broker, DNS resolution and the active private route.
+// Observed health signals: WireGuard, DNS resolution and the active private route.
 //
 // Every signal reads the same way, through [`evidence`]: `unknown` whenever the Hub lacks live evidence (an agentless
 // Node, an offline Node, no report stored yet, an observation the report lacks, or one sampled well before its report),
@@ -740,8 +734,6 @@ fn status(reason: Option<HealthReason>) -> HealthStatus {
         None => HealthStatus::Ok,
         Some(
             HealthReason::HandshakeExpired
-            | HealthReason::Disconnected
-            | HealthReason::Pending
             | HealthReason::ResolutionFailed
             | HealthReason::RouteMismatch,
         ) => HealthStatus::Failing,
@@ -830,76 +822,11 @@ pub fn wireguard_health(
     }
 }
 
-/// A NATS server list as `scheme://host:port`, comma separated, without credentials, paths or queries: the form a
-/// Orbit Agent reports its broker target in. `None` when nothing in `urls` parses.
-pub fn broker_target(urls: &str) -> Option<String> {
-    let servers: Vec<String> = urls
-        .split(',')
-        .map(str::trim)
-        .filter(|server| !server.is_empty())
-        .filter_map(|server| server.parse::<async_nats::ServerAddr>().ok())
-        .filter(|server| !server.host().is_empty())
-        .map(|server| {
-            let host = server.host();
-            let host = if host.contains(':') {
-                format!("[{host}]")
-            } else {
-                host.to_owned()
-            };
-            format!("{}://{host}:{}", server.scheme(), server.port())
-        })
-        .collect();
-    (!servers.is_empty()).then(|| servers.join(","))
-}
-
-/// The broker connection health of `node` from its last bucket report `report`, compared with `configured_url`, the
-/// broker URL the Hub tells agents to dial. Only the connection state decides the status: a target that differs (as
-/// during a hub switch) shows in `target_matches` and is never reported as a failure.
-pub fn broker_health(
-    node: &db::Node,
-    liveness: Liveness,
-    report: Option<&NodeState>,
-    configured_url: &str,
-) -> BrokerHealth {
-    let configured_target = broker_target(configured_url);
-    let (observation, reason) = match evidence(node, liveness, report, |r| {
-        r.broker.as_ref().map(|b| (b, b.observed_at.as_deref()))
-    }) {
-        Ok((observation, _)) => {
-            let reason = match observation.state {
-                Some(BrokerConnectionState::Connected) => None,
-                Some(BrokerConnectionState::Disconnected) => Some(HealthReason::Disconnected),
-                Some(BrokerConnectionState::Pending) => Some(HealthReason::Pending),
-                None => Some(HealthReason::NotReported),
-            };
-            (Some(observation), reason)
-        }
-        Err(reason) => (None, Some(reason)),
-    };
-    // Re-sanitize what the agent sent, so an Orbit Agent that got it wrong still never shows credentials.
-    let target = observation
-        .and_then(|o| o.target.as_deref())
-        .and_then(broker_target);
-    let servers = |t: &str| t.split(',').map(str::to_owned).collect::<BTreeSet<_>>();
-    BrokerHealth {
-        status: status(reason),
-        reason,
-        observed_at: observation.and_then(|o| o.observed_at.clone()),
-        state: observation.and_then(|o| o.state),
-        target_matches: target
-            .as_deref()
-            .zip(configured_target.as_deref())
-            .map(|(t, c)| servers(t) == servers(c)),
-        target,
-        configured_target,
-    }
-}
-
 /// The private name whose resolution is the Node's active private route.
 pub const PRIVATE_ROUTE_NAME: &str = crate::vpn_zone::HUB_NAME;
 
 /// One DNS probe of `node`, picked from its last bucket report `report` by `pick`. Only the probe's own outcome
-/// decides the status, so a broker outage never reads as a DNS failure and the private and public probes never
+/// decides the status, so the private and public probes never
 /// read each other.
 fn dns_probe_health(
     node: &db::Node,
@@ -1816,7 +1743,6 @@ pub fn plan(
 
 #[cfg(test)]
 mod tests {
-    use orbit_proto::state::BrokerObservation;
 
     use super::*;
     use orbit_proto::state::RoleState;
@@ -2093,7 +2019,6 @@ mod tests {
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -2216,7 +2141,7 @@ mod tests {
 
         use orbit_proto::firewall::PolicyMode;
 
-        let ports = TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap());
+        let ports = TransportPorts::default();
         let desired = Desired {
             transport_ports: Some(ports),
             ..Default::default()
@@ -2245,7 +2170,10 @@ mod tests {
         assert!(plan(&desired, Some(&state), None, false).firewall);
 
         state.firewall = Some(FirewallState {
-            transport_ports: Some(TransportPorts::bootstrap(NonZeroU16::new(4254).unwrap())),
+            transport_ports: Some(TransportPorts {
+                bus: NonZeroU16::new(4471).unwrap(),
+                ..ports
+            }),
             ..healthy
         });
         let work = plan(&desired, Some(&state), None, false);
@@ -2383,7 +2311,7 @@ mod tests {
         // Every role in sync: an unrelated promotion, or a carried artifact at an older revision that the node already
         // runs, changes no input a role compares, so the node gets no order at all.
         let desired = Desired {
-            roles: ["gateway", "app-prod", "database", "websocket", "nats"]
+            roles: ["gateway", "app-prod", "database", "websocket", "bus"]
                 .map(String::from)
                 .to_vec(),
             ..Default::default()
@@ -2408,7 +2336,7 @@ mod tests {
                 "role:gateway",
                 "role:app-prod",
                 "role:websocket",
-                "role:nats"
+                "role:bus"
             ]
         );
         assert!(!p.firewall && !p.unattended_apt && p.fleet_root_ca.is_none());
@@ -2788,7 +2716,7 @@ mod tests {
 
     /// The Hub's device order for `node`.
     fn device_order(node: &db::Node) -> Option<DevicesOrder> {
-        crate::nats_auth::tests::keys().devices_order(node)
+        crate::testing::keys().devices_order(node)
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -3346,7 +3274,7 @@ mod tests {
             version: None,
             created_at: Utc::now(),
             roles: vec![],
-            nats_key: None,
+            node_key: None,
             seal_key: Some("seal".into()),
             platform: "linux".into(),
             wireguard_public_key: None,
@@ -3365,7 +3293,7 @@ mod tests {
     }
 
     /// A report sampled at `now` with a hub-like WireGuard device (one live peer, one expired, one that never
-    /// completed a handshake) and a connected broker.
+    /// completed a handshake).
     fn network_report(now: DateTime<Utc>) -> NodeState {
         use orbit_proto::state::WireGuardPeerObservation;
         let peer =
@@ -3388,15 +3316,8 @@ mod tests {
             ]),
             observed_at: Some(rfc3339(now)),
         });
-        report.broker = Some(BrokerObservation {
-            state: Some(BrokerConnectionState::Connected),
-            target: Some("nats://10.6.0.1:4222".into()),
-            observed_at: Some(rfc3339(now)),
-        });
         report
     }
-
-    const CONFIGURED: &str = "nats://10.6.0.1:4222";
 
     #[test]
     fn wireguard_health_reads_every_peer_and_the_tunnel() {
@@ -3490,7 +3411,6 @@ mod tests {
         let now = Utc::now();
         let node = managed_node();
         let mut disconnected = network_report(now);
-        disconnected.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
         disconnected
             .wireguard
             .as_mut()
@@ -3499,18 +3419,6 @@ mod tests {
             .as_mut()
             .unwrap()
             .remove(0);
-
-        // Fresh evidence of a lost broker and expired handshakes is measured.
-        let broker = broker_health(&node, Liveness::Online, Some(&disconnected), CONFIGURED);
-        assert_eq!(
-            (broker.status, broker.reason),
-            (HealthStatus::Failing, Some(HealthReason::Disconnected))
-        );
-        let mut pending = disconnected.clone();
-        pending.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Pending);
-        let broker = broker_health(&node, Liveness::Online, Some(&pending), CONFIGURED);
-        assert_eq!(broker.reason, Some(HealthReason::Pending));
-        assert_eq!(broker.status, HealthStatus::Failing);
 
         // The same report behind an expired heartbeat, a missing report or an agentless node is unknown.
         let mut agentless = node.clone();
@@ -3532,41 +3440,25 @@ mod tests {
                 HealthReason::Agentless,
             ),
         ] {
-            let broker = broker_health(node, liveness, report, CONFIGURED);
             let wireguard = wireguard_health(node, liveness, report);
-            for (status, got, observed_at) in [
-                (broker.status, broker.reason, broker.observed_at.clone()),
-                (
-                    wireguard.status,
-                    wireguard.reason,
-                    wireguard.observed_at.clone(),
-                ),
-            ] {
-                assert_eq!(
-                    (status, got),
-                    (HealthStatus::Unknown, Some(reason)),
-                    "{liveness:?}"
-                );
-                assert_eq!(observed_at, None);
-            }
             assert_eq!(
-                broker.state, None,
+                (wireguard.status, wireguard.reason),
+                (HealthStatus::Unknown, Some(reason)),
+                "{liveness:?}"
+            );
+            assert_eq!(wireguard.observed_at, None);
+            assert_eq!(
+                wireguard.peers, None,
                 "a stale state is never shown as current"
             );
-            assert_eq!(wireguard.peers, None);
-            assert_eq!(broker.configured_target.as_deref(), Some(CONFIGURED));
         }
 
         // An observation sampled long before its report is stale: unknown.
         let mut stale = disconnected.clone();
         let old = rfc3339(now - TimeDelta::seconds(OBSERVATION_MAX_LAG_SECS));
-        stale.broker.as_mut().unwrap().observed_at = Some(old.clone());
         stale.wireguard.as_mut().unwrap().observed_at = Some(old);
-        let broker = broker_health(&node, Liveness::Online, Some(&stale), CONFIGURED);
         let wireguard = wireguard_health(&node, Liveness::Online, Some(&stale));
-        assert_eq!(broker.reason, Some(HealthReason::StaleObservation));
         assert_eq!(wireguard.reason, Some(HealthReason::StaleObservation));
-        assert_eq!(broker.status, HealthStatus::Unknown);
         assert_eq!(wireguard.status, HealthStatus::Unknown);
     }
 
@@ -3577,54 +3469,14 @@ mod tests {
             "node": "n1", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": ""
         }))
         .unwrap();
-        let broker = broker_health(&node, Liveness::Online, Some(&legacy), CONFIGURED);
         let wireguard = wireguard_health(&node, Liveness::Online, Some(&legacy));
-        assert_eq!(broker.reason, Some(HealthReason::NotReported));
         assert_eq!(wireguard.reason, Some(HealthReason::NotReported));
-        assert_eq!(broker.status, HealthStatus::Unknown);
         assert_eq!(wireguard.status, HealthStatus::Unknown);
-        assert_eq!(broker.target_matches, None);
         // The wire spelling the Node API uses.
         assert_eq!(
-            serde_json::to_value(&broker).unwrap()["reason"],
+            serde_json::to_value(&wireguard).unwrap()["reason"],
             "not_reported"
         );
-    }
-
-    #[test]
-    fn broker_targets_compare_without_credentials() {
-        let now = Utc::now();
-        let node = managed_node();
-        let mut report = network_report(now);
-        let configured = "nats://hub:sekret-pass@10.6.0.1:4222/sekret?token=sekret";
-        let health = broker_health(&node, Liveness::Online, Some(&report), configured);
-        assert_eq!((health.status, health.reason), (HealthStatus::Ok, None));
-        assert_eq!(health.configured_target.as_deref(), Some(CONFIGURED));
-        assert_eq!(health.target_matches, Some(true));
-
-        // An Orbit Agent that sent credentials anyway never gets them shown.
-        report.broker.as_mut().unwrap().target =
-            Some("tls://node:SUAsekretseed@10.9.0.2:4443, nats://10.6.0.1:4222".into());
-        let health = broker_health(&node, Liveness::Online, Some(&report), configured);
-        assert_eq!(
-            health.target.as_deref(),
-            Some("tls://10.9.0.2:4443,nats://10.6.0.1:4222")
-        );
-        let wire = serde_json::to_string(&health).unwrap();
-        assert!(!wire.contains("sekret"), "{wire}");
-        // Another broker, as during a hub switch, is shown but is not a failure.
-        assert_eq!(health.target_matches, Some(false));
-        assert_eq!(health.status, HealthStatus::Ok);
-        // The same servers in another order match.
-        report.broker.as_mut().unwrap().target = Some("nats://b:4222,nats://a:4222".into());
-        let health = broker_health(
-            &node,
-            Liveness::Online,
-            Some(&report),
-            "nats://a:4222,nats://b:4222",
-        );
-        assert_eq!(health.target_matches, Some(true));
-        assert_eq!(broker_target("http://sekret@x:1"), None);
     }
 
     #[test]
@@ -3632,12 +3484,10 @@ mod tests {
         let now = Utc::now();
         let desired = desired();
         let mut failing = network_report(now);
-        failing.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
         let wg = failing.wireguard.as_mut().unwrap();
         wg.interface_state = Some(WireGuardInterfaceState::Down);
         wg.peers = None;
         let mut without = failing.clone();
-        without.broker = None;
         without.wireguard = None;
         let with_items = items(&desired, Some(&failing));
         assert_eq!(
@@ -3678,15 +3528,12 @@ mod tests {
             .last_handshake_at
             .clone();
         assert!(!states.record(keepalive.clone(), later));
-        // A live handshake that expires, or a broker that disconnects, is.
+        // A live handshake that expires is.
         let much_later = later + TimeDelta::seconds(HANDSHAKE_LIFETIME_SECS);
         let mut expired = keepalive.clone();
         expired.observed_at = much_later;
         expired.wireguard.as_mut().unwrap().observed_at = Some(rfc3339(much_later));
-        assert!(states.record(expired.clone(), much_later));
-        let mut lost = expired;
-        lost.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
-        assert!(states.record(lost, much_later));
+        assert!(states.record(expired, much_later));
     }
 
     /// A fresh private probe of `hub.orbit` answering `addresses`, and a resolved public probe.
@@ -3732,11 +3579,10 @@ mod tests {
     }
 
     #[test]
-    fn dns_probes_read_apart_from_each_other_and_from_the_broker() {
+    fn dns_probes_read_apart_from_each_other() {
         let now = Utc::now();
         let node = managed_node();
-        let mut report = dns_report(now, &["10.6.0.2"]);
-        report.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
+        let report = dns_report(now, &["10.6.0.2"]);
         let dns = dns_resolution_health(&node, Liveness::Online, Some(&report));
         assert_eq!(
             (dns.private.status, dns.private.reason),

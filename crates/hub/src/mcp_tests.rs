@@ -210,15 +210,13 @@ async fn mcp_project_lifecycle_is_synchronous_and_preserves_rows_on_refusal(app:
     assert_eq!(api::tests::operation_count().await, operations);
 }
 
-#[laravel::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_mcp_hub_status_matches_http_and_reports_healthy_services() {
-    let server = crate::nats_auth::tests::Live::boot().await;
-    let client = server.hub.clone();
-    let app = crate::app::testing_mcp_with(move |state| state.nats = client.clone());
+#[tokio::test]
+async fn mcp_hub_status_matches_http_and_reports_healthy_services() {
+    let app = crate::app::testing_mcp();
     app.scope(async || {
         record_serving().await;
         let s = api::tests::state(&app).await;
+        let _bus = crate::live_bus::LiveBus::start(&s).await;
         let nodes = serde_json::to_value(crate::db::list_nodes(None, 50).await.unwrap()).unwrap();
         let operations = api::tests::operation_count().await;
         let (status, reply) = rpc(
@@ -232,7 +230,7 @@ async fn live_nats_mcp_hub_status_matches_http_and_reports_healthy_services() {
         assert_eq!(reply["result"]["content"][0]["type"], "text");
         let mcp = tool_body(&reply);
         assert_eq!(mcp["data"]["database_ok"], true);
-        assert_eq!(mcp["data"]["nats_connected"], true);
+        assert_eq!(mcp["data"]["bus_connected"], true);
         let (status, http) = api::tests::call(&s, Method::GET, "/api/v1/hub/status", None).await;
         assert_eq!(status, StatusCode::OK, "{http}");
         // Uptime can cross a second between the two requests.
@@ -240,7 +238,7 @@ async fn live_nats_mcp_hub_status_matches_http_and_reports_healthy_services() {
             "version",
             "started_at",
             "database_ok",
-            "nats_connected",
+            "bus_connected",
             "nodes",
         ] {
             assert_eq!(mcp["data"][field], http["data"][field], "{field}");
@@ -369,10 +367,9 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(doctor_legacy["data"]["health"], "healthy");
     assert_eq!(doctor_legacy["data"]["time"], Value::Null);
     assert_eq!(doctor_legacy["data"]["dns"], Value::Null);
-    // An older Orbit Agent reports no WireGuard, broker or DNS probe observation: unknown, never failing.
+    // An older Orbit Agent reports no WireGuard or DNS probe observation: unknown, never failing.
     for signal in [
         &doctor_legacy["data"]["wireguard"],
-        &doctor_legacy["data"]["broker"],
         &doctor_legacy["data"]["dns_resolution"]["private"],
         &doctor_legacy["data"]["dns_resolution"]["public"],
         &doctor_legacy["data"]["private_route"],
@@ -425,12 +422,6 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         }],
         "observed_at": stamp
     });
-    // An Orbit Agent that leaks credentials into its target never gets them shown.
-    let broker = json!({
-        "state": "disconnected",
-        "target": "nats://node:SUAsekretseed@10.6.0.1:4222/x?token=sekret",
-        "observed_at": stamp
-    });
     // Private DNS answers the serving host; public DNS failed on its own.
     let dns_resolution = json!({
         "private": {
@@ -446,7 +437,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     let report: NodeState = serde_json::from_value(json!({
         "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
         "role_settings": orbit_proto::RoleSettings::default().digest(),
-        "time": time, "dns": dns, "wireguard": wireguard, "broker": broker,
+        "time": time, "dns": dns, "wireguard": wireguard,
         "dns_resolution": dns_resolution,
         "reboot_required": false
     }))
@@ -481,14 +472,10 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(http["data"]["time"]["service"], "chrony");
     assert_eq!(http["data"]["time"]["source_kind"], "fixed");
     assert_eq!(http["data"]["dns"]["resolver"], "systemd-resolved");
-    // A measured broker disconnect is failing, yet the node stays healthy: observations are never drift.
+    // The node stays healthy whatever the network observations say: they are never drift.
     assert_eq!(http["data"]["wireguard"]["status"], "ok");
     assert_eq!(http["data"]["wireguard"]["peers"][0]["rx_bytes"], 1024);
-    assert_eq!(http["data"]["broker"]["status"], "failing");
-    assert_eq!(http["data"]["broker"]["reason"], "disconnected");
-    assert_eq!(http["data"]["broker"]["target"], "nats://10.6.0.1:4222");
-    assert!(!http.to_string().contains("sekret"), "{http}");
-    // Broker, private DNS, public DNS and the private route read apart.
+    // Private DNS, public DNS and the private route read apart.
     assert_eq!(http["data"]["dns_resolution"]["private"]["status"], "ok");
     assert_eq!(
         http["data"]["dns_resolution"]["private"]["resolver"],
@@ -513,7 +500,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| item["family"] != "wireguard" && item["family"] != "broker"),
+            .all(|item| item["family"] != "wireguard"),
         "{http}"
     );
 
@@ -527,7 +514,6 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(quiet["data"]["time"]["service"], "chrony");
     assert_eq!(quiet["data"]["dns"]["resolver"], "systemd-resolved");
     assert_eq!(quiet["data"]["wireguard"]["status"], "ok");
-    assert_eq!(quiet["data"]["broker"]["status"], "failing");
     assert_eq!(quiet["data"]["private_route"]["verified"], true);
     assert_eq!(quiet["data"]["health"], "healthy");
 
@@ -547,7 +533,6 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(offline["data"]["dns"]["resolver"], "systemd-resolved");
     for signal in [
         &offline["data"]["wireguard"],
-        &offline["data"]["broker"],
         &offline["data"]["dns_resolution"]["private"],
         &offline["data"]["dns_resolution"]["public"],
         &offline["data"]["private_route"],
@@ -556,7 +541,6 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         assert_eq!(signal["reason"], "offline", "{offline}");
     }
     assert_eq!(offline["data"]["private_route"]["verified"], false);
-    assert_eq!(offline["data"]["broker"]["state"], Value::Null);
     assert_eq!(offline["data"]["health"], "offline");
 }
 
@@ -1732,9 +1716,7 @@ mod project_destination {
 fn testing_mcp_with_agent() -> Application {
     crate::app::testing_mcp_with(|state| {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -1783,7 +1765,7 @@ async fn node_role_relocate_tool_refuses_hub_before_any_operation(app: Applicati
         assert_eq!(
             body["error"]["details"]["role"],
             json!([
-                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, bus, vpn, dns."
             ]),
             "{body}"
         );

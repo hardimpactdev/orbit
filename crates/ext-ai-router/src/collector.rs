@@ -822,7 +822,7 @@ mod tests {
         let mut renamed = collect("claude");
         follow(&mut renamed, &first);
         let payload = crate::snapshot::encode(&renamed).unwrap();
-        let mut loaded = crate::snapshot::decode(&payload).unwrap();
+        let mut loaded = crate::snapshot::decode(payload.as_bytes()).unwrap();
         assert_eq!(loaded.catalog, renamed.catalog);
         assert_eq!(loaded.catalog, first.catalog);
         assert_eq!(loaded.models.len(), 2);
@@ -838,7 +838,8 @@ mod tests {
         );
         pin.model = None;
         assert!(loaded.change_pin(&pin).unwrap());
-        let cleared = crate::snapshot::decode(&crate::snapshot::encode(&loaded).unwrap()).unwrap();
+        let cleared =
+            crate::snapshot::decode(crate::snapshot::encode(&loaded).unwrap().as_bytes()).unwrap();
         let catalog = serde_json::to_value(cleared.catalog).unwrap();
         assert!(catalog["families"][0]["pin"].is_null());
         assert_eq!(catalog["families"][0]["effective"], NEWER);
@@ -927,8 +928,9 @@ mod tests {
             family: "haiku".into(),
             model: model.into(),
         };
-        let reload =
-            |s: &Snapshot| crate::snapshot::decode(&crate::snapshot::encode(s).unwrap()).unwrap();
+        let reload = |s: &Snapshot| {
+            crate::snapshot::decode(crate::snapshot::encode(s).unwrap().as_bytes()).unwrap()
+        };
         let mut first = collect(&[DATED]);
         release_newest(&mut first);
         let mut hub = collect(&[DATED, BASE]);
@@ -1385,7 +1387,8 @@ mod tests {
         assert!(!public.contains("synthetic") && !public.contains("example.test"));
 
         // The stored snapshot keeps the fields, and an unchanged collection keeps the revision.
-        let stored = crate::snapshot::decode(&crate::snapshot::encode(&first).unwrap()).unwrap();
+        let stored =
+            crate::snapshot::decode(crate::snapshot::encode(&first).unwrap().as_bytes()).unwrap();
         assert_eq!(stored.catalog, first.catalog);
         let mut again = management.collect().await.unwrap();
         follow(&mut again, &stored);

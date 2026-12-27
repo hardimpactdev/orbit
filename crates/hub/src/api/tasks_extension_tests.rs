@@ -1359,6 +1359,17 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
     }
     settle_refused_park(app, instance).await;
     task_settled(app, task).await;
+    let turns = async || {
+        db::sql("SELECT COUNT(*) FROM task_agent_turns")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+    };
+    let before = turns().await;
+    // Nobody holds the task meanwhile, so nobody goes on from, or saves, what these rows said before.
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let lock = host.lock("tasks", &task.to_string()).await.unwrap();
     for sql in [
         "UPDATE task_workflows SET state = json_remove(state, '$.review.delivery')
          WHERE task_id = ?1 AND json_extract(state, '$.review.delivery') IS NOT NULL RETURNING task_id",
@@ -1368,7 +1379,16 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
     ] {
         assert_eq!(db::sql(sql).unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(task));
     }
-    crate::extensions::reconcile_runtime("tasks").await;
+    drop(lock);
+    // Reconciling passes over a task that something else holds just then, so this asks until the review went out.
+    for _ in 0..10 {
+        crate::extensions::reconcile_runtime("tasks").await;
+        task_settled(app, task).await;
+        if turns().await != before {
+            return;
+        }
+    }
+    panic!("the review of task {task} was never sent");
 }
 
 /// Waits for any background `park::schedule` attempt (and its refused `instance.sleep`
@@ -2254,7 +2274,7 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
     }
 }
 
-/// Uses a live broker and a sealed in-process node.
+/// Uses a fake node.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn tasks_agent_list_agrees_over_http_and_mcp(app: Application) {
     let (state, project) = ready(&app).await;
@@ -2381,9 +2401,7 @@ fn usage_sample(thread: &str, sample: u64, cost: Option<f64>) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
-    use futures::StreamExt as _;
+async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
     use orbit_extension::OperationStatus;
     use orbit_proto::{
         action,
@@ -2398,13 +2416,10 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
         time::Duration,
     };
 
-    let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-dev";
-    let nats = live.hub.clone();
     static REFUSE_TURN: AtomicBool = AtomicBool::new(false);
     static PULLS: AtomicU64 = AtomicU64::new(0);
     let app = crate::app::testing_mcp_with(move |state| {
-        state.nats = nats.clone();
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             if kind == rpc::CancelOrder::KIND {
                 CHECK_CANCELLED.notify_one();
@@ -2486,16 +2501,10 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 _ => panic!("unexpected task order {kind}"),
             })
         });
-        state.bus =
-            Arc::new(crate::bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     });
     app.scope(async || {
         let (s, project) = ready(&app).await;
-        s.bus.setup().await.unwrap();
-        let publisher = {
-            let state = app.resolve::<crate::AppState>().await;
-            laravel::task::spawn(crate::realtime::run((*state).clone()))
-        };
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
             .await
@@ -2711,13 +2720,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
 
             let mut receipt_run = run.clone();
             if ending == "cancel" {
-                let state = app.resolve::<crate::AppState>().await;
-                let observer = laravel::task::spawn(
-                    async move { crate::conn_relay::observations(&state).await.unwrap() },
-                );
-                let subject = format!("{}.events.task.updated", s.subject_prefix);
-                let mut events = s.nats.subscribe(subject).await.unwrap();
-                s.nats.flush().await.unwrap();
+                crate::conn_relay::answer_chats(&s);
+                let mut events = crate::api::tests::Events::from_now(&s);
                 let input = observation(
                     "input",
                     Event::Input {
@@ -2729,29 +2733,24 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     .await
                     .unwrap();
                 assert_eq!(show(&s, task).await["needs_attention"], false);
-                async_nats::jetstream::new(s.nats.clone())
-                    .publish(
-                        conn::observation_subject(&s.subject_prefix, NODE),
-                        serde_json::to_vec(&input).unwrap().into(),
-                    )
-                    .await
-                    .unwrap()
-                    .await
-                    .unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while let Some(message) = events.next().await {
-                        let event: Value = serde_json::from_slice(&message.payload).unwrap();
-                        if event["id"] == *task
+                let chat = conn::Chat {
+                    ended: Vec::new(),
+                    now: observation(
+                        "open",
+                        Event::Open {
+                            requests: vec!["question".into()],
+                        },
+                    ),
+                    open: vec![input],
+                };
+                crate::api::tests::report_chat(&s, NODE, &chat).await.unwrap();
+                events
+                    .next(|event| {
+                        event["type"] == "task.updated"
+                            && event["id"] == *task
                             && event["data"]["attention"]["reason"] == "agent_question"
-                        {
-                            return;
-                        }
-                    }
-                    panic!("task event subscription ended");
-                })
-                .await
-                .expect("the committed attention change is published");
-                observer.abort();
+                    })
+                    .await;
                 assert_eq!(
                     show(&s, task).await["attention"]["reason"],
                     "agent_question"
@@ -3071,7 +3070,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
         }
         tasks_check_gate(&app, &s, project, NODE).await;
         assert!(db::instances::get(seed.id).await.unwrap().is_some());
-        publisher.abort();
     })
     .await;
 }
@@ -3140,9 +3138,7 @@ fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
             Ok(json!({}))
         });
         state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -3158,7 +3154,7 @@ async fn wake_placing_hub(app: &Application) -> (TestState, i64, &'static str) {
     db::set_role(PLACING, "app-dev", "active", now)
         .await
         .unwrap();
-    db::set_nats_key(PLACING, &format!("nats-{PLACING}"))
+    db::set_node_key(PLACING, &format!("U{PLACING}"))
         .await
         .unwrap();
     db::record_seal_key(PLACING, &s.bus.agent().unwrap().seal_key(PLACING))
@@ -3471,23 +3467,14 @@ async fn task_records() -> String {
 
 /// The `task.updated` events committed since the last call, as clients receive them.
 async fn wake_updates(app: &Application) -> Vec<Value> {
-    task_events(app, ".events.task.updated").await
+    task_events(app, "task.updated").await
 }
 
-async fn task_events(app: &Application, suffix: &str) -> Vec<Value> {
+async fn task_events(app: &Application, kind: &str) -> Vec<Value> {
     let state = app.resolve::<crate::AppState>().await;
-    let events = std::sync::Mutex::new(Vec::new());
-    crate::realtime::drain(&state, |subject, payload| {
-        if subject.ends_with(suffix) {
-            events
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice::<Value>(&payload).unwrap());
-        }
-        async { true }
-    })
-    .await;
-    events.into_inner().unwrap()
+    let mut events = crate::realtime::drain(&state);
+    events.retain(|event| event["type"] == kind);
+    events
 }
 
 /// Ends a fixture Operation that held an Instance.
@@ -6326,7 +6313,6 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -6406,22 +6392,18 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
 }
 
 /// A Linux start whose copy core created before a restart cut it off, while a promotion meanwhile made a default with
-/// another `root` the Project's default, on live NATS: after the restart the resumed start finds its restricted copy
+/// another `root` the Project's default: after the restart the resumed start finds its restricted copy
 /// under the reserved name, binds it once from its recorded placement and succeeded create, and starts one implementer
 /// without a second create order, a second clone call or `start_failed`.
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_interrupted_start_replays_after_default_promotion() {
+async fn interrupted_start_replays_after_default_promotion() {
     use orbit_extension::{OperationStatus, RestrictedClone};
     use orbit_proto::{action, instance::AgentHomeFile, rpc};
     use std::sync::Arc;
 
-    let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-promoted";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| {
-        state.nats = nats.clone();
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             let id = params["instance_id"].as_i64().unwrap_or_default();
             Ok(match kind {
@@ -6444,12 +6426,10 @@ async fn live_nats_interrupted_start_replays_after_default_promotion() {
                 _ => panic!("unexpected task order {kind}"),
             })
         });
-        state.bus =
-            Arc::new(crate::bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     });
     app.scope(async || {
         let (s, project) = ready(&app).await;
-        s.bus.setup().await.unwrap();
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.43", &["app-dev".into()], now)
             .await
@@ -7270,15 +7250,12 @@ async fn queued_task_edit_http_mcp_keep_edges_and_remove_unreserved(app: Applica
         assert_eq!(show(&s, id).await, saved);
     }
     assert_eq!(show(&s, next).await["blocked_by"][0]["id"], *id);
-    assert_eq!(
-        task_events(&app, ".events.task.deleted").await,
-        Vec::<Value>::new()
-    );
+    assert_eq!(task_events(&app, "task.deleted").await, Vec::<Value>::new());
     let (deleted, err) = tool(&s, "task-destroy", json!({"task":id})).await;
     assert!(!err, "{deleted}");
     assert_eq!(deleted["data"], edited["data"]);
     crate::extensions::settle_background().await;
-    let deleted_events = task_events(&app, ".events.task.deleted").await;
+    let deleted_events = task_events(&app, "task.deleted").await;
     assert_eq!(deleted_events.len(), 1);
     assert_eq!(deleted_events[0]["id"], *id);
     assert_eq!(deleted_events[0]["data"], json!({"task_id": id}));

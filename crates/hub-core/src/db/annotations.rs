@@ -1082,7 +1082,7 @@ pub const CHANGE_RETENTION: chrono::Duration = chrono::Duration::days(7);
 
 /// Logs the change (see [`log_change`]) and queues one opaque `annotation.invalidated` for after the commit. Called
 /// in the transaction that makes the change, so a rolled-back change neither advances the sequence nor sends the event.
-/// The event's JetStream sequence is the transport's replay position, never this change sequence.
+/// The event names no change sequence.
 pub async fn record_change(
     id: i64,
     project_id: i64,

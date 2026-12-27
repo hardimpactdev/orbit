@@ -1242,7 +1242,7 @@ impl<H: Host> NativeRunner<H> {
     }
 
     /// Executes one opened [`action::CI_SCALESET_RUN`] order payload while observing an external
-    /// in-flight cancellation flag (bridged from [`crate::macos::nats::InFlight`]) with zero race
+    /// in-flight cancellation flag (bridged from [`crate::macos::bus::InFlight`]) with zero race
     /// window between order claim and slot acquisition.
     #[must_use]
     pub fn execute_order_action_with_cancel(
@@ -1253,7 +1253,7 @@ impl<H: Host> NativeRunner<H> {
         external_cancel: Option<Arc<AtomicBool>>,
     ) -> ActionResult {
         let parsed = RunAssignment::deserialize(&*params);
-        orbit_proto::seal::zeroize_value(params);
+        orbit_proto::zeroize_value(params);
         *params = serde_json::Value::Null;
         let assignment = match parsed {
             Ok(assignment) => assignment,

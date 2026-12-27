@@ -381,8 +381,6 @@ fn derived_schemas_agree_with_the_wire_types() {
             "WireGuardInterfaceState",
             "WireGuardPeerHealth",
             "WireGuardPeerPath",
-            "BrokerHealth",
-            "BrokerConnectionState",
             "DnsResolutionHealth",
             "DnsProbeHealth",
             "DnsResolverSource",
@@ -447,7 +445,7 @@ fn node_and_receipt_share_an_optional_nullable_kernel() {
     }
 }
 
-/// Node's WireGuard and broker health are always-written objects whose own `status` says `unknown`, optional in the
+/// Node's network health readings are always-written objects whose own `status` says `unknown`, optional in the
 /// document so a client reading an older Hub still decodes its Node; both share one status and reason vocabulary.
 #[test]
 fn node_network_health_is_optional_and_shares_one_unknown_convention() {
@@ -456,7 +454,6 @@ fn node_network_health_is_optional_and_shares_one_unknown_convention() {
     let node = &schemas["Node"];
     for (field, schema_name) in [
         ("wireguard", "WireGuardHealth"),
-        ("broker", "BrokerHealth"),
         ("dns_resolution", "DnsResolutionHealth"),
         ("private_route", "PrivateRouteHealth"),
     ] {
@@ -534,13 +531,6 @@ fn node_network_health_is_optional_and_shares_one_unknown_convention() {
             "HealthReason {reason}"
         );
     }
-    // No credential-bearing field: the broker exposes sanitized targets only.
-    let broker = schemas["BrokerHealth"]["properties"].as_object().unwrap();
-    assert!(
-        broker
-            .keys()
-            .all(|k| !k.contains("url") && !k.contains("seed") && !k.contains("token"))
-    );
 }
 
 /// The Hub writes all seven keys even when the agent reported only some facts.

@@ -1,5 +1,5 @@
 use crate::{
-    access, api, app, bootstrap, bus, converge, db, firewall, locks, logs, nats_auth, nats_config,
+    access, api, app, asks, bootstrap, bus, bus_access, converge, db, firewall, hub_keys, locks,
     operations, presence, realtime, release_alerts, scaleset_macos,
 };
 use anyhow::Context;
@@ -7,8 +7,6 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Config {
-    /// The NATS broker the Hub dials and agents are told to dial.
-    pub broker: EffectiveBroker,
     pub subject_prefix: String,
     pub db_path: String,
     pub listen: String,
@@ -25,11 +23,8 @@ pub struct Config {
     /// `ORBIT_CONN_PORTS`, `first-last`: the node ports the Instances' Conn Servers are published on.
     pub conn_ports: (u16, u16),
     pub bootstrap: bootstrap::Settings,
-    /// `ORBIT_NATS_SEED`: the Hub's NATS keys come from it.
-    pub nats_seed: String,
-    /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
-    /// `wss://gateway.orbit:4223`. None when unset.
-    pub realtime_url: Option<String>,
+    /// `ORBIT_NATS_SEED`: the Hub's own keys come from it ([`hub_keys`]).
+    pub seed: String,
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
@@ -81,11 +76,21 @@ impl Serving {
     }
 }
 
-/// `ORBIT_NATS_SEED`, required: the Hub's NATS user and the auth callout's issuer.
-pub(crate) fn nats_seed() -> anyhow::Result<String> {
+/// `ORBIT_NATS_SEED`, required: the Hub's own keys come from it.
+fn seed() -> anyhow::Result<String> {
     let seed = std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?;
-    nats_auth::Keys::from_seed(&seed)?;
+    hub_keys::Keys::from_seed(&seed)?;
     Ok(seed)
+}
+
+/// Where the nodes reach the Hub over HTTP: its serving address, or where it listens.
+fn hub_url(listen: &str, serving: Option<&Serving>) -> anyhow::Result<String> {
+    let (host, port) = app::listen_address(listen)?;
+    let host = serving.map_or(host.to_string(), |serving| match serving.address {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    });
+    Ok(format!("http://{host}:{port}"))
 }
 
 /// `first-last`, two ports from 1024 up with `first <= last` (Orbit's upstream ports are 3800-3999).
@@ -183,12 +188,6 @@ impl Config {
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
         let db_path = var("ORBIT_DB", "orbit.db");
         refuse_competing_database(std::path::Path::new(&db_path))?;
-        let broker = EffectiveBroker::resolve(
-            std::path::Path::new(&db_path),
-            std::env::var("ORBIT_NATS_URL").ok(),
-            std::env::var("ORBIT_AGENT_NATS_URL").ok(),
-        )?;
-        let realtime_url = nats_config::realtime_url()?.map(String::from);
         let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
             Ok(port) => port
                 .parse()
@@ -196,12 +195,7 @@ impl Config {
             Err(std::env::VarError::NotPresent) => firewall::DEFAULT_WIREGUARD_PORT,
             Err(_) => anyhow::bail!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535"),
         };
-        let firewall_ports = firewall::HubPorts::for_broker(
-            &listen,
-            &broker,
-            realtime_url.as_deref(),
-            wireguard_port,
-        )?;
+        let firewall_ports = firewall::HubPorts::from_config(&listen, wireguard_port)?;
         let release_keep = hub_var("ORBIT_HUB_RELEASE_KEEP")
             .unwrap_or_else(|_| "3".into())
             .parse::<usize>()
@@ -212,14 +206,13 @@ impl Config {
             )?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
-                agent_nats_url: broker.agent_url().to_owned(),
+                hub_url: hub_url(&listen, serving.as_ref())?,
                 firewall_ports: firewall_ports.transport(),
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
                 wireguard_interface,
                 prefix,
             },
-            broker,
             subject_prefix,
             db_path,
             listen,
@@ -234,8 +227,7 @@ impl Config {
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
             domain_suffix,
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
-            nats_seed: nats_seed()?,
-            realtime_url,
+            seed: seed()?,
             github_api: var("ORBIT_GITHUB_API_URL", DEFAULT_GITHUB_API),
             release_keep,
             release_alert_webhook: release_alerts::WebhookConfig::from_env()?,
@@ -246,7 +238,7 @@ impl Config {
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             orbit_proto::is_subject_token(&self.subject_prefix),
-            "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+            "ORBIT_SUBJECT_PREFIX must be letters, digits, '-' or '_'"
         );
         anyhow::ensure!(
             api::valid_domain_suffix(&self.domain_suffix),
@@ -265,14 +257,6 @@ impl Config {
                 "ORBIT_WIREGUARD_INTERFACE must be a valid Linux interface name (1-15 chars)"
             );
         }
-        let url = &self.bootstrap.agent_nats_url;
-        anyhow::ensure!(
-            ["nats://", "tls://", "ws://", "wss://"]
-                .iter()
-                .any(|scheme| url.starts_with(scheme))
-                && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\''),
-            "ORBIT_AGENT_NATS_URL must be a nats, tls, ws or wss URL"
-        );
         anyhow::ensure!(
             ["https://", "http://"]
                 .iter()
@@ -290,137 +274,6 @@ impl Config {
     }
 }
 
-/// The Hub's NATS dial URL when neither a stored record nor `ORBIT_NATS_URL` names one.
-pub const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
-
-/// Where the NATS broker settings came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrokerSource {
-    /// The Hub's stored record (`db::broker`).
-    Stored,
-    /// `ORBIT_NATS_URL` and `ORBIT_AGENT_NATS_URL`, or their defaults.
-    Env,
-    /// The destination of a pending `nats` relocation handoff, whose old broker no longer accepts connections.
-    Handoff,
-}
-
-/// Whether a TCP connection to `url`'s host and port opens within two seconds: a fenced broker's listener is gone.
-fn accepts_connections(url: &str) -> bool {
-    use std::net::ToSocketAddrs as _;
-    let Ok(addr) = url.parse::<async_nats::ServerAddr>() else {
-        return false;
-    };
-    let host = addr.host().trim_matches(['[', ']']).to_owned();
-    (host.as_str(), addr.port())
-        .to_socket_addrs()
-        .into_iter()
-        .flatten()
-        .any(|a| {
-            std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)).is_ok()
-        })
-}
-
-/// The NATS broker every Hub subsystem uses: the Hub's own connection, Linux Orbit Agent bootstrap, node
-/// enrollment and the transport firewall ports. It is resolved once, before the Hub connects, from the stored
-/// record when there is one and from the environment otherwise. It holds addresses only; `ORBIT_REALTIME_URL` stays
-/// apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectiveBroker {
-    owner: db::broker::BrokerOwner,
-    hub_url: String,
-    agent_url: String,
-    source: BrokerSource,
-}
-
-impl EffectiveBroker {
-    /// Reads the stored record from the database at `db_path` read-only, before migrations, and falls back to the
-    /// environment values when the file, its table or the row is missing.
-    ///
-    /// # Errors
-    /// Fails when the database cannot be read or holds an invalid record.
-    ///
-    /// A pending `nats` relocation handoff ([`db::broker::read_stored_handoff`]) names the broker the Hub moves to while
-    /// the stored record still names the old one. Exactly one of the two serves at any time: the destination starts only
-    /// after the old broker is fenced and has sent its store, and the fenced broker never starts again once it has. So
-    /// the Hub dials the old broker while it accepts connections, and the destination once it does not.
-    pub fn resolve(
-        db_path: &std::path::Path,
-        env_hub_url: Option<String>,
-        env_agent_url: Option<String>,
-    ) -> anyhow::Result<Self> {
-        Self::resolve_with(db_path, env_hub_url, env_agent_url, accepts_connections)
-    }
-
-    /// [`Self::resolve`] with `live` deciding whether the old broker still accepts connections.
-    ///
-    /// # Errors
-    /// As [`Self::resolve`].
-    pub fn resolve_with(
-        db_path: &std::path::Path,
-        env_hub_url: Option<String>,
-        env_agent_url: Option<String>,
-        live: impl Fn(&str) -> bool,
-    ) -> anyhow::Result<Self> {
-        let prior = match db::broker::read_stored(db_path)? {
-            Some(stored) => Self::from_stored(&stored),
-            None => Self::from_env_values(env_hub_url, env_agent_url),
-        };
-        Ok(match db::broker::read_stored_handoff(db_path)? {
-            Some(destination) if !live(prior.hub_url()) => {
-                tracing::warn!(
-                    from = prior.hub_url(),
-                    to = destination.hub_url(),
-                    "the old NATS broker is fenced; dialing the broker the relocation moves to"
-                );
-                Self {
-                    source: BrokerSource::Handoff,
-                    ..Self::from_stored(&destination)
-                }
-            }
-            _ => prior,
-        })
-    }
-
-    /// The broker `ORBIT_NATS_URL` and `ORBIT_AGENT_NATS_URL` describe: agents dial the Hub's URL unless told
-    /// otherwise, and the Hub's host owns the broker.
-    pub fn from_env_values(hub_url: Option<String>, agent_url: Option<String>) -> Self {
-        let hub_url = hub_url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned());
-        Self {
-            owner: db::broker::BrokerOwner::Hub,
-            agent_url: agent_url.unwrap_or_else(|| hub_url.clone()),
-            hub_url,
-            source: BrokerSource::Env,
-        }
-    }
-
-    pub fn from_stored(stored: &db::broker::BrokerSettings) -> Self {
-        Self {
-            owner: stored.owner(),
-            hub_url: stored.hub_url().to_owned(),
-            agent_url: stored.agent_url().to_owned(),
-            source: BrokerSource::Stored,
-        }
-    }
-
-    pub fn owner(&self) -> db::broker::BrokerOwner {
-        self.owner
-    }
-
-    /// The URL the Hub dials.
-    pub fn hub_url(&self) -> &str {
-        &self.hub_url
-    }
-
-    /// The URL agents dial: written into bootstrapped nodes' `agent.env` and returned by enrollment.
-    pub fn agent_url(&self) -> &str {
-        &self.agent_url
-    }
-
-    pub fn source(&self) -> BrokerSource {
-        self.source
-    }
-}
-
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 
 /// Orbit's wait for the other change of an Instance's Processes.
@@ -429,17 +282,20 @@ const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_se
 /// Shared state for HTTP handlers and background loops.
 #[derive(Clone)]
 pub struct AppState {
-    pub nats: async_nats::Client,
     pub hooks: Hooks,
     pub replica_cleanup: Arc<tokio::sync::Notify>,
     /// Accepted GitHub redeliveries awaiting a new attempt in GitHub's history.
     pub github_webhook_replays:
         Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
-    /// The orders and receipts streams.
+    /// The orders, calls and notices for the nodes.
     pub bus: Arc<bus::Bus>,
-    /// The NATS broker this Hub resolved at startup; agents are told its agent URL.
-    pub broker: Arc<EffectiveBroker>,
-    /// The NATS subject prefix shared with every agent.
+    /// What the nodes tell and ask the Hub.
+    pub asks: asks::Asks,
+    /// Who may use the bus.
+    pub access: Arc<bus_access::Access>,
+    /// Told when the `bus` role moved to another node.
+    pub bus_moved: Arc<tokio::sync::watch::Sender<()>>,
+    /// The prefix shared with every agent.
     pub subject_prefix: Arc<str>,
     /// The agent file and unit name prefix.
     pub name_prefix: Arc<str>,
@@ -469,22 +325,17 @@ pub struct AppState {
     /// running Operations hold, the capacity check and idempotency keys.
     pub locks: locks::Locks,
     pub operation_runs: Arc<operations::cancel::Runs>,
+    /// Where the nodes reach the Hub over HTTP.
+    pub hub_url: Arc<str>,
     /// node:add's SSH step.
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
-    /// The Hub's NATS user and the auth callout's issuer.
-    pub nats_keys: Arc<nats_auth::Keys>,
-    /// Each node's live presence (from NATS connection advisories) and admitted agent facts (from `NodeState.agent`).
+    /// The Hub's own keys.
+    pub keys: Arc<hub_keys::Keys>,
+    /// Each node's live presence (from the bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
-    /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
-    pub nats_connection: Arc<tokio::sync::watch::Sender<(u64, bool)>>,
     /// Coalesced post-commit changes to the node egress inventory.
     pub egress_changed: Arc<tokio::sync::Notify>,
-    /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
-    pub realtime_url: Option<Arc<str>>,
-    /// The idle sleep of development containers.
-    /// Every node's open live log streams.
-    pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -538,42 +389,8 @@ impl AppState {
         }
     }
 
-    /// Connects to NATS as the Hub's own nkey user, the one its stored rotation phase names ([`db::nats_user`]).
-    pub async fn connect(config: &Config) -> anyhow::Result<Self> {
-        // The broker admits the user of this phase already: `orbit-hub hub-rename` proves it before it stores the phase.
-        let phase = db::nats_user::read_stored(std::path::Path::new(&config.db_path))?;
-        let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?.in_phase(phase);
-        let nats_connection = Arc::new(tokio::sync::watch::Sender::new((0_u64, false)));
-        let mut options = async_nats::ConnectOptions::with_nkey(nats_keys.connect_seed())
-            .name("orbit-hub")
-            .event_callback({
-                let nats_connection = Arc::clone(&nats_connection);
-                move |event| {
-                    let nats_connection = Arc::clone(&nats_connection);
-                    async move {
-                        nats_connection.send_if_modified(|(generation, connected)| {
-                            match event {
-                                async_nats::Event::Connected => *connected = true,
-                                async_nats::Event::Disconnected | async_nats::Event::Closed => {
-                                    *connected = false;
-                                }
-                                async_nats::Event::SlowConsumer(_) if *connected => {}
-                                _ => return false,
-                            }
-                            *generation = generation.wrapping_add(1);
-                            true
-                        });
-                    }
-                }
-            });
-        if config.broker.source() == BrokerSource::Handoff {
-            // The old broker is fenced and the destination may still be importing its store: wait for it to start.
-            options = options.retry_on_initial_connect();
-        }
-        let nats = options
-            .connect(config.broker.hub_url())
-            .await
-            .with_context(|| format!("connect to NATS at {}", config.broker.hub_url()))?;
+    /// The state of a Hub that starts. It connects to the message bus later ([`crate::bus_link`]), and serves without it.
+    pub async fn new(config: &Config) -> anyhow::Result<Self> {
         let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
             .await
             .map_err(anyhow::Error::msg)
@@ -584,10 +401,13 @@ impl AppState {
             hooks: Hooks::default(),
             replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
-            nats_keys: Arc::new(nats_keys),
-            bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
-            nats,
-            broker: Arc::new(config.broker.clone()),
+            keys: Arc::new(hub_keys::Keys::from_seed(&config.seed)?),
+            bus: Arc::default(),
+            asks: asks::Asks::default(),
+            access: Arc::new(bus_access::Access::new(
+                config.serving.as_ref().map(|serving| serving.node.clone()),
+            )),
+            bus_moved: Arc::default(),
             subject_prefix: config.subject_prefix.as_str().into(),
             name_prefix: config.bootstrap.prefix.as_str().into(),
             serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
@@ -608,13 +428,11 @@ impl AppState {
             ),
             locks: locks::Locks::default(),
             operation_runs: Arc::default(),
+            hub_url: config.bootstrap.hub_url.as_str().into(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             catalog_ready: Default::default(),
-            nats_connection,
             egress_changed: Arc::default(),
-            realtime_url: config.realtime_url.as_deref().map(Into::into),
-            log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
             #[cfg(any(test, feature = "test-fixtures"))]
             task_git_remote: None,
@@ -637,25 +455,18 @@ impl AppState {
 
 #[cfg(any(test, feature = "test-fixtures"))]
 impl AppState {
-    /// Test settings and a NATS client that never reaches a server; it keeps retrying in the
-    /// background, so node contact fails as it does for an offline node.
+    /// Test settings and no message bus, so node contact fails as it does for an offline node.
     pub async fn offline() -> Self {
-        let nats = async_nats::ConnectOptions::new()
-            .request_timeout(Some(std::time::Duration::from_millis(50)))
-            .retry_on_initial_connect()
-            .connect("nats://127.0.0.1:1")
-            .await
-            .expect("a retrying client connects lazily");
         Self {
             hooks: Hooks::default(),
             replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
-            bus: Arc::new(bus::Bus::new(
-                nats.clone(),
-                orbit_proto::DEFAULT_SUBJECT_PREFIX,
-            )),
-            nats,
-            broker: Arc::new(EffectiveBroker::from_env_values(None, None)),
+            bus: Arc::default(),
+            asks: asks::Asks::default(),
+            access: Arc::new(bus_access::Access::new(Some(
+                crate::testing::SERVING_NODE.into(),
+            ))),
+            bus_moved: Arc::default(),
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
             name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             serving_node: Some(crate::testing::SERVING_NODE.into()),
@@ -672,17 +483,15 @@ impl AppState {
             ),
             locks: locks::Locks::default(),
             operation_runs: Arc::default(),
+            hub_url: "http://10.8.0.1:8080".into(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
-            nats_keys: Arc::new(
-                nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+            keys: Arc::new(
+                hub_keys::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
                     .expect("a valid test seed"),
             ),
             presence: presence::Presence::default(),
             catalog_ready: Default::default(),
-            nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
             egress_changed: Arc::default(),
-            realtime_url: None,
-            log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),
             task_git_remote: None,
             release_alert_webhook: None,
@@ -746,9 +555,9 @@ pub struct Hooks {
     pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
-    /// The destination-specific `orbit-dns` pin a `dns` role install carries (`role.add`), or `None` when the Hub has
-    /// no verified build: the node keeps its in-process private DNS.
-    pub dns_pin: Option<DnsPin>,
+    /// The build of one of Orbit's servers for the node that runs it, which its role's install carries (`role.add`), or
+    /// `None` when the Hub has no verified build: the node keeps the one it has.
+    pub server_pin: Option<ServerPin>,
 }
 
 use futures::future::BoxFuture;
@@ -760,7 +569,11 @@ pub type RefreshClusterRoutes = for<'a> fn(
 ) -> BoxFuture<'a, Result<(), JobError>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
-pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;
+pub type ServerPin = for<'a> fn(
+    &'a AppState,
+    orbit_proto::server_binary::Server,
+    &'a str,
+) -> BoxFuture<'a, Option<orbit_proto::server_binary::BinaryPin>>;
 pub type ResolveBootstrapAgent =
     fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
 pub type VerifyDarwinAgentPin =
@@ -975,150 +788,5 @@ mod serving_tests {
                 "{address}: {err}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod broker_tests {
-    use super::*;
-    use crate::db::broker::{BrokerOwner, CREATE_TABLE};
-
-    #[tokio::test(start_paused = true)]
-    async fn offline_nats_requests_time_out_promptly() {
-        let state = AppState::offline().await;
-        let request = state.nats.request("test.offline", Default::default());
-        let error = tokio::time::timeout(std::time::Duration::from_secs(1), request)
-            .await
-            .expect("offline NATS requests should fail within one second")
-            .expect_err("the offline client cannot receive a reply");
-        assert_eq!(error.kind(), async_nats::RequestErrorKind::TimedOut);
-    }
-
-    fn database(dir: &tempfile::TempDir, statements: &[&str]) -> std::path::PathBuf {
-        let path = dir.path().join("orbit.db");
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        for statement in statements {
-            conn.execute_batch(statement).unwrap();
-        }
-        path
-    }
-
-    fn env(hub: Option<&str>, agent: Option<&str>) -> (Option<String>, Option<String>) {
-        (hub.map(Into::into), agent.map(Into::into))
-    }
-
-    #[test]
-    fn env_only_deployments_resolve_as_before() {
-        let dir = tempfile::tempdir().unwrap();
-        let unmigrated = database(&dir, &["CREATE TABLE nodes (name TEXT)"]);
-        let migrated_dir = tempfile::tempdir().unwrap();
-        let migrated = database(&migrated_dir, &[CREATE_TABLE]);
-        for path in [dir.path().join("fresh.db"), unmigrated, migrated] {
-            for ((hub, agent), want_hub, want_agent) in [
-                (env(None, None), DEFAULT_NATS_URL, DEFAULT_NATS_URL),
-                (
-                    env(Some("nats://127.0.0.1:4252"), None),
-                    "nats://127.0.0.1:4252",
-                    "nats://127.0.0.1:4252",
-                ),
-                (
-                    env(Some("nats://127.0.0.1:4252"), Some("nats://10.8.0.1:4252")),
-                    "nats://127.0.0.1:4252",
-                    "nats://10.8.0.1:4252",
-                ),
-            ] {
-                let broker = EffectiveBroker::resolve(&path, hub, agent).unwrap();
-                assert_eq!(broker.source(), BrokerSource::Env, "{}", path.display());
-                assert_eq!(broker.owner(), BrokerOwner::Hub);
-                assert_eq!(broker.hub_url(), want_hub);
-                assert_eq!(broker.agent_url(), want_agent);
-            }
-        }
-        assert!(
-            !dir.path().join("fresh.db").exists(),
-            "resolving creates no database"
-        );
-    }
-
-    #[test]
-    fn a_stored_record_overrides_the_env_for_every_subsystem() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = database(
-            &dir,
-            &[
-                CREATE_TABLE,
-                "INSERT INTO hub_broker_settings VALUES
-                 (1, 'external', 'nats://127.0.0.1:4322', 'nats://10.8.0.1:4323', '2026-12-18 12:00:00+00:00')",
-            ],
-        );
-        let (hub, agent) = env(Some("nats://127.0.0.1:4222"), Some("nats://10.8.0.1:4222"));
-        let broker = EffectiveBroker::resolve(&path, hub, agent).unwrap();
-        assert_eq!(broker.source(), BrokerSource::Stored);
-        assert_eq!(broker.owner(), BrokerOwner::External);
-        assert_eq!(broker.hub_url(), "nats://127.0.0.1:4322");
-        assert_eq!(broker.agent_url(), "nats://10.8.0.1:4323");
-
-        let ports = firewall::HubPorts::for_broker("127.0.0.1:8080", &broker, None, 51820)
-            .unwrap()
-            .transport();
-        assert_eq!(ports.nats.get(), 4322);
-        assert_eq!(ports.agent_nats.get(), 4323);
-    }
-
-    /// A pending relocation handoff decides by liveness: the old broker while it accepts connections, the destination
-    /// once it is fenced. The handoff never applies on its own.
-    #[test]
-    fn a_pending_handoff_dials_the_old_broker_until_it_is_fenced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = database(
-            &dir,
-            &[
-                CREATE_TABLE,
-                db::broker::CREATE_HANDOFF_TABLE,
-                "INSERT INTO hub_broker_handoff VALUES
-                 (1, '00000000-0000-0000-0000-000000000001', 'nats://10.6.0.11:4222', 'nats://10.6.0.11:4222', '')",
-            ],
-        );
-        let (hub, agent) = env(Some("nats://127.0.0.1:4222"), None);
-        let alive = EffectiveBroker::resolve_with(&path, hub.clone(), agent.clone(), |url| {
-            assert_eq!(url, "nats://127.0.0.1:4222");
-            true
-        })
-        .unwrap();
-        assert_eq!(alive.source(), BrokerSource::Env);
-        assert_eq!(alive.hub_url(), "nats://127.0.0.1:4222");
-        let fenced = EffectiveBroker::resolve_with(&path, hub, agent, |_| false).unwrap();
-        assert_eq!(fenced.source(), BrokerSource::Handoff);
-        assert_eq!(fenced.owner(), BrokerOwner::External);
-        assert_eq!(fenced.hub_url(), "nats://10.6.0.11:4222");
-        assert_eq!(fenced.agent_url(), "nats://10.6.0.11:4222");
-        // Without a handoff the liveness of the stored broker is never asked.
-        let plain_dir = tempfile::tempdir().unwrap();
-        let plain = database(
-            &plain_dir,
-            &[CREATE_TABLE, db::broker::CREATE_HANDOFF_TABLE],
-        );
-        let broker = EffectiveBroker::resolve_with(&plain, None, None, |_| {
-            panic!("no probe without a handoff")
-        })
-        .unwrap();
-        assert_eq!(broker.source(), BrokerSource::Env);
-    }
-
-    #[test]
-    fn an_invalid_stored_record_refuses_startup() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = database(
-            &dir,
-            &[
-                CREATE_TABLE,
-                "INSERT INTO hub_broker_settings VALUES (1, 'hub', 'nats://127.0.0.1:4222', 'udp://x:1', '')",
-            ],
-        );
-        let err = EffectiveBroker::resolve(&path, None, None).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("agent_url must be a nats"),
-            "{err:#}"
-        );
     }
 }

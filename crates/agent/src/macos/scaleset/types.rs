@@ -132,7 +132,7 @@ impl fmt::Display for SlotId {
 /// container/image identity.
 #[derive(Debug, Clone, Copy)]
 pub struct JobAssignment<'a> {
-    /// JetStream order identifier used as the cancellation key and replay-fence key.
+    /// The order's id, used as the cancellation key and replay-fence key.
     pub order_id: &'a str,
     /// Unique identifier for this CI run (`1..=64` ASCII `[A-Za-z0-9_-]`, starting alphanumeric).
     pub run_id: &'a str,
@@ -145,7 +145,7 @@ pub struct JobAssignment<'a> {
 }
 
 impl<'a> JobAssignment<'a> {
-    /// Builds a [`JobAssignment`] by combining the JetStream `order_id` with a borrowed
+    /// Builds a [`JobAssignment`] by combining the `order_id` with a borrowed
     /// platform-neutral [`CommonAssignment`].
     #[must_use]
     pub const fn from_common(order_id: &'a str, common: CommonAssignment<'a>) -> Self {
@@ -176,7 +176,7 @@ impl<'a> JobAssignment<'a> {
     /// Returns a concise validation description for the first invalid field.
     pub fn validate(&self, bounds: &TimeoutBounds) -> Result<(), &'static str> {
         if !is_order_id(self.order_id) {
-            return Err("order_id must be a valid JetStream order identifier");
+            return Err("order_id must be a valid order identifier");
         }
         self.common().validate(bounds)
     }

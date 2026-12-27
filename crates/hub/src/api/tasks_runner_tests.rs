@@ -32,7 +32,7 @@ fn answering(state: &mut crate::AppState) {
         action::INSTANCE_CREATE => Ok(vm_made(params)),
         _ => Ok(json!({})),
     });
-    state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    state.bus = Arc::new(Bus::new().with_agent(agent));
 }
 
 fn mac_app() -> Application {
@@ -567,7 +567,7 @@ async fn tasks_runner_releases_a_blocked_start_when_the_required_node_disappears
 async fn tasks_runner_web_lab_releases_obsolete_mac_queue_reservations(app: Application) {
     let s = super::state(&app).await;
     let (default, project) = super::waiting_fixture(&s, "shop", 81200).await;
-    db::set_nats_key("dev", "nats-dev").await.unwrap();
+    db::set_node_key("dev", "Udev").await.unwrap();
     db::record_seal_key("dev", &s.bus.agent().unwrap().seal_key("dev"))
         .await
         .unwrap();

@@ -10,12 +10,12 @@ publish = false
 testing = []
 
 [dependencies]
-async-nats.workspace = true
 axum.workspace = true
 chrono.workspace = true
 serde.workspace = true
 uuid.workspace = true
 orbit-github-api = { path = "../github-api", default-features = false }
+orbit-bus-proto.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-hub-shared-operations.workspace = true
 futures.workspace = true

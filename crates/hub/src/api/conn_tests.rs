@@ -946,13 +946,12 @@ fn a_visit_revokes_pending_conn_sessions_before_recording_the_instance_awake() {
         let mut notice = laravel::task::spawn({
             let s = s.clone();
             async move {
-                let payload = serde_json::to_vec(&orbit_proto::PowerNotice {
+                let notice = orbit_proto::PowerNotice {
                     instance_id: id.unsigned_abs(),
                     power: orbit_proto::PowerState::Awake,
                     observed_at: Utc::now(),
-                })
-                .unwrap();
-                crate::power_notices::answer(&s, "sabre", &payload).await
+                };
+                crate::power_notices::record(&s, "sabre", notice).await
             }
         });
         tokio::select! {

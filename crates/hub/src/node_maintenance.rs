@@ -448,8 +448,7 @@ mod tests {
     fn silent_agent() -> laravel::Application {
         crate::app::testing_with(|s| {
             let agent = Agent::new(|kind, _| panic!("unexpected order {kind}"));
-            s.bus =
-                Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+            s.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -552,11 +551,7 @@ mod tests {
             assert_eq!(finished(&s, &first).await["status"], "succeeded");
             assert_eq!(finished(&s, &second).await["status"], "succeeded");
 
-            let kinds: Vec<_> = agent
-                .wire_orders()
-                .into_iter()
-                .map(|run| run.order.kind)
-                .collect();
+            let kinds: Vec<_> = agent.runs().into_iter().map(|run| run.kind).collect();
             assert_eq!(
                 kinds,
                 [

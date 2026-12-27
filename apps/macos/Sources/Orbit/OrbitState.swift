@@ -295,7 +295,7 @@ final class OrbitState {
 
         let user = NSUserName()
         try await Task.detached { [client] in
-            try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: user)
+            try client.enroll(who: enrolled.data, nodeSeed: enrolled.credentials.nodeSeed, primaryUser: user)
         }.value
         showingOnboardingDone = true
         await refresh()

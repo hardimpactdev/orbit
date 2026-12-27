@@ -3,9 +3,6 @@ use crate::{AppState, bus::fake::Agent, db, presence, testing};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
-const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
-
 struct Calls(mpsc::UnboundedReceiver<i64>);
 
 impl Calls {
@@ -35,9 +32,7 @@ fn agent() -> (std::sync::Arc<Agent>, Calls) {
 fn hub() -> (laravel::Application, Calls) {
     let (agent, calls) = agent();
     let app = testing::builder(move |state| {
-        state.bus = crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-            .with_agent(agent.clone())
-            .into();
+        state.bus = crate::bus::Bus::new().with_agent(agent.clone()).into();
     })
     .create();
     (app, calls)
@@ -46,7 +41,7 @@ fn hub() -> (laravel::Application, Calls) {
 async fn setup(state: &AppState) -> i64 {
     let now = Utc::now();
     db::insert_node("n1", "192.0.2.1", &[], now).await.unwrap();
-    db::set_nats_key("n1", "UKEY1").await.unwrap();
+    db::set_node_key("n1", "UKEY1").await.unwrap();
     db::record_seal_key("n1", &state.bus.agent().unwrap().seal_key("n1"))
         .await
         .unwrap();
@@ -81,18 +76,6 @@ async fn ready(project: i64, capture: &str, env: &str) -> i64 {
     a.id
 }
 
-async fn advisory(state: &AppState, subject: &str, id: u64) {
-    let payload =
-        json!({"server":{"id":"S1"},"client":{"id":id,"user":"UKEY1","name":"orbit-agent n1"}});
-    presence::apply_advisory(
-        state,
-        subject,
-        &serde_json::to_vec(&payload).unwrap(),
-        presence::DISCONNECT_GRACE,
-    )
-    .await;
-}
-
 #[tokio::test]
 async fn delivery_resend_on_reconnect_inside_grace() {
     let (app, mut calls) = hub();
@@ -100,11 +83,11 @@ async fn delivery_resend_on_reconnect_inside_grace() {
         let state = app.resolve::<AppState>().await;
         let project = setup(&state).await;
         let id = ready(project, "a", "env-1").await;
-        advisory(&state, CONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", Some(1)).await;
         calls.expect(id).await;
-        advisory(&state, DISCONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", None).await;
         assert!(state.presence.is_online("n1"));
-        advisory(&state, CONNECT_ADVISORY, 2).await;
+        presence::test_connection(&state, "n1", Some(2)).await;
         calls.expect(id).await;
     })
     .await;
@@ -117,11 +100,11 @@ async fn delivery_resend_on_offline_to_online() {
         let state = app.resolve::<AppState>().await;
         let project = setup(&state).await;
         let id = ready(project, "a", "env-1").await;
-        advisory(&state, CONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", Some(1)).await;
         calls.expect(id).await;
         presence::test_go_offline(&state, "n1", Utc::now()).await;
         assert!(!state.presence.is_online("n1"));
-        advisory(&state, CONNECT_ADVISORY, 2).await;
+        presence::test_connection(&state, "n1", Some(2)).await;
         calls.expect(id).await;
     })
     .await;
@@ -157,7 +140,7 @@ async fn delivery_resend_on_instance_awake() {
         .await
         .unwrap();
         calls.expect(guest).await;
-        advisory(&state, CONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", Some(1)).await;
         calls.expect(host).await;
         calls.expect(guest).await;
     })
@@ -165,11 +148,7 @@ async fn delivery_resend_on_instance_awake() {
 }
 
 async fn snapshot(state: &AppState) {
-    let live = std::collections::HashMap::from([(
-        "n1".into(),
-        std::collections::HashSet::from([presence::ConnId::new("S1", 1)]),
-    )]);
-    presence::apply_connz(state, live, false, presence::DISCONNECT_GRACE).await;
+    presence::test_snapshot(state, &[("n1", 1)]).await;
 }
 
 #[tokio::test]
@@ -214,7 +193,7 @@ async fn delivery_resend_skips_failed_and_replaced() {
         let a = get(old, &owner("t1"), &NoTasks).await.unwrap().unwrap();
         moved(&a).await;
         let current = ready(project, "current", "env-1").await;
-        advisory(&state, CONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", Some(1)).await;
         calls.expect(current).await;
     })
     .await;
@@ -238,9 +217,9 @@ async fn delivery_resend_once_per_trigger() {
         calls.expect(older).await;
         calls.expect(newer).await;
         snapshot(&state).await;
-        advisory(&state, CONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", Some(1)).await;
         // A second main connection counts even while the first is still present.
-        advisory(&state, CONNECT_ADVISORY, 2).await;
+        presence::test_connection(&state, "n1", Some(2)).await;
         calls.expect(older).await;
         calls.expect(newer).await;
         assert!(calls.0.is_empty());
@@ -255,7 +234,7 @@ async fn delivery_resend_no_timer() {
         let state = app.resolve::<AppState>().await;
         let project = setup(&state).await;
         let id = ready(project, "a", "env-1").await;
-        advisory(&state, CONNECT_ADVISORY, 1).await;
+        presence::test_connection(&state, "n1", Some(1)).await;
         calls.expect(id).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(86400)).await;

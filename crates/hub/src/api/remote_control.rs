@@ -86,7 +86,7 @@ async fn issue(
     answer(
         &token_op::OPERATION,
         url,
-        state.nats_keys.mint_remote_control_token(
+        state.keys.mint_remote_control_token(
             instance.id,
             &caller.node,
             &ip,
@@ -123,7 +123,7 @@ async fn issue_node(
     answer(
         &node_op::OPERATION,
         url,
-        state.nats_keys.mint_node_remote_control_token(
+        state.keys.mint_node_remote_control_token(
             &target.name,
             &caller.node,
             &viewer,
@@ -208,7 +208,7 @@ async fn issue_devices(
         ));
     }
     let viewer = viewer_ip(&caller.node).await?;
-    let minted = minted(state.nats_keys.mint_device_token(
+    let minted = minted(state.keys.mint_device_token(
         &target.name,
         &caller.node,
         &viewer,

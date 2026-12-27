@@ -1,16 +1,15 @@
-//! Replay the collector's public KV entry when a Conn Server becomes reachable.
+//! Hands the collector's public catalog to every Conn Server, and again to one that becomes reachable.
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use async_nats::jetstream::{self, kv};
-use futures::{Stream, StreamExt as _};
+use futures::StreamExt as _;
 use orbit_proto::rpc::{ModelCatalog, ModelCatalogDeliver};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
-use crate::{AppState, db, presence};
+use crate::{AppState, db};
 
 #[derive(Clone)]
 enum Scope {
@@ -20,11 +19,12 @@ enum Scope {
     Instance(i64, Option<String>),
 }
 
-/// Readiness is an edge. With no collector, the next watch replays to everyone.
+/// Readiness is an edge. With no collector, the next one replays to everyone.
 #[derive(Clone)]
 pub struct Readiness {
     events: broadcast::Sender<Scope>,
-    // Retry an unacknowledged host delivery on its next healthy KV report.
+    catalog: watch::Sender<Option<Arc<ModelCatalog>>>,
+    // Retry an unacknowledged host delivery on its next healthy report.
     hosts: Arc<Mutex<HashMap<String, HostDelivery>>>,
 }
 
@@ -39,6 +39,7 @@ impl Default for Readiness {
     fn default() -> Self {
         Self {
             events: broadcast::channel(256).0,
+            catalog: watch::Sender::new(None),
             hosts: Default::default(),
         }
     }
@@ -54,6 +55,24 @@ fn ready_host(conn_server: &orbit_proto::conn_server::ConnServerObservation) -> 
 }
 
 impl Readiness {
+    /// The collector stored `catalog`. An older revision than the one that is known changes nothing.
+    pub fn publish(&self, catalog: ModelCatalog) {
+        self.catalog.send_if_modified(|current| {
+            let newer = current
+                .as_ref()
+                .is_none_or(|current| catalog.revision > current.revision);
+            if newer {
+                *current = Some(Arc::new(catalog));
+            }
+            newer
+        });
+    }
+
+    /// The collector's router is gone, and its catalog with it.
+    pub fn withdraw(&self) {
+        self.catalog.send_replace(None);
+    }
+
     // The collector spawns independent deliveries. A delayed task can start
     // after a newer publication, or finish after a replay to a replacement.
     fn begin_host(&self, node: &str, revision: u64) -> Option<u64> {
@@ -165,71 +184,29 @@ impl Readiness {
     }
 }
 
-/// Runs for the lifetime of the configured AI Router collector. Each new watch includes
-/// the retained value, so even a Hub disconnect during a change loses no revision.
-pub async fn follow(bucket: &str, key: &str) {
+/// Runs for the lifetime of the configured AI Router collector. It begins with the newest catalog, if there is one.
+pub async fn follow() {
     let Ok(state) = laravel::resolve::<AppState>().await else {
         tracing::warn!("model catalog relay has no Hub state");
         return;
     };
-    let js = jetstream::new(state.nats.clone());
-    let mut connection = state.nats_connection.subscribe();
-    let mut attempt = 0;
-    loop {
-        connection.borrow_and_update();
-        let watch = async {
-            let store = js.get_key_value(bucket).await.ok()?;
-            let entries = store.watch_with_history(key).await.ok()?;
-            attempt = 0;
-            serve(&state, entries).await;
-            Some(())
-        };
-        tokio::select! {
-            _ = watch => {
-                tracing::warn!("model catalog watch interrupted");
-                if !presence::wait_retry(presence::retry_delay(attempt), &mut connection).await {
-                    return;
-                }
-                attempt = attempt.saturating_add(1);
-            }
-            result = connection.changed() => {
-                if result.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::Entry, E>> + Unpin) {
     let mut ready = state.catalog_ready.events.subscribe();
-    let mut current: Option<Arc<ModelCatalog>> = None;
+    let mut catalogs = state.catalog_ready.catalog.subscribe();
+    catalogs.mark_changed();
     loop {
         let scope = tokio::select! {
-            entry = entries.next() => {
-                let Some(Ok(entry)) = entry else { return };
-                if entry.operation != kv::Operation::Put {
-                    current = None;
-                    continue;
-                }
-                let Ok(catalog) = serde_json::from_slice::<ModelCatalog>(&entry.value) else {
-                    tracing::warn!("invalid public model catalog");
-                    continue;
-                };
-                if current.as_ref().is_some_and(|last| catalog.revision <= last.revision) {
-                    continue;
-                }
-                current = Some(Arc::new(catalog));
-                Scope::All
-            }
+            changed = catalogs.changed() => match changed {
+                Ok(()) => Scope::All,
+                Err(_) => return,
+            },
             event = ready.recv() => match event {
                 Ok(scope) => scope,
                 Err(broadcast::error::RecvError::Lagged(_)) => Scope::All,
                 Err(broadcast::error::RecvError::Closed) => return,
             }
         };
-        if let Some(catalog) = current.as_ref() {
-            let catalog = Arc::clone(catalog);
+        let catalog = catalogs.borrow().clone();
+        if let Some(catalog) = catalog {
             let state = state.clone();
             laravel::task::spawn(async move {
                 if deliver(&state, scope, &catalog).await.is_err() {
@@ -323,9 +300,6 @@ async fn send_one(
     {
         return Ok(false);
     }
-    let Some(seal) = db::node_seal_key(node).await?.flatten() else {
-        return Ok(false);
-    };
     let call = ModelCatalogDeliver {
         instance_id,
         environment_id,
@@ -335,7 +309,6 @@ async fn send_one(
         .bus
         .call_retrying(
             node,
-            &seal,
             &call,
             super::PROMPT_TIMEOUT,
             crate::operations::call_retry_window(state, node),
@@ -354,15 +327,12 @@ mod tests {
     use super::*;
     use crate::{
         bus::{Bus, fake::Agent},
-        testing,
+        presence, testing,
     };
     use chrono::Utc;
     use orbit_proto::rpc::kind;
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
-
-    const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
-    const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
 
     fn fixture(case: &str) -> Value {
         let cases: Value =
@@ -375,7 +345,7 @@ mod tests {
         db::insert_node(name, address, &[], Utc::now())
             .await
             .unwrap();
-        db::set_nats_key(name, &format!("U{name}")).await.unwrap();
+        db::set_node_key(name, &format!("U{name}")).await.unwrap();
         db::record_seal_key(name, &state.bus.agent().unwrap().seal_key(name))
             .await
             .unwrap();
@@ -410,9 +380,7 @@ mod tests {
 
     fn hub(agent: Arc<Agent>) -> laravel::Application {
         testing::builder(move |state| {
-            state.bus = Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(Arc::clone(&agent))
-                .into();
+            state.bus = Bus::new().with_agent(Arc::clone(&agent)).into();
         })
         .create()
     }
@@ -511,31 +479,6 @@ mod tests {
             assert_eq!(agent.runs()[4].params["environment_id"], "older");
         })
         .await;
-    }
-
-    async fn advisory(state: &AppState, subject: &str, id: u64) {
-        let payload =
-            json!({"server":{"id":"S1"},"client":{"id":id,"user":"Un1","name":"orbit-agent n1"}});
-        presence::apply_advisory(
-            state,
-            subject,
-            &serde_json::to_vec(&payload).unwrap(),
-            presence::DISCONNECT_GRACE,
-        )
-        .await;
-    }
-
-    fn entry(value: &Value) -> kv::Entry {
-        kv::Entry {
-            bucket: "orbit_ai_router_snapshot".into(),
-            key: "catalog".into(),
-            value: serde_json::to_vec(value).unwrap().into(),
-            revision: 1,
-            delta: 0,
-            created: time::OffsetDateTime::UNIX_EPOCH,
-            operation: kv::Operation::Put,
-            seen_current: true,
-        }
     }
 
     #[test]
@@ -671,21 +614,6 @@ mod tests {
             db::sql("ALTER TABLE unavailable RENAME TO conn_node_environments")
                 .unwrap()
                 .statement()
-                .await
-                .unwrap();
-            db::sql("UPDATE nodes SET seal_key = NULL WHERE name = ?1")
-                .unwrap()
-                .bind(name)
-                .update()
-                .await
-                .unwrap();
-            ready.reported(Some(&report), &report);
-            deliver(&state, events.try_recv().unwrap(), &catalog)
-                .await
-                .unwrap();
-            assert!(agent.runs().is_empty());
-
-            db::record_seal_key(name, &agent.seal_key(name))
                 .await
                 .unwrap();
             ready.reported(Some(&report), &report);
@@ -873,7 +801,7 @@ mod tests {
             node(&state, "n1", "192.0.2.1").await;
             host("n1", "env-host").await;
             guest("n1", "env-guest").await;
-            advisory(&state, CONNECT_ADVISORY, 1).await;
+            presence::test_connection(&state, "n1", Some(1)).await;
             let ready = &state.catalog_ready;
             let mut events = ready.events.subscribe();
             let catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
@@ -890,8 +818,8 @@ mod tests {
 
             // Its update reconnects it, which replays the same revision unchanged.
             agent_updated.store(true, Ordering::SeqCst);
-            advisory(&state, DISCONNECT_ADVISORY, 1).await;
-            advisory(&state, CONNECT_ADVISORY, 2).await;
+            presence::test_connection(&state, "n1", None).await;
+            presence::test_connection(&state, "n1", Some(2)).await;
             replay(&mut events).await;
             assert_eq!(*applied.lock().unwrap(), ["env-guest"]);
 
@@ -930,9 +858,11 @@ mod tests {
             let state = app.resolve::<AppState>().await;
             node(&state, "n1", "192.0.2.1").await;
             host("n1", "first").await;
-            advisory(&state, CONNECT_ADVISORY, 1).await;
-            let (feed, entries) = futures::channel::mpsc::unbounded();
-            let entries = entries.map(Ok::<_, ()>);
+            presence::test_connection(&state, "n1", Some(1)).await;
+            let publish = |case: &str| {
+                let catalog = serde_json::from_value(fixture(case)).unwrap();
+                state.catalog_ready.publish(catalog);
+            };
             let exercise = async {
                 let mut expect = async |env: &str, revision: u64| {
                     let got = tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
@@ -940,13 +870,13 @@ mod tests {
                         .unwrap();
                     assert_eq!(got, Some((json!(env), json!(revision))));
                 };
-                feed.unbounded_send(entry(&fixture("list"))).unwrap();
+                publish("list");
                 expect("first", 7).await;
-                advisory(&state, DISCONNECT_ADVISORY, 1).await;
-                advisory(&state, CONNECT_ADVISORY, 2).await;
+                presence::test_connection(&state, "n1", None).await;
+                presence::test_connection(&state, "n1", Some(2)).await;
                 expect("first", 7).await;
                 presence::test_go_offline(&state, "n1", Utc::now()).await;
-                advisory(&state, CONNECT_ADVISORY, 3).await;
+                presence::test_connection(&state, "n1", Some(3)).await;
                 expect("first", 7).await;
 
                 host("n1", "replacement").await;
@@ -958,13 +888,11 @@ mod tests {
                 db::instances::set_power(id, "asleep", Utc::now())
                     .await
                     .unwrap();
-                feed.unbounded_send(entry(&fixture("pin"))).unwrap();
+                publish("pin");
                 expect("replacement", 12).await;
-                feed.unbounded_send(entry(&fixture("pin"))).unwrap();
-                feed.unbounded_send(entry(&fixture("list"))).unwrap();
-                let mut private = fixture("unavailable");
-                private["accounts"] = json!(["synthetic-private"]);
-                feed.unbounded_send(entry(&private)).unwrap();
+                // The same one again, and an older one, change nothing.
+                publish("pin");
+                publish("list");
 
                 let instance = db::instances::get(id).await.unwrap().unwrap();
                 db::transaction(async |_| {
@@ -990,9 +918,11 @@ mod tests {
                 expect("guest", 12).await;
                 state.catalog_ready.host("n1");
                 expect("replacement", 12).await;
-                drop(feed);
             };
-            tokio::join!(serve(&state, entries), exercise);
+            tokio::select! {
+                () = follow() => panic!("the relay ended"),
+                () = exercise => {}
+            }
         })
         .await;
     }

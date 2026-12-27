@@ -1,20 +1,18 @@
-//! Record events for open clients, Orbit's realtime model on NATS. The Rust code that changes a node, Instance, Route,
+//! Record events for open clients. The Rust code that changes a node, Instance, Route,
 //! Process, Operation or Activity queues the record's fixed snapshot in the same transaction ([`created`], [`updated`],
 //! [`deleted`]); the snapshot reaches the [`Outbox`] only once that transaction commits (a rollback drops it), and
-//! [`run`] decodes each one in commit order, normalizes timestamps, redacts strings and sends it on
-//! `<prefix>.events.<type>`. A client subscribes once to `<prefix>.events.>`, using a short-lived WebSocket grant
-//! verified by the NATS auth callout ([`crate::nats_auth`]).
+//! [`run`] tells people's apps of each one in commit order, as a [`Notice`] on the message bus: what kind of record changed
+//! and which one. The app then reads it over HTTP, with its own access.
 //!
-//! Each event is Orbit's envelope `{type, id, at, data}`. `data` is the fixed snapshot read in the transaction that made
-//! the change: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance `.env`, and no Activity
+//! Inside the Hub each event is the envelope `{type, id, at, data}`. `data` is the fixed snapshot read in the transaction
+//! that made the change: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance `.env`, and no Activity
 //! `properties`. A `*.deleted` event carries a short identifying snapshot, read before the row goes.
 //!
 //! Queuing registers after-commit work. When a node record goes away, the Hub runs the access removal hooks
-//! after the commit and before handing the event to the publisher. JetStream retains published events
-//! for scoped replay.
+//! after the commit and before handing the event to the publisher. Nothing keeps an event: an app that was away reads everything again.
 
-use async_nats::jetstream;
 use chrono::{DateTime, Utc};
+use orbit_bus_proto::fleet;
 use orbit_extension::{
     HostResult, Refusal,
     live::{Audience, PendingEvent, RecordId},
@@ -28,8 +26,6 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{AppState, converge, db};
-
-pub mod replay;
 
 /// Every core record event type a client can receive.
 pub const EVENT_TYPES: &[&str] = &[
@@ -73,7 +69,7 @@ enum EventData {
         record_id: String,
         snapshot: String,
         /// Whether this committed change should also emit a node-scoped
-        /// `orbit.agent.<node>.managed.changed` notice when it affects managed policy.
+        /// [`Notice::Managed`] when it affects managed policy.
         notify_managed: bool,
     },
     Extension {
@@ -81,22 +77,6 @@ enum EventData {
         audience: Audience,
         data: Vec<u8>,
     },
-}
-
-impl Pending {
-    fn subject(&self, prefix: &str) -> String {
-        match self.data {
-            EventData::Extension {
-                audience: Audience::Profile(id),
-                ..
-            } => orbit_proto::subject::profile_events(prefix, id, self.kind),
-            EventData::Core { .. }
-            | EventData::Extension {
-                audience: Audience::Fleet,
-                ..
-            } => orbit_proto::subject::events(prefix, self.kind),
-        }
-    }
 }
 
 /// Where committed events wait for the publisher: an unbounded channel, so queuing never blocks a commit.
@@ -368,8 +348,7 @@ pub async fn pull_request_invalidated() -> db::Result<()> {
 /// Opaque fleet invalidation queued after a Hub annotation change commits: an intake, claim, release, completion,
 /// screenshot, reassignment, removal, or a Project or Instance deletion that takes annotations with it.
 ///
-/// Intentionally carries no Project ID, comment, capture or thread ID on the fleet subject. Its JetStream sequence is
-/// only the transport's replay position; authorized clients re-read `GET /api/v1/annotations` with their own
+/// Intentionally carries no Project ID, comment, capture or thread ID in the notice. Authorized clients re-read `GET /api/v1/annotations` with their own
 /// annotation `cursor`, which scopes the changes to what they can still reach.
 pub async fn annotation_invalidated() -> db::Result<()> {
     queue(
@@ -720,7 +699,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                         created_at: r.created_at,
                     })
                     .collect(),
-                nats_key: None,
+                node_key: None,
                 seal_key: None,
                 platform: n.platform.clone(),
                 wireguard_public_key: None,
@@ -766,7 +745,6 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "time": newest.as_ref().and_then(|(report, _)| converge::time_observation(&db_node, report)),
                 "dns": newest.as_ref().and_then(|(report, _)| converge::dns_observation(&db_node, report)),
                 "wireguard": converge::wireguard_health(&db_node, liveness, reported.as_ref()),
-                "broker": converge::broker_health(&db_node, liveness, reported.as_ref(), state.broker.agent_url()),
                 "dns_resolution": converge::dns_resolution_health(&db_node, liveness, reported.as_ref()),
                 "private_route": converge::private_route_health(&db_node, liveness, reported.as_ref(), intended),
                 "agent": liveness.agent_json(),
@@ -939,89 +917,108 @@ fn redact_strings(value: &mut Value) {
     }
 }
 
-/// Sends each committed event already queued, in commit order, through `publish` (subject, payload). Returns how many
-/// went out. For tests, which read the queue without a publisher.
-#[cfg(any(test, feature = "test-fixtures"))]
-pub async fn drain<F, Fut>(state: &AppState, mut publish: F) -> usize
-where
-    F: FnMut(String, Vec<u8>) -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let queued: Vec<Pending> = {
-        let mut rx = state.events.rx.lock().expect("outbox receiver");
-        let Some(rx) = rx.as_mut() else {
-            return 0;
-        };
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
-    };
-    let mut sent = 0;
-    for event in queued {
-        let Some(envelope) = envelope(state, &event) else {
-            continue;
-        };
-        let subject = event.subject(&state.subject_prefix);
-        if publish(subject, envelope.to_string().into_bytes()).await {
-            sent += 1;
-        }
-    }
-    sent
+/// What an app hears on [`fleet::CONN_EVENTS`]: that something changed. It reads what over HTTP, with its own rights.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Notice {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The record, or none when only some may know which one it is.
+    pub id: Option<Value>,
+    /// The task a thread event belongs to, which has no record of its own over HTTP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Value>,
 }
 
-/// Sends each committed event as it arrives until the Hub stops: it waits on the outbox, never on a timer. The
+impl Notice {
+    /// The notice of `event`. One for a single profile names nothing: every app hears it, and reads its own profile.
+    fn of(state: &AppState, event: &Pending) -> Option<Self> {
+        let private = matches!(
+            event.data,
+            EventData::Extension {
+                audience: Audience::Profile(_),
+                ..
+            }
+        );
+        if private {
+            return Some(Self {
+                kind: event.kind,
+                id: None,
+                task_id: None,
+            });
+        }
+        let envelope = envelope(state, event)?;
+        let data = &envelope["data"];
+        let task = ["task_id", "task_group_id"]
+            .into_iter()
+            .map(|key| &data[key])
+            .find(|value| !value.is_null());
+        Some(Self {
+            kind: event.kind,
+            id: Some(envelope["id"].clone()),
+            task_id: task.cloned(),
+        })
+    }
+}
+
+/// The whole event of each committed change already queued, in commit order. For tests, which read the queue without a
+/// publisher.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn drain(state: &AppState) -> Vec<Value> {
+    let mut rx = state.events.rx.lock().expect("outbox receiver");
+    let Some(rx) = rx.as_mut() else {
+        return Vec::new();
+    };
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| envelope(state, &event))
+        .collect()
+}
+
+/// What people's apps would hear of the committed changes already queued. For tests, as [`drain`].
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn drain_notices(state: &AppState) -> Vec<Value> {
+    let mut rx = state.events.rx.lock().expect("outbox receiver");
+    let Some(rx) = rx.as_mut() else {
+        return Vec::new();
+    };
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| Notice::of(state, &event))
+        .map(|notice| json!(notice))
+        .collect()
+}
+
+/// Tells of each committed change as it arrives until the Hub stops: it waits on the outbox, never on a timer. The
 /// presence view queues `node.updated` when a node goes online or offline ([`crate::presence`]).
+///
+/// What is told while the bus is away is lost. Whoever hears notices reads everything again once it is connected.
 pub async fn run(state: AppState) {
     let Some(mut rx) = state.events.take() else {
         tracing::error!("record events already have a publisher");
         return;
     };
-    let js = jetstream::new(state.nats.clone());
     while let Some(event) = rx.recv().await {
         let mut batch = vec![event];
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
-        if batch
+        let instances = batch
             .iter()
-            .any(|event| matches!(event.kind, "instance.updated" | "instance.deleted"))
-            && let Err(error) = state
-                .nats
-                .publish(
-                    orbit_proto::conn::inventory_changed(&state.subject_prefix),
-                    Default::default(),
-                )
-                .await
-        {
-            tracing::warn!(%error, "Conn inventory notification failed");
+            .any(|event| matches!(event.kind, "instance.updated" | "instance.deleted"));
+        if instances {
+            state.bus.notify_all(&state, fleet::Notice::Instances).await;
         }
-        let mut managed_nodes = std::collections::BTreeSet::new();
+        let managed: std::collections::BTreeSet<_> =
+            batch.iter().filter_map(managed_changed_node).collect();
+        for node in managed {
+            state.bus.notify(&node, fleet::Notice::Managed).await;
+        }
+        let mut told = Vec::new();
         for event in &batch {
-            if let Some(node) = managed_changed_node(event) {
-                managed_nodes.insert(node);
-            }
-        }
-        for node in managed_nodes {
-            if let Err(error) = state
-                .nats
-                .publish(
-                    orbit_proto::managed::changed_subject(&state.subject_prefix, &node),
-                    Default::default(),
-                )
-                .await
+            // Several changes of one record at once are one thing to read again.
+            if let Some(notice) = Notice::of(&state, event)
+                && !told.contains(&notice)
             {
-                tracing::warn!(%error, %node, "managed inventory notification failed");
-            }
-        }
-        for event in &batch {
-            let Some(envelope) = envelope(&state, event) else {
-                continue;
-            };
-            let subject = event.subject(&state.subject_prefix);
-            let published = match js.publish(subject, envelope.to_string().into()).await {
-                Ok(ack) => ack.await,
-                Err(err) => Err(err),
-            };
-            if let Err(err) = published {
-                tracing::warn!(%err, kind = event.kind, "store record event");
+                state.bus.tell_apps(&notice).await;
+                told.push(notice);
             }
         }
     }

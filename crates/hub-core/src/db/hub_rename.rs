@@ -1,12 +1,12 @@
 //! The records `orbit-hub hub-rename` reads and writes: what stands in the way of the Hub's serving node taking another
 //! name, the rename itself, and what holds while it can still be undone.
 //!
-//! The node's name is a NATS subject and the agent's identity, so `node:update` refuses it for a node whose agent has
+//! The node's name is in the subjects of the message bus and is the agent's identity, so `node:update` refuses it for a node whose agent has
 //! connected (`node.rename_managed`). This is the one way around that, for the serving node alone and only while the Hub
 //! is stopped.
 //!
 //! From [`begin`] to [`finish`] one row of `hub_rename` reserves the name the node does not have: a rollback needs it
-//! back, and the broker may still keep state under it. While the row says so, no Operation that involves the node is
+//! back. While the row says so, no Operation that involves the node is
 //! admitted. Triggers enforce both ([`SCHEMA`]); the API answers `node.name_reserved` and `hub_rename.in_progress`.
 //!
 //! The WireGuard hub is out of bounds: a serving node that holds the `vpn` role or is `vpn.hub_node` is not renamed,
@@ -14,11 +14,7 @@
 
 use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
 
-use super::{
-    Result,
-    nats_user::{self, Phase},
-    node_settings, sql,
-};
+use super::{Result, node_settings, sql};
 use crate::vpn_zone::HUB_NAMES;
 
 /// The code of a refused node name, as the trigger raises it.
@@ -72,7 +68,7 @@ pub(crate) const OPERATIONS_TRIGGER: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Serving {
     pub agent: bool,
-    pub nats_key: Option<String>,
+    pub node_key: Option<String>,
     pub wireguard_ip: Option<String>,
     /// The name the node holds the Hub's role under, when it holds it.
     pub role: Option<String>,
@@ -80,7 +76,7 @@ pub struct Serving {
 
 /// The serving node `name`, or `None` when there is no such node.
 pub async fn serving(name: &str) -> Result<Option<Serving>> {
-    sql("SELECT n.agent, n.nats_key, n.wireguard_ip,
+    sql("SELECT n.agent, n.node_key, n.wireguard_ip,
                 (SELECT r.role FROM node_roles r WHERE r.node = n.name AND r.role IN (?2, ?3)
                  ORDER BY r.status = 'active' DESC LIMIT 1)
          FROM nodes n WHERE n.name = ?1")?
@@ -92,7 +88,7 @@ pub async fn serving(name: &str) -> Result<Option<Serving>> {
     .map(|r| {
         Ok(Serving {
             agent: r.try_get(0)?,
-            nats_key: r.try_get(1)?,
+            node_key: r.try_get(1)?,
             wireguard_ip: r.try_get(2)?,
             role: r.try_get(3)?,
         })
@@ -241,7 +237,7 @@ pub async fn reserves(name: &str) -> Result<bool> {
     )
 }
 
-/// Ends the reservation: nothing needs the name any more, and the broker keeps nothing under it.
+/// Ends the reservation: nothing needs the name any more.
 pub async fn finish() -> Result<()> {
     crate::db::transaction(async |_| {
         for statement in ["DELETE FROM hub_rename", "DELETE FROM hub_rename_history"] {
@@ -259,7 +255,7 @@ pub enum Way {
     Back,
 }
 
-/// Gives the serving node `from`, at `address`, the name `to`, its Hub role the name `role`, and the Hub its NATS user,
+/// Gives the serving node `from`, at `address`, the name `to` and its Hub role the name `role`,
 /// in one transaction that keeps the other name reserved and Operations on the node waiting, until its agent is back
 /// and [`resume`] admits them. [`Way::Back`] leaves the history of a former node of the name
 /// `from` under that name.
@@ -269,7 +265,6 @@ pub async fn apply(
     to: &str,
     address: &str,
     role: Option<&str>,
-    phase: Phase,
 ) -> Result<()> {
     crate::db::transaction(async |_| {
         let refuse = |why: String| {
@@ -323,7 +318,7 @@ pub async fn apply(
                 .statement()
                 .await?;
         }
-        nats_user::set(phase).await
+        Ok(())
     })
     .await
 }

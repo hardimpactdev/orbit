@@ -10,12 +10,12 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use chrono::{DateTime, Utc};
 pub use orbit_hub_operations::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, DevicePlatformStatus, DnsObservation,
-    DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
-    DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus, KernelObservation,
-    MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus, ObservedUdpEndpoint,
-    PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
+    DevicePlatformStatus, DnsObservation, DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome,
+    DnsResolutionHealth, DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus,
+    KernelObservation, MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus,
+    ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth,
+    WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
+    WireGuardPeerPath,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -148,9 +148,6 @@ pub struct NodeState {
     /// never converge evidence (that is [`Self::wireguard_peer`]) and its counters never trigger a publish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<WireGuardObservation>,
-    /// The agent's NATS broker connection and its credential-free target, from an agent that reports it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker: Option<BrokerObservation>,
     /// The agent's latest private and public DNS resolution probes, from an agent that reports them. An observation
     /// only, never converge evidence; its sampling times never trigger a publish. Distinct from [`Self::dns`], the
     /// static public upstream configuration.
@@ -450,7 +447,6 @@ mod tests {
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             node: "n1".into(),
             observed_at: Utc::now(),
@@ -873,35 +869,28 @@ mod tests {
         );
     }
 
-    fn network_health() -> (WireGuardObservation, BrokerObservation) {
-        (
-            WireGuardObservation {
-                interface: Some("orbit".into()),
-                interface_state: Some(WireGuardInterfaceState::Up),
-                peers: Some(vec![
-                    WireGuardPeerObservation {
-                        public_key: "EEEE".into(),
-                        last_handshake_at: Some("2026-12-18T00:00:00Z".into()),
-                        rx_bytes: Some(10),
-                        tx_bytes: Some(20),
-                        path: Some(WireGuardPeerPath::Lan),
-                    },
-                    WireGuardPeerObservation {
-                        public_key: "FFFF".into(),
-                        last_handshake_at: None,
-                        rx_bytes: Some(0),
-                        tx_bytes: Some(0),
-                        path: None,
-                    },
-                ]),
-                observed_at: Some("2026-12-18T00:00:01Z".into()),
-            },
-            BrokerObservation {
-                state: Some(BrokerConnectionState::Connected),
-                target: Some("nats://10.6.0.1:4222".into()),
-                observed_at: Some("2026-12-18T00:00:01Z".into()),
-            },
-        )
+    fn network_health() -> WireGuardObservation {
+        WireGuardObservation {
+            interface: Some("orbit".into()),
+            interface_state: Some(WireGuardInterfaceState::Up),
+            peers: Some(vec![
+                WireGuardPeerObservation {
+                    public_key: "EEEE".into(),
+                    last_handshake_at: Some("2026-12-18T00:00:00Z".into()),
+                    rx_bytes: Some(10),
+                    tx_bytes: Some(20),
+                    path: Some(WireGuardPeerPath::Lan),
+                },
+                WireGuardPeerObservation {
+                    public_key: "FFFF".into(),
+                    last_handshake_at: None,
+                    rx_bytes: Some(0),
+                    tx_bytes: Some(0),
+                    path: None,
+                },
+            ]),
+            observed_at: Some("2026-12-18T00:00:01Z".into()),
+        }
     }
 
     #[test]
@@ -909,11 +898,9 @@ mod tests {
         let s = state();
         let older = serde_json::to_value(&s).unwrap();
         assert!(older.get("wireguard").is_none());
-        assert!(older.get("broker").is_none());
         assert!(older.get("dns_resolution").is_none());
         let decoded = serde_json::from_value::<NodeState>(older).unwrap();
         assert_eq!(decoded.wireguard, None);
-        assert_eq!(decoded.broker, None);
         assert_eq!(decoded.dns_resolution, None);
         assert_eq!(decoded, s);
     }
@@ -921,14 +908,11 @@ mod tests {
     #[test]
     fn network_health_round_trips_and_older_hubs_ignore_it() {
         let mut s = state();
-        let (wireguard, broker) = network_health();
-        s.wireguard = Some(wireguard);
-        s.broker = Some(broker);
+        s.wireguard = Some(network_health());
         let report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["wireguard"]["peers"][0]["rx_bytes"], 10);
         assert_eq!(report["wireguard"]["peers"][0]["path"], "lan");
         assert!(report["wireguard"]["peers"][1].get("path").is_none());
-        assert_eq!(report["broker"]["state"], "connected");
         assert_eq!(
             serde_json::from_value::<NodeState>(report.clone()).unwrap(),
             s
@@ -959,13 +943,11 @@ mod tests {
     fn partial_network_health_decodes_unknowns_as_null() {
         let mut report = serde_json::to_value(state()).unwrap();
         report["wireguard"] = serde_json::json!({"interface": "orbit"});
-        report["broker"] = serde_json::json!({});
         let decoded = serde_json::from_value::<NodeState>(report).unwrap();
         let wireguard = decoded.wireguard.unwrap();
         assert_eq!(wireguard.interface.as_deref(), Some("orbit"));
         assert_eq!(wireguard.interface_state, None);
         assert_eq!(wireguard.peers, None);
-        assert_eq!(decoded.broker.unwrap(), BrokerObservation::default());
     }
 
     #[test]

@@ -1782,7 +1782,7 @@ mod tests {
             version: None,
             created_at: Utc::now(),
             roles: Vec::new(),
-            nats_key: None,
+            node_key: None,
             seal_key: None,
             platform: "linux".into(),
             wireguard_public_key: None,

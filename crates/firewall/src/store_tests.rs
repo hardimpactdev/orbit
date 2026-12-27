@@ -472,7 +472,7 @@ fn existing_rules_with_embedded_ports_are_kept_without_the_ports() {
     let path = fw.dir.join(RULES_FILE);
     fs::write(
         &path,
-        json!({"rules": [saved], "ports": {"nats": 4252, "agent_nats": 4253}}).to_string(),
+        json!({"rules": [saved], "ports": {"wireguard": 51821}}).to_string(),
     )
     .unwrap();
 

@@ -503,7 +503,7 @@ impl Loaded {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let snapshot = orbit_proto::egress::Snapshot::decode(&bytes)?;
+        let snapshot = serde_json::from_slice::<orbit_proto::egress::Snapshot>(&bytes)?;
         if snapshot.revision > self.revision {
             let replacement = snapshot
                 .instances

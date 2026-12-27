@@ -12,7 +12,7 @@
 //! 1. `phase = "prepare"` ([`IosDeliveryOrder::Prepare`] -> [`IosDeliveryReceipt::Prepared`]):
 //!    verifies the physical macOS host and active Aqua GUI session, looks up `(target_id,
 //!    device_alias)` and `repository` strictly in root-owned local `ios-delivery.toml`, streams
-//!    the Hub-staged unsigned iOS `.app` ZIP from JetStream object storage, validates ZIP
+//!    the Hub-staged unsigned iOS `.app` ZIP from the bulk lane, validates ZIP
 //!    containment, `Info.plist` (outer + every declared `.appex`), and thin arm64 iOS Mach-O
 //!    executables, allocates a strictly monotonic decimal build number, stamps `CFBundleVersion`
 //!    on the outer app and all extensions, retains the stamped unsigned archive and immutable
@@ -181,11 +181,11 @@ pub fn is_valid_marketing_version(version: &str) -> bool {
     }
 }
 
-/// Hub-staged CI-verified unsigned iOS archive in the delivery node's JetStream in-bucket.
+/// Hub-staged CI-verified unsigned iOS archive the delivery node fetches over the bulk lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IosObjectInput {
-    /// Validated JetStream object key in `<prefix>-in-<node>`.
+    /// Validated object key in `<prefix>-in-<node>`.
     pub object_key: ObjectKey,
     /// Exact 64-character lowercase SHA-256 of the CI-verified unsigned iOS ZIP.
     pub sha256: Sha256Hex,
@@ -218,7 +218,7 @@ impl IosObjectInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IosDeliveryOrder {
-    /// Stream CI-attested unsigned iOS `.app` ZIP from JetStream, validate outer + extension
+    /// Stream CI-attested unsigned iOS `.app` ZIP from the bulk lane, validate outer + extension
     /// bundles, allocate monotonic build number, stamp `CFBundleVersion`, assemble immutable
     /// evidence on the delivery Mac, and retain privately.
     Prepare {
@@ -238,7 +238,7 @@ pub enum IosDeliveryOrder {
         ci_run_attempt: u32,
         /// Positive GitHub Actions artifact ID of the verified unsigned iOS input.
         ci_artifact_id: u64,
-        /// Staged CI-verified unsigned iOS archive in the delivery node's JetStream in-bucket.
+        /// Staged CI-verified unsigned iOS archive the delivery node fetches over the bulk lane.
         input: IosObjectInput,
     },
     /// Revalidate the exact retained prepared release and run embedded generic `ios_release.py`

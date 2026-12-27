@@ -2,7 +2,7 @@
 //! single-use PKCE OAuth state tokens, and per-device `can_write_github` grants.
 //!
 //! Tokens stay encrypted at rest (`Encrypted<String>`) and are never exposed in API responses or
-//! broadcast over NATS.
+//! broadcast on the message bus.
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;

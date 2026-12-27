@@ -1,53 +1,44 @@
-//! Hub-issued per-Instance AI Router credentials, asked for as a Linux node does: over the extension's private NATS
-//! credential responder, with the Hub's own database and extension host behind it.
+//! Hub-issued per-Instance AI Router credentials, asked for as a Linux node does: over the message bus, with the Hub's own
+//! database and extension host behind it.
 //! - each Instance (`default` and its siblings) gets its own random credential, never derived from a node seed, and a
-//!   repeated fetch returns the same one, also after the node's NATS key changes;
+//!   repeated fetch returns the same one, also after the node's key changes;
 //! - the state the node gets admits exactly the active credentials of its own Instances, a restricted task Instance's
 //!   like any other;
 //! - a revocation is durable: repeated fetches and states see it; siblings and `default` keep working;
 //! - an Instance destroy revokes its credential through the extension's teardown;
 //! - production Instances and other nodes' Instances get no credential.
-//!
-//! The offline tests call the authenticated request handler with the Hub host. The live tests need a
-//! `nats-server`: run them with `ORBIT_TEST_NATS_SERVER` set and `--ignored`.
 
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted, model::FillValue};
-use nkeys::KeyPair;
 use orbit_ai_forwarder::{
-    Access, Admission, CredentialClient, CredentialDecision, CredentialRequest, InstanceCredential,
+    Access, Admission, CredentialDecision, CredentialRequest, InstanceCredential,
 };
+use orbit_bus_client::Client;
+use orbit_bus_proto::fleet;
 use orbit_extension::Host;
 use orbit_hub_core::testing::AiRouterFixture;
+use orbit_proto::node_key::NodeKey;
 
-use crate::{db, nats_auth::tests::Live};
+use crate::{AppState, db, live_bus::LiveBus};
 
 const NODE: &str = "credential-node";
 const OTHER: &str = "credential-other";
-/// The subject prefix the test auth callout expects.
-const PREFIX: &str = "alt";
 
-/// A live NATS server with the Hub's auth callout, and a Hub that answers on it.
-async fn hub() -> (Live, Application, [KeyPair; 2]) {
-    let keys = [KeyPair::new_user(), KeyPair::new_user()];
-    let live = Live::start(&[(NODE, &keys[0]), (OTHER, &keys[1])]).await;
-    let nats = live.hub.clone();
-    let app = crate::app::testing_builder(move |state| {
-        state.nats = nats.clone();
-        state.subject_prefix = PREFIX.into();
-    })
-    .create();
-    (live, app, keys)
+/// The agent of a node, on its own connection to the bus.
+pub(super) struct Agent {
+    pub client: Client,
+    pub node: &'static str,
 }
 
-/// The node's credential client on its own NATS connection.
-async fn client(live: &Live, node: &str, key: &KeyPair) -> CredentialClient {
-    let connection = async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
-        .custom_inbox_prefix(orbit_proto::subject::inbox(node))
-        .connect(&live.url)
-        .await
-        .unwrap();
-    CredentialClient::new(connection, PREFIX, node)
+impl Agent {
+    /// Asks the Hub for the credential of Instance `id`.
+    pub async fn fetch(&self, id: i64) -> CredentialDecision {
+        let subject = fleet::to_hub(orbit_proto::ask::MODEL_CREDENTIAL, self.node);
+        let request = serde_json::to_vec(&CredentialRequest { instance_id: id }).unwrap();
+        let limit = std::time::Duration::from_secs(8);
+        let answer = self.client.call(&subject, request.into(), limit).await;
+        serde_json::from_slice(&answer.unwrap()).unwrap()
+    }
 }
 
 async fn exec(statement: &'static str, id: i64) {
@@ -96,14 +87,13 @@ async fn enable_models() {
 }
 
 /// Two Linux app-dev nodes and three Instances on `NODE`, independent of model activation.
-async fn fleet(live: &Live, keys: &[KeyPair; 2]) -> ([CredentialClient; 2], (i64, i64, i64)) {
+async fn fleet(live: &LiveBus, state: &AppState) -> ([Agent; 2], (i64, i64, i64)) {
     let now = Utc::now();
-    for (node, key) in [(NODE, &keys[0]), (OTHER, &keys[1])] {
+    for node in [NODE, OTHER] {
         db::insert_node(node, "10.44.0.42", &["app-dev".into()], now)
             .await
             .unwrap();
         db::set_role(node, "app-dev", "active", now).await.unwrap();
-        db::set_nats_key(node, &key.public_key()).await.unwrap();
     }
     let default =
         orbit_hub_test_support::instance_on(NODE, "credentials", "laravel-app", "active").await;
@@ -112,14 +102,15 @@ async fn fleet(live: &Live, keys: &[KeyPair; 2]) -> ([CredentialClient; 2], (i64
         sibling(default, "feature-a").await,
         sibling(default, "feature-b").await,
     );
-    let clients = [
-        client(live, NODE, &keys[0]).await,
-        client(live, OTHER, &keys[1]).await,
-    ];
-    (clients, instances)
+    let agent = async |node| {
+        let key = NodeKey::generate().unwrap();
+        let client = live.enroll(state, node, &key).await;
+        Agent { client, node }
+    };
+    ([agent(NODE).await, agent(OTHER).await], instances)
 }
 
-async fn issued(node: &CredentialClient, id: i64) -> InstanceCredential {
+async fn issued(node: &Agent, id: i64) -> InstanceCredential {
     match node.fetch(id).await {
         CredentialDecision::Issued {
             instance_id,
@@ -137,7 +128,7 @@ async fn admission(node: &str, credential: &InstanceCredential) -> Admission {
     let host = laravel::resolve::<dyn Host>().await.unwrap();
     let fixture = laravel::resolve::<AiRouterFixture>().await.unwrap();
     let access = Access::default();
-    access.replace((fixture.state)(&*host, node).await.unwrap(), &|_| None);
+    access.replace((fixture.state)(&*host, node).await.unwrap());
     access.admit(credential)
 }
 
@@ -148,69 +139,60 @@ async fn teardown(id: i64) {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_proxy_merge_disabled_models_keep_linux_credentials() {
-    let (live, app, keys) = hub().await;
-    app.scope(async || {
-        let ([node, _], (id, _, _)) = fleet(&live, &keys).await;
-        // A fresh Hub must serve Linux credentials before any model setup.
-        crate::extensions::reconcile_runtime("ai-router").await;
-        // The node requests on a separate connection. A socket flush can finish
-        // before NATS processes the Hub's SUB, so wait for a reply on that connection.
-        live.hub
-            .request("$JS.API.INFO", Default::default())
-            .await
-            .expect("NATS processed the Hub's credential subscription");
-        let key = issued(&node, id).await;
-        enable_models().await;
-        assert_eq!(issued(&node, id).await, key);
-        crate::api::extensions::disable("ai-router").await.unwrap();
-        assert_eq!(issued(&node, id).await, key);
-        assert_eq!(admission(NODE, &key).await, Admission::Admitted(id));
-    })
-    .await;
+#[laravel::test(app = crate::app::testing)]
+async fn proxy_merge_disabled_models_keep_linux_credentials(app: Application) {
+    let state = (*app.resolve::<AppState>().await).clone();
+    let live = LiveBus::start(&state).await;
+    let ([node, _], (id, _, _)) = fleet(&live, &state).await;
+    // A fresh Hub must serve Linux credentials before any model setup.
+    crate::extensions::reconcile_runtime("ai-router").await;
+    let key = issued(&node, id).await;
+    enable_models().await;
+    assert_eq!(issued(&node, id).await, key);
+    crate::api::extensions::disable("ai-router").await.unwrap();
+    assert_eq!(issued(&node, id).await, key);
+    assert_eq!(admission(NODE, &key).await, Admission::Admitted(id));
 }
 
-#[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_credentials_are_random_per_instance_and_revocation_is_durable() {
-    let (live, app, keys) = hub().await;
-    app.scope(async || {
-        let ([node, other], (default, first, second)) = fleet(&live, &keys).await;
-        enable_models().await;
+#[laravel::test(app = crate::app::testing)]
+async fn ai_router_credentials_are_random_per_instance_and_revocation_is_durable(app: Application) {
+    let state = (*app.resolve::<AppState>().await).clone();
+    let live = LiveBus::start(&state).await;
+    let ([node, other], (default, first, second)) = fleet(&live, &state).await;
+    enable_models().await;
+    crate::extensions::reconcile_runtime("ai-router").await;
 
-        let default_key = issued(&node, default).await;
-        let first_key = issued(&node, first).await;
-        let second_key = issued(&node, second).await;
-        // Every Instance has its own credential; a clone never holds its source's.
-        assert_ne!(default_key, first_key);
-        assert_ne!(first_key, second_key);
-        assert_ne!(default_key, second_key);
-        for (id, key) in [
-            (default, &default_key),
-            (first, &first_key),
-            (second, &second_key),
-        ] {
-            let container = format!("instance-{id}");
-            assert!(orbit_ai_forwarder::is_placeholder_for(
-                key.expose().as_bytes(),
-                &container
-            ));
-            // Not the seed HMAC placeholder the node would derive.
-            assert_ne!(
-                key.expose(),
-                orbit_ai_forwarder::placeholder("node-seed", &container)
-            );
-        }
-        // A repeated fetch, as a wake or reconciliation does, returns the recorded credential, also after the node's
-        // NATS key changes: the credential has nothing to do with the seed.
-        db::set_nats_key(NODE, &KeyPair::new_user().public_key())
-            .await
-            .unwrap();
-        assert_eq!(issued(&node, first).await, first_key);
-        // Only the material is stored encrypted, and no column holds the plaintext.
-        let stored = db::sql(
+    let default_key = issued(&node, default).await;
+    let first_key = issued(&node, first).await;
+    let second_key = issued(&node, second).await;
+    // Every Instance has its own credential; a clone never holds its source's.
+    assert_ne!(default_key, first_key);
+    assert_ne!(first_key, second_key);
+    assert_ne!(default_key, second_key);
+    for (id, key) in [
+        (default, &default_key),
+        (first, &first_key),
+        (second, &second_key),
+    ] {
+        let container = format!("instance-{id}");
+        assert!(orbit_ai_forwarder::is_placeholder_for(
+            key.expose().as_bytes(),
+            &container
+        ));
+        // Not the seed HMAC placeholder the node would derive.
+        assert_ne!(
+            key.expose(),
+            orbit_ai_forwarder::placeholder("node-seed", &container)
+        );
+    }
+    // A repeated fetch, as a wake or reconciliation does, returns the recorded credential, also after the node's
+    // key changes: the credential has nothing to do with the seed.
+    db::set_node_key(NODE, &NodeKey::generate().unwrap().public())
+        .await
+        .unwrap();
+    assert_eq!(issued(&node, first).await, first_key);
+    // Only the material is stored encrypted, and no column holds the plaintext.
+    let stored = db::sql(
             "SELECT credential, credential_sha256 FROM ai_router_instance_credentials WHERE instance_id = ?1",
         )
         .unwrap()
@@ -219,86 +201,81 @@ async fn live_nats_ai_router_credentials_are_random_per_instance_and_revocation_
         .await
         .unwrap()
         .unwrap();
-        for column in 0..2 {
-            let raw: String = stored.try_get(column).unwrap();
-            assert!(!raw.contains(first_key.expose()));
-        }
+    for column in 0..2 {
+        let raw: String = stored.try_get(column).unwrap();
+        assert!(!raw.contains(first_key.expose()));
+    }
 
-        assert_eq!(
-            admission(NODE, &first_key).await,
-            Admission::Admitted(first)
-        );
-        // Another node holds no credential of this one, and a forged one admits nothing.
-        assert_eq!(admission(OTHER, &first_key).await, Admission::Refused);
-        let forged = InstanceCredential::new(format!("instance-{first}.{}", "A".repeat(43)));
-        assert_eq!(admission(NODE, &forged).await, Admission::Refused);
-        assert_eq!(other.fetch(first).await, CredentialDecision::InstanceDenied);
+    assert_eq!(
+        admission(NODE, &first_key).await,
+        Admission::Admitted(first)
+    );
+    // Another node holds no credential of this one, and a forged one admits nothing.
+    assert_eq!(admission(OTHER, &first_key).await, Admission::Refused);
+    let forged = InstanceCredential::new(format!("instance-{first}.{}", "A".repeat(43)));
+    assert_eq!(admission(NODE, &forged).await, Admission::Refused);
+    assert_eq!(other.fetch(first).await, CredentialDecision::InstanceDenied);
 
-        teardown(first).await;
-        for _ in 0..3 {
-            assert_eq!(node.fetch(first).await, CredentialDecision::Revoked);
-            assert_eq!(admission(NODE, &first_key).await, Admission::Refused);
-        }
-        // A second revocation keeps the first revocation time.
-        let revoked_at = async || {
-            db::sql("SELECT revoked_at FROM ai_router_instance_credentials WHERE instance_id = ?1")
-                .unwrap()
-                .bind(first)
-                .scalar::<String>()
-                .await
-                .unwrap()
-        };
-        let at = revoked_at().await;
-        teardown(first).await;
-        assert_eq!(revoked_at().await, at);
-        // The siblings and default keep working.
-        assert_eq!(issued(&node, default).await, default_key);
-        assert_eq!(issued(&node, second).await, second_key);
-        assert_eq!(
-            admission(NODE, &second_key).await,
-            Admission::Admitted(second)
-        );
+    teardown(first).await;
+    for _ in 0..3 {
+        assert_eq!(node.fetch(first).await, CredentialDecision::Revoked);
+        assert_eq!(admission(NODE, &first_key).await, Admission::Refused);
+    }
+    // A second revocation keeps the first revocation time.
+    let revoked_at = async || {
+        db::sql("SELECT revoked_at FROM ai_router_instance_credentials WHERE instance_id = ?1")
+            .unwrap()
+            .bind(first)
+            .scalar::<String>()
+            .await
+            .unwrap()
+    };
+    let at = revoked_at().await;
+    teardown(first).await;
+    assert_eq!(revoked_at().await, at);
+    // The siblings and default keep working.
+    assert_eq!(issued(&node, default).await, default_key);
+    assert_eq!(issued(&node, second).await, second_key);
+    assert_eq!(
+        admission(NODE, &second_key).await,
+        Admission::Admitted(second)
+    );
 
-        // A revocation recorded before any issue holds too.
-        let third = sibling(default, "feature-c").await;
-        teardown(third).await;
-        assert_eq!(node.fetch(third).await, CredentialDecision::Revoked);
-
-    })
-    .await;
+    // A revocation recorded before any issue holds too.
+    let third = sibling(default, "feature-c").await;
+    teardown(third).await;
+    assert_eq!(node.fetch(third).await, CredentialDecision::Revoked);
 }
 
-#[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_credentials_admit_a_task_instance_and_never_a_production_one() {
-    let (live, app, keys) = hub().await;
-    app.scope(async || {
-        let ([node, _], (default, task, _)) = fleet(&live, &keys).await;
-        enable_models().await;
-        exec(
-            "INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)",
-            task,
-        )
-        .await;
-        for id in [default, task] {
-            let key = issued(&node, id).await;
-            assert_eq!(admission(NODE, &key).await, Admission::Admitted(id));
-        }
-
-        // A production Instance never gets a credential, and keeps none.
-        let key = issued(&node, default).await;
-        exec(
-            "UPDATE instances SET kind = 'production' WHERE id = ?1",
-            default,
-        )
-        .await;
-        assert_eq!(
-            node.fetch(default).await,
-            CredentialDecision::InstanceDenied
-        );
-        assert_eq!(admission(NODE, &key).await, Admission::Refused);
-    })
+#[laravel::test(app = crate::app::testing)]
+async fn ai_router_credentials_admit_a_task_instance_and_never_a_production_one(app: Application) {
+    let state = (*app.resolve::<AppState>().await).clone();
+    let live = LiveBus::start(&state).await;
+    let ([node, _], (default, task, _)) = fleet(&live, &state).await;
+    enable_models().await;
+    crate::extensions::reconcile_runtime("ai-router").await;
+    exec(
+        "INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)",
+        task,
+    )
     .await;
+    for id in [default, task] {
+        let key = issued(&node, id).await;
+        assert_eq!(admission(NODE, &key).await, Admission::Admitted(id));
+    }
+
+    // A production Instance never gets a credential, and keeps none.
+    let key = issued(&node, default).await;
+    exec(
+        "UPDATE instances SET kind = 'production' WHERE id = ?1",
+        default,
+    )
+    .await;
+    assert_eq!(
+        node.fetch(default).await,
+        CredentialDecision::InstanceDenied
+    );
+    assert_eq!(admission(NODE, &key).await, Admission::Refused);
 }
 
 async fn mac_instance(node: &str) -> i64 {
@@ -316,7 +293,7 @@ async fn mac_instance(node: &str) -> i64 {
 async fn ask(host: &dyn Host, node: &str, id: i64) -> CredentialDecision {
     let fixture = laravel::resolve::<AiRouterFixture>().await.unwrap();
     let request = CredentialRequest { instance_id: id };
-    (fixture.credential)(host, node, &serde_json::to_vec(&request).unwrap()).await
+    (fixture.credential)(host, node, request).await
 }
 
 #[laravel::test(app = crate::app::testing)]

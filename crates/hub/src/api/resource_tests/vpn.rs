@@ -57,9 +57,7 @@ fn vpn_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -100,7 +98,7 @@ fn vpn_bootstrap() -> Application {
             action::NODE_WIREGUARD_CONVERGE => Ok(json!({"public_key": key(33)})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -144,7 +142,7 @@ async fn enrollment_adds_a_hub_peer_before_check_in_and_revokes_it_on_timeout(ap
     assert_eq!(outcome["status"], "failed", "{outcome}");
     assert!(outcome["error"].as_str().unwrap().contains("no heartbeat"));
     let failed = db::get_node("fresh").await.unwrap().unwrap();
-    assert!(failed.nats_key.is_none());
+    assert!(failed.node_key.is_none());
     assert!(failed.wireguard_public_key.is_none());
     assert!(failed.can_reenroll());
     let pushes = db::list_operations(
@@ -182,7 +180,7 @@ async fn enrollment_adds_a_hub_peer_before_check_in_and_revokes_it_on_timeout(ap
     assert_eq!(hub.kind, action::VPN_CONVERGE);
     assert_eq!(hub.params["peers"][0]["public_key"], key(33));
     let node = db::get_node("fresh").await.unwrap().unwrap();
-    assert!(node.nats_key.is_some());
+    assert!(node.node_key.is_some());
     assert_eq!(node.wireguard_public_key, Some(key(33)));
     assert!(!node.has_checked_in());
     let now = Utc::now();
@@ -593,11 +591,6 @@ async fn vpn_tools_use_the_same_access_and_dispatch_as_http(app: Application) {
 fn split_topology_agent() -> Application {
     crate::app::testing_with(|state| {
         state.domain_suffix = "mesh".into();
-        state.broker = Arc::new(orbit_hub_core::EffectiveBroker::from_env_values(
-            None,
-            Some("nats://10.44.0.7:4222".into()),
-        ));
-        state.realtime_url = Some("wss://control.mesh:4223".into());
         let agent = Agent::new(|kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": key(1)},
@@ -608,12 +601,12 @@ fn split_topology_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
 #[laravel::test(app = split_topology_agent)]
-async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_and_nats_transport(
+async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_and_the_message_bus(
     app: Application,
 ) {
     use crate::access;
@@ -777,21 +770,20 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         assert_eq!(dns["overrides"], json!({}));
     }
 
-    // Application Reverb (`websocket` role on `services` / `reverb.orbit`) is distinct from NATS transport
-    // (`/api/v1/realtime` and `agent_nats_url`).
+    // Application Reverb (`websocket` role on `services` / `reverb.orbit`) is distinct from the message bus
+    // (`/api/v1/realtime`), which runs beside the Hub here.
     let realtime_res = app
         .request(Method::GET, "/api/v1/realtime")
         .with_ip(beast_ip)
         .await;
     assert_eq!(realtime_res.status(), StatusCode::OK);
     let realtime_body: Value = serde_json::from_str(&realtime_res.text()).unwrap();
-    assert_eq!(realtime_body["data"]["url"], "wss://control.mesh:4223");
-    assert_eq!(realtime_body["data"]["subject"], "orbit.events.>");
+    assert_eq!(realtime_body["data"]["endpoints"], json!([]));
+    assert_eq!(realtime_body["data"]["subject"], "conn.events");
     assert_eq!(
         realtime_body["data"]["auth_endpoint"],
         "/api/v1/realtime/auth"
     );
-    assert_eq!(s.broker.agent_url(), "nats://10.44.0.7:4222");
     let (status, ws_registry) = call(&s, Method::GET, "/api/v1/websocket-registry", None).await;
     assert_eq!(status, StatusCode::OK, "{ws_registry}");
 
@@ -878,7 +870,7 @@ fn configure_serving_adopt(state: &mut AppState, timeout: chrono::TimeDelta) {
         })),
         _ => Ok(json!({})),
     });
-    state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    state.bus = Arc::new(Bus::new().with_agent(agent));
 }
 
 fn serving_adopt_timeout_app() -> Application {
@@ -914,12 +906,12 @@ async fn serving_host_adoption_failure_before_check_in_keeps_wireguard_key_and_s
     let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(outcome["status"], "succeeded", "{outcome}");
 
-    // Seed the serving host with an existing WireGuard public key, active `nats` role, and a grant.
+    // Seed the serving host with an existing WireGuard public key, active `bus` role, and a grant.
     let hub_wg_key = key(42);
     db::node_settings::set_wireguard_key(SERVING_NODE, &hub_wg_key)
         .await
         .unwrap();
-    db::set_role(SERVING_NODE, "nats", "active", Utc::now())
+    db::set_role(SERVING_NODE, "bus", "active", Utc::now())
         .await
         .unwrap();
     db::access::add_grant("vpn", SERVING_NODE, Utc::now())
@@ -958,7 +950,7 @@ async fn serving_host_adoption_failure_before_check_in_keeps_wireguard_key_and_s
     assert!(!after.agent);
     assert!(!after.has_checked_in());
     assert!(after.can_adopt_serving());
-    assert!(after.nats_key.is_none());
+    assert!(after.node_key.is_none());
     assert_eq!(after.host, SERVING_IP.to_string());
     assert_eq!(after.wireguard_ip.as_deref(), Some("10.44.0.7"));
     assert_eq!(
@@ -969,7 +961,7 @@ async fn serving_host_adoption_failure_before_check_in_keeps_wireguard_key_and_s
         after
             .roles
             .iter()
-            .any(|r| r.role == "nats" && r.status == "active"),
+            .any(|r| r.role == "bus" && r.status == "active"),
         "existing roles stay intact: {:?}",
         after.roles
     );
@@ -977,7 +969,7 @@ async fn serving_host_adoption_failure_before_check_in_keeps_wireguard_key_and_s
     assert!(db::access::has_grant("vpn", SERVING_NODE).await.unwrap());
 }
 
-/// Waits for the serving host's bootstrap to store `nats_key`, then reports its Agent's connection and first NodeState.
+/// Waits for the serving host's bootstrap to store `node_key`, then reports its Agent's connection and first NodeState.
 async fn serving_agent_checks_in(s: &crate::api::tests::TestState, agent: &Agent) {
     use orbit_hub_core::testing::SERVING_NODE;
 
@@ -986,7 +978,7 @@ async fn serving_agent_checks_in(s: &crate::api::tests::TestState, agent: &Agent
             .await
             .unwrap()
             .unwrap()
-            .nats_key
+            .node_key
             .is_some()
         {
             break;
@@ -1096,7 +1088,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
     db::node_settings::set_wireguard_key(SERVING_NODE, &hub_wg_key)
         .await
         .unwrap();
-    db::set_role(SERVING_NODE, "nats", "active", Utc::now())
+    db::set_role(SERVING_NODE, "bus", "active", Utc::now())
         .await
         .unwrap();
     db::access::add_grant("vpn", SERVING_NODE, Utc::now())
@@ -1169,7 +1161,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
         adopted
             .roles
             .iter()
-            .any(|r| r.role == "nats" && r.status == "active")
+            .any(|r| r.role == "bus" && r.status == "active")
     );
     assert!(
         db::tools::find(
@@ -1274,7 +1266,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
     let reverted = db::get_node(SERVING_NODE).await.unwrap().unwrap();
     assert!(!reverted.agent);
     assert!(!reverted.has_checked_in());
-    assert!(reverted.nats_key.is_none());
+    assert!(reverted.node_key.is_none());
     assert!(reverted.seal_key.is_none());
     assert!(reverted.version.is_none());
     assert_eq!(reverted.host, SERVING_IP.to_string());
@@ -1287,7 +1279,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
         reverted
             .roles
             .iter()
-            .any(|r| r.role == "nats" && r.status == "active"),
+            .any(|r| r.role == "bus" && r.status == "active"),
         "roles stay after returning to agentless"
     );
     assert!(db::tools::list(SERVING_NODE).await.unwrap().is_empty());

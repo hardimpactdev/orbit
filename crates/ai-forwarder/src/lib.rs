@@ -6,19 +6,15 @@ mod credential;
 mod devices;
 mod files;
 mod http;
-mod watch;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac as _};
 use hyper::{Method, Uri};
 use sha2::Sha256;
 
-pub use access::{
-    Access, Admission, Change, OpenKey, Router, RouterKey, SealedRouter, Snapshot, Update, Version,
-};
+pub use access::{Access, Admission, Router, RouterKey, Snapshot, Version};
 pub use credential::{
-    CredentialClient, CredentialDecision, CredentialRequest, CredentialVerifier,
-    InstanceCredential, Pending, credential_subject,
+    CredentialDecision, CredentialRequest, CredentialVerifier, InstanceCredential, Pending,
 };
 pub use files::{
     CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, CONN_ANTIGRAVITY_API_KEY_SECRET,
@@ -29,27 +25,11 @@ pub use files::{
     is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
 };
 pub use http::{BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment};
-pub use watch::{Connection, PermissionRefresh, connection_options, follow, track_connection};
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;
 /// Authentication header set only by the node forwarder.
 pub const NODE_PROOF: &str = "x-orbit-model-forwarder";
-
-/// The Core NATS subject on which a node asks for its complete [`Snapshot`].
-pub fn access_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.model_access")
-}
-
-/// The Core NATS subject of the Hub's [`Update`]s for one node.
-pub fn access_updates(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.model_access_updates")
-}
-
-/// The Hub's notification that every node should ask for a new [`Snapshot`]: the Hub started, or the AI router changed.
-pub fn access_changed(prefix: &str) -> String {
-    format!("{prefix}.model_access.changed")
-}
 
 fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
     let mut mac =
@@ -59,40 +39,10 @@ fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
     mac
 }
 
-/// The key a macOS clone got before the Hub issued credentials: an HMAC of its identity under the node's NATS seed.
+/// The key a macOS clone got before the Hub issued credentials: an HMAC of its identity under the seed of the node's key.
 pub fn placeholder(seed: &str, container: &str) -> String {
     let tag = URL_SAFE_NO_PAD.encode(signature(seed, container).finalize().into_bytes());
     format!("{container}.{tag}")
-}
-
-fn proof_message(prefix: &str, node: &str) -> String {
-    format!("orbit.ai_router.forwarder.v1:{prefix}:{node}")
-}
-
-/// Signs a proof of the forwarding node's identity with its NATS user key.
-///
-/// # Errors
-///
-/// Returns an error if the key cannot sign.
-pub fn node_proof(
-    key: &nkeys::KeyPair,
-    prefix: &str,
-    node: &str,
-) -> Result<String, nkeys::error::Error> {
-    key.sign(proof_message(prefix, node).as_bytes())
-        .map(|signature| URL_SAFE_NO_PAD.encode(signature))
-}
-
-/// Verifies the forwarding proof against the registered public key of the `WireGuard` peer.
-pub fn verify_node_proof(public: &str, prefix: &str, node: &str, proof: &str) -> bool {
-    let Ok(key) = nkeys::KeyPair::from_public_key(public) else {
-        return false;
-    };
-    let Ok(signature) = URL_SAFE_NO_PAD.decode(proof) else {
-        return false;
-    };
-    key.verify(proof_message(prefix, node).as_bytes(), &signature)
-        .is_ok()
 }
 
 /// Only Hub annotation operations available to an Instance. Hub validates their queries.

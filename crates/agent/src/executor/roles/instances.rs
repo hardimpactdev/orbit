@@ -394,16 +394,6 @@ fn shell_path_prepend(dirs: &str) -> String {
     )
 }
 
-/// The variable that names the `nats-server` binary the live NATS tests start (`monorepo/check.py`, CI).
-const TEST_NATS_SERVER_ENV: &str = "ORBIT_TEST_NATS_SERVER";
-
-/// The runtime folder's pinned `nats-server` in a container whose runtime part of the `PATH` is `dirs`: inside its
-/// shared programs, the last of `dirs` ([`Runtime::dirs`]), which `runtime::install_dev` links it into.
-fn test_nats_server(dirs: &str) -> String {
-    let shared_bin = dirs.rsplit(':').next().unwrap_or(dirs);
-    format!("{shared_bin}/nats-server")
-}
-
 /// The variable that names the browser the annotation overlay browser tests run (`monorepo/check.py`,
 /// `conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh`).
 const OVERLAY_TEST_CHROME_ENV: &str = "CONN_OVERLAY_TEST_CHROME";
@@ -411,10 +401,9 @@ const OVERLAY_TEST_CHROME_ENV: &str = "CONN_OVERLAY_TEST_CHROME";
 /// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
 /// folder's part of its `PATH` ([`runtime_dirs`]). Only a `development` container's login profile names each runtime
 /// folder once ([`shell_path_prepend`]); a production one keeps its plain prepend, so its image stays as it was. A
-/// `development` container's units and login shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's
-/// pinned `nats-server` ([`test_nats_server`]) and [`OVERLAY_TEST_CHROME_ENV`] naming its pinned
-/// `chrome-headless-shell` ([`runtime::chrome_headless_shell`]), so its live NATS tests and overlay browser tests run
-/// there as they do in CI.
+/// `development` container's units and login shells also get [`OVERLAY_TEST_CHROME_ENV`] naming the runtime
+/// folder's pinned `chrome-headless-shell` ([`runtime::chrome_headless_shell`]), so its overlay browser tests run there
+/// as they do in CI.
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
@@ -427,12 +416,8 @@ fn runtime_env_files(
     let mut shell_env = environment(vp_home, proxy, false);
     if development {
         let chrome = runtime::chrome_headless_shell(&runtime::root_for(prefix));
-        for test_env in [
-            (TEST_NATS_SERVER_ENV, test_nats_server(dirs)),
-            (OVERLAY_TEST_CHROME_ENV, chrome),
-        ] {
-            systemd_env.push(test_env.clone());
-            shell_env.push(test_env);
+        for env in [&mut systemd_env, &mut shell_env] {
+            env.push((OVERLAY_TEST_CHROME_ENV, chrome.clone()));
         }
     }
     let path = format!("{dirs}:{SYSTEM_PATH}");
@@ -3931,43 +3916,6 @@ mod tests {
         assert_eq!(login("", 1), dirs);
     }
 
-    /// A development container's units and login shells name the runtime folder's pinned `nats-server` for the live
-    /// NATS tests, inside the shared programs its runtime records; a production container gets no such variable.
-    #[test]
-    fn development_containers_name_the_runtime_nats_server_for_live_tests() {
-        let s = settings("orbit");
-        let selected = Runtime::Selected(Selection {
-            php: Some("8.5".into()),
-            bun: None,
-        });
-        for (rt, nats) in [
-            (
-                Runtime::Legacy,
-                "/opt/orbit-runtime/current/bin/nats-server",
-            ),
-            (selected, "/opt/orbit-runtime/bin/nats-server"),
-        ] {
-            let dirs = runtime_dirs(&s, &rt).join(":");
-            let [(_, systemd), (_, profile)] =
-                runtime_env_files("orbit", &dirs, "/vp", None, false, true);
-            let assignment = format!(" ORBIT_TEST_NATS_SERVER={nats}");
-            assert!(systemd.contains(&assignment), "{systemd}");
-            assert!(profile.contains(&assignment), "{profile}");
-            let out = std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    &format!("{profile}printf %s \"$ORBIT_TEST_NATS_SERVER\""),
-                ])
-                .env_clear()
-                .output()
-                .unwrap();
-            assert_eq!(String::from_utf8(out.stdout).unwrap(), nats);
-            for (_, text) in runtime_env_files("orbit", &dirs, "/vp", None, false, false) {
-                assert!(!text.contains(TEST_NATS_SERVER_ENV), "{text}");
-            }
-        }
-    }
-
     /// A development container's units and login shells name the runtime folder's pinned `chrome-headless-shell` for the
     /// overlay browser tests, whatever runtime it records; a production container gets no such variable.
     #[test]
@@ -4008,14 +3956,15 @@ mod tests {
         let s = settings("orbit");
         let proxy = "http://10.253.0.1:3128";
         let files = || node_bound_files(&s, &Runtime::Legacy, proxy, false, Flavor::Development);
-        // What the container held before the converge: the same files without the live NATS tests' variable.
+        let chrome = format!(
+            " {OVERLAY_TEST_CHROME_ENV}={}",
+            runtime::chrome_headless_shell("/opt/orbit-runtime")
+        );
+        // What the container held before the converge: the same files without the overlay browser tests' variable.
         let mut held: BTreeMap<String, Vec<u8>> = files()
             .into_iter()
             .map(|(path, content)| {
-                let old = content.replace(
-                    " ORBIT_TEST_NATS_SERVER=/opt/orbit-runtime/current/bin/nats-server",
-                    "",
-                );
+                let old = content.replace(&chrome, "");
                 (path, old.into_bytes())
             })
             .collect();
@@ -4051,8 +4000,7 @@ mod tests {
         );
         assert_eq!(refresh(true), (false, Vec::new(), 0));
         assert!(
-            String::from_utf8_lossy(&held["/etc/profile.d/90-orbit-runtime.sh"])
-                .contains("ORBIT_TEST_NATS_SERVER=/opt/orbit-runtime/current/bin/nats-server")
+            String::from_utf8_lossy(&held["/etc/profile.d/90-orbit-runtime.sh"]).contains(&chrome)
         );
     }
 

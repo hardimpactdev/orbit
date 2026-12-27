@@ -118,129 +118,44 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn the_relay_refuses_a_foreign_repo_node_or_inbox(app: Application) {
+    async fn a_foreign_repository_or_node_gets_no_token(app: Application) {
         let key = dev_node().await;
         let shop = instance_on("dev", "shop", "laravel-app", "active").await;
         let other = instance_on("dev", "other", "laravel-app", "active").await;
         let github = FakeGitHub::start();
         store_app(TEST_KEY).await;
-        let state = app.resolve::<crate::AppState>().await;
-        let prefix = state.subject_prefix.as_ref();
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert(orbit_proto::github_credentials::REQUEST_HEADER, "1");
-        let relay = |node: &str, inbox: &str, request: Request| async_nats::Message {
-            subject: orbit_proto::subject::object_read(prefix, node).into(),
-            reply: Some(inbox.to_owned().into()),
-            payload: serde_json::to_vec(&request).unwrap().into(),
-            headers: Some(headers.clone()),
-            status: None,
-            description: None,
-            length: 0,
+        let mut state = (*app.resolve::<crate::AppState>().await).clone();
+        state.github_api = github.api.as_str().into();
+        crate::objects::answer_nodes(&state, |api, node, request| {
+            Box::pin(answer(api, node, request))
+        });
+        let ask = async |from: &str, node: &str, request: Request| {
+            let subject = orbit_bus_proto::fleet::to_hub(orbit_proto::ask::GITHUB_CREDENTIAL, node);
+            let from = orbit_bus_proto::Principal::Node(from.into());
+            let body = serde_json::to_vec(&request).unwrap().into();
+            state.asks.answer(&subject, &from, body).await
         };
-        let nats = &state.nats;
-        let api = github.api.as_str();
-        let ask = |msg| async move {
-            let mut requests = orbit_hub_core::node_requests::NodeRequests::fixture(
-                nats,
-                orbit_proto::subject::object_read_all(prefix),
-                [msg],
-            );
-            let request = requests.next().await?;
-            let answered = crate::objects::answer(
-                None,
-                api,
-                |api, node, request| Box::pin(answer(api, node, request)),
-                &request,
-            );
-            Some(answered.await.unwrap())
-        };
-        for request in [
-            relay("dev", "_INBOX.dev.a", request(shop, Some("a/other"))),
-            relay("dev", "_INBOX.dev.a", request(other, Some("a/shop.git"))),
-            relay("other", "_INBOX.other.a", request(shop, None)),
+        for (node, request) in [
+            ("dev", request(shop, Some("a/other"))),
+            ("dev", request(other, Some("a/shop.git"))),
+            ("other", request(shop, None)),
         ] {
-            let (_, payload) = ask(request).await.unwrap();
+            let payload = ask(node, node, request).await.unwrap();
             assert!(matches!(
                 serde_json::from_slice(&payload).unwrap(),
                 Reply::Denied
             ));
         }
-        let stolen = relay("dev", "_INBOX.other.a", request(shop, None));
-        assert!(ask(stolen).await.is_none());
+        assert!(ask("other", "dev", request(shop, None)).await.is_err());
         assert!(github.mints().is_empty());
 
-        let valid = relay("dev", "_INBOX.dev.a", request(shop, None));
-        let (_, payload) = ask(valid).await.unwrap();
+        let payload = ask("dev", "dev", request(shop, None)).await.unwrap();
         assert!(!payload.windows(4).any(|chunk| chunk == b"ghs_"));
         let Reply::SealedToken(sealed) = serde_json::from_slice(&payload).unwrap() else {
             panic!("the assigned node should receive a sealed token");
         };
         assert!(seal::SealKey::generate().open_sealed(&sealed).is_err());
         assert_eq!(key.open_sealed(&sealed).unwrap(), b"ghs_test_1");
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_an_authenticated_agent_gets_a_sealed_reply_over_core_nats(
-        _app: Application,
-    ) {
-        use nkeys::KeyPair;
-
-        use orbit_proto::{github_credentials as wire, subject};
-
-        let dev_key = KeyPair::new_user();
-        let other_key = KeyPair::new_user();
-        let live =
-            crate::nats_auth::tests::Live::start(&[("dev", &dev_key), ("other", &other_key)]).await;
-        let key = dev_node().await;
-        let shop = instance_on("dev", "shop", "laravel-app", "active").await;
-        let github = FakeGitHub::start();
-        store_app(TEST_KEY).await;
-
-        let app_state = live.hub.clone();
-        let requests = crate::objects::node_requests(&app_state, "alt")
-            .await
-            .unwrap();
-        app_state.flush().await.unwrap();
-        let api = github.api.clone();
-        let relay = laravel::task::spawn(async move {
-            crate::objects::relay(
-                None,
-                &api,
-                |api, node, request| Box::pin(answer(api, node, request)),
-                requests,
-            )
-            .await
-        });
-
-        let dev = live.node("dev", &dev_key).await;
-        let other = live.node("other", &other_key).await;
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert(wire::REQUEST_HEADER, wire::VERSION);
-        let body = serde_json::to_vec(&request(shop, Some("a/shop.git"))).unwrap();
-        let denied = other
-            .request_with_headers(
-                subject::object_read("alt", "other"),
-                headers.clone(),
-                body.clone().into(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            serde_json::from_slice(&denied.payload).unwrap(),
-            Reply::Denied
-        ));
-        let answer = dev
-            .request_with_headers(subject::object_read("alt", "dev"), headers, body.into())
-            .await
-            .unwrap();
-        let Reply::SealedToken(sealed) = serde_json::from_slice(&answer.payload).unwrap() else {
-            panic!("the authenticated node should receive a sealed token");
-        };
-        assert_eq!(key.open_sealed(&sealed).unwrap(), b"ghs_test_1");
-        assert_eq!(github.mints().len(), 1);
-        assert!(live.violations().is_empty());
-        relay.abort();
     }
 
     #[laravel::test(app = crate::app::testing)]

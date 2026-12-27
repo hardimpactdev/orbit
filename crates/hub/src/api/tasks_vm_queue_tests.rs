@@ -47,7 +47,7 @@ fn answering(state: &mut crate::AppState) {
         },
         _ => Ok(json!({})),
     });
-    state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    state.bus = Arc::new(Bus::new().with_agent(agent));
 }
 
 fn mac_app() -> Application {
@@ -69,7 +69,7 @@ fn stuck_app() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -89,7 +89,7 @@ fn recovering_app() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -121,7 +121,7 @@ async fn begin(app: &Application, s: &TestState, task: &Value) -> db::Operation 
     db::get_operation(done.id).await.unwrap().unwrap()
 }
 
-/// A task whose clone is already running on the host and holds one of its slots. The test Hub has no NATS server,
+/// A task whose clone is already running on the host and holds one of its slots. The test Hub has no message bus,
 /// so a clone it admits never finishes provisioning (the AI Router guard write waits); this is the state a finished
 /// start leaves.
 async fn running(s: &TestState, task: &Value, instance: i64) {

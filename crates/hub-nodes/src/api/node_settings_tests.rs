@@ -1,4 +1,4 @@
-//! `node:update` and `node:role:relocate` handler tests. NATS is not running, so a relocate's role actions fail as for
+//! `node:update` and `node:role:relocate` handler tests. There is no message bus, so a relocate's role actions fail as for
 //! an offline node; the agent paths are proven end to end.
 
 use axum::http::{Method, StatusCode};
@@ -242,8 +242,7 @@ async fn a_name_the_hubs_node_may_need_back_is_refused(app: Application) {
 async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(app: Application) {
     let state = state(&app).await;
     node("n1", &[]).await;
-    let (nats_key, _) = crate::nats_auth::issue_node_key();
-    db::set_nats_key("n1", &nats_key).await.unwrap();
+    db::set_node_key("n1", "UN1").await.unwrap();
     crate::presence::test_heartbeat("n1", Utc::now())
         .await
         .unwrap();
@@ -262,7 +261,7 @@ async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(ap
         assert_eq!(res["error"]["code"], code);
     }
     let current = db::get_node("n1").await.unwrap().unwrap();
-    assert_eq!(current.nats_key, rotated.nats_key);
+    assert_eq!(current.node_key, rotated.node_key);
     assert_eq!(current.platform, "linux");
     assert!(db::get_node("n9").await.unwrap().is_none());
 }
@@ -587,7 +586,6 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         dns: None,
         wireguard_peer: None,
         wireguard: None,
-        broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
@@ -701,7 +699,6 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         dns: None,
         wireguard_peer: None,
         wireguard: None,
-        broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
@@ -757,14 +754,8 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
             assert_eq!(reply["data"]["reboot_required"], flag);
             assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
             // No live presence heartbeat: the fresh report's network health is unknown, not failing.
-            for signal in ["wireguard", "broker"] {
-                assert_eq!(reply["data"][signal]["status"], "unknown", "{reply}");
-                assert_eq!(reply["data"][signal]["reason"], "offline", "{reply}");
-            }
-            assert_eq!(
-                reply["data"]["broker"]["configured_target"],
-                crate::converge::broker_target(app_state.broker.agent_url()).unwrap()
-            );
+            assert_eq!(reply["data"]["wireguard"]["status"], "unknown", "{reply}");
+            assert_eq!(reply["data"]["wireguard"]["reason"], "offline", "{reply}");
         }
     }
 
@@ -787,7 +778,6 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
         if agent == 0 {
-            assert_eq!(reply["data"]["broker"]["reason"], "agentless", "{reply}");
             assert_eq!(reply["data"]["wireguard"]["reason"], "agentless", "{reply}");
         }
     }
@@ -811,7 +801,6 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         dns: None,
         wireguard_peer: None,
         wireguard: None,
-        broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
@@ -1073,7 +1062,6 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         dns: None,
         wireguard_peer: None,
         wireguard: None,
-        broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,

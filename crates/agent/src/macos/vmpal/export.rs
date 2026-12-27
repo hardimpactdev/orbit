@@ -165,7 +165,7 @@ mod tests {
     impl BundleSink for Sink {
         fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), String> {
             if self.fails {
-                return Err("nats down".into());
+                return Err("lane down".into());
             }
             self.uploads
                 .borrow_mut()

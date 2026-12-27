@@ -205,19 +205,10 @@ pub struct ClusterLanRules {
 /// The Hub's transport ports, sent with node configuration and persisted by the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportPorts {
-    /// The client NATS listener.
-    pub nats: NonZeroU16,
-    /// The agent NATS listener, which can differ from the client listener.
-    pub agent_nats: NonZeroU16,
-    /// The NATS WebSocket listener when configured.
-    pub realtime: Option<NonZeroU16>,
+    /// The UDP port of the message bus, open on the node that runs it to the fleet's own network.
+    pub bus: NonZeroU16,
     /// The WireGuard UDP listener.
     pub wireguard: Option<NonZeroU16>,
-    /// Whether the broker runs apart from the Hub's host (its owner is `external`), as after a `nats` relocation's
-    /// cutover. The `gateway` role then keeps only the client `nats` port: the agent and WebSocket broker ports are the
-    /// `nats` node's.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub broker_external: bool,
     /// The TCP port each node's agent serves staged artifacts to its peers on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk: Option<NonZeroU16>,
@@ -226,15 +217,16 @@ pub struct TransportPorts {
 /// The default of [`TransportPorts::bulk`].
 pub const BULK_PEER_PORT: NonZeroU16 = NonZeroU16::new(4460).expect("4460 is nonzero");
 
-impl TransportPorts {
+/// The port the message bus listens on ([`orbit_bus_proto::PORT`]).
+pub const BUS_PORT: NonZeroU16 =
+    NonZeroU16::new(orbit_bus_proto::PORT).expect("the bus port is nonzero");
+
+impl Default for TransportPorts {
     /// The floor for a node that has yet to receive transport configuration.
-    pub fn bootstrap(agent_nats: NonZeroU16) -> Self {
+    fn default() -> Self {
         Self {
-            nats: NonZeroU16::new(4222).expect("the default client NATS port is nonzero"),
-            agent_nats,
-            realtime: None,
+            bus: BUS_PORT,
             wireguard: None,
-            broker_external: false,
             bulk: Some(BULK_PEER_PORT),
         }
     }

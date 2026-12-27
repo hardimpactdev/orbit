@@ -851,7 +851,7 @@ pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, ActionErro
     Ok(json!({"removed": removed}))
 }
 
-/// Reads a Schedule's log over Core NATS. Redact before replying so journal secrets stay off the bus.
+/// Reads a Schedule's log. Redact before replying so journal secrets stay off the bus.
 pub fn logs_call(ctx: &Context, call: &ScheduleLogs) -> Result<ScheduleLogsReply, String> {
     let result = if let Some(id) = call.instance_id {
         let (project, name) = if call.production {
@@ -879,7 +879,7 @@ pub fn logs_call(ctx: &Context, call: &ScheduleLogs) -> Result<ScheduleLogsReply
     Ok(reply)
 }
 
-/// Keep the encoded reply within the standing NATS server's 1 MiB payload limit. Leave space
+/// Keep the encoded reply within what one answer on the message bus holds. Leave space
 /// for the reply envelope, unit name and truncation flag.
 fn bound_log_reply(reply: &mut ScheduleLogsReply) {
     let mut remaining = MAX_LOG_BYTES - 1024;

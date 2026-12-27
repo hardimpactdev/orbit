@@ -118,9 +118,7 @@ fn dev_default_app() -> Application {
             orbit_proto::action::INSTANCE_SLEEP => Ok(json!({"sleep": "frozen"})),
             other => panic!("unexpected agent action in dev_default_app: {other}"),
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

@@ -265,18 +265,14 @@ pub(super) mod tests {
         assert_eq!(status, StatusCode::OK, "{res}");
         assert_eq!(res["data"]["tables"][0]["columns"][0]["type"], "bigint");
         assert_eq!(crate::api::tests::operation_count().await, 0);
-        // Each read is a sealed call to the server's node with the owner login.
+        // Each read is a call to the server's node with the owner login.
         let agent = s.bus.agent().unwrap();
         let kinds: Vec<_> = agent.runs().into_iter().map(|r| r.kind).collect();
         assert_eq!(kinds, ["database.tables", "database.schema"]);
         assert_eq!(agent.runs()[0].params["login"]["password"], "shop-secret");
         for wire in agent.wire_orders() {
             assert_eq!(wire.node, "db");
-            assert!(
-                !serde_json::to_string(&wire.order)
-                    .unwrap()
-                    .contains("shop-secret")
-            );
+            assert!(!format!("{:?}", wire.order).contains("shop-secret"));
         }
         // The agent dials the address the server publishes on; without one there is nothing to reach.
         db::sql("UPDATE database_servers SET address = NULL")
@@ -406,9 +402,7 @@ pub(super) mod tests {
                 assert_eq!(params["sql"], TWO_STATEMENTS);
                 Err("database.sql_multiple_statements: Send one SQL statement.".into())
             });
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

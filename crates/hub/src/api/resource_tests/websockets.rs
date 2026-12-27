@@ -26,7 +26,7 @@ fn with_reverb<const HEALTHY: bool, const ASLEEP: bool>() -> Application {
                 }
             })
         });
-        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

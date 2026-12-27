@@ -16,15 +16,16 @@ const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
 
 pub use orbit_hub_core::release_assets::Platform;
+pub use orbit_proto::server_binary::Server;
 
-/// A published build. Only Linux publishes a Hub or the private DNS server, so neither has a platform.
+/// A published build. Only Linux publishes a Hub, the private DNS server or the message bus, so none has a platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binary {
     Hub,
     Agent(Platform),
     ConnServer(Platform),
-    /// The standalone private DNS server, `orbit-dns`, a bare Linux binary like the Hub's.
-    Dns,
+    /// One of Orbit's own servers, `orbit-dns` or `orbit-bus`: a bare Linux binary like the Hub's.
+    Server(Server),
 }
 
 impl Binary {
@@ -32,9 +33,9 @@ impl Binary {
     pub fn asset(self, sha: &str) -> String {
         match self {
             Self::Hub => format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
-            Self::Dns => format!(
+            Self::Server(server) => format!(
                 "{}-{sha}-{}",
-                orbit_proto::dns_binary::BINARY,
+                server.binary(),
                 Platform::LinuxX86_64.as_str()
             ),
             Self::Agent(platform) => format!("orbit-agent-{sha}-{}.tar.gz", platform.as_str()),
@@ -56,7 +57,7 @@ impl Binary {
                 name,
                 format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
             ],
-            Self::Agent(_) | Self::Dns => vec![name],
+            Self::Agent(_) | Self::Server(_) => vec![name],
         }
     }
 }
@@ -415,8 +416,12 @@ mod tests {
             format!("conn-server-{sha}-linux-x86_64.tar.gz")
         );
         assert_eq!(
-            Binary::Dns.asset(&sha),
+            Binary::Server(Server::Dns).asset(&sha),
             format!("orbit-dns-{sha}-linux-x86_64")
+        );
+        assert_eq!(
+            Binary::Server(Server::Bus).asset(&sha),
+            format!("orbit-bus-{sha}-linux-x86_64")
         );
     }
 

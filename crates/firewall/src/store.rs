@@ -1,7 +1,7 @@
 //! The node's firewall policy and operator rules on disk and in the kernel, and the whole actions on them.
 //!
 //! The rules file (`rules.json` in a root-only folder) is the node's record of its operator rules: nftables forgets
-//! every table at reboot, so the agent loads the table again when it starts before connecting to NATS
+//! every table at reboot, so the agent loads the table again when it starts before it reaches the network
 //! ([`Firewall::sync`]). Each action reads the file, changes the set, renders the whole table (including the host
 //! floor and role ports in [`policy::PolicyMode::Enforce`]), replaces it in one atomic netlink batch, reads it back,
 //! and only then writes the file. A repeat finds the table already right and changes nothing.

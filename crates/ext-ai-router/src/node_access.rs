@@ -1,137 +1,98 @@
-//! What each node's forwarder holds, kept equal to the Hub's record: the AI router with the node's own key, and the
-//! digests of its Instances' active credentials ([`orbit_ai_forwarder::Access`]). Model traffic itself never passes here.
+//! What each node's forwarder holds: the AI router with the node's own key, and the digests of its Instances' active
+//! credentials ([`orbit_ai_forwarder::Access`]). Model traffic itself never passes here.
 //!
-//! A node asks for its complete state when it connects and when the Hub announces a change for every node. Between those,
-//! each change goes to the one node it concerns. Snapshots and updates of all nodes share one sequence: a snapshot is
-//! read and sent inside it, and a change is recorded before its update takes a place, so a node that applies them in order
-//! ends with the record.
+//! A node asks for all of it when it connects, when the Hub came back, and when the Hub says that something changed. All
+//! answers share one sequence and are read from the records inside it, so one that is numbered later never says something
+//! older. A change is recorded before the node is told, so the node's next answer holds it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
 };
 
-use async_nats::Client;
-use axum::body::Bytes;
 use laravel::container::Inject;
 use orbit_ai_forwarder::{
-    Change, CredentialDecision, CredentialRequest, SealedRouter, Snapshot, Update, Version,
-    access_changed, access_subject, access_updates, credential_subject,
+    CredentialDecision, CredentialRequest, Router, RouterKey, Snapshot, Version,
 };
+use orbit_bus_proto::{Refusal as BusRefusal, fleet::Notice};
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
-use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
+use orbit_hub_core::AppState;
+use orbit_hub_core::asks::{self, Failure};
+use orbit_proto::ask;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{credentials::InstanceCredentials, router_keys};
 
-/// This Hub process's sequence of snapshots and updates.
+/// This Hub process's sequence of answers.
 static SEQUENCE: LazyLock<(Uuid, Mutex<u64>)> = LazyLock::new(|| (Uuid::new_v4(), Mutex::new(0)));
 
-fn advance(revision: &mut u64) -> Version {
-    *revision += 1;
-    Version {
-        hub: SEQUENCE.0,
-        revision: *revision,
+/// Tells `node` that what it may do changed. The change is committed already.
+pub(crate) async fn changed(host: &dyn Host, node: &str) {
+    host.notify(Some(node), Notice::ModelAccess).await;
+}
+
+/// Tells every node that what it may do changed.
+pub(crate) async fn announce(host: &dyn Host) {
+    host.notify(None, Notice::ModelAccess).await;
+}
+
+fn failure(refusal: Refusal) -> Failure {
+    match refusal.status {
+        // The node cannot help it, and the Hub's log says why.
+        500.. => Failure::Failed(refusal.code.to_owned()),
+        _ => Failure::Refused(BusRefusal::new(refusal.code, refusal.message)),
     }
 }
 
-/// Tells `node` about a change that is already recorded. A node that misses it reconnects, which brings a snapshot.
-pub(crate) async fn push(host: &dyn Host, node: &str, change: Change) {
-    send(host, node, &mut *SEQUENCE.1.lock().await, change).await;
-}
-
-/// Sends the next update of the sequence, which the caller holds.
-async fn send(host: &dyn Host, node: &str, revision: &mut u64, change: Change) {
-    let update = Update {
-        version: advance(revision),
-        change,
-    };
-    let sent = async {
-        let payload = serde_json::to_vec(&update).map_err(|_| unavailable())?;
-        host.nats()?
-            .publish(access_updates(host.subject_prefix(), node), payload.into())
-            .await
-            .map_err(|_| unavailable())
-    };
-    if let Err(error) = sent.await {
-        tracing::warn!(node, code = error.code, "model access update not sent");
-    }
-}
-
-/// Asks every node to fetch its complete state again.
-pub(crate) async fn announce(host: &dyn Host) -> HostResult<()> {
-    host.nats()?
-        .publish(access_changed(host.subject_prefix()), Bytes::new())
-        .await
-        .map_err(|_| unavailable())
-}
-
-/// The one responder of this Hub for its nodes' state and credential requests.
-#[derive(Debug, Default)]
-pub(crate) struct Responder(tokio::sync::OnceCell<()>);
-
-impl Responder {
-    /// Serves the nodes from now on, whatever the extension's switch says: annotations use the same credentials.
-    pub(crate) async fn start(&self, host: &Inject<dyn Host>) -> HostResult<()> {
-        self.0
-            .get_or_try_init(|| async {
-                let nats = host.nats()?;
-                serve(host.clone(), &nats).await
-            })
-            .await
-            .copied()
-    }
-}
-
-async fn serve(host: Inject<dyn Host>, nats: &Client) -> HostResult<()> {
-    use laravel::context::Context;
-    use laravel_core::context::Internals as _;
-
-    let prefix = host.subject_prefix();
-    let mut states = NodeRequests::subscribe(nats, access_subject(prefix, "*"))
+/// Answers the nodes from now on, whatever the extension's switch says: annotations use the same credentials.
+pub(crate) async fn answer_nodes(host: &Inject<dyn Host>) -> HostResult<()> {
+    let state = laravel::resolve::<AppState>()
         .await
         .map_err(|_| unavailable())?;
-    let mut credentials = NodeRequests::subscribe(nats, credential_subject(prefix, "*"))
-        .await
-        .map_err(|_| unavailable())?;
-    // SUB is queued before the announcement on the same client. Waiting for a flush here would block the extension
-    // switch indefinitely while the broker is offline.
-    let shutting_down = Context::current().ok_or_else(unavailable)?.shutdown();
-    laravel::task::background(async move {
-        let host = &*host;
-        tokio::select! {
-            biased;
-            () = shutting_down => (),
-            () = states.serve(64, |request| answer_state(host, request)) =>
-                orbit_hub_core::ready::fail("AI Router node state subscription", "the subscription ended"),
-            () = credentials.serve(64, |request| answer_credential(host, request)) =>
-                orbit_hub_core::ready::fail("AI Router credential subscription", "the subscription ended"),
+    let states = host.clone();
+    state.asks.on(ask::MODEL_ACCESS, move |node, _| {
+        let host = states.clone();
+        async move { answer_state(host, node).await.map_err(failure) }
+    });
+    let credentials = host.clone();
+    state.asks.on(ask::MODEL_CREDENTIAL, move |node, payload| {
+        let host = credentials.clone();
+        async move {
+            let request: CredentialRequest = asks::read(&payload)?;
+            Ok::<_, Failure>(answer_credential(&*host, &node, request).await)
         }
-        Ok(())
-    })
-    .map_err(|_| unavailable())
-}
-
-async fn answer_state(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
-    let NodeRequest { node, reply, .. } = request;
-    let pending = {
-        let mut revision = SEQUENCE.1.lock().await;
-        let state = state(host, &node, advance(&mut revision)).await?;
-        reply.json(&state).await.map_err(|_| unavailable())?;
-        state.router_pending
-    };
-    // The router can take seconds to answer, or be away. The node has everything else by now, and asks again.
-    if pending {
-        let accepted = router_keys::ensure(host, &node).await?;
-        deliver(host, accepted).await?;
-        push_router(host, &node).await?;
-    }
+    });
     Ok(())
 }
 
-/// The complete state of `node`, as recorded now. Called inside the sequence.
-async fn state(host: &dyn Host, node: &str, version: Version) -> HostResult<Snapshot> {
+async fn answer_state(host: Inject<dyn Host>, node: String) -> HostResult<Snapshot> {
+    let state = current_state(&*host, &node).await?;
+    if state.router_pending {
+        // The router can take seconds to answer, or be away. The node has everything else by now, and is told again once it
+        // has its key.
+        laravel::task::spawn(async move {
+            let accepted = async {
+                let accepted = router_keys::ensure(&*host, &node).await?;
+                tell(&*host, accepted).await;
+                Ok::<_, Refusal>(())
+            };
+            if let Err(error) = accepted.await {
+                tracing::warn!(%node, code = error.code, "the node's AI router key is not ready");
+            }
+        });
+    }
+    Ok(state)
+}
+
+/// The complete state of `node`, as recorded now.
+pub(crate) async fn current_state(host: &dyn Host, node: &str) -> HostResult<Snapshot> {
+    let mut revision = SEQUENCE.1.lock().await;
+    *revision += 1;
+    let version = Version {
+        hub: SEQUENCE.0,
+        revision: *revision,
+    };
     let facts = host.node(node).await?;
     let mut state = Snapshot {
         version,
@@ -148,98 +109,52 @@ async fn state(host: &dyn Host, node: &str, version: Version) -> HostResult<Snap
     };
     InstanceCredentials::on_node(&facts, &mut state).await?;
     if state.models && runs_instances(&facts) {
-        state.router = match router_keys::registered(host, node).await? {
-            Some(router) => seal(node, router).await?,
-            None => None,
-        };
+        state.router = router_keys::registered(host, node)
+            .await?
+            .map(|router| Router {
+                url: router.url,
+                key: RouterKey::new(router.key.expose().to_owned()),
+            });
         state.router_pending = state.router.is_none();
     }
     Ok(state)
 }
 
-/// [`state`], as a node that asks now receives it.
-#[cfg(feature = "test-fixtures")]
-pub(crate) async fn current_state(host: &dyn Host, node: &str) -> HostResult<Snapshot> {
-    let mut revision = SEQUENCE.1.lock().await;
-    state(host, node, advance(&mut revision)).await
-}
-
-/// Sends `node` its router and key as recorded now. It reads them and the switch inside the sequence, so a router the Hub
-/// gives up meanwhile never arrives after its successor, and none arrives after the snapshot of a disabled extension.
-/// False when there is nothing to send.
-async fn push_router(host: &dyn Host, node: &str) -> HostResult<bool> {
-    let mut revision = SEQUENCE.1.lock().await;
-    if !host.extension_enabled(crate::SLUG).await? {
-        return Ok(false);
-    }
-    let router = match router_keys::registered(host, node).await? {
-        Some(router) => seal(node, router).await?,
-        None => None,
-    };
-    let Some(router) = router else {
-        return Ok(false);
-    };
-    send(host, node, &mut revision, Change::Router { router }).await;
-    Ok(true)
-}
-
-/// Sends each node the key the router accepts from now on. The node may have stopped asking for it.
-async fn deliver(host: &dyn Host, accepted: Vec<String>) -> HostResult<()> {
+/// Tells each node that the router accepts its key from now on.
+async fn tell(host: &dyn Host, accepted: Vec<String>) {
     for node in accepted {
-        push_router(host, &node).await?;
+        changed(host, &node).await;
     }
-    Ok(())
 }
 
-/// Brings the router's node keys up to date ([`router_keys::reconcile`]) and sends each new one to its node.
+/// Brings the router's node keys up to date ([`router_keys::reconcile`]) and tells each node that got a new one.
 pub(crate) async fn reconcile_routers(host: &dyn Host) -> HostResult<()> {
     let accepted = router_keys::reconcile(host).await?;
-    deliver(host, accepted).await
-}
-
-/// Seals the key to the node, as every secret the Hub sends to a node. None before the node reported its seal key.
-async fn seal(node: &str, router: router_keys::NodeRouter) -> HostResult<Option<SealedRouter>> {
-    let recipient = orbit_hub_core::db::node_seal_key(node)
-        .await
-        .map_err(|_| unavailable())?
-        .flatten();
-    let Some(recipient) = recipient else {
-        return Ok(None);
-    };
-    let sealed_key = orbit_proto::seal::seal(&recipient, router.key.expose().as_bytes())
-        .map_err(|_| unavailable())?;
-    Ok(Some(SealedRouter {
-        url: router.url,
-        sealed_key,
-    }))
-}
-
-async fn answer_credential(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
-    let decision = credential_decision(host, &request.node, &request.payload).await;
-    let provisioned = matches!(decision, CredentialDecision::Issued { .. });
-    request
-        .reply
-        .json(&decision)
-        .await
-        .map_err(|_| unavailable())?;
-    // The first clone of a Mac makes it a node that runs Instances, after its last snapshot. Without a key to send, a new
-    // snapshot tells the node that one is on its way, and the node asks until it has it.
-    if provisioned && serves_models(host).await? && !push_router(host, &request.node).await? {
-        push(host, &request.node, Change::Resync).await;
-    }
+    tell(host, accepted).await;
     Ok(())
 }
 
-/// Answers the credential request on an authenticated node's subject.
+async fn answer_credential(
+    host: &dyn Host,
+    node: &str,
+    request: CredentialRequest,
+) -> CredentialDecision {
+    let decision = credential_decision(host, node, request).await;
+    // The first clone of a Mac makes it a node that runs Instances, after its last answer: it has a router key to ask for.
+    if matches!(decision, CredentialDecision::Issued { .. }) {
+        changed(host, node).await;
+    }
+    decision
+}
+
+/// Answers `node`'s request for the credential of one of its Instances.
 pub(super) async fn credential_decision(
     host: &dyn Host,
     node: &str,
-    payload: &[u8],
+    request: CredentialRequest,
 ) -> CredentialDecision {
     let result = async {
-        let request = serde_json::from_slice::<CredentialRequest>(payload)
-            .ok()
-            .filter(|request| request.instance_id > 0);
+        let request = Some(request).filter(|request| request.instance_id > 0);
         let facts = host.node(node).await?.filter(runs_instances);
         let (Some(request), Some(facts)) = (request, facts) else {
             return Ok(CredentialDecision::InstanceDenied);

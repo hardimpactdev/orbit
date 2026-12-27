@@ -964,7 +964,7 @@ mod tests {
             json!({"instance_id": id, "slug": "shop-dev", "prefix": "DB"})
         );
         assert!(!res.to_string().contains("pw-secret"));
-        // NATS is down here, so the node never answers: until it wrote `.env`, nothing is recorded.
+        // There is no bus here, so the node never answers: until it wrote `.env`, nothing is recorded.
         {
             assert!(ddb::targets(id).await.unwrap().is_empty());
             assert!(
@@ -992,9 +992,7 @@ mod tests {
     fn attaching_agent() -> Application {
         crate::app::testing_with(|s| {
             let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -1277,9 +1275,7 @@ mod tests {
                 }
                 Ok(json!({"environment": {"status": "changed"}, "access": {"changed": false}}))
             });
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

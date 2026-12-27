@@ -148,15 +148,9 @@ async fn assert_redacted() {
     }
 }
 
-async fn events(s: &AppState) -> Vec<(String, Value)> {
-    let mut events = Vec::new();
-    crate::realtime::drain(s, |subject, bytes| {
-        if subject.ends_with(".conn.profile.updated") {
-            events.push((subject, serde_json::from_slice(&bytes).unwrap()));
-        }
-        std::future::ready(true)
-    })
-    .await;
+fn events(s: &AppState) -> Vec<Value> {
+    let mut events = crate::realtime::drain(s);
+    events.retain(|event| event["type"] == "conn.profile.updated");
     events
 }
 
@@ -177,7 +171,7 @@ async fn wrap_patch(state: Inject<AppState>, request: Request, next: Next) -> Re
     let result = db::transaction(async |_| {
         response = Some(next.run(request).await);
         assert!(
-            events(&state).await.is_empty(),
+            events(&state).is_empty(),
             "the outer transaction is still open"
         );
         if action == "rollback" {
@@ -206,15 +200,10 @@ async fn conn_settings_patch_is_atomic_redacted_and_queues_only_after_commit(app
     assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
     assert_eq!(response.json()["data"]["version"], 2);
 
-    let committed = events(&s).await;
+    let committed = events(&s);
     assert_eq!(committed.len(), 1);
-    assert_eq!(
-        committed[0].0,
-        format!("orbit.profiles.{id}.conn.profile.updated")
-    );
-    assert_eq!(committed[0].1["id"], id);
-    assert_eq!(committed[0].1["type"], "conn.profile.updated");
-    assert_eq!(committed[0].1["data"], json!({"profile_id":id,"version":2}));
+    assert_eq!(committed[0]["id"], id);
+    assert_eq!(committed[0]["data"], json!({"profile_id":id,"version":2}));
 
     let mixed = json!({"sections":{
         "appearance":{"version":0,"value":{"schema":1,"mode":"dark","contrast":100}},
@@ -229,7 +218,7 @@ async fn conn_settings_patch_is_atomic_redacted_and_queues_only_after_commit(app
             "current_version":2, "sections":{"appearance":0,"devices.desktop":1}
         })
     );
-    assert!(events(&s).await.is_empty());
+    assert!(events(&s).is_empty());
 
     let independent = json!({"sections":{"appearance":{"version":0,"value":{"schema":1,"mode":"dark","contrast":100}}}});
     let response = app
@@ -239,7 +228,7 @@ async fn conn_settings_patch_is_atomic_redacted_and_queues_only_after_commit(app
         .await;
     assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
     assert_eq!(response.json()["data"]["version"], 3);
-    assert!(events(&s).await.is_empty());
+    assert!(events(&s).is_empty());
     let (_, shown) = call(&s, Method::GET, PATCH, None).await;
     assert_eq!(shown["data"]["version"], 2);
     assert!(shown["data"]["settings"].get("appearance").is_none());

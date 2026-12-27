@@ -2,7 +2,7 @@
 //!
 //! # Identity
 //!
-//! A container holds a random AI Router credential the Hub issued for its Instance and records; the node's NATS seed
+//! A container holds a random AI Router credential the Hub issued for its Instance and records; the node's own key
 //! never admits a request. The agent keeps the digests of its own Instances' active credentials in memory
 //! ([`orbit_ai_forwarder::Access`]) and the forwarder asks it on every request, so requests keep working while the Hub is
 //! away. The Hub sends every change at once, and a destroy on this node ends a credential without the Hub. A credential
@@ -21,8 +21,9 @@ use std::{
     sync::Arc,
 };
 
-use orbit_ai_forwarder::{BridgeState, Forwarder, PeerIdentity, follow, node_proof};
-use orbit_proto::seal::SealKey;
+use orbit_agent::bus::Bus;
+use orbit_ai_forwarder::{BridgeState, Forwarder, PeerIdentity};
+use orbit_proto::node_key::forwarder_proof;
 use orbit_proxy::identity::{self, Identity};
 use tokio::{net::UnixListener, sync::watch};
 
@@ -39,12 +40,8 @@ fn socket_path(directory: &Path) -> PathBuf {
 /// Grant an installed proxy access to its local checks and a signed proof only.
 pub(crate) fn prepare(directory: &Path, gid: u32) -> anyhow::Result<()> {
     let config = Config::from_env()?;
-    let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
-    let proof = node_proof(
-        &nkeys::KeyPair::from_seed(&seed)?,
-        &config.subject_prefix,
-        &config.node,
-    )?;
+    let key = credentials::node_key(&config.node_key)?;
+    let proof = forwarder_proof(&key, &config.subject_prefix, &config.node);
     orbit_atomic_file::Publish::new(0o640)
         .owner(0, gid)
         .write_if_changed(&directory.join("node.proof"), proof.as_bytes())?;
@@ -67,7 +64,7 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
             let origin = if state.origin.is_none() {
                 let bytes = tokio::fs::read(policy).await.ok();
                 bytes
-                    .and_then(|b| orbit_proto::egress::Snapshot::decode(&b).ok())
+                    .and_then(|b| serde_json::from_slice::<orbit_proto::egress::Snapshot>(&b).ok())
                     .and_then(|s| s.origin)
             } else {
                 state.origin
@@ -84,12 +81,7 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
     .with_devices())
 }
 
-pub(crate) async fn run(
-    client: async_nats::Client,
-    ctx: Arc<crate::executor::Context>,
-    connected: orbit_ai_forwarder::Connection,
-    seal: Arc<SealKey>,
-) -> anyhow::Result<()> {
+pub(crate) async fn run(bus: Bus, ctx: Arc<crate::executor::Context>) -> anyhow::Result<()> {
     let user = roles::egress::user(&ctx.roles);
     let path = socket_path(&roles::egress::owners::directory(&user));
     // Bind privately, then atomically replace the socket left by a previous
@@ -108,11 +100,10 @@ pub(crate) async fn run(
         access: Arc::clone(&ctx.model_access),
         active: move || std::future::ready(roles::ai_forwarder::enabled(&settings)),
     };
-    let open = |sealed: &str| crate::credentials::open_text(&seal, sealed);
     tokio::select! {
         result = checks.serve(listener) => result,
         result = apply_activation(&ctx) => result,
-        result = follow(&client, &ctx.subject_prefix, &ctx.node, connected, &ctx.model_access, &open) => result,
+        () = crate::model_access::follow(&bus, &ctx.model_access) => anyhow::bail!("the model access follower ended"),
     }
 }
 

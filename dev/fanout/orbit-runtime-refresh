@@ -1,9 +1,12 @@
 #!/bin/bash
 # orbit-runtime-refresh: publish the release build in /srv/workspace/target/release to the base's folders and switch them.
 # Runs as root in a base or clone (fanout-common.sh installs it as /usr/local/sbin/orbit-runtime-refresh). Build first:
-#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-hub -p orbit-agent'
+#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-hub -p orbit-bus -p orbit-agent'
 #
-#   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/nats-server}, current       mounted at /opt/orbit-runtime in gateway
+#   orbit-runtime-refresh       publish both folders, then the inner message bus and Hub on them
+#   orbit-runtime-refresh bus   only the inner message bus's config, and the services that do not run as they should
+#
+#   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/orbit-bus}, current         mounted at /opt/orbit-runtime in gateway
 #   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
 #
 # Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Hub's node:add copies the agent from
@@ -11,28 +14,86 @@
 set -euo pipefail
 RT=/srv/orbit-runtime
 AG=/srv/orbit-agent
-NATS_VERSION=2.15.2
 SRC=/srv/workspace/target/release
 GW_ENV=/etc/orbit/hub.env
-GW_UNIT=/etc/systemd/system/orbit-hub.service
-NATS_CONF=/etc/nats/nats.conf
-NATS_AUTH=/etc/nats/nats-auth.conf
-install -d -m 755 "$RT" "$RT/cache" "$AG"
-NATS="$RT/cache/nats-server-v$NATS_VERSION"
-if [ ! -x "$NATS" ]; then
-  tmp=$(mktemp -d); cd "$tmp"
-  base=https://github.com/nats-io/nats-server/releases/download/v$NATS_VERSION
-  curl -fsSLO "$base/nats-server-v$NATS_VERSION-linux-amd64.tar.gz"
-  curl -fsSLO "$base/SHA256SUMS"
-  grep " nats-server-v$NATS_VERSION-linux-amd64.tar.gz\$" SHA256SUMS | sha256sum -c -
-  tar xzf nats-server-v$NATS_VERSION-linux-amd64.tar.gz
-  install -m 755 nats-server-v$NATS_VERSION-linux-amd64/nats-server "$NATS"
-  cd /; rm -rf "$tmp"
-fi
-# A fleet seeded before the Hub was named orbit-hub has no such unit. Refuse it before `current` moves, so its Hub
-# keeps running.
-incus exec gateway -- test -f "$GW_UNIT" </dev/null \
-  || { echo "orbit-runtime-refresh: the inner gateway has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
+UNITS=/etc/systemd/system
+BUS_CONFIG=/etc/orbit/bus.json
+
+# services <bus changed> <hub changed>: writes the bus's config when there is none, or when the Fleet Root CA or the
+# address in it is no longer the Hub's, then restarts the services that run from the runtime folder: the bus first,
+# because the Hub connects to it. The config holds the bus's private key, so it never reaches a log. The app nodes run
+# their own agent folder.
+services() {
+  incus exec gateway -- sh -eu -c '
+  bus_changed=$1
+  hub_changed=$2
+  env=$3
+  config=$4
+  hub=/opt/orbit-runtime/current/bin/orbit-hub
+  [ -r "$env" ] || { echo "orbit-runtime-refresh: missing $env" >&2; exit 1; }
+  umask 077
+  next=$(mktemp "$(dirname "$config")/.bus.json.XXXXXX")
+  trap '\''rm -f "$next"'\'' EXIT
+  (set -a; . "$env"; set +a; "$hub" bus-config > "$next") \
+    || { echo "orbit-runtime-refresh: $hub bus-config failed" >&2; exit 1; }
+  # It ran as root and may have made the database; the Hub runs as its own user.
+  for f in /var/lib/orbit/hub.db /var/lib/orbit/hub.db-wal /var/lib/orbit/hub.db-shm; do
+    [ ! -e "$f" ] || chown orbit-hub:orbit-hub "$f"
+  done
+  # Exits 0 when the config in place is under the same root and for the same address, 1 when it is not, 3 when the new
+  # one is unusable.
+  rc=0
+  python3 -c "
+import json, sys
+def read(path):
+    with open(path) as file:
+        value = json.load(file)
+    return [value[key] for key in (\"root\", \"listen\")]
+try:
+    new = read(sys.argv[1])
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(3)
+try:
+    old = read(sys.argv[2])
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(old != new)
+" "$next" "$config" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) mv -f "$next" "$config"; bus_changed=1; echo "orbit-runtime-refresh: new message bus config in $config" ;;
+    *) echo "orbit-runtime-refresh: $hub bus-config printed no usable config" >&2; exit 1 ;;
+  esac
+
+  set -- "$bus_changed" "$hub_changed"
+  for u in orbit-bus orbit-hub; do
+    changed=$1; shift
+    systemctl is-enabled -q "$u" 2>/dev/null || continue
+    if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
+      # A previous publish may have flipped current but stopped before restarting the unit.
+      pid=$(systemctl show --value -p MainPID "$u")
+      if cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u"; then
+        continue
+      fi
+    fi
+    systemctl restart "$u"
+  done
+' sh "$1" "$2" "$GW_ENV" "$BUS_CONFIG" </dev/null
+}
+
+case "$*" in
+  '') ;;
+  bus) services 0 0; exit 0 ;;
+  *) echo "usage: orbit-runtime-refresh [bus]" >&2; exit 2 ;;
+esac
+
+install -d -m 755 "$RT" "$AG"
+# A fleet seeded before orbit-hub ran beside orbit-bus lacks one of these units. Refuse it before `current`
+# moves, so its Hub keeps running.
+for unit in orbit-hub orbit-bus; do
+  incus exec gateway -- test -f "$UNITS/$unit.service" </dev/null \
+    || { echo "orbit-runtime-refresh: the inner gateway has no $unit.service; make this fleet again from a base seeded with $unit" >&2; exit 1; }
+done
 commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
 
 # publish <folder> <stage>: moves the stage to <folder>/<id> (or drops it when that version exists), flips current, and
@@ -53,17 +114,15 @@ publish() {
 
 stage=$(mktemp -d "$RT/.stage-XXXXXX")
 install -d -m 755 "$stage/bin"
-install -m 755 "$SRC/orbit-hub" "$stage/bin/"
-install -m 755 "$NATS" "$stage/bin/nats-server"
-printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$stage/VERSION"
-old_nats=$(sha256sum "$RT/current/bin/nats-server" 2>/dev/null | cut -d' ' -f1 || true)
-old_gw=$(sha256sum "$RT/current/bin/orbit-hub" 2>/dev/null | cut -d' ' -f1 || true)
+install -m 755 "$SRC/orbit-hub" "$SRC/orbit-bus" "$stage/bin/"
+printf 'commit=%s\nbuilt=%s\n' "$commit" "$(date -u +%FT%TZ)" > "$stage/VERSION"
+# hash <binary>: the current version's, nothing when there is none.
+hash() { sha256sum "$RT/current/bin/$1" 2>/dev/null | cut -d' ' -f1 || true; }
+old_bus=$(hash orbit-bus) old_hub=$(hash orbit-hub)
 rt=$(publish "$RT" "$stage")
-new_nats=$(sha256sum "$RT/$rt/bin/nats-server" | cut -d' ' -f1)
-new_gw=$(sha256sum "$RT/$rt/bin/orbit-hub" | cut -d' ' -f1)
-nats_changed=0; gw_changed=0
-[[ $old_nats == "$new_nats" ]] || nats_changed=1
-[[ $old_gw == "$new_gw" ]] || gw_changed=1
+bus_changed=0 hub_changed=0
+[[ $old_bus == "$(hash orbit-bus)" ]] || bus_changed=1
+[[ $old_hub == "$(hash orbit-hub)" ]] || hub_changed=1
 
 stage=$(mktemp -d "$AG/.stage-XXXXXX")
 install -d -m 755 "$stage/bin"
@@ -77,107 +136,4 @@ incus config device get gateway runtime source >/dev/null 2>&1 \
   || incus config device add gateway runtime disk source="$RT" path=/opt/orbit-runtime readonly=true shift=false </dev/null
 incus config device get gateway agent source >/dev/null 2>&1 \
   || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
-# Re-render the inner broker auth config with the new current orbit-hub (before restarting services),
-# then restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.
-incus exec gateway -- sh -eu -c '
-  nats_changed=$1
-  gw_changed=$2
-  gw_env=$3
-  nats_conf=$4
-  nats_auth=$5
-  gw_bin=/opt/orbit-runtime/current/bin/orbit-hub
-  nats_bin=/opt/orbit-runtime/current/bin/nats-server
-  sq="'\''"
-  include_re="^[[:space:]]*include[[:space:]]+[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?[[:space:]]*;?[[:space:]]*\$"
-
-  if LC_ALL=C grep -aqF nats-config "$gw_bin" \
-     && [ -f "$nats_conf" ] \
-     && grep -qE "$include_re" "$nats_conf"; then
-    [ -r "$gw_env" ] || { echo "orbit-runtime-refresh: missing $gw_env" >&2; exit 1; }
-    work=$(mktemp -d)
-    staged=
-    trap '\''rm -rf "$work" ${staged:+"$staged"}'\'' EXIT
-
-    if ! ws_pem=$(set -a; . "$gw_env"; printf "%s" "${ORBIT_NATS_WS_PEM:-}"); then
-      echo "orbit-runtime-refresh: failed to source $gw_env" >&2
-      exit 1
-    fi
-    pem_before=
-    if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
-      pem_before=$(sha256sum "$ws_pem" | cut -d" " -f1)
-    fi
-
-    if ! (set -a; . "$gw_env"; set +a; umask 077; "$gw_bin" nats-config > "$work/nats-auth.conf"); then
-      echo "orbit-runtime-refresh: failed to render NATS broker config with $gw_bin nats-config" >&2
-      exit 1
-    fi
-    for f in /var/lib/orbit/hub.db /var/lib/orbit/hub.db-wal /var/lib/orbit/hub.db-shm; do
-      [ ! -e "$f" ] || chown orbit-hub:orbit-hub "$f"
-    done
-    pem_changed=0
-    if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
-      chown root:nats "$ws_pem"
-      chmod 0640 "$ws_pem"
-      pem_after=$(sha256sum "$ws_pem" | cut -d" " -f1)
-      [ "$pem_before" = "$pem_after" ] || pem_changed=1
-    fi
-    if [ ! -s "$work/nats-auth.conf" ]; then
-      echo "orbit-runtime-refresh: $gw_bin nats-config produced an empty config" >&2
-      exit 1
-    fi
-
-    auth_changed=0
-    if [ ! -f "$nats_auth" ] || ! cmp -s "$nats_auth" "$work/nats-auth.conf"; then
-      auth_changed=1
-    fi
-
-    if [ "$auth_changed" = 1 ] || [ "$pem_changed" = 1 ]; then
-      nats_dir=$(dirname "$nats_conf")
-      conf_base=$(basename "$nats_conf")
-      auth_base=$(basename "$nats_auth")
-      for sibling in "$nats_dir"/*; do
-        [ -e "$sibling" ] || continue
-        base=$(basename "$sibling")
-        [ "$base" = "$conf_base" ] || [ "$base" = "$auth_base" ] || ln -s "$sibling" "$work/$base"
-      done
-      sed -E "s|^([[:space:]]*include[[:space:]]+)[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?([[:space:]]*;?[[:space:]]*)\$|\\1\"nats-auth.conf\"\\3|" \
-        "$nats_conf" > "$work/nats.conf"
-      if ! err=$("$nats_bin" -t -c "$work/nats.conf" 2>&1); then
-        printf "%s\n" "$err" >&2
-        echo "orbit-runtime-refresh: candidate NATS broker config failed validation ($nats_bin -t -c)" >&2
-        exit 1
-      fi
-      if [ "$auth_changed" = 1 ]; then
-        auth_dir=$(dirname "$nats_auth")
-        staged=$(mktemp "$auth_dir/.nats-auth.conf.XXXXXX")
-        cat "$work/nats-auth.conf" > "$staged"
-        if [ -f "$nats_auth" ]; then
-          owner=$(stat -c "%u:%g" "$nats_auth")
-          mode=$(stat -c "%a" "$nats_auth")
-        else
-          owner=root:nats
-          mode=0640
-        fi
-        chown "$owner" "$staged"
-        chmod "$mode" "$staged"
-        mv -f "$staged" "$nats_auth"
-        staged=
-      fi
-      nats_changed=1
-    fi
-  fi
-
-  set -- "$nats_changed" "$gw_changed"
-  for u in nats-server orbit-hub; do
-    changed=$1; shift
-    systemctl is-enabled -q "$u" 2>/dev/null || continue
-    if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
-      # A previous publish may have flipped current but stopped before restarting the unit.
-      pid=$(systemctl show --value -p MainPID "$u")
-      if cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u"; then
-        continue
-      fi
-    fi
-    systemctl restart "$u"
-  done
-' sh "$nats_changed" "$gw_changed" "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" </dev/null
+services "$bus_changed" "$hub_changed"

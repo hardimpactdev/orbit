@@ -688,11 +688,13 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn extension_transactions_trip_the_host_outside_transaction_guards(app: Application) {
         let host = app.resolve::<dyn Host>().await;
-        assert!(host.nats().is_ok());
+        let op = uuid::Uuid::new_v4();
+        let wait = || host.wait_operation(op, Duration::ZERO);
+        assert_ne!(wait().await.unwrap_err().code, "extension.transaction_open");
 
         let refusal = orbit_extension::transaction(db_error, async {
             assert!(crate::locks::in_transaction());
-            host.nats().map(drop)
+            wait().await.map(drop)
         })
         .await
         .unwrap_err();
@@ -705,10 +707,10 @@ mod tests {
         )]
         let untracked = laravel::db::default_connection()
             .unwrap()
-            .transaction(async |_| Ok(host.nats().is_ok()))
+            .transaction(async |_| Ok(wait().await.unwrap_err().code))
             .await
             .unwrap();
-        assert!(untracked);
+        assert_ne!(untracked, "extension.transaction_open");
     }
 
     #[laravel::test(app = crate::app::testing)]

@@ -23,9 +23,7 @@ fn agent() -> Application {
             })),
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -519,9 +517,7 @@ fn cluster_lan_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -765,9 +761,7 @@ fn macos_lan_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 

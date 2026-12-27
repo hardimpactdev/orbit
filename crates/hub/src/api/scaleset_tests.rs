@@ -1466,7 +1466,7 @@ fn build_app_with_receipt(
         let h = Arc::clone(&handler);
         let agent =
             bus::fake::Agent::new_with_receipt(move |node, kind, params| h(node, kind, params));
-        s.bus = Arc::new(bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(bus::Bus::new().with_agent(agent));
     })
     .create()
 }
@@ -1692,17 +1692,13 @@ async fn integrated_single_job_proof_succeeds_end_to_end_with_v050_protocol_seal
             assert!(st.all_created_scale_sets_deleted());
         }
 
-        // Verify sealed wire order: plaintext JIT config never travelled unsealed on NATS.
+        // The order carries the JIT config, and what prints the order shows none of it.
         let agent = s.bus.agent().unwrap();
         let wire_orders = agent.wire_orders();
         assert_eq!(wire_orders.len(), 1);
         assert_eq!(wire_orders[0].node, TEST_NODE);
         assert_eq!(wire_orders[0].order.kind, action::CI_SCALESET_RUN);
-        assert!(!wire_orders[0].order.sealed.is_empty());
-        assert_no_canaries(
-            "wire order JSON",
-            &serde_json::to_string(&wire_orders[0].order).unwrap(),
-        );
+        assert_no_canaries("printed order", &format!("{:?}", wire_orders[0].order));
 
         // Verify Incus ACL, profile, unprivileged container bounds, four identity markers,
         // private stdin handoff, and verified post-run deletion.
@@ -3693,10 +3689,7 @@ async fn private_repo_proof_succeeds_end_to_end_with_independent_scoped_tokens_l
         let wire_orders = agent.wire_orders();
         assert_eq!(wire_orders.len(), 1);
         assert_eq!(wire_orders[0].node, PRIVATE_PROOF_NODE);
-        assert_no_canaries(
-            "wire order JSON",
-            &serde_json::to_string(&wire_orders[0].order).unwrap(),
-        );
+        assert_no_canaries("printed order", &format!("{:?}", wire_orders[0].order));
         assert_operations_hold_none_of(&all_canaries()).await;
         assert_scaleset_table_holds_no_canaries().await;
         let captured = {
@@ -4497,10 +4490,7 @@ async fn private_repo_direct_job_assigned_zero_uuid_lifecycle_succeeds_without_a
         let wire_orders = agent.wire_orders();
         assert_eq!(wire_orders.len(), 1);
         assert_eq!(wire_orders[0].node, PRIVATE_PROOF_NODE);
-        assert_no_canaries(
-            "wire order JSON",
-            &serde_json::to_string(&wire_orders[0].order).unwrap(),
-        );
+        assert_no_canaries("printed order", &format!("{:?}", wire_orders[0].order));
         assert_operations_hold_none_of(&all_canaries()).await;
         assert_scaleset_table_holds_no_canaries().await;
         let captured = {

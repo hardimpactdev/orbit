@@ -83,7 +83,65 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
 }
 
 const AI_ROUTER_PATH: &str = "/api/v1/ai-router";
-const AI_ROUTER_BUCKET: &str = "orbit_ai_router_snapshot";
+
+/// Waits for each change of a document the AI Router's collector stores.
+struct Documents {
+    name: &'static str,
+    version: i64,
+}
+
+impl Documents {
+    const fn of(name: &'static str) -> Self {
+        Self { name, version: 0 }
+    }
+
+    /// The document as it is stored now, and its version.
+    async fn stored(&self) -> Option<(i64, Value)> {
+        let row =
+            crate::db::sql("SELECT version, payload FROM ai_router_documents WHERE name = ?1")
+                .unwrap()
+                .bind(self.name)
+                .select_one()
+                .await
+                .unwrap()?;
+        let payload: String = row.try_get(1).unwrap();
+        let payload = serde_json::from_str(&payload).unwrap();
+        Some((row.try_get(0).unwrap(), payload))
+    }
+
+    /// The next one that is stored after the last one this answered.
+    async fn next(&mut self) -> Value {
+        let next = async {
+            loop {
+                if let Some((version, payload)) = self.stored().await
+                    && version > self.version
+                {
+                    self.version = version;
+                    return payload;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), next)
+            .await
+            .expect("the collector stores the next document")
+    }
+
+    /// Replaces the document behind the collector's back.
+    async fn put(&mut self, payload: &str) {
+        crate::db::sql(
+            "UPDATE ai_router_documents SET payload = ?2,
+                 version = (SELECT MAX(version) + 1 FROM ai_router_documents) WHERE name = ?1",
+        )
+        .unwrap()
+        .bind(self.name)
+        .bind(payload)
+        .update()
+        .await
+        .unwrap();
+        self.version = self.stored().await.unwrap().0;
+    }
+}
 const COLLECTOR_PATH: &str = "/api/v1/usage";
 
 #[laravel::test(app = crate::app::testing_mcp)]
@@ -778,12 +836,8 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
 }
 
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
-    };
+async fn ai_router_http_and_mcp_share_the_snapshot_and_refresh_after_account_switches() {
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use axum::{
         Json, Router,
@@ -791,10 +845,7 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
         http::HeaderMap,
         routing::{get, patch, post},
     };
-    use futures::StreamExt as _;
-    use tokio::time::timeout;
 
-    const LIMIT: Duration = Duration::from_secs(5);
     const TOKEN: &str = "fixture-account-token";
     const KEY: &str = "fixture-management-key";
     const CLIENT: &str = "fixture-client-key";
@@ -858,13 +909,10 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
         }))
         .with_state(std::sync::Arc::clone(&mock));
 
-    let server = crate::nats_auth::tests::Live::boot().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let nats = server.hub.clone();
-    let js = async_nats::jetstream::new(nats.clone());
-    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    let app = crate::app::testing_mcp();
     app.scope(async || {
         let s = state(&app).await;
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
@@ -878,25 +926,12 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        let mut updates = bucket.watch_with_history("snapshot").await.unwrap();
-        let mut next = async || {
-            let entry = timeout(LIMIT, updates.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            serde_json::from_slice::<Value>(&entry.value).unwrap()
-        };
-        let mut seed = next().await;
+        let mut snapshots = Documents::of("snapshot");
+        let mut seed = snapshots.next().await;
         seed["models"][0]["id"] = json!("gpt-seeded");
         seed["accounts"][0]["access_token"] = json!(TOKEN);
         seed["providers"][0]["accounts"][0]["access_token"] = json!(TOKEN);
-        bucket
-            .put("snapshot", serde_json::to_vec(&seed).unwrap().into())
-            .await
-            .unwrap();
-        assert_eq!(next().await, seed);
+        snapshots.put(&seed.to_string()).await;
 
         for (path, name, arguments, expected) in [
             (
@@ -977,7 +1012,7 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
             assert_eq!(body["data"]["id"], "codex-1");
             assert_eq!(body["data"]["disabled"], disabled);
             redacted(&body);
-            let published = next().await;
+            let published = snapshots.next().await;
             assert!(!published.to_string().contains(TOKEN));
             assert_eq!(published["accounts"][0]["disabled"], disabled);
             assert_eq!(
@@ -1032,14 +1067,10 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
 }
 
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
+async fn ai_router_setup_keeps_the_snapshot_and_destroy_forgets_it() {
     use crate::db::{self, Encrypted};
 
-    let server = crate::nats_auth::tests::Live::boot().await;
-    let js = async_nats::jetstream::new(server.hub.clone());
-    let nats = server.hub.clone();
-    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    let app = crate::app::testing_mcp();
     app.scope(async || {
         let s = state(&app).await;
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
@@ -1063,8 +1094,19 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
                 "collected_at": null
             })
         );
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        bucket.put("snapshot", "fixture".into()).await.unwrap();
+        let fixture = json!({
+            "collected_at": "2026-12-22T00:00:00Z", "accounts": [], "providers": [], "models": [],
+            "offered": {}, "catalog": {"revision": 1, "families": [], "models": []}
+        });
+        crate::db::sql(
+            "INSERT INTO ai_router_documents (name, version, payload) VALUES ('snapshot', 1, ?1)",
+        )
+        .unwrap()
+        .bind(fixture.to_string())
+        .statement()
+        .await
+        .unwrap();
+        let snapshot = Documents::of("snapshot");
 
         let (repeated, is_error) = tool(
             &s,
@@ -1077,10 +1119,7 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
         .await;
         assert!(!is_error, "{repeated}");
         assert_eq!(repeated, body);
-        assert_eq!(
-            bucket.get("snapshot").await.unwrap().unwrap().as_ref(),
-            b"fixture"
-        );
+        assert_eq!(snapshot.stored().await.unwrap().1, fixture);
 
         let row = db::sql(
             "SELECT router_url, management_key, client_key FROM ai_router_setups WHERE id = 1",
@@ -1119,15 +1158,13 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
         assert!(attempts.iter().all(|row| row.properties["input"].is_null()));
 
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
-        assert_eq!(
-            bucket.get("snapshot").await.unwrap().unwrap().as_ref(),
-            b"fixture"
-        );
+        assert_eq!(snapshot.stored().await.unwrap().1, fixture);
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         let (destroyed, is_error) = tool(&s, "ai-router-destroy", json!({})).await;
         assert!(!is_error, "{destroyed}");
         assert_eq!(destroyed["data"]["enabled"], false);
-        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
+        assert!(Documents::of("snapshot").stored().await.is_none());
+        assert!(Documents::of("catalog").stored().await.is_none());
         let remaining: Option<i64> = db::sql("SELECT id FROM ai_router_setups")
             .unwrap()
             .scalar()
@@ -1143,8 +1180,7 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
 }
 
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
+async fn ai_router_collector_publishes_refreshes_and_cancels() {
     use std::{
         sync::{
             Arc,
@@ -1161,7 +1197,7 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
         response::{IntoResponse, Response},
         routing::{get, post},
     };
-    use futures::{StreamExt as _, stream};
+    use futures::stream;
     use tokio::{
         sync::{mpsc, oneshot},
         time::timeout,
@@ -1236,7 +1272,6 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
         )
     }
 
-    let server = crate::nats_auth::tests::Live::boot().await;
     let (blocked, mut requests) = mpsc::unbounded_channel();
     let mock = Mock {
         block: Arc::default(),
@@ -1260,9 +1295,7 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
     });
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let js = async_nats::jetstream::new(server.hub.clone());
-    let nats = server.hub.clone();
-    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    let app = crate::app::testing_mcp();
     app.scope(async || {
         let s = state(&app).await;
         let setup = async || {
@@ -1271,19 +1304,14 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
         };
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         setup().await;
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        let mut updates = bucket.watch_with_history("snapshot").await.unwrap();
+        let mut documents = Documents::of("snapshot");
         let mut snapshot = async || {
-            let entry = timeout(LIMIT, updates.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let raw = std::str::from_utf8(&entry.value).unwrap();
+            let stored = documents.next().await;
+            let raw = stored.to_string();
             for secret in [KEY, CLIENT, TOKEN, "codex-upstream"] {
                 assert!(!raw.contains(secret));
             }
-            serde_json::from_slice::<Value>(&entry.value).unwrap()
+            stored
         };
         let first = snapshot().await;
         assert_eq!(first["accounts"][0]["id"], "codex-1");
@@ -1321,8 +1349,8 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
             timeout(LIMIT, disabled).await.unwrap().is_err(),
             "disable cancels the HTTP response"
         );
-        let retained = bucket.get("snapshot").await.unwrap().unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&retained).unwrap(), second);
+        let retained = Documents::of("snapshot").stored().await.unwrap().1;
+        assert_eq!(retained, second);
 
         // Enabling with persisted setup starts a fresh worker without another setup call.
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
@@ -1335,7 +1363,8 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
             timeout(LIMIT, destroyed).await.unwrap().is_err(),
             "destroy cancels the HTTP response"
         );
-        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
+        assert!(Documents::of("snapshot").stored().await.is_none());
+        assert!(Documents::of("catalog").stored().await.is_none());
     })
     .await;
     upstream.abort();
@@ -1574,15 +1603,9 @@ async fn patch_project(s: &TestState, fields: Value) -> (StatusCode, Value) {
     call(s, Method::PATCH, PROJECT, Some(fields)).await
 }
 
-async fn probe_events(s: &TestState) -> Vec<(String, Value)> {
-    let mut events = Vec::new();
-    crate::realtime::drain(s, |subject, bytes| {
-        if subject.ends_with(".probe.setting_changed") {
-            events.push((subject, serde_json::from_slice(&bytes).unwrap()));
-        }
-        std::future::ready(true)
-    })
-    .await;
+fn probe_events(s: &TestState) -> Vec<Value> {
+    let mut events = crate::realtime::drain(s);
+    events.retain(|event| event["type"] == "probe.setting_changed");
     events
 }
 
@@ -1640,7 +1663,7 @@ async fn probe_live_events_wait_for_commit_and_discard_refused_updates(app: Appl
             )
             .await?;
         assert!(
-            probe_events(&s).await.is_empty(),
+            probe_events(&s).is_empty(),
             "the outbox is empty inside the transaction"
         );
         Ok(())
@@ -1648,11 +1671,9 @@ async fn probe_live_events_wait_for_commit_and_discard_refused_updates(app: Appl
     .await
     .unwrap();
 
-    let mut committed = probe_events(&s).await;
+    let mut committed = probe_events(&s);
     assert_eq!(committed.len(), 1);
-    let (subject, event) = committed.pop().unwrap();
-    assert_eq!(subject, "orbit.events.probe.setting_changed");
-    assert_eq!(event["type"], "probe.setting_changed");
+    let event = committed.pop().unwrap();
     assert_eq!(event["id"], id);
     assert_eq!(event["data"], json!({"value": "saved"}));
     assert!(event["at"].is_string());
@@ -1666,7 +1687,7 @@ async fn probe_live_events_wait_for_commit_and_discard_refused_updates(app: Appl
     assert_eq!(code(&body), "probe.setting_refused");
     assert_eq!(body["error"]["details"], json!({"project_id": id}));
     assert!(
-        probe_events(&s).await.is_empty(),
+        probe_events(&s).is_empty(),
         "a rollback emits no extension event"
     );
     let (_, project) = call(&s, Method::GET, PROJECT, None).await;
@@ -1679,11 +1700,11 @@ async fn probe_live_events_wait_for_commit_and_discard_refused_updates(app: Appl
             .0,
         StatusCode::OK
     );
-    let events = probe_events(&s).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0].0,
-        format!("orbit.profiles.{id}.probe.setting_changed")
+    // An event for one profile does not tell the other apps which one.
+    let notices = crate::realtime::drain_notices(&s);
+    assert!(
+        notices.contains(&json!({"type": "probe.setting_changed", "id": null})),
+        "{notices:?}"
     );
 }
 
@@ -1773,44 +1794,6 @@ async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) 
     let error: Value = serde_json::from_str(&http.text()).unwrap();
     assert_eq!(code(&error), "peer.identity_unknown");
     assert_eq!(mcp.text(), http.text());
-}
-
-#[laravel::test(app = crate::app::testing)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_probe_committed_settings_are_published_to_real_nats(app: Application) {
-    use futures::StreamExt as _;
-
-    let server = crate::nats_auth::tests::Live::start(&[]).await;
-    let s = state(&app).await;
-    let id = create_project(&s).await;
-    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
-
-    let topic = "alt.events.probe.setting_changed";
-    let client = server.realtime().await;
-    let mut subscription = client.subscribe(topic).await.unwrap();
-    client.flush().await.unwrap();
-
-    let mut publisher = (*s).clone();
-    publisher.nats = server.hub.clone();
-    publisher.subject_prefix = "alt".into();
-    let publisher = tokio::spawn(crate::realtime::run(publisher));
-
-    assert_eq!(
-        patch_project(&s, json!({"probe_setting": "published"}))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let received = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(received.subject.as_str(), topic);
-    let event: Value = serde_json::from_slice(&received.payload).unwrap();
-    assert_eq!(event["id"], id);
-    assert_eq!(event["data"]["value"], "published");
-    publisher.abort();
-    assert!(publisher.await.unwrap_err().is_cancelled());
 }
 
 #[laravel::test(app = crate::app::testing)]

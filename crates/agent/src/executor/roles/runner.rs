@@ -74,7 +74,6 @@ pub(super) fn describe(step: &Step) -> String {
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
         Step::RemoveUser { name } => format!("remove user {name}"),
-        Step::NatsBroker(b) => b.describe(),
     }
 }
 
@@ -488,8 +487,6 @@ impl Run {
                 }
                 Ok(changed)
             }
-            // Reloads systemd itself when its unit file changes, and never restarts a running broker.
-            Step::NatsBroker(broker) => return super::nats::apply(broker, &super::nats::System),
             Step::RemoveUser { name } => match crate::executor::accounts::user(name) {
                 Ok(Some(user)) => remove_user(&NodeSystem::new(), name, user.uid).map(|()| true),
                 Ok(None) => Ok(false),

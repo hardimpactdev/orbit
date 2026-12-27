@@ -190,7 +190,7 @@ fn queue_app() -> Application {
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -490,7 +490,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     });
 
     app.scope(async || {
@@ -1274,7 +1274,7 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     });
 
     app.scope(async || {
@@ -1684,7 +1684,7 @@ async fn automated_task_lost_ack_with_early_completion_replays_into_checking_aft
             action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "checks ok")),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     });
 
     app.scope(async || {
@@ -1765,7 +1765,7 @@ fn check_folder_app() -> Application {
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -2171,7 +2171,7 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     });
 
     app.scope(async || {
@@ -2370,7 +2370,7 @@ fn linux_answers(kind: &str, p: &Value) -> Result<Value, orbit_proto::ActionErro
 fn linux_app() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new(linux_answers);
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -2614,26 +2614,20 @@ fn relay_app(origin: String) -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
 /// The `task.updated` events of `task` committed since the last call, as clients receive them.
 async fn task_updates(app: &Application, task: i64) -> Vec<Value> {
     let state = app.resolve::<crate::AppState>().await;
-    let events = Mutex::new(Vec::new());
-    crate::realtime::drain(&state, |subject, payload| {
-        if subject.ends_with(".events.task.updated") {
-            let event: Value = serde_json::from_slice(&payload).unwrap();
-            assert!(!event.to_string().contains(PRIVATE), "{event}");
-            if event["id"] == task {
-                events.lock().unwrap().push(event);
-            }
-        }
-        async { true }
-    })
-    .await;
-    events.into_inner().unwrap()
+    let mut events = crate::realtime::drain(&state);
+    events.retain(|event| event["type"] == "task.updated");
+    for event in &events {
+        assert!(!event.to_string().contains(PRIVATE), "{event}");
+    }
+    events.retain(|event| event["id"] == task);
+    events
 }
 
 /// The attention messages of `task`'s `task.updated` events since the last call.
@@ -2969,7 +2963,7 @@ async fn the_hub_checks_the_coded_refusal_again() {
                 .map_err(orbit_proto::ActionError::from),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     });
 
     app.scope(async || {
@@ -3206,7 +3200,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             }
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     });
 
     app.scope(async || {

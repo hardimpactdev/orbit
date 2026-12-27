@@ -1,5 +1,5 @@
 //! The `vpn` playbook: moves the WireGuard hub from its source to the target with no moment where two hubs are
-//! `active`, and leaves the private DNS, `gateway.orbit` and the NATS broker where they are.
+//! `active`, and leaves the private DNS, `gateway.orbit` and the message bus where they are.
 //!
 //! `vpn` is protected from generic mutation ([`orbit_proto::IMMUTABLE_ROLES`]); this relocation is the one way to move
 //! it ([`Playbook::overrides_immutability`]). Admission fixes the whole plan in the Operation's input: the target's own
@@ -10,8 +10,8 @@
 //!
 //! Before the cutover, in order:
 //! 1. Stage (`hub_switch.prepare`, one deadline): the target passively with the new hub, then the source and every
-//!    peer with the new hub's endpoint and key, each keeping its NATS broker. Any participant that cannot stage, or
-//!    that answers another broker or hub key, refuses the move before anything changed.
+//!    peer with the new hub's endpoint and key. Any participant that cannot stage, or
+//!    that answers another hub key, refuses the move before anything changed.
 //! 2. Fence the source's listener (`vpn.hub_fence`), which leaves its private DNS as it is.
 //! 3. Switch (`hub_switch.execute`): the target becomes the hub, then the source and every peer re-point.
 //! 4. Verify: a fresh order reaches every participant after its switch, and the new hub has a handshake with traffic
@@ -97,8 +97,6 @@ struct Plan {
     endpoint: String,
     /// The target's WireGuard key, which becomes the hub's.
     hub_key: String,
-    /// The broker every participant keeps.
-    nats_url: String,
     /// The source, which becomes a peer at its old hub address.
     source: Participant,
     /// Every other managed peer.
@@ -156,7 +154,6 @@ impl Plan {
             operation_id: step.operation_id,
             step_id: step.step_id,
             destination: HubEndpoints {
-                nats_url: self.nats_url.clone(),
                 vpn_hub_endpoint: (!becomes_hub).then(|| self.endpoint.clone()),
                 vpn_hub_public_key: (!becomes_hub).then(|| self.hub_key.clone()),
             },
@@ -418,10 +415,7 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
         .clone()
         .ok_or_else(|| ApiError::validation("node", "The target has no WireGuard key yet."))?;
     let endpoint = endpoint_of(&target.host, settings.listen_port);
-    let nats_url = a.state.broker.agent_url().to_owned();
-    // The broker stays: it must be a URL every participant accepts as its switch destination.
     HubEndpoints {
-        nats_url: nats_url.clone(),
         vpn_hub_endpoint: Some(endpoint.clone()),
         vpn_hub_public_key: Some(hub_key.clone()),
     }
@@ -483,7 +477,6 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
         listen_port: settings.listen_port,
         endpoint,
         hub_key,
-        nats_url,
         source: participant(source, Some(hub_address.address))?,
         peers,
     })
@@ -611,15 +604,6 @@ async fn stage(m: &Movement) -> JobResult {
         .map_err(|e| {
             e.map_message(|text| format!("node {node} cannot stage the hub switch: {text}"))
         })?;
-        if out["nats_url"].as_str() != Some(plan.nats_url.as_str()) {
-            return Err(JobError::coded(
-                "vpn.broker_mismatch",
-                format_args!(
-                    "node {node} dials another NATS broker than {}; the hub move keeps the broker",
-                    plan.nats_url
-                ),
-            ));
-        }
         if node == m.to && out["wireguard"]["public_key"].as_str() != Some(plan.hub_key.as_str()) {
             return Err(JobError::coded(
                 "vpn.hub_key_mismatch",

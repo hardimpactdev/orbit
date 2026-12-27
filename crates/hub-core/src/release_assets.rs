@@ -2,6 +2,7 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac as _};
+use orbit_proto::server_binary::Server;
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::Sha256;
@@ -92,13 +93,31 @@ pub enum AssetBinary {
     /// The standalone private DNS server for the `dns` role owner: a Linux binary, never a Tool pin.
     #[serde(rename = "orbit-dns")]
     Dns,
+    /// The message bus for the `bus` role owner: a Linux binary, never a Tool pin.
+    #[serde(rename = "orbit-bus")]
+    Bus,
 }
 
 impl AssetBinary {
-    fn query(self) -> Option<&'static str> {
+    /// The server it is, which one node runs. The agent is none.
+    pub const fn server(self) -> Option<Server> {
         match self {
             Self::Agent => None,
-            Self::Dns => Some(orbit_proto::dns_binary::BINARY),
+            Self::Dns => Some(Server::Dns),
+            Self::Bus => Some(Server::Bus),
+        }
+    }
+
+    fn query(self) -> Option<&'static str> {
+        self.server().map(Server::binary)
+    }
+}
+
+impl From<Server> for AssetBinary {
+    fn from(server: Server) -> Self {
+        match server {
+            Server::Dns => Self::Dns,
+            Server::Bus => Self::Bus,
         }
     }
 }
@@ -160,10 +179,16 @@ impl AssetOrigin {
         }
     }
 
-    /// Mints a short-lived download URL for the `orbit-dns` build at `commit`, bound to `node`: the only node that may
+    /// Mints a short-lived download URL for the build of `server` at `commit`, bound to `node`: the only node that may
     /// fetch it. It is handed out per `node.converge` and never stored.
-    pub fn sign_dns(&self, commit: &str, sha256: &str, node: &str) -> anyhow::Result<String> {
-        anyhow::ensure!(hex(commit, 40), "invalid orbit-dns commit");
+    pub fn sign_server(
+        &self,
+        server: Server,
+        commit: &str,
+        sha256: &str,
+        node: &str,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(hex(commit, 40), "invalid {} commit", server.binary());
         let config = laravel::config();
         let key = config
             .app
@@ -173,7 +198,7 @@ impl AssetOrigin {
         let grant = Grant::issue(
             key,
             commit,
-            AssetBinary::Dns,
+            server.into(),
             Platform::LinuxX86_64,
             Some(node),
             sha256,
@@ -182,7 +207,7 @@ impl AssetOrigin {
         let mut url = self.0.clone();
         url.set_path(&format!("{PATH}{commit}/download"));
         url.query_pairs_mut()
-            .append_pair("binary", orbit_proto::dns_binary::BINARY)
+            .append_pair("binary", server.binary())
             .append_pair("node", node)
             .append_pair("expires", &grant.expires.to_string())
             .append_pair("sha256", &grant.sha256)
@@ -377,10 +402,11 @@ impl Grant {
         now: i64,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(hex(sha256, 64), "invalid agent asset checksum");
-        if binary == AssetBinary::Dns {
+        if let Some(server) = binary.server() {
             anyhow::ensure!(
                 platform == Platform::LinuxX86_64 && node.is_some_and(crate::api::valid_node_name),
-                "an orbit-dns grant is for one Linux node"
+                "an {} grant is for one Linux node",
+                server.binary()
             );
         }
         if platform == Platform::DarwinArm64 {
@@ -421,10 +447,8 @@ impl Grant {
     }
 
     fn verify(&self, key: &str, commit: &str, caller_node: &str, now: i64) -> bool {
-        let binary_ok = match self.binary {
-            AssetBinary::Agent => true,
-            AssetBinary::Dns => self.platform == Platform::LinuxX86_64 && self.node.is_some(),
-        };
+        let binary_ok = self.binary.server().is_none()
+            || (self.platform == Platform::LinuxX86_64 && self.node.is_some());
         let node_ok = match (self.platform, self.node.as_deref()) {
             (Platform::DarwinArm64, Some(node)) => {
                 crate::api::valid_node_name(node)

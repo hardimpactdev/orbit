@@ -808,9 +808,7 @@ async fn duplicate_top_level_json_keys_conflict_with_valid_replay(app: Applicati
 fn answering_agent() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|_, _| Ok(json!({})));
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

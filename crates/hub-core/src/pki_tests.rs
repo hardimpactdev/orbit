@@ -426,9 +426,9 @@ fn the_hub_renews_due_intermediates_without_a_converge() {
             "shop.orbit",
         )
         .unwrap();
-        // Sealed: the wire never shows the key.
+        // The order holds the key, and what prints it does not.
         for wire in agent.wire_orders() {
-            let text = serde_json::to_string(&wire.order).unwrap();
+            let text = format!("{:?}", wire.order);
             assert!(!text.contains("PRIVATE KEY") && !text.contains("BEGIN CERTIFICATE"));
         }
         // Nothing but the PKI went to the node: no converge.

@@ -1,4 +1,4 @@
-//! Instance and Process logs: the one-shot `instance.logs` read and live streams (`log.streams_apply`).
+//! Instance and Process logs: the one-shot `instance.logs` read and live logs ([`follow`]).
 //!
 //! Ported from the old Orbit agent's `apps/agent/src/logs/` (ADR 0153). One rule cuts and redacts every line, for the
 //! one-shot read and for live streams alike:
@@ -8,10 +8,8 @@
 //! - a Process's journal is followed by [`journal`], which cuts entries as `process.logs` does;
 //! - a docker Process's container is followed by [`docker`] through the Docker Engine API.
 //!
-//! Orbit's agent fetched the Hub's stream list over HTTPS after a prompt on its Reverb channel. Here the Hub
-//! sends the whole list as one `log.streams_apply` action over NATS (at least every 15 seconds while a viewer
-//! watches), and the agent publishes each stream's events on `<prefix>.logs.<node>.<stream>`. Without a list for 60
-//! seconds, every stream ends (`list_unavailable`).
+//! The Hub opens one live log on the message bus per viewer, with the source and the number of first lines. The node refuses
+//! it, or sends an empty frame and then the log's events. The log ends with its source, or when the viewer leaves.
 
 pub mod controller;
 pub mod docker;
@@ -20,8 +18,11 @@ pub mod journal;
 pub mod laravel;
 pub mod limits;
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use bytes::Bytes;
+use orbit_bus_client::client::LogWriter;
+use orbit_bus_proto::Refusal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -30,7 +31,7 @@ use super::roles::runtime::Flavor;
 use laravel::{LaravelTail, Unavailable};
 use orbit_redact::Redactor;
 
-pub use controller::Hub;
+pub use controller::Streams;
 
 /// The most streams one node runs at once.
 pub const MAX_STREAMS: usize = 16;
@@ -64,14 +65,6 @@ pub struct StreamSpec {
     pub source: Source,
 }
 
-/// Exactly 32 lowercase hexadecimal characters.
-pub fn valid_stream_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// A stream's source as the Hub names it. The agent resolves it to what it reads; the Hub never names a path
 /// on the node.
 #[derive(Debug, Deserialize)]
@@ -97,9 +90,9 @@ enum Named {
     Docker { process_id: u64, name: String },
 }
 
+/// What the Hub opens a live log with.
 #[derive(Debug, Deserialize)]
-struct Entry {
-    id: String,
+struct Opened {
     lines: u64,
     source: Named,
 }
@@ -142,53 +135,46 @@ fn resolve(ctx: &Context, named: Named) -> Result<Source, String> {
     }
 }
 
-/// Parses the stream list. Invalid entries are skipped one by one, with their reason in `refused`; a repeated ID keeps
-/// its first entry; at most 16 streams are kept.
-fn parse_list(ctx: &Context, params: &Value) -> Result<(Vec<StreamSpec>, Vec<Value>), String> {
-    let entries = params["streams"]
-        .as_array()
-        .ok_or("params.streams must be a list")?;
-    let mut seen = BTreeSet::new();
-    let mut streams = Vec::new();
-    let mut refused = Vec::new();
-    for value in entries {
-        let id = value["id"].as_str().filter(|id| valid_stream_id(id));
-        let Some(id) = id else {
-            refused.push(json!({"id": null, "reason": "the stream id is 32 lowercase hexadecimal characters"}));
-            continue;
-        };
-        let spec = Entry::deserialize(value)
-            .map_err(|e| format!("invalid stream: {e}"))
-            .and_then(|entry| {
-                if !(1..=MAX_LINES).contains(&entry.lines) {
-                    return Err("lines is 1 to 1,000".into());
-                }
-                let lines = usize::try_from(entry.lines).map_err(|e| e.to_string())?;
-                Ok(StreamSpec {
-                    id: entry.id,
-                    lines,
-                    source: resolve(ctx, entry.source)?,
-                })
-            });
-        match spec {
-            Ok(spec) if seen.insert(spec.id.clone()) => streams.push(spec),
-            Ok(_) => {}
-            Err(reason) => refused.push(json!({
-                "id": id,
-                "reason": orbit_redact::redact_credentials(&reason),
-            })),
-        }
+/// The log a request names. No message quotes the request.
+fn opened(ctx: &Context, request: &[u8]) -> Result<StreamSpec, String> {
+    let opened: Opened =
+        serde_json::from_slice(request).map_err(|_| "log.invalid: the request names no log")?;
+    if !(1..=MAX_LINES).contains(&opened.lines) {
+        return Err("log.invalid: lines is 1 to 1,000".into());
     }
-    streams.truncate(MAX_STREAMS);
-    Ok((streams, refused))
+    Ok(StreamSpec {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        lines: usize::try_from(opened.lines).map_err(|e| e.to_string())?,
+        source: resolve(ctx, opened.source)?,
+    })
 }
 
-/// `log.streams_apply`: params `{streams: [{id, lines, source}]}`, the whole list of streams this node serves.
-/// Answers `{streams: [{id, state, reason?}], refused: [{id, reason}]}`.
-pub fn streams_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let (specs, refused) = parse_list(ctx, params)?;
-    let states = ctx.logs.apply(specs)?;
-    Ok(json!({"streams": states, "refused": refused}))
+/// Why the node opens no log. A reason without a code of its own gets one.
+fn refusal(reason: &str) -> Refusal {
+    let reason = orbit_redact::redact_credentials(reason);
+    let coded = reason.split_once(": ").filter(|(code, _)| {
+        code.contains('.')
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'.')
+    });
+    match coded {
+        Some((code, message)) => Refusal::new(code, message),
+        None => Refusal::new("log.refused", reason),
+    }
+}
+
+/// Serves one live log to `log`, as the Hub's `request` names it.
+///
+/// # Errors
+/// The node opens no such log.
+pub async fn follow(ctx: Arc<Context>, request: Bytes, log: LogWriter) -> Result<(), Refusal> {
+    let streams = ctx.logs.clone();
+    let spec = tokio::task::spawn_blocking(move || opened(&ctx, &request))
+        .await
+        .map_err(|_| refusal("the log's source could not be read"))?
+        .map_err(|reason| refusal(&reason))?;
+    streams.send(spec, &log).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,12 +249,23 @@ mod tests {
     }
 
     #[test]
-    fn stream_ids_are_32_lowercase_hex() {
-        let id = "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c";
-        assert!(valid_stream_id(id));
-        assert!(!valid_stream_id(&id.to_uppercase()));
-        assert!(!valid_stream_id(&id[1..]));
-        assert!(!valid_stream_id("3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1g"));
+    fn a_refused_log_says_why_and_quotes_nothing() {
+        let ctx = crate::executor::tests::ctx();
+        let source = json!({"type": "docker", "process_id": 1, "name": "hunter2"});
+        for request in [
+            json!({"source": source}),
+            json!({"lines": 0, "source": source}),
+            json!({"lines": 1_001, "source": source}),
+            json!({"lines": 5, "source": {"type": "file", "path": "/hunter2"}}),
+        ] {
+            let reason = opened(&ctx, request.to_string().as_bytes()).unwrap_err();
+            let refused = refusal(&reason);
+            assert_eq!(refused.code, "log.invalid", "{request}");
+            assert!(!refused.message.contains("hunter2"), "{refused}");
+        }
+        let inactive = refusal("process.target_inactive: the Process does not run");
+        assert_eq!(inactive.code, "process.target_inactive");
+        assert_eq!(refusal("open: failed").code, "log.refused");
     }
 
     #[test]

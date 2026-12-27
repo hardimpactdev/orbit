@@ -21,9 +21,6 @@ pub const AGENT_BURST: f64 = 256.0 * 1024.0;
 pub const QUEUE_BYTES: usize = 256 * 1024;
 pub const BATCH_INTERVAL: Duration = Duration::from_millis(250);
 pub const SOURCE_UNAVAILABLE: &str = "source_unavailable";
-/// The agent stopped the stream because it had no stream list for 60 seconds. The Hub ends the
-/// stream with `agent_left`, and the viewer opens a new one that catches up on the lines it missed.
-pub const LIST_UNAVAILABLE: &str = "list_unavailable";
 
 /// Cuts a line to `max` bytes at a character boundary so that it ends with `[truncated]`.
 pub fn cut_line(line: &str, max: usize) -> String {
@@ -112,7 +109,7 @@ struct QueueState {
     first_pending: bool,
 }
 
-/// The queue between a stream's source and the realtime connection. It outlives reconnects.
+/// The queue between a stream's source and its reader.
 #[derive(Debug)]
 pub struct StreamQueue {
     pub id: String,
@@ -218,10 +215,6 @@ impl StreamQueue {
     /// Marks the source as ended; the end is sent after the queued lines.
     pub fn end(&self, reason: &'static str) {
         lock(&self.state).ended.get_or_insert(reason);
-    }
-    /// The reason the stream ends with, once `end` was called.
-    pub fn end_reason(&self) -> Option<&'static str> {
-        lock(&self.state).ended
     }
     #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {

@@ -1718,7 +1718,6 @@ pub(super) mod tests {
                 dns: None,
                 wireguard_peer: None,
                 wireguard: None,
-                broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
                 remote_control: None,
@@ -1946,9 +1945,7 @@ pub(super) mod tests {
                 action::ROUTE_CADDY_CONVERGE => Ok(json!({"applied": true})),
                 other => panic!("unexpected action {other}"),
             });
-            state.bus = Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -1966,9 +1963,7 @@ pub(super) mod tests {
                 })),
                 other => panic!("unexpected action {other}"),
             });
-            state.bus = Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -2410,9 +2405,7 @@ pub(super) mod tests {
                     Ok(json!({"roles":roles,"host_station_problem":"conn.host_station_busy"}))
                 }
             });
-            state.bus = Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -2939,9 +2932,7 @@ pub(super) mod tests {
                 action::ROUTE_CADDY_CONVERGE => Ok(json!({"applied": true})),
                 other => panic!("unexpected action {other}"),
             });
-            state.bus = Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

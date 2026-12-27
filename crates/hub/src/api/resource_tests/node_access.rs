@@ -839,7 +839,7 @@ impl AccessRemovalHook for FailingRevoke {
                     _ => node,
                 };
                 Err(vec![RevokeFailure::new(
-                    RevokeTargetKind::Nats,
+                    RevokeTargetKind::Bus,
                     serving,
                     None,
                     RevokeFailureCode::Unreachable,
@@ -854,7 +854,7 @@ impl AccessRemovalHook for FailingRevoke {
 /// The one failure [`FailingRevoke`] reports, for a revocation of `serving`'s credentials.
 fn failing_revoke(serving: &str) -> serde_json::Value {
     json!([RevokeFailure::new(
-        RevokeTargetKind::Nats,
+        RevokeTargetKind::Bus,
         serving,
         None,
         RevokeFailureCode::Unreachable,

@@ -91,14 +91,13 @@ fn agent() -> Arc<Agent> {
 
 fn template_app() -> Application {
     crate::app::testing_with(|state| {
-        state.bus =
-            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent()));
+        state.bus = Arc::new(Bus::new().with_agent(agent()));
     })
 }
 
 async fn setup(app: &Application) -> (TestState, i64) {
     let (s, project) = fixture(app).await;
-    db::set_nats_key(MAC, "test-node").await.unwrap();
+    db::set_node_key(MAC, "test-node").await.unwrap();
     db::record_seal_key(MAC, &s.bus.agent().unwrap().seal_key(MAC))
         .await
         .unwrap();
@@ -953,8 +952,7 @@ fn provider_template_that_is_not_verified_holds_back_the_model_release() {
     use crate::provider_rollout::{Target, start, tests};
     let (models, released) = tests::unreleased_model("gpt-9-sol");
     let app = crate::app::testing_builder(|state| {
-        state.bus =
-            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent()));
+        state.bus = Arc::new(Bus::new().with_agent(agent()));
     })
     .with_services(move |services| {
         services.instance(models);

@@ -321,7 +321,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     let agent = state.node_states.known_roles(name);
     // Settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome decides what is
     // missing.
-    let devices = state.nats_keys.devices_order(&node);
+    let devices = state.keys.devices_order(&node);
     if !crate::converge::mac_screen_pending(&node, report.as_ref())
         && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &agent)
     {
@@ -412,7 +412,7 @@ async fn admit_provider_template(
     if !record.agent
         || record.platform != "macos"
         || record.seal_key.is_none()
-        || record.nats_key.is_none()
+        || record.node_key.is_none()
         || !db::extensions::is_enabled("tasks").await?
         || !operations::provider_template::reported(state, node, name)
     {
@@ -547,20 +547,6 @@ mod tests {
     use crate::db;
 
     /// A node with `roles` at the given statuses.
-    /// A second node's `nats` row, even a `failed` one, is refused by the database itself.
-    async fn nats_fixture_is_refused() {
-        node("nats-held", &[("nats", "failed")]).await;
-        db::insert_node("nats-other", "h", &[], Utc::now())
-            .await
-            .unwrap();
-        assert!(
-            db::set_role("nats-other", "nats", "failed", Utc::now())
-                .await
-                .is_err()
-        );
-        db::delete_role("nats-held", "nats").await.unwrap();
-    }
-
     async fn node(name: &str, roles: &[(&str, &str)]) {
         db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
         for (role, status) in roles {
@@ -613,7 +599,6 @@ mod tests {
                 dns: None,
                 wireguard_peer: None,
                 wireguard: None,
-                broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
                 remote_control: None,
@@ -667,8 +652,8 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn node_show_reports_stale_hub_transport_ports(app: Application) {
         let state = state(&app).await;
-        // The broker owner is compared the same way as the Hub node.
-        for (name, role) in [("n1", "gateway"), ("n2", "nats")] {
+        // The node that runs the bus is compared the same way as the Hub node.
+        for (name, role) in [("n1", "gateway"), ("n2", "bus")] {
             node(name, &[(role, "active")]).await;
             crate::presence::test_heartbeat(name, Utc::now())
                 .await
@@ -676,7 +661,7 @@ mod tests {
             report(&state, name, &[(role, true)]).await;
             let mut observed = state.node_states.latest(name).unwrap();
             let firewall = observed.firewall.as_mut().unwrap();
-            firewall.transport_ports.as_mut().unwrap().realtime = NonZeroU16::new(4423);
+            firewall.transport_ports.as_mut().unwrap().bus = NonZeroU16::new(4471).unwrap();
             state.node_states.record(observed, Utc::now());
 
             let (status, body) =
@@ -706,54 +691,41 @@ mod tests {
         }
     }
 
-    /// Only a converge of the `nats` singleton role carries the Hub-prepared broker config, and only for a node with a
-    /// WireGuard address to listen on. It holds public keys and the pinned `nats-server`, never the seed.
-    #[laravel::test(app = crate::app::testing)]
-    async fn the_nats_singleton_role_converge_carries_the_hub_broker_config(app: Application) {
+    /// Only a converge of the `bus` role carries the server's config, and only for a node with an address to listen on.
+    #[laravel::test(app = with_converge_agent)]
+    async fn only_a_converge_of_the_bus_role_carries_its_config(app: Application) {
         let state = state(&app).await;
-        node("broker", &[("nats", "active")]).await;
-        let hub: &crate::AppState = &state;
-        let roles = |names: &[&str]| names.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
-        let params = |names: &[&str]| {
-            let roles = roles(names);
-            async move {
-                crate::operations::converge::broker_params(hub, "broker", &roles)
-                    .await
-                    .unwrap()
-            }
-        };
-        assert_eq!(params(&["nats"]).await, None, "no WireGuard address yet");
-        db::vpn::set_wireguard_ip("broker", Some("10.44.0.9".parse().unwrap()))
+        let agent = state.bus.agent().unwrap();
+        node("center", &[("bus", "active"), ("database", "active")]).await;
+        db::vpn::set_wireguard_ip("center", Some("10.44.0.9".parse().unwrap()))
             .await
             .unwrap();
-        assert_eq!(params(&["websocket"]).await, None);
-        let broker = params(&["nats"]).await.unwrap();
-        assert_eq!(broker["listen"], "10.44.0.9:4222");
-        assert_eq!(
-            broker["authorization"],
-            json!({"issuer": state.nats_keys.authorization().issuer, "hub": state.nats_keys.legacy_user()})
-        );
-        // Once the rotation admits the new user, a converge carries both to the broker, whatever this Hub started with.
-        db::nats_user::set(db::nats_user::Phase::Admitted)
+        db::record_seal_key("center", &agent.seal_key("center"))
             .await
             .unwrap();
-        let both = params(&["nats"]).await.unwrap();
-        assert_eq!(
-            both["authorization"]["gateway"],
-            state.nats_keys.legacy_user()
-        );
-        assert!(
-            both["authorization"]["hub"]
-                .as_str()
-                .unwrap()
-                .starts_with('U')
-        );
-        assert_eq!(
-            broker["server"]["version"],
-            orbit_proto::nats::NATS_SERVER_VERSION
-        );
-        assert_eq!(broker["websocket"], Value::Null);
-        assert!(!broker.to_string().contains(&state.nats_keys.connect_seed()));
+        crate::presence::test_heartbeat("center", Utc::now())
+            .await
+            .unwrap();
+        for role in ["database", "bus"] {
+            let body = json!({"roles": [role], "full": true});
+            let (status, reply) = post(&state, "/api/v1/nodes/center/converge", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        }
+        let orders: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|run| run.kind == orbit_proto::action::NODE_CONVERGE)
+            .collect();
+        assert_eq!(orders[0].params["bus"], Value::Null);
+        let bus: orbit_proto::bus_role::BusRole =
+            serde_json::from_value(orders[1].params["bus"].clone()).unwrap();
+        assert_eq!(bus.server.listen.to_string(), "10.44.0.9:4470");
+        assert_eq!(bus.release, None, "this Hub has no release source");
+        // The key is in the order alone.
+        crate::api::tests::assert_operations_hold_none_of(&[&bus.server.key.0]).await;
+        assert!(!format!("{bus:?}").contains("PRIVATE KEY"));
     }
 
     /// An app-dev converge carries each active development Instance's recorded address, so the agent pins a running
@@ -936,9 +908,7 @@ mod tests {
                 })),
                 other => panic!("unexpected action {other}"),
             });
-            state.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -1008,9 +978,7 @@ mod tests {
     fn with_converge_agent() -> Application {
         crate::app::testing_with(|state| {
             let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));
-            state.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -1032,9 +1000,7 @@ mod tests {
         crate::app::testing_builder(move |state| {
             state.github_api = api.as_str().into();
             let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));
-            state.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
         .with_config(|config, _| {
             config.set(
@@ -1219,7 +1185,7 @@ mod tests {
             .transport_ports
             .as_mut()
             .unwrap()
-            .agent_nats = NonZeroU16::new(4422).unwrap();
+            .bus = NonZeroU16::new(4471).unwrap();
         state.node_states.record(observed, Utc::now());
 
         let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
@@ -1278,7 +1244,7 @@ mod tests {
             if enabled {
                 expected["host_identity"] = json!({
                     "target": {"node":"mini","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"},
-                    "hub_key": state.nats_keys.remote_control_public_key(),
+                    "hub_key": state.keys.remote_control_public_key(),
                 });
             }
             assert_eq!(order.params, expected);
@@ -1359,9 +1325,7 @@ mod tests {
                 _ => json!({"roles": {}}),
             })
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     }
 
     async fn managed_mac(state: &TestState, name: &str, ip: &str) {
@@ -1398,7 +1362,7 @@ mod tests {
         let node = db::get_node(name).await.unwrap().unwrap();
         let mut observed = state.node_states.latest(name).unwrap();
         observed.role_settings = Some(node.settings.digest());
-        let order = state.nats_keys.devices_order(&node);
+        let order = state.keys.devices_order(&node);
         observed.device_settings = order.map(|order| order.digest());
         observed.observed_at = Utc::now();
         state.node_states.record(observed, Utc::now());
@@ -1550,7 +1514,7 @@ mod tests {
 
         let mut observed = state.node_states.latest("mini").unwrap();
         let record = db::get_node("mini").await.unwrap().unwrap();
-        let order = state.nats_keys.devices_order(&record).unwrap();
+        let order = state.keys.devices_order(&record).unwrap();
         observed.device_settings = Some(order.digest());
         let mut report = async |ios, android| {
             observed.observed_at = Utc::now();
@@ -1880,7 +1844,7 @@ mod tests {
                 devices: Some(devices),
                 ..Default::default()
             };
-            let order = state.nats_keys.devices_order(&db::Node {
+            let order = state.keys.devices_order(&db::Node {
                 settings,
                 ..node.clone()
             });
@@ -2335,7 +2299,7 @@ mod tests {
         assert!(
             done["error"]
                 .as_str()
-                .is_some_and(|e| e.contains("has no seal key yet")),
+                .is_some_and(|e| e.contains("has not checked in yet")),
             "drifted node must attempt to dispatch an order: {done}"
         );
 
@@ -2351,7 +2315,7 @@ mod tests {
         assert!(
             done["error"]
                 .as_str()
-                .is_some_and(|e| e.contains("has no seal key yet")),
+                .is_some_and(|e| e.contains("has not checked in yet")),
             "full converge must ignore in-sync state and attempt to dispatch an order: {done}"
         );
         // A failed converge keeps an active role active.
@@ -2579,16 +2543,18 @@ mod tests {
         assert_eq!(done["status"], "succeeded", "{done}");
     }
 
-    /// A fleet converge sends each node only its drifted roles, and the broker host's `nats` converge goes after the
-    /// other node finished. Once both report in sync, a second pass sends no role order: no role mutation and no
-    /// broker reload.
+    /// A fleet converge sends each node only its drifted roles, and the converge of the node that runs the bus goes after the
+    /// other node finished. Once both report in sync, a second pass sends no role order: no role mutation.
     #[laravel::test(app = with_converge_agent)]
-    async fn broker_work_goes_last_and_a_second_pass_sends_no_role_order(app: Application) {
+    async fn bus_work_goes_last_and_a_second_pass_sends_no_role_order(app: Application) {
         let state = state(&app).await;
         let agent = state.bus.agent().unwrap();
-        node("broker", &[("nats", "active"), ("vpn", "active")]).await;
+        node("center", &[("bus", "active"), ("vpn", "active")]).await;
+        db::access::set_address("center", Some("10.44.0.9"))
+            .await
+            .unwrap();
         node("db", &[("database", "active"), ("app-prod", "active")]).await;
-        for name in ["broker", "db"] {
+        for name in ["center", "db"] {
             db::record_seal_key(name, &agent.seal_key(name))
                 .await
                 .unwrap();
@@ -2596,7 +2562,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        report(&state, "broker", &[("nats", false), ("vpn", true)]).await;
+        report(&state, "center", &[("bus", false), ("vpn", true)]).await;
         report(&state, "db", &[("database", false), ("app-prod", true)]).await;
         let role_orders = || {
             agent
@@ -2610,7 +2576,7 @@ mod tests {
         let (status, reply) = post(
             &state,
             "/api/v1/nodes/converge",
-            Some(json!({"nodes": ["broker", "db"]})),
+            Some(json!({"nodes": ["center", "db"]})),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
@@ -2621,21 +2587,21 @@ mod tests {
             role_orders(),
             [
                 ("db".to_owned(), json!(["database"])),
-                ("broker".to_owned(), json!(["nats"])),
+                ("center".to_owned(), json!(["bus"])),
             ]
         );
 
-        report(&state, "broker", &[("nats", true), ("vpn", true)]).await;
+        report(&state, "center", &[("bus", true), ("vpn", true)]).await;
         report(&state, "db", &[("database", true), ("app-prod", true)]).await;
         let (_, reply) = post(
             &state,
             "/api/v1/nodes/converge",
-            Some(json!({"nodes": ["broker", "db"]})),
+            Some(json!({"nodes": ["center", "db"]})),
         )
         .await;
         let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
-        for name in ["broker", "db"] {
+        for name in ["center", "db"] {
             assert_eq!(
                 done["result"]["nodes"][name]["status"], "unchanged",
                 "{done}"
@@ -2697,18 +2663,12 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `bus`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
         let state = state(&app).await;
-        // SQLite keeps one `nats` row at most (`node_roles_single_nats`), so two nodes cannot hold it at all.
-        nats_fixture_is_refused().await;
-        for singleton in orbit_proto::SINGLETON_ROLES
-            .iter()
-            .copied()
-            .filter(|role| *role != "nats")
-        {
+        for singleton in orbit_proto::SINGLETON_ROLES.iter().copied() {
             let public = orbit_proto::ownership_name(singleton);
             let first = format!("{singleton}-1");
             let second = format!("{singleton}-2");
@@ -2836,7 +2796,6 @@ mod tests {
         let state = state(&app).await;
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
-        nats_fixture_is_refused().await;
         node("bystander", &[("app-dev", "active")]).await;
         // The Hub's role is one singleton under both of its names.
         for (held, singleton) in [("vpn", "vpn"), ("gateway", "hub"), ("hub", "gateway")] {

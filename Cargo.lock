@@ -200,42 +200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-nats"
-version = "0.53.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "486635b3139935dcea5b88d219c5998aefa3c5b99e9a204312b93ac3aa10b30f"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-util",
- "memchr",
- "nkeys",
- "nuid",
- "pin-project",
- "portable-atomic",
- "rand 0.10.4",
- "regex",
- "ring",
- "rustls-native-certs",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "serde_nanos",
- "serde_repr",
- "thiserror",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
- "tokio-websockets",
- "tracing",
- "tryhard",
- "url",
-]
-
-[[package]]
 name = "async-stream"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -389,12 +353,6 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
-name = "base64ct"
-version = "1.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bcrypt"
@@ -585,9 +543,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "cap-primitives"
@@ -854,12 +809,6 @@ dependencies = [
 
 [[package]]
 name = "const-oid"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
-
-[[package]]
-name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
@@ -1120,17 +1069,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "der"
-version = "0.7.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
-dependencies = [
- "const-oid 0.9.6",
- "pem-rfc7468",
- "zeroize",
-]
-
-[[package]]
 name = "der-parser"
 version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1149,9 +1087,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "deunicode"
@@ -1177,7 +1112,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.2",
- "const-oid 0.10.3",
+ "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -1238,7 +1173,6 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "sha2 0.10.9",
- "signature",
  "subtle",
 ]
 
@@ -3109,21 +3043,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nkeys"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879011babc47a1c7fdf5a935ae3cfe94f34645ca0cac1c7f6424b36fc743d1bf"
-dependencies = [
- "data-encoding",
- "ed25519",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "log",
- "rand 0.8.8",
- "signatory",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3140,15 +3059,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nuid"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc895af95856f929163a0aa20c26a78d26bfdc839f51b9d5aa7a5b79e52b7e83"
-dependencies = [
- "rand 0.8.8",
 ]
 
 [[package]]
@@ -3264,10 +3174,10 @@ name = "orbit-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-nats",
  "axum",
  "base64 0.23.1",
  "boringtun",
+ "bytes",
  "chrono",
  "core-foundation",
  "ed25519-dalek",
@@ -3278,15 +3188,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "nkeys",
  "orbit-agent-database",
  "orbit-agent-tools",
  "orbit-agent-vpn",
  "orbit-ai-forwarder",
  "orbit-atomic-file",
- "orbit-broker-handoff",
- "orbit-broker-inspect",
  "orbit-bulk",
+ "orbit-bus",
+ "orbit-bus-client",
  "orbit-bus-proto",
  "orbit-caddy",
  "orbit-command",
@@ -3307,7 +3216,6 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
- "ring",
  "rustix",
  "rustls",
  "serde",
@@ -3324,6 +3232,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zeroize",
  "zip",
 ]
@@ -3333,11 +3242,9 @@ name = "orbit-agent-database"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "chrono",
  "flate2",
  "futures",
  "hmac 0.12.1",
- "nkeys",
  "orbit-atomic-file",
  "orbit-bulk",
  "orbit-docker",
@@ -3408,14 +3315,12 @@ name = "orbit-ai-forwarder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-nats",
  "base64 0.22.1",
  "futures",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
  "hyper-util",
- "nkeys",
  "orbit-http",
  "orbit-http1-server",
  "orbit-hub-operations",
@@ -3437,40 +3342,6 @@ name = "orbit-atomic-file"
 version = "0.1.0"
 dependencies = [
  "libc",
- "tempfile",
-]
-
-[[package]]
-name = "orbit-broker-handoff"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chrono",
- "hmac 0.12.1",
- "orbit-atomic-file",
- "orbit-broker-inspect",
- "orbit-proto",
- "rcgen",
- "ring",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "orbit-broker-inspect"
-version = "0.1.0"
-dependencies = [
- "orbit-proto",
- "orbit-redact",
- "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -3623,7 +3494,6 @@ dependencies = [
 name = "orbit-ext-ai-router"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -3633,6 +3503,7 @@ dependencies = [
  "laravel-rust-core",
  "laravel-rust-database",
  "orbit-ai-forwarder",
+ "orbit-bus-proto",
  "orbit-core-yaml",
  "orbit-extension",
  "orbit-http",
@@ -3755,12 +3626,12 @@ dependencies = [
 name = "orbit-ext-tasks"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "axum",
  "chrono",
  "futures",
  "laravel-rust",
  "laravel-rust-core",
+ "orbit-bus-proto",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-extension",
@@ -3831,11 +3702,11 @@ dependencies = [
 name = "orbit-extension"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "axum",
  "chrono",
  "futures",
  "laravel-rust",
+ "orbit-bus-proto",
  "orbit-github-api",
  "orbit-hub-shared-operations",
  "orbit-proto",
@@ -3963,7 +3834,6 @@ name = "orbit-hub"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-nats",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -3975,13 +3845,13 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "laravel-rust-database",
- "nkeys",
  "orbit-agent",
  "orbit-ai-forwarder",
  "orbit-atomic-file",
- "orbit-broker-handoff",
- "orbit-broker-inspect",
  "orbit-bulk",
+ "orbit-bus",
+ "orbit-bus-client",
+ "orbit-bus-proto",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-ext-analytics",
@@ -4044,9 +3914,9 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
- "async-nats",
  "axum",
  "base64 0.23.1",
+ "bytes",
  "chrono",
  "data-encoding",
  "ed25519-dalek",
@@ -4057,10 +3927,8 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-database",
  "libc",
- "nkeys",
  "orbit-ai-forwarder",
  "orbit-atomic-file",
- "orbit-broker-inspect",
  "orbit-bulk",
  "orbit-bus",
  "orbit-bus-client",
@@ -4206,7 +4074,6 @@ dependencies = [
 name = "orbit-hub-projects"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -4214,7 +4081,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "laravel-rust",
- "nkeys",
+ "orbit-bus-proto",
  "orbit-extension",
  "orbit-github-api",
  "orbit-github-pr",
@@ -4264,12 +4131,11 @@ name = "orbit-hub-schedules"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-nats",
  "axum",
+ "bytes",
  "chrono",
  "futures",
  "laravel-rust",
- "nkeys",
  "orbit-hub-core",
  "orbit-hub-test-support",
  "orbit-proto",
@@ -4329,11 +4195,12 @@ name = "orbit-hub-websockets"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-nats",
  "axum",
+ "bytes",
  "chrono",
  "futures",
  "laravel-rust",
+ "orbit-bus-proto",
  "orbit-hub-core",
  "orbit-hub-test-support",
  "orbit-proto",
@@ -4378,16 +4245,16 @@ dependencies = [
 name = "orbit-proto"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "base64 0.23.1",
  "bytes",
  "chrono",
  "crypto_box",
  "curve25519-dalek",
+ "data-encoding",
  "ed25519-dalek",
- "flate2",
- "futures",
+ "getrandom 0.4.4",
  "jsonc-parser",
+ "orbit-bus-proto",
  "orbit-core-yaml",
  "orbit-hub-operations",
  "plist",
@@ -4399,7 +4266,6 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "toml",
- "tracing",
  "uuid",
  "zeroize",
 ]
@@ -4523,55 +4389,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "pem-rfc7468"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
-dependencies = [
- "base64ct",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pin-project"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
-dependencies = [
- "pin-project-internal",
-]
-
-[[package]]
-name = "pin-project-internal"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
-
-[[package]]
-name = "pkcs8"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
-dependencies = [
- "der",
- "spki",
-]
 
 [[package]]
 name = "pkg-config"
@@ -4787,22 +4614,11 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
-dependencies = [
- "libc",
- "rand_chacha 0.3.1",
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
- "rand_chacha 0.9.0",
+ "rand_chacha",
  "rand_core 0.9.5",
 ]
 
@@ -4815,16 +4631,6 @@ dependencies = [
  "chacha20 0.10.2",
  "getrandom 0.4.4",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_chacha"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -5301,15 +5107,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_nanos"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a93142f0367a4cc53ae0fead1bcda39e85beccfad3dcd717656cacab94b12985"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde_path_to_error"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5451,26 +5248,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "signatory"
-version = "0.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1e303f8205714074f6068773f0e29527e0453937fe837c9717d066635b65f31"
-dependencies = [
- "pkcs8",
- "rand_core 0.6.4",
- "signature",
- "zeroize",
-]
-
-[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
-dependencies = [
- "digest 0.10.7",
- "rand_core 0.6.4",
-]
 
 [[package]]
 name = "simd-adler32"
@@ -5530,16 +5311,6 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
-name = "spki"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
-dependencies = [
- "base64ct",
- "der",
-]
 
 [[package]]
 name = "sqlx"

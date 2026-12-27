@@ -8,15 +8,13 @@
 //! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`,
 //!   `claude/<version>/claude`, `codex/<version>/bin/codex` (the Codex package), `agy/<version>/agy`,
 //!   `grok/<version>/grok`, each with `current`
-//! - on `app-dev` only, `nats-server/<version>/nats-server` with `current`, the pinned `nats-server` release
-//!   ([`orbit_proto::nats::ServerBinary::pinned`]) for development Instances' live NATS tests, never run as a broker,
-//!   `actionlint/<version>/actionlint` with `current`, the [`ACTIONLINT`] release CI lints its workflows with, and
+//! - on `app-dev` only, `actionlint/<version>/actionlint` with `current`, the [`ACTIONLINT`] release CI lints its workflows with, and
 //!   `chrome-headless-shell/<version>/chrome-headless-shell` with `current`, the [`CHROME_HEADLESS_SHELL`] release
 //!   development Instances' annotation overlay browser tests run (`CONN_OVERLAY_TEST_CHROME`); it runs from its own
 //!   folder beside its libraries and resources, so `bin` has no link to it
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{agy,claude,codex,composer,grok,node,npm,npx,vp}` and, when the node serves the default Bun minor,
-//!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,nats-server,mold,ld.mold,cargo-nextest}`
+//!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,mold,ld.mold,cargo-nextest}`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
@@ -39,7 +37,6 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use orbit_host::System;
-use orbit_proto::nats::ServerBinary;
 use orbit_proto::runtimes::NodeRuntimes;
 use serde::Deserialize;
 use serde_json::Value;
@@ -282,8 +279,6 @@ pub struct Layout {
     pub providers: BTreeMap<String, String>,
     /// The Conn Server (`conn-server`) release ID installed on `app-dev` nodes (`None` on `app-prod`).
     pub conn_server: Option<String>,
-    /// The `nats-server` release development Instances' live NATS tests run, on `app-dev` nodes (`None` on `app-prod`).
-    pub nats_server: Option<String>,
     /// The [`ACTIONLINT`] release development Instances' task checks lint workflows with, on `app-dev` nodes (`None` on
     /// `app-prod`).
     pub actionlint: Option<String>,
@@ -317,7 +312,6 @@ impl Layout {
             vp: pins::VITE_PLUS_VERSION.to_owned(),
             providers: BTreeMap::new(),
             conn_server: None,
-            nats_server: None,
             actionlint: None,
             mold: None,
             cargo_nextest: None,
@@ -338,7 +332,6 @@ impl Layout {
         conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,
     ) -> Self {
         let mut layout = Self::of(runtimes);
-        layout.nats_server = Some(ServerBinary::pinned().version);
         layout.actionlint = Some(ACTIONLINT_VERSION.to_owned());
         layout.mold = Some(MOLD_VERSION.to_owned());
         layout.cargo_nextest = Some(CARGO_NEXTEST_VERSION.to_owned());
@@ -538,16 +531,6 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             content: crate::executor::providers::LOGIN.into(),
             check: None,
         });
-        let nats = ServerBinary::pinned();
-        steps.extend([
-            Step::RuntimeTool(Tool::NatsServer {
-                root: root.clone(),
-                version: nats.version.clone(),
-                archive: Download::new(&cache_dir, &nats.url, &nats.sha256),
-            }),
-            link(format!("{root}/nats-server/current"), nats.version),
-            link(bin("nats-server"), "../nats-server/current/nats-server"),
-        ]);
         steps.extend([
             Step::RuntimeTool(Tool::Actionlint {
                 root: root.clone(),
@@ -731,7 +714,7 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 16] = [
+const TOOL_DIRS: [&str; 15] = [
     "php",
     "bun",
     "node",
@@ -742,7 +725,6 @@ const TOOL_DIRS: [&str; 16] = [
     "codex",
     "agy",
     "grok",
-    "nats-server",
     "actionlint",
     "mold",
     "cargo-nextest",
@@ -1185,7 +1167,6 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
     // `prune_tool` still preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
     let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
     let last_conn_servers = last_usable_conn_servers(root, keep.conn_server.as_deref());
-    let nats_server_desired = keep.nats_server.as_deref().map(single).unwrap_or_default();
     let actionlint_desired = keep.actionlint.as_deref().map(single).unwrap_or_default();
     let mold_desired = keep.mold.as_deref().map(single).unwrap_or_default();
     let nextest_desired = keep
@@ -1209,7 +1190,6 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("codex", cli("codex"), &none),
         ("agy", cli("agy"), &none),
         ("grok", cli("grok"), &none),
-        ("nats-server", nats_server_desired, &none),
         ("actionlint", actionlint_desired, &none),
         ("mold", mold_desired, &none),
         ("cargo-nextest", nextest_desired, &none),

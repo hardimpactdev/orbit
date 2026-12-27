@@ -7,6 +7,7 @@ publish = false
 description = "The tasks extension: ordered objectives, brief review, delivery checks and repairs, insights, CI runners and Project maintenance."
 
 [dependencies]
+orbit-bus-proto.workspace = true
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-hub-operations.workspace = true
 orbit-proto = { path = "../proto" }
@@ -33,7 +34,6 @@ uuid.workspace = true
 [dev-dependencies]
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 tempfile.workspace = true
-async-nats.workspace = true
 orbit-extension = { path = "../extension", features = ["testing"] }
 
 [lints]

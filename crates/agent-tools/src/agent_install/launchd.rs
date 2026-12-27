@@ -313,7 +313,7 @@ pub(super) fn swap_host(plan: &Plan) -> LaunchdHost {
     }
 }
 
-/// Before connecting to NATS, elect one daemon if a reboot loaded both
+/// Before connecting to the message bus, elect one daemon if a reboot loaded both
 /// plists. Only an installer-staged successor may retire the legacy job.
 pub fn before_connect(node: &Node) -> io::Result<()> {
     check_registration(&SystemLaunchctl, Path::new(LAUNCH_DAEMONS_DIR), &node.unit)
@@ -2364,7 +2364,7 @@ mod tests {
                 assert!(f.control.0.borrow().loaded.contains(LEGACY_UNIT));
             } else {
                 // A reboot loaded both before the helper committed. Only
-                // the staged successor proceeds to NATS.
+                // the staged successor proceeds to the message bus.
                 f.control.0.borrow_mut().loaded.insert(LEGACY_UNIT.into());
                 assert!(check_registration(&f.control, &f.dir, LEGACY_UNIT).is_err());
                 check_registration(&f.control, &f.dir, NEW_UNIT).unwrap();

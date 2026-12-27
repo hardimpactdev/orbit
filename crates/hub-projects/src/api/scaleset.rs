@@ -479,7 +479,7 @@ async fn start_macos_native(
         "teardown_timeout_seconds": validated.teardown_timeout.as_secs(),
     });
 
-    // Verified quarantine recovery pre-admission: short-circuits with zero NATS/GitHub calls when
+    // Verified quarantine recovery pre-admission: short-circuits with no call to a node or GitHub when
     // no quarantined records exist; clears quarantine ONLY when both Orbit Agent and Hub cleanup
     // positively verify.
     reconcile_quarantined_macos_state(

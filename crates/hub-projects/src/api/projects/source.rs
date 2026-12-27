@@ -215,9 +215,7 @@ mod tests {
                     json!({"branch": "main", "head": char::from(revision).to_string().repeat(40), "files": files}),
                 )
             });
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

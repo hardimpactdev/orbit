@@ -107,17 +107,11 @@ pub(crate) fn parse_provider_clis(
     }
 }
 
-/// Parses optional `params.nats`: the broker config the Hub sends the `nats` node in its sealed orders. The error never
-/// echoes the payload, which holds the WebSocket leaf's private key.
-pub(crate) fn parse_broker(
-    params: &Value,
-) -> Result<Option<orbit_proto::nats::BrokerConfig>, String> {
-    match params.get("nats") {
-        None | Some(Value::Null) => Ok(None),
-        Some(val) => orbit_proto::nats::BrokerConfig::deserialize(val)
-            .map(Some)
-            .map_err(|_| "invalid nats: expected the Hub's broker config".into()),
-    }
+/// Parses optional `params.bus`: the build and config of the message bus the Hub sends the `bus` node. The error never
+/// echoes the payload, which holds the server's private key.
+pub(crate) fn parse_bus(params: &Value) -> Result<Option<orbit_proto::bus_role::BusRole>, String> {
+    Option::deserialize(&params["bus"])
+        .map_err(|_| "invalid bus: expected the message bus's build and config".into())
 }
 
 /// Parses optional `params.mail_target`: the active `mail-dev` holder's SMTP listener.
@@ -257,7 +251,7 @@ pub fn seed_role_settings_if_missing(
     Ok(true)
 }
 
-/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "nats"?: {...},
+/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "bus"?: {...},
 /// "mail_target"?: {"address", "port"}}`.
 /// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Hub sends
 /// none serves no sites and keeps none. The runtime set replaces the node's when sent.
@@ -283,7 +277,7 @@ fn add_with(
     let pki = parse_pki(params)?;
     let runtimes = parse_runtimes(params)?;
     let conn_server = parse_conn_server(params)?;
-    let broker = parse_broker(params)?;
+    let bus = parse_bus(params)?;
     let mail = parse_mail_target(params)?;
     let provider_clis = parse_provider_clis(params)?;
     let _lock = lock(&ctx.roles)?;
@@ -291,7 +285,6 @@ fn add_with(
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
         .with_pki(pki)?
-        .with_broker(broker)?
         .with_provider_clis(provider_clis)?
         .effective();
     let plan_settings = match &conn_server {
@@ -301,7 +294,7 @@ fn add_with(
     let dns_pin = match &params["dns"] {
         Value::Null => None,
         pin => Some(
-            orbit_proto::dns_binary::DnsBinaryPin::deserialize(pin)
+            orbit_proto::server_binary::BinaryPin::deserialize(pin)
                 .map_err(|e| format!("invalid dns: {e}"))?,
         ),
     };
@@ -312,6 +305,8 @@ fn add_with(
             first["problems"] = json!(problems);
         }
         report
+    } else if role == "bus" {
+        roles::bus::apply(&plan_settings, bus.as_ref(), &plan)?
     } else {
         let mut run = roles::Run::default();
         let report = apply(&plan_settings, role, &plan, &mut run)?;
@@ -363,6 +358,12 @@ pub fn apply(
         // Its steps would start `<prefix>-dns.service` before a zone is saved and without verifying its answers.
         return Err(ActionError::from(
             "dns.handover_required: the dns role is applied by its orbit-dns install, not the step runner".to_owned(),
+        ));
+    }
+    if role == "bus" {
+        // Its steps would start `<prefix>-bus.service` without a build and a config.
+        return Err(ActionError::from(
+            "bus.install_required: the bus role is applied by its orbit-bus install, not the step runner".to_owned(),
         ));
     }
     let marks = s.role_marks();

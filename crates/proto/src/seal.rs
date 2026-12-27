@@ -1,22 +1,14 @@
-//! Sealed orders: an order's params travel as a libsodium sealed box to the node's X25519 key, so
-//! no secret (a database password, a user password, `REVERB_APP_SECRET`, an Instance `.env` value)
-//! is ever plain text on the orders stream. Ported from Orbit's `orbit-nats` `seal.rs` and the
-//! agent's bound database credential (`database_run.rs`): the box holds the params with a binding
-//! to the order's clear fields, so a box lifted into another order, kind or node does not open.
+//! Text sealed to a node's X25519 key, for what passes through somebody who must not read it: the ticket one node gives
+//! another through the Hub, and a session token its node hands to one reader. It is a libsodium sealed box.
 //!
-//! The node makes its key pair the first time its agent starts (at node add) and keeps the secret
-//! half; its heartbeat carries the public half, which the Hub records once.
+//! The node makes its key pair the first time its agent starts and keeps the secret half. Its state carries the public half,
+//! which the Hub records once.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Utc};
 use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use zeroize::{Zeroize as _, Zeroizing};
-
-use crate::Order;
+use zeroize::Zeroizing;
 
 /// A key or a box that does not work. It never says more, so no error carries secret material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,98 +117,9 @@ pub fn seal(recipient: &str, plaintext: &[u8]) -> Result<String, SealError> {
     Ok(STANDARD.encode(sealed))
 }
 
-/// What a box binds the params to: every clear field of the order and the node it is for.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct Binding {
-    id: String,
-    kind: String,
-    node: String,
-    expires_at: DateTime<Utc>,
-}
-
-/// Overwrites every string inside `value` in place so transient JSON trees carrying secrets
-/// (such as one-use JIT configs or tokens) do not linger in heap memory after sealing or decoding.
-pub fn zeroize_value(value: &mut Value) {
-    match value {
-        Value::String(s) => s.zeroize(),
-        Value::Array(items) => {
-            for item in items {
-                zeroize_value(item);
-            }
-        }
-        Value::Object(map) => {
-            for child in map.values_mut() {
-                zeroize_value(child);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-#[derive(Serialize)]
-struct EnvelopeRef<'a> {
-    binding: Binding,
-    params: &'a Value,
-}
-
-#[derive(Deserialize)]
-struct Envelope {
-    binding: Binding,
-    params: Value,
-}
-
-impl Order {
-    /// The order with `params` sealed to `recipient`, the node's public seal key.
-    pub fn sealed(
-        id: String,
-        kind: String,
-        node: &str,
-        params: &Value,
-        expires_at: DateTime<Utc>,
-        recipient: &str,
-    ) -> Result<Self, SealError> {
-        let envelope = EnvelopeRef {
-            binding: Binding {
-                id: id.clone(),
-                kind: kind.clone(),
-                node: node.to_owned(),
-                expires_at,
-            },
-            params,
-        };
-        let plaintext =
-            Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| SealError::Refused)?);
-        Ok(Self {
-            id,
-            kind,
-            sealed: seal(recipient, &plaintext)?,
-            expires_at,
-        })
-    }
-
-    /// The order's params, opened with `node`'s key. Refused when the box does not open with the
-    /// key or was sealed for another order, kind, node or expiry.
-    pub fn open(&self, node: &str, key: &SealKey) -> Result<Value, SealError> {
-        let plaintext = key.unseal(&self.sealed)?;
-        let envelope: Envelope =
-            serde_json::from_slice(&plaintext).map_err(|_| SealError::Refused)?;
-        let expected = Binding {
-            id: self.id.clone(),
-            kind: self.kind.clone(),
-            node: node.to_owned(),
-            expires_at: self.expires_at,
-        };
-        if envelope.binding != expected {
-            return Err(SealError::Refused);
-        }
-        Ok(envelope.params)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn a_box_sealed_to_a_key_opens_only_with_it() {
@@ -229,90 +132,13 @@ mod tests {
         );
     }
 
-    fn order(key: &SealKey, params: &Value) -> Order {
-        Order::sealed(
-            "op.0".into(),
-            "database_user.create".into(),
-            "a",
-            params,
-            "2026-12-07T12:00:00Z".parse().unwrap(),
-            &key.public(),
-        )
-        .unwrap()
-    }
-
-    /// A newer Hub may put more in the box than this agent knows. The agent ignores that and
-    /// still checks every field it knows, so an agent one version behind opens its orders.
-    #[test]
-    fn a_box_with_members_added_later_still_opens_only_for_its_order() {
-        let key = SealKey::generate();
-        let order = order(&key, &json!({}));
-        let envelope = json!({
-            "binding": {
-                "id": order.id, "kind": order.kind, "node": "a", "expires_at": order.expires_at,
-                "added_later": 1
-            },
-            "params": {"n": 1},
-            "added_later": true
-        });
-        let newer = Order {
-            sealed: seal(&key.public(), &serde_json::to_vec(&envelope).unwrap()).unwrap(),
-            ..order
-        };
-        assert_eq!(newer.open("a", &key).unwrap(), json!({"n": 1}));
-        assert_eq!(newer.open("b", &key), Err(SealError::Refused));
-    }
-
-    #[test]
-    fn a_sealed_order_holds_no_param_in_the_clear_and_opens_for_its_node() {
-        let key = SealKey::generate();
-        let params = json!({"username": "app", "password": "hunter2-secret"});
-        let order = order(&key, &params);
-        let wire = serde_json::to_string(&order).unwrap();
-        assert!(!wire.contains("hunter2-secret"), "{wire}");
-        assert!(!wire.contains("username"), "{wire}");
-        assert_eq!(order.open("a", &key).unwrap(), params);
-    }
-
-    #[test]
-    fn another_key_or_node_cannot_open_it() {
-        let key = SealKey::generate();
-        let order = order(&key, &json!({"password": "x"}));
-        assert_eq!(
-            order.open("a", &SealKey::generate()),
-            Err(SealError::Refused)
-        );
-        assert_eq!(order.open("b", &key), Err(SealError::Refused));
-    }
-
-    #[test]
-    fn a_box_moved_to_another_order_does_not_open() {
-        let key = SealKey::generate();
-        let sealed = order(&key, &json!({"password": "x"}));
-        for moved in [
-            Order {
-                id: "op.1".into(),
-                ..sealed.clone()
-            },
-            Order {
-                kind: "database.destroy".into(),
-                ..sealed.clone()
-            },
-            Order {
-                expires_at: sealed.expires_at + chrono::TimeDelta::hours(1),
-                ..sealed.clone()
-            },
-        ] {
-            assert_eq!(moved.open("a", &key), Err(SealError::Refused));
-        }
-    }
-
     #[test]
     fn a_key_survives_its_bytes() {
         let key = SealKey::generate();
         let again = SealKey::from_bytes(key.to_bytes());
         assert_eq!(key.public(), again.public());
-        assert_eq!(order(&key, &json!(1)).open("a", &again).unwrap(), json!(1));
+        let sealed = seal(&key.public(), b"text").unwrap();
+        assert_eq!(again.open_sealed(&sealed).unwrap(), b"text");
     }
 
     #[test]
@@ -364,79 +190,12 @@ mod tests {
         ] {
             let mut forged = point.to_vec();
             forged.extend_from_slice(&[0; 48]);
-            let order = Order {
-                id: "op.0".into(),
-                kind: crate::action::DATABASE_CREATE.into(),
-                sealed: STANDARD.encode(forged),
-                expires_at: "2026-12-07T12:00:00Z".parse().unwrap(),
-            };
-            assert_eq!(order.open("a", &key), Err(SealError::Refused), "{point:?}");
-        }
-    }
-
-    #[test]
-    fn every_order_kind_seals_every_known_secret_field_on_the_wire() {
-        let key = SealKey::generate();
-        let other_key = SealKey::generate();
-        let expires_at = "2026-12-07T12:00:00Z".parse().unwrap();
-        let secret_fields = [
-            ("password", "owner-pw-canary-9f8e7d"),
-            ("owner_password", "owner-alt-canary-8e7d6c"),
-            ("root_password", "admin-pw-canary-7d6c5b"),
-            ("secret", "ws-secret-canary-6c5b4a"),
-            ("previous_secret", "ws-prev-canary-5b4a39"),
-            ("token", "gh-token-canary-4a3928"),
-            ("source_token", "gh-src-canary-4a392a"),
-            ("private_key", "priv-key-canary-392817"),
-            ("auth", "apt-auth-canary-281706"),
-            ("environment", "env-val-canary-1706f5"),
-            ("command", "cmd-secret-canary-06f5e4"),
-            ("sql", "sql-secret-canary-f5e4d3"),
-            ("jit_config", "jit-config-canary-e4d3c2"),
-        ];
-        let mut params = serde_json::Map::new();
-        for (field, value) in secret_fields {
-            params.insert(field.into(), json!(value));
-        }
-        let params = Value::Object(params);
-
-        for kind in crate::action::ALL {
-            let order = Order::sealed(
-                format!("op-{kind}.0"),
-                (*kind).into(),
-                "node-a",
-                &params,
-                expires_at,
-                &key.public(),
-            )
-            .unwrap();
-            let wire_value = serde_json::to_value(&order).unwrap();
-            let mut keys: Vec<&str> = wire_value
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            keys.sort_unstable();
+            let sealed = STANDARD.encode(forged);
             assert_eq!(
-                keys,
-                ["expires_at", "id", "kind", "sealed"],
-                "order {kind} must carry only clear header fields and sealed box"
+                key.open_sealed(&sealed),
+                Err(SealError::Refused),
+                "{point:?}"
             );
-            let wire = serde_json::to_string(&order).unwrap();
-            for (field, value) in secret_fields {
-                assert!(
-                    !wire.contains(value),
-                    "order {kind} leaked plaintext {field} on the wire"
-                );
-                assert!(
-                    !wire.contains(&format!("\"{field}\"")),
-                    "order {kind} exposed unsealed field {field} on the wire"
-                );
-            }
-            assert_eq!(order.open("node-a", &key).unwrap(), params);
-            assert_eq!(order.open("node-a", &other_key), Err(SealError::Refused));
-            assert_eq!(order.open("node-b", &key), Err(SealError::Refused));
         }
     }
 }

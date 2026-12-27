@@ -1,4 +1,4 @@
-//! Tool family handler tests. NATS is not running, so every job that reaches the agent fails as for
+//! Tool family handler tests. There is no message bus, so every job that reaches the agent fails as for
 //! an offline node; the agent paths are proven end to end (see `docs/api/tool`).
 
 use std::collections::BTreeMap;
@@ -49,7 +49,6 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -157,10 +156,7 @@ fn with_release_agent() -> Application {
         })
     });
     crate::app::testing_builder(move |state| {
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(agent.clone()),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent.clone()));
     })
     .create()
 }
@@ -195,7 +191,7 @@ async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
 
 async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat {
     node(name).await;
-    db::set_nats_key(name, &format!("key-{name}"))
+    db::set_node_key(name, &format!("key-{name}"))
         .await
         .unwrap();
     report(state, name, &[]);

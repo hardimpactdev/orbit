@@ -1,14 +1,18 @@
 //! Node routes: nodes, their roles, and a debug route to send an agent an action.
 
+use std::net::SocketAddr;
+
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
-    http::StatusCode,
+    extract::{ConnectInfo, Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use laravel::{container::Inject, http::middleware::Timeout};
+use orbit_hub_core::bus_link::CertifyError;
+use orbit_proto::node_key::{Certify, NodeKey};
 use orbit_proto::{
     ROLES, action, is_mutable_role, is_role, is_singleton_role, ownership_name, roles_conflict,
 };
@@ -19,7 +23,7 @@ use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, p
 use crate::{
     AppState, access,
     bootstrap::{self, Target},
-    converge, db, nats_auth,
+    bus_link, converge, db,
     operations::{self, kind},
     ssh::{self, Endpoint},
 };
@@ -32,6 +36,12 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.get("node:whoami", "/nodes/whoami", whoami);
     route.post("node:self-enroll", "/nodes/whoami/enroll", self_enroll);
     route.http_only("node:self-enroll");
+    route.post(
+        "node:bus-certificate",
+        "/nodes/bus-certificate",
+        bus_certificate,
+    );
+    route.http_only("node:bus-certificate");
     route.get("node:show", "/nodes/{node}", show);
     route.get("doctor", "/nodes/{node}/doctor", show);
     route
@@ -76,10 +86,9 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let liveness = state.presence.of(&n);
     let newest = state.node_states.newest(&n.name);
     let agent = state.presence.last_agent(&n.name);
-    // Observed health reads the bucket report alone: a converge receipt carries no broker observation.
+    // Observed health reads the node's own report alone, never a converge's result.
     let reported = state.node_states.reported(&n.name);
     let wireguard = converge::wireguard_health(&n, liveness, reported.as_ref());
-    let broker = converge::broker_health(&n, liveness, reported.as_ref(), state.broker.agent_url());
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
     let private_route =
         converge::private_route_health(&n, liveness, reported.as_ref(), ctx.hub_destination);
@@ -98,14 +107,13 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "time": newest.as_ref().and_then(|(report, _)| converge::time_observation(&n, report)),
         "dns": newest.as_ref().and_then(|(report, _)| converge::dns_observation(&n, report)),
         "wireguard": wireguard,
-        "broker": broker,
         "dns_resolution": dns_resolution,
         "private_route": private_route,
         "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,
         "created_at": n.created_at,
-        "nats_key": n.nats_key,
+        "node_key": n.node_key,
         "seal_key": n.seal_key,
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
@@ -166,13 +174,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     out
 }
 
-/// The answer that carries a node's new NATS credentials: the nkey seed, shown this once. The
-/// Hub keeps only the public key; the operator installs the seed on the node as the file
-/// `ORBIT_NATS_CREDENTIALS` names (root, mode 0600).
+/// The answer that carries the seed of a node's new key, shown this once. The Hub keeps only the public key; the operator
+/// installs the seed on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600).
 fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
     (
         status,
-        Json(json!({"data": data, "credentials": {"nats_seed": seed}})),
+        Json(json!({"data": data, "credentials": {"node_seed": seed}})),
     )
         .into_response()
 }
@@ -589,7 +596,7 @@ async fn add(
     let input = serde_json::to_value(&target).expect("node.add input serializes");
     let name = target.name.clone();
     ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
-    // node.add issues the node's NATS key and installs its seed over SSH. A node that never
+    // node.add issues the node's key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`), and the
     // serving host's existing agentless record can adopt Orbit Agent in place.
@@ -863,11 +870,11 @@ async fn add_without_agent(
 }
 
 /// Refuses re-keying credentials on a node that is not an active, managed Linux node with a
-/// recorded agent verifier (has checked in and holds a NATS key), matching Orbit's
+/// recorded agent verifier (has checked in and holds a key), matching Orbit's
 /// `RustNodeAgentRekey::admit` (`ManagedNodeEligibility::allows` + recorded agent verifier,
 /// HTTP 409 `node.agent_rekey_ineligible`).
 fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
-    if node.platform == "linux" && node.has_checked_in() && node.nats_key.is_some() {
+    if node.platform == "linux" && node.has_checked_in() && node.node_key.is_some() {
         Ok(())
     } else {
         Err(ApiError::conflict(
@@ -877,8 +884,7 @@ fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
     }
 }
 
-/// Issues the node a new nkey; its previous key stops working at its next authorization (within
-/// 65 minutes). Also forgets the node's seal key, so its next heartbeat records the key its agent
+/// Issues the node a new key; its previous key stops working at once. Also forgets the node's seal key, so its next heartbeat records the key its agent
 /// holds now: the way to rotate credentials or recover a lost key on an active managed Linux node.
 ///
 /// Ported from Orbit's `RustNodeAgentRekey::admit`: takes the per-node Operation lock (`409
@@ -887,27 +893,21 @@ fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
 async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     find_node(&node).await?;
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
-    let (updated, nats_seed) = super::transaction(async || {
+    let (updated, key) = super::transaction(async || {
         ensure_no_running_node_operation(&node).await?;
         let current = find_node(&node).await?;
         check_agent_rekey_eligible(&current)?;
-        let (nats_key, nats_seed) = nats_auth::issue_node_key();
-        db::set_nats_key(&node, &nats_key).await?;
+        let key = NodeKey::generate().map_err(|error| laravel::Error::msg(error.to_string()))?;
+        db::set_node_key(&node, &key.public()).await?;
         let updated = find_node(&node).await?;
-        Ok((updated, nats_seed))
+        Ok((updated, key))
     })
     .await?;
     // The node's seal key is gone; its next state put records the one its agent holds now.
     state.presence.forget(&node);
     state.node_states.forget(&node);
-    // Connections admitted with the old key keep their JWTs until they expire. End them now: the old key no longer
-    // passes the auth callout, so only the agent holding the new seed reconnects.
-    if let Err(error) = nats_auth::disconnect_node(&state, &node).await {
-        tracing::warn!(%node, %error, "disconnecting the node's NATS connections after a key rotation failed");
-    }
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
-        tracing::warn!(%node, %error, "purging the node's state key after a key rotation failed");
-    }
+    // A connection the old key opened ends now, and its certificates are worth nothing.
+    bus_link::changed(&state, "a node's new key").await;
     let tools = db::tools::list(&updated.name).await?;
     let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
@@ -930,7 +930,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 hub_destination: crate::vpn::hub_destination(&state).await?,
             },
         ),
-        &nats_seed,
+        &key.seed(),
     ))
 }
 
@@ -955,7 +955,7 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
         "platform": n.platform,
         "agent": n.agent,
         "online": state.presence.is_online(&n.name),
-        "nats_url": state.broker.agent_url(),
+        "hub_url": state.hub_url.as_ref(),
         "subject_prefix": state.subject_prefix.as_ref(),
         "hub_public_key": db::hub_key::public_key().await?,
     })))
@@ -979,7 +979,7 @@ fn check_self_enroll_platform(node: &db::Node) -> ApiResult<()> {
 /// re-enrollment by name and its caller has Hub authority.
 ///
 /// Any request from the node's WireGuard address acts as the node. A new key ends the running agent's access and
-/// hands the node's NATS identity to whoever asked, so the first enrollment is open to the peer and a repeat is not.
+/// hands the node's identity to whoever asked, so the first enrollment is open to the peer and a repeat is not.
 /// A node whose agent never connected holds no working identity yet: it enrolls again freely, which recovers a seed
 /// lost during setup.
 async fn check_self_enrollment(
@@ -988,7 +988,7 @@ async fn check_self_enrollment(
     node: &db::Node,
     reenroll: bool,
 ) -> ApiResult<()> {
-    if node.nats_key.is_none() || !node.has_checked_in() {
+    if node.node_key.is_none() || !node.has_checked_in() {
         return Ok(());
     }
     if !reenroll {
@@ -1004,7 +1004,7 @@ async fn check_self_enrollment(
 }
 
 /// Self-enrolls the calling Linux or macOS WireGuard peer as a managed Orbit node, issuing a fresh
-/// per-node NATS nkey seed (returned once) and enabling Orbit Agent on the existing record in place.
+/// seed of its key (returned once) and enabling Orbit Agent on the existing record in place.
 /// The optional body `{"reenroll": true}` asks for a new key on an enrolled node
 /// ([`check_self_enrollment`]). iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
 async fn self_enroll(
@@ -1016,36 +1016,21 @@ async fn self_enroll(
     let reenroll = bool_flags(&body, &["reenroll"])?[0];
     let node_name = caller.node.clone();
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name))?;
-    let (updated, nats_seed, rotated_key) = super::transaction(async || {
+    let (updated, key) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
         let current = find_node(&node_name).await?;
         check_self_enroll_platform(&current)?;
         check_self_enrollment(&state, &caller, &current, reenroll).await?;
-        let rotated_key = current.nats_key.is_some();
-        let (nats_key, nats_seed) = nats_auth::issue_node_key();
-        db::enable_node_agent(&node_name, &nats_key).await?;
+        let key = NodeKey::generate().map_err(|error| laravel::Error::msg(error.to_string()))?;
+        db::enable_node_agent(&node_name, &key.public()).await?;
         let updated = find_node(&node_name).await?;
-        Ok((updated, nats_seed, rotated_key))
+        Ok((updated, key))
     })
     .await?;
     state.presence.forget(&node_name);
     state.node_states.forget(&node_name);
-    if rotated_key {
-        if let Err(error) = nats_auth::disconnect_node(&state, &node_name).await {
-            tracing::warn!(
-                node = %node_name,
-                %error,
-                "disconnecting the node's NATS connections after self-enrollment key rotation failed"
-            );
-        }
-        if let Err(error) = crate::presence::purge_node_state(&state, &node_name).await {
-            tracing::warn!(
-                node = %node_name,
-                %error,
-                "purging the node's state key after self-enrollment key rotation failed"
-            );
-        }
-    }
+    // The node may connect from now on, and nobody with the key it had before.
+    bus_link::changed(&state, "a node that enrolled").await;
     let ip = updated
         .wireguard_ip
         .clone()
@@ -1057,12 +1042,46 @@ async fn self_enroll(
             "ip": ip,
             "platform": updated.platform,
             "agent": updated.agent,
-            "nats_url": state.broker.agent_url(),
+            "hub_url": state.hub_url.as_ref(),
             "subject_prefix": state.subject_prefix.as_ref(),
             "hub_public_key": db::hub_key::public_key().await?,
         }),
-        &nats_seed,
+        &key.seed(),
     ))
+}
+
+/// Certifies the calling node's key for the message bus and says where the bus is. The node signs the request with its own
+/// key ([`orbit_proto::node_key`]), so another program at its address gets nothing. Its agent asks when it starts, well
+/// before its certificate ends, and whenever it loses the bus.
+async fn bus_certificate(
+    state: Inject<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Result<Json<Certify>, JsonRejection>,
+) -> ApiResult<Response> {
+    let refused = || {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "node.certificate_refused",
+            "The request is not one this node signed just now.",
+        )
+    };
+    let Extension(ConnectInfo(peer)) = peer.ok_or_else(refused)?;
+    let Json(request) = body?;
+    let certified = bus_link::certify(&state, &request, peer.ip(), Utc::now())
+        .await
+        .map_err(|error| match error {
+            CertifyError::Refused => refused(),
+            CertifyError::KeyInvalid(why) => ApiError::validation("public_key", why),
+            CertifyError::Failed(why) => {
+                tracing::error!(node = %request.node, %why, "a node got no certificate for the bus");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "bus.unavailable",
+                    "The Hub cannot certify the node now.",
+                )
+            }
+        })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], data(certified)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1914,9 +1933,7 @@ mod tests {
                 }
                 _ => Err(ActionError::coded("tool.manager_failed", "apt is locked")),
             });
-            state.bus = std::sync::Arc::new(
-                Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
         })
     }
 
@@ -1995,7 +2012,7 @@ mod tests {
             .await
             .assert_status(StatusCode::FORBIDDEN);
 
-        // Registered macOS peer gets its node identity + NATS coordinates.
+        // Registered macOS peer gets its node identity and the Hub's address.
         let who = app.get("/api/v1/nodes/whoami").with_ip(mac_ip).await;
         who.assert_ok();
         let who_json: serde_json::Value = who.json();
@@ -2003,8 +2020,8 @@ mod tests {
         assert_eq!(who_json["data"]["ip"], "10.44.0.42");
         assert_eq!(who_json["data"]["platform"], "macos");
         assert_eq!(who_json["data"]["agent"], false);
-        // An env-only Hub tells peers the agent URL it always did.
-        assert_eq!(who_json["data"]["nats_url"], "nats://127.0.0.1:4222");
+        // Where its agent asks for a certificate and the address of the bus.
+        assert_eq!(who_json["data"]["hub_url"], "http://10.8.0.1:8080");
 
         // iPhone/iPad peers stay operator devices.
         let refused = app
@@ -2019,23 +2036,23 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
-                .nats_key
+                .node_key
                 .is_none()
         );
 
-        // Linux and macOS peers self-enroll, receive a one-time NATS user seed, and flip agent=true.
+        // Linux and macOS peers self-enroll, receive the seed of their key once, and flip agent=true.
         for (name, ip) in [("linux-op", linux_ip), ("mac-op", mac_ip)] {
             let enrolled = app.post("/api/v1/nodes/whoami/enroll").with_ip(ip).await;
             enrolled.assert_ok();
             let enrolled_json: serde_json::Value = enrolled.json();
             assert_eq!(enrolled_json["data"]["node"], name);
             assert_eq!(enrolled_json["data"]["agent"], true);
-            assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
-            let seed = enrolled_json["credentials"]["nats_seed"].as_str().unwrap();
+            assert_eq!(enrolled_json["data"]["hub_url"], "http://10.8.0.1:8080");
+            let seed = enrolled_json["credentials"]["node_seed"].as_str().unwrap();
             assert!(seed.starts_with("SU"), "{name}");
             let stored = crate::db::get_node(name).await.unwrap().unwrap();
             assert!(stored.agent, "{name}");
-            assert!(stored.nats_key.is_some(), "{name}");
+            assert!(stored.node_key.is_some(), "{name}");
         }
     }
 
@@ -2127,7 +2144,7 @@ mod tests {
         assert_eq!(enrolled["data"]["platform"], "linux");
         assert_eq!(enrolled["data"]["agent"], true);
         assert!(
-            enrolled["credentials"]["nats_seed"]
+            enrolled["credentials"]["node_seed"]
                 .as_str()
                 .unwrap()
                 .starts_with("SU")
@@ -2135,7 +2152,7 @@ mod tests {
 
         let stored = crate::db::get_node("linux-worker").await.unwrap().unwrap();
         assert!(stored.agent);
-        assert!(stored.nats_key.is_some());
+        assert!(stored.node_key.is_some());
         assert_eq!(stored.host, "10.44.0.50");
         assert_eq!(stored.wireguard_ip.as_deref(), Some("10.44.0.50"));
         assert_eq!(
@@ -2201,45 +2218,6 @@ mod tests {
         assert!(env.is_primary_agent, "a refused re-enroll keeps Conn state");
     }
 
-    fn stored_broker_app() -> Application {
-        crate::app::testing_with(stored_broker)
-    }
-
-    fn stored_broker(state: &mut crate::AppState) {
-        let stored = crate::db::broker::BrokerSettings::new(
-            crate::db::broker::BrokerOwner::External,
-            "nats://127.0.0.1:4322",
-            "nats://10.8.0.1:4323",
-        )
-        .unwrap();
-        state.broker = std::sync::Arc::new(orbit_hub_core::EffectiveBroker::from_stored(&stored));
-    }
-
-    #[laravel::test(app = stored_broker_app)]
-    async fn whoami_and_self_enroll_return_the_effective_brokers_agent_url(app: Application) {
-        use orbit_hub_test_support::HubRequests as _;
-        use std::net::Ipv4Addr;
-
-        let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
-        crate::db::access::insert_operator_node(
-            "nicks-mac",
-            &mac_ip.to_string(),
-            "macos",
-            chrono::Utc::now(),
-        )
-        .await
-        .unwrap();
-        let who: serde_json::Value = app.get("/api/v1/nodes/whoami").with_ip(mac_ip).await.json();
-        assert_eq!(who["data"]["nats_url"], "nats://10.8.0.1:4323");
-        let enrolled = app
-            .post("/api/v1/nodes/whoami/enroll")
-            .with_ip(mac_ip)
-            .await;
-        enrolled.assert_ok();
-        let enrolled: serde_json::Value = enrolled.json();
-        assert_eq!(enrolled["data"]["nats_url"], "nats://10.8.0.1:4323");
-    }
-
     #[laravel::test(app = crate::app::testing)]
     async fn self_enroll_issues_no_new_key_to_an_enrolled_node_without_approval(app: Application) {
         use orbit_hub_test_support::{HubRequests as _, SERVING_NODE};
@@ -2257,7 +2235,7 @@ mod tests {
         let enroll = || app.post("/api/v1/nodes/whoami/enroll").with_ip(mac_ip);
         let key = async || {
             let node = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
-            node.nats_key.unwrap()
+            node.node_key.unwrap()
         };
 
         // Until its agent connects, the node holds no working identity: a lost seed is issued again.
@@ -2302,7 +2280,7 @@ mod tests {
         enrolled.assert_ok();
         let enrolled: serde_json::Value = enrolled.json();
         assert!(
-            enrolled["credentials"]["nats_seed"]
+            enrolled["credentials"]["node_seed"]
                 .as_str()
                 .unwrap()
                 .starts_with("SU")
@@ -2334,9 +2312,7 @@ mod tests {
                 }
                 other => panic!("unexpected action {other}"),
             });
-            state.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

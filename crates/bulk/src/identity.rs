@@ -4,7 +4,7 @@
 //! Only the Fleet Root CA itself certifies a principal. Nodes hold intermediate CAs of the same root for their sites, so
 //! a chain through any intermediate proves nothing here, whatever names it may sign ([`direct`]).
 //!
-//! A node makes its key in memory and the Hub certifies the public half over the node's own NATS subject, so no private
+//! A node makes its key in memory and the Hub certifies the public half over the node's own bus subject, so no private
 //! key crosses the wire or reaches a disk.
 
 use std::sync::Arc;
@@ -190,6 +190,12 @@ impl NodeKey {
     #[must_use]
     pub fn public_pem(&self) -> String {
         self.0.public_key_pem()
+    }
+
+    /// The private half, PKCS #8 PEM, for the node's own connection to the message bus.
+    #[must_use]
+    pub fn private_pem(&self) -> String {
+        self.0.serialize_pem()
     }
 
     /// The identity once the Hub certified the key.

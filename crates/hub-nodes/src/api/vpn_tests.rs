@@ -77,9 +77,7 @@ fn vpn_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -318,9 +316,7 @@ fn resolver_agent() -> Application {
             }
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -665,9 +661,7 @@ fn dns_agent() -> Application {
             action::NODE_WIREGUARD_CONVERGE => Ok(json!({"public_key": key(33)})),
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -946,20 +940,22 @@ async fn cluster_dns_reaches_the_dns_holder_while_the_hub_takes_no_orders(app: A
     assert_eq!(last.params["zone"]["suffixes"]["test"], "10.44.0.5");
 }
 
-/// The binary's `dns_pin` hook, signing a pin for the node it is asked about.
+/// The binary's `server_pin` hook, signing a pin for the node it is asked about.
 fn pinning_agent() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new(|kind, params| match kind {
             action::ROLE_ADD => Ok(json!({"role": params["role"], "pin": params["dns"]})),
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
-        state.hooks.dns_pin = Some(|_, node| {
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
+        state.hooks.server_pin = Some(|_, _, node| {
             let node = node.to_owned();
             Box::pin(async move {
-                Some(json!({"commit": "c".repeat(40), "url": format!("grant-for-{node}")}))
+                Some(orbit_proto::server_binary::BinaryPin {
+                    commit: "c".repeat(40),
+                    sha256: "a".repeat(64),
+                    url: format!("grant-for-{node}"),
+                })
             })
         });
     })

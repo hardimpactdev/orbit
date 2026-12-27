@@ -134,7 +134,6 @@ pub enum OrderReceiptOutcome {
 pub(super) async fn send_outcome(
     bus: &Bus,
     node: &str,
-    recipient: &str,
     order: &Order,
     timeout: Duration,
     cancel_retry_budget: Duration,
@@ -152,7 +151,7 @@ pub(super) async fn send_outcome(
         biased;
         () = requested(run.requested.subscribe()) => {
             let call = rpc::CancelOrder { id: order.id.clone(), kind: order.kind.clone() };
-            match bus.call_retrying(node, recipient, &call, Duration::from_secs(5), cancel_retry_budget).await {
+            match bus.call_retrying(node, &call, Duration::from_secs(5), cancel_retry_budget).await {
                 Ok(rpc::CancelOrderReply::Fenced) => {
                     run.stopped.store(true, Ordering::Release);
                     return Ok(OrderReceiptOutcome::FencedPreStart);

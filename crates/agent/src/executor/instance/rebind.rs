@@ -1008,33 +1008,21 @@ fn sync_model_files(
     Ok(changed)
 }
 
-/// How long a lifecycle step waits for the Hub's answer about an Instance's credential.
-const CREDENTIAL_LIMIT: Duration = Duration::from_secs(10);
-
 /// The Hub's record of per-Instance AI Router credentials, as a node asks it.
 pub(super) trait CredentialSource {
     /// The Instance's current credential. The Hub issues one on the first fetch and never reissues a revoked Instance.
     fn fetch(&self, instance_id: i64) -> orbit_ai_forwarder::CredentialDecision;
 }
 
-/// The Hub over the agent's own NATS connection.
+/// The Hub over the message bus.
 struct Hub<'a>(&'a Context);
 
 impl CredentialSource for Hub<'_> {
     fn fetch(&self, instance_id: i64) -> orbit_ai_forwarder::CredentialDecision {
-        let Some(nats) = self.0.nats.as_ref() else {
-            return orbit_ai_forwarder::CredentialDecision::Unavailable;
-        };
-        let hub = orbit_ai_forwarder::CredentialClient::new(
-            nats.client.clone(),
-            &self.0.subject_prefix,
-            &self.0.node,
-        );
-        nats.runtime.block_on(async {
-            tokio::time::timeout(CREDENTIAL_LIMIT, hub.fetch(instance_id))
-                .await
-                .unwrap_or(orbit_ai_forwarder::CredentialDecision::Unavailable)
-        })
+        match &self.0.bus {
+            Some(bus) => crate::model_access::credential(bus, instance_id),
+            None => orbit_ai_forwarder::CredentialDecision::Unavailable,
+        }
     }
 }
 
@@ -1059,7 +1047,7 @@ impl std::fmt::Debug for Provision {
     }
 }
 
-/// What container `name` should hold. Only the Hub decides: nothing is derived from the node's NATS seed, so a seed
+/// What container `name` should hold. Only the Hub decides: nothing is derived from the node's own key, so a key
 /// rotation neither issues, changes nor restores a credential, and a revoked Instance stays without one on every wake,
 /// reconciliation and restart until the Hub reissues it. Each Instance fetches its own, so a copy never keeps its
 /// source's.
@@ -1283,7 +1271,7 @@ fn stale_runtime_files(prefix: &str) -> &'static [&'static str] {
 /// Brings running container `name`'s runtime environment and apt proxy ([`instances::node_bound_files`]) up to this
 /// node's, as `node.converge` does for every running development container. A wake that resumes a frozen container
 /// runs it: the converge skipped that container, so its files may predate the node's runtime folder (such as
-/// `ORBIT_TEST_NATS_SERVER`). Restarts nothing. Answers whether a file changed.
+/// `CONN_OVERLAY_TEST_CHROME`). Restarts nothing. Answers whether a file changed.
 pub(super) fn refresh_running_runtime_env(
     ctx: &Context,
     project: &str,
@@ -2489,34 +2477,22 @@ mod tests {
 
     /// A reconciliation fetches the credential of every container it finds, also of one whose destroy failed.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_fetched_credential_never_ends_a_local_eviction() {
-        use futures::StreamExt as _;
+    async fn a_fetched_credential_never_ends_a_local_eviction() {
         use orbit_ai_forwarder::{
             Admission, CredentialDecision, InstanceCredential, Snapshot, Version,
         };
-        let nats = crate::test_nats::Nats::start().await;
-        let client = async_nats::connect(&nats.url).await.unwrap();
         let mut ctx = crate::executor::tests::ctx();
-        ctx.nats = Some(crate::executor::Nats {
-            client: client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        });
+        let fleet = crate::test_bus::Fleet::new(&ctx.node).await;
+        ctx.bus = Some(fleet.agent());
         let key = InstanceCredential::new(format!("instance-7.{}", "A".repeat(43)));
-        let subject = orbit_ai_forwarder::credential_subject(&ctx.subject_prefix, &ctx.node);
-        let mut requests = client.subscribe(subject).await.unwrap();
-        client.flush().await.unwrap();
-        let issued = serde_json::to_vec(&CredentialDecision::Issued {
+        let issued = serde_json::to_value(CredentialDecision::Issued {
             instance_id: 7,
             credential: key.clone(),
         })
         .unwrap();
-        tokio::spawn(async move {
-            let request = requests.next().await.unwrap();
-            client
-                .publish(request.reply.unwrap(), issued.into())
-                .await
-                .unwrap();
+        fleet.on(orbit_proto::ask::MODEL_CREDENTIAL, move |request| {
+            assert_eq!(request["instance_id"], 7);
+            Ok(issued.clone())
         });
         let state = Snapshot {
             version: Version {
@@ -2531,7 +2507,7 @@ mod tests {
             unissued: Default::default(),
             instances: [7].into(),
         };
-        ctx.model_access.replace(state, &|_| None);
+        ctx.model_access.replace(state);
         ctx.model_access.evict(7);
         let access = std::sync::Arc::clone(&ctx.model_access);
         let fetched = tokio::task::spawn_blocking(move || Hub(&ctx).fetch(7))
@@ -2559,31 +2535,32 @@ mod tests {
         assert_eq!(provision(&Crossed, "instance-2"), Provision::Unknown);
     }
 
-    /// Changing the node's NATS seed neither issues, changes nor invalidates an active credential, nor restores a
+    /// Changing the node's own key neither issues, changes nor invalidates an active credential, nor restores a
     /// revoked one: provisioning reads only the Hub, and the Linux path no longer derives anything from the seed.
     #[test]
     fn a_node_seed_rotation_keeps_active_credentials_and_revocations() {
         let ctx = crate::executor::tests::ctx();
         std::fs::create_dir_all(&ctx.roles.state).unwrap();
         let hub = FakeHub::default();
-        let rotate = |seed: &nkeys::KeyPair| {
-            std::fs::write(&ctx.nats_credentials, seed.seed().unwrap()).unwrap();
+        let rotate = || {
+            let key = orbit_proto::node_key::NodeKey::generate().unwrap();
+            std::fs::write(&ctx.node_key, &*key.seed()).unwrap();
         };
-        rotate(&nkeys::KeyPair::new_user());
+        rotate();
         let active = token_of(provision(&hub, "instance-2"));
         let _ = provision(&hub, "instance-3");
         hub.revoke(3);
-        rotate(&nkeys::KeyPair::new_user());
+        rotate();
         assert_eq!(token_of(provision(&hub, "instance-2")), active);
         assert_eq!(provision(&hub, "instance-3"), Provision::Withdrawn);
         assert_eq!(hub.issued.get(), 2, "a rotation issues nothing");
-        // Without a Hub connection the node derives nothing from its seed.
-        assert!(ctx.nats.is_none());
+        // Without a Hub connection the node derives nothing from its key.
+        assert!(ctx.bus.is_none());
         assert_eq!(provision(&Hub(&ctx), "instance-2"), Provision::Unknown);
         let source = include_str!("rebind.rs");
         let linux = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(!linux.contains(concat!("orbit_ai_forwarder::", "placeholder(")));
-        assert!(!linux.contains(concat!("nats_", "seed(")));
+        assert!(!linux.contains(concat!("node_", "key(")));
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 

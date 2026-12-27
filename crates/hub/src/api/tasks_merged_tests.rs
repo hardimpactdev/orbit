@@ -115,7 +115,7 @@ fn app_with(destroy_fails: Arc<AtomicBool>) -> Application {
     crate::app::testing_builder(move |state| {
         let fails = Arc::clone(&destroy_fails);
         let agent = Agent::new(move |kind, _| order(&fails, kind));
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
     .create()
 }
@@ -129,7 +129,7 @@ fn app_dirty(dirty: Arc<AtomicBool>) -> Application {
     crate::app::testing_builder(move |state| {
         let dirty = Arc::clone(&dirty);
         let agent = Agent::new(move |kind, _| order_with(&AtomicBool::new(false), &dirty, kind));
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
     .create()
 }
@@ -141,7 +141,7 @@ fn app_published() -> Application {
             rpc::kind::TASK_WORK => Ok(published_work()),
             _ => order(&AtomicBool::new(false), kind),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -909,7 +909,7 @@ fn mac_app() -> Application {
             rpc::kind::TASK_WORK => Ok(published_work()),
             _ => order(&AtomicBool::new(false), kind),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -1134,7 +1134,7 @@ fn app_capture(history_fails: bool) -> Application {
             }
             _ => order(&AtomicBool::new(false), kind),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
     .create()
 }

@@ -245,7 +245,7 @@ pub(crate) fn is_recoverable_environment_error(code: Option<&str>) -> bool {
 }
 
 /// True ONLY for transient transport, storage, or timeout errors that can occur strictly BEFORE a
-/// keyed signing `Operation` is admitted into `operation_idempotency_keys` (such as NATS object
+/// keyed signing `Operation` is admitted into `operation_idempotency_keys` (such as object
 /// upload failure, out-bucket preparation failure, or pre-admission transfer timeout).
 ///
 /// Callers MUST verify `idb::find(caller_scope, action::MACOS_APP_SIGN, key).is_none()` before

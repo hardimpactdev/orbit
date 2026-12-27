@@ -765,7 +765,7 @@ async fn execute_single_job_assignment(
     struct ZeroizingValue(serde_json::Value);
     impl Drop for ZeroizingValue {
         fn drop(&mut self) {
-            orbit_proto::seal::zeroize_value(&mut self.0);
+            orbit_proto::zeroize_value(&mut self.0);
         }
     }
 
@@ -1479,7 +1479,7 @@ pub async fn reconcile_quarantined_macos_on_startup(state: AppState, hub: MacosS
 /// Verified quarantine recovery path reusing the unified restart reconciliation engine.
 ///
 /// Called both on Hub startup and pre-admission when quarantine blocks a host slot or target
-/// `scale_set_name`. Short-circuits with zero NATS/GitHub calls when no quarantined rows exist.
+/// `scale_set_name`. Short-circuits with no call to a node or GitHub when no quarantined rows exist.
 /// Clears quarantine ONLY when BOTH Orbit Agent and Hub cleanup positively verify; otherwise leaves
 /// the durable quarantine record intact.
 pub async fn reconcile_quarantined_macos_state(
@@ -1977,29 +1977,13 @@ async fn reconcile_agent_cleanup(
             record.node
         ));
     }
-    let recipient = match db::node_seal_key(&record.node).await {
-        Ok(Some(Some(key))) => key,
-        Ok(_) => {
-            return Err(format!(
-                "Orbit Agent node {} has no active seal key; cannot verify cleanup for order {order_id}",
-                record.node
-            ));
-        }
-        Err(err) => {
-            return Err(format!(
-                "failed to read seal key for node {} during reconciliation: {err}",
-                record.node
-            ));
-        }
-    };
-
     let cancel_call = CancelOrder {
         id: order_id.clone(),
         kind: action::CI_SCALESET_RUN.to_owned(),
     };
     let reply = state
         .bus
-        .call(&record.node, &recipient, &cancel_call, RECOVERY_CANCEL_RPC_TIMEOUT)
+        .call(&record.node, &cancel_call, RECOVERY_CANCEL_RPC_TIMEOUT)
         .await
         .map_err(|_| {
             format!(
@@ -2034,12 +2018,7 @@ async fn reconcile_agent_cleanup(
                     // receipt right after `Signaled` before `wait_order_receipt` subscribed.
                     match state
                         .bus
-                        .call(
-                            &record.node,
-                            &recipient,
-                            &cancel_call,
-                            RECOVERY_CANCEL_RPC_TIMEOUT,
-                        )
+                        .call(&record.node, &cancel_call, RECOVERY_CANCEL_RPC_TIMEOUT)
                         .await
                     {
                         Ok(CancelOrderReply::Finished) => {
@@ -2086,7 +2065,6 @@ async fn recall_and_verify_journal_receipt(
     let receipt = operations::recall_order_journal(
         state,
         &record.node,
-        action::CI_SCALESET_RUN,
         order_id,
         RECOVERY_JOURNAL_RECALL_TIMEOUT,
     )

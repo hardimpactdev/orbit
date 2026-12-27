@@ -7,8 +7,8 @@
 use schemars::SchemaGenerator;
 
 use crate::{
-    BrokerHealth, DnsObservation, DnsResolutionHealth, InstanceResolution, KernelObservation,
-    PrivateRouteHealth, ProjectDestination, RemoteControlToken, TimeObservation, WireGuardHealth,
+    DnsObservation, DnsResolutionHealth, InstanceResolution, KernelObservation, PrivateRouteHealth,
+    ProjectDestination, RemoteControlToken, TimeObservation, WireGuardHealth,
 };
 
 /// Register the Hub operations' answer schemas and the shared Node observation components.
@@ -20,7 +20,6 @@ pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<TimeObservation>();
     generator.subschema_for::<DnsObservation>();
     generator.subschema_for::<WireGuardHealth>();
-    generator.subschema_for::<BrokerHealth>();
     generator.subschema_for::<DnsResolutionHealth>();
     generator.subschema_for::<PrivateRouteHealth>();
     generator.subschema_for::<crate::NodeRemoteControlStatus>();

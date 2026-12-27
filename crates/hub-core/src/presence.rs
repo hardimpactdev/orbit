@@ -1,34 +1,29 @@
-//! Node liveness and node state, driven by NATS connection events and the node state KV bucket
-//! ([`orbit_proto::kv::node_state_bucket`]).
+//! Node liveness and node state, as the message bus and the nodes report them.
 //!
-//! A node is online while it has at least one live **main** agent connection on NATS, tracked from
-//! `$SYS.ACCOUNT.<account>.CONNECT` / `$SYS.ACCOUNT.<account>.DISCONNECT` advisories and seeded via
-//! `$SYS.REQ.SERVER.<server_id>.CONNZ` on startup and every Hub NATS reconnect, in whichever NATS
-//! account the node connects. When a node's last main connection closes, a one-shot
-//! [`DISCONNECT_GRACE`] deadline starts; the node goes offline only if no main connection arrives
-//! first.
+//! A node is online while the bus says so. The bus waits a moment itself before it counts a node out whose connection ended.
+//! When the Hub's own connection to the bus was replaced, the nodes it no longer finds there get [`DISCONNECT_GRACE`] to come
+//! back: a bus that restarted loses all of them at once.
 //!
 //! Transitions between online and offline persist `nodes.offline_since` in SQLite (cleared while
-//! online), emit `node.updated`, and run the online-transition hooks. Agent facts (version,
-//! runtime version, binary digest, seal key, and install record) come from `NodeState.agent` in
-//! the node state KV bucket, ordered by `(boot_id, seq)` and admitted through [`db::admit_presence`].
+//! online), emit `node.updated`, and run the online-transition hooks.
+//!
+//! A node tells its whole [`NodeState`] when it connects, when the Hub came back, and on a change. The newest replaces the
+//! one before, ordered by `(boot_id, seq)`. The Hub keeps it in memory: one that starts knows a node's state once the node
+//! told it. Agent facts (version, runtime version, binary digest, seal key, and install record) come from
+//! `NodeState.agent` and are admitted through [`db::admit_presence`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use async_nats::jetstream::{
-    self,
-    kv::{Entry, Operation, Store},
-    stream,
-};
 use chrono::{DateTime, Utc};
-use futures::{StreamExt, TryStreamExt};
+use orbit_bus_client::client::{Event, Presence as BusPresence};
+use orbit_bus_client::{Client, Error};
+use orbit_bus_proto::Id;
 use orbit_proto::{
-    InstallOutcome, kv, nats as nats_proto, seal,
+    InstallOutcome, ask, seal,
     state::{AgentState, KnownRoles, NodeState},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -37,49 +32,22 @@ use crate::{
     db::{self, SealKeyRecord},
 };
 
-/// Grace period after a node's last main NATS connection closes before marking it offline.
-/// Covers agent swaps and the hourly JWT expiry reconnect without flapping.
+/// How long a node may take to come back to the bus after the Hub's own connection was replaced, before it is offline.
 pub const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
 
-/// Page size for `$SYS.REQ.SERVER.<server_id>.CONNZ` snapshots.
-const CONNZ_PAGE_LIMIT: usize = 1024;
+/// One live connection of a node to the bus.
+pub type ConnId = Id;
 
-/// Identifies one live NATS client connection on one broker server.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ConnId {
-    pub server_id: String,
-    pub cid: u64,
-}
-
-impl ConnId {
-    #[must_use]
-    pub fn new(server_id: impl Into<String>, cid: u64) -> Self {
-        Self {
-            server_id: server_id.into(),
-            cid,
-        }
-    }
-}
-
-/// Whether `client_name` is the main agent NATS connection for `node`:
-/// `orbit-agent <node>` on Linux or `orbit-agent-<node>` on macOS.
-///
-/// Secondary connections opened by an agent (websocket apps, AI forwarder, replica/hub-switch
-/// helpers) use other names and must not count toward node liveness.
-#[must_use]
-pub fn is_main_agent_connection(node: &str, client_name: &str) -> bool {
-    client_name
-        .strip_prefix("orbit-agent ")
-        .or_else(|| client_name.strip_prefix("orbit-agent-"))
-        == Some(node)
-}
+/// The connection of a node in tests.
+#[cfg(any(test, feature = "test-fixtures"))]
+const TEST_CONNECTION: ConnId = Id([1; 16]);
 
 /// A node's agent presence, including operator nodes that run no agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
     /// The node is registered without an agent.
     Agentless,
-    /// The node has a live main NATS connection (or is inside its [`DISCONNECT_GRACE`] window).
+    /// The node is connected to the bus (or is inside its [`DISCONNECT_GRACE`] window).
     Online,
     /// The node checked in before but has no live main connection. `since` is when it went offline,
     /// persisted in SQLite across Hub restarts.
@@ -131,12 +99,12 @@ impl Liveness {
 /// Per-node live connection and agent-facts state held by [`Presence`].
 #[derive(Debug, Clone, Default)]
 struct NodePresence {
-    /// Live main NATS connections (`(server_id, cid)`).
-    connections: HashSet<ConnId>,
-    /// Bumped on every connection-set change so a one-shot grace deadline only expires the
+    /// Its newest connection to the bus.
+    connection: Option<ConnId>,
+    /// Bumped on every connection change so a one-shot grace deadline only expires the
     /// disconnect it was armed for.
     conn_gen: u64,
-    /// True while `connections` is non-empty or a [`DISCONNECT_GRACE`] deadline is pending.
+    /// True while there is a `connection` or a [`DISCONNECT_GRACE`] deadline is pending.
     online: bool,
     /// In-memory mirror of `nodes.offline_since` while offline.
     offline_since: Option<DateTime<Utc>>,
@@ -146,7 +114,7 @@ struct NodePresence {
     agent: Option<AgentState>,
 }
 
-/// The Hub's live view of node presence (from NATS connection events) and admitted agent facts
+/// The Hub's live view of node presence (from the bus) and admitted agent facts
 /// (from `NodeState.agent`). Every change bumps [`Presence::changes`].
 #[derive(Clone)]
 pub struct Presence {
@@ -167,8 +135,10 @@ impl Default for Presence {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ConnectionChange {
-    Duplicate,
-    Added,
+    /// It is the one that is known.
+    Same,
+    /// The node connected again.
+    Replaced,
     CameOnline,
 }
 
@@ -180,41 +150,38 @@ struct Reconciliation {
 }
 
 impl Presence {
-    /// Records a main NATS connection `conn` for `node` at `at`, cancelling any pending disconnect
-    /// grace deadline. A buffered advisory can repeat a connection already seen in CONNZ.
+    /// Records the connection `conn` for `node` at `at`, cancelling any pending disconnect
+    /// grace deadline. The bus can repeat a connection.
     fn connect(&self, node: &str, conn: ConnId, at: DateTime<Utc>) -> ConnectionChange {
         self.cancel_grace(node);
         let change = {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let entry = nodes.entry(node.to_owned()).or_default();
-            let added = entry.connections.insert(conn);
+            let replaced = entry.connection.replace(conn) != Some(conn);
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
             entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
             entry.offline_since = None;
             if !std::mem::replace(&mut entry.online, true) {
                 ConnectionChange::CameOnline
-            } else if added {
-                ConnectionChange::Added
+            } else if replaced {
+                ConnectionChange::Replaced
             } else {
-                ConnectionChange::Duplicate
+                ConnectionChange::Same
             }
         };
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
         change
     }
 
-    /// Removes a main NATS connection `conn` for `node`. When the last main connection closes while
-    /// the node is online, returns `Some(conn_gen)` so the caller arms a one-shot
-    /// [`DISCONNECT_GRACE`] deadline; the node stays online until that deadline expires.
-    pub(crate) fn disconnect(&self, node: &str, conn: &ConnId) -> Option<u64> {
+    /// The bus counted `node` out. While the node is online this returns `Some(conn_gen)`, so the caller arms a deadline;
+    /// the node stays online until that expires.
+    fn leave(&self, node: &str) -> Option<u64> {
         let mut nodes = self.nodes.write().expect("presence lock poisoned");
         let entry = nodes.get_mut(node)?;
-        if !entry.connections.remove(conn) {
+        if !entry.online {
             return None;
         }
-        if !entry.connections.is_empty() || !entry.online {
-            return None;
-        }
+        entry.connection = None;
         entry.conn_gen = entry.conn_gen.wrapping_add(1);
         Some(entry.conn_gen)
     }
@@ -227,7 +194,7 @@ impl Presence {
             let Some(entry) = nodes.get_mut(node) else {
                 return false;
             };
-            if entry.conn_gen != expected_gen || !entry.connections.is_empty() || !entry.online {
+            if entry.conn_gen != expected_gen || entry.connection.is_some() || !entry.online {
                 return false;
             }
             entry.online = false;
@@ -244,24 +211,16 @@ impl Presence {
         went_offline
     }
 
-    /// Replaces the live connection sets from a CONNZ snapshot taken at `at`.
-    fn reconcile_connz(
-        &self,
-        snapshot: HashMap<String, HashSet<ConnId>>,
-        at: DateTime<Utc>,
-    ) -> Reconciliation {
+    /// Replaces the live connections with everything the bus had at `at`.
+    fn reconcile(&self, snapshot: HashMap<String, ConnId>, at: DateTime<Utc>) -> Reconciliation {
         let mut changes = Reconciliation::default();
         {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
-            for (node, conns) in &snapshot {
-                if conns.is_empty() {
-                    continue;
-                }
+            for (node, connection) in &snapshot {
                 let entry = nodes.entry(node.clone()).or_default();
-                changes
-                    .gained
-                    .extend(conns.difference(&entry.connections).map(|_| node.clone()));
-                entry.connections.clone_from(conns);
+                if entry.connection.replace(*connection) != Some(*connection) {
+                    changes.gained.push(node.clone());
+                }
                 entry.conn_gen = entry.conn_gen.wrapping_add(1);
                 entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
                 entry.offline_since = None;
@@ -270,17 +229,15 @@ impl Presence {
                 }
             }
             for (node, entry) in nodes.iter_mut() {
-                if entry.online && !snapshot.get(node).is_some_and(|conns| !conns.is_empty()) {
-                    entry.connections.clear();
+                if entry.online && !snapshot.contains_key(node) {
+                    entry.connection = None;
                     entry.conn_gen = entry.conn_gen.wrapping_add(1);
                     changes.need_grace.push((node.clone(), entry.conn_gen));
                 }
             }
         }
-        for (node, conns) in &snapshot {
-            if !conns.is_empty() {
-                self.cancel_grace(node);
-            }
+        for node in snapshot.keys() {
+            self.cancel_grace(node);
         }
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
         changes
@@ -327,17 +284,6 @@ impl Presence {
         {
             old.abort();
         }
-    }
-
-    /// Number of currently tracked live main connections for `node`.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn connection_count(&self, node: &str) -> usize {
-        self.nodes
-            .read()
-            .expect("presence lock poisoned")
-            .get(node)
-            .map_or(0, |s| s.connections.len())
     }
 
     /// Forgets the node: it was removed, or got new credentials, so its next `NodeState` is
@@ -438,6 +384,14 @@ impl Presence {
         self.seen(node).is_some_and(|s| s.online)
     }
 
+    /// The nodes that are online now.
+    #[must_use]
+    pub fn online(&self) -> Vec<String> {
+        let nodes = self.nodes.read().expect("presence lock poisoned");
+        let online = nodes.iter().filter(|(_, node)| node.online);
+        online.map(|(name, _)| name.clone()).collect()
+    }
+
     /// A receiver that changes on every connection change, agent update, expiry, or forget.
     #[must_use]
     pub fn changes(&self) -> watch::Receiver<u64> {
@@ -502,11 +456,11 @@ impl Presence {
             entry.last_seen = Some(at);
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
             if recent {
-                entry.connections.insert(ConnId::new("test", 1));
+                entry.connection = Some(TEST_CONNECTION);
                 entry.online = true;
                 entry.offline_since = None;
             } else {
-                entry.connections.clear();
+                entry.connection = None;
                 entry.online = false;
                 entry.offline_since = Some(at);
             }
@@ -537,15 +491,15 @@ pub async fn test_seen(node: &str, version: &str, at: DateTime<Utc>) -> db::Resu
     Ok(true)
 }
 
-/// Drives the live online-transition path for `node` in tests (matching a main NATS CONNECT
-/// advisory), clearing `offline_since`, emitting `node.updated`, and firing ingress catch-up,
+/// Drives the live online-transition path for `node` in tests (as when the bus
+/// reports it), clearing `offline_since`, emitting `node.updated`, and firing ingress catch-up,
 /// fleet rollout wake, task capacity/agent-return wake, replica retry, and macOS LAN peer sync.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_come_online(state: &AppState, node: &str, at: DateTime<Utc>) -> db::Result<bool> {
     if db::get_node(node).await?.is_none() {
         return Ok(false);
     }
-    Ok(main_connected(state, node, ConnId::new("test", 1), at).await)
+    Ok(main_connected(state, node, TEST_CONNECTION, at).await)
 }
 
 /// A synthetic heartbeat for test fixtures that mutate agent facts via [`Presence::test_put`].
@@ -576,7 +530,7 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
     }
 }
 
-/// Drives the live `NodeState` KV intake path (including `nats_key` check, `(boot_id, seq)`
+/// Drives the live `NodeState` intake path (including `node_key` check, `(boot_id, seq)`
 /// ordering, `NodeState.agent` admission, and `record_state`) AND ensures `node` is online if
 /// `connect` is true, for tests.
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -590,355 +544,11 @@ pub async fn test_node_state_put(
     let payload = serde_json::to_vec(&observed).expect("NodeState serializes");
     if connect
         && let Ok(Some(record)) = db::get_node(&node).await
-        && record.nats_key.is_some()
+        && record.node_key.is_some()
     {
-        main_connected(state, &node, ConnId::new("test", 1), at).await;
+        main_connected(state, &node, TEST_CONNECTION, at).await;
     }
     apply_node_state_bytes(state, &node, &payload, at, true).await
-}
-
-/// The stream config of the node state KV bucket: one value per key with no max age, so a quiet
-/// online node's state stays current and an offline node's last state remains visible until it
-/// reconnects or is forgotten. No rollups, so a node's put can never purge another node's key, and
-/// no per-message TTL.
-fn bucket_config(bucket: &str) -> stream::Config {
-    stream::Config {
-        name: format!("KV_{bucket}"),
-        subjects: vec![kv::key_subject(bucket, ">")],
-        max_messages_per_subject: 1,
-        max_age: Duration::ZERO,
-        storage: stream::StorageType::File,
-        num_replicas: 1,
-        discard: stream::DiscardPolicy::New,
-        allow_direct: true,
-        deny_delete: true,
-        deny_purge: false,
-        allow_rollup: false,
-        ..Default::default()
-    }
-}
-
-/// Makes (or brings up to date) the node state KV bucket.
-pub async fn bucket(nats: &async_nats::Client, prefix: &str) -> anyhow::Result<Store> {
-    let js = jetstream::new(nats.clone());
-    let name = kv::node_state_bucket(prefix);
-    js.create_or_update_stream(bucket_config(&name))
-        .await
-        .map_err(|e| anyhow::anyhow!("make KV bucket {name}: {e}"))?;
-    js.get_key_value(&name)
-        .await
-        .map_err(|e| anyhow::anyhow!("open KV bucket {name}: {e}"))
-}
-
-/// Purges `node`'s key from the `orbit_node_state` JetStream KV bucket so a removed, revoked, or
-/// rekeyed node's old `NodeState` (including its `seal_key`) cannot be reseeded later if the name
-/// is reused.
-pub async fn purge_node_state(state: &AppState, node: &str) -> anyhow::Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        purge_node_state_on(&state.nats, &state.subject_prefix, node),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("NATS node state purge timed out"))?
-}
-
-pub(crate) async fn purge_node_state_on(
-    nats: &async_nats::Client,
-    prefix: &str,
-    node: &str,
-) -> anyhow::Result<()> {
-    let server = nats.server_info().server_id;
-    anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
-    let js = jetstream::new(nats.clone());
-    let bucket_name = kv::node_state_bucket(prefix);
-    let stream_name = format!("KV_{bucket_name}");
-    let stream = match js.get_stream(&stream_name).await {
-        Ok(stream) => stream,
-        Err(err)
-            if matches!(
-                err.kind(),
-                jetstream::context::GetStreamErrorKind::JetStream(e)
-                    if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(err) => {
-            return Err(anyhow::anyhow!(
-                "open node state stream {stream_name}: {err}"
-            ));
-        }
-    };
-    let subject = kv::node_state_subject(prefix, node);
-    stream
-        .purge()
-        .filter(&subject)
-        .await
-        .map_err(|e| anyhow::anyhow!("purge node state key {subject}: {e}"))?;
-    Ok(())
-}
-
-/// A bucket's current values and the stream sequence they were read at: a watch from the next
-/// sequence misses nothing.
-async fn snapshot(store: &Store) -> anyhow::Result<(Vec<Entry>, u64)> {
-    let mut stream = store.stream.clone();
-    let last = stream.info().await?.state.last_sequence;
-    let keys: Vec<String> = store.keys().await?.try_collect().await?;
-    let mut entries = Vec::new();
-    for key in keys {
-        if let Some(entry) = store.entry(key).await? {
-            entries.push(entry);
-        }
-    }
-    Ok((entries, last))
-}
-
-/// The stored time of an entry on the Hub's clock: never later than now.
-fn stored_at(entry: &Entry, now: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp(entry.created.unix_timestamp(), entry.created.nanosecond())
-        .map_or(now, |at| at.min(now))
-}
-
-// ---- NATS advisory & CONNZ wire payloads ----
-
-#[derive(Debug, Deserialize)]
-struct Advisory {
-    server: AdvisoryServer,
-    client: AdvisoryClient,
-}
-
-#[derive(Debug, Deserialize)]
-struct AdvisoryServer {
-    id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AdvisoryClient {
-    id: u64,
-    #[serde(default)]
-    user: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ConnzQuery {
-    auth: bool,
-    offset: usize,
-    limit: usize,
-}
-
-#[derive(Deserialize)]
-struct SystemReply<T> {
-    data: Option<T>,
-    error: Option<SystemError>,
-}
-
-#[derive(Deserialize)]
-struct SystemError {
-    code: u16,
-    description: String,
-}
-
-#[derive(Deserialize)]
-struct ConnzData {
-    #[serde(default)]
-    total: usize,
-    #[serde(default)]
-    connections: Vec<ConnzConnection>,
-}
-
-#[derive(Deserialize)]
-struct ConnzConnection {
-    cid: u64,
-    #[serde(default)]
-    name: Option<String>,
-    /// The account the connection was admitted to; none while it waits for the auth callout.
-    #[serde(default)]
-    account: Option<String>,
-    #[serde(default)]
-    authorized_user: Option<String>,
-    #[serde(default)]
-    user: Option<String>,
-}
-
-impl ConnzConnection {
-    fn nkey(&self) -> Option<&str> {
-        self.authorized_user
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.user.as_deref().filter(|s| !s.is_empty()))
-    }
-}
-
-/// Fetches every admitted connection of the broker, in every account, from `$SYS.REQ.SERVER.<server_id>.CONNZ` in pages of
-/// `page` (at least 2): its ID, its user and its client name, empty for a client that gave none.
-///
-/// The server ID is the one Hub is connected to now: a restarted broker has another.
-pub(crate) async fn fetch_connz(
-    nats: &async_nats::Client,
-    page: usize,
-) -> anyhow::Result<Vec<(ConnId, String, String)>> {
-    let server_id = nats.server_info().server_id;
-    anyhow::ensure!(!server_id.is_empty(), "NATS server is not connected");
-    let subject = format!("{}.{server_id}.CONNZ", nats_proto::SERVER_REQUEST);
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    let mut last_cid = None;
-    loop {
-        let payload = serde_json::to_vec(&ConnzQuery {
-            auth: true,
-            offset,
-            limit: page,
-        })?;
-        let response = nats
-            .request(subject.clone(), payload.into())
-            .await
-            .map_err(|e| anyhow::anyhow!("request {subject}: {e}"))?;
-        let reply: SystemReply<ConnzData> = serde_json::from_slice(&response.payload)?;
-        if let Some(error) = reply.error {
-            anyhow::bail!("NATS CONNZ failed ({}): {}", error.code, error.description);
-        }
-        let Some(data) = reply.data else {
-            anyhow::bail!("NATS CONNZ reply carried no data");
-        };
-        // Connections come sorted by ID, and each page starts with the last one of the page before. When it does not, a
-        // connection closed in between and moved the ones after it, so this page may have skipped one: start over.
-        if last_cid.is_some() && data.connections.first().map(|conn| conn.cid) != last_cid {
-            out.clear();
-            offset = 0;
-            last_cid = None;
-            continue;
-        }
-        let end = offset + data.connections.len();
-        let repeated = usize::from(last_cid.is_some());
-        last_cid = data.connections.last().map(|conn| conn.cid);
-        for conn in data.connections.into_iter().skip(repeated) {
-            // Before the auth callout admits a connection, its nkey is only a claim.
-            if conn.account.as_deref().is_none_or(str::is_empty) {
-                continue;
-            }
-            let Some(nkey) = conn.nkey() else {
-                continue;
-            };
-            out.push((
-                ConnId::new(server_id.clone(), conn.cid),
-                nkey.to_owned(),
-                conn.name.clone().unwrap_or_default(),
-            ));
-        }
-        if last_cid.is_none() || end >= data.total {
-            break;
-        }
-        offset = end - 1;
-    }
-    Ok(out)
-}
-
-/// Waits until the main agent connection of `node`, whose nkey is `nats_key`, is live under that name, at most `within`.
-/// It subscribes to the connect advisories before it reads the live connections, so it misses none in between.
-///
-/// # Errors
-/// Fails when the broker does not answer, or the agent does not connect in time.
-pub async fn await_agent(
-    nats: &async_nats::Client,
-    node: &str,
-    nats_key: &str,
-    within: Duration,
-) -> anyhow::Result<()> {
-    let wait = async {
-        let mut connects = nats.subscribe(nats_proto::CONNECT_ADVISORY).await?;
-        nats.flush().await?;
-        loop {
-            if agent_connected(nats, node, nats_key).await? {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                connects.next().await.is_some(),
-                "the NATS connect advisories ended"
-            );
-        }
-    };
-    tokio::time::timeout(within, wait).await.map_err(|_| {
-        anyhow::anyhow!(
-            "the agent did not connect to NATS as {node} within {}s",
-            within.as_secs()
-        )
-    })?
-}
-
-/// Whether the main agent connection of `node`, whose nkey is `nats_key`, is live under that name at the moment.
-///
-/// # Errors
-/// Fails when the broker does not answer.
-pub async fn agent_connected(
-    nats: &async_nats::Client,
-    node: &str,
-    nats_key: &str,
-) -> anyhow::Result<bool> {
-    // The callout names an admitted agent after the node its nkey belongs to.
-    let user = format!("node-{node}");
-    Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
-        .await?
-        .iter()
-        .any(|(_, admitted, name)| {
-            (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
-        }))
-}
-
-/// The client names of the live connections admitted as the user `nkey`, `(unnamed)` for a client that gave none.
-///
-/// # Errors
-/// Fails when the broker does not answer.
-pub async fn connected_as(nats: &async_nats::Client, nkey: &str) -> anyhow::Result<Vec<String>> {
-    Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
-        .await?
-        .into_iter()
-        .filter(|(_, user, _)| user == nkey)
-        .map(|(_, _, name)| {
-            if name.is_empty() {
-                "(unnamed)".to_owned()
-            } else {
-                name
-            }
-        })
-        .collect())
-}
-
-/// Resolves a `(user, client_name)` pair from a NATS advisory or CONNZ record to a managed node
-/// name when the connection is that node's main agent connection.
-///
-/// Hub's auth callout (`crate::nats_auth`) authenticates each node by `db::node_by_nats_key` and
-/// stamps `name = "node-<node>"` (`sub = <nkey>`) on the issued user JWT; `nats-server` reports
-/// that authenticated username in `client.user` / `authorized_user` (or the `U...` nkey when no
-/// `name` claim is set). Both forms are resolved here, and `require_keyed` refuses unkeyed or
-/// unknown nodes on connect/seed.
-async fn resolve_main_node(user: &str, client_name: &str, require_keyed: bool) -> Option<String> {
-    if let Some(node) = user.strip_prefix("node-") {
-        if !is_main_agent_connection(node, client_name) {
-            return None;
-        }
-        if !require_keyed {
-            return Some(node.to_owned());
-        }
-        return match db::get_node(node).await {
-            Ok(Some(record)) if record.nats_key.is_some() => Some(record.name),
-            Ok(_) => None,
-            Err(err) => {
-                tracing::warn!(node, %err, "lookup node for NATS connection");
-                None
-            }
-        };
-    }
-    let node = match db::node_by_nats_key(user).await {
-        Ok(Some(node)) => node,
-        Ok(None) => return None,
-        Err(err) => {
-            tracing::warn!(%err, "lookup node by NATS key");
-            return None;
-        }
-    };
-    is_main_agent_connection(&node, client_name).then_some(node)
 }
 
 /// Arms a one-shot [`DISCONNECT_GRACE`] deadline for `node`. When it fires, if `conn_gen` still
@@ -961,9 +571,10 @@ fn schedule_grace(presence: Presence, node: String, conn_gen: u64, delay: Durati
     presence.install_grace_handle(node, handle);
 }
 
-pub(crate) async fn apply_connz(
+/// Takes everything the bus has as the truth.
+async fn apply_all(
     state: &AppState,
-    live: HashMap<String, HashSet<ConnId>>,
+    live: HashMap<String, ConnId>,
     queue_events: bool,
     grace: Duration,
 ) {
@@ -972,8 +583,8 @@ pub(crate) async fn apply_connz(
         came_online,
         gained,
         need_grace,
-    } = state.presence.reconcile_connz(live, now);
-    // The startup snapshot can be the only indication of an existing connection.
+    } = state.presence.reconcile(live, now);
+    // It can be the only indication of an existing connection.
     for node in gained {
         state.catalog_ready.node(&node);
         db::annotations::Resend::Node(node).after_commit().await;
@@ -991,58 +602,46 @@ pub(crate) async fn apply_connz(
     }
 }
 
-/// Whether `subject` is exactly `$SYS.ACCOUNT.<account>.CONNECT` (`true`) or
-/// `$SYS.ACCOUNT.<account>.DISCONNECT` (`false`); `None` for any other subject.
-fn advisory_connects(subject: &str) -> Option<bool> {
-    let (account, event) = subject.strip_prefix("$SYS.ACCOUNT.")?.split_once('.')?;
-    if !orbit_proto::is_subject_token(account) {
-        return None;
-    }
-    match event {
-        "CONNECT" => Some(true),
-        "DISCONNECT" => Some(false),
-        _ => None,
-    }
+/// Tests: the bus says that `node` has the connection `id`, or none any more.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_connection(state: &AppState, node: &str, id: Option<u8>) {
+    let change = BusPresence {
+        node: node.into(),
+        connection_id: id.map(|id| Id([id; 16])),
+    };
+    apply_one(state, change).await;
 }
 
-/// Handles one connect or disconnect advisory message of any account.
-pub(crate) async fn apply_advisory(
-    state: &AppState,
-    subject: &str,
-    payload: &[u8],
-    grace: Duration,
-) {
-    let Some(is_connect) = advisory_connects(subject) else {
-        return;
-    };
-    let advisory: Advisory = match serde_json::from_slice(payload) {
-        Ok(a) => a,
-        Err(err) => {
-            tracing::warn!(subject, %err, "bad NATS connection advisory");
-            return;
+/// Tests: the bus told everybody who is there, as it does first on each connection.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_snapshot(state: &AppState, live: &[(&str, u8)]) {
+    let live = live
+        .iter()
+        .map(|(node, id)| ((*node).to_owned(), Id([*id; 16])))
+        .collect();
+    apply_all(state, live, false, DISCONNECT_GRACE).await;
+}
+
+/// Takes one change the bus reports.
+async fn apply_one(state: &AppState, change: BusPresence) {
+    let node = change.node;
+    match change.connection_id {
+        Some(connection) => {
+            main_connected(state, &node, connection, Utc::now()).await;
         }
-    };
-    let (Some(user), Some(client_name)) = (
-        advisory.client.user.as_deref(),
-        advisory.client.name.as_deref(),
-    ) else {
-        return;
-    };
-    let Some(node) = resolve_main_node(user, client_name, is_connect).await else {
-        return;
-    };
-    let conn = ConnId::new(advisory.server.id, advisory.client.id);
-    if is_connect {
-        main_connected(state, &node, conn, Utc::now()).await;
-    } else if let Some(conn_gen) = state.presence.disconnect(&node, &conn) {
-        schedule_grace(state.presence.clone(), node, conn_gen, grace);
+        // The bus waited for it already.
+        None => {
+            if let Some(conn_gen) = state.presence.leave(&node) {
+                schedule_grace(state.presence.clone(), node, conn_gen, Duration::ZERO);
+            }
+        }
     }
 }
 
 /// A new connection can restore delivery during grace without changing liveness.
 async fn main_connected(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
     let change = state.presence.connect(node, conn, at);
-    if change != ConnectionChange::Duplicate {
+    if change != ConnectionChange::Same {
         state.catalog_ready.node(node);
         db::annotations::Resend::Node(node.to_owned())
             .after_commit()
@@ -1087,14 +686,6 @@ fn sync_cluster_lan(state: &AppState, node: &str) {
     laravel::task::spawn(async move {
         sync(&state, &node).await;
     });
-}
-
-/// Follows NATS connection advisories and the node state KV bucket for the Hub's life.
-struct Follower {
-    state: AppState,
-    node_states: Store,
-    grace: Duration,
-    connz_page: usize,
 }
 
 /// Whether a Mac reports device platforms that are still starting.
@@ -1189,7 +780,7 @@ async fn record_state(
     }
 }
 
-/// Reconciles the fleet's desired Cluster LAN peer policy once after a KV seed.
+/// Reconciles the fleet's desired Cluster LAN peer policy once.
 /// Digest comparison in `vpn::refresh_peers` suppresses delivery when nothing changed.
 fn reconcile_vpn_peers(state: &AppState) {
     let Some(refresh) = state.hooks.refresh_vpn_peers else {
@@ -1214,7 +805,7 @@ pub async fn test_go_offline(state: &AppState, node: &str, at: DateTime<Utc>) {
         let Some(entry) = nodes.get_mut(node) else {
             return;
         };
-        entry.connections.clear();
+        entry.connection = None;
         entry.conn_gen = entry.conn_gen.wrapping_add(1);
         entry.conn_gen
     };
@@ -1223,8 +814,8 @@ pub async fn test_go_offline(state: &AppState, node: &str, at: DateTime<Utc>) {
     }
 }
 
-/// Simulates a KV reseed after a watch outage in tests: records `states` with `queue_events = false`
-/// (exact same path as `Follower::seed`), then reconciles desired peer policy once.
+/// Simulates reports that arrive while the Hub starts in tests: records `states` with `queue_events = false`
+///, then reconciles desired peer policy once.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_reseed_node_states(
     state: &AppState,
@@ -1240,8 +831,8 @@ pub async fn test_reseed_node_states(
     Ok(())
 }
 
-/// Drives the live node state path for `observed` in tests (matching a node state KV put without
-/// requiring a `nats_key`).
+/// Drives the live node state path for `observed` in tests (matching a node's report without
+/// requiring a `node_key`).
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_report(
     state: &AppState,
@@ -1281,7 +872,7 @@ fn refresh_cluster_lan_peers(state: &AppState, node: &str) {
     });
 }
 
-/// Processes one raw `NodeState` KV put payload for `key` stored at `at`. Returns whether the put
+/// Takes the raw `NodeState` that node `key` told at `at`. Returns whether it
 /// was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
 async fn apply_node_state_bytes(
     state: &AppState,
@@ -1293,7 +884,7 @@ async fn apply_node_state_bytes(
     let observed: NodeState = match serde_json::from_slice(value) {
         Ok(s) => s,
         Err(err) => {
-            tracing::warn!(node = %key, %err, "bad node state");
+            tracing::warn!(node = %key, line = err.line(), column = err.column(), "bad node state");
             return false;
         }
     };
@@ -1303,7 +894,7 @@ async fn apply_node_state_bytes(
     }
     let known_roles = serde_json::from_slice::<KnownRoles>(value).unwrap_or_default();
     let node_record = match db::get_node(&observed.node).await {
-        Ok(Some(n)) if n.nats_key.is_some() => n,
+        Ok(Some(n)) if n.node_key.is_some() => n,
         Ok(_) => return false,
         Err(err) => {
             tracing::error!(%err, "read node for state");
@@ -1322,7 +913,7 @@ async fn apply_node_state_bytes(
     if !observed.instance_power.is_empty() || !observed.vm_observations.is_empty() {
         let state = state.clone();
         let report = observed.clone();
-        // An observed wake can wait for Conn revocations. Do not block the presence watch.
+        // An observed wake can wait for Conn revocations. Do not hold up the node.
         laravel::task::spawn(async move { crate::power_notices::reconcile(&state, &report).await });
     }
     if node_record.platform == "macos" && node_record.agent && !observed.tools.is_empty() {
@@ -1407,100 +998,6 @@ async fn apply_agent_state(
     }
 }
 
-impl Follower {
-    /// Takes one node state entry from a node the Hub knows. A seed (`queue_events` false)
-    /// wakes nothing.
-    async fn node_state(&self, entry: Entry, queue_events: bool) {
-        if entry.operation != Operation::Put {
-            let was_on_lan = if queue_events {
-                match db::get_node(&entry.key).await {
-                    Ok(Some(node)) if node.platform != "linux" => node
-                        .lan_ip
-                        .as_deref()
-                        .and_then(crate::lan::private_host)
-                        .is_some_and(|ip| self.state.node_states.has_lan_address(&node.name, ip)),
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            self.state.node_states.forget(&entry.key);
-            if was_on_lan {
-                refresh_cluster_lan_peers(&self.state, &entry.key);
-            }
-            return;
-        }
-        let at = stored_at(&entry, Utc::now());
-        apply_node_state_bytes(&self.state, &entry.key, &entry.value, at, queue_events).await;
-    }
-
-    /// Subscribes to NATS connection advisories FIRST, then takes a CONNZ snapshot and reconciles
-    /// the online set from it, then seeds `NodeState` from KV.
-    async fn seed(&mut self, queue_events: bool) -> anyhow::Result<(async_nats::Subscriber, u64)> {
-        // Subscribe BEFORE CONNZ so no connect/disconnect occurring during the snapshot is missed.
-        let advisories = self
-            .state
-            .nats
-            .subscribe(nats_proto::ACCOUNT_ADVISORY_WILDCARD)
-            .await?;
-        self.state.nats.flush().await?;
-
-        let raw = fetch_connz(&self.state.nats, self.connz_page).await?;
-        let mut live: HashMap<String, HashSet<ConnId>> = HashMap::new();
-        for (conn, user, client_name) in raw {
-            if let Some(node) = resolve_main_node(&user, &client_name, true).await {
-                live.entry(node).or_default().insert(conn);
-            }
-        }
-        apply_connz(&self.state, live, queue_events, self.grace).await;
-
-        let (entries, state_seq) = snapshot(&self.node_states).await?;
-        for entry in entries {
-            self.node_state(entry, queue_events).await;
-        }
-        if queue_events {
-            reconcile_vpn_peers(&self.state);
-        }
-        Ok((advisories, state_seq))
-    }
-
-    /// Follows NATS connection advisories and the node state KV bucket until a stream ends or Hub
-    /// reconnects to NATS.
-    async fn follow(
-        &mut self,
-        mut advisories: async_nats::Subscriber,
-        state_seq: u64,
-        nats_connection: &mut watch::Receiver<(u64, bool)>,
-    ) -> anyhow::Result<()> {
-        let mut states = self
-            .node_states
-            .watch_all_from_revision(state_seq + 1)
-            .await?;
-        loop {
-            tokio::select! {
-                msg = advisories.next() => {
-                    let msg = msg.ok_or_else(|| anyhow::anyhow!("NATS advisory subscription ended"))?;
-                    apply_advisory(&self.state, &msg.subject, &msg.payload, self.grace).await;
-                }
-                entry = states.next() => {
-                    let entry = entry.ok_or_else(|| anyhow::anyhow!("node state watch ended"))??;
-                    self.node_state(entry, true).await;
-                }
-                changed = nats_connection.changed() => {
-                    if changed.is_err() {
-                        return Ok(());
-                    }
-                    let (_, connected) = *nats_connection.borrow_and_update();
-                    if connected {
-                        tracing::info!("Hub NATS reconnected; reseeding presence and node state");
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn stable_runtime(agent: &AgentState) -> Option<&str> {
     agent
         .install
@@ -1510,7 +1007,7 @@ fn stable_runtime(agent: &AgentState) -> Option<&str> {
         .flatten()
 }
 
-/// Admits known nodes with a NATS key and records their initial seal key and changed agent version.
+/// Admits known nodes that hold a key and records their initial seal key and changed agent version.
 async fn admit(node: &str, agent: &AgentState) -> Option<SealKeyRecord> {
     match db::admit_presence(node, &agent.seal_key, &agent.version, stable_runtime(agent)).await {
         Ok(Some(SealKeyRecord::Recorded)) => {
@@ -1520,7 +1017,7 @@ async fn admit(node: &str, agent: &AgentState) -> Option<SealKeyRecord> {
         Ok(Some(SealKeyRecord::Different)) => {
             tracing::warn!(
                 node,
-                "node state carries another seal key than the one recorded; orders stay sealed to the recorded key (issue new credentials to change it)"
+                "node state carries another seal key than the one recorded; what others seal for it keeps going to the recorded key (issue new credentials to change it)"
             );
             Some(SealKeyRecord::Different)
         }
@@ -1598,135 +1095,55 @@ async fn task_node(node: &str) -> Option<TaskNode> {
     }
 }
 
-/// Short backoff for retrying presence/state seeding on transient failure (0.5, 1, 2, 4, 8 s).
-const RETRY_BACKOFF: &[Duration] = &[
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-];
-
-/// Maximum time [`start`] spends retrying the initial advisory subscribe + CONNZ seed before
-/// failing startup (kept inside the release swap's 30 s health deadline so a misordered rollout
-/// fails `/health` and rolls back instead of booting with every node offline).
-const STARTUP_SEED_TIMEOUT: Duration = Duration::from_secs(20);
-
-pub(crate) fn retry_delay(attempt: usize) -> Duration {
-    RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)]
-}
-
-/// Waits for `delay` before the next seed retry, waking early if Hub's NATS connection reconnects.
-/// Returns `false` if the connection watch sender was dropped.
-pub(crate) async fn wait_retry(
-    delay: Duration,
-    nats_connection: &mut watch::Receiver<(u64, bool)>,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + delay;
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep_until(deadline) => return true,
-            changed = nats_connection.changed() => {
-                if changed.is_err() {
-                    return false;
-                }
-                let (_, connected) = *nats_connection.borrow_and_update();
-                if connected {
-                    return true;
-                }
-            }
-        }
-    }
-}
-
-/// Creates the node state KV bucket, subscribes to NATS connection advisories, and seeds live
-/// presence from CONNZ and node states from KV before answering, then follows both until the
-/// Hub stops.
-///
-/// Retries the initial subscribe + CONNZ seed with short backoff (`0.5, 1, 2, 4, 8 s`) for up to
-/// [`STARTUP_SEED_TIMEOUT`]; if seeding still fails, returns the error so the Hub fails
-/// `/health` and the release rolls back. After startup succeeds, re-subscribes and re-seeds on
-/// every Hub NATS reconnect or stream interruption using the same short backoff.
-pub async fn start(state: &AppState) -> anyhow::Result<()> {
-    start_with(state, DISCONNECT_GRACE, CONNZ_PAGE_LIMIT).await
-}
-
-async fn start_with(state: &AppState, grace: Duration, connz_page: usize) -> anyhow::Result<()> {
-    let node_states = bucket(&state.nats, &state.subject_prefix).await?;
-    let mut nats_connection = state.nats_connection.subscribe();
-    let mut follower = Follower {
-        state: state.clone(),
-        node_states,
-        grace,
-        connz_page,
-    };
-    let initial = {
-        let deadline = tokio::time::Instant::now() + STARTUP_SEED_TIMEOUT;
-        let mut attempt = 0usize;
-        loop {
-            // Mark the current connection state seen before seeding so a reconnect during or after
-            // seed triggers a fresh CONNZ snapshot.
-            let _ = nats_connection.borrow_and_update();
-            let seeded = match tokio::time::timeout_at(deadline, follower.seed(false)).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!(
-                    "presence advisory/CONNZ seed timed out after {}s",
-                    STARTUP_SEED_TIMEOUT.as_secs()
-                )),
-            };
-            match seeded {
-                Ok(seeded) => break seeded,
-                Err(err) => {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let delay = retry_delay(attempt);
-                    if delay >= remaining {
-                        return Err(err);
-                    }
-                    attempt = attempt.saturating_add(1);
-                    tracing::warn!(
-                        %err,
-                        retry_secs = delay.as_secs_f64(),
-                        "presence advisory/CONNZ seed failed at startup; retrying"
-                    );
-                    if !wait_retry(delay, &mut nats_connection).await {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-    };
-    laravel::task::spawn(async move {
-        let mut from = Some(initial);
-        loop {
-            if let Some((advisories, state_seq)) = from.take()
-                && let Err(err) = follower
-                    .follow(advisories, state_seq, &mut nats_connection)
-                    .await
-            {
-                tracing::warn!(%err, "presence/state watch lost; seeding again");
-            }
-            let mut attempt = 0usize;
-            from = Some(loop {
-                let _ = nats_connection.borrow_and_update();
-                match follower.seed(true).await {
-                    Ok(seeded) => break seeded,
-                    Err(err) => {
-                        let delay = retry_delay(attempt);
-                        attempt = attempt.saturating_add(1);
-                        tracing::warn!(
-                            %err,
-                            retry_secs = delay.as_secs_f64(),
-                            "seed from NATS CONNZ/KV failed; retrying"
-                        );
-                        if !wait_retry(delay, &mut nats_connection).await {
-                            return;
-                        }
-                    }
-                }
-            });
+/// Takes the nodes' states from now on.
+pub fn answer(state: &AppState) {
+    let app = state.clone();
+    state.asks.on(ask::STATE, move |node, payload| {
+        let state = app.clone();
+        async move {
+            // An older report than the one the Hub has is no error of the node.
+            apply_node_state_bytes(&state, &node, &payload, Utc::now(), true).await;
+            Ok::<_, crate::asks::Failure>(())
         }
     });
-    Ok(())
+}
+
+/// Follows who is online on `bus` until the connection is given up. It first brings everybody who is there, and `ready` is
+/// told then: every node that is online counts as online from the start.
+///
+/// # Errors
+/// The bus refused it, or the client ended.
+pub async fn follow(
+    state: &AppState,
+    bus: &Client,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), Error> {
+    let mut feed = bus.watch_presence().await?;
+    let mut ready = Some(ready);
+    // Everybody who is there, while the bus still tells it.
+    let mut all = Some(HashMap::<String, ConnId>::new());
+    loop {
+        match feed.next().await? {
+            Event::Item(change) => match &mut all {
+                Some(all) => match change.connection_id {
+                    Some(connection) => drop(all.insert(change.node, connection)),
+                    None => drop(all.remove(&change.node)),
+                },
+                None => apply_one(state, change).await,
+            },
+            Event::Current => {
+                if let Some(all) = all.take() {
+                    // What comes online now wakes work only once the Hub is up.
+                    apply_all(state, all, ready.is_none(), DISCONNECT_GRACE).await;
+                }
+                match ready.take() {
+                    Some(ready) => drop(ready.send(())),
+                    None => reconcile_vpn_peers(state),
+                }
+            }
+            Event::Interrupted => all = Some(HashMap::new()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1753,7 +1170,6 @@ mod tests {
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             node: node.into(),
             observed_at: Utc::now(),
@@ -1793,116 +1209,32 @@ mod tests {
     }
 
     #[test]
-    fn retry_backoff_is_short_and_bounded() {
-        let got: Vec<u128> = (0..7)
-            .map(|attempt| retry_delay(attempt).as_millis())
-            .collect();
-        assert_eq!(got, vec![500, 1000, 2000, 4000, 8000, 8000, 8000]);
-        assert!(STARTUP_SEED_TIMEOUT <= Duration::from_secs(20));
-    }
-
-    #[test]
-    fn advisories_of_any_account_have_exactly_four_tokens() {
-        for account in ["ORBIT", "NODE_a"] {
-            for (event, connects) in [("CONNECT", true), ("DISCONNECT", false)] {
-                assert_eq!(
-                    advisory_connects(&format!("$SYS.ACCOUNT.{account}.{event}")),
-                    Some(connects)
-                );
-            }
-        }
-        for malformed in [
-            "",
-            "$SYS.ACCOUNT",
-            "$SYS.ACCOUNT.CONNECT",
-            "$SYS.ACCOUNT..CONNECT",
-            "$SYS.ACCOUNT.*.CONNECT",
-            "$SYS.ACCOUNT.>.CONNECT",
-            "$SYS.ACCOUNT.NODE a.CONNECT",
-            "$SYS.ACCOUNT.NODE_a.",
-            "$SYS.ACCOUNT.NODE_a.CONNECT.",
-            "$SYS.ACCOUNT.NODE_a.CONNECT.x",
-            "$SYS.ACCOUNT.NODE_a.x.CONNECT",
-            "$SYS.ACCOUNT.NODE_a.CONNS",
-            "$SYS.ACCOUNT.NODE_a.connect",
-            "$SYS.SERVER.NODE_a.CONNECT",
-            "x.$SYS.ACCOUNT.NODE_a.CONNECT",
-        ] {
-            assert_eq!(advisory_connects(malformed), None, "{malformed:?}");
-        }
-    }
-
-    #[test]
-    fn main_connection_filter_and_counting() {
-        // Linux and macOS main agent client names match only their own node.
-        assert!(is_main_agent_connection("beast", "orbit-agent beast"));
-        assert!(is_main_agent_connection("nick", "orbit-agent-nick"));
-        assert!(!is_main_agent_connection("beast", "orbit-agent shark"));
-        assert!(!is_main_agent_connection("nick", "orbit-agent-mini"));
-        // Secondary connections opened by the agent never count.
-        assert!(!is_main_agent_connection(
-            "beast",
-            "orbit-agent model forwarder"
-        ));
-        assert!(!is_main_agent_connection(
-            "beast",
-            "orbit-agent websocket-apps"
-        ));
-        assert!(!is_main_agent_connection("beast", "orbit-agent-switch"));
-        assert!(!is_main_agent_connection("beast", "orbit-hub"));
-        assert!(!is_main_agent_connection("beast", ""));
-
-        // Multiple overlapping main connections keep the node online until the last one closes.
-        let p = Presence::default();
-        let now = Utc::now();
-        let c1 = ConnId::new("S1", 1);
-        let c2 = ConnId::new("S1", 2);
-        assert_eq!(
-            p.connect("beast", c1.clone(), now),
-            ConnectionChange::CameOnline
-        );
-        assert_eq!(p.connection_count("beast"), 1);
-        assert_eq!(p.connect("beast", c2.clone(), now), ConnectionChange::Added);
-        assert_eq!(p.connection_count("beast"), 2);
-        // Duplicate connect for same cid is idempotent.
-        assert_eq!(
-            p.connect("beast", c2.clone(), now),
-            ConnectionChange::Duplicate
-        );
-        assert_eq!(p.connection_count("beast"), 2);
-        // Closing one of two does not arm grace.
-        assert_eq!(p.disconnect("beast", &c1), None);
+    fn a_node_is_online_from_its_connection_until_its_deadline() {
+        let (p, now) = (Presence::default(), Utc::now());
+        let [first, second] = [Id([1; 16]), Id([2; 16])];
+        assert_eq!(p.leave("beast"), None, "it was never there");
+        assert_eq!(p.connect("beast", first, now), ConnectionChange::CameOnline);
+        assert_eq!(p.connect("beast", first, now), ConnectionChange::Same);
+        assert_eq!(p.connect("beast", second, now), ConnectionChange::Replaced);
+        let generation = p.leave("beast").unwrap();
         assert!(p.is_online("beast"));
-        assert_eq!(p.connection_count("beast"), 1);
-        // Closing an unknown cid is a no-op.
-        assert_eq!(p.disconnect("beast", &ConnId::new("S1", 99)), None);
-        // Closing the last main connection arms grace, keeping the node online until expiry.
-        let generation = p
-            .disconnect("beast", &c2)
-            .expect("last connection arms grace");
-        assert!(p.is_online("beast"));
-        assert_eq!(p.connection_count("beast"), 0);
-        // Expiring with the matching generation transitions to offline.
         assert!(p.expire_grace("beast", generation, now));
         assert!(!p.is_online("beast"));
         assert_eq!(
             p.liveness("beast", Some(true)),
             Liveness::Offline { since: Some(now) }
         );
+        assert_eq!(p.leave("beast"), None, "it is offline already");
     }
 
     #[tokio::test(start_paused = true)]
     async fn ten_second_grace_is_cancelled_by_a_reconnect() {
         let p = Presence::default();
         let now = Utc::now();
-        let c1 = ConnId::new("S1", 10);
-        let c2 = ConnId::new("S1", 11);
+        let [c1, c2] = [Id([1; 16]), Id([2; 16])];
 
-        assert_eq!(
-            p.connect("a", c1.clone(), now),
-            ConnectionChange::CameOnline
-        );
-        let generation = p.disconnect("a", &c1).expect("grace armed");
+        assert_eq!(p.connect("a", c1, now), ConnectionChange::CameOnline);
+        let generation = p.leave("a").expect("grace armed");
 
         // Spawn a one-shot 10 s grace deadline and yield so the sleep registers at t = 0.
         let p_timer = p.clone();
@@ -1918,10 +1250,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
         assert!(p.is_online("a"));
-        assert_eq!(
-            p.connect("a", c2.clone(), Utc::now()),
-            ConnectionChange::Added
-        );
+        assert_eq!(p.connect("a", c2, Utc::now()), ConnectionChange::Replaced);
 
         // Advance well past the original 10 s deadline: node remains online, and stale gen is rejected.
         tokio::time::advance(Duration::from_secs(15)).await;
@@ -1931,7 +1260,7 @@ mod tests {
         assert!(p.is_online("a"));
 
         // Now disconnect c2 and let the full 10 s elapse without reconnecting: goes offline once.
-        let gen2 = p.disconnect("a", &c2).expect("second grace armed");
+        let gen2 = p.leave("a").expect("second grace armed");
         let p_timer2 = p.clone();
         let handle2 = tokio::spawn(async move {
             tokio::time::sleep(DISCONNECT_GRACE).await;
@@ -1950,60 +1279,33 @@ mod tests {
         assert!(!p.is_online("a"), "offline after 10 s grace");
     }
 
+    /// The Hub's own connection was replaced: what the bus has now is the truth, and who is missing gets time to come back.
     #[test]
-    fn connz_seed_racing_advisories_stays_consistent() {
-        let p = Presence::default();
-        let now = Utc::now();
-        let c10 = ConnId::new("S1", 10);
-        let c11 = ConnId::new("S1", 11);
-
-        // Race 1: cid 10 connected between subscribe and CONNZ, so BOTH CONNZ and the buffered
-        // CONNECT(10) advisory carry cid 10. It must count once so DISCONNECT(10) drops to 0.
-        let snapshot = HashMap::from([("a".to_owned(), HashSet::from([c10.clone()]))]);
-        let Reconciliation {
-            came_online,
-            need_grace,
-            gained,
-        } = p.reconcile_connz(snapshot.clone(), now);
-        assert_eq!(gained, vec!["a"]);
-        assert!(p.reconcile_connz(snapshot, now).gained.is_empty());
-        assert_eq!(came_online, vec!["a"]);
-        assert!(need_grace.is_empty());
-        assert_eq!(p.connection_count("a"), 1);
-
-        // Buffered duplicate CONNECT(10) arrives after CONNZ.
+    fn everybody_the_bus_has_replaces_what_the_hub_knew() {
+        let (p, now) = (Presence::default(), Utc::now());
+        let [first, second] = [Id([1; 16]), Id([2; 16])];
+        let there = HashMap::from([("a".to_owned(), first)]);
+        let changes = p.reconcile(there.clone(), now);
         assert_eq!(
-            p.connect("a", c10.clone(), now),
-            ConnectionChange::Duplicate
+            (changes.came_online, changes.gained),
+            (vec!["a".to_owned()], vec!["a".to_owned()])
         );
-        assert_eq!(p.connection_count("a"), 1);
+        assert!(changes.need_grace.is_empty());
+        let same = p.reconcile(there, now);
+        assert!(same.came_online.is_empty() && same.gained.is_empty());
 
-        // DISCONNECT(10) arrives: drops cleanly to 0 and arms grace (not stuck at 1).
-        let generation = p
-            .disconnect("a", &c10)
-            .expect("grace armed after single disconnect");
-        assert_eq!(p.connection_count("a"), 0);
-
-        // Race 2: DISCONNECT for a cid that already closed before CONNZ (not in snapshot) is a no-op.
-        assert_eq!(p.disconnect("b", &ConnId::new("S1", 99)), None);
-        assert!(!p.is_online("b"));
-
-        // Race 3: CONNECT(11) arrives after CONNZ while grace for c10 is pending -> cancels grace.
-        assert_eq!(p.connect("a", c11.clone(), now), ConnectionChange::Added);
-        assert!(!p.expire_grace("a", generation, now));
-        assert!(p.is_online("a"));
-        assert_eq!(p.connection_count("a"), 1);
-
-        // Race 4: Hub reconnects and new CONNZ snapshot no longer lists "a" -> arms grace for "a".
-        let Reconciliation {
-            came_online,
-            need_grace,
-            ..
-        } = p.reconcile_connz(HashMap::new(), now);
-        assert!(came_online.is_empty());
-        assert_eq!(need_grace.len(), 1);
-        assert_eq!(need_grace[0].0, "a");
-        assert!(p.expire_grace("a", need_grace[0].1, now));
+        // The bus restarted, and the node is not back yet.
+        let missing = p.reconcile(HashMap::new(), now);
+        let [(node, generation)] = &missing.need_grace[..] else {
+            panic!("one node is missing");
+        };
+        assert!(node == "a" && p.is_online("a"));
+        // It comes back in time.
+        assert_eq!(p.connect("a", second, now), ConnectionChange::Replaced);
+        assert!(!p.expire_grace("a", *generation, now));
+        // The next time it does not.
+        let missing = p.reconcile(HashMap::new(), now);
+        assert!(p.expire_grace("a", missing.need_grace[0].1, now));
         assert!(!p.is_online("a"));
     }
 
@@ -2012,7 +1314,7 @@ mod tests {
         let state = AppState::offline().await;
         let now = Utc::now();
         db::insert_node("n1", "192.0.2.1", &[], now).await.unwrap();
-        db::set_nats_key("n1", "key-n1").await.unwrap();
+        db::set_node_key("n1", "key-n1").await.unwrap();
 
         let boot_a = Uuid::new_v4();
         let boot_b = Uuid::new_v4();
@@ -2157,45 +1459,23 @@ mod tests {
         let state = AppState::offline().await;
         let now = Utc::now();
         db::insert_node("n1", "192.0.2.1", &[], now).await.unwrap();
-        db::set_nats_key("n1", "UKEY1").await.unwrap();
+        db::set_node_key("n1", "UKEY1").await.unwrap();
 
-        let connect_payload = serde_json::to_vec(&json!({
-            "server": {"id": "S1"},
-            "client": {"id": 42, "user": "UKEY1", "name": "orbit-agent n1"}
-        }))
-        .unwrap();
-        let disconnect_payload = serde_json::to_vec(&json!({
-            "server": {"id": "S1"},
-            "client": {"id": 42, "user": "UKEY1", "name": "orbit-agent n1"}
-        }))
-        .unwrap();
+        let there = |connection_id| BusPresence {
+            node: "n1".into(),
+            connection_id,
+        };
 
         // Connect -> online, offline_since null.
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_n1.CONNECT",
-            &connect_payload,
-            Duration::from_millis(20),
-        )
-        .await;
+        apply_one(&state, there(Some(TEST_CONNECTION))).await;
         assert!(state.presence.is_online("n1"));
         assert_eq!(
             db::get_node("n1").await.unwrap().unwrap().offline_since,
             None
         );
 
-        // Disconnect -> grace expires -> offline and persisted in SQLite.
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_n1.DISCONNECT",
-            &disconnect_payload,
-            Duration::from_millis(20),
-        )
-        .await;
-        assert!(
-            state.presence.is_online("n1"),
-            "still in grace immediately after disconnect"
-        );
+        // The bus counts it out -> offline and persisted in SQLite.
+        apply_one(&state, there(None)).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!state.presence.is_online("n1"));
         let persisted = db::get_node("n1").await.unwrap().unwrap();
@@ -2215,13 +1495,7 @@ mod tests {
         );
 
         // Reconnect clears offline_since in SQLite and memory.
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_n1.CONNECT",
-            &connect_payload,
-            Duration::from_millis(20),
-        )
-        .await;
+        apply_one(&state, there(Some(TEST_CONNECTION))).await;
         assert!(state.presence.is_online("n1"));
         let back = db::get_node("n1").await.unwrap().unwrap();
         assert_eq!(back.offline_since, None);
@@ -2240,64 +1514,30 @@ mod tests {
         let now = Utc::now();
         for (node, role) in [("edge", "ingress"), ("other", "app-prod")] {
             db::insert_node(node, "192.0.2.1", &[], now).await.unwrap();
-            db::set_nats_key(node, &format!("key-{node}"))
+            db::set_node_key(node, &format!("key-{node}"))
                 .await
                 .unwrap();
             db::set_role(node, role, "active", now).await.unwrap();
         }
-        let advisory = |node: &str, cid: u64| {
-            serde_json::to_vec(&json!({
-                "server": {"id": "S1"},
-                "client": {"id": cid, "user": format!("key-{node}"), "name": format!("orbit-agent {node}")}
-            }))
-            .unwrap()
+        let there = |node: &str, connection: Option<u8>| BusPresence {
+            node: node.into(),
+            connection_id: connection.map(|byte| Id([byte; 16])),
         };
-        let grace = Duration::from_millis(20);
         // Seed "edge" online without firing transition hooks.
-        let snapshot = HashMap::from([("edge".to_owned(), HashSet::from([ConnId::new("S1", 1)]))]);
-        state.presence.reconcile_connz(snapshot, now);
+        let snapshot = HashMap::from([("edge".to_owned(), Id([1; 16]))]);
+        state.presence.reconcile(snapshot, now);
         assert!(state.presence.is_online("edge"));
         // Duplicate connect on already-online edge and connect on non-ingress "other" do not trigger.
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_edge.CONNECT",
-            &advisory("edge", 1),
-            grace,
-        )
-        .await;
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_edge.CONNECT",
-            &advisory("other", 2),
-            grace,
-        )
-        .await;
+        apply_one(&state, there("edge", Some(1))).await;
+        apply_one(&state, there("other", Some(2))).await;
         assert_eq!(TRIGGERS.load(Ordering::Relaxed), 0);
         // Disconnect edge and wait past grace -> offline.
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_edge.DISCONNECT",
-            &advisory("edge", 1),
-            grace,
-        )
-        .await;
+        apply_one(&state, there("edge", None)).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!state.presence.is_online("edge"));
         // Reconnect edge -> triggers once; a second connection while online does not trigger again.
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_edge.CONNECT",
-            &advisory("edge", 3),
-            grace,
-        )
-        .await;
-        apply_advisory(
-            &state,
-            "$SYS.ACCOUNT.NODE_edge.CONNECT",
-            &advisory("edge", 4),
-            grace,
-        )
-        .await;
+        apply_one(&state, there("edge", Some(3))).await;
+        apply_one(&state, there("edge", Some(4))).await;
         assert_eq!(TRIGGERS.load(Ordering::Relaxed), 1);
     }
 
@@ -2308,7 +1548,7 @@ mod tests {
         db::insert_node("studio", "192.0.2.1", &[], now)
             .await
             .unwrap();
-        db::set_nats_key("studio", "key-studio").await.unwrap();
+        db::set_node_key("studio", "key-studio").await.unwrap();
         let report = |extra: Value| {
             let mut report = json!({
                 "node": "studio", "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
@@ -2342,50 +1582,35 @@ mod tests {
         assert_eq!(templates(&state), ["orbit-macos-a1", "orbit-macos-b2"]);
     }
 
-    #[test]
-    fn node_state_bucket_config_has_no_max_age() {
-        let cfg = bucket_config("orbit_node_state");
-        assert_eq!(cfg.max_age, Duration::ZERO);
-        assert_eq!(cfg.max_messages_per_subject, 1);
-    }
-
     #[laravel::test(app = crate::testing::testing)]
     async fn node_updated_emits_on_state_changes_and_not_keepalive() {
         let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
         let now = Utc::now();
         db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
-        db::set_nats_key("n1", "key-n1").await.unwrap();
+        db::set_node_key("n1", "key-n1").await.unwrap();
         let seal_key = seal::SealKey::generate().public();
         let agent = test_agent_state(seal_key);
         let boot = uuid::Uuid::new_v4();
 
         let drain_node_updates = |state: &AppState| {
-            let state = state.clone();
-            async move {
-                let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let seen = Arc::clone(&count);
-                crate::realtime::drain(&state, move |subject, _| {
-                    if subject.ends_with(".events.node.updated") {
-                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    std::future::ready(true)
-                })
-                .await;
-                count.load(std::sync::atomic::Ordering::SeqCst)
-            }
+            let events = crate::realtime::drain(state);
+            events
+                .iter()
+                .filter(|event| event["type"] == "node.updated")
+                .count()
         };
 
         // Bring node online and apply initial state.
         let mut s = minimal_state("n1", Some(boot), 1, Some(agent.clone()));
         assert!(test_node_state_put(&state, s.clone(), now, true).await);
-        assert!(drain_node_updates(&state).await >= 1);
+        assert!(drain_node_updates(&state) >= 1);
 
         // Unchanged keepalive put (later observed_at, higher seq, >75 s later) emits nothing.
         s.observed_at = now + chrono::TimeDelta::minutes(5);
         s.seq = 2;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(
-            drain_node_updates(&state).await,
+            drain_node_updates(&state),
             0,
             "unchanged keepalive must emit no node.updated"
         );
@@ -2401,7 +1626,7 @@ mod tests {
         );
         s.seq = 3;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
-        assert_eq!(drain_node_updates(&state).await, 1);
+        assert_eq!(drain_node_updates(&state), 1);
 
         // Tools change emits node.updated.
         s.tools
@@ -2410,7 +1635,7 @@ mod tests {
             .insert("jq".into(), "1.7".into());
         s.seq = 4;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
-        assert_eq!(drain_node_updates(&state).await, 1);
+        assert_eq!(drain_node_updates(&state), 1);
 
         // Firewall change emits node.updated.
         s.firewall = Some(orbit_proto::firewall::FirewallState {
@@ -2422,715 +1647,18 @@ mod tests {
         });
         s.seq = 5;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
-        assert_eq!(drain_node_updates(&state).await, 1);
+        assert_eq!(drain_node_updates(&state), 1);
 
         // vm_templates change emits node.updated.
         s.vm_templates = vec!["orbit-macos-base".into()];
         s.seq = 6;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
-        assert_eq!(drain_node_updates(&state).await, 1);
+        assert_eq!(drain_node_updates(&state), 1);
 
         // instance_power change emits node.updated.
         s.instance_power.insert(7, orbit_proto::PowerState::Asleep);
         s.seq = 7;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
-        assert_eq!(drain_node_updates(&state).await, 1);
-    }
-
-    /// The live tests: a real `nats-server` with the Hub's auth callout and two nodes, `a` and `b`.
-    mod live {
-        use std::time::Duration;
-
-        use laravel::Application;
-        use nkeys::KeyPair;
-        use orbit_proto::{kv, subject};
-        use serde_json::{Value, json};
-
-        use super::super::*;
-        use crate::api::tests::state;
-        use crate::nats_auth::tests::Live;
-
-        /// A node state carrying `agent`, `boot_id`, and `seq`.
-        fn node_state_bytes(node: &str, boot_id: uuid::Uuid, seq: u64) -> Vec<u8> {
-            serde_json::to_vec(&json!({
-                "node": node,
-                "observed_at": Utc::now(),
-                "roles": {},
-                "tools": {},
-                "settings": "s",
-                "agent": {
-                    "version": "0.1.0",
-                    "started_at": Utc::now(),
-                    "runtime_version": "rev-1",
-                    "seal_key": seal::SealKey::generate().public(),
-                },
-                "boot_id": boot_id,
-                "seq": seq,
-            }))
-            .unwrap()
-        }
-
-        /// Connects a main agent client for `node` (`orbit-agent <node>`).
-        async fn connect_main(live: &Live, node: &str, key: &KeyPair) -> async_nats::Client {
-            async_nats::ConnectOptions::with_nkey(key.seed().expect("node seed"))
-                .custom_inbox_prefix(subject::inbox(node))
-                .name(format!("orbit-agent {node}"))
-                .connect(&live.url)
-                .await
-                .expect("connect main agent")
-        }
-
-        /// Connects a secondary (non-main) client for `node`.
-        async fn connect_secondary(live: &Live, node: &str, key: &KeyPair) -> async_nats::Client {
-            async_nats::ConnectOptions::with_nkey(key.seed().expect("node seed"))
-                .custom_inbox_prefix(subject::inbox(node))
-                .name("orbit-agent model forwarder")
-                .connect(&live.url)
-                .await
-                .expect("connect secondary client")
-        }
-
-        /// The broker half of `orbit-hub hub-rename`: during the rotation a real `nats-server` lets both of the Hub's
-        /// users in directly, tells which connections still use the former one, sees the Agent under its node's name,
-        /// and forgets a name nothing uses any more. A reload alone never changes the users.
-        #[tokio::test]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_rotates_the_hub_user_and_forgets_a_renamed_node() {
-            use crate::{bus::Bus, db::nats_user::Phase, nats_auth::tests::keys};
-            let connect = async |live: &Live, phase: Phase| {
-                async_nats::ConnectOptions::with_nkey(keys().in_phase(phase).connect_seed())
-                    .name(format!("hub-{}", phase.as_str()))
-                    .connect(&live.url)
-                    .await
-            };
-            let a = KeyPair::new_user();
-            let legacy = Live::start(&[("a", &a)]).await;
-            legacy.reload_authorization(&keys().in_phase(Phase::Admitted).server_config());
-            assert!(connect(&legacy, Phase::Active).await.is_err());
-
-            let both = keys().in_phase(Phase::Admitted).server_config();
-            let live = Live::start_with_authorization(&[("a", &a)], &both).await;
-            let hub = connect(&live, Phase::Active).await.unwrap();
-            let former = connect(&live, Phase::Legacy).await.unwrap();
-            let names = connected_as(&hub, &keys().legacy_user()).await.unwrap();
-            assert!(names.contains(&"hub-legacy".to_owned()), "{names:?}");
-            assert!(!names.contains(&"hub-active".to_owned()), "{names:?}");
-            drop(former);
-
-            let key = a.public_key();
-            let absent = await_agent(&hub, "a", &key, Duration::from_millis(300)).await;
-            assert!(absent.is_err());
-            let (connected, _agent) = tokio::join!(
-                await_agent(&hub, "a", &key, Duration::from_secs(10)),
-                connect_main(&live, "a", &a)
-            );
-            connected.unwrap();
-            // The same Agent under another name is not the renamed one.
-            let other = await_agent(&hub, "b", &key, Duration::from_millis(300)).await;
-            assert!(other.is_err());
-
-            let bus = Bus::new(hub.clone(), "alt");
-            bus.setup().await.unwrap();
-            assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
-            bus.ensure_node("a").await.unwrap();
-            let js = jetstream::new(hub.clone());
-            js.publish(subject::orders("alt", "a"), "order".into())
-                .await
-                .unwrap()
-                .await
-                .unwrap();
-            assert_eq!(bus.unfinished_orders("a").await.unwrap(), (1, 0));
-            let state = bucket(&hub, "alt").await.unwrap();
-            for node in ["a", "b"] {
-                state.put(node, "{}".into()).await.unwrap();
-            }
-            for _ in 0..2 {
-                bus.forget_node(&hub, "a").await.unwrap();
-                assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
-                assert!(state.entry("a").await.unwrap().is_none());
-                assert!(state.entry("b").await.unwrap().is_some());
-            }
-            // A node that takes the name later gets none of its orders.
-            bus.ensure_node("a").await.unwrap();
-            assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
-        }
-
-        /// The Hub's state on `live`, with nodes `a` and `b` recorded with their real NATS keys.
-        async fn hub(app: &Application, live: &Live, keys: &[(&str, &KeyPair)]) -> AppState {
-            let mut s = (*state(app).await).clone();
-            s.nats = live.hub.clone();
-            s.subject_prefix = "alt".into();
-            s.presence = Presence::default();
-            s.node_states = crate::converge::NodeStates::default();
-            for (node, key) in keys {
-                db::insert_node(node, "10.0.0.1", &[], Utc::now())
-                    .await
-                    .unwrap();
-                db::set_nats_key(node, &key.public_key()).await.unwrap();
-            }
-            s
-        }
-
-        /// How many `node.updated` events of node `a` were queued since the last call.
-        async fn node_updates(s: &AppState) -> usize {
-            let mut n = 0;
-            crate::realtime::drain(s, |subject, payload| {
-                let event: Value = serde_json::from_slice(&payload).unwrap();
-                if subject.ends_with(".node.updated") && event["id"] == "a" {
-                    n += 1;
-                }
-                std::future::ready(true)
-            })
-            .await;
-            n
-        }
-
-        /// The `node.updated` events of node `a` that arrive within a moment.
-        async fn arriving_updates(s: &AppState) -> usize {
-            let started = std::time::Instant::now();
-            let mut n = 0;
-            while n == 0 && started.elapsed() < Duration::from_secs(2) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                n += node_updates(s).await;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            n + node_updates(s).await
-        }
-
-        /// Waits until `done` holds on the view, at most `limit`; answers how long it took.
-        async fn until(
-            p: &Presence,
-            limit: Duration,
-            done: impl Fn(&Presence) -> bool,
-        ) -> Duration {
-            let started = std::time::Instant::now();
-            let mut changes = p.changes();
-            while !done(p) {
-                changes.mark_unchanged();
-                tokio::time::timeout(limit.saturating_sub(started.elapsed()), changes.changed())
-                    .await
-                    .expect("the view changed in time")
-                    .unwrap();
-            }
-            started.elapsed()
-        }
-
-        /// A node puts only its own state key, cannot read buckets, and cannot subscribe to SYS
-        /// advisories or request CONNZ. Putting to the now-missing presence bucket never errors Hub.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_a_node_puts_only_its_own_keys_and_cannot_read_sys_advisories(
-            _app: Application,
-        ) {
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let node_states = bucket(&live.hub, "alt").await.unwrap();
-            let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
-            let (js_a, js_b) = (
-                jetstream::new(node_a.clone()),
-                jetstream::new(node_b.clone()),
-            );
-            let boot_a = uuid::Uuid::new_v4();
-            let boot_b = uuid::Uuid::new_v4();
-            kv::put(
-                &js_a,
-                kv::node_state_subject("alt", "a"),
-                node_state_bytes("a", boot_a, 1),
-            )
-            .await
-            .unwrap();
-            kv::put(
-                &js_b,
-                kv::node_state_subject("alt", "b"),
-                node_state_bytes("b", boot_b, 1),
-            )
-            .await
-            .unwrap();
-            assert!(node_states.entry("a").await.unwrap().is_some());
-
-            // Legacy heartbeat put into the now-missing presence bucket fails on the agent side
-            // with no stream, without causing a NATS permission violation.
-            let legacy_hb = kv::put(
-                &js_a,
-                kv::presence_subject("alt", "a"),
-                serde_json::to_vec(&test_beat("a")).unwrap(),
-            )
-            .await;
-            assert!(legacy_hb.is_err(), "presence bucket no longer exists");
-
-            // Another node's key is refused.
-            let other = tokio::time::timeout(
-                Duration::from_secs(2),
-                kv::put(
-                    &js_a,
-                    kv::node_state_subject("alt", "b"),
-                    node_state_bytes("b", boot_b, 2),
-                ),
-            )
-            .await;
-            assert!(!matches!(other, Ok(Ok(()))));
-
-            // Rollup and TTL headers are refused by the bucket.
-            for (header, value) in [
-                ("Nats-Rollup", "all"),
-                ("Nats-Rollup", "sub"),
-                ("Nats-TTL", "never"),
-            ] {
-                let mut headers = async_nats::HeaderMap::new();
-                headers.insert(header, value);
-                let put = js_a
-                    .publish_with_headers(
-                        kv::node_state_subject("alt", "a"),
-                        headers,
-                        node_state_bytes("a", boot_a, 2).into(),
-                    )
-                    .await
-                    .unwrap()
-                    .await;
-                assert!(put.is_err(), "{header}: {value}");
-            }
-            assert_eq!(
-                node_states.entry("b").await.unwrap().unwrap().operation,
-                Operation::Put
-            );
-
-            // Node users cannot subscribe to SYS advisories or call ACCOUNT CONNZ.
-            let mut sub_conn = node_a
-                .subscribe(nats_proto::CONNECT_ADVISORY)
-                .await
-                .unwrap();
-            let mut sub_disc = node_a
-                .subscribe(nats_proto::DISCONNECT_ADVISORY)
-                .await
-                .unwrap();
-            let _ = node_a.flush().await;
-            let connz = tokio::time::timeout(
-                Duration::from_millis(500),
-                node_a.request(nats_proto::ACCOUNT_CONNZ, "{}".into()),
-            )
-            .await;
-            assert!(!matches!(connz, Ok(Ok(_))), "node must not call CONNZ");
-            // Connect a new client to trigger advisories; node_a must receive none.
-            let _c = connect_main(&live, "b", &b).await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(300), sub_conn.next())
-                    .await
-                    .is_err()
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), sub_disc.next())
-                    .await
-                    .is_err()
-            );
-
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let violations = live.violations();
-            assert!(
-                violations
-                    .iter()
-                    .any(|v| v.contains("$KV.alt_node_state.b")),
-                "{violations:?}"
-            );
-            assert!(
-                violations
-                    .iter()
-                    .any(|v| v.contains(nats_proto::CONNECT_ADVISORY)),
-                "{violations:?}"
-            );
-            assert!(
-                violations
-                    .iter()
-                    .any(|v| v.contains(nats_proto::ACCOUNT_CONNZ)),
-                "{violations:?}"
-            );
-        }
-
-        /// Hub tracks node liveness from live NATS advisories (ignoring secondary connections),
-        /// applies the grace deadline, persists `offline_since`, admits agent facts from
-        /// `NodeState.agent`, and seeds existing connections from CONNZ on restart.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_hub_tracks_liveness_from_connection_events_and_connz(app: Application) {
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
-            start_with(&s, Duration::from_secs(2), CONNZ_PAGE_LIMIT)
-                .await
-                .unwrap();
-            node_updates(&s).await;
-
-            // A secondary connection for `a` never brings `a` online.
-            let _secondary = connect_secondary(&live, "a", &a).await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(!s.presence.is_online("a"));
-
-            // Main connection for `a` brings `a` online at once; NodeState admits its agent facts.
-            let main_a = connect_main(&live, "a", &a).await;
-            until(&s.presence, Duration::from_secs(5), |p| p.is_online("a")).await;
-            assert!(
-                arriving_updates(&s).await >= 1,
-                "expected node.updated when a came online"
-            );
-
-            let js_a = jetstream::new(main_a.clone());
-            let boot_a = uuid::Uuid::new_v4();
-            kv::put(
-                &js_a,
-                kv::node_state_subject("alt", "a"),
-                node_state_bytes("a", boot_a, 1),
-            )
-            .await
-            .unwrap();
-            until(&s.presence, Duration::from_secs(5), |p| {
-                p.online_agent("a").is_some()
-            })
-            .await;
-            let a_node = db::get_node("a").await.unwrap().unwrap();
-            assert!(
-                a_node.seal_key.is_some(),
-                "NodeState.agent recorded seal key"
-            );
-            assert_eq!(a_node.version.as_deref(), Some("0.1.0"));
-            assert_eq!(a_node.offline_since, None);
-
-            // Connect `b` as well, then close `a`'s main connection (keeping secondary open).
-            let _main_b = connect_main(&live, "b", &b).await;
-            until(&s.presence, Duration::from_secs(5), |p| p.is_online("b")).await;
-            node_updates(&s).await;
-
-            let closed_at = std::time::Instant::now();
-            drop((js_a, main_a));
-            until(&s.presence, Duration::from_secs(6), |p| !p.is_online("a")).await;
-            let elapsed = closed_at.elapsed();
-            assert!(
-                elapsed >= Duration::from_millis(1800) && elapsed <= Duration::from_secs(4),
-                "grace expired after {elapsed:?}"
-            );
-            assert!(s.presence.is_online("b"));
-            assert_eq!(arriving_updates(&s).await, 1);
-
-            let a_offline = db::get_node("a").await.unwrap().unwrap();
-            let since = a_offline.offline_since.expect("offline_since persisted");
-            assert_eq!(
-                s.presence.of(&a_offline),
-                Liveness::Offline { since: Some(since) }
-            );
-
-            // A restarted Hub seeds `b` online from CONNZ and retains `a`'s offline_since from SQLite.
-            let mut again = s.clone();
-            again.presence = Presence::default();
-            again.node_states = crate::converge::NodeStates::default();
-            start_with(&again, Duration::from_secs(2), CONNZ_PAGE_LIMIT)
-                .await
-                .unwrap();
-            assert!(again.presence.is_online("b"));
-            assert!(!again.presence.is_online("a"));
-            assert_eq!(
-                again.presence.of(&a_offline),
-                Liveness::Offline { since: Some(since) }
-            );
-        }
-
-        /// Whether Hub tracks exactly one connection of `node`, on the broker `server_id`.
-        fn tracked_on(p: &Presence, node: &str, server_id: &str) -> bool {
-            p.nodes.read().unwrap().get(node).is_some_and(|seen| {
-                seen.online
-                    && seen.connections.len() == 1
-                    && seen.connections.iter().all(|c| c.server_id == server_id)
-            })
-        }
-
-        /// Hub seeds, follows and awaits a node in its own account as it does one in `ORBIT`, with their connections past
-        /// the first `CONNZ` page, and seeds from the restarted broker's own ID after a reconnect.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_hub_tracks_nodes_in_every_account(app: Application) {
-            const PAGE: usize = 2;
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let (mut live, authorization) =
-                Live::start_in_accounts(&[("a", &a, "NODE_a"), ("b", &b, nats_proto::ACCOUNT)])
-                    .await;
-            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
-
-            // The Hub's own connections and a secondary one of each node fill the first pages.
-            let _hub = (live.hub_again().await, live.hub_again().await);
-            let _secondary = (
-                connect_secondary(&live, "a", &a).await,
-                connect_secondary(&live, "b", &b).await,
-            );
-            let mut main_a = connect_main(&live, "a", &a).await;
-            let main_b = connect_main(&live, "b", &b).await;
-            let paged = fetch_connz(&live.hub, PAGE).await.unwrap();
-            assert_eq!(paged.len(), 7, "{paged:?}");
-            assert_eq!(
-                paged,
-                fetch_connz(&live.hub, CONNZ_PAGE_LIMIT).await.unwrap()
-            );
-
-            start_with(&s, Duration::from_secs(1), PAGE).await.unwrap();
-            let server = live.hub.server_info().server_id;
-            for node in ["a", "b"] {
-                assert!(tracked_on(&s.presence, node, &server), "{node} is seeded");
-            }
-            assert_eq!(s.presence.nodes.read().unwrap().len(), 2);
-
-            // The advisories follow each node through a disconnect and a connect, and leave the other alone.
-            drop(main_a);
-            until(&s.presence, Duration::from_secs(5), |p| !p.is_online("a")).await;
-            assert!(s.presence.is_online("b"));
-            let key = a.public_key();
-            let absent = await_agent(&live.hub, "a", &key, Duration::from_millis(300)).await;
-            assert!(absent.is_err());
-            let connected;
-            (connected, main_a) = tokio::join!(
-                await_agent(&live.hub, "a", &key, Duration::from_secs(10)),
-                connect_main(&live, "a", &a)
-            );
-            connected.unwrap();
-            until(&s.presence, Duration::from_secs(5), |p| p.is_online("a")).await;
-            drop(main_b);
-            until(&s.presence, Duration::from_secs(5), |p| !p.is_online("b")).await;
-            assert!(s.presence.is_online("a"));
-            let _main_b = connect_main(&live, "b", &b).await;
-            until(&s.presence, Duration::from_secs(5), |p| p.is_online("b")).await;
-
-            live.restart(&authorization).await;
-            let restarted = live.hub.server_info().server_id;
-            assert_ne!(restarted, server);
-            for (node, key) in [("a", &a), ("b", &b)] {
-                await_agent(&live.hub, node, &key.public_key(), Duration::from_secs(20))
-                    .await
-                    .unwrap();
-            }
-            // As the Hub's own client reports its reconnect.
-            s.nats_connection.send_replace((1, true));
-            until(&s.presence, Duration::from_secs(10), |p| {
-                ["a", "b"]
-                    .iter()
-                    .all(|node| tracked_on(p, node, &restarted))
-            })
-            .await;
-            drop(main_a);
-        }
-
-        /// A connection that claims a node's nkey is not that node's Agent until the auth callout admits it.
-        #[tokio::test]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_a_connection_waiting_for_the_callout_is_not_live() {
-            let a = KeyPair::new_user();
-            let live = Live::boot().await;
-            // Takes the callout's requests and answers none.
-            let mut requests = crate::nats_auth::subscribe(&live.hub).await.unwrap();
-            let connecting = async_nats::ConnectOptions::with_nkey(a.seed().unwrap())
-                .name("orbit-agent a")
-                .connect(&live.url);
-            let read = async {
-                requests.next().await.unwrap();
-                fetch_connz(&live.hub, CONNZ_PAGE_LIMIT).await.unwrap()
-            };
-            let connections = tokio::select! {
-                connections = read => connections,
-                _ = connecting => panic!("the connection was answered without the callout"),
-            };
-            assert_eq!(connections.len(), 1, "{connections:?}");
-            assert_ne!(connections[0].1, a.public_key());
-        }
-
-        /// A Hub rolled back to a release that knows only `ORBIT` gets each of its advisories once and none of another
-        /// account, and still reads `ORBIT`'s connections.
-        #[tokio::test]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_an_orbit_only_hub_gets_each_advisory_once() {
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let (live, _) =
-                Live::start_in_accounts(&[("a", &a, "NODE_a"), ("b", &b, nats_proto::ACCOUNT)])
-                    .await;
-            let mut every = live
-                .hub
-                .subscribe(nats_proto::ACCOUNT_ADVISORY_WILDCARD)
-                .await
-                .unwrap();
-            let mut orbit = live.hub.subscribe("$SYS.ACCOUNT.ORBIT.*").await.unwrap();
-            // The broker answers after it has taken the subscriptions sent before.
-            let connz = live
-                .hub
-                .request(nats_proto::ACCOUNT_CONNZ, "{}".into())
-                .await
-                .unwrap();
-            let connz: SystemReply<ConnzData> = serde_json::from_slice(&connz.payload).unwrap();
-            assert!(!connz.data.unwrap().connections.is_empty());
-
-            drop(connect_main(&live, "b", &b).await);
-            drop(connect_main(&live, "a", &a).await);
-            let subjects = async |messages: &mut async_nats::Subscriber| {
-                let mut subjects = Vec::new();
-                while let Ok(Some(message)) =
-                    tokio::time::timeout(Duration::from_secs(1), messages.next()).await
-                {
-                    subjects.push(message.subject.to_string());
-                }
-                subjects.sort();
-                subjects
-            };
-            let of = |account: &str| {
-                ["CONNECT", "DISCONNECT"].map(|event| format!("$SYS.ACCOUNT.{account}.{event}"))
-            };
-            assert_eq!(subjects(&mut orbit).await, of("ORBIT"));
-            assert_eq!(
-                subjects(&mut every).await,
-                [of("NODE_a"), of("ORBIT")].concat()
-            );
-        }
-
-        fn authorization_without_connz(keys: &crate::nats_auth::Keys) -> String {
-            let auth = keys.authorization();
-            format!(
-                "system_account: SYS\n\
-                 accounts {{\n\
-                   SYS {{ exports: [\n\
-                     {{ service: \"$SYS.REQ.SERVER.*.KICK\", accounts: [ORBIT] }}\n\
-                   ] }}\n\
-                   ORBIT {{ jetstream: enabled, users: [ {{ nkey: {}, allowed_connection_types: [ STANDARD ] }} ]\n\
-                     imports: [\n\
-                       {{ service: {{ account: SYS, subject: \"$SYS.REQ.SERVER.*.KICK\" }} }}\n\
-                     ]\n\
-                   }}\n\
-                 }}\n\
-                 authorization {{ auth_callout {{ issuer: {}, account: ORBIT, auth_users: [ {} ] }} }}\n",
-                keys.legacy_user(),
-                auth.issuer,
-                keys.legacy_user()
-            )
-        }
-
-        /// Starting Hub against a broker whose authorization exports no `CONNZ` retries briefly and
-        /// returns an error within ~20 s so `/health` fails and the release rolls back to the
-        /// previous Hub instead of booting with every node offline.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_hub_start_fails_within_budget_without_connz(app: Application) {
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let keys = crate::nats_auth::tests::keys();
-            let without_connz = authorization_without_connz(&keys);
-            let live =
-                Live::start_with_authorization(&[("a", &a), ("b", &b)], &without_connz).await;
-            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
-
-            let _main_b = connect_main(&live, "b", &b).await;
-
-            let started = std::time::Instant::now();
-            let err = start(&s)
-                .await
-                .expect_err("presence::start must fail when CONNZ never responds");
-            let elapsed = started.elapsed();
-            assert!(
-                elapsed >= Duration::from_secs(14) && elapsed <= Duration::from_secs(21),
-                "expected bounded startup retry within ~20 s, took {elapsed:?} ({err:#})"
-            );
-            assert!(
-                err.to_string().contains("no responders"),
-                "expected CONNZ no responders error, got: {err:#}"
-            );
-        }
-
-        /// When `$SYS.REQ.SERVER.<server_id>.CONNZ` becomes available after a short delay during
-        /// startup (e.g. a concurrent broker reload), `presence::start` retries, returns `Ok(())`,
-        /// seeds already-connected nodes from CONNZ, and receives subsequent connect advisories.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_hub_start_retries_and_seeds_when_connz_recovers(app: Application) {
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let keys = crate::nats_auth::tests::keys();
-            let without_connz = authorization_without_connz(&keys);
-            let live =
-                Live::start_with_authorization(&[("a", &a), ("b", &b)], &without_connz).await;
-            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
-
-            // Connect `b` before Hub starts so CONNZ seeding after the reload picks it up.
-            let _main_b = connect_main(&live, "b", &b).await;
-
-            let (start_result, ()) = tokio::join!(start(&s), async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                live.reload_authorization(&keys.server_config());
-            });
-            start_result.expect("presence::start succeeds once CONNZ responds");
-            assert!(
-                s.presence.is_online("b"),
-                "expected CONNZ seed to mark already-connected b online before start returned"
-            );
-            assert!(!s.presence.is_online("a"));
-
-            // A subsequent main agent connect for `a` arrives via CONNECT advisory and marks `a` online.
-            let _main_a = connect_main(&live, "a", &a).await;
-            until(&s.presence, Duration::from_secs(5), |p| p.is_online("a")).await;
-        }
-
-        /// Updating an existing `orbit_node_state` stream that has `max_age = 75 s` via
-        /// `bucket()` drops `max_age` to zero in place without losing stored node entries.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_bucket_drops_existing_max_age_without_losing_entries(_app: Application) {
-            let (a,) = (KeyPair::new_user(),);
-            let live = Live::start(&[("a", &a)]).await;
-            let js = jetstream::new(live.hub.clone());
-            let name = kv::node_state_bucket("alt");
-            let mut old_cfg = bucket_config(&name);
-            old_cfg.max_age = Duration::from_secs(75);
-            js.create_stream(old_cfg).await.unwrap();
-
-            let node_a = live.node("a", &a).await;
-            let js_a = jetstream::new(node_a.clone());
-            kv::put(
-                &js_a,
-                kv::node_state_subject("alt", "a"),
-                node_state_bytes("a", uuid::Uuid::new_v4(), 1),
-            )
-            .await
-            .unwrap();
-
-            let store = bucket(&live.hub, "alt").await.unwrap();
-            let mut stream = store.stream.clone();
-            let info = stream.info().await.unwrap();
-            assert_eq!(info.config.max_age, Duration::ZERO);
-            assert!(
-                store.entry("a").await.unwrap().is_some(),
-                "existing entry must survive max_age update"
-            );
-        }
-
-        /// `purge_node_state` removes only the target node's KV key (`get` returns `None`) while
-        /// leaving sibling nodes' entries intact.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_purge_node_state_removes_only_target_key(app: Application) {
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
-            let store = bucket(&live.hub, &s.subject_prefix).await.unwrap();
-
-            for (name, kp) in [("a", &a), ("b", &b)] {
-                let conn = live.node(name, kp).await;
-                let js = jetstream::new(conn);
-                kv::put(
-                    &js,
-                    kv::node_state_subject(&s.subject_prefix, name),
-                    node_state_bytes(name, uuid::Uuid::new_v4(), 1),
-                )
-                .await
-                .unwrap();
-            }
-            assert!(store.get("a").await.unwrap().is_some());
-            assert!(store.get("b").await.unwrap().is_some());
-
-            purge_node_state(&s, "a").await.unwrap();
-            assert!(
-                store.get("a").await.unwrap().is_none(),
-                "purged node key must return nothing"
-            );
-            assert!(
-                store.get("b").await.unwrap().is_some(),
-                "sibling node key must remain intact"
-            );
-        }
+        assert_eq!(drain_node_updates(&state), 1);
     }
 }

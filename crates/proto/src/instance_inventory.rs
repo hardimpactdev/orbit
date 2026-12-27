@@ -5,12 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Only the authenticated agent may publish on its Node's subject.
-pub fn subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.instance_inventory")
-}
-
-/// Generated after local discovery for one bounded Core NATS exchange.
+/// Generated after local discovery for one exchange.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     request_id: Uuid,
@@ -75,8 +70,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn instance_inventory_subject_and_complete_empty() {
-        assert_eq!(subject("alt", "mac"), "alt.agent.mac.instance_inventory");
+    fn an_empty_complete_inventory_answers_only_its_own_request() {
         let request = Request::fresh();
         let received: Request =
             serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();

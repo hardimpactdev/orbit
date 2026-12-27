@@ -2,7 +2,7 @@
 //! what proves it.
 //!
 //! **Identity** ([`Identity`]): what the Hub's guest actually holds and runs: the runtime id `current` names, the
-//! SHA-256 of its Hub and `nats-server`, of the executables their units run, and of the Hub's agent.
+//! SHA-256 of its Hub and `orbit-bus`, of the executables their units run, and of the Hub's agent.
 //! A runtime counts only when both units run `current`'s binaries ([`Identity::consistent`]); an unfinished publish
 //! (`current` or `VERSION` moved, the units still on the old binaries, or the agent folder not moved yet) never does.
 //!
@@ -25,6 +25,8 @@
 //!      SHA-256, the Hub's `--version`, the agent tarball's single `orbit-agent`). A pair that is missing,
 //!      unreadable or does not verify is never installed, and the answer says why;
 //!    - else the local build (`cargo build --locked --release -p <package>`).
+//!
+//!    The message bus (`orbit-bus`) is small and is always built locally beside them.
 //! 6. Anything else builds both binaries locally.
 //!
 //! The binaries go into the workspace's `target/release`, which the fan-out tooling's `orbit-runtime-refresh` publishes.
@@ -47,6 +49,8 @@ pub(super) const RUNTIME_REFRESH_SCRIPT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../dev/fanout/orbit-runtime-refresh"
 ));
+/// The message bus's Cargo package, executable and release name.
+const BUS: &str = "orbit-bus";
 /// How deep the commit's first-parent chain is searched for a published pair.
 const DEPTH: u32 = 200;
 
@@ -111,18 +115,18 @@ pub struct Pending {
 pub struct Identity {
     /// The runtime id `current` names.
     pub runtime_id: String,
-    /// The SHA-256 of the selected Hub and `nats-server` in `current/bin`.
+    /// The SHA-256 of the selected Hub and `orbit-bus` in `current/bin`.
     pub hub: String,
-    pub nats: String,
+    pub bus: String,
     /// The SHA-256 of the executable each unit's main process runs.
     pub running_hub: String,
-    pub running_nats: String,
+    pub running_bus: String,
     /// The SHA-256 of the Hub's agent (`/opt/orbit-agent/current/bin/orbit-agent`).
     pub agent: String,
     /// `systemctl is-system-running` in the guest, and each unit's `ActiveState`: whether it may still be starting.
     pub system: String,
     pub state_hub: String,
-    pub state_nats: String,
+    pub state_bus: String,
     /// Two installations are ambiguous even when they have identical bytes.
     conflicting_hubs: bool,
 }
@@ -131,11 +135,11 @@ pub struct Identity {
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
-for u in orbit-gateway orbit-hub nats-server; do
+for u in orbit-gateway orbit-hub orbit-bus; do
   disk=$rt/bin/$u
   state=$(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)
   # systemd also reports inactive for a unit that does not exist.
-  if [ "$u" != nats-server ] && [ ! -e "$disk" ]; then
+  if [ "$u" != orbit-bus ] && [ ! -e "$disk" ]; then
     case "$state" in
       active|activating|reloading|deactivating) ;;
       *) [ "$(systemctl show --value -p LoadState "$u.service" 2>/dev/null)" = loaded ] || continue ;;
@@ -193,11 +197,11 @@ impl Identity {
             }
             match key {
                 "runtime_id" => id.runtime_id = value,
-                "current_nats-server" => id.nats = value,
-                "running_nats-server" => id.running_nats = value,
+                "current_orbit-bus" => id.bus = value,
+                "running_orbit-bus" => id.running_bus = value,
                 "agent" => id.agent = value,
                 "system" => id.system = value,
-                "state_nats-server" => id.state_nats = value,
+                "state_orbit-bus" => id.state_bus = value,
                 _ => {}
             }
         }
@@ -211,14 +215,13 @@ impl Identity {
     #[must_use]
     pub fn starting(&self) -> bool {
         // Units that run are judged as they are, however the rest of the guest's boot goes.
-        if self.conflicting_hubs || (!self.running_hub.is_empty() && !self.running_nats.is_empty())
-        {
+        if self.conflicting_hubs || (!self.running_hub.is_empty() && !self.running_bus.is_empty()) {
             return false;
         }
         let unit = |state: &str| matches!(state, "activating" | "reloading" | "active");
         matches!(self.system.as_str(), "" | "initializing" | "starting")
             || unit(&self.state_hub)
-            || unit(&self.state_nats)
+            || unit(&self.state_bus)
     }
 
     /// Both units run `current`'s binaries, and the Hub has an agent.
@@ -228,10 +231,10 @@ impl Identity {
         !self.conflicting_hubs
             && !self.runtime_id.is_empty()
             && hex(&self.hub)
-            && hex(&self.nats)
+            && hex(&self.bus)
             && hex(&self.agent)
             && self.running_hub == self.hub
-            && self.running_nats == self.nats
+            && self.running_bus == self.bus
     }
 }
 
@@ -497,12 +500,10 @@ pub(super) fn ensure(
         hub.cargo_package = package;
         hub_name = Some(executable);
     }
-    if !builds.is_empty() {
-        let secs = budget.secs(sh, budget::BUILD, "build")?;
-        let command = build_command(&builds);
-        sh.outer(secs, &["su", "-", "agent", "-c", &command])
-            .map_err(|e| unhealthy("build", e))?;
-    }
+    let secs = budget.secs(sh, budget::BUILD, "build")?;
+    let command = build_command(&builds);
+    sh.outer(secs, &["su", "-", "agent", "-c", &command])
+        .map_err(|e| unhealthy("build", e))?;
     for binary in &fetched {
         install(sh, binary.names()).map_err(|e| unhealthy("runtime", e))?;
     }
@@ -560,12 +561,13 @@ fn hub_target(
     }
 }
 
+/// Builds `builds` and the message bus.
 fn build_command(builds: &[BinaryNames]) -> String {
     let args: String = builds
         .iter()
         .map(|b| format!(" -p {}", b.cargo_package))
         .collect();
-    format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release{args}")
+    format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release{args} -p {BUS}")
 }
 
 /// Records `pending`, updates `orbit-runtime-refresh` in the container, then hands `target/release` to it.
@@ -710,7 +712,7 @@ fn runtime_releases(out: &str, binaries: &[BinaryNames]) -> Result<Vec<String>, 
         serde_json::from_str(line).map_err(|_| "the planner's releases are not a list")?;
     Ok(releases
         .into_iter()
-        .filter(|r| binaries.iter().any(|b| b.released_as(r)))
+        .filter(|r| r == BUS || binaries.iter().any(|b| b.released_as(r)))
         .collect())
 }
 
@@ -929,7 +931,7 @@ mod tests {
     fn guest_identity_accepts_one_layout_and_never_combines_probes() {
         let digest = "a".repeat(64);
         let common = format!(
-            "runtime_id current\ncurrent_nats-server {digest}\nrunning_nats-server {digest}\nagent {digest}\n"
+            "runtime_id current\ncurrent_orbit-bus {digest}\nrunning_orbit-bus {digest}\nagent {digest}\n"
         );
         let probe = |unit: &str| {
             format!("current_{unit} {digest}\nrunning_{unit} {digest}\nstate_{unit} active\n")
@@ -955,7 +957,7 @@ mod tests {
         let root = dir.path();
         fs::create_dir(root.join("bin")).unwrap();
         symlink(".", root.join("current")).unwrap();
-        fs::write(root.join("bin/nats-server"), "nats").unwrap();
+        fs::write(root.join("bin/orbit-bus"), "bus").unwrap();
         fs::write(root.join("agent"), "agent").unwrap();
         let script = format!(
             r#"
@@ -963,7 +965,7 @@ systemctl() {{
   case "$1:$4:$5" in
     is-system-running:*) echo running ;;
     *:MainPID:*) echo 42 ;;
-    *:ActiveState:*) case "$5" in nats-server.service|"$active.service") echo active ;; *) echo inactive ;; esac ;;
+    *:ActiveState:*) case "$5" in orbit-bus.service|"$active.service") echo active ;; *) echo inactive ;; esac ;;
     *:LoadState:*) echo not-found ;;
   esac
 }}
@@ -1259,7 +1261,7 @@ systemctl() {{
                     assert_eq!(
                         sh.builds,
                         [format!(
-                            "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p {package} -p orbit-agent"
+                            "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p {package} -p orbit-agent -p orbit-bus"
                         )]
                     );
                 }
@@ -1281,7 +1283,9 @@ systemctl() {{
         let names = published::DIVERGENT;
         assert_eq!(
             build_command(&[names]),
-            format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p build-package")
+            format!(
+                "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p build-package -p orbit-bus"
+            )
         );
         let former = runtime_releases(r#"releases=["former-file"]"#, &[names]).unwrap();
         assert!(names.changed_in(&former));
@@ -1404,7 +1408,7 @@ systemctl() {{
                 assert_eq!(
                     sh.builds,
                     [format!(
-                        "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-gateway"
+                        "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-gateway -p orbit-bus"
                     )]
                 );
             } else {
@@ -1413,7 +1417,12 @@ systemctl() {{
                     [("orbit-hub".to_owned(), "orbit-gateway".to_owned())]
                 );
                 assert!(matches!(runtime.hub, Built::Published { .. }));
-                assert!(sh.builds.is_empty());
+                assert_eq!(
+                    sh.builds,
+                    [format!(
+                        "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-bus"
+                    )]
+                );
             }
         }
     }
@@ -1500,7 +1509,7 @@ systemctl() {{
         assert_eq!(
             sh.builds,
             [format!(
-                "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-agent"
+                "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-agent -p orbit-bus"
             )]
         );
         assert!(

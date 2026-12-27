@@ -1281,7 +1281,7 @@ fn build_app(
         let h = Arc::clone(&handler);
         let agent =
             bus::fake::Agent::new_with_receipt(move |node, kind, params| h(node, kind, params));
-        s.bus = Arc::new(bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(bus::Bus::new().with_agent(agent));
     })
     .create()
 }
@@ -1639,10 +1639,10 @@ async fn overlapping_two_jobs_same_repo_distinct_labels_simultaneous_completion_
             );
         }
 
-        // Verify wire orders carry sealed boxes and ZERO plaintext canary JIT configs.
+        // An order prints none of the canary JIT configs.
         for wire in agent.wire_orders() {
-            let encoded = serde_json::to_string(&wire.order).unwrap();
-            assert_no_canaries("sealed wire order", &encoded);
+            let encoded = format!("{:?}", wire.order);
+            assert_no_canaries("wire order", &encoded);
         }
 
         // 3. Complete A and B SIMULTANEOUSLY (both receive realistic JobStarted + JobCompleted +
@@ -3909,7 +3909,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             let mut stale = verified_journal_receipt.clone();
             stale.output[field] = value;
             agent.restore_receipt(
-                orbit_proto::Receipt {
+                orbit_hub_core::bus::fake::Receipt {
                     order: order_b.clone(),
                     result: stale,
                 },
@@ -3929,7 +3929,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             assert_eq!(blocked.phase, AssignmentPhase::Quarantined);
         }
         agent.restore_receipt(
-            orbit_proto::Receipt {
+            orbit_hub_core::bus::fake::Receipt {
                 order: order_b.clone(),
                 result: verified_journal_receipt,
             },
@@ -3986,7 +3986,10 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             mdb::get_set(set_b_uuid).await.unwrap().unwrap().phase,
             SetPhase::Cleaned
         );
-        assert!(agent.resent().contains(&order_b));
+        assert!(
+            agent.resent().is_empty(),
+            "the node is asked for the result, never sent the order again"
+        );
         let cleaned = mdb::get_assignment(op_b_id).await.unwrap().unwrap();
         assert!(cleaned.agent_cleanup_verified && cleaned.hub_cleanup_verified);
         let original = finished_within(&s, &op_b_id.to_string(), Duration::from_secs(10)).await;
@@ -4184,7 +4187,7 @@ async fn restart_reconciliation_signaled_waits_for_verified_receipt_and_cleans_s
             );
             assert!(bus.deliver_receipt(
                 MACOS_NATIVE_NODE,
-                orbit_proto::Receipt { order: oid, result },
+                orbit_hub_core::bus::fake::Receipt { order: oid, result },
             ));
         });
 

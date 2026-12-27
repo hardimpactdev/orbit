@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum bytes read from any one lockfile.
 pub const MAX_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
-/// Leaves room for the reply envelope under the default NATS 1 MiB payload limit.
+/// Leaves room for the reply envelope under 1 MiB.
 const MAX_INVENTORY_BYTES: usize = 900 * 1024;
 
 /// A supported root lockfile, ordered by precedence within each package manager.

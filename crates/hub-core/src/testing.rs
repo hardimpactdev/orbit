@@ -15,23 +15,31 @@ use laravel::{
     routing::Router,
     testing::TestRequest,
 };
-use orbit_ai_forwarder::{CredentialDecision, Snapshot};
+use orbit_ai_forwarder::{CredentialDecision, CredentialRequest, Snapshot};
 use orbit_extension::{Host, HostResult};
 use serde_json::{Value, json};
 use std::ops::Deref;
 
-/// The Hub's registered handlers for its nodes' model access, for tests without a NATS server.
+/// The Hub's registered handlers for its nodes' model access, for tests.
 pub struct AiRouterFixture {
     pub credential:
-        for<'a> fn(&'a dyn Host, &'a str, &'a [u8]) -> BoxFuture<'a, CredentialDecision>,
+        for<'a> fn(&'a dyn Host, &'a str, CredentialRequest) -> BoxFuture<'a, CredentialDecision>,
     pub state: for<'a> fn(&'a dyn Host, &'a str) -> BoxFuture<'a, HostResult<Snapshot>>,
     pub ensure_key: for<'a> fn(&'a dyn Host, &'a str) -> BoxFuture<'a, HostResult<()>>,
     pub reissue: fn(&dyn Host, i64) -> BoxFuture<'_, HostResult<()>>,
 }
 
-/// The bytes the AI Router's collector would have stored in `JetStream`, for tests without a NATS server.
+/// The bytes the AI Router's collector would have stored, for tests.
 #[derive(Debug, Default)]
 pub struct SnapshotFixture(pub std::sync::Mutex<Option<Vec<u8>>>);
+
+/// `ORBIT_NATS_SEED` of a test Hub.
+pub const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// The keys of a test Hub ([`crate::AppState::offline`]).
+pub fn keys() -> crate::hub_keys::Keys {
+    crate::hub_keys::Keys::from_seed(SEED).expect("a valid test seed")
+}
 
 /// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
 pub const SERVING_NODE: &str = "gateway-host";
@@ -421,10 +429,7 @@ pub fn file_builder(
             async move {
                 seed_serving().await?;
                 let mut state = AppState::offline().await;
-                state.bus = Arc::new(
-                    crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                        .with_agent(agent),
-                );
+                state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
                 state.presence = crate::presence::Presence::bucket_for(&path);
                 Ok(state)
             }

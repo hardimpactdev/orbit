@@ -84,7 +84,7 @@ pub fn set_reading_agent(s: &mut AppState, delay: std::time::Duration) {
         }
     });
     s.bus = std::sync::Arc::new(
-        orbit_hub_core::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
+        orbit_hub_core::bus::Bus::new()
             .with_agent(agent)
             .with_call_delay(delay),
     );

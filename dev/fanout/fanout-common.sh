@@ -123,8 +123,6 @@ INNER_GUESTS=(gateway app-dev app-prod)
 INNER_HUB=gateway
 INNER_HUB_ADDRESS=10.232.2.11
 INNER_WIREGUARD_CIDR=10.232.2.0/24
-INNER_REALTIME_URL="wss://$INNER_HUB_ADDRESS:8443"
-INNER_NATS_WS_PEM=/etc/nats/ws.pem
 HUB_URL="${FANOUT_HUB_URL:-http://$INNER_HUB_ADDRESS:8080}"
 # The base's own record and fence marker on disk: a clone can say which base it came from.
 BASE_RECORD=/etc/orbit/orbit-fanout-base.json
@@ -352,11 +350,11 @@ h=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/health") ||
 c=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/api/v1/hub/status") || c=none
 p=hub; [ "$c" != 404 ] || p=gateway
 s=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/$p/status") || { echo "status unreachable"; exit 1; }
-printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\") and d.get(\"nats_connected\"); print(\"health 200, database_ok %s, nats_connected %s, version %s\" % (d.get(\"database_ok\"), d.get(\"nats_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
+printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\"); print(\"health 200, database_ok %s, bus_connected %s, version %s\" % (ok, d.get(\"bus_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
 hub_health() { ig "$1" "$INNER_HUB" bash -c "$HUB_HEALTH_SH" health "$HUB_URL" "${2:-ready}"; }
 
-# The inner orbit-hub unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
-# needs longer on a cold boot. It also runs under ProtectSystem=strict and writes temporary known_hosts files under /tmp
+# The inner orbit-hub unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up on a
+# slow cold boot. It also runs under ProtectSystem=strict and writes temporary known_hosts files under /tmp
 # during SSH bootstrap (node:add). Keep both settings in one idempotent drop-in.
 # shellcheck disable=SC2016 # expanded in the inner guest
 HUB_UNIT_FIX='set -e; d=/etc/systemd/system/orbit-hub.service.d; f=$d/zz-fanout-start-limit.conf
@@ -388,9 +386,10 @@ wait_fleet() {
   while ((SECONDS - started < bound)); do
     out=$(hub_health "$ct" "$phase" 2>&1) && break
     if [ "$fixed" = 0 ] && ((SECONDS - started > 30)); then
+      tooling_push "$ct" || true
       hub_env_ensure "$ct" || true
       hub_db_ready "$ct" || true
-      nats_auth_ensure "$ct" || true
+      inner_bus_ensure "$ct" || true
       hub_unit_fix "$ct" || true
       fixed=1
     fi
@@ -443,11 +442,11 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
     || echo "runtime built from ${built:0:12}, HEAD ${head:0:12} changes ${RUNTIME_SOURCES[*]}"
 }
 
-# The release build of HEAD (gateway and agent) as agent in the container, under the host's cargo slots and guard, then the
+# The release build of HEAD (Hub, message bus and agent) as agent in the container, under the host's cargo slots and guard, then the
 # runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
 runtime_install() { # runtime_install <ct> [force]
   local ct=$1 force=${2:-0} reason jobs
-  local hub_package=orbit-hub agent_package=orbit-agent
+  local packages=(-p orbit-hub -p orbit-bus -p orbit-agent)
   reason=$(runtime_stale_reason "$ct")
   if [ -z "$reason" ] && [ "$force" != 1 ]; then
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
@@ -455,7 +454,7 @@ runtime_install() { # runtime_install <ct> [force]
   fi
   [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/orbit-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
   say "$ct: building the runtime (${reason:-forced})"
-  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release -p "$hub_package" -p "$agent_package"; printf '\n'; return 0; }
+  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release "${packages[@]}"; printf '\n'; return 0; }
   rust_toolchain_ensure "$ct"
   # shellcheck disable=SC2016
   # shellcheck source=dev/fanout/fanout-slots.sh
@@ -463,26 +462,27 @@ runtime_install() { # runtime_install <ct> [force]
   jobs=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
   mig_slot_acquire_guarded "$FANOUT_HOST" "$ct: cargo build --release (runtime)"
   as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 MIG_CARGO_MIN_DISK_GB=5 nice -n 10 \
-    dev/cargo.sh build --locked --release -p "$hub_package" -p "$agent_package" || { mig_slot_release; die "the runtime build failed in $ct"; }
+    dev/cargo.sh build --locked --release "${packages[@]}" || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
   hub_env_ensure "$ct"
   hub_proxy_ensure "$ct"
   tooling_push "$ct"
   cx "$ct" "$RUNTIME_REFRESH" || die "orbit-runtime-refresh failed in $ct"
   hub_db_ready "$ct"
-  nats_auth_ensure "$ct"
+  inner_bus_ensure "$ct"
   RUNTIME_CHANGED=1
 }
 
 # The inner Hub's environment: APP_KEY, which the laravel-rust Hub needs to start (AES-256-CBC, Laravel's "base64:"
 # form; crates/hub/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
-# key, as they share its database); the private Route suffix; the serving node identity for the inner network; and the
-# NATS WebSocket listener settings when provided. A running Hub restarts when the file changed.
+# key, as they share its database); ORBIT_NATS_SEED, the seed of the Hub's own keys, made the same way; the private Route
+# suffix; and the serving node identity for the inner network. A running Hub restarts when the file changed.
 # shellcheck disable=SC2016 # expanded in the inner guest
-HUB_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; realtime_url=${6:-}; nats_ws_pem=${7:-}; changed=0
-if ! grep -q "^APP_KEY=" "$f"; then
-  (umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "APP_KEY added to $f"; changed=1
-fi
+HUB_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; changed=0
+for name in APP_KEY ORBIT_NATS_SEED; do
+  grep -q "^$name=" "$f" && continue
+  (umask 077; printf "$name=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "$name added to $f"; changed=1
+done
 set_value() {
   if [ "$(sed -n "s/^$1=//p" "$f")" != "$2" ]; then
     sed -i "/^$1=/d" "$f"; printf "%s=%s\n" "$1" "$2" >> "$f"; echo "$1=$2 in $f"; changed=1
@@ -492,13 +492,11 @@ set_value ORBIT_DOMAIN_SUFFIX "$suffix"
 set_value ORBIT_SERVING_NODE "$node"
 set_value ORBIT_SERVING_ADDRESS "$address"
 set_value ORBIT_WIREGUARD_CIDR "$cidr"
-[ -z "$realtime_url" ] || set_value ORBIT_REALTIME_URL "$realtime_url"
-[ -z "$nats_ws_pem" ] || set_value ORBIT_NATS_WS_PEM "$nats_ws_pem"
 # Callers are known by their WireGuard address; the Hub reads no bearer token.
 if grep -q "^ORBIT_TOKEN=" "$f"; then sed -i "/^ORBIT_TOKEN=/d" "$f"; echo "ORBIT_TOKEN removed from $f"; changed=1; fi
 [ "$changed" = 0 ] || systemctl try-restart orbit-hub'
 hub_env_ensure() {
-  ig "$1" "$INNER_HUB" sh -c "$HUB_ENV_SH" env /etc/orbit/hub.env "$INNER_DOMAIN_SUFFIX" "$INNER_HUB" "$INNER_HUB_ADDRESS" "$INNER_WIREGUARD_CIDR" "$INNER_REALTIME_URL" "$INNER_NATS_WS_PEM" | sed "s/^/[$PROG] $1 inner gateway: /"
+  ig "$1" "$INNER_HUB" sh -c "$HUB_ENV_SH" env /etc/orbit/hub.env "$INNER_DOMAIN_SUFFIX" "$INNER_HUB" "$INNER_HUB_ADDRESS" "$INNER_WIREGUARD_CIDR" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
 # Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,
@@ -594,44 +592,9 @@ hub_github_check() {
   ig "$ct" "$INNER_HUB" sh -c "$HUB_GITHUB_CHECK_SH" github "$unit" "10.232.2.0/24"
 }
 
-# Set up NATS authentication (and WebSocket TLS when ORBIT_REALTIME_URL + ORBIT_NATS_WS_PEM are set) in the inner
-# gateway guest when the runtime has `orbit-hub nats-config`.
-# Store ORBIT_NATS_SEED (base64: and 32 random bytes, never printed) in hub.env and render the authorization
-# (public keys only) in /etc/nats/nats-auth.conf, included by nats.conf. Idempotent: the seed is made once, the
-# authorization (and WSS leaf cert) re-rendered on every call, the pre-auth JetStream store moved only once.
-# shellcheck disable=SC2016 # expanded in the inner guest
-NATS_AUTH_SH='set -e; env=/etc/orbit/hub.env; bin=/opt/orbit-runtime/current/bin/orbit-hub; conf=/etc/nats/nats.conf
-grep -q nats-config "$bin" || exit 0
-if ! grep -q "^ORBIT_NATS_SEED=" "$env"; then
-  (umask 077; printf "ORBIT_NATS_SEED=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$env"); echo "ORBIT_NATS_SEED added to $env"
-fi
-install -d -m 0750 -o orbit-hub -g orbit-hub /var/lib/orbit
-install -d -m 0750 -o root -g nats /etc/nats
-(set -a; . "$env"; set +a; umask 077; "$bin" nats-config > /etc/nats/nats-auth.conf.next)
-for f in /var/lib/orbit/hub.db /var/lib/orbit/hub.db-wal /var/lib/orbit/hub.db-shm; do
-  [ ! -e "$f" ] || chown orbit-hub:orbit-hub "$f"
-done
-ws_pem=$(sed -n "s/^ORBIT_NATS_WS_PEM=//p" "$env" | tail -n 1 || true)
-if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
-  chown root:nats "$ws_pem"
-  chmod 0640 "$ws_pem"
-fi
-chown root:nats /etc/nats/nats-auth.conf.next
-chmod 0640 /etc/nats/nats-auth.conf.next
-mv -f /etc/nats/nats-auth.conf.next /etc/nats/nats-auth.conf
-if ! grep -q "^include nats-auth.conf" "$conf"; then
-  printf "include nats-auth.conf\n" >> "$conf"
-  systemctl stop orbit-hub nats-server 2>/dev/null || true
-  if [ -d /var/lib/nats ]; then
-    aside=/var/lib/nats-pre-auth-$(date -u +%Y%m%dT%H%M%SZ); mv /var/lib/nats "$aside"
-    echo "NATS authentication on; old store moved to $aside"
-  else
-    echo "NATS authentication on"
-  fi
-  install -d -m 0700 -o nats -g nats /var/lib/nats
-fi
-systemctl restart nats-server; systemctl reset-failed orbit-hub 2>/dev/null || true; systemctl restart orbit-hub'
-nats_auth_ensure() { ig "$1" "$INNER_HUB" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+# The inner message bus's config and the services that should run on it (orbit-runtime-refresh bus). hub_db_ready may have
+# made a new database, and so a new Fleet Root CA, since the refresh.
+inner_bus_ensure() { cx "$1" "$RUNTIME_REFRESH" bus | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # Trust the inner Fleet Root CA in the gateway guest's system trust store so TLS clients inside gateway (such as
 # realtime:auth's WebSocket check against wss://10.232.2.11:8443) verify the Fleet Root CA leaf cleanly.

@@ -1,4 +1,4 @@
-//! Handler tests against an in-memory database. NATS is not running, so node contact
+//! Handler tests against an in-memory database. There is no message bus, so node contact
 //! is only tested through the offline paths; the local run covers the agent paths.
 
 pub use orbit_hub_test_support::*;
@@ -6,6 +6,7 @@ pub use orbit_hub_test_support::*;
 use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
+use orbit_proto::node_key::NodeKey;
 use serde_json::{Value, json};
 
 use crate::{bootstrap::testing::FakeBootstrap, db};
@@ -53,6 +54,71 @@ pub(crate) fn history_answer(params: &Value) -> Value {
         children_has_more: false,
     })
     .unwrap()
+}
+
+/// Whether the Hub gives the agent of `node` at `address`, whose key has `seed`, a certificate for the message bus.
+async fn certifies(state: &crate::AppState, node: &str, address: &str, seed: &str) -> bool {
+    let key = NodeKey::from_seed(seed).unwrap();
+    let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
+    let now = Utc::now();
+    let request = orbit_proto::node_key::Certify::sign(&key, node, &own, now.timestamp());
+    let peer = address.parse().unwrap();
+    let state = crate::AppState {
+        // The bus runs beside the Hub.
+        node_http_address: Some((orbit_hub_core::testing::SERVING_IP, 8080).into()),
+        ..state.clone()
+    };
+    orbit_hub_core::bus_link::certify(&state, &request, peer, now)
+        .await
+        .is_ok()
+}
+
+/// The committed record events of a test Hub as they come.
+pub(crate) struct Events<'a> {
+    state: &'a crate::AppState,
+    queued: std::collections::VecDeque<Value>,
+}
+
+impl<'a> Events<'a> {
+    /// Only what is committed from now on.
+    pub(crate) fn from_now(state: &'a crate::AppState) -> Self {
+        crate::realtime::drain(state);
+        Self {
+            state,
+            queued: Default::default(),
+        }
+    }
+
+    /// The next event that `wanted` takes. The ones before it are gone.
+    pub(crate) async fn next(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let next = async {
+            loop {
+                while let Some(event) = self.queued.pop_front() {
+                    if wanted(&event) {
+                        return event;
+                    }
+                }
+                self.queued.extend(crate::realtime::drain(self.state));
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), next)
+            .await
+            .expect("the change is committed")
+    }
+}
+
+/// What the Hub answers when the agent of `node` reports `chat`.
+pub(crate) async fn report_chat(
+    state: &crate::AppState,
+    node: &str,
+    chat: &orbit_proto::conn::Chat,
+) -> Result<(), String> {
+    let subject = orbit_bus_proto::fleet::to_hub(orbit_proto::ask::CHAT, node);
+    let from = orbit_bus_proto::Principal::Node(node.into());
+    let payload = serde_json::to_vec(chat).unwrap().into();
+    let answer = state.asks.answer(&subject, &from, payload).await;
+    answer.map(drop).map_err(|refusal| refusal.code)
 }
 
 /// An agent's run ending as the node reports it: `turn_finished` for `run`, then the settle
@@ -261,7 +327,7 @@ async fn hub_status_counts_nodes(app: Application) {
     let d = &body["data"];
     assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(d["database_ok"], true);
-    assert_eq!(d["nats_connected"], false);
+    assert_eq!(d["bus_connected"], false);
     assert!(d["uptime_secs"].is_number());
     assert_eq!(d["nodes"], json!({"total": 3, "online": 1}));
 }
@@ -355,7 +421,7 @@ async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
     let after = finished(&state, op_id).await;
     assert_eq!(after["status"], "failed");
     // A refused SSH step stores no key: the node keeps the one its agent runs with (here none).
-    assert_eq!(db::get_node("n").await.unwrap().unwrap().nats_key, None);
+    assert_eq!(db::get_node("n").await.unwrap().unwrap().node_key, None);
 }
 
 /// Each secret shape a failed step's output can carry, with the secret it holds.
@@ -483,9 +549,7 @@ fn leaking_database() -> Application {
                 Ok(json!({}))
             }
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -495,7 +559,7 @@ async fn a_failed_actions_error_holds_no_secret(app: Application) {
     let state = state(&app).await;
     let body = json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "roles": ["database"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
-    while db::get_node("n").await.unwrap().unwrap().nats_key.is_none() {
+    while db::get_node("n").await.unwrap().unwrap().node_key.is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let agent = state.bus.agent().unwrap();
@@ -547,9 +611,7 @@ fn refusing_database() -> Application {
                 Ok(json!({}))
             }
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -562,7 +624,7 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
         "roles": ["app-dev", "database", "websocket"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     // The agent starts with the key node.add issues; that key clears any seal key recorded before it.
-    while db::get_node("n").await.unwrap().unwrap().nats_key.is_none() {
+    while db::get_node("n").await.unwrap().unwrap().node_key.is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let agent = state.bus.agent().unwrap();
@@ -967,9 +1029,7 @@ async fn node_remove_operation_checks_the_guards_before_contact(app: Application
 fn unreachable_node() -> Application {
     crate::app::testing_with(|s| {
         let agent = crate::bus::fake::Agent::new(|_, _| Err("node unreachable".into()));
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -1388,9 +1448,7 @@ fn recording_bootstrap() -> Application {
 }
 
 #[laravel::test(app = recording_bootstrap)]
-async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_half(
-    app: Application,
-) {
+async fn node_add_hands_the_seed_to_the_ssh_step_and_keeps_only_its_public_half(app: Application) {
     let state = state(&app).await;
     let (status, body) = call(
         &state,
@@ -1412,18 +1470,18 @@ async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
-    let public = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
+    let public = NodeKey::from_seed(&seed).unwrap().public();
     // The key is stored once the SSH step finished.
-    while db::get_node("a").await.unwrap().unwrap().nats_key.is_none() {
+    while db::get_node("a").await.unwrap().unwrap().node_key.is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 
     let (_, node) = call(&state, Method::GET, "/api/v1/nodes/a", None).await;
-    assert_eq!(node["data"]["nats_key"], public);
+    assert_eq!(node["data"]["node_key"], public);
     assert_eq!(node["data"]["seal_key"], Value::Null);
     assert!(!node.to_string().contains(&seed));
     assert_eq!(
-        db::node_by_nats_key(&public).await.unwrap().as_deref(),
+        db::node_by_key(&public).await.unwrap().as_deref(),
         Some("a")
     );
     // The seed is stored nowhere: not on the node, not in an Operation.
@@ -1443,26 +1501,26 @@ async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn new_credentials_replace_the_nats_key_and_forget_the_seal_key(app: Application) {
+async fn new_credentials_replace_the_node_key_and_forget_the_seal_key(app: Application) {
     let state = state(&app).await;
     db::insert_node("a", "10.0.0.2", &[], Utc::now())
         .await
         .unwrap();
-    let first = nkeys::KeyPair::new_user().public_key();
-    db::set_nats_key("a", &first).await.unwrap();
+    let first = NodeKey::generate().unwrap().public();
+    db::set_node_key("a", &first).await.unwrap();
     heartbeat("a").await;
     assert!(db::node_seal_key("a").await.unwrap().unwrap().is_some());
 
     let (status, body) = call(&state, Method::POST, "/api/v1/nodes/a/credentials", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let seed = body["credentials"]["nats_seed"].as_str().unwrap();
-    let public = nkeys::KeyPair::from_seed(seed).unwrap().public_key();
+    let seed = body["credentials"]["node_seed"].as_str().unwrap();
+    let public = NodeKey::from_seed(seed).unwrap().public();
     assert_ne!(public, first);
-    assert_eq!(body["data"]["nats_key"], public);
+    assert_eq!(body["data"]["node_key"], public);
     assert_eq!(body["data"]["seal_key"], Value::Null);
-    assert_eq!(db::node_by_nats_key(&first).await.unwrap(), None);
+    assert_eq!(db::node_by_key(&first).await.unwrap(), None);
     assert_eq!(
-        db::node_by_nats_key(&public).await.unwrap().as_deref(),
+        db::node_by_key(&public).await.unwrap().as_deref(),
         Some("a")
     );
 
@@ -1487,13 +1545,13 @@ async fn the_first_seal_key_stays(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn an_order_to_a_node_without_a_seal_key_is_not_sent(app: Application) {
+async fn an_order_to_a_node_that_never_checked_in_is_refused_at_once(app: Application) {
     let state = state(&app).await;
     db::insert_node("a", "h", &[], Utc::now()).await.unwrap();
     let err = crate::operations::send_action(&state, "a", "ping", json!({}))
         .await
         .unwrap_err();
-    assert!(err.message().contains("has no seal key"), "{err}");
+    assert!(err.message().contains("has not checked in yet"), "{err}");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1947,7 +2005,7 @@ async fn node_add_admits_compatible_role_pairs(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn role_remove_refuses_while_the_role_serves_records(app: Application) {
     let state = state(&app).await;
-    // Offline: the one removal this test admits fails at once instead of waiting on NATS.
+    // Offline: the one removal this test admits fails at once instead of waiting for the bus.
     db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     let now = Utc::now();
     for role in ["app-dev", "app-prod", "database", "websocket"] {
@@ -2163,25 +2221,25 @@ async fn role_add_refuses_singleton_role_held_by_another_node(app: Application) 
         db::delete_role("holder", role).await.unwrap();
     }
 
-    // `nats` is a singleton too, but generic role:add refuses it as protected before the singleton check.
-    db::set_role("holder", "nats", "active", Utc::now())
+    // `bus` is a singleton too, but generic role:add refuses it as protected before the singleton check.
+    db::set_role("holder", "bus", "active", Utc::now())
         .await
         .unwrap();
     let (status, res) = call(
         &state,
         Method::POST,
         "/api/v1/nodes/candidate/roles",
-        Some(json!({"role": "nats"})),
+        Some(json!({"role": "bus"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     assert_eq!(res["error"]["code"], "validation.failed");
     assert_eq!(
         res["error"]["details"]["role"],
-        json!(["Role [nats] is protected from generic mutation."])
+        json!(["Role [bus] is protected from generic mutation."])
     );
     assert!(db::list_roles("candidate").await.unwrap().is_empty());
-    db::delete_role("holder", "nats").await.unwrap();
+    db::delete_role("holder", "bus").await.unwrap();
 
     // Non-singleton roles remain assignable on a second node.
     for role in ["app-dev", "app-prod", "database", "ingress"] {
@@ -3177,7 +3235,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
         // 2. Role loop isolation: even if an unrelated `pending` role exists in `node_roles`,
         // `node.add` only installs its own `target.roles` and never touches the foreign role.
         db::set_role("n1", "database", "pending", Utc::now()).await.unwrap();
-        while db::get_node("n1").await.unwrap().unwrap().nats_key.is_none() {
+        while db::get_node("n1").await.unwrap().unwrap().node_key.is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         db::record_seal_key("n1", &agent.seal_key("n1")).await.unwrap();
@@ -3209,7 +3267,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{op2}");
         db::set_role("n2", "database", "pending", Utc::now()).await.unwrap();
-        while db::get_node("n2").await.unwrap().unwrap().nats_key.is_none() {
+        while db::get_node("n2").await.unwrap().unwrap().node_key.is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         db::record_seal_key("n2", &agent.seal_key("n2")).await.unwrap();
@@ -3453,7 +3511,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
             if db::get_node("hub")
                 .await
                 .unwrap()
-                .is_some_and(|n| n.nats_key.is_some())
+                .is_some_and(|n| n.node_key.is_some())
             {
                 db::record_seal_key("hub", &agent.seal_key("hub"))
                     .await
@@ -3493,7 +3551,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
 }
 
 /// Finding 3 (cleanup & fleet unblock): a failed never-checked-in `vpn` or `gateway` node
-/// (including after heartbeat timeout when `nats_key` was stored) can be removed with
+/// (including after heartbeat timeout when `node_key` was stored) can be removed with
 /// `offline: true` + `force: true` and does not block another node from taking that singleton
 /// role, while an in-flight `pending` enrollment and any checked-in holder still block the fleet
 /// and forbid removal.
@@ -3517,11 +3575,11 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
         let state = state(&app).await;
 
         // Seed failed never-checked-in `vpn` and `gateway` nodes (simulating bootstrap failure or
-        // heartbeat timeout with `nats_key` set, `seal_key`/`version` null).
+        // heartbeat timeout with `node_key` set, `seal_key`/`version` null).
         db::insert_node("hub-1", "10.0.0.10", &["vpn".into()], Utc::now())
             .await
             .unwrap();
-        db::set_nats_key("hub-1", "NFAKEKEYHUB1").await.unwrap();
+        db::set_node_key("hub-1", "NFAKEKEYHUB1").await.unwrap();
         db::fail_pending_roles("hub-1", &["vpn".into()])
             .await
             .unwrap();
@@ -3664,7 +3722,7 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
             if db::get_node("hub-2")
                 .await
                 .unwrap()
-                .is_some_and(|n| n.nats_key.is_some())
+                .is_some_and(|n| n.node_key.is_some())
             {
                 db::record_seal_key("hub-2", &agent.seal_key("hub-2"))
                     .await
@@ -3683,11 +3741,11 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
 }
 
 /// Round-4 Finding 1a: when `node:add` times out waiting for the first heartbeat after SSH
-/// bootstrap stored `nats_key`, it revokes `nats_key` so the auth callout refuses that key and
-/// heartbeat intake refuses any late check-in (even from a lingering NATS session). By contrast,
-/// a `node:add` that fails after check-in (for example, during `role.add`) keeps `nats_key` valid.
+/// bootstrap stored `node_key`, it revokes `node_key` so the Hub certifies that key no more and
+/// heartbeat intake refuses any late check-in (even from a lingering connection). By contrast,
+/// a `node:add` that fails after check-in (for example, during `role.add`) keeps `node_key` valid.
 #[test]
-fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
+fn node_add_heartbeat_timeout_revokes_the_node_key_and_refuses_late_checkin() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-r4-f1a-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -3716,10 +3774,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
                 async move {
                     let mut state = crate::AppState::offline().await;
                     state.node_add_timeout = TimeDelta::zero();
-                    state.bus = Arc::new(
-                        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                            .with_agent(agent),
-                    );
+                    state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
                     state.bootstrap = bootstrap;
                     Ok(state)
                 }
@@ -3758,28 +3813,21 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         );
 
         let issued_seed = bootstrap1.seeds.lock().unwrap()[0].clone();
-        let issued_pub = nkeys::KeyPair::from_seed(&issued_seed)
-            .unwrap()
-            .public_key();
+        let issued_pub = NodeKey::from_seed(&issued_seed).unwrap().public();
 
         let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
         assert_eq!(
-            hub1.nats_key, None,
-            "nats_key must be cleared when node.add times out before check-in"
+            hub1.node_key, None,
+            "node_key must be cleared when node.add times out before check-in"
         );
         assert!(!hub1.has_checked_in());
         assert_eq!(hub1.roles[0].status, "failed");
-        assert_eq!(db::node_by_nats_key(&issued_pub).await.unwrap(), None);
+        assert_eq!(db::node_by_key(&issued_pub).await.unwrap(), None);
 
-        // NATS auth callout refuses the revoked key.
-        let auth = state
-            .nats_keys
-            .test_authorize_seed(&state.subject_prefix, &issued_seed)
-            .await;
-        assert_eq!(auth["nats"]["error"], "nats.node_unknown", "{auth}");
-        assert!(auth["nats"].get("jwt").is_none(), "{auth}");
+        // The Hub gives the revoked key no certificate for the bus.
+        assert!(!certifies(&state, "hub-1", "10.44.0.10", &issued_seed).await);
 
-        // Even if a late NodeState arrives on NATS (e.g. from a lingering JWT), intake refuses it.
+        // Even if a late NodeState arrives (e.g. from a lingering connection), intake refuses it.
         let now = Utc::now();
         let late_state: orbit_proto::state::NodeState = serde_json::from_value(json!({
             "node": "hub-1",
@@ -3799,7 +3847,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
         assert!(
             !hub1.has_checked_in(),
-            "late heartbeat must not check in a node whose NATS key was revoked"
+            "late heartbeat must not check in a node whose key was revoked"
         );
         assert_eq!(hub1.seal_key, None);
         assert!(state.presence.newest("hub-1").is_none());
@@ -3818,7 +3866,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         assert!(db::get_node("hub-1").await.unwrap().is_none());
     }));
 
-    // Phase 2 (contrast): when node:add fails AFTER check-in (during role.add), nats_key stays valid.
+    // Phase 2 (contrast): when node:add fails AFTER check-in (during role.add), node_key stays valid.
     let bootstrap2 = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
     let agent2 = crate::bus::fake::Agent::new(|kind, _| {
         if kind == orbit_proto::action::ROLE_ADD {
@@ -3849,7 +3897,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
             if db::get_node("hub-2")
                 .await
                 .unwrap()
-                .is_some_and(|n| n.nats_key.is_some())
+                .is_some_and(|n| n.node_key.is_some())
             {
                 let now = Utc::now();
                 let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
@@ -3876,14 +3924,10 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         let hub2 = db::get_node("hub-2").await.unwrap().unwrap();
         assert!(hub2.has_checked_in());
         assert!(
-            hub2.nats_key.is_some(),
-            "post-check-in role.add failure must keep nats_key valid"
+            hub2.node_key.is_some(),
+            "post-check-in role.add failure must keep node_key valid"
         );
-        let auth = state
-            .nats_keys
-            .test_authorize_seed(&state.subject_prefix, &issued_seed)
-            .await;
-        assert!(auth["nats"].get("jwt").is_some(), "{auth}");
+        assert!(certifies(&state, "hub-2", "10.44.0.12", &issued_seed).await);
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -4246,10 +4290,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                 async move {
                     let mut state = crate::AppState::offline().await;
                     state.node_add_timeout = TimeDelta::zero();
-                    state.bus = Arc::new(
-                        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                            .with_agent(agent),
-                    );
+                    state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
                     state.bootstrap = bootstrap;
                     Ok(state)
                 }
@@ -4305,7 +4346,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
             if db::get_node("hub-2")
                 .await
                 .unwrap()
-                .is_some_and(|n| n.nats_key.is_some())
+                .is_some_and(|n| n.node_key.is_some())
             {
                 let now = Utc::now();
                 let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
@@ -4341,15 +4382,15 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
         assert_eq!(res["error"]["code"], "node.agent_rekey_ineligible", "{res}");
         assert!(res.get("credentials").is_none(), "{res}");
         let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
-        assert_eq!(hub1.nats_key, None);
+        assert_eq!(hub1.node_key, None);
         assert!(!hub1.has_checked_in());
 
-        // Never-joined Linux node even with a nats_key set is refused.
+        // Never-joined Linux node even with a node_key set is refused.
         db::insert_node("unjoined", "10.0.0.20", &[], Utc::now())
             .await
             .unwrap();
-        let unjoined_key = nkeys::KeyPair::new_user().public_key();
-        db::set_nats_key("unjoined", &unjoined_key).await.unwrap();
+        let unjoined_key = NodeKey::generate().unwrap().public();
+        db::set_node_key("unjoined", &unjoined_key).await.unwrap();
         let (status, res) = call(
             &state,
             Method::POST,
@@ -4364,12 +4405,12 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                 .await
                 .unwrap()
                 .unwrap()
-                .nats_key
+                .node_key
                 .as_deref(),
             Some(unjoined_key.as_str())
         );
 
-        // Checked-in Linux node without a recorded nats_key verifier is refused.
+        // Checked-in Linux node without a recorded node_key verifier is refused.
         db::insert_node("no-verifier", "10.0.0.21", &[], Utc::now())
             .await
             .unwrap();
@@ -4386,7 +4427,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
         assert_eq!(res["error"]["code"], "node.agent_rekey_ineligible", "{res}");
         assert_eq!(
-            db::get_node("no-verifier").await.unwrap().unwrap().nats_key,
+            db::get_node("no-verifier").await.unwrap().unwrap().node_key,
             None
         );
 
@@ -4399,8 +4440,8 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
             db::node_settings::set_platform(&name, platform)
                 .await
                 .unwrap();
-            let k = nkeys::KeyPair::new_user().public_key();
-            db::set_nats_key(&name, &k).await.unwrap();
+            let k = NodeKey::generate().unwrap().public();
+            db::set_node_key(&name, &k).await.unwrap();
             crate::presence::test_heartbeat(&name, Utc::now())
                 .await
                 .unwrap();
@@ -4418,7 +4459,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                     .await
                     .unwrap()
                     .unwrap()
-                    .nats_key
+                    .node_key
                     .as_deref(),
                 Some(k.as_str())
             );
@@ -4430,7 +4471,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
             .await
             .unwrap()
             .unwrap()
-            .nats_key
+            .node_key
             .unwrap();
         let (status, res1) = call(
             &state,
@@ -4440,10 +4481,10 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res1}");
-        let seed1 = res1["credentials"]["nats_seed"].as_str().unwrap();
-        let pub1 = nkeys::KeyPair::from_seed(seed1).unwrap().public_key();
+        let seed1 = res1["credentials"]["node_seed"].as_str().unwrap();
+        let pub1 = NodeKey::from_seed(seed1).unwrap().public();
         assert_ne!(pub1, orig_key);
-        assert_eq!(res1["data"]["nats_key"], pub1);
+        assert_eq!(res1["data"]["node_key"], pub1);
         assert_eq!(res1["data"]["seal_key"], Value::Null);
 
         let (status, res2) = call(
@@ -4454,10 +4495,10 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res2}");
-        let seed2 = res2["credentials"]["nats_seed"].as_str().unwrap();
-        let pub2 = nkeys::KeyPair::from_seed(seed2).unwrap().public_key();
+        let seed2 = res2["credentials"]["node_seed"].as_str().unwrap();
+        let pub2 = NodeKey::from_seed(seed2).unwrap().public();
         assert_ne!(pub2, pub1);
-        assert_eq!(res2["data"]["nats_key"], pub2);
+        assert_eq!(res2["data"]["node_key"], pub2);
         assert_eq!(res2["data"]["seal_key"], Value::Null);
     }));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -4465,7 +4506,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
 
 /// Round-5 Finding (scenario b): `POST /api/v1/nodes/{node}/credentials` refuses with `409
 /// operation.target_busy` while `node.add` (or any other node Operation, live, resumed, or
-/// durably running in SQLite) holds the node, preserving `nats_key` and `seal_key` so the running
+/// durably running in SQLite) holds the node, preserving `node_key` and `seal_key` so the running
 /// `node.add` finishes cleanly; once it finishes, re-keying succeeds.
 #[test]
 fn credentials_refuses_while_node_add_or_node_operation_runs() {
@@ -4502,7 +4543,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
     // 1. Start node.add with node.setup held; call credentials both before check-in and after
     //    check-in while node.setup is in flight.
     let app1 = make_app();
-    let (add_id, boot_nats_key, expected_seal_key) =
+    let (add_id, boot_node_key, expected_seal_key) =
         laravel::testing::__run(app1.scope(async || {
             crate::app::migrate().await.unwrap();
             let state = state(&app1).await;
@@ -4524,20 +4565,20 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             assert_eq!(status, StatusCode::ACCEPTED, "{op}");
             let op_id = op["data"]["id"].as_str().unwrap().to_owned();
 
-            // Wait until SSH bootstrap wrote nats_key.
-            let mut nats_key = None;
+            // Wait until SSH bootstrap wrote node_key.
+            let mut node_key = None;
             for _ in 0..500 {
                 if let Some(k) = db::get_node("app-1")
                     .await
                     .unwrap()
-                    .and_then(|n| n.nats_key)
+                    .and_then(|n| n.node_key)
                 {
-                    nats_key = Some(k);
+                    node_key = Some(k);
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            let nats_key = nats_key.expect("bootstrap stores nats_key");
+            let node_key = node_key.expect("bootstrap stores node_key");
 
             // Refused with 409 operation.target_busy before check-in while node.add runs.
             let (status, res) = call(
@@ -4554,9 +4595,9 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
                     .await
                     .unwrap()
                     .unwrap()
-                    .nats_key
+                    .node_key
                     .as_deref(),
-                Some(nats_key.as_str())
+                Some(node_key.as_str())
             );
 
             // Deliver first heartbeat so app-1 checks in and node.setup runs (held by agent).
@@ -4581,10 +4622,10 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             assert_eq!(status, StatusCode::CONFLICT, "{res}");
             assert_eq!(res["error"]["code"], "operation.target_busy", "{res}");
             let mid = db::get_node("app-1").await.unwrap().unwrap();
-            assert_eq!(mid.nats_key.as_deref(), Some(nats_key.as_str()));
+            assert_eq!(mid.node_key.as_deref(), Some(node_key.as_str()));
             assert_eq!(mid.seal_key.as_deref(), Some(seal_key.as_str()));
 
-            (op_id, nats_key, seal_key)
+            (op_id, node_key, seal_key)
         }));
 
     // 2. Hub restarts before resume (durable SQLite running node.add, empty node_locks) and
@@ -4617,7 +4658,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
         assert_eq!(res["error"]["code"], "operation.target_busy", "{res}");
         let mid = db::get_node("app-1").await.unwrap().unwrap();
-        assert_eq!(mid.nats_key.as_deref(), Some(boot_nats_key.as_str()));
+        assert_eq!(mid.node_key.as_deref(), Some(boot_node_key.as_str()));
         assert_eq!(mid.seal_key.as_deref(), Some(expected_seal_key.as_str()));
     }));
 
@@ -4683,7 +4724,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             assert_eq!(status, StatusCode::CONFLICT, "{op_kind}: {res}");
             assert_eq!(res["error"]["code"], "operation.target_busy", "{op_kind}");
             let unchanged = db::get_node("app-1").await.unwrap().unwrap();
-            assert_eq!(unchanged.nats_key.as_deref(), Some(boot_nats_key.as_str()));
+            assert_eq!(unchanged.node_key.as_deref(), Some(boot_node_key.as_str()));
             assert_eq!(
                 unchanged.seal_key.as_deref(),
                 Some(expected_seal_key.as_str())
@@ -4703,168 +4744,13 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res}");
-        let seed = res["credentials"]["nats_seed"].as_str().unwrap();
-        let new_pub = nkeys::KeyPair::from_seed(seed).unwrap().public_key();
-        assert_ne!(new_pub, boot_nats_key);
-        assert_eq!(res["data"]["nats_key"], new_pub);
+        let seed = res["credentials"]["node_seed"].as_str().unwrap();
+        let new_pub = NodeKey::from_seed(seed).unwrap().public();
+        assert_ne!(new_pub, boot_node_key);
+        assert_eq!(res["data"]["node_key"], new_pub);
         assert_eq!(res["data"]["seal_key"], Value::Null);
     }));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// After `node:remove`, the node's key in `KV_<prefix>_node_state` is purged so `get` returns
-/// nothing, and re-adding the node under the same name followed by Hub reseeding does not bring
-/// back the removed node's old `seal_key`.
-#[laravel::test(app = crate::app::testing)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_node_remove_purges_state_key_and_readd_does_not_reseed_old_seal_key(
-    app: Application,
-) {
-    let server = crate::nats_auth::tests::Live::boot().await;
-    let base = state(&app).await;
-    let mut live = (*base).clone();
-    live.nats = server.hub.clone();
-    live.presence = crate::presence::Presence::default();
-    live.node_states = crate::converge::NodeStates::default();
-
-    let (old_nats_key, _) = crate::nats_auth::issue_node_key();
-    db::insert_node("reused", "10.0.0.51", &[], Utc::now())
-        .await
-        .unwrap();
-    db::set_nats_key("reused", &old_nats_key).await.unwrap();
-
-    let store = crate::presence::bucket(&live.nats, &live.subject_prefix)
-        .await
-        .unwrap();
-    let old_seal_key = orbit_proto::seal::SealKey::generate().public();
-    let old_state_bytes = serde_json::to_vec(&json!({
-        "node": "reused",
-        "observed_at": Utc::now(),
-        "roles": {},
-        "tools": {},
-        "settings": "s",
-        "agent": {
-            "version": "0.1.0",
-            "started_at": Utc::now(),
-            "seal_key": old_seal_key,
-        },
-        "boot_id": uuid::Uuid::new_v4(),
-        "seq": 1,
-    }))
-    .unwrap();
-    let js = async_nats::jetstream::new(live.nats.clone());
-    orbit_proto::kv::put(
-        &js,
-        orbit_proto::kv::node_state_subject(&live.subject_prefix, "reused"),
-        old_state_bytes,
-    )
-    .await
-    .unwrap();
-    assert!(store.get("reused").await.unwrap().is_some());
-
-    // First seed confirms the KV entry carries the old seal key into SQLite.
-    crate::presence::start(&live).await.unwrap();
-    let seeded = db::get_node("reused").await.unwrap().unwrap();
-    assert_eq!(seeded.seal_key.as_deref(), Some(old_seal_key.as_str()));
-
-    // Remove the node; the node-state KV key must be purged.
-    orbit_hub_nodes::operations::node_remove(live.clone(), "reused".into(), true)
-        .await
-        .unwrap();
-    assert!(
-        store.get("reused").await.unwrap().is_none(),
-        "node:remove must purge the node's KV_<prefix>_node_state key"
-    );
-
-    // Re-add the node under the same name with a fresh NATS key and reseed Hub before any new
-    // agent put arrives; the removed node's old seal key must never come back.
-    let (new_nats_key, _) = crate::nats_auth::issue_node_key();
-    db::insert_node("reused", "10.0.0.52", &[], Utc::now())
-        .await
-        .unwrap();
-    db::set_nats_key("reused", &new_nats_key).await.unwrap();
-
-    let mut restarted = live.clone();
-    restarted.presence = crate::presence::Presence::default();
-    restarted.node_states = crate::converge::NodeStates::default();
-    crate::presence::start(&restarted).await.unwrap();
-
-    let readded = db::get_node("reused").await.unwrap().unwrap();
-    assert_eq!(
-        readded.seal_key, None,
-        "reseeding Hub after re-adding a removed node must not restore the old seal key"
-    );
-    assert!(restarted.node_states.latest("reused").is_none());
-}
-
-/// Revoking an unjoined node after a failed `node.add` also purges any lingering key in
-/// `KV_<prefix>_node_state`.
-#[laravel::test(app = crate::app::testing)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
-    let server = crate::nats_auth::tests::Live::boot().await;
-    let base = state(&app).await;
-    let mut live = (*base).clone();
-    live.nats = server.hub.clone();
-    live.presence = crate::presence::Presence::default();
-    live.node_states = crate::converge::NodeStates::default();
-
-    let (nats_key, _) = crate::nats_auth::issue_node_key();
-    db::insert_node("unjoined", "10.0.0.61", &[], Utc::now())
-        .await
-        .unwrap();
-    db::set_nats_key("unjoined", &nats_key).await.unwrap();
-
-    let store = crate::presence::bucket(&live.nats, &live.subject_prefix)
-        .await
-        .unwrap();
-    let stale_state_bytes = serde_json::to_vec(&json!({
-        "node": "unjoined",
-        "observed_at": Utc::now(),
-        "roles": {},
-        "tools": {},
-        "settings": "s",
-        "boot_id": uuid::Uuid::new_v4(),
-        "seq": 1,
-    }))
-    .unwrap();
-    let js = async_nats::jetstream::new(live.nats.clone());
-    orbit_proto::kv::put(
-        &js,
-        orbit_proto::kv::node_state_subject(&live.subject_prefix, "unjoined"),
-        stale_state_bytes,
-    )
-    .await
-    .unwrap();
-    assert!(store.get("unjoined").await.unwrap().is_some());
-
-    let target = crate::bootstrap::Target {
-        name: "unjoined".into(),
-        host: "10.0.0.61".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        ssh_key: "default".into(),
-        login_user: "orbit".into(),
-        http_port: 80,
-        https_port: 443,
-        ssh_host_fingerprint: "SHA256:test".into(),
-        harden_ssh: false,
-        instance_proxy: None,
-        roles: Vec::new(),
-        settings: orbit_proto::RoleSettings::default(),
-    };
-    let res = orbit_hub_nodes::operations::node_add(
-        live.clone(),
-        target,
-        Utc::now(),
-        Utc::now() + chrono::TimeDelta::seconds(5),
-    )
-    .await;
-    assert!(res.is_err(), "node_add without operation context must fail");
-    assert!(
-        store.get("unjoined").await.unwrap().is_none(),
-        "unjoined revoke must purge the node's KV_<prefix>_node_state key"
-    );
 }
 
 /// The next number of a task a fixture inserts with plain SQL, from the counter every create uses.

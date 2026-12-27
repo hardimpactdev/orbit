@@ -1,4 +1,4 @@
-//! The Instance Operations. Each sends the agent one whole action, as one JetStream order, and records what it answers:
+//! The Instance Operations. Each sends the agent one whole action, as one order, and records what it answers:
 //!
 //! - `instance.create`: the Hub records the Instance's Processes, then sends `instance.create`, whose phases make the
 //!   container, check out the branch, write `.env`, run the setup steps, install and start FrankenPHP and the Processes,
@@ -907,7 +907,7 @@ async fn remote_control_params(
     Ok(crate::db::conn::get(i.id)
         .await
         .map_err(db_err)?
-        .and_then(|conn| state.nats_keys.remote_control_create_param(&conn)))
+        .and_then(|conn| state.keys.remote_control_create_param(&conn)))
 }
 
 /// What a macOS `instance.create` answers: the clone, its optional NAT address, the checked-out branch and commit, and

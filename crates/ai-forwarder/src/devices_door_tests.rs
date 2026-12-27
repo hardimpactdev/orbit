@@ -175,7 +175,7 @@ impl Fleet {
         let access = Arc::new(Access::default());
         let mut state = snapshot(1, &[&key(TASK, 'A'), &key(SIBLING, 'A')]);
         state.models = false;
-        access.replace(state, &open);
+        access.replace(state);
         let (policy, mac) = (Arc::new(Policy::default()), Arc::new(Mac::default()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = listener.local_addr().unwrap();
@@ -217,10 +217,11 @@ impl Fleet {
         }
     }
 
-    /// The Hub's next change to the node's credentials.
-    fn change(&self, revision: u64, change: Change) {
-        let version = Version { hub: HUB, revision };
-        assert!(self.access.apply(Update { version, change }, &open));
+    /// The Hub's next answer to the node: these credentials, and no other.
+    fn hub_lists(&self, revision: u64, credentials: &[&InstanceCredential]) {
+        let mut state = snapshot(revision, credentials);
+        state.models = false;
+        assert!(self.access.replace(state));
     }
 
     /// The status and body the guest gets. No answer may hold a token, the proof, an address or a node it never named.
@@ -403,21 +404,14 @@ async fn devices_forwarder_refuses_a_wrong_credential_peer_or_route_before_the_h
     assert_eq!(status, 401);
     assert!(body.contains("invalid_model_key"), "{body}");
     f.key = good;
-    f.change(2, Change::Revoked { instance_id: TASK });
+    f.hub_lists(2, &[&key(SIBLING, 'A')]);
     let (status, body) = f.send("POST", MINI, "", inventory).await;
     assert_eq!(status, 401);
     assert!(body.contains("invalid_model_key"), "{body}");
     assert_eq!(f.asked(), 0, "the Hub saw none of them");
 
     // Forged identity never travels: the Hub hears of the authenticated Instance alone.
-    let digest = key(TASK, 'B').digest();
-    f.change(
-        3,
-        Change::Issued {
-            instance_id: TASK,
-            digest,
-        },
-    );
+    f.hub_lists(3, &[&key(TASK, 'B'), &key(SIBLING, 'A')]);
     f.key = key(TASK, 'B').expose().to_owned();
     let forged = concat!(
         "X-Orbit-Instance: 99\r\nX-Orbit-Model-Forwarder: forged\r\n",
@@ -534,7 +528,7 @@ async fn devices_forwarder_permits_waiting_input_only_when_its_turn_comes() {
         let f = Arc::new(Fleet::start().await);
         let busy = Busy::start(&f).await;
         let expected = if revoked {
-            f.change(2, Change::Revoked { instance_id: TASK });
+            f.hub_lists(2, &[&key(SIBLING, 'A')]);
             (401, error("invalid_model_key"))
         } else {
             f.refuse(Some((403, "instance_caller.refused")));

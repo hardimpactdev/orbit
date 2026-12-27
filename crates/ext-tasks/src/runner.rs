@@ -10,7 +10,7 @@ use crate::{model::Execution, store};
 
 pub(crate) const EXECUTION: &str = "task_execution";
 pub(crate) const PROJECT_SETTING: &str = "task_runner";
-/// The longest node name a runner names; a node's name is its agent's NATS identity.
+/// The longest node name a runner names; a node's name is its agent's identity on the message bus.
 const NODE_MAX: usize = 63;
 
 /// The macOS node and `VMPal` template of a runner.

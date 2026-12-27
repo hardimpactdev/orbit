@@ -429,9 +429,12 @@ impl Host for Fake {
         laravel::db::default_connection().map_err(|_| Refusal::new(500, "internal", "No database."))
     }
 
-    fn nats(&self) -> HostResult<async_nats::Client> {
-        // Only the end of a task asks, to tell the node agents; it logs the refusal and carries on.
-        Err(Refusal::new(503, "nats.unavailable", "No NATS here."))
+    fn notify<'a>(
+        &'a self,
+        _: Option<&'a str>,
+        _: orbit_bus_proto::fleet::Notice,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
     }
 
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {

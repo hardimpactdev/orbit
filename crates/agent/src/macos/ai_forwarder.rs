@@ -32,17 +32,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use anyhow::Context as _;
+use orbit_agent::bus::Bus;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
-    Access, Admission, BridgeState, CredentialClient, CredentialDecision, CredentialVerifier,
-    Forwarder, InstanceCredential, PORT, PeerIdentity, Pending, container_environment,
-    is_placeholder_for, placeholder,
+    Access, Admission, BridgeState, CredentialDecision, CredentialVerifier, Forwarder,
+    InstanceCredential, PORT, PeerIdentity, Pending, container_environment, is_placeholder_for,
+    placeholder,
 };
-#[cfg(target_os = "macos")]
-use orbit_ai_forwarder::{PermissionRefresh, connection_options, follow, node_proof};
-use orbit_proto::seal::SealKey;
-#[cfg(target_os = "macos")]
-use orbit_proto::subject;
 use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -392,12 +388,12 @@ fn admit_in(
 
 /// Called on the blocking order worker inside the model phase.
 pub(crate) fn admit(
-    client: &CredentialClient,
+    hub: &Bus,
     instance_id: u64,
     address: Option<&str>,
 ) -> Result<Zeroizing<String>, String> {
     admit_in(&CLONES, instance_id, address, |id| {
-        tokio::runtime::Handle::current().block_on(client.fetch(id))
+        crate::model_access::credential(hub, id)
     })
 }
 
@@ -480,9 +476,9 @@ fn run_order_in(
     outcome
 }
 
-pub(crate) fn restore(dir: &Path, host: &dyn vmpal::Host, nkey: &Path) -> anyhow::Result<()> {
+pub(crate) fn restore(dir: &Path, host: &dyn vmpal::Host, key: &Path) -> anyhow::Result<()> {
     CLONES.restore(dir, host, || {
-        crate::credentials::nats_seed(nkey).map(Zeroizing::new)
+        crate::credentials::node_key(key).map(|key| key.seed())
     })
 }
 
@@ -526,16 +522,14 @@ pub(crate) struct Settings {
     #[cfg(target_os = "macos")]
     pub(crate) state: PathBuf,
     pub(crate) address: ReadAddress,
-    pub(crate) seed: Zeroizing<String>,
-    pub(crate) seal: Arc<SealKey>,
-    pub(crate) node: String,
-    pub(crate) nats_url: String,
-    pub(crate) subject_prefix: String,
+    pub(crate) bus: Bus,
+    /// What the node shows the Hub with the requests it forwards ([`orbit_proto::node_key::forwarder_proof`]).
+    pub(crate) proof: String,
 }
 
 /// Follows the Hub's record of this node's model access and serves the bridge for as long as the agent runs.
 ///
-/// Only the agent holds the NATS credentials and the seal key that open it.
+/// Only the agent holds the node's key and its connection to the Hub.
 #[cfg(target_os = "macos")]
 pub(crate) async fn run(settings: Settings) {
     if let Err(error) = supervise(settings, &CLONES).await {
@@ -556,42 +550,9 @@ fn bridge_state(access: &Access, proof: &str) -> BridgeState {
 
 #[cfg(target_os = "macos")]
 async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
-    let seed = settings.seed.as_str();
-    let proof = node_proof(
-        &nkeys::KeyPair::from_seed(seed)?,
-        &settings.subject_prefix,
-        &settings.node,
-    )?;
-    let refresh = Arc::<PermissionRefresh>::default();
-    let (options, connection) = connection_options(
-        seed.to_owned(),
-        subject::inbox(&settings.node),
-        Arc::clone(&refresh),
-    );
-    let client = options
-        .connect(&settings.nats_url)
-        .await
-        .context("connect the model forwarder to NATS")?;
-    refresh.attach(&client);
-    let policy_connection = connection.clone();
-    let policy = |directory| {
-        crate::egress_policy::follow(
-            client.clone(),
-            settings.subject_prefix.clone(),
-            settings.node.clone(),
-            policy_connection,
-            directory,
-        )
-    };
-    let open = |sealed: &str| crate::credentials::open_text(&settings.seal, sealed);
-    let access = follow(
-        &client,
-        &settings.subject_prefix,
-        &settings.node,
-        connection,
-        &ACCESS,
-        &open,
-    );
+    let proof = settings.proof.clone();
+    let policy = |directory| crate::egress_policy::follow(settings.bus.clone(), directory);
+    let access = crate::model_access::follow(&settings.bus, &ACCESS);
     let credentials = || MacCredentials {
         access: Arc::clone(&ACCESS),
         clones: Arc::clone(clones),
@@ -616,7 +577,7 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
         },
     };
     tokio::select! {
-        result = access => result.context("the model access follower ended"),
+        () = access => anyhow::bail!("the model access follower ended"),
         result = super::proxy_job::manage(&settings.state, clones, &proof, |listener| checks.serve(listener), policy, fallback) => result,
     }
 }
@@ -907,7 +868,7 @@ mod tests {
             unissued: Default::default(),
             instances: [7].into(),
         };
-        access.replace(state(1), &|_| None);
+        access.replace(state(1));
         clones.register(7, Some(IP));
         assert_eq!(access.admit(&key), Admission::Admitted(7));
         let params = json!({"instance_id": 7});
@@ -921,7 +882,7 @@ mod tests {
         })
         .unwrap_err();
         // The Hub still records the clone. Neither its snapshot nor a wake lets it in again.
-        access.replace(state(2), &|_| None);
+        access.replace(state(2));
         run(action::INSTANCE_WAKE, || Ok(json!({"address": IP}))).unwrap();
         assert_eq!(access.admit(&key), Admission::Refused);
         run(action::INSTANCE_CREATE, failed).unwrap_err();

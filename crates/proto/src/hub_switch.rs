@@ -1,30 +1,23 @@
-//! The staged switch of a node's hub endpoints: the NATS broker it reaches and the WireGuard hub it reaches it over.
+//! The staged switch of a node's WireGuard hub: the one it reaches the fleet over.
 //!
-//! Moving either cuts the node off from the live NATS order channel, so a switch is authorized up front. The Hub
+//! Moving the hub cuts the node off from the message bus, so a switch is authorized up front. The Hub
 //! dispatches one [`HubSwitchPrepare`] bound to an Operation, a stable step and an explicit deadline; the Orbit Agent
 //! persists it with the endpoints it had before ([`HubSwitchState`]) before it touches anything, then switches,
-//! and either receives the confirmation or rolls back to the prior endpoints on its own, with no broker at all.
+//! and either receives the confirmation or rolls back to the prior endpoints on its own, without the Hub.
 //!
 //! Permission never outlives its deadline: an expired deadline or a wall clock that went backwards (an uncertain
 //! clock) ends it, also across restarts, because the deadline and the latest observed time are persisted.
 //!
-//! A switch that moves the WireGuard hub also carries the node's tunnel. A peer re-points its one hub peer at
-//! [`HubEndpoints::vpn_hub_endpoint`]; the destination hub stages [`WireGuardHubPlan`] passively with its prepare and
-//! becomes the hub only on execute. The Orbit Agent renders both interface files at prepare, while the old control
-//! channel still answers, and persists them as [`WireGuardPlan`]: switch and rollback then run from that file alone.
-//! The former hub is fenced ([`action::VPN_HUB_FENCE`](crate::action::VPN_HUB_FENCE)) and retired
+//! A peer re-points its one hub peer at [`HubEndpoints::vpn_hub_endpoint`]; the destination hub stages
+//! [`WireGuardHubPlan`] passively with its prepare and becomes the hub only on execute. The Orbit Agent renders both
+//! interface files at prepare, while the old control channel still answers, and persists them as [`WireGuardPlan`]:
+//! switch and rollback then run from that file alone. The former hub is fenced
+//! ([`action::VPN_HUB_FENCE`](crate::action::VPN_HUB_FENCE)) and retired
 //! ([`action::VPN_HUB_RETIRE`](crate::action::VPN_HUB_RETIRE)) with its private DNS left as it is; a fenced hub is
 //! never brought back by a rollback.
 //!
-//! A switch that moves the broker itself also moves its populated JetStream store, and once the source broker is
-//! fenced no NATS exists to carry an archive or an order. So every post-fence step is authorized while the old broker
-//! still runs: the destination installs the broker passively ([`BrokerPassiveInstall`]), and both sides receive a
-//! [`BrokerHandoffStage`] under one operation key ([`HandoffKey`]). After the fence the source exports the stopped
-//! store encrypted under that key with a non-secret [`BrokerManifest`], and the destination pulls it from the source
-//! over direct WireGuard HTTPS (the certificate pinned by the stage, each request authenticated by the key), imports
-//! it, verifies it and only then starts its broker. The broker actions
-//! ([`action::BROKER_PASSIVE_INSTALL`](crate::action::BROKER_PASSIVE_INSTALL) and the rest of `broker.*`) are separate
-//! from the WireGuard hub's `vpn.hub_fence` and `vpn.hub_retire`.
+//! No node's own address changes, so the message bus stays where it is. Only Linux nodes switch: a Mac's tunnel lives in
+//! its agent.
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -45,11 +38,9 @@ pub const MAX_STEP_ID_LEN: usize = 128;
 
 /// The endpoints a staged switch moves. Every other node setting (DNS, node name, roles) stays outside it and so is
 /// never changed by a switch or its rollback.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HubEndpoints {
-    /// The NATS broker URL (`nats://` or `tls://`).
-    pub nats_url: String,
     /// The WireGuard hub peer endpoint (`host:port`), when the switch also moves the VPN hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_hub_endpoint: Option<String>,
@@ -59,28 +50,12 @@ pub struct HubEndpoints {
 }
 
 impl HubEndpoints {
-    /// Endpoints that only name a NATS broker.
-    pub fn nats(url: impl Into<String>) -> Self {
-        Self {
-            nats_url: url.into(),
-            vpn_hub_endpoint: None,
-            vpn_hub_public_key: None,
-        }
-    }
-
     /// Checks the shape of every field.
     ///
     /// # Errors
     ///
     /// [`HubSwitchError::InvalidEndpoints`] naming the field.
     pub fn validate(&self) -> Result<(), HubSwitchError> {
-        let url = self.nats_url.as_str();
-        let rest = url
-            .strip_prefix("nats://")
-            .or_else(|| url.strip_prefix("tls://"));
-        if !rest.is_some_and(|rest| !rest.is_empty() && clean(rest) && rest.len() < 512) {
-            return Err(HubSwitchError::InvalidEndpoints("nats_url"));
-        }
         match (&self.vpn_hub_endpoint, &self.vpn_hub_public_key) {
             (None, None) => Ok(()),
             (Some(endpoint), Some(key)) => {
@@ -297,266 +272,6 @@ impl HubRetirement {
     }
 }
 
-/// The length of a [`HandoffKey`] in bytes.
-pub const HANDOFF_KEY_LEN: usize = 32;
-
-/// The operation key of one broker handoff: 32 random bytes, base64, made by the Hub and sent in the sealed stage
-/// orders of the source and the destination only. It encrypts and authenticates the JetStream archive and
-/// authenticates every request of the WireGuard pull. `Debug` never shows it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HandoffKey(crate::nats::Secret);
-
-impl HandoffKey {
-    pub fn new(base64: impl Into<String>) -> Self {
-        Self(crate::nats::Secret::new(base64))
-    }
-
-    /// The key bytes. Never log them.
-    ///
-    /// # Errors
-    ///
-    /// [`HubSwitchError::InvalidEndpoints`] (`key`) unless the text is base64 of exactly 32 bytes.
-    pub fn bytes(&self) -> Result<zeroize::Zeroizing<[u8; HANDOFF_KEY_LEN]>, HubSwitchError> {
-        let decoded = zeroize::Zeroizing::new(
-            base64::engine::general_purpose::STANDARD
-                .decode(self.0.expose())
-                .map_err(|_| HubSwitchError::InvalidEndpoints("key"))?,
-        );
-        let mut out = zeroize::Zeroizing::new([0u8; HANDOFF_KEY_LEN]);
-        if decoded.len() != HANDOFF_KEY_LEN {
-            return Err(HubSwitchError::InvalidEndpoints("key"));
-        }
-        out.copy_from_slice(&decoded);
-        Ok(out)
-    }
-}
-
-impl fmt::Debug for HandoffKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
-/// The params of a broker handoff step that needs nothing but its binding: `broker.source_fence`, `broker.export`,
-/// `broker.pull_import`, `broker.activate` and `broker.retire`. Separate from the WireGuard hub's
-/// [`HubRetirement`]: fencing a broker never touches the tunnel, and the reverse.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrokerHandoffStep {
-    pub operation_id: Uuid,
-    pub step_id: String,
-}
-
-impl BrokerHandoffStep {
-    /// # Errors
-    ///
-    /// [`HubSwitchError::InvalidStep`].
-    pub fn validate(&self) -> Result<(), HubSwitchError> {
-        if valid_step_id(&self.step_id) {
-            Ok(())
-        } else {
-            Err(HubSwitchError::InvalidStep)
-        }
-    }
-}
-
-/// `broker.passive_install`: the destination installs the pinned broker, its unit and its validated config, and
-/// leaves `nats-server.service` stopped until the populated store is imported and verified.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrokerPassiveInstall {
-    pub operation_id: Uuid,
-    pub step_id: String,
-    pub config: crate::nats::BrokerConfig,
-    /// The source broker's `server_name`, kept so the moved store keeps its identity. `None` keeps the
-    /// destination's own, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_name: Option<String>,
-}
-
-impl BrokerPassiveInstall {
-    /// # Errors
-    ///
-    /// [`HubSwitchError::InvalidStep`] or [`HubSwitchError::InvalidEndpoints`] (`server_name`).
-    pub fn validate(&self) -> Result<(), HubSwitchError> {
-        if !valid_step_id(&self.step_id) {
-            return Err(HubSwitchError::InvalidStep);
-        }
-        if let Some(name) = &self.server_name
-            && !valid_server_name(name)
-        {
-            return Err(HubSwitchError::InvalidEndpoints("server_name"));
-        }
-        Ok(())
-    }
-}
-
-/// Whether `name` is 1-128 ASCII letters, digits, `.`, `_` or `-`: a `server_name` safe to render.
-pub fn valid_server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_STEP_ID_LEN
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// The side of a staged broker handoff a node takes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum BrokerHandoffSide {
-    /// The broker being moved: after its fence it exports the stopped store and serves it over HTTPS on its WireGuard
-    /// address to the one puller, and to no one else.
-    Source {
-        /// The HTTPS listener on the source's WireGuard address.
-        listen: std::net::SocketAddr,
-        /// The destination's WireGuard address: the only peer the listener answers.
-        puller: std::net::IpAddr,
-    },
-    /// The broker's new host: it pulls the archive from the source, imports and verifies it, then starts the broker.
-    Destination {
-        /// The source's HTTPS listener, as its own stage answered.
-        source: std::net::SocketAddr,
-        /// SHA-256 (hex) of the source's certificate DER, as its own stage answered: the pull trusts only it.
-        certificate_sha256: String,
-    },
-}
-
-/// `broker.handoff_stage`: authorizes every post-fence step of one side while the old broker still runs, because no
-/// NATS carries any order after the fence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrokerHandoffStage {
-    pub operation_id: Uuid,
-    pub step_id: String,
-    pub key: HandoffKey,
-    /// When the staged transfer stops being served or pulled.
-    pub deadline: DateTime<Utc>,
-    pub side: BrokerHandoffSide,
-}
-
-impl BrokerHandoffStage {
-    pub fn step(&self) -> BrokerHandoffStep {
-        BrokerHandoffStep {
-            operation_id: self.operation_id,
-            step_id: self.step_id.clone(),
-        }
-    }
-
-    /// Checks the shape, the key and, at `now`, the deadline.
-    ///
-    /// # Errors
-    ///
-    /// A [`HubSwitchError`] naming what is wrong.
-    pub fn validate(&self, now: DateTime<Utc>) -> Result<(), HubSwitchError> {
-        self.validate_shape()?;
-        check_window(now, self.deadline)
-    }
-
-    /// Checks everything that does not depend on time.
-    ///
-    /// # Errors
-    ///
-    /// A [`HubSwitchError`] naming what is wrong.
-    pub fn validate_shape(&self) -> Result<(), HubSwitchError> {
-        if !valid_step_id(&self.step_id) {
-            return Err(HubSwitchError::InvalidStep);
-        }
-        self.key.bytes()?;
-        match &self.side {
-            BrokerHandoffSide::Source { listen, puller } => {
-                if listen.port() == 0 || listen.ip().is_unspecified() {
-                    return Err(HubSwitchError::InvalidEndpoints("side.source.listen"));
-                }
-                if puller.is_unspecified() || *puller == listen.ip() {
-                    return Err(HubSwitchError::InvalidEndpoints("side.source.puller"));
-                }
-            }
-            BrokerHandoffSide::Destination {
-                source,
-                certificate_sha256,
-            } => {
-                if source.port() == 0 || source.ip().is_unspecified() {
-                    return Err(HubSwitchError::InvalidEndpoints("side.destination.source"));
-                }
-                if !is_sha256_hex(certificate_sha256) {
-                    return Err(HubSwitchError::InvalidEndpoints(
-                        "side.destination.certificate_sha256",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Whether `value` is a lowercase hex SHA-256.
-pub fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The version of [`BrokerManifest`] this build writes and reads.
-pub const MANIFEST_VERSION: u32 = 1;
-
-/// One JetStream stream in a moved store, with its durable consumers.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StreamManifest {
-    pub account: String,
-    pub stream: String,
-    /// The stream's durable consumers, sorted.
-    pub consumers: Vec<String>,
-}
-
-/// The non-secret manifest of an exported broker store. The source publishes it beside the encrypted archive; the
-/// destination checks the archive against it before decrypting, and the restored store against it before promoting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrokerManifest {
-    pub version: u32,
-    pub operation_id: Uuid,
-    /// The source broker's `server_name`, when it had one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_name: Option<String>,
-    /// Bytes and SHA-256 of the encrypted archive as it travels.
-    pub archive_size: u64,
-    pub archive_sha256: String,
-    /// Bytes and SHA-256 of the plain store archive inside it.
-    pub store_size: u64,
-    pub store_sha256: String,
-    /// Every stream of the store with its durable consumers, sorted.
-    pub streams: Vec<StreamManifest>,
-}
-
-impl BrokerManifest {
-    /// # Errors
-    ///
-    /// [`HubSwitchError::InvalidState`] for another version, a digest that is not SHA-256 hex, or a bad name.
-    pub fn validate(&self) -> Result<(), HubSwitchError> {
-        let names_ok = self.streams.iter().all(|s| {
-            [&s.account, &s.stream]
-                .into_iter()
-                .chain(&s.consumers)
-                .all(|n| !n.is_empty() && !n.contains(['/', '\0']) && n != "." && n != "..")
-        });
-        if self.version != MANIFEST_VERSION
-            || !is_sha256_hex(&self.archive_sha256)
-            || !is_sha256_hex(&self.store_sha256)
-            || !names_ok
-            || self
-                .server_name
-                .as_deref()
-                .is_some_and(|n| !valid_server_name(n))
-        {
-            return Err(HubSwitchError::InvalidState);
-        }
-        Ok(())
-    }
-}
-
 fn check_window(from: DateTime<Utc>, deadline: DateTime<Utc>) -> Result<(), HubSwitchError> {
     if deadline <= from {
         return Err(HubSwitchError::DeadlinePassed);
@@ -605,8 +320,8 @@ pub enum RollbackReason {
     DeadlineExpired,
     /// The wall clock went back behind a time already observed, so the deadline cannot be trusted.
     ClockUncertain,
-    /// The broker could not be reached on the destination.
-    BrokerUnreachable,
+    /// The message bus could not be reached over the destination.
+    BusUnreachable,
     /// The Hub ordered the rollback.
     Requested,
     /// Applying the destination endpoints failed.
@@ -811,9 +526,8 @@ mod tests {
     fn prepare() -> HubSwitchPrepare {
         HubSwitchPrepare {
             operation_id: Uuid::from_u128(7),
-            step_id: "switch-nats".into(),
+            step_id: "switch-hub".into(),
             destination: HubEndpoints {
-                nats_url: "nats://10.9.0.2:4222".into(),
                 vpn_hub_endpoint: Some("203.0.113.5:51820".into()),
                 vpn_hub_public_key: Some(KEY.into()),
             },
@@ -875,13 +589,10 @@ mod tests {
             );
         }
         for (endpoints, field) in [
-            (HubEndpoints::nats("http://x:1"), "nats_url"),
-            (HubEndpoints::nats("nats://"), "nats_url"),
-            (HubEndpoints::nats("nats://a b"), "nats_url"),
             (
                 HubEndpoints {
                     vpn_hub_endpoint: Some("h:1".into()),
-                    ..HubEndpoints::nats("nats://a")
+                    ..HubEndpoints::default()
                 },
                 "vpn_hub",
             ),
@@ -889,7 +600,6 @@ mod tests {
                 HubEndpoints {
                     vpn_hub_endpoint: Some("h".into()),
                     vpn_hub_public_key: Some(KEY.into()),
-                    ..HubEndpoints::nats("nats://a")
                 },
                 "vpn_hub_endpoint",
             ),
@@ -897,7 +607,6 @@ mod tests {
                 HubEndpoints {
                     vpn_hub_endpoint: Some("h:1".into()),
                     vpn_hub_public_key: Some("short".into()),
-                    ..HubEndpoints::nats("nats://a")
                 },
                 "vpn_hub_public_key",
             ),
@@ -907,14 +616,15 @@ mod tests {
                 Err(HubSwitchError::InvalidEndpoints(field))
             );
         }
-        HubEndpoints::nats("tls://nats.internal:4222")
-            .validate()
-            .unwrap();
+        HubEndpoints::default().validate().unwrap();
     }
 
     #[test]
     fn hub_switch_state_effective_follows_phase() {
-        let prior = HubEndpoints::nats("nats://10.9.0.1:4222");
+        let prior = HubEndpoints {
+            vpn_hub_endpoint: Some("203.0.113.4:51820".into()),
+            vpn_hub_public_key: Some(KEY.into()),
+        };
         let mut state = state(prior.clone());
         state.validate().unwrap();
         assert!(state.is_active());
@@ -932,7 +642,7 @@ mod tests {
 
     #[test]
     fn hub_switch_permission_never_extends() {
-        let mut state = HubSwitchState::new(prepare(), HubEndpoints::nats("nats://a"), at(0));
+        let mut state = HubSwitchState::new(prepare(), HubEndpoints::default(), at(0));
         assert_eq!(state.permission(at(599)), Permission::Valid);
         assert_eq!(state.permission(at(600)), Permission::Expired);
         state.observe(at(100));
@@ -947,7 +657,7 @@ mod tests {
 
     #[test]
     fn hub_switch_step_mismatch_is_typed() {
-        let state = HubSwitchState::new(prepare(), HubEndpoints::nats("nats://a"), at(0));
+        let state = HubSwitchState::new(prepare(), HubEndpoints::default(), at(0));
         state.check_step(&prepare().step()).unwrap();
         let other_op = HubSwitchStep {
             operation_id: Uuid::from_u128(8),
@@ -969,7 +679,7 @@ mod tests {
 
     #[test]
     fn hub_switch_state_round_trips_and_rejects_inconsistency() {
-        let state = state(HubEndpoints::nats("nats://a"));
+        let state = state(HubEndpoints::default());
         let json = serde_json::to_string(&state).unwrap();
         let back: HubSwitchState = serde_json::from_str(&json).unwrap();
         assert_eq!(back, state);
@@ -996,7 +706,7 @@ mod tests {
     #[test]
     fn hub_switch_wireguard_hub_plan_is_typed_and_exclusive_with_a_peer_move() {
         let staged = HubSwitchPrepare {
-            destination: HubEndpoints::nats("nats://10.9.0.1:4222"),
+            destination: HubEndpoints::default(),
             wireguard_hub: Some(hub_plan()),
             ..prepare()
         };
@@ -1008,14 +718,14 @@ mod tests {
             serde_json::from_value::<HubSwitchPrepare>(json).unwrap(),
             staged
         );
-        // A NATS-only prepare serializes without the field, as before.
-        let nats_only = HubSwitchPrepare {
-            destination: HubEndpoints::nats("nats://10.9.0.2:4222"),
+        // A prepare that moves nothing serializes without either.
+        let nothing = HubSwitchPrepare {
+            destination: HubEndpoints::default(),
             ..prepare()
         };
-        assert!(!nats_only.moves_wireguard());
+        assert!(!nothing.moves_wireguard());
         assert!(
-            !serde_json::to_string(&nats_only)
+            !serde_json::to_string(&nothing)
                 .unwrap()
                 .contains("wireguard")
         );
@@ -1063,7 +773,7 @@ mod tests {
 
     #[test]
     fn hub_switch_state_moving_wireguard_needs_its_recovery_plan() {
-        let mut bare = HubSwitchState::new(prepare(), HubEndpoints::nats("nats://a"), at(0));
+        let mut bare = HubSwitchState::new(prepare(), HubEndpoints::default(), at(0));
         assert_eq!(bare.validate(), Err(HubSwitchError::InvalidState));
         bare.wireguard = Some(WireGuardPlan {
             destination: WireGuardConfig {
@@ -1078,121 +788,8 @@ mod tests {
             ..plan()
         });
         assert_eq!(bare.validate(), Err(HubSwitchError::InvalidState));
-        // A VPN-only switch keeps the NATS broker: the same URL on both sides is valid.
-        let vpn_only = HubSwitchPrepare {
-            destination: HubEndpoints {
-                nats_url: "nats://a".into(),
-                ..prepare().destination
-            },
-            ..prepare()
-        };
-        let mut state = HubSwitchState::new(vpn_only, HubEndpoints::nats("nats://a"), at(0));
-        state.wireguard = Some(plan());
-        state.validate().unwrap();
-        assert_eq!(state.prepare.destination.nats_url, state.prior.nats_url);
-    }
-
-    fn handoff_stage(side: BrokerHandoffSide) -> BrokerHandoffStage {
-        BrokerHandoffStage {
-            operation_id: Uuid::from_u128(7),
-            step_id: "relocate-nats:stage".into(),
-            key: HandoffKey::new(KEY),
-            deadline: at(600),
-            side,
-        }
-    }
-
-    #[test]
-    fn hub_switch_broker_handoff_stage_is_typed_bound_and_never_shows_its_key() {
-        let source = handoff_stage(BrokerHandoffSide::Source {
-            listen: "10.6.0.1:4290".parse().unwrap(),
-            puller: "10.6.0.5".parse().unwrap(),
-        });
-        source.validate(at(0)).unwrap();
-        assert_eq!(
-            source.validate(at(600)),
-            Err(HubSwitchError::DeadlinePassed)
-        );
-        assert_eq!(*source.key.bytes().unwrap(), [0u8; 32]);
-        assert!(!format!("{source:?}").contains(KEY));
-        let json = serde_json::to_value(&source).unwrap();
-        assert_eq!(json["side"]["source"]["puller"], "10.6.0.5");
-        assert_eq!(json["key"], KEY);
-        assert_eq!(
-            serde_json::from_value::<BrokerHandoffStage>(json).unwrap(),
-            source
-        );
-
-        let destination = handoff_stage(BrokerHandoffSide::Destination {
-            source: "10.6.0.1:4290".parse().unwrap(),
-            certificate_sha256: "a".repeat(64),
-        });
-        destination.validate(at(0)).unwrap();
-        for (bad, field) in [
-            (
-                handoff_stage(BrokerHandoffSide::Destination {
-                    source: "10.6.0.1:4290".parse().unwrap(),
-                    certificate_sha256: "A".repeat(64),
-                }),
-                "side.destination.certificate_sha256",
-            ),
-            (
-                handoff_stage(BrokerHandoffSide::Source {
-                    listen: "0.0.0.0:4290".parse().unwrap(),
-                    puller: "10.6.0.5".parse().unwrap(),
-                }),
-                "side.source.listen",
-            ),
-            (
-                BrokerHandoffStage {
-                    key: HandoffKey::new("c2hvcnQ="),
-                    ..destination.clone()
-                },
-                "key",
-            ),
-        ] {
-            assert_eq!(
-                bad.validate(at(0)),
-                Err(HubSwitchError::InvalidEndpoints(field))
-            );
-        }
-        let step = BrokerHandoffStep {
-            operation_id: Uuid::from_u128(7),
-            step_id: "fence".into(),
-        };
-        step.validate().unwrap();
-        assert!(
-            serde_json::from_str::<BrokerHandoffStep>(
-                r#"{"operation_id":"00000000-0000-0000-0000-000000000007","step_id":"x","wireguard":true}"#
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn hub_switch_broker_manifest_checks_digests_and_names() {
-        let manifest = BrokerManifest {
-            version: MANIFEST_VERSION,
-            operation_id: Uuid::from_u128(7),
-            server_name: Some("hub-broker".into()),
-            archive_size: 10,
-            archive_sha256: "b".repeat(64),
-            store_size: 8,
-            store_sha256: "c".repeat(64),
-            streams: vec![StreamManifest {
-                account: "ORBIT".into(),
-                stream: "ORDERS".into(),
-                consumers: vec!["node-a".into()],
-            }],
-        };
-        manifest.validate().unwrap();
-        let mut bad = manifest.clone();
-        bad.streams[0].consumers.push("../x".into());
-        bad.streams[0].consumers.push("..".into());
-        assert_eq!(bad.validate(), Err(HubSwitchError::InvalidState));
-        let mut bad = manifest;
-        bad.store_sha256 = "short".into();
-        assert_eq!(bad.validate(), Err(HubSwitchError::InvalidState));
+        bare.wireguard = Some(plan());
+        bare.validate().unwrap();
     }
 
     #[test]

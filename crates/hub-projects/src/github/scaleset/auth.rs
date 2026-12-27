@@ -333,7 +333,7 @@ async fn mint_restricted_for_private_repo(
         ScaleSetError::UpstreamUnavailable("invalid GitHub access_tokens answer".into())
     })?;
     let token = checked_restricted_repo_mint(&reply, wanted, target, Utc::now());
-    orbit_proto::seal::zeroize_value(&mut reply);
+    orbit_proto::zeroize_value(&mut reply);
     let token = token.ok_or_else(|| {
         ScaleSetError::NotAuthorized(
             "minted repository installation token failed scope, audience, visibility, or expiry check"
@@ -574,7 +574,7 @@ async fn mint_restricted(
         ScaleSetError::UpstreamUnavailable("invalid GitHub access_tokens answer".into())
     })?;
     let token = checked_restricted_mint(&reply, wanted, Utc::now());
-    orbit_proto::seal::zeroize_value(&mut reply);
+    orbit_proto::zeroize_value(&mut reply);
     let token = token.ok_or_else(|| {
         ScaleSetError::NotAuthorized(
             "minted installation token exceeded requested permission scope or expiry bounds".into(),

@@ -319,13 +319,14 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
     host.ssh_ports = vec![22, 2222];
     host.wireguard_interface = Some("orbit".into());
     host.wireguard_ports = vec![51820];
+    host.bus_port = Some(4470);
     host.incus_bridge = Some("orbitinst0".into());
     host.bridge_input_ports = vec![3128, 1025, 8443];
     host.role_ports = vec![
         ServicePort {
-            label: "nats".into(),
+            label: "smtp".into(),
             protocol: Protocol::Tcp,
-            port: 4222,
+            port: 25,
         },
         ServicePort {
             label: "http".into(),
@@ -384,16 +385,17 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
         .iter()
         .position(|c| c == "floor:bridge-service")
         .unwrap();
-    let nats_idx = in_comments
+    let role_idx = in_comments
         .iter()
-        .position(|c| c == "floor:role-nats")
+        .position(|c| c == "floor:role-smtp")
         .unwrap();
+    let bus_idx = in_comments.iter().position(|c| c == "floor:bus").unwrap();
     assert!(
-        ssh_idx < op_idx,
+        ssh_idx < op_idx && bus_idx < op_idx,
         "lockout floor must precede operator rules"
     );
     assert!(
-        op_idx < wg_if_idx && wg_if_idx < bridge_idx && bridge_idx < nats_idx,
+        op_idx < wg_if_idx && wg_if_idx < bridge_idx && bridge_idx < role_idx,
         "operator rules must precede broad interface/role floor: {in_comments:?}"
     );
     assert!(in_comments.contains(&"floor:loopback".into()));
@@ -435,7 +437,7 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
             "floor:wireguard-docker-dnat",
             "floor:wireguard-docker-dnat",
             "floor:wireguard-forward",
-            "floor:role-dnat-nats",
+            "floor:role-dnat-smtp",
             "floor:role-dnat-http",
             "floor:role-dnat-https",
         ]

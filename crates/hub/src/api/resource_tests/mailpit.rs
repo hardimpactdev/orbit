@@ -55,7 +55,7 @@ fn report(mail: Option<&str>) -> NodeState {
 fn mail_fleet() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|kind, params| Ok(answer(kind, params)));
-        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
 }
 

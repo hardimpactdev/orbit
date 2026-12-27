@@ -145,6 +145,12 @@ pub fn certificate_sha256(pem: &str) -> Result<String, Error> {
     der_of(pem).map(|der| sha256_der(&der))
 }
 
+/// [`certificate_sha256`] as bytes.
+pub fn certificate_digest(pem: &str) -> Result<[u8; 32], Error> {
+    use sha2::{Digest as _, Sha256};
+    der_of(pem).map(|der| Sha256::digest(&der).into())
+}
+
 /// The key in `pem`: PKCS #8 (`PRIVATE KEY`) as it is, PKCS #1 (`RSA PRIVATE KEY`) wrapped in PKCS #8, as OpenSSL
 /// writes RSA keys either way.
 fn key_pair(pem: &str) -> Result<KeyPair, Error> {

@@ -14,7 +14,7 @@ use plist::{Dictionary, Value};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::super::nats::ToolOrderParams;
+use super::super::bus::ToolOrderParams;
 
 /// The engine that serves simulators and emulators (`expo-device-hub`).
 pub(super) const ENGINE: &str = "dev.hardimpact.orbit.devices.engine";

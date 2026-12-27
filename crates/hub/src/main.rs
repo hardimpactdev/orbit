@@ -16,7 +16,6 @@
 use orbit_hub_core::access;
 mod api;
 mod app;
-mod broker_adopt;
 use orbit_hub_core::bootstrap;
 #[cfg(test)]
 use orbit_hub_core::bus;
@@ -35,8 +34,6 @@ use orbit_hub_core::managed;
 use orbit_hub_projects::github;
 mod mcp;
 mod node_maintenance;
-use orbit_hub_core::nats_auth;
-use orbit_hub_core::nats_config;
 use orbit_hub_core::objects;
 use orbit_hub_core::{AppState, Config};
 mod operations;
@@ -59,6 +56,9 @@ use orbit_hub_websockets::websocket_apps;
 #[cfg(test)]
 #[path = "../tests/support/analytics.rs"]
 mod analytics_tests;
+#[cfg(test)]
+#[path = "../tests/support/live_bus.rs"]
+mod live_bus;
 #[cfg(test)]
 #[path = "../tests/support/metrics.rs"]
 mod metrics_tests;
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         };
     }
     // `orbit-hub hub-restore` recreates the Hub database on a new host from an encrypted
-    // backup. It needs no database, Hub configuration or NATS, so it runs before all of them.
+    // backup. It needs no database, Hub configuration or message bus, so it runs before all of them.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_restore::COMMAND)) {
         return hub_restore::main(std::env::args_os().skip(2).collect());
     }
@@ -109,16 +109,15 @@ fn main() -> ExitCode {
             }
         };
     }
-    // `orbit-hub hub-rename` moves the serving node from `gateway` to `hub` and rotates the Hub's NATS user, on the Hub's
-    // own host.
+    // `orbit-hub hub-rename` moves the serving node from `gateway` to `hub`, on the Hub's own host.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_rename::COMMAND)) {
         return hub_rename::main(&std::env::args().skip(2).collect::<Vec<_>>());
     }
-    // `orbit-hub nats-config` renders NATS authorization and the optional WSS listener.
-    if std::env::args().nth(1).as_deref() == Some("nats-config") {
-        return match nats_config::from_env(app::tool, app::offline_tool) {
+    // `orbit-hub bus-config` prints a config for the message bus that runs beside the Hub, its private key in it.
+    if std::env::args().nth(1).as_deref() == Some("bus-config") {
+        return match bus_config() {
             Ok(config) => {
-                print!("{config}");
+                println!("{}", config.as_str());
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -147,53 +146,6 @@ fn main() -> ExitCode {
                 } else {
                     ExitCode::FAILURE
                 }
-            }
-            Err(err) => {
-                eprintln!("orbit-hub: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    // `orbit-hub broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
-    if std::env::args().nth(1).as_deref() == Some("broker-probe") {
-        return match broker_probe(std::env::args().skip(2).collect()) {
-            Ok((report, secrets)) => {
-                print!("{}", report.render(&secrets));
-                if report.passed {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-            Err(err) => {
-                eprintln!("orbit-hub: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    // `orbit-hub broker-adopt` records an installed broker the probe verified, in place: it never changes the broker.
-    if std::env::args().nth(1).as_deref() == Some(broker_adopt::ADOPT) {
-        return match broker_adopt::adopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
-            Ok(outcome) => {
-                print!("{}", outcome.render());
-                if outcome.adopted() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-            Err(err) => {
-                eprintln!("orbit-hub: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    // `orbit-hub broker-unadopt` undoes that record when nothing changed since; the broker stays as it is.
-    if std::env::args().nth(1).as_deref() == Some(broker_adopt::UNADOPT) {
-        return match broker_adopt::unadopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
-            Ok(line) => {
-                print!("{line}");
-                ExitCode::SUCCESS
             }
             Err(err) => {
                 eprintln!("orbit-hub: {err:#}");
@@ -340,56 +292,32 @@ fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::prefl
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-/// `broker-probe --node <name> [--owner hub|external] [--ca <root.pem>]` or `broker-probe --legacy-colocated`: the
-/// read-only installed-broker probe ([`orbit_hub_core::broker_probe`]). It reads `ORBIT_DB` read-only, the broker
-/// URLs as the Hub resolves them, `ORBIT_NATS_SEED` for the Hub's nkey, `ORBIT_SUBJECT_PREFIX` and
-/// `ORBIT_REALTIME_URL`, and connects with its own bounded client: no `Bus`, no migrations, no config render.
-fn broker_probe(
-    mut args: Vec<String>,
-) -> anyhow::Result<(orbit_hub_core::broker_probe::Report, Vec<String>)> {
-    use orbit_hub_core::broker_probe::{Inputs, Target, run};
-
-    let root_certificate = match args.iter().position(|a| a == "--ca") {
-        Some(at) => {
-            anyhow::ensure!(at + 1 < args.len(), Target::USAGE);
-            let path = args.remove(at + 1);
-            args.remove(at);
-            Some(std::path::PathBuf::from(path))
-        }
-        None => None,
-    };
-    let target = Target::parse(&args).map_err(|usage| anyhow::anyhow!(usage))?;
-    let seed = zeroize::Zeroizing::new(
-        std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?,
-    );
-    let db_path =
-        std::path::PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
-    let keys = nats_auth::Keys::from_seed(&seed)?.in_phase(db::nats_user::read_stored(&db_path)?);
-    let broker = orbit_hub_core::EffectiveBroker::resolve(
-        &db_path,
-        std::env::var("ORBIT_NATS_URL").ok(),
-        std::env::var("ORBIT_AGENT_NATS_URL").ok(),
-    )?;
-    let subject_prefix = std::env::var("ORBIT_SUBJECT_PREFIX")
-        .unwrap_or_else(|_| orbit_proto::DEFAULT_SUBJECT_PREFIX.to_owned());
-    anyhow::ensure!(
-        orbit_proto::is_subject_token(&subject_prefix),
-        "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
-    );
-    let secrets = vec![seed.to_string(), keys.connect_seed()];
-    let inputs = Inputs {
-        db_path,
-        broker,
-        keys,
-        subject_prefix,
-        realtime_url: nats_config::realtime_url()?,
-        root_certificate,
-    };
-    let report = tokio::runtime::Builder::new_current_thread()
+/// `bus-config`: a new config for `orbit-bus` at the Hub's own address (`ORBIT_SERVING_NODE`, `ORBIT_SERVING_ADDRESS`), as
+/// JSON, under the Fleet Root CA in `ORBIT_DB`, which it makes when there is none yet. It never upgrades a database that
+/// exists, because an older Hub may serve from it. Only a bus that runs beside the Hub before a node holds the `bus` role
+/// needs it: the holder gets its config in its orders ([`orbit_hub_core::bus_role`]).
+fn bus_config() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let network = access::WireGuardNetwork::from_env()?;
+    let serving = orbit_hub_core::state::Serving::from_env(network)?
+        .context("ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS are required")?;
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
+    let new = !std::path::Path::new(&db_path).exists();
+    let app = app::tool(&db_path, Some(network));
+    let config = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run(&inputs, &target));
-    Ok((report, secrets))
+        .block_on(app.scope(async move || {
+            app::check_key()?;
+            if new {
+                app::migrate().await?;
+            }
+            orbit_hub_core::bus_role::server(&serving.node, serving.address, chrono::Utc::now())
+                .await
+                .map_err(|error| laravel::Error::msg(error.to_string()))
+        }))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(zeroize::Zeroizing::new(serde_json::to_string(&config)?))
 }
 
 #[cfg(test)]

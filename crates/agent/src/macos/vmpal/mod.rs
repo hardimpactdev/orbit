@@ -62,7 +62,7 @@ pub(crate) use lifecycle::Templates;
 #[cfg(target_os = "macos")]
 pub(super) use lifecycle::template;
 pub(crate) use lifecycle::{Host, ModelFiles, Ownership, clone_address, clone_instances};
-// Only the macOS agent's UDP relay wiring (`nats.rs`) looks clone ownership up from outside.
+// Only the macOS agent's UDP relay wiring (`bus.rs`) looks clone ownership up from outside.
 #[cfg(target_os = "macos")]
 pub(crate) use lifecycle::clone_ownership;
 #[cfg(test)]
@@ -192,16 +192,12 @@ pub(super) fn try_exclusive() -> Result<MutexGuard<'static, ()>, String> {
 pub(super) fn reconcile_task_orphans(
     _guard: MutexGuard<'static, ()>,
     sweep: &TaskSweep<'_>,
-    prefix: &str,
     node: &str,
-    fetch: impl FnOnce(String, Vec<u8>) -> Result<Vec<u8>, String>,
+    fetch: impl FnOnce(&instance_inventory::Request) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u64>, String> {
     lifecycle::reconcile_orphans(sweep, || {
         let request = instance_inventory::Request::fresh();
-        let reply = fetch(
-            instance_inventory::subject(prefix, node),
-            serde_json::to_vec(&request).map_err(|e| e.to_string())?,
-        )?;
+        let reply = fetch(&request)?;
         request.validate(node, &reply).map_err(str::to_owned)
     })
 }
@@ -1812,7 +1808,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let routes = Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         )));
 
@@ -1906,7 +1902,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let routes = Arc::new(Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            move || format!("quic://{control}:4470"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         ))));
 

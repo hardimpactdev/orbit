@@ -1094,7 +1094,7 @@ async fn execute_with_owned(
     struct ZeroizingValue(serde_json::Value);
     impl Drop for ZeroizingValue {
         fn drop(&mut self) {
-            orbit_proto::seal::zeroize_value(&mut self.0);
+            orbit_proto::zeroize_value(&mut self.0);
         }
     }
 

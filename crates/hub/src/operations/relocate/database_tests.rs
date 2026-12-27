@@ -83,9 +83,7 @@ fn agent(mode: u8) -> Arc<Agent> {
 
 fn app<const MODE: u8>() -> Application {
     crate::app::testing_with(|state| {
-        state.bus = Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent(MODE)),
-        );
+        state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent(MODE)));
     })
 }
 

@@ -78,7 +78,7 @@ fn interface(args: &[OsString], usage: &str) -> Result<String, String> {
     }
 }
 
-/// Configures a peer before the agent can reach NATS.
+/// Configures a peer before the agent can reach the message bus.
 pub fn wireguard_bootstrap(args: &[OsString]) -> Result<(), String> {
     let iface = interface(args, "wireguard-bootstrap")?;
     wireguard_bootstrap_with(io::stdin().lock(), io::stdout().lock(), |input, params| {
@@ -173,7 +173,7 @@ mod tests {
         let run = |port| {
             let input = HubInput::parse(&json!({
                 "address": "10.6.0.1/24", "listen_port": port, "peers": [], "dns": {},
-                "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
+                "transport_ports": {"bus": 4470, "wireguard": 51820},
             }))
             .unwrap();
             converge_hub(&fixture.host, &input, |ports| {
@@ -209,7 +209,7 @@ mod tests {
 
         let input = HubInput::parse(&json!({
             "address": "10.6.0.1/24", "listen_port": 51822, "peers": [], "dns": {},
-            "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51822},
+            "transport_ports": {"bus": 4470, "wireguard": 51822},
         }))
         .unwrap();
         converge_hub(&fixture.host, &input, |ports| {
@@ -232,7 +232,7 @@ mod tests {
             &ctx,
             &json!({
                 "roles": [],
-                "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51821},
+                "transport_ports": {"bus": 4470, "wireguard": 51821},
             }),
             || Ok(()),
             |_, _| unreachable!(),

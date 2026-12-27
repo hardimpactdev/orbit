@@ -10,11 +10,10 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use orbit_proto::seal::SealKey;
-use orbit_proto::{ActionError, ActionRequest, ActionResult, Order, action, is_order_id};
+use orbit_proto::{ActionError, ActionResult, action, is_order_id};
 use serde::{Deserialize, Serialize};
 
-/// How long a result stays: longer than the orders stream keeps an order.
+/// How long a result stays: longer than an order can last ([`orbit_bus_proto::order::LONGEST`]).
 pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// One order the agent started or fenced, with its result once it settles.
@@ -75,84 +74,6 @@ fn interrupted(kind: &str) -> ActionError {
             format!("the agent stopped while the {kind} ran; it may have committed"),
         ),
     }
-}
-
-/// The answer to one delivery of an order.
-#[derive(Debug)]
-pub struct Answered<T> {
-    pub result: ActionResult,
-    /// The action ran for this delivery: the receipt is its first answer and may carry the order id as its message id.
-    pub fresh: bool,
-    /// Work the action left for after its receipt, such as the agent Tool's swap on Linux.
-    pub after: Option<T>,
-}
-
-/// Answers `order` from what the journal `recall`s, a refusal, or by running it with `run`. The journal records the
-/// start before `run` and the result after it. Answers `None` when the journal could not record either: the order stays
-/// unacknowledged and comes back.
-pub async fn answer<T, F, Fut>(
-    journal: &Journal,
-    node: &str,
-    seal: &SealKey,
-    order: &Order,
-    recall: Recall,
-    run: F,
-) -> Option<Answered<T>>
-where
-    F: FnOnce(ActionRequest) -> Fut,
-    Fut: Future<Output = (ActionResult, Option<T>)>,
-{
-    let refused = |result| {
-        Some(Answered {
-            result,
-            fresh: false,
-            after: None,
-        })
-    };
-    if let Recall::Answer(result) = recall {
-        return refused(result);
-    }
-    if chrono::Utc::now() > order.expires_at {
-        tracing::info!(id = %order.id, kind = %order.kind, "expired order refused");
-        return refused(ActionResult::failure(
-            uuid::Uuid::nil(),
-            "order expired before the node ran it",
-        ));
-    }
-    let params = match order.open(node, seal) {
-        Ok(params) => params,
-        Err(err) => {
-            // Sealed to another key, or lifted from another order: nothing runs.
-            tracing::warn!(id = %order.id, kind = %order.kind, %err, "order refused: its params do not open");
-            return refused(ActionResult::failure(
-                uuid::Uuid::nil(),
-                format!("{err}: the order's params do not open with this node's seal key"),
-            ));
-        }
-    };
-    if recall == Recall::New
-        && let Err(err) = journal.start(&order.id, &order.kind)
-    {
-        tracing::error!(%err, id = %order.id, "could not journal order start");
-        return None;
-    }
-    tracing::info!(id = %order.id, kind = %order.kind, "order");
-    let request = ActionRequest {
-        id: uuid::Uuid::new_v4(),
-        kind: order.kind.clone(),
-        params,
-    };
-    let (result, after) = run(request).await;
-    if let Err(err) = journal.put(&order.id, &order.kind, &result) {
-        // Without the journal a resend would run the action again; leave the order unacknowledged.
-        tracing::error!(%err, id = %order.id, "journal write failed");
-        return None;
-    }
-    Some(Answered {
-        result,
-        fresh: true,
-        after,
-    })
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +154,7 @@ impl Journal {
         }
     }
 
-    /// Stores the kind and result of `order` durably before the receipt goes out.
+    /// Stores the kind and result of `order` durably before its answer goes out.
     pub fn put(&self, order: &str, kind: &str, result: &ActionResult) -> std::io::Result<()> {
         self.write(order, kind, Some(result.clone()))
     }
@@ -461,96 +382,6 @@ mod tests {
             journal.recall("op.1", action::INSTANCE_SETUP).unwrap(),
             Recall::Answer(ran)
         );
-    }
-
-    fn sealed(id: &str, kind: &str, key: &SealKey) -> Order {
-        Order::sealed(
-            id.into(),
-            kind.into(),
-            "n",
-            &json!({"sql": "UPDATE accounts SET balance = balance - 10"}),
-            chrono::Utc::now() + chrono::TimeDelta::minutes(1),
-            &key.public(),
-        )
-        .unwrap()
-    }
-
-    /// The agent stopped after the database committed a write and before the journal stored its result. The order comes
-    /// back: it is answered `database.write_outcome_unknown` and the SQL never runs a second time.
-    #[tokio::test]
-    async fn a_redelivered_started_database_write_never_runs_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(dir.path()).unwrap();
-        let key = SealKey::generate();
-        let order = sealed("op.database.write.0", action::DATABASE_WRITE, &key);
-        let runs = std::sync::atomic::AtomicUsize::new(0);
-        let run = |request: ActionRequest| {
-            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async move { (ActionResult::success(request.id, json!({})), None::<()>) }
-        };
-
-        // The first delivery journals the start before it runs. Simulate the crash after the commit: the result
-        // never reached the journal.
-        journal.start(&order.id, &order.kind).unwrap();
-
-        let recall = journal.recall(&order.id, &order.kind).unwrap();
-        let answered = answer(&journal, "n", &key, &order, recall, run)
-            .await
-            .unwrap();
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(
-            !answered.fresh,
-            "an interrupted answer must not reuse the order's message id"
-        );
-        assert!(!answered.result.ok);
-        assert_eq!(
-            answered.result.error_code.as_deref(),
-            Some("database.write_outcome_unknown")
-        );
-        // Each later delivery gets the same stored answer.
-        let recall = journal.recall(&order.id, &order.kind).unwrap();
-        let again = answer(&journal, "n", &key, &order, recall, run)
-            .await
-            .unwrap();
-        assert_eq!(again.result, answered.result);
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    /// A first delivery runs and journals its result; a resumable order that started runs again to recover.
-    #[tokio::test]
-    async fn new_and_resumable_orders_run_and_journal_their_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(dir.path()).unwrap();
-        let key = SealKey::generate();
-        let run = |request: ActionRequest| async move {
-            (
-                ActionResult::success(request.id, json!({"ran": true})),
-                None::<()>,
-            )
-        };
-
-        let write = sealed("op.database.write.1", action::DATABASE_WRITE, &key);
-        let recall = journal.recall(&write.id, &write.kind).unwrap();
-        assert_eq!(recall, Recall::New);
-        let ran = answer(&journal, "n", &key, &write, recall, run)
-            .await
-            .unwrap();
-        assert!(ran.fresh && ran.result.ok);
-        assert_eq!(
-            journal.get(&write.id).unwrap().unwrap().result,
-            Some(ran.result.clone())
-        );
-        let recall = journal.recall(&write.id, &write.kind).unwrap();
-        assert_eq!(recall, Recall::Answer(ran.result));
-
-        let setup = sealed("op.instance.setup.0", action::INSTANCE_SETUP, &key);
-        journal.start(&setup.id, &setup.kind).unwrap();
-        let recall = journal.recall(&setup.id, &setup.kind).unwrap();
-        assert_eq!(recall, Recall::Resume);
-        let resumed = answer(&journal, "n", &key, &setup, recall, run)
-            .await
-            .unwrap();
-        assert!(resumed.fresh && resumed.result.ok);
     }
 
     #[test]

@@ -139,7 +139,7 @@ const SCRATCH_PARENT: &str = "/tmp";
 /// Serialize signing orders on the signing host to avoid concurrent keychain/codesign contention.
 static SIGNING_LOCK: Mutex<()> = Mutex::new(());
 
-/// Per-order fencing controls passed from the JetStream order consumer into `macos.app_sign`.
+/// Per-order fencing controls passed with the order into `macos.app_sign`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunControls {
     /// Cancellation flag raised by `rpc::CancelOrder`.

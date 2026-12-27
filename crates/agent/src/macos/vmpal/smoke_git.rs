@@ -4,7 +4,7 @@
 //! [`super::guest`], Conn Server and `/srv/workspace` included),
 //! starts a repository there on branch `task`, then runs `instance.task_verify`, `instance.check`,
 //! `instance.task_merge_base` (from a host-side repository standing in for GitHub, so no token is needed) and
-//! `instance.task_export` (into memory instead of NATS) through the real `vmpal exec` and `vmpal cp`, and destroys the
+//! `instance.task_export` (into memory instead of the bulk lane) through the real `vmpal exec` and `vmpal cp`, and destroys the
 //! clone. It runs as the current user, so it needs no root and no `primary_user`.
 
 use std::cell::RefCell;

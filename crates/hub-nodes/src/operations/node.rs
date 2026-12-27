@@ -6,17 +6,19 @@ use super::{
 use crate::{AppState, bootstrap::Target, db};
 use chrono::{DateTime, Utc};
 use orbit_hub_core::development_mail;
+use orbit_proto::node_key::NodeKey;
+use orbit_proto::server_binary::Server;
 use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE, ROLES, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// node.add: bootstraps the node over SSH (NATS key, login user, agent unit), waits for the agent's first heartbeat
+/// node.add: bootstraps the node over SSH (the node's key, login user, agent unit), waits for the agent's first heartbeat
 /// with its seal key, sends `node.setup`, then `role.add` for each role not yet active. It is one whole action in
 /// steps, as Orbit's enrollment: the bootstrap and `node.setup` are recorded when they finish, and a node.add that
 /// runs again after a Hub restart skips them. So it never logs in over SSH again once the bootstrap finished (after
-/// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
+/// `node.setup` with `harden_ssh` root may no longer log in), never replaces the key the agent runs with, and
 /// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
-/// marked `failed`. A failure before check-in also revokes the node's NATS and WireGuard keys. The recorded seal key or a finished
+/// marked `failed`. A failure before check-in also revokes the node's own and WireGuard keys. The recorded seal key or a finished
 /// setup proves check-in across restarts, so the first heartbeat deadline does not apply after either is recorded.
 pub async fn node_add(
     state: AppState,
@@ -51,14 +53,9 @@ pub async fn node_add(
             state.presence.forget(&name);
             state.node_states.forget(&name);
             if is_serving {
-                if let Err(error) = crate::nats_auth::disconnect_node(&state, &name).await {
-                    tracing::warn!(%name, %error, "disconnecting the serving host's NATS connections after unjoined failure failed");
-                }
+                crate::bus_link::changed(&state, "a node that never joined").await;
             } else {
                 crate::vpn::refresh(&state).await;
-            }
-            if let Err(error) = crate::presence::purge_node_state(&state, &name).await {
-                tracing::warn!(%name, %error, "purging the node's state key after unjoined failure failed");
             }
         }
     }
@@ -212,8 +209,8 @@ async fn wait_for_first_heartbeat(
     }
 }
 
-/// The SSH step: issues the node's NATS key (the seed lives only in this call and the node's file) and runs the
-/// bootstrap. Stores the NATS key, any WireGuard public key and the finished step together. The agent retries NATS
+/// The SSH step: issues the node's key (the seed lives only in this call and the node's file) and runs the
+/// bootstrap. Stores the key, any WireGuard public key and the finished step together. The agent retries the bus
 /// until its key is stored and the hub accepts the peer. Resumed operations reuse the stored keys.
 async fn bootstrap_node(
     state: &AppState,
@@ -234,12 +231,14 @@ async fn bootstrap_node(
         })?,
         None => None,
     };
-    let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
+    let key = NodeKey::generate().map_err(|error| {
+        JobError::from(format!("make the node's key: {error}")).with_code("node.bootstrap_failed")
+    })?;
     let mut output = state
         .bootstrap
         .run(
             target,
-            &nats_seed,
+            &key.seed(),
             wireguard_peer.as_ref(),
             resolved_agent.as_ref().map(|resolved| &resolved.agent),
         )
@@ -272,7 +271,7 @@ async fn bootstrap_node(
         done_at: keyed_at,
     };
     crate::db::transaction(async |_| {
-        db::set_nats_key(&target.name, &nats_key).await?;
+        db::set_node_key(&target.name, &key.public()).await?;
         if !state.is_serving_node(&target.name)
             && let Some(key) = done.result["output"]["wireguard_public_key"].as_str()
         {
@@ -284,6 +283,8 @@ async fn bootstrap_node(
     .map_err(db_err)?;
     // The node's seal key is gone; its next presence put records the one its agent holds now.
     state.presence.forget(&target.name);
+    // Its agent may connect from now on.
+    crate::bus_link::changed(state, "a new node").await;
     Ok(done)
 }
 
@@ -363,7 +364,7 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 #[derive(Clone, Copy)]
 enum RoleDispatch {
     RequireOnline,
-    /// JetStream can deliver a resumed enrollment order even if the live presence view is empty.
+    /// The bus can deliver a resumed enrollment order even if the live presence view is empty.
     Resume,
 }
 
@@ -516,22 +517,19 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
     {
         params["pki"] = json!(pki);
     }
-    // The broker's config, prepared and signed here: the seed and CA key never leave the Hub, and the leaf's key
-    // travels only inside this sealed order.
-    if role == "nats"
-        && let Some(broker) = orbit_hub_core::nats_config::broker_config(state, &record)
+    // The bus server's certificate, made here: the root's key never leaves the Hub.
+    if role == orbit_proto::BUS_ROLE {
+        params["bus"] = orbit_hub_core::bus_role::params(state, &record)
             .await
-            .map_err(|e| format!("role {role}: {e}"))?
-    {
-        params["nats"] = json!(broker);
+            .map_err(|e| format!("role {role}: {e}"))?;
     }
     // `dns` installs with the destination's own `orbit-dns` pin, so a cold DNS-only install moves port 53 to the
     // service at once; without a verified build the node keeps its in-process private DNS.
     if role == "dns"
-        && let Some(dns_pin) = state.hooks.dns_pin
-        && let Some(pin) = dns_pin(state, node).await
+        && let Some(server_pin) = state.hooks.server_pin
+        && let Some(pin) = server_pin(state, Server::Dns, node).await
     {
-        params["dns"] = pin;
+        params["dns"] = json!(pin);
     }
     send_step(state, node, action::ROLE_ADD, step, params)
         .await
@@ -597,10 +595,7 @@ pub async fn role_remove(
         None => match require_online(&state, &node).await {
             Ok(()) => match db::node_seal_key(&node).await.map_err(db_err)? {
                 None => Err(format!("node {node} not found").into()),
-                Some(None) => Err(format!(
-                    "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-                )
-                .into()),
+                Some(None) => Err(orbit_hub_core::operations::never_checked_in(&node).into()),
                 Some(Some(_)) => Ok(()),
             },
             Err(e) => Err(e),
@@ -712,12 +707,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     crate::extensions::node_removed(&node).await;
     state.presence.forget(&node);
     state.node_states.forget(&node);
-    if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
-        tracing::warn!(%node, %error, "disconnecting the node's NATS connections after removal failed");
-    }
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
-        tracing::warn!(%node, %error, "purging the node's state key after removal failed");
-    }
+    crate::bus_link::changed(&state, "a removed node").await;
     state.artifacts.forget_node(&node);
     crate::vpn::refresh(&state).await;
     Ok(json!({
@@ -875,12 +865,7 @@ pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
     db::return_node_to_agentless(&node).await.map_err(db_err)?;
     state.presence.forget(&node);
     state.node_states.forget(&node);
-    if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
-        tracing::warn!(%node, %error, "disconnecting the serving host's NATS connections after agent removal failed");
-    }
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
-        tracing::warn!(%node, %error, "purging the serving host's state key after agent removal failed");
-    }
+    crate::bus_link::changed(&state, "a removed node").await;
     Ok(json!({ "agent": agent }))
 }
 

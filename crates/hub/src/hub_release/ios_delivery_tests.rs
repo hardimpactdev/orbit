@@ -340,7 +340,7 @@ fn ok_deliver_receipt(
 
 async fn with_fake_agent(app: &Application, agent: Arc<Agent>) -> AppState {
     let mut gw = (*state(app).await).clone();
-    gw.bus = Arc::new(Bus::new(gw.nats.clone(), &gw.subject_prefix).with_agent(agent));
+    gw.bus = Arc::new(Bus::new().with_agent(agent));
     gw
 }
 
@@ -1547,7 +1547,7 @@ async fn uncertain_timeout_replays_exact_same_wire_order_id_without_advancing_st
     let wire_ids: Vec<String> = agent
         .wire_orders()
         .into_iter()
-        .map(|w| w.order.id)
+        .map(|w| w.order.id.clone())
         .collect();
     assert_eq!(wire_ids, vec![expected_id.clone(), expected_id]);
 }

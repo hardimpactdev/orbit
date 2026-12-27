@@ -11,11 +11,11 @@ use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
-use orbit_proto::action;
+use orbit_proto::{action, node_key::NodeKey};
 use serde_json::{Map, Value, json};
 
 use crate::api::tests::{FP, TestState, assert_operations_hold_none_of, call, finished, state};
-use crate::bus::fake::{Agent, Run};
+use crate::bus::fake::{Agent, Receipt, Run};
 use crate::db::{
     self, databases as ddb, instances as idb, routes as rdb, tools as tdb, websockets as wdb,
 };
@@ -47,7 +47,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
     }
     Ok(match kind {
         action::HUB_SWITCH_PREPARE => json!({
-            "phase": "prepared", "replay": false, "nats_url": params["destination"]["nats_url"],
+            "phase": "prepared", "replay": false,
             "wireguard": {"public_key": if params["wireguard_hub"].is_null() { "mover" } else { VPN_DST_KEY }},
         }),
         action::VPN_HUB_HANDSHAKES => {
@@ -418,7 +418,6 @@ async fn report(state: &TestState, installed: &[&str]) {
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -558,7 +557,7 @@ fn node_converge_resumes_after_sigkill() {
             assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
             agent.wait_for_held_receipt().await;
             let (_, receipt) = agent.drain_pending().pop().unwrap();
-            let data = (&reply["data"]["id"], receipt);
+            let data = (&reply["data"]["id"], receipt.order, receipt.result);
             println!("\n{HELD}{}", serde_json::to_string(&data).unwrap());
             std::io::stdout().flush().unwrap();
             std::future::pending::<()>().await;
@@ -567,31 +566,35 @@ fn node_converge_resumes_after_sigkill() {
     }
 
     let (_dir, path) = crate::app::test_database();
-    let (id, receipt): (String, orbit_proto::Receipt) = laravel::testing::__run(async {
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", TEST, "--nocapture"])
-            .env(DB, &path)
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let data = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(line) = output.next_line().await.unwrap() {
-                if let Some(data) = line.strip_prefix(HELD) {
-                    return serde_json::from_str(data).unwrap();
+    let (id, order, result): (String, String, orbit_proto::ActionResult) =
+        laravel::testing::__run(async {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", TEST, "--nocapture"])
+                .env(DB, &path)
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let data = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(line) = output.next_line().await.unwrap() {
+                    if let Some(data) = line.strip_prefix(HELD) {
+                        return serde_json::from_str(data).unwrap();
+                    }
                 }
-            }
-            panic!("Hub exited before the agent held a receipt");
-        })
-        .await
-        .expect("Hub should issue the converge order");
-        child.start_kill().unwrap();
-        assert_eq!(child.wait().await.unwrap().signal(), Some(9));
-        data
-    });
+                panic!("Hub exited before the agent held a receipt");
+            })
+            .await
+            .expect("Hub should issue the converge order");
+            child.start_kill().unwrap();
+            assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+            data
+        });
 
-    let order = receipt.order.clone();
+    let receipt = Receipt {
+        order: order.clone(),
+        result,
+    };
     agent.restore_receipt(receipt, action::NODE_CONVERGE);
     let app = crate::app::testing_on(&path, KEY, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
@@ -832,12 +835,12 @@ struct NodeAdd {
     bootstraps: usize,
     /// Each role of `n` with its status, after the Operation.
     roles: Vec<(String, String)>,
-    /// The NATS key the SSH step installed, and the one the Hub holds at the end.
+    /// The key the SSH step installed, and the one the Hub holds at the end.
     installed_key: String,
     stored_key: Option<String>,
 }
 
-/// The agent of node `n` heartbeats with its seal key, as it does once it runs with node.add's NATS key.
+/// The agent of node `n` heartbeats with its seal key, as it does once it runs with node.add's key.
 async fn agent_heartbeat(agent: &Agent) {
     db::record_seal_key("n", &agent.seal_key("n"))
         .await
@@ -908,7 +911,7 @@ fn node_add_across_a_restart(
             // The agent runs with node.add's key once the Hub issued it.
             if heartbeat_first
                 && !beat
-                && db::get_node("n").await.unwrap().unwrap().nats_key.is_some()
+                && db::get_node("n").await.unwrap().unwrap().node_key.is_some()
             {
                 agent_heartbeat(&agent).await;
                 beat = true;
@@ -967,7 +970,7 @@ fn node_add_across_a_restart(
         let node = db::get_node("n").await.unwrap().unwrap();
         assert_eq!(node.seal_key, Some(agent.seal_key("n")));
         assert_eq!(node.version.as_deref(), Some("0.1.0"));
-        (done, roles_of_n().await, node.nats_key)
+        (done, roles_of_n().await, node.node_key)
     }));
     let mut orders: Vec<_> = agent.runs().iter().map(|r| r.order.clone()).collect();
     orders.sort();
@@ -980,7 +983,7 @@ fn node_add_across_a_restart(
     );
     let bootstraps = bootstrap.targets.lock().unwrap().len();
     let seed = bootstrap.seeds.lock().unwrap()[0].clone();
-    let installed_key = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
+    let installed_key = NodeKey::from_seed(&seed).unwrap().public();
     NodeAdd {
         id,
         done,
@@ -1126,7 +1129,7 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
         let id = res["data"]["id"].as_str().unwrap().to_owned();
         let mut beat = false;
         for _ in 0..500 {
-            if !beat && db::get_node("n").await.unwrap().unwrap().nats_key.is_some() {
+            if !beat && db::get_node("n").await.unwrap().unwrap().node_key.is_some() {
                 agent_heartbeat(&agent).await;
                 beat = true;
             }
@@ -1189,7 +1192,7 @@ fn resumed_node_add_holds_the_per_node_lock() {
         let id = res["data"]["id"].as_str().unwrap().to_owned();
         let mut beat = false;
         for _ in 0..500 {
-            if !beat && db::get_node("n").await.unwrap().unwrap().nats_key.is_some() {
+            if !beat && db::get_node("n").await.unwrap().unwrap().node_key.is_some() {
                 agent_heartbeat(&agent).await;
                 beat = true;
             }
@@ -2175,53 +2178,17 @@ fn online_node_remove_deletes_first_role_and_fails_remaining_when_second_role_fa
     }));
 }
 
-fn assert_wire_order_is_sealed(order: &orbit_proto::Order, forbidden: &[&str]) {
-    let wire_value = serde_json::to_value(order).unwrap();
-    let mut keys: Vec<&str> = wire_value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        ["expires_at", "id", "kind", "sealed"],
-        "wire order for {} must hold only clear header fields and sealed box",
-        order.kind
-    );
-    let wire = serde_json::to_string(order).unwrap();
-    for secret in forbidden {
-        assert!(
-            !wire.contains(secret),
-            "wire order for {} leaked unsealed secret material",
-            order.kind
-        );
-    }
-    for field in [
-        "password",
-        "owner_password",
-        "root_password",
-        "secret",
-        "previous_secret",
-        "token",
-        "source_token",
-        "private_key",
-        "auth",
-        "environment",
-        "command",
-        "sql",
-    ] {
-        assert!(
-            !wire.contains(&format!("\"{field}\"")),
-            "wire order for {} exposed unsealed field {field}",
-            order.kind
-        );
+/// An order prints which one it is and nothing it carries, so no log can hold its parameters.
+fn assert_prints_no_parameters(order: &orbit_proto::Order, secrets: &[&str]) {
+    let printed = format!("{order:?}");
+    assert!(printed.contains(&order.id) && !printed.contains("params"));
+    for secret in secrets {
+        assert!(!printed.contains(secret), "{} prints a secret", order.kind);
     }
 }
 
 #[test]
-fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
+fn database_create_sends_the_owner_login_and_prints_none_of_it() {
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
@@ -2252,14 +2219,8 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
             .filter(|w| w.order.kind == action::DATABASE_CREATE)
             .collect();
         assert_eq!(wire.len(), 1);
-        assert_wire_order_is_sealed(&wire[0].order, &[d.password.as_str(), "admin-secret"]);
-        // Another key cannot open the wire order.
-        let wrong = orbit_proto::seal::SealKey::generate();
-        assert_eq!(
-            wire[0].order.open("n", &wrong),
-            Err(orbit_proto::seal::SealError::Refused)
-        );
-        // The agent opened the order with its key and received the exact owner login to create.
+        assert_prints_no_parameters(&wire[0].order, &[d.password.as_str(), "admin-secret"]);
+        // The agent received the exact owner login to create.
         let runs = of(&agent.runs(), action::DATABASE_CREATE);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0]["address"], "10.0.0.7");
@@ -2272,7 +2233,7 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
 }
 
 #[test]
-fn every_order_kind_sent_by_the_hub_seals_all_secret_fields_on_the_wire() {
+fn every_order_kind_reaches_the_agent_whole_and_prints_no_parameters() {
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|_, _| Ok(json!({})));
@@ -2312,7 +2273,7 @@ fn every_order_kind_sent_by_the_hub_seals_all_secret_fields_on_the_wire() {
         let wire = agent.wire_orders();
         assert_eq!(wire.len(), action::ALL.len());
         for w in &wire {
-            assert_wire_order_is_sealed(&w.order, &forbidden);
+            assert_prints_no_parameters(&w.order, &forbidden);
         }
         let runs = agent.runs();
         assert_eq!(runs.len(), action::ALL.len());
@@ -2337,7 +2298,7 @@ fn every_order_kind_sent_by_the_hub_seals_all_secret_fields_on_the_wire() {
 }
 
 #[test]
-fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
+fn orders_with_secrets_print_none_of_them_and_no_operation_keeps_one() {
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
@@ -2454,9 +2415,9 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
         ];
 
         let wire = agent.wire_orders();
-        assert!(wire.len() >= 9, "expected sealed orders for node actions");
+        assert!(wire.len() >= 7, "expected orders for node actions");
         for w in &wire {
-            assert_wire_order_is_sealed(&w.order, &secrets);
+            assert_prints_no_parameters(&w.order, &secrets);
         }
         assert_operations_hold_none_of(&secrets).await;
     }));

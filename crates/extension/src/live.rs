@@ -17,7 +17,7 @@ pub struct EventTypes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "each audience must map explicitly to a NATS subject"
+    reason = "each audience must say who hears of the event"
 )]
 pub enum Audience {
     /// Any fleet event subscriber.
@@ -84,7 +84,7 @@ impl std::fmt::Debug for PendingEvent {
 }
 
 /// Queues an event after the current SQLite transaction commits, or immediately outside one.
-/// This only hands work to the outbox. The publisher performs NATS I/O separately.
+/// This only hands work to the outbox. The publisher tells the apps separately.
 ///
 /// # Errors
 ///

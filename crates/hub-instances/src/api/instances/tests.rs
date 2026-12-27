@@ -1,4 +1,4 @@
-//! Instance and setup step handler tests against an in-memory database. NATS is not running, so the create and
+//! Instance and setup step handler tests against an in-memory database. There is no message bus, so the create and
 //! destroy Operations fail at the node; the local run covers the agent paths.
 
 use crate::api::tests::HubRequests;
@@ -953,9 +953,7 @@ fn answering_agent() -> Application {
                 json!({"steps": []})
             })
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -1319,9 +1317,7 @@ async fn setup_loads_the_current_encrypted_steps_after_wake_and_records_failure(
 /// Gives the test Hub an agent that answers each action with `answer`.
 fn with_agent(s: &mut crate::AppState, answer: crate::bus::fake::Answer) {
     let agent = crate::bus::fake::Agent::new(answer);
-    s.bus = std::sync::Arc::new(
-        crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-    );
+    s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
 }
 
 /// The agent finds the default at its commit with its seed: it only converges and starts the Processes it is sent.
@@ -2041,9 +2037,7 @@ fn failing_once_agent() -> Application {
                 json!({"steps": []})
             })
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -2177,7 +2171,6 @@ fn applied_report(
         dns: None,
         wireguard_peer: None,
         wireguard: None,
-        broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,

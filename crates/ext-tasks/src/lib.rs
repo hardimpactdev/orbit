@@ -712,7 +712,8 @@ async fn reconcile_tasks() -> HostResult<()> {
         // The shared Mac FIFO drains once, so a wake a restart lost still runs.
         queue::wake_queued(&host).await?;
     }
-    relay::invalidate(&*host).await
+    relay::changed(&*host).await;
+    Ok(())
 }
 
 /// The deferred task wakes, then the queued Linux task starts, after a Linux task node converged. The deferred wakes

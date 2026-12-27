@@ -32,7 +32,7 @@ const DONE: &str = "orbit:done";
 /// The line that asks for the agent binary, when the node has none.
 const SEND_AGENT: &str = "orbit:send-agent";
 
-/// The line that asks for the node's NATS nkey seed.
+/// The line that asks for the seed of the node's own key.
 const SEND_CREDENTIALS: &str = "orbit:send-credentials";
 const SEND_WIREGUARD: &str = "orbit:send-wireguard";
 const WIREGUARD_PUBLIC_KEY: &str = "orbit:wireguard-public-key ";
@@ -78,12 +78,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Brings a node's agent up. The Hub uses [`SshBootstrap`]; tests use a stand-in.
 pub trait Bootstrap: Send + Sync {
-    /// Runs the SSH step and answers what it did. `nats_seed` is the node's NATS nkey seed: a secret that only the
+    /// Runs the SSH step and answers what it did. `node_seed` is the seed of the node's own key: a secret that only the
     /// session's stdin carries.
     fn run<'a>(
         &'a self,
         target: &'a Target,
-        nats_seed: &'a str,
+        node_seed: &'a str,
         wireguard_peer: Option<&'a Value>,
         agent: Option<&'a Agent>,
     ) -> BoxFuture<'a, Result<Value, String>>;
@@ -100,8 +100,8 @@ pub struct Settings {
     /// Optional WireGuard interface override passed into `agent.env` (`ORBIT_WIREGUARD_INTERFACE`)
     /// so coexistence nodes (`ORBIT_NAME_PREFIX=orbit-alt`) share the existing `orbit` WireGuard mesh.
     pub wireguard_interface: Option<String>,
-    /// The NATS URL agents connect to.
-    pub agent_nats_url: String,
+    /// The Hub's private HTTP address, where an agent gets its certificate and the address of the message bus.
+    pub hub_url: String,
     /// Hub transport ports used before a node receives its first configuration order.
     pub firewall_ports: orbit_proto::firewall::TransportPorts,
     pub subject_prefix: String,
@@ -166,7 +166,7 @@ impl SshBootstrap {
     async fn bootstrap(
         &self,
         target: &Target,
-        nats_seed: &str,
+        node_seed: &str,
         wireguard_peer: Option<&Value>,
         agent: Option<&Agent>,
     ) -> Result<Value, String> {
@@ -198,13 +198,13 @@ impl SshBootstrap {
             target,
             login_key: self.former.public_key(),
             agent,
-            seed_len: nats_seed.len(),
+            seed_len: node_seed.len(),
             wireguard_len: wg_bytes.as_ref().map(Vec::len),
             hub_epoch: chrono::Utc::now().timestamp(),
             hub_public_key: &hub_public_key,
         });
         let mut sends = vec![
-            (SEND_CREDENTIALS, Payload::Bytes(nats_seed.as_bytes())),
+            (SEND_CREDENTIALS, Payload::Bytes(node_seed.as_bytes())),
             (SEND_AGENT, Payload::File(&agent.path)),
         ];
         if let Some(bytes) = &wg_bytes {
@@ -283,11 +283,11 @@ impl Bootstrap for SshBootstrap {
     fn run<'a>(
         &'a self,
         target: &'a Target,
-        nats_seed: &'a str,
+        node_seed: &'a str,
         wireguard_peer: Option<&'a Value>,
         agent: Option<&'a Agent>,
     ) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(self.bootstrap(target, nats_seed, wireguard_peer, agent))
+        Box::pin(self.bootstrap(target, node_seed, wireguard_peer, agent))
     }
 
     fn login_key(&self) -> &str {
@@ -368,7 +368,7 @@ pub struct Script<'a> {
     pub target: &'a Target,
     pub login_key: &'a str,
     pub agent: &'a Agent,
-    /// The length of the NATS seed the session sends on stdin.
+    /// The length of the key the session sends on stdin.
     pub seed_len: usize,
     /// The length of the WireGuard peer JSON, when this node needs a tunnel.
     pub wireguard_len: Option<usize>,
@@ -525,14 +525,14 @@ append_key() {
 }"#;
 
 /// The bootstrap script. Every step is idempotent, so a repeat or a resumed node:add is safe. It holds no secret: the
-/// NATS seed, the agent binary and the WireGuard input arrive on stdin when it asks for them.
+/// node's key, the agent binary and the WireGuard input arrive on stdin when it asks for them.
 pub fn script(s: &Script) -> String {
     let p = &s.settings.prefix;
     let firewall_ports =
         serde_json::to_string(&s.settings.firewall_ports).expect("transport ports serialize");
     let mut env = format!(
-        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
-        s.settings.agent_nats_url,
+        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_HUB_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
+        s.settings.hub_url,
         s.target.name,
         s.settings.subject_prefix,
         key_var = orbit_proto::bulk::HUB_KEY_VAR,
@@ -549,7 +549,7 @@ pub fn script(s: &Script) -> String {
     let wireguard = s.wireguard_len.map_or_else(String::new, |len| {
         format!(
             r#"
-# Configure the tunnel before the agent tries to reach NATS.
+# Configure the tunnel before the agent tries to reach the Hub.
 (
   wg_tmp=$(mktemp)
   trap 'rm -f -- "$wg_tmp"' EXIT
@@ -643,7 +643,7 @@ if command -v visudo >/dev/null 2>&1; then
   fi
 fi
 
-# The node's NATS credentials, from the Hub on stdin. node.add issues a new key on every run.
+# The node's own key, from the Hub on stdin. node.add issues a new key on every run.
 opt_real_dir "/etc/$p"
 install -d -m 0755 "/etc/$p"
 creds="/etc/$p/nats.nkey"
@@ -651,7 +651,7 @@ opt_real_file "$creds"
 tmp=$(mktemp "$creds.XXXXXX")
 echo {send_credentials}
 head -c {seed_len} | dd of="$tmp" oflag=nofollow status=none
-if [ "$(wc -c < "$tmp")" -ne {seed_len} ]; then rm -f "$tmp"; echo 'the NATS credentials arrived short' >&2; exit 1; fi
+if [ "$(wc -c < "$tmp")" -ne {seed_len} ]; then rm -f "$tmp"; echo 'the node key arrived short' >&2; exit 1; fi
 if [ -f "$creds" ] && cmp -s "$tmp" "$creds"; then rm -f "$tmp"; else chmod 0600 "$tmp"; mv -f "$tmp" "$creds"; changed=1; fi
 
 # Keep a matching binary even when it is mounted read-only. Replace an absent or older binary.
@@ -722,7 +722,7 @@ pub mod testing {
         fn run<'a>(
             &'a self,
             target: &'a Target,
-            nats_seed: &'a str,
+            node_seed: &'a str,
             wireguard_peer: Option<&'a Value>,
             _agent: Option<&'a Agent>,
         ) -> BoxFuture<'a, Result<Value, String>> {
@@ -734,7 +734,7 @@ pub mod testing {
                 self.seeds
                     .lock()
                     .expect("fake bootstrap lock poisoned")
-                    .push(nats_seed.to_owned());
+                    .push(node_seed.to_owned());
                 self.wireguard_peers
                     .lock()
                     .expect("fake bootstrap lock poisoned")
@@ -771,7 +771,7 @@ mod tests {
         Settings {
             prefix: "orbit-alt".into(),
             wireguard_interface: None,
-            agent_nats_url: "nats://10.232.2.11:4222".into(),
+            hub_url: "http://10.232.2.11:8080".into(),
             firewall_ports: crate::firewall::HubPorts::default().transport(),
             subject_prefix: "alt".into(),
             key_dir: "/etc/orbit/ssh".into(),
@@ -844,40 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn script_dials_the_effective_brokers_agent_url_and_ports() {
-        let stored = crate::db::broker::BrokerSettings::new(
-            crate::db::broker::BrokerOwner::External,
-            "nats://127.0.0.1:4322",
-            "tls://10.8.0.1:4323",
-        )
-        .unwrap();
-        let broker = crate::state::EffectiveBroker::from_stored(&stored);
-        let ports =
-            crate::firewall::HubPorts::for_broker("127.0.0.1:8080", &broker, None, 51820).unwrap();
-        let settings = Settings {
-            agent_nats_url: broker.agent_url().to_owned(),
-            firewall_ports: ports.transport(),
-            ..settings()
-        };
-        let s = script(&Script {
-            settings: &settings,
-            target: &target(),
-            login_key: "ssh-ed25519 AAAA",
-            agent: &agent(),
-            seed_len: 58,
-            wireguard_len: None,
-            hub_epoch: 1_765_800_000,
-            hub_public_key: "HUB-KEY",
-        });
-        assert!(s.contains("ORBIT_NATS_URL=tls://10.8.0.1:4323\n"));
-        assert!(
-            !s.contains("4322\nORBIT_NODE"),
-            "the Hub's loopback URL stays off nodes"
-        );
-        assert!(s.contains(r#""nats":4322,"agent_nats":4323"#));
-    }
-
-    #[test]
     fn quotes_for_the_shell() {
         assert_eq!(quote("a b"), "'a b'");
         assert_eq!(quote("it's"), r"'it'\''s'");
@@ -909,10 +875,10 @@ mod tests {
         assert!(!s.contains("-runtime"));
         assert!(s.contains("EnvironmentFile=/etc/orbit-alt/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
+            "ORBIT_HUB_URL=http://10.232.2.11:8080\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
         ));
         assert!(s.contains(
-            r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820,"bulk":4460}'\''"#
+            r#"ORBIT_FIREWALL_PORTS='\''{"bus":4470,"wireguard":51820,"bulk":4460}'\''"#
         ));
         assert!(s.contains(
             r#"put "/var/lib/$p/agent/role-settings.json" 0600 '{"caddy_http_port":8080,"caddy_https_port":8443}'"#

@@ -6,14 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-nats.workspace = true
 base64 = "0.22"
 futures.workspace = true
 hmac = "0.12"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-nkeys = "0.4"
 orbit-hub-operations.workspace = true
 orbit-hub-shared-operations.workspace = true
 serde.workspace = true

@@ -1,4 +1,4 @@
-//! Websocket app operations publish registry changes to JetStream KV.
+//! Websocket app operations tell the websocket nodes about registry changes.
 
 use crate::operations::JobError;
 
@@ -41,7 +41,6 @@ pub mod kind {
 /// Orbit's `WebSocketAppIssuer` lengths.
 const IDENTIFIER_LENGTH: usize = 20;
 const SECRET_LENGTH: usize = 40;
-const REGISTRY_WRITE_FAILED: &str = "websocket.registry_write_failed";
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("websocket:app:list", "/websocket-apps", list);
@@ -145,14 +144,6 @@ fn db_err(err: laravel::Error) -> String {
     "database error".into()
 }
 
-fn registry_error(err: anyhow::Error) -> JobError {
-    tracing::error!(%err, "publish websocket registry");
-    JobError::coded(
-        REGISTRY_WRITE_FAILED,
-        "could not publish the websocket registry",
-    )
-}
-
 async fn create(
     state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
@@ -200,12 +191,10 @@ async fn create(
     })
     .await?;
     operations::run_held(&state, op.clone(), held, move |s| async move {
-        websocket_apps::upsert(&s, &app, &version)
-            .await
-            .map_err(registry_error)?;
         wdb::insert(&body.name, &app, Utc::now(), &version)
             .await
             .map_err(db_err)?;
+        websocket_apps::changed(&s).await.map_err(db_err)?;
         Ok(json!({"revision": version.revision, "nodes": []}))
     });
     Ok(accepted(op))
@@ -243,10 +232,8 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
         op.clone(),
         (app_lock, registry_lock),
         move |s| async move {
-            websocket_apps::delete(&s, &app.app_id, &version)
-                .await
-                .map_err(registry_error)?;
             wdb::remove(&name).await.map_err(db_err)?;
+            websocket_apps::changed(&s).await.map_err(db_err)?;
             Ok(json!({"revision": version.revision, "nodes": []}))
         },
     );
@@ -301,18 +288,9 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
     })
     .await?;
     operations::run_held(&state, op.clone(), app_lock, move |s| async move {
-        // A failed KV write rolls back the credentials and the attached environments together.
         super::transaction(async || {
             wdb::rotate(&app, &version, &ids, &values).await?;
-            websocket_apps::upsert(&s, &app.registry_entry(), &version)
-                .await
-                .map_err(|error| {
-                    ApiError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        REGISTRY_WRITE_FAILED,
-                        registry_error(error).message(),
-                    )
-                })?;
+            websocket_apps::changed(&s).await?;
             Ok(())
         })
         .await
@@ -494,7 +472,7 @@ async fn start_sync(state: &AppState) -> ApiResult<Operation> {
     let input = json!({"epoch": v.epoch, "revision": v.revision, "nodes": nodes, "pending": []});
     Ok(
         operations::start(state, &nodes[0], kind::SYNC, input, |s| async move {
-            websocket_apps::sync(&s).await.map_err(registry_error)?;
+            websocket_apps::changed(&s).await.map_err(db_err)?;
             let version = wdb::version().await.map_err(db_err)?;
             Ok(json!({"revision": version.revision, "nodes": []}))
         })
@@ -536,8 +514,7 @@ async fn show(Path(name): Path<String>) -> ApiResult {
 mod tests {
     use super::*;
     use crate::api::tests::{TestState, call, finished, state};
-    use async_nats::jetstream;
-    use axum::{body::to_bytes, http::Method};
+    use axum::http::Method;
     use laravel::Application;
     use std::sync::Arc;
 
@@ -559,8 +536,7 @@ mod tests {
                     }
                 })
             });
-            s.bus =
-                Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+            s.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -651,135 +627,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    async fn live_registry(s: &TestState) -> (crate::bus::test_nats::Nats, Inject<AppState>) {
-        let server = crate::bus::test_nats::Nats::start().await;
-        let mut live = (**s).clone();
-        live.nats = server.connect().await;
-        (server, Arc::new(live).into())
-    }
-
-    async fn completed(s: &TestState, response: ApiResult<Response>) -> Value {
-        let response = response.unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let data: Value = serde_json::from_slice(&bytes).unwrap();
-        finished(s, data["data"]["id"].as_str().unwrap()).await
-    }
-
-    fn chat() -> Result<Json<CreateBody>, JsonRejection> {
-        Ok(Json(CreateBody {
-            name: "chat".into(),
-        }))
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_create_with_failed_kv_write_can_retry_and_sync_purges_orphans(
-        app: Application,
-    ) {
-        let s = state(&app).await;
-        let (_server, live) = live_registry(&s).await;
-        let node_key = orbit_proto::seal::SealKey::generate();
-        runtime(Some(&node_key.public())).await;
-
-        let failed = completed(&s, create(live.clone(), chat()).await).await;
-        assert_eq!(failed["status"], "failed", "{failed}");
-        assert!(
-            failed["error"]
-                .as_str()
-                .unwrap()
-                .contains("websocket.registry_write_failed")
-        );
-        assert!(wdb::get("chat").await.unwrap().is_none());
-
-        let _snapshots = websocket_apps::start(&live).await.unwrap();
-        let done = completed(&s, create(live.clone(), chat()).await).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let app = wdb::get("chat").await.unwrap().unwrap();
-        let js = jetstream::new(live.nats.clone());
-        let kv = js
-            .get_key_value(wire::bucket(&live.subject_prefix))
-            .await
-            .unwrap();
-        let sealed = kv.entry(&app.app_id).await.unwrap().unwrap();
-        let entries: wire::SealedApps = serde_json::from_slice(&sealed.value).unwrap();
-        let plain = node_key.open_sealed(&entries["ws"]).unwrap();
-        let published: wire::App = serde_json::from_slice(&plain).unwrap();
-        assert!(published == app.registry_entry());
-
-        // Model a publish that reached KV before the Hub committed its row.
-        kv.put("orphaned-app", sealed.value).await.unwrap();
-        kv.purge(&app.app_id).await.unwrap();
-        let done = completed(&s, sync(live).await).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(
-            kv.entry("orphaned-app")
-                .await
-                .unwrap()
-                .unwrap()
-                .value
-                .is_empty()
-        );
-        assert!(
-            !kv.entry(&app.app_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .value
-                .is_empty()
-        );
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_destroy_with_failed_kv_purge_can_retry_and_remove_credentials(
-        app: Application,
-    ) {
-        let s = state(&app).await;
-        let (_server, live) = live_registry(&s).await;
-        let node_key = orbit_proto::seal::SealKey::generate();
-        runtime(Some(&node_key.public())).await;
-        let _snapshots = websocket_apps::start(&live).await.unwrap();
-        let done = completed(&s, create(live.clone(), chat()).await).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let app = wdb::get("chat").await.unwrap().unwrap();
-
-        let js = jetstream::new(live.nats.clone());
-        let bucket = wire::bucket(&live.subject_prefix);
-        let kv = js.get_key_value(&bucket).await.unwrap();
-        let mut stream = js.get_stream(format!("KV_{bucket}")).await.unwrap();
-        let mut config = stream.info().await.unwrap().config.clone();
-        config.allow_rollup = false;
-        js.create_or_update_stream(config.clone()).await.unwrap();
-
-        let failed = completed(&s, destroy(live.clone(), Path("chat".into())).await).await;
-        assert_eq!(failed["status"], "failed", "{failed}");
-        assert!(
-            failed["error"]
-                .as_str()
-                .unwrap()
-                .contains("websocket.registry_write_failed")
-        );
-        assert!(wdb::get("chat").await.unwrap().is_some());
-        assert!(
-            !kv.entry(&app.app_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .value
-                .is_empty()
-        );
-
-        config.allow_rollup = true;
-        js.create_or_update_stream(config).await.unwrap();
-        let done = completed(&s, destroy(live, Path("chat".into())).await).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(wdb::get("chat").await.unwrap().is_none());
-        let purged = kv.entry(&app.app_id).await.unwrap().unwrap();
-        assert_eq!(purged.operation, jetstream::kv::Operation::Purge);
-        assert!(purged.value.is_empty());
     }
 
     #[laravel::test(app = unhealthy)]

@@ -365,7 +365,7 @@ impl Session {
                 response.status()
             ));
         }
-        // The reply must fit in one NATS message.
+        // The reply must fit in one message.
         orbit_http::read_bounded_json(response, MAX_WORK_BYTES)
             .await
             .map_err(|_| "conn.response_invalid: Conn returned an unreadable work snapshot".into())
@@ -403,7 +403,7 @@ impl Session {
                 response.status()
             ));
         }
-        // The final reply, including both metrics, must fit in one NATS message.
+        // The final reply, including both metrics, must fit in one message.
         orbit_http::read_bounded_json(response, MAX_METRIC_BYTES)
             .await
             .map_err(|_| invalid.into())

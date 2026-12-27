@@ -391,9 +391,7 @@ mod tests {
     fn loading_agent() -> Application {
         crate::app::testing_with(|s| {
             let agent = crate::bus::fake::Agent::new(loading_agent_answer);
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 
@@ -497,9 +495,7 @@ mod tests {
                     Err("the node could not start the load".into())
                 }
             });
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

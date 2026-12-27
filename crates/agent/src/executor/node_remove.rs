@@ -4,9 +4,9 @@
 //! `apps/gateway/app/Domain/Nodes/RustNodeRemovalPlan.php` `departing`):
 //!
 //! 1. [`node_remove`] checks preconditions without touching the agent's state folder (`seal.key`,
-//!    `journal/`, config, credentials, or unit), so the executor bus can journal the result,
-//!    publish the receipt to JetStream, acknowledge the order, and flush NATS.
-//! 2. After the receipt is stored, [`stop_self`] writes a removal [`Plan`] and starts the
+//!    `journal/`, config, credentials, or unit), so the agent can journal the result
+//!    and answer the Hub.
+//! 2. After the Hub was given the answer, [`stop_self`] writes a removal [`Plan`] and starts the
 //!    transient unit `<prefix>-agent-remove.service` outside the agent's cgroup
 //!    (`orbit-agent node-remove-finish <plan>`), as `agent_install` does for self-updates.
 //! 3. Inside that transient unit, [`finish`] stops the agent unit first and verifies it is no
@@ -74,8 +74,8 @@ pub struct Plan {
     pub unit_file: PathBuf,
     /// The agent environment file (`/etc/<prefix>/agent.env`).
     pub env_file: PathBuf,
-    /// The node's NATS credentials file (`ORBIT_NATS_CREDENTIALS`).
-    pub nats_credentials: PathBuf,
+    /// The file with the node's own key (`ORBIT_NATS_CREDENTIALS`).
+    pub node_key: PathBuf,
     /// The `/etc/<prefix>` folder, removed only when empty.
     pub etc_dir: PathBuf,
     /// The agent's state folder (`/var/lib/<prefix>/agent`), holding `seal.key` and `journal/`.
@@ -101,7 +101,7 @@ impl Plan {
             unit: ctx.agent_unit.clone(),
             unit_file: PathBuf::from("/etc/systemd/system").join(&ctx.agent_unit),
             env_file: etc_dir.join("agent.env"),
-            nats_credentials: ctx.nats_credentials.clone(),
+            node_key: ctx.node_key.clone(),
             etc_dir,
             state,
             journal: ctx.journal_dir.clone(),
@@ -381,7 +381,7 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
         errors.push(format!("remove firewall table {table}: {err}"));
     }
 
-    for path in [&plan.env_file, &plan.nats_credentials] {
+    for path in [&plan.env_file, &plan.node_key] {
         if let Err(err) = remove_file_if_present(path) {
             errors.push(format!("remove {}: {err}", path.display()));
         }
@@ -428,7 +428,7 @@ mod tests {
     use super::*;
     use crate::credentials;
     use crate::executor::journal::Journal;
-    use orbit_proto::{ActionRequest, ActionResult, Order, action};
+    use orbit_proto::{ActionRequest, ActionResult, action};
     use uuid::Uuid;
 
     struct Fixture {
@@ -440,7 +440,7 @@ mod tests {
 
     impl Fixture {
         /// Builds a half-set-up node fixture: seal key, failed `node.setup` journal record,
-        /// locks, agent config, NATS credentials, and systemd unit file.
+        /// locks, agent config, the node's key, and systemd unit file.
         fn failed_setup_node() -> Self {
             let root = tempfile::tempdir().unwrap();
             let etc_dir = root.path().join("etc/orbit");
@@ -468,17 +468,17 @@ mod tests {
             let unit = "orbit-agent.service".to_owned();
             let unit_file = unit_dir.join(&unit);
             let env_file = etc_dir.join("agent.env");
-            let nats_credentials = etc_dir.join("nats.nkey");
+            let node_key = etc_dir.join("nats.nkey");
             fs::write(&unit_file, b"[Unit]\n").unwrap();
             fs::write(&env_file, b"ORBIT_NODE=n1\n").unwrap();
-            fs::write(&nats_credentials, b"SUFAKE\n").unwrap();
+            fs::write(&node_key, b"SUFAKE\n").unwrap();
 
             let plan_file = plan_path(&state);
             let plan = Plan {
                 unit,
                 unit_file,
                 env_file,
-                nats_credentials,
+                node_key,
                 etc_dir,
                 state,
                 journal: journal_dir,
@@ -597,7 +597,7 @@ mod tests {
             "journal dir must survive node.remove action"
         );
 
-        // The bus can still journal the node.remove receipt and open later sealed orders.
+        // The bus can still journal the node.remove result.
         journal
             .put("remove-op.0", action::NODE_REMOVE, &res)
             .unwrap();
@@ -608,16 +608,9 @@ mod tests {
                 .and_then(|entry| entry.result),
             Some(res)
         );
-        let follow_up = Order::sealed(
-            "ping-op.0".into(),
-            action::PING.into(),
-            &ctx.node,
-            &json!({}),
-            chrono::Utc::now() + chrono::Duration::minutes(1),
-            &seal.public(),
-        )
-        .unwrap();
-        assert_eq!(follow_up.open(&ctx.node, &seal).unwrap(), json!({}));
+        // The node still opens what is sealed to it.
+        let sealed = orbit_proto::seal::seal(&seal.public(), b"later").unwrap();
+        assert_eq!(*seal.open_sealed(&sealed).unwrap(), *b"later");
 
         let _ = fs::remove_dir_all(&state_dir);
     }
@@ -629,7 +622,7 @@ mod tests {
             f.seal_path.clone(),
             f.plan.journal.clone(),
             f.plan.env_file.clone(),
-            f.plan.nats_credentials.clone(),
+            f.plan.node_key.clone(),
             f.plan.unit_file.clone(),
         ]);
 
@@ -647,7 +640,7 @@ mod tests {
         );
         assert!(!f.plan.unit_file.exists());
         assert!(!f.plan.env_file.exists());
-        assert!(!f.plan.nats_credentials.exists());
+        assert!(!f.plan.node_key.exists());
         assert!(!f.plan.state.exists());
         assert!(!f.plan.journal.exists());
         assert!(!f.plan.etc_dir.exists());
@@ -673,9 +666,9 @@ mod tests {
         assert!(f.plan.journal.exists(), "journal stays intact");
         assert!(f.plan.unit_file.exists(), "unit file stays intact");
         assert!(f.plan.env_file.exists(), "agent.env stays intact");
-        assert!(f.plan.nats_credentials.exists(), "nats.nkey stays intact");
+        assert!(f.plan.node_key.exists(), "nats.nkey stays intact");
 
-        // The still-running agent can still journal new results and open sealed orders.
+        // The still-running agent can still journal new results and open what is sealed to it.
         let seal = credentials::seal_key(&f.seal_path).unwrap();
         let journal = Journal::open(&f.plan.journal).unwrap();
         assert!(journal.get("setup-op.0").unwrap().is_some());
@@ -686,16 +679,8 @@ mod tests {
                 &ActionResult::success(Uuid::nil(), json!({"retry": true})),
             )
             .unwrap();
-        let order = Order::sealed(
-            "retry-op.1".into(),
-            action::NODE_REMOVE.into(),
-            "n1",
-            &json!({}),
-            chrono::Utc::now() + chrono::Duration::minutes(1),
-            &seal.public(),
-        )
-        .unwrap();
-        assert_eq!(order.open("n1", &seal).unwrap(), json!({}));
+        let sealed = orbit_proto::seal::seal(&seal.public(), b"later").unwrap();
+        assert_eq!(*seal.open_sealed(&sealed).unwrap(), *b"later");
 
         // Retrying finish once stop succeeds cleans up everything.
         orbit_agent_tools::write_file(&f.plan_file, &serde_json::to_vec(&f.plan).unwrap(), 0o600)
@@ -724,7 +709,7 @@ mod tests {
         assert!(f.plan.journal.exists());
         assert!(f.plan.unit_file.exists());
         assert!(f.plan.env_file.exists());
-        assert!(f.plan.nats_credentials.exists());
+        assert!(f.plan.node_key.exists());
     }
 
     #[test]

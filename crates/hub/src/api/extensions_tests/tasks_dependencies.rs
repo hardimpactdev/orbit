@@ -26,11 +26,7 @@ use super::{
     Method, StatusCode, TestState, Value, call, code, create_project, enable_tasks, json,
     patch_project, state, switch, tool, tool_names,
 };
-use crate::{
-    bus::Bus,
-    db::{self, instances},
-    nats_auth::tests::Live,
-};
+use crate::db::{self, instances};
 
 const PROJECT_PATH: &str = "/api/v1/projects/probe-project/dependencies";
 const PROJECT_TOOL: &str = "project-dependencies-show";
@@ -534,19 +530,11 @@ impl rpc::Handler for Workspace {
 }
 
 #[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc() {
-    let node_key = nkeys::KeyPair::new_user();
-    let live = Live::start(&[(NODE, &node_key)]).await;
+async fn tasks_instance_dependencies_round_trip_through_the_agent_rpc() {
     let (api, server) = mock_sources(Arc::default()).await;
-    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_from(
-        crate::app::testing_builder(move |state| {
-            state.nats = nats.clone();
-            state.subject_prefix = "alt".into();
-            state.bus = Arc::new(Bus::new(nats.clone(), "alt"));
-        })
-        .with_envs([("ORBIT_TASKS_OSV_QUERY_URL", format!("{api}/querybatch"))]),
+        crate::app::testing_builder(|_| {})
+            .with_envs([("ORBIT_TASKS_OSV_QUERY_URL", format!("{api}/querybatch"))]),
     );
     app.scope(async || {
         let s = state(&app).await;
@@ -554,21 +542,25 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         let project = create_project(&s).await;
         let now = Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".to_owned()], now).await.unwrap();
-        let seal = Arc::new(orbit_proto::seal::SealKey::generate());
-        db::record_seal_key(NODE, &seal.public()).await.unwrap();
         let instance = instances::insert(&instances::NewInstance {
             project_id: project, node: NODE.into(), worker_node: None, name: "work".into(), branch: Some("work".into()),
             root: None, domain: None, source_instance_id: None, environment: Default::default(),
         }, now).await.unwrap();
         let path = format!("/api/v1/instances/{}/dependencies", instance.id);
-        let client = live.node(NODE, &node_key).await;
-        let subscriber = rpc::serve(client.clone(), "alt", NODE, seal, Arc::new(Workspace(instance.id.try_into().unwrap())));
-        tokio::pin!(subscriber);
-        tokio::select! {
-            biased;
-            result = &mut subscriber => panic!("agent's call server ended: {result:?}"),
-            () = async {
-                client.flush().await.unwrap();
+        let live = crate::live_bus::LiveBus::start(&s).await;
+        let key = orbit_proto::node_key::NodeKey::generate().unwrap();
+        let agent = live.enroll(&s, NODE, &key).await;
+        let workspace = Arc::new(Workspace(instance.id.try_into().unwrap()));
+        let _serving = agent
+            .serve_calls(&orbit_bus_proto::fleet::to_node(NODE, orbit_bus_proto::fleet::RPC), move |request| {
+                let workspace = Arc::clone(&workspace);
+                async move { Ok(rpc::answer(workspace, &request.payload).await.into()) }
+            })
+            .await
+            .unwrap();
+        db::record_seal_key(NODE, "seal").await.unwrap();
+        {
+            {
                 let before = operation_count().await;
                 let (status, http) = call(&s, Method::GET, &path, None).await;
                 assert_eq!(status, StatusCode::OK, "{http}");
@@ -583,9 +575,8 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
                 let args = json!({"instance":instance.id});
                 assert_eq!(tool(&s, INSTANCE_TOOL, args).await, (http, false));
                 assert_eq!(operation_count().await, before);
-            } => {}
+            }
         }
     }).await;
     server.abort();
-    assert!(live.violations().is_empty(), "{:?}", live.violations());
 }

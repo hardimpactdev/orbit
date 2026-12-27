@@ -1,5 +1,4 @@
-//! The `log.lines` and `log.ended` events of one live stream, each a JSON message on the stream's NATS subject
-//! (`<prefix>.logs.<node>.<stream>`).
+//! The `log.lines` and `log.ended` events of one live stream, each one frame of the live log on the message bus.
 //!
 //! Ported from the old Orbit agent's `apps/agent/src/logs/events.rs` (ADR 0153), which sent `client-log` and
 //! `client-log-end` frames on a Reverb channel. Frames keep Reverb's 10,000-byte cap, so the Hub can relay each one

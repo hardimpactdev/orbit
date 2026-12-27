@@ -90,7 +90,7 @@ fn fifo_app() -> Application {
                 _ => json!({}),
             })
         });
-        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -905,7 +905,7 @@ fn cancelled_converge_app() -> Application {
             _ => Ok(json!({})),
         });
         agent.hold_kind(action::NODE_CONVERGE);
-        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        s.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

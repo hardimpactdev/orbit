@@ -9,8 +9,7 @@ use std::{
 };
 
 use orbit_proto::{
-    DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerState,
-    subject,
+    DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerState, ask,
 };
 
 use orbit_caddy::{
@@ -313,29 +312,20 @@ fn startup_recovery_delay(failed_attempts: usize, sweep: Duration) -> Duration {
 }
 
 async fn query_idle(ctx: &Context, id: u64, default_only: bool) -> Option<IdleSleepReply> {
-    let nats = ctx.nats.as_ref()?;
-    let payload = if default_only {
-        serde_json::to_vec(&DefaultIdleSleepRequest {
+    let bus = ctx.bus.as_ref()?;
+    let answer = Duration::from_secs(3);
+    let reply = if default_only {
+        let question = DefaultIdleSleepRequest {
             idle_default_instance_id: id,
-        })
+        };
+        bus.ask(ask::POWER, &question, answer).await
     } else {
-        serde_json::to_vec(&IdleSleepRequest {
+        let question = IdleSleepRequest {
             idle_instance_id: id,
-        })
-    }
-    .ok()?;
-    let reply = tokio::time::timeout(
-        Duration::from_secs(3),
-        nats.client.request(
-            subject::power(&ctx.subject_prefix, &ctx.node),
-            payload.into(),
-        ),
-    )
-    .await;
-    match reply {
-        Ok(Ok(reply)) => serde_json::from_slice::<IdleSleepReply>(&reply.payload).ok(),
-        _ => None,
-    }
+        };
+        bus.ask(ask::POWER, &question, answer).await
+    };
+    reply.ok()
 }
 
 async fn eligible(ctx: &Context, id: u64, default_only: bool) -> bool {

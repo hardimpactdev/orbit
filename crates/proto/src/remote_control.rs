@@ -3,7 +3,7 @@
 //! tokens of the device relay ([`crate::device_relay`]): the same claims with a [`DeviceScope`].
 //!
 //! The Hub issues a token from `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`) and
-//! signs it with an ed25519 key derived from its NATS seed. The guest never calls the Hub: it holds only the matching
+//! signs it with an ed25519 key derived from its seed. The guest never calls the Hub: it holds only the matching
 //! public key and checks every token offline with [`verify`]. See `docs/concepts/remote-control-tokens.mdx`.
 //!
 //! The format is compact and not a JWT:

@@ -1,7 +1,7 @@
 //! Shared protocol types, constants, and policy for the `macos.app_sign` action.
 //!
 //! Supports three closed release signing target families on a configured signing Mac over the
-//! shared JetStream object channels:
+//! bulk lane:
 //!
 //! 1. **macOS `.app` bundles** ([`AppSignOrder`] -> [`AppSignReceipt`]): an unsigned `.app` ZIP
 //!    naming a closed [`ApprovedBundle`], its exact [`ApprovedHelper`] set, input digest/size,
@@ -345,8 +345,8 @@ pub const ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY: &str = "OrbitCefArchiveSha256";
 /// count of the official signed CEF runtime ZIP.
 pub const ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY: &str = "OrbitCefArchiveBytes";
 
-/// Maximum time allowed to download the input archive or upload the signed archive via NATS
-/// object channels.
+/// Maximum time allowed to download the input archive or upload the signed archive over the
+/// bulk lane.
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Maximum end-to-end budget for one `macos.app_sign` order.
@@ -412,13 +412,13 @@ impl<'de> Deserialize<'de> for Sha256Hex {
     }
 }
 
-/// A validated JetStream object key (`8..=64` ASCII `[A-Za-z0-9_-]` characters, one subject token).
+/// A validated object key (`8..=64` ASCII `[A-Za-z0-9_-]` characters, one subject token).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct ObjectKey(String);
 
 impl ObjectKey {
-    /// Parses a valid JetStream object key per [`object::is_out_name`].
+    /// Parses a valid object key per [`object::is_out_name`].
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         object::is_out_name(text).then(|| Self(text.to_owned()))
@@ -2261,10 +2261,10 @@ impl AppSignOrder {
     }
 }
 
-/// Location of the verified signed archive in the signing node's JetStream out-bucket.
+/// Location of the verified signed archive in the signing node's out place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputObjectRef {
-    /// JetStream object store bucket (`<prefix>-out-<node>`).
+    /// The place the object is under (`<prefix>-out-<node>`).
     pub bucket: String,
     /// Hub-selected object key inside `bucket`.
     pub object: ObjectKey,

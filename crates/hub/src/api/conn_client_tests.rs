@@ -3,12 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::{Method, StatusCode, header};
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use laravel::{
     crypt::{Cipher, Encrypter},
     http::client,
     testing::MakesHttpRequests,
 };
+use orbit_bus_client::client::{Delivery, Event};
 use orbit_hub_test_support::{
     github::{TEST_KEY, store_app},
     instance_on,
@@ -27,7 +29,6 @@ const HOST: &str = "10.44.0.5";
 const HOST_IP: [u8; 4] = [10, 44, 0, 5];
 const CLIENT: [u8; 4] = [10, 44, 0, 13];
 const SESSION: &str = "/api/v1/conn/environments/env-default/session";
-const REALTIME_URL: &str = "wss://gateway.alt.test:4223";
 const SESSION_ID: &str = "34b47148-e42d-4eb9-ba80-136a207be51f";
 
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
@@ -376,7 +377,7 @@ fn conn_client_flow() {
         &Encrypter::generate_key(Cipher::Aes256Cbc),
         Arc::clone(&agent),
         Arc::default(),
-        |state| state.realtime_url = Some(REALTIME_URL.into()),
+        |_| {},
     );
     let flow = async || {
         crate::app::migrate().await.unwrap();
@@ -615,8 +616,8 @@ fn conn_client_flow() {
         assert_eq!(minted["data"]["repository"], "a/conn-client-fixture");
 
         let realtime = call(&s, Method::GET, "/api/v1/realtime", None, StatusCode::OK).await;
-        assert_eq!(realtime["data"]["url"], REALTIME_URL);
-        assert_eq!(realtime["data"]["subject"], "orbit.events.>");
+        assert_eq!(realtime["data"]["subject"], "conn.events");
+        assert_eq!(realtime["data"]["auth_endpoint"], "/api/v1/realtime/auth");
         let events = realtime["data"]["events"].as_array().expect("event types");
         for event in ["instance.updated", "operation.updated"] {
             assert!(events.contains(&json!(event)), "{event} missing");
@@ -627,27 +628,44 @@ fn conn_client_flow() {
         assert_eq!(grant.status(), StatusCode::OK);
         assert_eq!(grant.headers()[header::CACHE_CONTROL], "no-store");
         let grant: Value = serde_json::from_str(&grant.text()).unwrap();
-        let token = grant["data"]["token"].as_str().expect("NATS token");
-        assert!(!token.is_empty());
+        let ticket = grant["data"]["ticket"].as_str().expect("a ticket");
         let expiry = grant["data"]["expires_at"].as_i64().expect("Unix expiry");
         assert!((before + 900..=after + 900).contains(&expiry));
         assert!(
-            grant == json!({"data": {"token": token, "expires_at": expiry}}),
+            grant == json!({"data": {"ticket": ticket, "expires_at": expiry}}),
             "unexpected realtime grant fields"
         );
-        let peer = std::net::Ipv4Addr::from(CLIENT).into();
-        assert!(crate::nats_auth::test_realtime_grant(&s, token, peer, "phone", expiry).await);
-        assert!(
-            !crate::nats_auth::test_realtime_grant(&s, token, SERVING_IP.into(), "phone", expiry)
-                .await
-        );
+        // The app hears of a change with its ticket, until the grant it stands for ends.
+        let bus = crate::live_bus::LiveBus::start(&s).await;
+        let credentials = || {
+            let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(ticket)
+                .unwrap();
+            orbit_bus_client::Credentials::Ticket(ticket)
+        };
+        let phone = bus.dial(credentials());
+        let mut heard = phone.subscribe("conn.events").await.unwrap();
+        s.bus
+            .tell_apps(&json!({"type": "instance.updated", "id": id}))
+            .await;
+        let limit = Duration::from_secs(10);
+        let first = tokio::time::timeout(limit, heard.next()).await.unwrap();
+        let Event::Item(Delivery::Message { payload, .. }) = first.unwrap() else {
+            panic!("the app hears the notice");
+        };
+        let notice: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(notice, json!({"type": "instance.updated", "id": id}));
 
         assert!(
             db::access::remove_grant("phone", SERVING_NODE)
                 .await
                 .unwrap()
         );
-        assert!(!crate::nats_auth::test_realtime_grant(&s, token, peer, "phone", expiry).await);
+        orbit_hub_core::bus_link::sync(&s).await.unwrap();
+        assert!(phone.status().borrow().connected.is_none(), "it is cut off");
+        let again = bus.dial(credentials());
+        let connected = tokio::time::timeout(Duration::from_millis(500), again.connected());
+        assert!(connected.await.is_err(), "its ticket lets it in no more");
         let refused = call(
             &s,
             Method::GET,

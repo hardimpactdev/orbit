@@ -1076,9 +1076,7 @@ mod keeping_machines_on_their_set {
                 };
                 Ok(json!({"roles": roles, "state": observed(node, &report)}))
             });
-            state.bus = Arc::new(
-                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-            );
+            state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
         })
     }
 

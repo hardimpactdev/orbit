@@ -2,8 +2,8 @@
 """The inner fleet's nodes and roles, through the inner Hub's API. Runs as root in a base or clone (the container that
 holds the inner fleet), where `incus` reaches the inner guests. API requests run from the registered serving guest.
 
-  fanout-fleet.py join    brings every app node to the joined state: the Hub's agent on the node first (an older agent
-                          publishes on subjects the Hub's NATS permissions refuse), then the end of any Operation
+  fanout-fleet.py join    brings every app node to the joined state: the Hub's agent on the node first (node:add
+                          waits for the Hub's own version), then the end of any Operation
                           still running on it, node:add when the Hub does not know it (or when it stays offline:
                           offline+force node:remove, then node:add again), and each of its roles active (node:role:add
                           for every role that is not). Idempotent: a joined fleet changes nothing.
@@ -454,8 +454,8 @@ def join(*, defer=False):
     healthy = {}
     publications = {}
     for name, spec in NODES.items():
-        # The Hub's agent first: node:add and the online wait need its heartbeat, and the Hub's NATS permissions
-        # refuse the subjects an older agent publishes on, so an older agent never comes online.
+        # The Hub's agent first: node:add and the online wait need it on the message bus, which an older agent may
+        # not speak to.
         if observations is None:
             observations = inspect_fleet(NODES)
         switched = agent_current(name, observations[HUB_GUEST]["agent"], observations[name])

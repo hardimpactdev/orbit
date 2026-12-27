@@ -1,25 +1,19 @@
-//! Calls: the agent's fast answers over Core NATS request/reply, beside the JetStream orders.
+//! Calls: the agent's fast answers, beside the orders.
 //!
-//! The Hub sends one [`Order`] whose params are a [`Call`], sealed to the node's key as every order is, as a request
-//! on `<prefix>.agent.<node>.rpc` ([`crate::subject::rpc`]). The agent answers once on the request's reply subject with
-//! an [`Answer`] of the call's [`Call::Reply`]. Nothing is stored: a call that gets no answer in time failed, and the
-//! caller asks again. Only the Hub may publish on a node's `.rpc` subject, and a node may publish one answer to the
-//! reply subject of a request it received, within a minute ([`crate::subject::rpc`]); it has no other way to reach
-//! another inbox.
+//! The Hub sends one [`Request`] as a call to the node's own subject on the message bus, and the agent answers with an
+//! [`Answer`] of the call's [`Call::Reply`]. Nothing remembers it: a call that gets no answer in time failed, and the caller
+//! asks again. Only the Hub may call a node.
 //!
-//! Calls read node state, signal cancellation or hand a prompt to Conn. Whole host actions run through JetStream.
+//! Calls read node state, signal cancellation or hand a prompt to Conn. Whole host actions run as orders.
+//!
+//! A call can hold a password. Nothing here logs one, and an error names the call and never what it held.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use chrono::{DateTime, Utc};
-use futures::StreamExt as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize as _;
-
-use crate::Order;
-use crate::seal::{SealError, SealKey};
+use serde_json::Value;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// One request and its typed reply.
 pub trait Call: Serialize + DeserializeOwned + Send + 'static {
@@ -54,22 +48,81 @@ impl<T> Answer<T> {
     }
 }
 
-/// The request for `call` to `node`, sealed to `recipient` (the node's public seal key) and void after `expires_at`.
-pub fn request<C: Call>(
-    call: &C,
-    node: &str,
-    recipient: &str,
-    expires_at: DateTime<Utc>,
-) -> Result<Order, SealError> {
-    let params = serde_json::to_value(call).map_err(|_| SealError::Refused)?;
-    Order::sealed(
-        format!("rpc-{}", uuid::Uuid::new_v4().simple()),
-        C::KIND.to_owned(),
-        node,
-        &params,
-        expires_at,
-        recipient,
-    )
+/// One call as it travels. Its params are wiped when it is dropped, and never shown.
+#[derive(Serialize, Deserialize)]
+pub struct Request {
+    pub kind: String,
+    pub params: Value,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        crate::zeroize_value(&mut self.params);
+    }
+}
+
+impl Request {
+    /// The request for `call`.
+    ///
+    /// # Errors
+    /// The call is no JSON.
+    pub fn new<C: Call>(call: &C) -> serde_json::Result<Self> {
+        Ok(Self {
+            kind: C::KIND.to_owned(),
+            params: serde_json::to_value(call)?,
+        })
+    }
+
+    /// Its bytes, wiped when they are dropped.
+    ///
+    /// # Errors
+    /// The call is no JSON.
+    pub fn encode(&self) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+        serde_json::to_vec(self).map(Zeroizing::new)
+    }
+}
+
+/// Asks what became of an order the node got earlier. It starts nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderOutcome {
+    pub id: String,
+    /// How long to wait for an order that still runs. Zero answers at once.
+    pub wait_seconds: u64,
+}
+
+impl Call for OrderOutcome {
+    const KIND: &'static str = "order.outcome";
+    type Reply = OrderOutcomeReply;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderOutcomeReply {
+    /// It ended, and this is its result.
+    Ended(crate::ActionResult),
+    /// It runs now.
+    Running,
+    /// It began, and the agent stopped before it ended. The order must come again to settle it.
+    Interrupted,
+    /// The node never began it.
+    Unknown,
+}
+
+/// Asks how many orders run on the node now, whoever still waits for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningOrders {}
+
+impl Call for RunningOrders {
+    const KIND: &'static str = "order.running";
+    type Reply = usize;
 }
 
 pub const CANCELLED: &str = "operation.cancelled";
@@ -86,7 +139,7 @@ impl Call for DependencyScan {
     type Reply = crate::dependencies::Inventory;
 }
 
-/// Signals cancellation for one exact JetStream order.
+/// Signals cancellation for one exact order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelOrder {
     pub id: String,
@@ -101,7 +154,7 @@ impl Call for CancelOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelOrderReply {
-    /// The order had not started. The journal fences it against delivery and redelivery.
+    /// The order had not started. The journal fences it, so it never does.
     Fenced,
     /// The action was signaled. Its receipt will say whether it stopped.
     Signaled,
@@ -323,62 +376,6 @@ impl Call for DatabaseQuery {
     type Reply = QueryRows;
 }
 
-/// `nats.inspect`: a read-only look at the `nats` role's broker on the node, for the Hub's installed-broker probe.
-/// The agent reads the unit, its main process, its effective config and the store, and changes nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrokerInspect {
-    /// The ports the broker should listen on; another process holding one is reported in
-    /// [`BrokerInspection::foreign`].
-    pub ports: Vec<u16>,
-}
-
-impl Call for BrokerInspect {
-    const KIND: &'static str = kind::BROKER_INSPECT;
-    type Reply = BrokerInspection;
-}
-
-/// What `nats.inspect` reads. Public facts only: SHA-256 digests stand for files, the PEM and any secret-bearing
-/// argument never leave the node.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrokerInspection {
-    /// The systemd unit read, `nats-server.service`.
-    pub unit: String,
-    /// The program the unit file's `ExecStart=` runs, `None` without a unit file.
-    pub exec_start: Option<String>,
-    /// [`Self::exec_start`] with every symlink resolved on the node (a legacy unit runs
-    /// `/opt/orbit-runtime/current/bin/nats-server`, and `current` names a release), `None` when it does not resolve.
-    #[serde(default)]
-    pub exec_start_resolved: Option<String>,
-    /// The unit's live main process.
-    pub main_pid: Option<u32>,
-    /// The main process's executable path and SHA-256.
-    pub executable: Option<String>,
-    pub executable_sha256: Option<String>,
-    /// The main process's arguments; values of secret-bearing flags read `[REDACTED]`.
-    pub args: Vec<String>,
-    /// The config file the main process reads (`-c`/`--config`).
-    pub config_path: Option<String>,
-    /// SHA-256 of the effective config at the role's path, includes expanded.
-    pub config_sha256: Option<String>,
-    pub server_name: Option<String>,
-    pub jetstream: bool,
-    /// The JetStream store the config names.
-    pub store_dir: Option<String>,
-    /// The owner of the role's store folder (`nats`, or `uid N`), `None` when it is missing.
-    pub store_owner: Option<String>,
-    /// The auth callout issuer the config names.
-    pub issuer: Option<String>,
-    /// The nkey users (public keys) the config names.
-    pub users: Vec<String>,
-    /// The WebSocket TLS certificate file the config names, and the SHA-256 of its first certificate (never the key).
-    pub websocket_cert_file: Option<String>,
-    pub websocket_certificate_sha256: Option<String>,
-    /// The main process's TCP listeners.
-    pub listeners: Vec<std::net::SocketAddr>,
-    /// Listeners on [`BrokerInspect::ports`] held by another process.
-    pub foreign: Vec<std::net::SocketAddr>,
-}
-
 /// `firewall.list`: reads the node's saved rules and its live nftables table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallList {}
@@ -589,7 +586,7 @@ impl Call for TaskMetrics {
 /// Reads Conn Server's unsaved-work snapshot of a task Instance (`GET /api/orbit/work`) with a
 /// read-only session. It never wakes the Instance. The reply keeps every checkout row as Conn Server
 /// sent it: a `not_a_repository` row or an empty list is not reported as clean work. It holds at
-/// most [`crate::conn::MAX_WORK_BYTES`] of Conn Server's JSON, so it fits one NATS message.
+/// most [`crate::conn::MAX_WORK_BYTES`] of Conn Server's JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskWork {
     pub instance_id: u64,
@@ -605,7 +602,7 @@ pub const TASK_HISTORY_MAX_LIMIT: u32 = 500;
 /// The page size a [`TaskHistory`] call asks Conn for when it names no limit.
 pub const TASK_HISTORY_DEFAULT_LIMIT: u32 = 50;
 /// The largest JSON-encoded answer to a [`TaskHistory`] call, in bytes, escaping included: half
-/// of one NATS message (1 MiB). The node asks Conn for fewer entries until a page fits.
+/// of 1 MiB. The node asks Conn for fewer entries until a page fits.
 pub const TASK_HISTORY_MAX_REPLY_BYTES: usize = 512 * 1024;
 
 /// Reads one bounded page of a task thread's history from its task Instance's Conn Server: the
@@ -699,7 +696,7 @@ impl Call for TaskHistory {
 /// Reads the receipt the agent wrote under one handoff ID in a task Instance's checkout, the file
 /// `<git-common-dir>/orbit/receipts/<handoff>.json`. The ID is a UUID, so it names one file in that folder and never
 /// a path. The reply holds one receipt of at most [`crate::conn::MAX_RECEIPT_BYTES`]: JSON-encoded, with every byte
-/// escaped, it stays under 1 MiB, one NATS message.
+/// escaped, it stays under 1 MiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskReceipt {
     pub instance_id: u64,
@@ -756,7 +753,6 @@ pub mod kind {
     pub const DATABASE_TABLES: &str = "database.tables";
     pub const DATABASE_SCHEMA: &str = "database.schema";
     pub const DATABASE_QUERY: &str = "database.query";
-    pub const BROKER_INSPECT: &str = "nats.inspect";
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
@@ -779,7 +775,6 @@ pub mod kind {
         DATABASE_TABLES,
         DATABASE_SCHEMA,
         DATABASE_QUERY,
-        BROKER_INSPECT,
     ];
 }
 
@@ -845,6 +840,17 @@ pub trait Handler: Send + Sync + 'static {
         std::future::ready(Err("rpc.unknown: no metrics.caddy_discovery handler".into()))
     }
 
+    fn order_outcome(
+        &self,
+        _: OrderOutcome,
+    ) -> impl Future<Output = Result<OrderOutcomeReply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no order.outcome handler".into()))
+    }
+
+    fn running_orders(&self, _: RunningOrders) -> Result<usize, String> {
+        Err("rpc.unknown: no order.running handler".into())
+    }
+
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
         Err("rpc.unknown: no operation.cancel handler".into())
     }
@@ -868,9 +874,6 @@ pub trait Handler: Send + Sync + 'static {
     }
 
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
-    fn broker_inspect(&self, _: BrokerInspect) -> Result<BrokerInspection, String> {
-        Err("rpc.unknown: no nats.inspect handler".into())
-    }
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String>;
     fn database_schema(&self, call: DatabaseSchema) -> Result<SchemaTables, String>;
     fn database_query(&self, call: DatabaseQuery) -> Result<QueryRows, String>;
@@ -879,56 +882,12 @@ pub trait Handler: Send + Sync + 'static {
 /// Calls one node answers at once; a further call waits for a free one.
 pub const SLOTS: usize = 16;
 
-/// Answers the calls on `<prefix>.agent.<node>.rpc` until the subscription ends, each on its own task, at most
-/// [`SLOTS`] at once. A request without a reply subject is dropped: nothing would read its answer.
-pub async fn serve<H: Handler>(
-    client: async_nats::Client,
-    prefix: &str,
-    node: &str,
-    key: Arc<SealKey>,
-    handler: Arc<H>,
-) -> Result<(), async_nats::SubscribeError> {
-    let mut requests = client.subscribe(crate::subject::rpc(prefix, node)).await?;
-    let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
-    while let Some(message) = requests.next().await {
-        let Some(reply) = message.reply else { continue };
-        let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
-            break;
-        };
-        let (client, node, key, handler) = (
-            client.clone(),
-            node.to_owned(),
-            Arc::clone(&key),
-            Arc::clone(&handler),
-        );
-        tokio::spawn(async move {
-            let answer = answer(&node, &key, handler, &message.payload).await;
-            if let Err(err) = client.publish(reply, answer.into()).await {
-                tracing::debug!(%err, "call answer not sent");
-            }
-            drop(permit);
-        });
-    }
-    Ok(())
-}
-
-/// The encoded answer to one request.
-async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload: &[u8]) -> Vec<u8> {
-    let order: Order = match serde_json::from_slice(payload) {
-        Ok(order) => order,
-        Err(_) => return refused("rpc.request_invalid: the request is not a call"),
+/// The encoded [`Answer`] to one encoded [`Request`].
+pub async fn answer<H: Handler>(handler: Arc<H>, payload: &[u8]) -> Vec<u8> {
+    let Ok(mut request) = serde_json::from_slice::<Request>(payload) else {
+        return refused("rpc.request_invalid: the request is not a call");
     };
-    if Utc::now() > order.expires_at {
-        return refused("rpc.expired: the call expired before the node read it");
-    }
-    let params = match order.open(node, key) {
-        Ok(params) => params,
-        Err(err) => {
-            return refused(&format!(
-                "{err}: the call's params do not open with this node's seal key"
-            ));
-        }
-    };
+    let params = std::mem::take(&mut request.params);
     macro_rules! run {
         ($call:ty, $method:ident) => {{
             let call: $call = decode!($call);
@@ -942,16 +901,17 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         ($call:ty) => {
             match serde_json::from_value::<$call>(params) {
                 Ok(call) => call,
-                Err(err) => {
+                // The reason could quote a value.
+                Err(_) => {
                     return refused(&format!(
-                        "validation.failed: the {} call is unreadable: {err}",
+                        "validation.failed: the {} call is unreadable",
                         <$call>::KIND
                     ));
                 }
             }
         };
     }
-    match order.kind.as_str() {
+    match request.kind.as_str() {
         kind::MODEL_CATALOG_DELIVER => {
             let Ok(call) = serde_json::from_value(params) else {
                 return refused("validation.failed: invalid model catalog delivery");
@@ -987,7 +947,11 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
             let call = decode!(CaddyMetricsDiscovery);
             encode(&Answer::from(handler.caddy_metrics_discovery(call).await))
         }
-
+        OrderOutcome::KIND => {
+            let call = decode!(OrderOutcome);
+            encode(&Answer::from(handler.order_outcome(call).await))
+        }
+        RunningOrders::KIND => run!(RunningOrders, running_orders),
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::DOCKER_PROCESS_STATE => run!(DockerProcessState, docker_process_state),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
@@ -1000,7 +964,6 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),
         kind::DATABASE_SCHEMA => run!(DatabaseSchema, database_schema),
         kind::DATABASE_QUERY => run!(DatabaseQuery, database_query),
-        kind::BROKER_INSPECT => run!(BrokerInspect, broker_inspect),
         other => refused(&format!("rpc.unknown: no call {other}")),
     }
 }
@@ -1033,42 +996,15 @@ impl std::fmt::Display for CallError {
     }
 }
 
-/// Sends `request` (made by [`request`] for a `C`) to `node` and waits up to `wait` for its answer.
-pub async fn send<C: Call>(
-    client: &async_nats::Client,
-    prefix: &str,
-    node: &str,
-    request: &Order,
-    wait: Duration,
-) -> Result<Answer<C::Reply>, CallError> {
-    let body = serde_json::to_vec(request).map_err(|e| CallError::Failed(e.to_string()))?;
-    let message = client
-        .send_request(
-            crate::subject::rpc(prefix, node),
-            async_nats::Request::new()
-                .payload(body.into())
-                .timeout(Some(wait)),
-        )
-        .await
-        .map_err(|err| match err.kind() {
-            async_nats::RequestErrorKind::NoResponders => CallError::NoResponders,
-            async_nats::RequestErrorKind::TimedOut => CallError::TimedOut,
-            _ => CallError::Failed(err.to_string()),
-        })?;
-    serde_json::from_slice(&message.payload)
-        .map_err(|e| CallError::Failed(format!("the answer to {} is unreadable: {e}", C::KIND)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[tokio::test]
-    async fn model_family_relay_seals_only_public_metadata_and_round_trips_the_ack() {
+    async fn model_family_relay_carries_only_public_metadata_and_round_trips_the_ack() {
         let cases: serde_json::Value =
             serde_json::from_str(include_str!("../../../contracts/ai-router-models.json")).unwrap();
-        let key = SealKey::generate();
         assert!(kind::ALL.contains(&ModelCatalogDeliver::KIND));
         for (case, instance_id) in [("list", None), ("pin", Some(7)), ("unavailable", Some(8))] {
             let catalog = &cases[case]["answer"]["catalog"];
@@ -1077,23 +1013,11 @@ mod tests {
                 instance_id,
                 catalog: serde_json::from_value(catalog.clone()).unwrap(),
             };
-            let order = request(
-                &call,
-                "node",
-                &key.public(),
-                Utc::now() + chrono::Duration::minutes(1),
-            )
-            .unwrap();
-            assert_eq!(order.kind, ModelCatalogDeliver::KIND);
-            assert!(order.open("other", &key).is_err());
-            let params = order.open("node", &key).unwrap();
-            assert_eq!(&params["catalog"], catalog);
-            assert_eq!(
-                serde_json::from_value::<ModelCatalogDeliver>(params).unwrap(),
-                call
-            );
-            let payload = serde_json::to_vec(&order).unwrap();
-            let reply = answer("node", &key, Arc::new(CatalogHandler), &payload).await;
+            let request = Request::new(&call).unwrap();
+            assert_eq!(request.kind, ModelCatalogDeliver::KIND);
+            assert_eq!(&request.params["catalog"], catalog);
+            let payload = request.encode().unwrap();
+            let reply = answer(Arc::new(CatalogHandler), &payload).await;
             let answer: Answer<ModelCatalogReply> = serde_json::from_slice(&reply).unwrap();
             assert_eq!(
                 serde_json::to_value(&answer).unwrap(),
@@ -1294,23 +1218,32 @@ mod tests {
         assert!(serde_json::from_value::<TaskTurnTarget>(unknown).is_err());
     }
 
-    #[test]
-    fn a_call_is_sealed_and_opens_only_for_its_node() {
-        let key = SealKey::generate();
+    /// A call holds a password in the clear, so neither the call nor the refusal of one that is malformed shows it.
+    #[tokio::test]
+    async fn a_call_never_shows_what_it_holds() {
         let call = DatabaseQuery {
             login: login(),
             sql: "SELECT 1".into(),
         };
-        let order = request(&call, "db", &key.public(), Utc::now()).unwrap();
-        assert_eq!(order.kind, "database.query");
-        let wire = serde_json::to_string(&order).unwrap();
-        assert!(!wire.contains("pw-canary-1234"), "{wire}");
-        assert!(!wire.contains("SELECT 1"), "{wire}");
-        let opened: DatabaseQuery =
-            serde_json::from_value(order.open("db", &key).unwrap()).unwrap();
-        assert_eq!(opened, call);
-        assert!(order.open("other", &key).is_err());
-        assert!(!format!("{:?}", call.login).contains("pw-canary-1234"));
+        let request = Request::new(&call).unwrap();
+        assert_eq!(request.kind, "database.query");
+        assert!(!format!("{request:?} {:?}", call.login).contains("pw-canary-1234"));
+        let sent: Request = serde_json::from_slice(&request.encode().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DatabaseQuery>(sent.params.clone()).unwrap(),
+            call
+        );
+        for malformed in [
+            json!({"kind": "database.query", "params": {"login": "pw-canary-1234", "sql": 1}}),
+            json!({"kind": "database.query", "params": "pw-canary-1234"}),
+            json!({"kind": 1, "params": "pw-canary-1234"}),
+        ] {
+            let payload = serde_json::to_vec(&malformed).unwrap();
+            let answer = answer(Arc::new(CatalogHandler), &payload).await;
+            let answer = String::from_utf8(answer).unwrap();
+            assert!(answer.starts_with(r#"{"error":""#), "{answer}");
+            assert!(!answer.contains("pw-canary-1234"), "{answer}");
+        }
     }
 
     #[test]
@@ -1352,7 +1285,7 @@ mod tests {
         assert!(!logs.production);
     }
 
-    /// A receipt call names one handoff ID, never a path, and its largest answer fits one NATS message (1 MiB).
+    /// A receipt call names one handoff ID, never a path, and its largest answer fits 1 MiB.
     #[test]
     fn a_receipt_call_takes_a_uuid_and_its_largest_answer_fits_one_message() {
         let call: TaskReceipt = serde_json::from_value(

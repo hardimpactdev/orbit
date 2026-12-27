@@ -310,9 +310,7 @@ fn seed_app(commit: std::sync::Arc<std::sync::Mutex<&'static str>>) -> Applicati
             }
             Ok(json!({}))
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 

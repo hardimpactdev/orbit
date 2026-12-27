@@ -1,7 +1,7 @@
 //! Remote Control connect tokens, the Hub's side: the ed25519 signing key derived from `ORBIT_NATS_SEED`, its public
 //! key, and minting. The format and the offline verifier are [`orbit_proto::remote_control`].
 //!
-//! The key is its own derivation (label [`KEY_LABEL`]): never the HMAC realtime grant key and never Conn's
+//! The key is its own derivation (label [`KEY_LABEL`]): never Conn's
 //! `wsTicket`. Only the public half leaves the Hub.
 
 use base64::Engine as _;
@@ -14,7 +14,7 @@ use orbit_proto::remote_control::{
 };
 
 use crate::db::conn::Environment;
-use crate::nats_auth::Keys;
+use crate::hub_keys::Keys;
 
 /// The HMAC label `Keys::from_seed` derives the signing key's 32-byte seed with.
 pub const KEY_LABEL: &str = "orbit-remote-control:grant:v1";
@@ -158,7 +158,7 @@ mod tests {
     use orbit_proto::remote_control::{CLOCK_SKEW_SECS, Rejection, verify};
 
     use super::*;
-    use crate::nats_auth::tests::{SEED, keys};
+    use crate::testing::{SEED, keys};
 
     const NOW: i64 = 1_766_000_000;
 
@@ -203,7 +203,7 @@ mod tests {
             keys.remote_control_public_key(),
             other.remote_control_public_key()
         );
-        // Not the realtime grant key's bytes, nor any NATS key's seed.
+        // The label alone makes the key.
         let raw = base64::engine::general_purpose::STANDARD
             .decode(SEED.strip_prefix("base64:").unwrap())
             .unwrap();
@@ -219,7 +219,6 @@ mod tests {
                 .to_bytes(),
             keys.remote_control_public_key()
         );
-        assert_ne!(derive(KEY_LABEL), derive("orbit-nats-realtime:grant:v1"));
         assert!(!format!("{keys:?}").contains("remote_control"));
     }
 

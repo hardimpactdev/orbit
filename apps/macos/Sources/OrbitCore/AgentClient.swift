@@ -263,12 +263,12 @@ public struct AgentClient: Sendable {
         return try JSONDecoder().decode(SelfEnrollEnvelope.self, from: data)
     }
 
-    public func enroll(who: WhoAmIData, natsSeed: String, primaryUser: String) throws {
+    public func enroll(who: WhoAmIData, nodeSeed: String, primaryUser: String) throws {
         var params: [String: Any] = [
             "node": who.node,
-            "nats_url": who.natsUrl,
+            "hub_url": who.hubUrl,
             "subject_prefix": who.subjectPrefix,
-            "nats_seed": natsSeed,
+            "node_seed": nodeSeed,
             "primary_user": primaryUser,
         ]
         params["hub_public_key"] = who.hubPublicKey

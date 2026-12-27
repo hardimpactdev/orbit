@@ -367,8 +367,6 @@ pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
     // Agent and Hub `tool.converge`: per-repository and per-tool failed-step errors.
     ("tool.converge", &["repositories", "*", "error"]),
     ("tool.converge", &["tools", "*", "error"]),
-    // Agent `log.streams_apply`: refused stream resolve error (may carry command stderr).
-    ("log.streams_apply", &["refused", "*", "reason"]),
     // Orbit Agent `ci.scaleset_run` and Hub `ci.scaleset_proof`: redacted runner output tail.
     ("ci.scaleset_run", &["output_tail"]),
     ("ci.scaleset_proof", &["runner", "output_tail"]),
@@ -739,17 +737,6 @@ mod credential_tests {
             "https://[REDACTED]@apt.test/repo"
         );
         assert_eq!(tool_converge["tools"][0]["error"], "[REDACTED]");
-
-        // log.streams_apply: refused reasons are redacted.
-        let mut streams = json!({
-            "streams": [],
-            "refused": [{"id": "00", "reason": "https://u:pw@host failed"}]
-        });
-        redact_command_output("log.streams_apply", &mut streams);
-        assert_eq!(
-            streams["refused"][0]["reason"],
-            "https://[REDACTED]@host failed"
-        );
 
         // Data actions stay completely intact: 64-hex tokens in database.read.
         let mut db_read = json!({

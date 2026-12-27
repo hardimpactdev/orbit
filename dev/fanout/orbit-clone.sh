@@ -12,7 +12,7 @@
 #   refresh <name>    bring a running clone's /srv/workspace to origin/main (or --ref) and its runtime to HEAD, with the
 #                     Hub's agent on every inner node.
 #   runtime <name>    build HEAD's runtime in the clone (not on Sabre) and switch the inner fleet to it, after new commits:
-#                     the inner Hub and NATS restart, and every inner node gets the new agent and restarts it.
+#                     the inner Hub and message bus restart, and every inner node gets the new agent and restarts it.
 #   reset <name>      restore the clone's inner guests to their base snapshots and start them (a clean inner fleet).
 #   check <name>      shell, Rust toolchain, checkout at origin/main with its remote, nested Incus, egress (apt, GitHub) from
 #                     the clone and from an inner guest, the inner Hub's health and its GitHub API egress through the proxy.

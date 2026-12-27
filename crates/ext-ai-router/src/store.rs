@@ -1,5 +1,4 @@
-//! The collected snapshot and its public catalog in the Hub's database. It takes the place of the NATS KV bucket once the
-//! message bus serves the readers.
+//! The collected snapshot and its public catalog in the Hub's database.
 //!
 //! A change is one transaction, and names the version of the snapshot it was made from: of two at once, one is refused
 //! and none is lost.

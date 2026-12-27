@@ -75,9 +75,7 @@ async fn relocate(
     let source = match from {
         Some(f) => {
             find_node(f).await?;
-            if !holders.iter().any(|(n, _)| n == f)
-                && !continues_moved_row(playbook, &target, f, &role).await?
-            {
+            if !holders.iter().any(|(n, _)| n == f) {
                 return Err(ApiError::validation(
                     "from",
                     format!("The source does not own this transfer: node {f} has no role {role}."),
@@ -126,7 +124,7 @@ async fn relocate(
         .iter()
         .find(|(n, _)| *n == source)
         .map(|(_, s)| s.as_str());
-    if !relocatable_from(playbook, status, continuation) {
+    if !relocatable_from(status, continuation) {
         return Err(ApiError::validation(
             "role",
             format!(
@@ -166,7 +164,7 @@ async fn relocate(
             .iter()
             .find(|r| r.role == role)
             .map(|r| r.status.as_str());
-        if !relocatable_from(playbook, source_status, continuing) {
+        if !relocatable_from(source_status, continuing) {
             return Err(ApiError::validation(
                 "role",
                 format!(
@@ -191,7 +189,7 @@ async fn relocate(
         if op.status == db::Status::Running {
             if continuing {
                 relocate::record_continued(&op).await?;
-            } else if !playbook.moves_row() {
+            } else {
                 db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
             }
         }
@@ -250,33 +248,11 @@ fn check_source(
     ))
 }
 
-/// Whether `source`, which no longer holds `role`, is the source of a relocation the request continues: the playbook
-/// [moves the row](relocate::Playbook::moves_row) at the cutover, so after it only the target holds the role.
-async fn continues_moved_row(
-    playbook: &'static dyn relocate::Playbook,
-    target: &db::Node,
-    source: &str,
-    role: &str,
-) -> ApiResult<bool> {
-    Ok(playbook.moves_row()
-        && target
-            .roles
-            .iter()
-            .any(|r| r.role == role && r.status == "active")
-        && relocate::continuing(playbook, source, &target.name).await?)
-}
-
 /// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed, one
-/// its cutover left `removing` (an exclusive role such as `vpn`, whose source stops being `active` at the cutover), or
-/// one whose row its cutover moved to the target ([`relocate::Playbook::moves_row`], such as `nats`).
-fn relocatable_from(
-    playbook: &'static dyn relocate::Playbook,
-    status: Option<&str>,
-    continuing: bool,
-) -> bool {
-    match (status, continuing) {
-        (Some("active"), _) | (Some("failed" | "removing"), true) => true,
-        (None, true) => playbook.moves_row(),
-        _ => false,
-    }
+/// its cutover left `removing` (an exclusive role such as `vpn`, whose source stops being `active` at the cutover).
+fn relocatable_from(status: Option<&str>, continuing: bool) -> bool {
+    matches!(
+        (status, continuing),
+        (Some("active"), _) | (Some("failed" | "removing"), true)
+    )
 }

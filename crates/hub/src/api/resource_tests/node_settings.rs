@@ -1,4 +1,4 @@
-//! `node:update` and `node:role:relocate` handler tests. NATS is not running, so a relocate's role actions fail as for
+//! `node:update` and `node:role:relocate` handler tests. There is no message bus, so a relocate's role actions fail as for
 //! an offline node; the agent paths are proven end to end.
 
 use axum::http::{Method, StatusCode};
@@ -190,9 +190,7 @@ fn relocation_app_with_failed_cleanup() -> Application {
             orbit_proto::action::ROLE_REMOVE => Err("the target refused the removal".into()),
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -290,11 +288,11 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
 }
 
 /// `vpn` and `dns` move only through their own playbooks, which refuse a fleet with no converged VPN before anything
-/// is recorded; `nats` moves through its own playbook (`relocate::nats`).
+/// is recorded; `bus` moves through its own playbook (`relocate::bus`).
 #[laravel::test(app = crate::app::testing)]
 async fn relocate_admits_vpn_and_dns_only_through_their_playbooks(app: Application) {
     let state = state(&app).await;
-    node("vpn-src", &["vpn", "dns", "nats"]).await;
+    node("vpn-src", &["vpn", "dns", "bus"]).await;
     node("vpn-dst", &[]).await;
 
     for role in ["vpn", "dns"] {
@@ -544,7 +542,6 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -690,7 +687,6 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -792,9 +788,7 @@ fn relocation_app<const FAIL_LISTENER: bool, const FAIL_WITHDRAWAL: bool>() -> A
             }
             _ => Ok(json!({})),
         });
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -1223,7 +1217,7 @@ async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app:
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, bus, vpn, dns."
             ]),
             "{body}"
         );

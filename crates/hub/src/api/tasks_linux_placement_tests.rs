@@ -74,30 +74,21 @@ fn linux_agent(fail_first_create: bool, fail_destroy: bool) -> Arc<Agent> {
 pub(super) fn linux_app() -> Application {
     crate::app::testing_with(|state| {
         state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
-        state.bus = Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(linux_agent(false, false)),
-        );
+        state.bus = Arc::new(Bus::new().with_agent(linux_agent(false, false)));
     })
 }
 
 fn linux_failing_first_app() -> Application {
     crate::app::testing_with(|state| {
         state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
-        state.bus = Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(linux_agent(true, false)),
-        );
+        state.bus = Arc::new(Bus::new().with_agent(linux_agent(true, false)));
     })
 }
 
 fn linux_failing_destroy_app() -> Application {
     crate::app::testing_with(|state| {
         state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
-        state.bus = Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(linux_agent(false, true)),
-        );
+        state.bus = Arc::new(Bus::new().with_agent(linux_agent(false, true)));
     })
 }
 
@@ -113,9 +104,7 @@ pub(super) async fn add_linux_node(
         .await
         .unwrap();
     db::set_role(name, "app-dev", "active", now).await.unwrap();
-    db::set_nats_key(name, &format!("nats-{name}"))
-        .await
-        .unwrap();
+    db::set_node_key(name, &format!("U{name}")).await.unwrap();
     db::record_seal_key(name, &s.bus.agent().unwrap().seal_key(name))
         .await
         .unwrap();
@@ -677,7 +666,7 @@ fn linux_updating_agent_app() -> Application {
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
             _ => Ok(json!({})),
         });
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 
@@ -937,12 +926,11 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         op.result.as_ref().unwrap()["waiting"]["code"],
         INSTANCE_TASK_CAPACITY_REACHED
     );
-    let notice = serde_json::to_vec(&orbit_proto::PowerNotice {
+    let notice = orbit_proto::PowerNotice {
         instance_id: c_destroy.id.unsigned_abs(),
         power: orbit_proto::PowerState::Asleep,
         observed_at: Utc::now() + chrono::Duration::seconds(5),
-    })
-    .unwrap();
+    };
     // The create's record says `succeeded` before its end releases the copy's lock (after commit), and a power
     // notice for a held copy answers `ok: false` for the node to send it again.
     assert!(
@@ -955,7 +943,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         .await,
         "an Operation still holds the copy"
     );
-    let resp = orbit_hub_core::power_notices::answer(&s, "beast", &notice).await;
+    let resp = orbit_hub_core::power_notices::record(&s, "beast", notice).await;
     assert!(resp.ok, "{resp:?}");
     settle_linux_wakeups(&app).await;
     let c_sleep = task_copy(project, &t_sleep)
@@ -1724,7 +1712,7 @@ fn linux_failing_transfer_app() -> Application {
             }
         });
         agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
-        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        state.bus = Arc::new(Bus::new().with_agent(agent));
     })
 }
 

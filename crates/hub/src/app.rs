@@ -9,7 +9,7 @@ use laravel::config::{
     database::{ConnectionConfig, SqliteOptions},
 };
 use laravel::foundation::{ApplicationBuilder, StartupError};
-use orbit_hub_core::ready::{self, ReadySubscribers};
+use orbit_hub_core::ready;
 use orbit_hub_core::state::GitHubWebhookSignal;
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
@@ -248,11 +248,7 @@ pub fn serve(
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
                 async move {
-                    // A broker handoff whose source is this Hub serves the store the broker it dials needs.
-                    crate::operations::relocate::nats::resume_local_source(std::path::Path::new(
-                        &config.db_path,
-                    ));
-                    let state = AppState::connect(&config)
+                    let state = AppState::new(&config)
                         .await
                         .map_err(|err| laravel::Error::msg(format!("{err:#}")))?;
                     Ok(with_realtime_access_hook(with_access_hooks(state)))
@@ -267,15 +263,10 @@ pub fn serve(
                 release.settings.database_path(),
                 serving.as_ref(),
                 async || {
-                    let state = app
-                        .resolve::<AppState>()
+                    app.resolve::<AppState>()
                         .await
-                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    async_nats::jetstream::new(state.nats.clone())
-                        .query_account()
-                        .await
-                        .map_err(|err| anyhow::anyhow!("NATS JetStream: {err}"))?;
-                    Ok(())
+                        .map(drop)
+                        .map_err(|err| anyhow::anyhow!("{err}"))
                 },
             )
             .await
@@ -313,140 +304,25 @@ pub fn serve(
                 crate::hub_release::backup::hold_original(release.settings.database_path())
                     .await
                     .map_err(|err| laravel::Error::msg(format!("release database: {err:#}")))?;
-                // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
-                // meets `NoResponders`. Each listener runs supervised: the Hub exits when one ends.
-                let mut ready = ReadySubscribers::new(&state.nats);
-                // Served after Operation recovery; subscribed now so their subjects already have responders.
-                let mut recovered = ReadySubscribers::new(&state.nats);
-                let requests = crate::websocket_apps::start(&state)
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
-                crate::websocket_apps::sync(&state).await.map_err(|err| {
-                    laravel::Error::msg(format!("publish websocket registry: {err:#}"))
-                })?;
-                ready.listen(
-                    "websocket snapshots",
-                    crate::websocket_apps::serve((*state).clone(), requests),
-                );
-                orbit_hub_core::node_requests::register_instance_inventory(&state, &mut ready)
-                    .await
-                    .map_err(|error| {
-                        laravel::Error::msg(format!("Instance inventory: {error:#}"))
-                    })?;
-                let requests = crate::conn_relay::start(&state).await.map_err(|error| {
-                    laravel::Error::msg(format!("Conn relay inventory: {error:#}"))
-                })?;
-                ready.listen("Conn relay inventory", crate::conn_relay::serve(requests));
-                let policy = orbit_hub_core::egress::start(&state)
-                    .await
-                    .map_err(|error| laravel::Error::msg(format!("egress policy: {error:#}")))?;
-                ready.listen("egress policy", policy.serve((*state).clone()));
-                let managed_requests = crate::managed::start(&state).await.map_err(|error| {
-                    laravel::Error::msg(format!("managed inventory: {error:#}"))
-                })?;
-                ready.listen("managed inventory", crate::managed::serve(managed_requests));
+                // What the nodes ask is answered before the bus lets one in, so none finds nobody there.
+                crate::websocket_apps::answer_nodes(&state);
+                crate::managed::answer(&state);
+                orbit_hub_core::instance_inventory::answer(&state);
+                orbit_hub_core::egress::answer(&state);
+                crate::conn_relay::answer_inventory(&state);
+                crate::objects::answer_nodes(&state, |api, node, request| {
+                    Box::pin(crate::github::credentials::answer(api, node, request))
+                });
+                presence::answer(&state);
+                operations::progress::answer(&state);
                 let bulk = orbit_hub_core::bulk::start(&state)
                     .await
                     .map_err(|error| laravel::Error::msg(format!("bulk lane: {error:#}")))?;
-                ready.listen("bulk lane", bulk);
-                // The relay serves bulk tickets and certificates and GitHub credentials.
-                let node_requests =
-                    crate::objects::node_requests(&state.nats, &state.subject_prefix)
-                        .await
-                        .map_err(|error| laravel::Error::msg(format!("node relay: {error:#}")))?;
-                ready.listen(
-                    "node relay",
-                    crate::objects::serve_node_requests(
-                        (*state).clone(),
-                        |api, node, request| {
-                            Box::pin(crate::github::credentials::answer(api, node, request))
-                        },
-                        node_requests,
-                    ),
-                );
-                let pulls = crate::realtime::replay::start(&state)
-                    .await
-                    .map_err(|error| {
-                        laravel::Error::msg(format!("NATS event replay: {error:#}"))
-                    })?;
-                ready.listen(
-                    "event replay",
-                    crate::realtime::replay::serve((*state).clone(), pulls),
-                );
-                let receipts = state
-                    .bus
-                    .setup()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
-                let router = (*state).clone();
-                // Without receipts no Operation can finish.
-                ready.listen("receipt consumer", async move {
-                    let fate = |order: String| async move {
-                        let Some(op) = order.split('.').next().and_then(|id| id.parse().ok())
-                        else {
-                            return orbit_hub_core::bus::ReceiptFate::Drop;
-                        };
-                        let operation = crate::db::get_operation(op).await;
-                        orbit_hub_core::bus::ReceiptFate::of(
-                            &order,
-                            operation.map(|op| op.map(|op| op.status)),
-                        )
-                    };
-                    router.bus.route_receipts(receipts, fate).await
-                });
-                // Without it no Schedule run is recorded.
-                let runs = crate::schedule_runs::subscribe(&state)
-                    .await
-                    .map_err(|err| {
-                        laravel::Error::msg(format!("Schedule run listener: {err:#}"))
-                    })?;
-                recovered.listen("Schedule run listener", crate::schedule_runs::serve(runs));
-                let notices = crate::power_notices::subscribe(&state)
-                    .await
-                    .map_err(|err| {
-                        laravel::Error::msg(format!("power notice listener: {err:#}"))
-                    })?;
-                recovered.listen(
-                    "power notice listener",
-                    crate::power_notices::serve((*state).clone(), notices),
-                );
-                // Made now; read once the extensions reconciled their interrupted Operations.
-                let observations = crate::conn_relay::start_observations(&state)
-                    .await
-                    .map_err(|error| {
-                        laravel::Error::msg(format!("Conn observations: {error:#}"))
-                    })?;
-                recovered.listen(
-                    "Conn observation consumer",
-                    crate::conn_relay::serve_observations(observations),
-                );
-                ready
-                    .start()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
-                // Opened last: without the callout no agent can connect.
-                let callout = crate::nats_auth::subscribe(&state.nats)
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
-                state
-                    .nats
-                    .flush()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
-                laravel::task::spawn(ready::supervise(
-                    "NATS auth callout",
-                    crate::nats_auth::serve((*state).clone(), callout),
-                ));
-                // Presence and node state first: the view is seeded from the KV buckets before a resumed job or a request
-                // reads it, so every node that is online counts as online from the start.
-                presence::start(&state)
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
+                laravel::task::spawn(ready::supervise("bulk lane", bulk));
+                // Who is online first: every node that is counts as online before a resumed job or a request asks.
+                follow_bus(&state).await;
                 crate::api::github::spawn_webhook_catchup((*state).clone());
                 laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
-                laravel::task::spawn(crate::hub_release::settle_receipts_at_start(
-                    (*state).clone(),
-                ));
                 operations::resume(&state).await?;
                 if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
                     tracing::warn!(%error, "could not check the Macs' settings at startup");
@@ -511,28 +387,61 @@ pub fn serve(
                 for extension in crate::extensions::registry().iter() {
                     crate::extensions::reconcile_runtime(extension.slug()).await;
                 }
+                // Only after recovery: until now a node that asks one of these is told to ask again.
+                crate::schedule_runs::answer_nodes(&state);
+                crate::power_notices::answer(&state);
+                crate::conn_relay::answer_chats(&state);
                 crate::extensions::schedule::start()?;
-                recovered
-                    .start()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
-                let progress = (*state).clone();
-                laravel::task::spawn(async move {
-                    // Phase reports only add detail; a lost listener loses no Operation.
-                    if let Err(err) = operations::progress::run(progress).await {
-                        tracing::error!(%err, "progress listener ended");
-                    }
-                });
+                laravel::task::spawn(orbit_hub_core::egress::announce((*state).clone()));
                 // Record events only inform clients; a lost publisher loses no state.
                 laravel::task::spawn(crate::realtime::run((*state).clone()));
-                tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
+                tracing::info!("orbit-hub started");
                 Ok(())
             };
             crate::hub_release::candidate::start(provisional, Box::pin(start)).await
         });
     with_mcp(builder)
+}
+
+/// How long the start waits for the bus. The Hub serves without it too, and the nodes ask the Hub where the bus is.
+const BUS_START: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the start then waits for the nodes that are online to say what state they are in.
+const STATES_START: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Connects to the message bus, and leaves it when the Hub stops.
+async fn follow_bus(state: &AppState) {
+    use laravel_core::context::Internals as _;
+
+    let (ready, online) = tokio::sync::oneshot::channel();
+    let shutdown = laravel::context::Context::expect("the Hub starts").shutdown();
+    laravel::task::spawn({
+        let state = state.clone();
+        async move {
+            tokio::select! {
+                () = orbit_hub_core::bus_link::follow(state.clone(), ready) => {}
+                () = shutdown => state.bus.close().await,
+            }
+        }
+    });
+    if tokio::time::timeout(BUS_START, online).await.is_err() {
+        tracing::warn!("the message bus does not answer yet; the Hub starts without it");
+        return;
+    }
+    let told = async {
+        while !state
+            .presence
+            .online()
+            .iter()
+            .all(|node| state.node_states.reported(node).is_some())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    if tokio::time::timeout(STATES_START, told).await.is_err() {
+        tracing::warn!("some nodes that are online did not report their state yet");
+    }
 }
 
 fn with_access_hooks(mut state: AppState) -> AppState {
@@ -575,7 +484,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
         converge_runtimes: Some(operations::converge::converge_runtimes),
-        dns_pin: Some(|state, node| Box::pin(operations::converge::dns_pin_params(state, node))),
+        server_pin: Some(|state, server, node| {
+            Box::pin(operations::converge::server_pin(state, server, node))
+        }),
         publish_mailpit: Some(|state, node| {
             Box::pin(async move {
                 crate::api::routes::mailpit::Desired::new(state, node)?
@@ -672,7 +583,8 @@ async fn route_deployment_webhook(signal: GitHubWebhookSignal) -> api::ApiResult
 }
 
 pub(crate) fn with_realtime_access_hook(mut state: AppState) -> AppState {
-    Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(crate::nats_auth::AccessRemoval));
+    Arc::make_mut(&mut state.access_hooks)
+        .insert(0, Arc::new(orbit_hub_core::bus_link::AccessRemoval));
     state
 }
 
@@ -782,7 +694,7 @@ pub(crate) async fn to_present_names() -> laravel::Result<()> {
     Ok(())
 }
 
-/// A test application with a private database, a fresh key and an offline NATS client.
+/// A test application with a private database, a fresh key and no message bus.
 #[cfg(test)]
 pub fn testing() -> Application {
     testing_with(|_| {})
@@ -932,10 +844,7 @@ pub(crate) fn testing_on_builder(
             async move {
                 api::tests::seed_serving().await?;
                 let mut state = with_access_hooks(AppState::offline().await);
-                state.bus = Arc::new(
-                    crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                        .with_agent(agent),
-                );
+                state.bus = Arc::new(crate::bus::Bus::new().with_agent(agent));
                 state.bootstrap = bootstrap;
                 // The presence bucket outlives a Hub: a Hub started again on the same file sees it.
                 state.presence = crate::presence::Presence::bucket_for(&path);
@@ -1023,31 +932,6 @@ mod tests {
         assert_eq!(
             store::source(ORBIT.repository_id).await.unwrap().unwrap(),
             before
-        );
-    }
-
-    #[test]
-    fn hub_log_channels_exclude_nats_wire_traces() {
-        let app = configure(
-            "127.0.0.1:8080",
-            Env::from_iter([
-                ("LOG_LEVEL", "trace"),
-                ("LOG_CHANNEL", "stderr"),
-                ("LOG_STDERR_LEVEL", "trace"),
-            ]),
-            ConnectionConfig::new("sqlite::memory:"),
-        )
-        .create();
-        let logging = &app.config().logging;
-        assert!(
-            logging
-                .level
-                .as_str()
-                .ends_with("async_nats::connection=off")
-        );
-        assert_eq!(
-            logging.channels[0].level.as_ref().unwrap().as_str(),
-            "trace,async_nats::connection=off"
         );
     }
 
@@ -1326,12 +1210,10 @@ mod tests {
             "DROP TRIGGER operations_insert_hub_rename".to_owned(),
             "DROP TABLE hub_rename".to_owned(),
             "DROP TABLE hub_rename_history".to_owned(),
-            "DROP TABLE hub_nats_user".to_owned(),
             "DROP TABLE hub_signing_key".to_owned(),
-            "DROP TABLE bus_enrollments".to_owned(),
-            "DROP TABLE hub_broker_handoff".to_owned(),
-            "DROP TABLE hub_broker_settings".to_owned(),
-            "DROP INDEX node_roles_single_nats".to_owned(),
+            "DROP TABLE node_certificates".to_owned(),
+            "DROP INDEX node_roles_single_bus".to_owned(),
+            "ALTER TABLE nodes RENAME COLUMN node_key TO nats_key".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),
             "DROP TABLE instance_nested".to_owned(),
             "DROP TABLE project_nested_fleets".to_owned(),

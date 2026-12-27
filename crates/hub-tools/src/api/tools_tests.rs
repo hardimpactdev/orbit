@@ -1,4 +1,4 @@
-//! Tool family handler tests. NATS is not running, so a job that reaches the agent fails as for an offline node
+//! Tool family handler tests. There is no message bus, so a job that reaches the agent fails as for an offline node
 //! unless the test's app has a fake agent; the agent itself is proven end to end (see `docs/api/tool`).
 
 use std::collections::BTreeMap;
@@ -52,7 +52,6 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             dns: None,
             wireguard_peer: None,
             wireguard: None,
-            broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
@@ -432,10 +431,7 @@ fn testing_without_origin_with_agent() -> Application {
         })
     });
     crate::app::testing_builder(move |state| {
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(agent.clone()),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent.clone()));
     })
     .create()
 }
@@ -547,10 +543,7 @@ fn testing_with_darwin_verifier_and_agent() -> Application {
         })
     });
     crate::app::testing_builder(move |state| {
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(agent.clone()),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent.clone()));
         state.hooks.verify_darwin_agent_pin = Some(|_, version, release| {
             let version = version.to_owned();
             let release = release.clone();
@@ -912,10 +905,7 @@ fn with_release_agent() -> Application {
         })
     });
     crate::app::testing_builder(move |state| {
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(agent.clone()),
-        );
+        state.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent.clone()));
     })
     .create()
 }
@@ -950,7 +940,7 @@ async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
 
 async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat {
     node(name).await;
-    db::set_nats_key(name, &format!("key-{name}"))
+    db::set_node_key(name, &format!("key-{name}"))
         .await
         .unwrap();
     report(state, name, &[]);
@@ -1404,9 +1394,7 @@ fn with_tool_agent() -> Application {
                 _ => json!({"status": "removed"}),
             })
         });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        state.bus = std::sync::Arc::new(Bus::new().with_agent(agent));
     })
     .create()
 }
@@ -2990,7 +2978,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"]["code"], "tool.package_invalid");
 
-        // Built-in `commander` enrolls declaratively without NATS and wakes delivery with force = true.
+        // Built-in `commander` enrolls declaratively without the node and wakes delivery with force = true.
         let (status, answer) = post(
             &state,
             "/api/v1/tools",
@@ -3139,7 +3127,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(answer["error"]["code"], "tool.state_invalid");
         assert!(tdb::get(ext_id).await.unwrap().is_some());
 
-        // Once settled back to installed, DELETE /tools/{id} un-enrolls declaratively without calling NATS TOOL_REMOVE.
+        // Once settled back to installed, DELETE /tools/{id} un-enrolls declaratively without sending TOOL_REMOVE.
         tdb::mark_orbit_app_installed(ext_id, c2, None, false, now)
             .await
             .unwrap();

@@ -7,6 +7,7 @@ use laravel::{
     crypt::Encrypted,
     db::{Connection, Row},
 };
+use orbit_bus_proto::fleet::Notice;
 use orbit_extension::{
     CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
@@ -542,9 +543,13 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.github_contents_access(project)
     }
 
-    fn nats(&self) -> HostResult<async_nats::Client> {
-        outside_transaction()?;
-        Ok(self.state.nats.clone())
+    fn notify<'a>(&'a self, node: Option<&'a str>, notice: Notice) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match node {
+                Some(node) => self.state.bus.notify(node, notice).await,
+                None => self.state.bus.notify_all(&self.state, notice).await,
+            }
+        })
     }
 
     fn github_review_evidence(

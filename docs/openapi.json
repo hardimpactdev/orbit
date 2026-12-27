@@ -460,7 +460,7 @@
         "tags": [
           "Hub"
         ],
-        "description": "Starts a hub.release Operation to the previous kept release. The default retains the live database. Request restore_database to restore the previous release's backup, using the same APP_KEY and NATS seed.",
+        "description": "Starts a hub.release Operation to the previous kept release. The default retains the live database. Request restore_database to restore the previous release's backup, using the same APP_KEY and Hub seed.",
         "responses": {
           "202": {
             "description": "The queued release record with the hub.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
@@ -641,7 +641,7 @@
         "tags": [
           "Hub"
         ],
-        "description": "Returns the Hub version, uptime, NATS connection state, database health, and node counts.",
+        "description": "Returns the Hub version, uptime, the connection to the message bus, database health, and node counts.",
         "responses": {
           "200": {
             "description": "Hub status.",
@@ -1285,7 +1285,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH (installing the node's NATS seed over SSH stdin), waits for its first heartbeat, runs `node.setup` to install base packages and the Fleet Root CA in the Linux system trust store when available, and applies each requested role. Returns only the Operation. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
+        "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH (installing the seed of the node's key over SSH stdin), waits for its first heartbeat, runs `node.setup` to install base packages and the Fleet Root CA in the Linux system trust store when available, and applies each requested role. Returns only the Operation. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -1438,7 +1438,7 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`hub`, `vpn`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
+                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`hub`, `vpn`, `websocket`, `bus`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `bus` are protected from generic mutation after enrollment and must be assigned here.",
                     "example": [
                       "app-dev"
                     ]
@@ -1477,7 +1477,7 @@
             }
           },
           "202": {
-            "description": "Accepted. Returns only the running `node.add` Operation (the NATS nkey seed is delivered over SSH, never returned here).",
+            "description": "Accepted. Returns only the running `node.add` Operation (the seed of its key is delivered over SSH, never returned here).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1529,7 +1529,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`hub`, `vpn`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`hub`, `vpn`, `websocket`, `bus`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1597,7 +1597,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, removes each role except `hub` and `vpn` on the online node, `failed` ones included, in canonical role order via `role.remove` (`purge: false`), deleting each from the record as soon as its removal succeeds, then sends `node.remove`; if a removal fails, the node record stays, roles not yet removed are marked `failed`, and the claim is released; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Hub deletes the node record. When `offline` is `true`, only Hub records are deleted and host software stays intact.",
+        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, removes each role except `hub` and `vpn` on the online node, `failed` ones included, in canonical role order via `role.remove` (`purge: false`), deleting each from the record as soon as its removal succeeds, then sends `node.remove`; if a removal fails, the node record stays, roles not yet removed are marked `failed`, and the claim is released; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Hub deletes the node record. When `offline` is `true`, only Hub records are deleted and host software stays intact.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1844,7 +1844,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.agent_remove` Operation for the Hub's serving host while its agent is online. Contacts Orbit Agent with `node.remove` (`remove_firewall: true`) so a short-lived removal unit stops `orbit-agent.service`, disables and removes its unit, deletes the `inet <prefix>_firewall` nftables table (leaving external firewalls such as `ufw` untouched), and removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent`. Then returns the serving host's record to agentless (`agent: false`, clears NATS key, seal key, version, and Tool rows) while keeping its WireGuard address, WireGuard public key, roles, and access grants intact.",
+        "description": "Starts a `node.agent_remove` Operation for the Hub's serving host while its agent is online. Contacts Orbit Agent with `node.remove` (`remove_firewall: true`) so a short-lived removal unit stops `orbit-agent.service`, disables and removes its unit, deletes the `inet <prefix>_firewall` nftables table (leaving external firewalls such as `ufw` untouched), and removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent`. Then returns the serving host's record to agentless (`agent: false`, clears its key, seal key, version, and Tool rows) while keeping its WireGuard address, WireGuard public key, roles, and access grants intact.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2250,7 +2250,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Issues an active, managed Linux node that has checked in with a recorded NATS key verifier a new NATS nkey and forgets its seal key. Holds the per-node Operation lock (`409 operation.target_busy`) and refuses ineligible nodes (`409 node.agent_rekey_ineligible`). The previous nkey is refused at its next authorization, within 65 minutes. The node's next heartbeat records the seal key its agent holds.",
+        "description": "Issues an active, managed Linux node that has checked in with a recorded key a new key and forgets its seal key. Holds the per-node Operation lock (`409 operation.target_busy`) and refuses ineligible nodes (`409 node.agent_rekey_ineligible`). The previous key stops working at once: its connection ends, and so do the certificates it got. The node's next heartbeat records the seal key its agent holds.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2258,7 +2258,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The node record and its new NATS credentials, shown only here.",
+            "description": "The node record and the seed of its new key, shown only here.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2367,7 +2367,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`hub`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`hub`, `vpn`, `websocket`, `bus`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2488,7 +2488,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`hub`, `vpn`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `bus` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`hub`, `vpn`, `websocket`, `bus`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2572,7 +2572,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` or `bus` (`details.role`: `Role [<role>] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13375,7 +13375,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`hub`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`hub`, `vpn`, `websocket`, `bus`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14429,7 +14429,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Lists a database's tables, or with `include=columns` each table with its column definitions. The read is a call to the server node's agent over NATS request/reply with a 150-second reply budget and no Operation.",
+        "description": "Lists a database's tables, or with `include=columns` each table with its column definitions. The read is a call to the server node's agent over the message bus with a 150-second reply budget and no Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -14575,7 +14575,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Runs one SQL statement as the database's owner login. A read (without `write`) is a call to the server node's agent over NATS request/reply with a 150-second reply budget and no Operation. With `write` enabled it starts a `database.write` Operation. The Hub checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
+        "description": "Runs one SQL statement as the database's owner login. A read (without `write`) is a call to the server node's agent over the message bus with a 150-second reply budget and no Operation. With `write` enabled it starts a `database.write` Operation. The Hub checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -16603,7 +16603,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `websocket`, `ingress`, `app-dev`, `app-prod`, `database`, `nats`, `vpn` or `dns` to `{node}`. `hub` stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `app-prod` moves the web release of every production Instance the source serves, one at a time in id order, each like a production `instance:transfer`: a single-node Instance moves with its Processes and Schedules, and a split Instance whose worker runs on a third node moves only its web release and keeps its `worker_node`. Before anything changes, it reads every production Instance placed on the source as web node or as worker node and refuses the whole relocation when one would end with its web and worker on one node, web on the source and worker on the destination or web on the destination and worker on the source (`role.relocate_consolidation`), when the source runs the worker of a split Instance whose web runs elsewhere (`role.relocate_worker_host`), or when an Instance cannot move (such as `instance.production_exists`, `instance.lifecycle_conflict` or `instance.lifecycle_busy`). It never clears a `worker_node` to let the source retire. The destination takes `app-prod` before any Instance moves. A failed move ends the Operation as `role.relocate_incomplete`, with `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`, and a new request for the same source and destination continues it. While an `app-prod` relocation runs, a production clone, a `worker_node` change or an incoming production `instance:transfer` onto either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`. `vpn` moves the WireGuard hub with never more than one `active` `vpn` holder. `vpn` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the VPN has imported peers that are no Orbit node (`409 vpn.imported_peers_present`), a Node without a managed Linux Orbit Agent, such as an operator Mac or Conn device, has a WireGuard key and address and so is a hub peer (`409 vpn.unmanaged_peers_present`), has no converged settings (`vpn.hub_missing`), does not name the source as its one active hub (`vpn.hub_ambiguous`), a node or managed peer is offline or lacks a WireGuard key or address (`node.offline`, `vpn.peer_unavailable`), a participant runs another Orbit Agent version than the destination (`vpn.agent_incompatible`), or another VPN change runs (`operation.target_busy`). The destination needs a WireGuard address in the VPN subnet (`422 validation.failed`) and becomes the hub at that address. A request that waits `queued` behind another Operation runs these checks again when it starts, before it stages anything. If the VPN changed meanwhile, the Operation fails with the same codes or `vpn.plan_stale` and nothing changes. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline, keeping their NATS broker. A participant that cannot stage fails the Operation before anything changes. Orbit fences the old hub's listener, switches every participant, checks that a new order reaches each one, and checks that the new hub reports a fresh handshake with traffic from every peer (`vpn.handshake_missing`). One transaction then moves the hub settings, marks the source `removing` and makes the destination `active`. A failure before that rolls every staged switch back and never removes a role. After it, the destination records the role, every participant confirms its switch, and the old hub is retired. The source keeps its address, its `dns` role and resolver. `gateway.orbit`, the serving host and the NATS broker stay as they are. A failure after the transaction (`vpn.switch_unconfirmed`) leaves the destination as the hub, and a new request for the same nodes continues the retirement. `nats` moves the fleet's singleton NATS broker with its populated JetStream store to `{node}` over WireGuard. The source is a managed Linux node or the local agentless serving Hub, whose side Orbit runs in the Hub itself; any other agentless source is refused with `422 role.relocate_agentless_remote`. While the old broker still serves, the destination installs the broker stopped, both sides stage the transfer, and every Linux agent stages its switch to the new broker. A failure up to here undoes the staged switches and leaves the broker on the source. The cutover then moves the role to `{node}` and records the move as pending, while the Hub keeps the old broker as its stored broker. Orbit fences the source broker (masked and stopped, never started again), and the destination pulls and imports the stopped store and starts. Once the destination accepts connections, Orbit stores it as the broker and the Hub restarts through its service unit, reconnects to the new broker and resumes the Operation. A Hub that restarts before then connects to the old broker while it still accepts connections, and to the destination once the old broker is fenced. It then confirms every agent's switch, drops the legacy `nats-agent` and `nats-ws` ports from managed `hub` nodes' firewalls, and retires the fenced source. A failure after the cutover fails the Operation without going back. A new request naming the source with `from` continues it from where it stopped. `dns` moves the fleet's private DNS, `orbit-dns.service` and the zone it serves, with never more than one `active` `dns` holder, and leaves the VPN hub, `gateway.orbit`, the NATS broker and Reverb where they are. `dns` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the source is not the one active `dns` node (`dns.owner_missing` or `dns.owner_ambiguous`), the VPN is not converged (`vpn.hub_missing`), the source or destination is offline (`node.offline`), either Orbit Agent does not carry out `dns.converge` (`dns.agent_unsupported`), the Hub holds no verified `orbit-dns` build for the destination (`dns.pin_missing`), a managed peer is offline (`dns.peer_unavailable`), another `vpn` or `dns` relocation, `vpn.converge` or DNS publication runs (`operation.target_busy`), or a node's `dns_server_override` names the source's WireGuard address or its `lan_ip` (`dns.override_pinned`): clear the override first. The destination needs a WireGuard address in the VPN subnet that differs from the source's addresses (`422 validation.failed`). While the source keeps answering, the destination takes `role.add dns` with its `orbit-dns` pin, saves the whole canonical zone at its own WireGuard address and `lan_ip` (`dns.converge`, whose digest must be the zone's, requester-specific Cluster answers included), hands port 53 to `orbit-dns.service` (the Orbit Agent answers `handed_over`, or `serving` when the service already owned it), and proves the service answers the zone over UDP and TCP on every address. A failure before the cutover (such as `dns.handover_incomplete`) removes the role from the destination and leaves the source authoritative. One transaction then marks the source `removing` and makes the destination `active`; it fails, and the destination rolls back, when a node pinned the source's listener meanwhile. After it, every managed peer takes its full peer input again, with the destination's WireGuard address as its default resolver and any valid explicit override kept, and only then does the source retire `orbit-dns.service` and withdraw its saved zone, its `vpn` role, tunnel and other firewall rules untouched. A failure after the transaction (`dns.resolver_unconverged`, or a failed source removal) leaves the destination as the `dns` node and the source `removing` or `failed`, never `active` again; a new request for the same nodes continues the retirement.",
+        "description": "Moves `websocket`, `ingress`, `app-dev`, `app-prod`, `database`, `bus`, `vpn` or `dns` to `{node}`. `hub` stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `app-prod` moves the web release of every production Instance the source serves, one at a time in id order, each like a production `instance:transfer`: a single-node Instance moves with its Processes and Schedules, and a split Instance whose worker runs on a third node moves only its web release and keeps its `worker_node`. Before anything changes, it reads every production Instance placed on the source as web node or as worker node and refuses the whole relocation when one would end with its web and worker on one node, web on the source and worker on the destination or web on the destination and worker on the source (`role.relocate_consolidation`), when the source runs the worker of a split Instance whose web runs elsewhere (`role.relocate_worker_host`), or when an Instance cannot move (such as `instance.production_exists`, `instance.lifecycle_conflict` or `instance.lifecycle_busy`). It never clears a `worker_node` to let the source retire. The destination takes `app-prod` before any Instance moves. A failed move ends the Operation as `role.relocate_incomplete`, with `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`, and a new request for the same source and destination continues it. While an `app-prod` relocation runs, a production clone, a `worker_node` change or an incoming production `instance:transfer` onto either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`. `vpn` moves the WireGuard hub with never more than one `active` `vpn` holder. `vpn` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the VPN has imported peers that are no Orbit node (`409 vpn.imported_peers_present`), a Node without a managed Linux Orbit Agent, such as an operator Mac or Conn device, has a WireGuard key and address and so is a hub peer (`409 vpn.unmanaged_peers_present`), has no converged settings (`vpn.hub_missing`), does not name the source as its one active hub (`vpn.hub_ambiguous`), a node or managed peer is offline or lacks a WireGuard key or address (`node.offline`, `vpn.peer_unavailable`), a participant runs another Orbit Agent version than the destination (`vpn.agent_incompatible`), or another VPN change runs (`operation.target_busy`). The destination needs a WireGuard address in the VPN subnet (`422 validation.failed`) and becomes the hub at that address. A request that waits `queued` behind another Operation runs these checks again when it starts, before it stages anything. If the VPN changed meanwhile, the Operation fails with the same codes or `vpn.plan_stale` and nothing changes. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline. A participant that cannot stage fails the Operation before anything changes. Orbit fences the old hub's listener, switches every participant, checks that a new order reaches each one, and checks that the new hub reports a fresh handshake with traffic from every peer (`vpn.handshake_missing`). One transaction then moves the hub settings, marks the source `removing` and makes the destination `active`. A failure before that rolls every staged switch back and never removes a role. After it, the destination records the role, every participant confirms its switch, and the old hub is retired. The source keeps its address, its `dns` role and resolver. `gateway.orbit`, the serving host and the message bus stay as they are. A failure after the transaction (`vpn.switch_unconfirmed`) leaves the destination as the hub, and a new request for the same nodes continues the retirement. `bus` moves the fleet's one message bus. It holds nothing, so nothing is copied. The source is a managed Linux node or the local agentless serving Hub; any other agentless source is refused with `422 role.relocate_agentless_remote`. The destination starts a second bus, and the Hub dials it (`bus.target_unreachable`). A failure up to here stops it and leaves the source in charge. One transaction then marks the source `removing` and makes the destination `active`. The Hub leaves the source's bus for the destination's, the nodes and people's apps follow (`bus.not_followed` when the Hub or one of both nodes does not within two minutes), and the source stops its server. Running orders go on. A failure after the transaction leaves the destination in charge, and a new request for the same nodes continues. `dns` moves the fleet's private DNS, `orbit-dns.service` and the zone it serves, with never more than one `active` `dns` holder, and leaves the VPN hub, `gateway.orbit`, the message bus and Reverb where they are. `dns` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the source is not the one active `dns` node (`dns.owner_missing` or `dns.owner_ambiguous`), the VPN is not converged (`vpn.hub_missing`), the source or destination is offline (`node.offline`), either Orbit Agent does not carry out `dns.converge` (`dns.agent_unsupported`), the Hub holds no verified `orbit-dns` build for the destination (`dns.pin_missing`), a managed peer is offline (`dns.peer_unavailable`), another `vpn` or `dns` relocation, `vpn.converge` or DNS publication runs (`operation.target_busy`), or a node's `dns_server_override` names the source's WireGuard address or its `lan_ip` (`dns.override_pinned`): clear the override first. The destination needs a WireGuard address in the VPN subnet that differs from the source's addresses (`422 validation.failed`). While the source keeps answering, the destination takes `role.add dns` with its `orbit-dns` pin, saves the whole canonical zone at its own WireGuard address and `lan_ip` (`dns.converge`, whose digest must be the zone's, requester-specific Cluster answers included), hands port 53 to `orbit-dns.service` (the Orbit Agent answers `handed_over`, or `serving` when the service already owned it), and proves the service answers the zone over UDP and TCP on every address. A failure before the cutover (such as `dns.handover_incomplete`) removes the role from the destination and leaves the source authoritative. One transaction then marks the source `removing` and makes the destination `active`; it fails, and the destination rolls back, when a node pinned the source's listener meanwhile. After it, every managed peer takes its full peer input again, with the destination's WireGuard address as its default resolver and any valid explicit override kept, and only then does the source retire `orbit-dns.service` and withdraw its saved zone, its `vpn` role, tunnel and other firewall rules untouched. A failure after the transaction (`dns.resolver_unconverged`, or a failed source removal) leaves the destination as the `dns` node and the source `removing` or `failed`, never `active` again; a new request for the same nodes continues the retirement.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -16620,7 +16620,7 @@
                 "app-dev",
                 "app-prod",
                 "database",
-                "nats",
+                "bus",
                 "vpn",
                 "dns"
               ]
@@ -16647,7 +16647,7 @@
                   },
                   "from": {
                     "type": "string",
-                    "description": "The node the role leaves. Needed when several nodes hold the role, and to continue a `nats` relocation whose source no longer holds the role."
+                    "description": "The node the role leaves. Needed when several nodes hold the role."
                   }
                 }
               }
@@ -16672,7 +16672,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev`, `app-prod`, `database`, `nats`, `vpn` or `dns` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` or `app-prod` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `app-prod`: a split production Instance would run its web and worker on one node (`role.relocate_consolidation`), the source runs the worker of a split production Instance whose web runs elsewhere (`role.relocate_worker_host`), the destination already hosts a production Instance of a moving Instance's Project (`instance.production_exists`), an Instance has no live release or is not active (`instance.lifecycle_conflict`), an Instance runs an Operation or has a queued deploy (`instance.lifecycle_busy`), or a node is not an available app-prod node (`instance.host_unavailable`, `instance.node_inactive`, `deployment.peer_unreachable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`). For `vpn`: the VPN has imported peers (`vpn.imported_peers_present`), a keyed Node without a managed Linux Orbit Agent is a hub peer (`vpn.unmanaged_peers_present`), no converged settings (`vpn.hub_missing`), another active hub (`vpn.hub_ambiguous`), an offline node (`node.offline`), an unavailable peer (`vpn.peer_unavailable`), a participant on another Orbit Agent version (`vpn.agent_incompatible`), a stored hub address that differs from the hub node's address (`vpn.hub_address_mismatch` or `vpn.hub_address_invalid`), or no endpoint peers can reach (`vpn.endpoint_unreachable`). For `dns`: the source is not the one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`), no converged VPN (`vpn.hub_missing`, `vpn.hub_address_invalid`), an offline node (`node.offline`) or managed peer (`dns.peer_unavailable`), an Orbit Agent without `dns.converge` (`dns.agent_unsupported`), no verified `orbit-dns` build (`dns.pin_missing`), or a node whose `dns_server_override` pins the source's WireGuard address or `lan_ip` (`dns.override_pinned`).",
+            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev`, `app-prod`, `database`, `bus`, `vpn` or `dns` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` or `app-prod` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `app-prod`: a split production Instance would run its web and worker on one node (`role.relocate_consolidation`), the source runs the worker of a split production Instance whose web runs elsewhere (`role.relocate_worker_host`), the destination already hosts a production Instance of a moving Instance's Project (`instance.production_exists`), an Instance has no live release or is not active (`instance.lifecycle_conflict`), an Instance runs an Operation or has a queued deploy (`instance.lifecycle_busy`), or a node is not an available app-prod node (`instance.host_unavailable`, `instance.node_inactive`, `deployment.peer_unreachable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`). For `vpn`: the VPN has imported peers (`vpn.imported_peers_present`), a keyed Node without a managed Linux Orbit Agent is a hub peer (`vpn.unmanaged_peers_present`), no converged settings (`vpn.hub_missing`), another active hub (`vpn.hub_ambiguous`), an offline node (`node.offline`), an unavailable peer (`vpn.peer_unavailable`), a participant on another Orbit Agent version (`vpn.agent_incompatible`), a stored hub address that differs from the hub node's address (`vpn.hub_address_mismatch` or `vpn.hub_address_invalid`), or no endpoint peers can reach (`vpn.endpoint_unreachable`). For `dns`: the source is not the one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`), no converged VPN (`vpn.hub_missing`, `vpn.hub_address_invalid`), an offline node (`node.offline`) or managed peer (`dns.peer_unavailable`), an Orbit Agent without `dns.converge` (`dns.agent_unsupported`), no verified `orbit-dns` build (`dns.pin_missing`), or a node whose `dns_server_override` pins the source's WireGuard address or `lan_ip` (`dns.override_pinned`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -16692,7 +16692,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including `hub` even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, an ineligible ingress Route or destination, a `database` destination without a private IPv4 address, a `vpn` destination without a WireGuard address in the VPN subnet or key, a `nats` source or destination without a WireGuard address, or a `dns` destination without a WireGuard address in the VPN subnet or with an address of the source), target role conflict (`node.role_conflict`), a `nats` source that runs no Orbit Agent and is not the serving Hub (`role.relocate_agentless_remote`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including `hub` even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, an ineligible ingress Route or destination, a `database` destination without a private IPv4 address, a `vpn` destination without a WireGuard address in the VPN subnet or key, a `bus` destination without a WireGuard address, or a `dns` destination without a WireGuard address in the VPN subnet or with an address of the source), target role conflict (`node.role_conflict`), a `bus` source that runs no Orbit Agent and is not the serving Hub (`role.relocate_agentless_remote`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -18179,7 +18179,7 @@
         },
         "responses": {
           "200": {
-            "description": "The setup is saved and its JetStream KV bucket exists."
+            "description": "The setup is saved."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -20109,7 +20109,7 @@
         "tags": [
           "Realtime"
         ],
-        "description": "Returns the NATS WSS URL under the Fleet Root CA, the fleet and caller's bound profile subjects, the grant endpoint, and the fleet event types. Each fleet event is `{type, id, at, data}`, with `data` as the record's fixed commit-time snapshot (or a short snapshot for `*.deleted`). The answer holds no secret.",
+        "description": "Returns where the fleet's message bus is, the certificate to trust it by, the subject of the notices, the endpoint for a ticket, and the event types. A notice is JSON `{type, id, task_id?}` and holds no record data: read the record over HTTP. `id` is null for an event only one Conn profile may know; read your own profile again then. The bus keeps nothing: read everything again after each connect, after a lost connection and when the Hub comes back. The answer holds no secret.",
         "responses": {
           "200": {
             "description": "Where to subscribe.",
@@ -20138,52 +20138,14 @@
     "/api/v1/realtime/auth": {
       "post": {
         "operationId": "realtime-auth",
-        "summary": "Mint a realtime WebSocket grant",
+        "summary": "Get a ticket for the message bus",
         "tags": [
           "Realtime"
         ],
-        "description": "Requires a WireGuard caller with Hub access. Mint a 15-minute grant before each WSS connection or reconnection. Send it as the NATS CONNECT token. A bodyless request grants read access to fleet events. Conn can request its bound profile to also receive that profile's events. With `replay`, the Hub also creates an ordered JetStream pull consumer over the fleet events and that profile's events, starting after `replay.after` (default: the last retained event), and binds it to the grant. NATS checks the peer, profile binding and replay consumer at connect time.",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "profile": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "minimum": 1,
-                    "description": "The caller's bound Conn profile ID. Omit for fleet events only."
-                  },
-                  "replay": {
-                    "type": [
-                      "object",
-                      "null"
-                    ],
-                    "additionalProperties": false,
-                    "description": "Request a replay consumer for this grant. Requires `profile`.",
-                    "properties": {
-                      "after": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ],
-                        "minimum": 0,
-                        "description": "The last ORBIT_EVENTS stream sequence the client applied. Omit to start after the last retained event."
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
+        "description": "Requires a WireGuard caller with Hub access. Signs a ticket that lets the caller's app connect to the message bus over QUIC and hear the notices. It lasts 15 minutes; renew it on the live connection. The bus admits it only while the caller's node holds a grant to the Hub, and cuts the app off when that ends.",
         "responses": {
           "200": {
-            "description": "A realtime WebSocket grant.",
+            "description": "A ticket.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -20203,46 +20165,17 @@
                     "data": {
                       "type": "object",
                       "required": [
-                        "token",
+                        "ticket",
                         "expires_at"
                       ],
                       "properties": {
-                        "token": {
-                          "type": "string"
+                        "ticket": {
+                          "type": "string",
+                          "description": "The signed ticket, unpadded base64url."
                         },
                         "expires_at": {
                           "type": "integer",
-                          "description": "Grant expiry in Unix seconds."
-                        },
-                        "replay": {
-                          "type": "object",
-                          "description": "Present only when the request asked for `replay`.",
-                          "additionalProperties": false,
-                          "required": [
-                            "stream",
-                            "subject",
-                            "inbox_prefix",
-                            "after"
-                          ],
-                          "properties": {
-                            "stream": {
-                              "type": "string",
-                              "description": "The JetStream stream the consumer reads."
-                            },
-                            "subject": {
-                              "type": "string",
-                              "description": "Publish `{\"batch\": 1..64}` here with a reply inbox to pull events."
-                            },
-                            "inbox_prefix": {
-                              "type": "string",
-                              "description": "The inbox prefix the client must use; pulls answered elsewhere are dropped."
-                            },
-                            "after": {
-                              "type": "integer",
-                              "minimum": 0,
-                              "description": "The resolved cursor. Delivery starts at `after + 1`."
-                            }
-                          }
+                          "description": "Ticket expiry in Unix seconds."
                         }
                       }
                     }
@@ -20252,17 +20185,7 @@
             }
           },
           "403": {
-            "description": "The caller has no Hub access, the browser origin is forbidden, or the requested profile is unavailable or not bound to the caller (`realtime.profile_forbidden`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The replay cursor is outside the retained stream (`realtime.cursor_unavailable`). Refresh current state and request a grant without `after`.",
+            "description": "The caller has no Hub access (`node_access.required`), is no known peer (`peer.identity_unknown`), or the browser origin is forbidden.",
             "content": {
               "application/json": {
                 "schema": {
@@ -20273,16 +20196,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The realtime events stream is unavailable (`realtime.replay_unavailable`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -28286,10 +28199,10 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Returns the registered node identity and NATS connection parameters for the calling WireGuard peer.",
+        "description": "Returns the registered node identity and where its agent finds the Hub for the calling WireGuard peer.",
         "responses": {
           "200": {
-            "description": "The calling peer's node identity and NATS connection details.",
+            "description": "The calling peer's node identity and the Hub address.",
             "content": {
               "application/json": {
                 "schema": {
@@ -28306,7 +28219,7 @@
                         "platform",
                         "agent",
                         "online",
-                        "nats_url",
+                        "hub_url",
                         "subject_prefix",
                         "hub_public_key"
                       ],
@@ -28326,8 +28239,9 @@
                         "online": {
                           "type": "boolean"
                         },
-                        "nats_url": {
-                          "type": "string"
+                        "hub_url": {
+                          "type": "string",
+                          "description": "The Hub's private HTTP address (`ORBIT_HUB_URL`), where the agent gets its certificate and the address of the message bus."
                         },
                         "subject_prefix": {
                           "type": "string"
@@ -28356,7 +28270,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Enables Orbit Agent (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ios` or `ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Hub authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
+        "description": "Enables Orbit Agent (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues the node a new key, whose seed it returns once. The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ios` or `ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Hub authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
         "requestBody": {
           "required": false,
           "content": {
@@ -28368,7 +28282,7 @@
                   "reenroll": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Issue a new NATS key for a node whose agent has already connected. Requires Hub authority. The previous key then stops working."
+                    "description": "Issue a new key for a node whose agent has already connected. Requires Hub authority. The previous key then stops working."
                   }
                 }
               }
@@ -28377,7 +28291,7 @@
         },
         "responses": {
           "200": {
-            "description": "The enrolled node identity and its new NATS credentials, shown only here.",
+            "description": "The enrolled node identity and the seed of its new key, shown only here.",
             "content": {
               "application/json": {
                 "schema": {
@@ -28394,7 +28308,7 @@
                         "ip",
                         "platform",
                         "agent",
-                        "nats_url",
+                        "hub_url",
                         "subject_prefix",
                         "hub_public_key"
                       ],
@@ -28411,8 +28325,9 @@
                         "agent": {
                           "type": "boolean"
                         },
-                        "nats_url": {
-                          "type": "string"
+                        "hub_url": {
+                          "type": "string",
+                          "description": "The Hub's private HTTP address (`ORBIT_HUB_URL`), where the agent gets its certificate and the address of the message bus."
                         },
                         "subject_prefix": {
                           "type": "string"
@@ -28446,6 +28361,124 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/bus-certificate": {
+      "post": {
+        "operationId": "node-bus-certificate",
+        "summary": "Certify the calling node's key for the message bus",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "For `orbit-agent` only. The node signs the request with its own key and gets a certificate for the message bus that lasts 24 hours, the Fleet Root CA certificate, and where the bus is. The agent asks when it starts, well before the certificate ends, and when it loses the bus, which may have moved. The certificate counts only while the node keeps that key and its name.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "node",
+                  "public_key",
+                  "issued_at",
+                  "signature"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "The calling node's name."
+                  },
+                  "public_key": {
+                    "type": "string",
+                    "description": "The key to certify, SPKI PEM. The agent makes a new one for each request."
+                  },
+                  "issued_at": {
+                    "type": "integer",
+                    "description": "When the node signed this, Unix seconds. The Hub takes a request only around that time."
+                  },
+                  "signature": {
+                    "type": "string",
+                    "description": "The Ed25519 signature with the node's own key, hex."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The certificate and where the bus is.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "certificate",
+                        "root",
+                        "endpoints"
+                      ],
+                      "properties": {
+                        "certificate": {
+                          "type": "string",
+                          "description": "The node's certificate, PEM."
+                        },
+                        "root": {
+                          "type": "string",
+                          "description": "The Fleet Root CA certificate, PEM."
+                        },
+                        "endpoints": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Where the message bus is, such as `quic://10.6.0.1:4470`."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is no known peer (`peer.identity_unknown`), or the request is not one the node at this address signed just now (`node.certificate_refused`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Hub cannot certify the node now, such as when nobody runs the bus (`bus.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -31006,7 +31039,7 @@
           "vpn",
           "dns",
           "ingress",
-          "nats"
+          "bus"
         ],
         "description": "Role assigned to a node."
       },
@@ -31641,7 +31674,7 @@
           "version",
           "started_at",
           "uptime_secs",
-          "nats_connected",
+          "bus_connected",
           "database_ok",
           "nodes"
         ],
@@ -31660,9 +31693,9 @@
             "type": "integer",
             "description": "Seconds since the Hub started."
           },
-          "nats_connected": {
+          "bus_connected": {
             "type": "boolean",
-            "description": "True when connected to NATS."
+            "description": "True when connected to the message bus."
           },
           "database_ok": {
             "type": "boolean",
@@ -32097,8 +32130,6 @@
           "no_peers",
           "no_handshake",
           "handshake_expired",
-          "disconnected",
-          "pending",
           "no_resolver",
           "resolution_failed",
           "route_unobserved",
@@ -32190,85 +32221,6 @@
         ],
         "description": "The active transport path chosen for a Cluster LAN WireGuard peer."
       },
-      "BrokerHealth": {
-        "type": "object",
-        "required": [
-          "status",
-          "reason",
-          "observed_at",
-          "state",
-          "target",
-          "configured_target",
-          "target_matches"
-        ],
-        "properties": {
-          "status": {
-            "$ref": "#/components/schemas/HealthStatus",
-            "description": "`ok` when connected, `failing` when disconnected or still connecting, else `unknown`. A target other than the configured one (as during a hub switch) shows in `target_matches` only."
-          },
-          "reason": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/HealthReason"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Why the connection is not `ok`; null when it is."
-          },
-          "observed_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time",
-            "description": "UTC time the agent sampled the connection (RFC 3339), or null without an observation."
-          },
-          "state": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/BrokerConnectionState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The live client connection state, or null when unknown."
-          },
-          "target": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The broker servers the agent uses as `scheme://host:port`, comma separated, or null when unknown."
-          },
-          "configured_target": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The broker servers the Hub tells agents to use, in the same form."
-          },
-          "target_matches": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Whether `target` names the same servers as `configured_target`; null when either is unknown."
-          }
-        },
-        "description": "The health of the agent's NATS broker connection as the Hub reads its latest report. An observation only: it never marks the Node out of sync and never triggers a repair. Neither target carries credentials."
-      },
-      "BrokerConnectionState": {
-        "type": "string",
-        "enum": [
-          "connected",
-          "disconnected",
-          "pending"
-        ],
-        "description": "The agent's own NATS client connection to its broker."
-      },
       "DnsResolutionHealth": {
         "type": "object",
         "required": [
@@ -32285,7 +32237,7 @@
             "description": "A fixed public name asked of the Node's host resolver."
           }
         },
-        "description": "The Node's private and public DNS resolution as the Hub reads them, each on its own: a private DNS outage, a public DNS outage and a broker outage (`broker`) read apart."
+        "description": "The Node's private and public DNS resolution as the Hub reads them, each on its own, so a private DNS outage and a public one read apart."
       },
       "DnsProbeHealth": {
         "type": "object",
@@ -32528,7 +32480,7 @@
           "version",
           "created_at",
           "health",
-          "nats_key",
+          "node_key",
           "seal_key",
           "agent",
           "platform",
@@ -32568,9 +32520,6 @@
           },
           "wireguard": {
             "$ref": "#/components/schemas/WireGuardHealth"
-          },
-          "broker": {
-            "$ref": "#/components/schemas/BrokerHealth"
           },
           "dns_resolution": {
             "$ref": "#/components/schemas/DnsResolutionHealth"
@@ -32633,7 +32582,7 @@
           },
           "online": {
             "type": "boolean",
-            "description": "True while the node agent holds a live main NATS connection (or is inside its 10-second disconnect grace window)."
+            "description": "True while the node agent holds a live connection to the message bus (or is inside its 10-second disconnect grace window)."
           },
           "possibly_outdated": {
             "type": "boolean",
@@ -32645,7 +32594,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp of the latest main NATS connection or state report this Hub saw for the node, or null when it saw none since it started."
+            "description": "UTC timestamp of the latest connection to the message bus or state report this Hub saw for the node, or null when it saw none since it started."
           },
           "version": {
             "type": [
@@ -32731,12 +32680,12 @@
               }
             }
           },
-          "nats_key": {
+          "node_key": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Public half of the NATS nkey the Hub issued the node. The Hub never stores the seed."
+            "description": "Public half of the key the Hub issued the node. The Hub never stores the seed."
           },
           "seal_key": {
             "type": [
@@ -33471,14 +33420,14 @@
             "enum": [
               "conn_host",
               "conn_instance",
-              "nats",
+              "bus",
               "remote_control"
             ],
-            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
+            "description": "The target: a host Conn Server, an Instance's Conn Server, the message bus's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
           },
           "serving_node": {
             "type": "string",
-            "description": "The node whose server holds the credentials. For `nats`, the grant's serving node, or the revoked node for an identity change or removal."
+            "description": "The node whose server holds the credentials. For `bus`, the grant's serving node, or the revoked node for an identity change or removal."
           },
           "instance_id": {
             "type": "integer",
@@ -36376,12 +36325,12 @@
       "NodeCredentials": {
         "type": "object",
         "required": [
-          "nats_seed"
+          "node_seed"
         ],
         "properties": {
-          "nats_seed": {
+          "node_seed": {
             "type": "string",
-            "description": "The node's NATS nkey seed (`SU...`). Shown only in this response; install it on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600)."
+            "description": "The seed of the node's key (`SU...`). Shown only in this response; install it on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600)."
           }
         }
       },
@@ -37796,7 +37745,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub` (`vpn`), `private-dns` (`dns`), `http`, `https`, or `database-server`."
+            "description": "What keeps the port open: `ssh`, `wireguard`, `bus`, `wireguard-hub` (`vpn`), `private-dns` (`dns`), `http`, `https`, or `database-server`."
           },
           "role": {
             "type": [
@@ -37953,58 +37902,40 @@
       "RealtimeInfo": {
         "type": "object",
         "required": [
-          "url",
+          "endpoints",
+          "root",
           "subject",
-          "subjects",
           "auth_endpoint",
           "events"
         ],
         "properties": {
-          "url": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`."
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where the message bus is, such as `quic://10.6.0.1:4470`. Empty when the Hub knows none. Read it again when the bus stays unreachable: it may have moved."
+          },
+          "root": {
+            "type": "string",
+            "description": "The Fleet Root CA certificate, PEM. The bus's certificate is under it."
           },
           "subject": {
             "type": "string",
-            "description": "Subject to subscribe to, `<prefix>.events.>`.",
-            "example": "orbit.events.>"
-          },
-          "subjects": {
-            "type": "object",
-            "required": [
-              "fleet",
-              "profile"
-            ],
-            "properties": {
-              "fleet": {
-                "type": "string",
-                "description": "Fleet events subject, available with any realtime grant.",
-                "example": "orbit.events.>"
-              },
-              "profile": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "The caller's Conn profile events subject, or null when the caller has no active profile binding. Subscribe with a grant for this profile.",
-                "example": "orbit.profiles.7.>"
-              }
-            }
+            "const": "conn.events",
+            "description": "Subject to subscribe to."
           },
           "auth_endpoint": {
             "type": "string",
             "const": "/api/v1/realtime/auth",
-            "description": "POST here for a new WSS grant."
+            "description": "POST here for a ticket."
           },
           "events": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Event types include `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`. The subject of each event is `<prefix>.events.<type>`."
+            "description": "The notice types, such as `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`."
           }
         }
       },

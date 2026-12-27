@@ -35,9 +35,7 @@ fn websocket_serving_app() -> Application {
                 Ok(json!({}))
             }
         });
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -82,9 +80,7 @@ fn cancellation_app() -> Application {
             _ => panic!("unexpected action {kind}"),
         });
         agent.hold_kind(action::INSTANCE_SETUP);
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
+        s.bus = std::sync::Arc::new(crate::bus::Bus::new().with_agent(agent));
     })
 }
 
@@ -129,7 +125,7 @@ async fn cancellation_returns_before_the_agent_settles_progress_and_releases_loc
         detail: None,
     };
     assert!(progress::record(node, &pending).await.unwrap());
-    crate::realtime::drain(&s, |_, _| std::future::ready(true)).await;
+    crate::realtime::drain(&s);
     let key = instance_key(instance);
     let id = op.id;
     let path = format!("/api/v1/operations/{id}/cancel");
@@ -164,11 +160,9 @@ async fn cancellation_returns_before_the_agent_settles_progress_and_releases_loc
         db::get_operation(id).await.unwrap().unwrap().status,
         Status::Running
     );
-    crate::realtime::drain(&s, |subject, _| {
-        assert_ne!(subject, "orbit.events.operation.updated");
-        std::future::ready(true)
-    })
-    .await;
+    for event in crate::realtime::drain(&s) {
+        assert_ne!(event["type"], "operation.updated");
+    }
 
     s.bus.release_held();
     let _claim = s

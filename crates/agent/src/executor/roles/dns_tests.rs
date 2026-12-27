@@ -9,10 +9,11 @@ use orbit_agent_vpn::dns::{
     verify_answers,
 };
 
+use super::super::server::socket_inodes;
 use super::*;
 
-fn pin() -> DnsBinaryPin {
-    DnsBinaryPin {
+fn pin() -> BinaryPin {
+    BinaryPin {
         commit: "a".repeat(40),
         sha256: "b".repeat(64),
         url: "https://gateway.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
@@ -60,7 +61,7 @@ struct FakeService {
 }
 
 impl Service for FakeService {
-    fn stage(&mut self, _: &DnsBinaryPin) -> Result<bool, String> {
+    fn stage(&mut self, _: &BinaryPin) -> Result<bool, String> {
         self.log.borrow_mut().push("stage");
         if self.fail_stage {
             return Err("checksum mismatch".into());
@@ -190,7 +191,7 @@ fn staging_failures_change_nothing() {
     assert_eq!(*log.borrow(), ["stage"]);
 
     // An invalid pin is refused before any download; the error never echoes the grant.
-    let bad = DnsBinaryPin {
+    let bad = BinaryPin {
         url: "http://gateway.orbit/secret".into(),
         ..pin()
     };
@@ -386,7 +387,7 @@ impl Loopback {
 }
 
 impl Service for Loopback {
-    fn stage(&mut self, _: &DnsBinaryPin) -> Result<bool, String> {
+    fn stage(&mut self, _: &BinaryPin) -> Result<bool, String> {
         let changed = !self.staged;
         self.staged = true;
         Ok(changed)
@@ -656,30 +657,6 @@ fn retirement_with_the_stand_in_frees_the_port_and_deletes_the_zone() {
 }
 
 #[test]
-fn port_ownership_reads_the_processes_sockets_in_proc_net() {
-    let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
-    let tcp = [format!(
-        "{header}\n   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111 1\n   1: 0100007F:0035 0200007F:C001 06 00000000:00000000 00:00000000 00000000     0        0 112 1\n"
-    )];
-    let udp = [format!(
-        "{header}\n 100: 0100007F:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 222 2\n"
-    )];
-    let both: BTreeSet<u64> = [111, 222].into();
-    assert!(owns_port(&both, &tcp, &udp, 53));
-    assert!(!owns_port(&both, &tcp, &udp, 5353));
-    // A TIME_WAIT connection is no listener, and a process without the UDP socket does not own the port.
-    assert!(!owns_port(&[112, 222].into(), &tcp, &udp, 53));
-    assert!(!owns_port(&[111].into(), &tcp, &udp, 53));
-    assert!(!owns_port(&both, &[String::new()], &[String::new()], 53));
-
-    let fds = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink("socket:[111]", fds.path().join("3")).unwrap();
-    std::os::unix::fs::symlink("/dev/null", fds.path().join("4")).unwrap();
-    std::os::unix::fs::symlink("socket:[222]", fds.path().join("5")).unwrap();
-    assert_eq!(socket_inodes(fds.path()), both);
-}
-
-#[test]
 fn the_unit_runs_on_its_own_with_only_the_bind_capability() {
     let s = super::super::tests::settings("orbit");
     let unit = render_unit(&s);
@@ -693,7 +670,7 @@ fn the_unit_runs_on_its_own_with_only_the_bind_capability() {
     assert!(unit.contains("\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"));
     assert!(unit.contains("\nRestart=always\n"));
     assert!(unit.contains("\nWantedBy=multi-user.target\n"));
-    // No socket sharing, and nothing ties it to the agent, NATS or the Hub.
+    // No socket sharing, and nothing ties it to the agent, the message bus or the Hub.
     let directives: Vec<&str> = unit.lines().filter(|l| !l.starts_with('#')).collect();
     for line in &directives {
         assert!(!line.starts_with("ReusePort"), "{line}");
@@ -701,7 +678,7 @@ fn the_unit_runs_on_its_own_with_only_the_bind_capability() {
             assert!(!line.starts_with(tie), "{line}");
         }
         if line.starts_with("After=") || line.starts_with("Wants=") {
-            assert!(!line.contains("agent") && !line.contains("nats"), "{line}");
+            assert!(!line.contains("agent") && !line.contains("bus"), "{line}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! `orbit-hub hub-restore`: recreates the Hub's SQLite database on a new host from one encrypted
 //! Hub backup in private S3.
 //!
-//! It runs before `Config::from_env`, so it needs no database, no running Hub and no NATS, and
+//! It runs before `Config::from_env`, so it needs no database, no running Hub and no message bus, and
 //! never reaches Operation recovery. Every secret comes from the environment: the backup key
 //! ([`hub_backup::KEY_ENV`]) and the read-only recovery credentials ([`ENDPOINT_ENV`] and the
 //! variables beside it). None is accepted as an argument and none is printed.

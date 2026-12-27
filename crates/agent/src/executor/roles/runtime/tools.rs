@@ -4,8 +4,6 @@
 //! - `node/<version>/{bin/node,bin/npm,bin/npx,lib,...}`, the Node.js release without its top folder
 //! - `vp/<version>/{vp,vp-install-lock.yaml,...}`, the Vite+ release archive
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home
-//! - `nats-server/<version>/{nats-server,LICENSE,README.md}`, the pinned `nats-server` release without its top folder,
-//!   which development Instances' live NATS tests run (`ORBIT_TEST_NATS_SERVER`); no broker runs from it
 //! - `actionlint/<version>/{actionlint,LICENSE.txt,README.md,docs,man}`, the pinned `actionlint` release
 //!   ([`super::ACTIONLINT`]), which development Instances' task checks lint workflows with, as CI does
 //! - `mold/<version>/bin/{mold,ld.mold}` and `cargo-nextest/<version>/cargo-nextest` for Linux task checks
@@ -86,13 +84,6 @@ pub enum Tool {
         node_archive: Download,
         vp_version: String,
     },
-    /// The `nats-server` release `.tar.gz` ([`orbit_proto::nats::ServerBinary::pinned`]) unpacked at
-    /// `<root>/nats-server/<version>`, with an executable `nats-server` that reports `version`.
-    NatsServer {
-        root: String,
-        version: String,
-        archive: Download,
-    },
     /// The `actionlint` release `.tar.gz` ([`super::ACTIONLINT`]) unpacked at `<root>/actionlint/<version>`, with an
     /// executable `actionlint` that reports `version`.
     Actionlint {
@@ -127,7 +118,6 @@ impl Tool {
             Self::Node { version, .. } => format!("runtime node {version}"),
             Self::Vp { version, .. } => format!("runtime vp {version}"),
             Self::ViteHome { id, .. } => format!("runtime vite-plus home {id}"),
-            Self::NatsServer { version, .. } => format!("runtime nats-server {version}"),
             Self::Actionlint { version, .. } => format!("runtime actionlint {version}"),
             Self::Mold { version, .. } => format!("runtime mold {version}"),
             Self::CargoNextest { version, .. } => format!("runtime cargo-nextest {version}"),
@@ -143,7 +133,6 @@ impl Tool {
             Self::Composer { root, phar, .. } => (root, phar),
             Self::Node { root, archive, .. }
             | Self::Vp { root, archive, .. }
-            | Self::NatsServer { root, archive, .. }
             | Self::Actionlint { root, archive, .. }
             | Self::Mold { root, archive, .. }
             | Self::CargoNextest { root, archive, .. }
@@ -197,11 +186,6 @@ pub(super) fn install_with(tool: &Tool, inspect: &Inspect) -> Result<bool, Strin
             vp_version,
             inspect,
         ),
-        Tool::NatsServer {
-            root,
-            version,
-            archive,
-        } => nats_server(Path::new(root), version, archive),
         Tool::Actionlint {
             root,
             version,
@@ -358,29 +342,6 @@ fn vp(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     {
         return Err(format!("the vp {version} archive has no executable vp"));
-    }
-    publish(stage, LABEL, version)
-}
-
-/// Unpacks the `nats-server` release `archive` without its top folder and proves its `--version` is `version`.
-fn nats_server(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
-    const LABEL: &str = "nats-server";
-    let Some(dir) = version_dir(root, "nats-server", LABEL, version)? else {
-        return Ok(false);
-    };
-    let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
-    tarball::unpack_tree_under(
-        archive.obtain()?,
-        Compression::Gzip,
-        &crate::executor::roles::nats::release_folder(version),
-        stage.path(),
-        Symlinks::Reject,
-    )
-    .map_err(|e| format!("the nats-server {version} archive does not unpack: {e}"))?;
-    let stdout = staged_version(stage.path(), LABEL, version)?;
-    let got = stdout.trim_end();
-    if got != format!("nats-server: v{version}") {
-        return Err(format!("the nats-server {version} archive holds {got}"));
     }
     publish(stage, LABEL, version)
 }
