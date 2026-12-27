@@ -968,6 +968,7 @@ async fn task_review_boundary_agent_restart_retries_readiness_before_one_prompt(
                 supersedes: None,
             },
             prompt: format!("Independently review {MOVED}"),
+            agent_home_files: Vec::new(),
         };
         agent.fail_next_calls_with_no_responders(1);
         let accepted = crate::conn_relay::turn(&s, &call).await.unwrap();
@@ -1014,6 +1015,7 @@ async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
                 request_id: uuid::Uuid::now_v7(),
                 target,
                 prompt: REQUEST.into(),
+                agent_home_files: Vec::new(),
             };
             crate::conn_relay::turn(&s, &call).await.map(|_| ()).map_err(|e| e.message)
         };

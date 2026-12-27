@@ -145,6 +145,28 @@ impl SystemHost {
         }
         Ok((dir, file))
     }
+
+    fn copy_staged(
+        &self,
+        name: &str,
+        guest_path: &str,
+        contents: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<CmdOutput, String> {
+        let (_dir, staged) = self
+            .stage(contents)
+            .map_err(|e| format!("cannot stage the file to copy: {e}"))?;
+        let host_path = staged
+            .to_str()
+            .ok_or("the staged file path is not UTF-8")?
+            .to_owned();
+        let command = VmpalCommand::Copy {
+            from: host_path,
+            to: format!("{name}:{guest_path}"),
+            timeout: COPY_IN_TIMEOUT,
+        };
+        self.run_argv(&argv(self.run_as, &command), self.limit(&command), deadline)
+    }
 }
 
 /// The `Orbit Agent.app` whose main executable is `exe`, a resolved path.
@@ -210,18 +232,17 @@ impl Host for SystemHost {
     }
 
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String> {
-        let (_dir, staged) = self
-            .stage(contents)
-            .map_err(|e| format!("cannot stage the file to copy: {e}"))?;
-        let host_path = staged
-            .to_str()
-            .ok_or("the staged file path is not UTF-8")?
-            .to_owned();
-        self.run(&VmpalCommand::Copy {
-            from: host_path,
-            to: format!("{name}:{guest_path}"),
-            timeout: COPY_IN_TIMEOUT,
-        })
+        self.copy_staged(name, guest_path, contents, None)
+    }
+
+    fn copy_in_until(
+        &self,
+        name: &str,
+        guest_path: &str,
+        contents: &[u8],
+        deadline: Instant,
+    ) -> Result<CmdOutput, String> {
+        self.copy_staged(name, guest_path, contents, Some(deadline))
     }
 
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {

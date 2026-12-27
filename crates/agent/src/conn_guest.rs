@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use orbit_proto::conn::ReceiptFile;
 use orbit_proto::conn_server::InstanceConnServer;
+use orbit_proto::instance::AgentHomeFile;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -1306,6 +1307,17 @@ pub trait Guest: Send + Sync + 'static {
     /// # Errors
     /// The guest could not run it or it failed.
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String>;
+    /// Makes `files` current under the guest account's home by `deadline`, writing only what differs.
+    ///
+    /// # Errors
+    /// A path outside `~/.orbit`, a link in the place of a file or folder, or a guest command or copy that failed. The
+    /// text never holds a file's content or the guest's output.
+    fn sync_home_files(
+        &self,
+        instance: u64,
+        files: &[AgentHomeFile],
+        deadline: Instant,
+    ) -> Result<(), String>;
     /// Reads the receipt named `handoff` in the guest checkout's receipts folder.
     fn receipt(&self, instance: u64, handoff: &str) -> ReceiptFile;
 }
@@ -1329,6 +1341,18 @@ impl<G: Guest> Instances for GuestInstances<G> {
         })
         .await
         .map_err(|_| "conn.session_failed: the session worker stopped")?
+    }
+
+    async fn sync_home_files(
+        &self,
+        id: u64,
+        files: Vec<AgentHomeFile>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let guest = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || guest.sync_home_files(id, &files, deadline))
+            .await
+            .map_err(|_| "the file worker stopped")?
     }
 
     async fn receipt(&self, id: u64, handoff: &str) -> ReceiptFile {

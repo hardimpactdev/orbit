@@ -2,7 +2,7 @@ use orbit_extension::{AcceptedTaskTurn, Host, HostResult, Refusal};
 use orbit_proto::rpc::{TaskTurn, TaskTurnTarget};
 use uuid::Uuid;
 
-use crate::{store, tasks};
+use crate::{lifecycle::receipt_files, store, tasks};
 
 /// Sends a prompt on the role's existing conversation, or starts its first turn.
 /// The caller owns the agent record.
@@ -48,6 +48,7 @@ pub(crate) async fn turn(
         request_id,
         target,
         prompt,
+        agent_home_files: receipt_files(),
     })
     .await
 }

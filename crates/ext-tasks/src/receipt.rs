@@ -334,8 +334,9 @@ impl Review {
         self
     }
 
-    /// Whether the reviewer used numbered findings or outcomes. A task Instance keeps the `orbit-receipt` it was
-    /// provisioned with until a macOS one wakes, so an older one can only hand in findings without IDs.
+    /// Whether the reviewer used numbered findings or outcomes. Each turn, and the wake of a macOS task Instance, refreshes
+    /// its `orbit-receipt`, but an Orbit Agent from before that refresh leaves the one it was provisioned with, and an
+    /// older one can only hand in findings without IDs.
     fn numbered(&self) -> bool {
         !self.outcomes().is_empty()
             || self
@@ -415,8 +416,9 @@ impl Review {
         };
         let next = inventory.used + 1;
         if !self.numbered() {
-            // An older `orbit-receipt` cannot report outcomes. Its change request leaves every earlier finding open. An
-            // approval must decide each of them, and so must any review that could.
+            // An older `orbit-receipt`, which an older Orbit Agent does not refresh, cannot report outcomes. Its change
+            // request leaves every earlier finding open. An approval must decide each of them, and so must any review
+            // that could.
             let legacy = unresolved
                 .iter()
                 .all(|finding| finding.resolution_condition.is_none());
@@ -1180,8 +1182,9 @@ mod tests {
         assert!(settle(&done, second.findings(), 4).is_ok());
     }
 
-    /// A task Instance provisioned before findings were numbered hands in findings without IDs. They get IDs, and
-    /// nothing counts as resolved while its reviewers cannot say so.
+    /// A task Instance provisioned before findings were numbered, on an Orbit Agent that does not refresh its
+    /// `orbit-receipt` before a turn, hands in findings without IDs. They get IDs, and nothing counts as resolved while
+    /// its reviewers cannot say so.
     #[test]
     fn unnumbered_receipts_of_older_instances_resolve_nothing() {
         let old = with(
