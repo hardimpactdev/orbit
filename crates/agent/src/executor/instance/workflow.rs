@@ -1,27 +1,31 @@
 //! `instance.workflow_run`: one pinned external Swamp workflow, run in a restricted Instance.
 //!
-//! 1. The host fetches the pinned commit with the order's read-only token and packs its files without Git data. The token
+//! 1. The container must be a running restricted clone, by the host's own record of it.
+//! 2. The host fetches the pinned commit with the order's read-only token and packs its files without Git data. The token
 //!    is dropped there: no argument, file or environment of the Instance holds it.
-//! 2. The archive goes to the run's private folder in the Instance and is unpacked as `agent`.
-//! 3. The workflow runs as `agent` from the bundle's root, with its home and temporary folder in the run's folder. No
+//! 3. The archive goes to the run's private folder in the Instance and is unpacked as `agent`.
+//! 4. The workflow runs as `agent` from the bundle's root, with its home and temporary folder in the run's folder. No
 //!    file of the bundle runs on the host.
-//! 4. The receipt is read back, what the runner left running is killed and the folder is removed, on every path.
-//! 5. Only then is the workspace compared with the receipt, through `orbit_git`, whose fixed settings keep the
+//! 5. The receipt is read back, what the runner left running is killed and the folder is removed. A run whose folder
+//!    cannot be removed fails.
+//! 6. Only then is the workspace compared with the receipt, through `orbit_git`, whose fixed settings keep the
 //!    workspace's own configuration from starting a program or hiding a change.
 //!
-//! The journal runs the order at most once ([`orbit_agent::journal::at_most_once`]).
+//! The journal runs the order at most once ([`crate::journal::at_most_once`]), so an interrupted run is never
+//! entered again. Its folder is removed by [`sweep_left_runs`], from a record the host makes before step 3.
 
 use std::{
     io::BufRead,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use orbit_git::{
     Answer, At, HistoryInput, HistoryQuery, NodeSystem, Worktree, WorktreeInput, archive_commit,
-    history_read, worktree_read,
+    history_read, worktree_exactly_clean, worktree_read,
 };
-use orbit_incus::{Local, LocalCommand};
+use orbit_incus::{Local, LocalCommand, OutputCancel};
 use orbit_proto::{
     ActionError,
     instance_workflow::{
@@ -30,12 +34,17 @@ use orbit_proto::{
     },
 };
 use orbit_redact::{redact_credentials, redact_tail_bytes};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::check::{REPORT_READ, RUNUSER, SYSTEM_PATH, output_tail, runtime_profile};
-use super::{AGENT_UID, Context, WORKSPACE, container_name, credential_line, git_at, project_of};
-use crate::executor::{cancellation, progress};
+use super::incus::ExpandedInstance;
+use super::{
+    AGENT_UID, Context, Settings, WORKSPACE, container_name, credential_line, git_at, github,
+    project_of,
+};
+use crate::executor::{cancellation, instance_lock, progress};
 
 /// The most bytes of a packed workflow repository.
 const ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -47,6 +56,8 @@ const FAILURE_OUTPUT_BYTES: usize = 2048;
 const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 /// The exit status of [`FIND_RUNNER`] when there is no runner.
 const NO_RUNNER: i64 = 3;
+/// How often the agent looks for runs whose folder is left.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Makes the run's folder, which must not exist, for `agent` alone.
 const PREPARE: &str = r#"umask 077; mkdir -- "$1"; mkdir -- "$1/bundle" "$1/state" "$1/.tmp""#;
@@ -65,11 +76,12 @@ else exit 3
 fi
 "#;
 const RUN: &str = r#"exec "$2" workflow run "$3" --input "$4" --json 2>&1"#;
-/// Kills every process that still has the run's environment, then removes the run's folder `$1`. Runs as root, since the
-/// workflow may have left files `agent` cannot remove.
+/// Kills every process that still has the run's environment, then removes the run's folder `$1`, and fails while either
+/// is left. Runs as root, since the workflow may have left files `agent` cannot remove.
 const CLEAN: &str = r#"
+held() { /usr/bin/grep -slzxF -- "TMPDIR=$1/.tmp" /proc/[0-9]*/environ || :; }
 for _ in 1 2 3 4 5; do
-  held=$(/usr/bin/grep -slzxF -- "TMPDIR=$1/.tmp" /proc/[0-9]*/environ || :)
+  held=$(held "$1")
   if [[ -z $held ]]; then break; fi
   for entry in $held; do
     pid=${entry#/proc/}
@@ -78,6 +90,7 @@ for _ in 1 2 3 4 5; do
   sleep 0.1
 done
 /bin/rm -rf -- "$1"
+[[ -z $(held "$1") && ! -e $1 && ! -L $1 ]]
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,34 +111,96 @@ struct Guest<'a> {
     /// The container and user Git reads as; `None` reads on this machine (tests).
     at: Option<At>,
     profile: String,
+    order_id: &'a str,
     /// The run's folder ([`staging_dir`]).
     staging: String,
+    unsettled: Unsettled,
+    /// The container as the host's Incus holds it.
+    inspect: &'a dyn Fn() -> Result<Option<ExpandedInstance>, String>,
     exec: &'a Exec<'a>,
     /// Copies a file of the host to a path in the container, for `agent` alone.
     push: &'a dyn Fn(&str, &str) -> Result<(), String>,
 }
 
-/// Cleans the run's folder when dropped, so no return or panic leaves it.
-struct Staged<'a>(&'a Guest<'a>);
+/// The runs whose folder may still be in their Instance: one file per order on the host, written before the folder is made
+/// and removed once it is gone. The journal never runs an interrupted order again, so what a stopped agent left is
+/// removed from here ([`sweep_left_runs`]).
+struct Unsettled(PathBuf);
 
-impl Drop for Staged<'_> {
-    fn drop(&mut self) {
-        let argv = root_argv(CLEAN, &self.0.staging);
-        // One more try covers an Incus that was briefly away.
-        let cleaned = (0..2).any(|_| {
-            let done = (self.0.exec)(
-                &argv,
-                "/",
-                STEP_TIMEOUT,
-                FAILURE_OUTPUT_BYTES,
-                Execution::Settling,
-            );
-            matches!(done, Ok((0, _)))
-        });
-        if !cleaned {
-            tracing::warn!(folder = %self.0.staging, "could not remove a workflow run's folder in the Instance");
+#[derive(Serialize, Deserialize)]
+struct Left {
+    instance_id: u64,
+}
+
+impl Unsettled {
+    fn of(roles: &Settings) -> Self {
+        Self(Path::new(&roles.state).join("workflow-runs"))
+    }
+
+    fn file(&self, order_id: &str) -> PathBuf {
+        self.0.join(format!("{order_id}.json"))
+    }
+
+    fn record(&self, order_id: &str, instance_id: u64) -> std::io::Result<()> {
+        let body = serde_json::to_vec(&Left { instance_id })?;
+        orbit_atomic_file::publish_file(&self.file(order_id), &body, 0o600)
+    }
+
+    fn settle(&self, order_id: &str) {
+        if let Err(error) = std::fs::remove_file(self.file(order_id)) {
+            // The sweep finds nothing to remove and tries this again.
+            tracing::warn!(%error, order = %order_id, "could not forget a cleaned workflow run");
         }
     }
+
+    /// Each recorded order and its Instance.
+    fn all(&self) -> Vec<(String, u64)> {
+        let Ok(files) = std::fs::read_dir(&self.0) else {
+            return Vec::new();
+        };
+        files
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name().into_string().ok()?;
+                let order_id = name.strip_suffix(".json")?;
+                let left: Left = serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+                orbit_proto::is_order_id(order_id).then(|| (order_id.to_owned(), left.instance_id))
+            })
+            .collect()
+    }
+}
+
+/// Kills what a run left running and removes its folder. Answers whether both are gone.
+fn clean(exec: &Exec<'_>, staging: &str) -> bool {
+    let argv = root_argv(CLEAN, staging);
+    let ran = exec(
+        &argv,
+        "/",
+        STEP_TIMEOUT,
+        FAILURE_OUTPUT_BYTES,
+        Execution::Settling,
+    );
+    matches!(ran, Ok((0, _)))
+}
+
+/// Refuses every container but a running restricted clone, before anything reaches it. An ordinary development guest has
+/// the node's GitHub credential socket and a person's live workspace. The mark is the host's own
+/// ([`github::restricted`]); nothing in the guest can set it.
+fn admit(instance: Result<Option<ExpandedInstance>, String>) -> Result<(), ActionError> {
+    let instance = instance
+        .map_err(|_| staging_failed("Could not read the Instance's container."))?
+        .ok_or_else(|| staging_failed("The Instance has no container on this node."))?;
+    if !github::restricted(&instance) || instance.expanded_devices.contains_key(github::DEVICE_NAME)
+    {
+        return Err(ActionError::coded(
+            error_code::INSTANCE_UNRESTRICTED,
+            "A workflow runs only in a restricted task Instance.",
+        ));
+    }
+    if instance.status != "Running" {
+        return Err(staging_failed("The Instance's container does not run."));
+    }
+    Ok(())
 }
 
 /// What the runner left: its exit status, the raw end of its output and its raw receipt.
@@ -184,14 +259,31 @@ impl Guest<'_> {
         }
     }
 
-    /// Runs the workflow from the host file `archive` and answers its verified, redacted receipt.
-    fn run(&self, order: &WorkflowRun, archive: &str) -> Result<WorkflowReply, ActionError> {
-        // The folder is gone and the runner's processes are dead before the workspace is judged.
-        let ran = {
-            let _staged = Staged(self);
-            self.place(archive)?;
-            self.execute(order)?
-        };
+    /// Runs the workflow from the host file `fetch` answers, and answers its verified, redacted receipt.
+    fn run(
+        &self,
+        order: &WorkflowRun,
+        fetch: impl FnOnce() -> Result<String, ActionError>,
+    ) -> Result<WorkflowReply, ActionError> {
+        admit((self.inspect)())?;
+        let archive = fetch()?;
+        self.unsettled
+            .record(self.order_id, order.instance_id)
+            .map_err(|_| staging_failed("Could not record the run on the host."))?;
+        let ran = self.place(&archive).and_then(|()| self.execute(order));
+        // The folder is gone and the runner's processes are dead before the workspace is judged. One more try covers an
+        // Incus that was briefly away; after that the record stays for the sweep, and the run never counts as clean.
+        if (0..2).any(|_| clean(self.exec, &self.staging)) {
+            self.unsettled.settle(self.order_id);
+        } else {
+            let left = "The run's folder could not be removed from the Instance yet.";
+            tracing::warn!(folder = %self.staging, "could not remove a workflow run's folder in the Instance");
+            return Err(match ran {
+                Ok(_) => ActionError::coded(error_code::CLEANUP_FAILED, left),
+                Err(error) => error.map_message(|message| format!("{message} {left}")),
+            });
+        }
+        let ran = ran?;
         let output_tail = redact_tail_bytes(&String::from_utf8_lossy(&ran.output), OUTPUT_BYTES);
         let receipt = accepted(order, &ran, &output_tail)?;
         self.verify(order, &receipt)?;
@@ -307,8 +399,14 @@ impl Guest<'_> {
         else {
             return Err(wrong("The workspace has no checkout."));
         };
-        if modified.count + untracked.count > 0 {
-            return Err(wrong("The workspace has uncommitted or untracked files."));
+        // The count names an ordinary change; the second read also finds one the workflow hid from it.
+        let clean = modified.count + untracked.count == 0
+            && worktree_exactly_clean(&NodeSystem::new(), self.workspace, self.at.as_ref())
+                .map_err(unreadable)?;
+        if !clean {
+            return Err(wrong(
+                "The workspace has uncommitted, untracked or hidden changes.",
+            ));
         }
         let base = order.expected_base_commit.as_str();
         let expected = receipt.head_commit.as_deref().unwrap_or(base);
@@ -384,10 +482,13 @@ fn accepted(order: &WorkflowRun, ran: &Ran, tail: &str) -> Result<WorkflowReceip
     }
 }
 
-/// Packs the pinned commit into `folder` on the host. Takes the token out of the order: it is zeroized when this ends.
-fn fetch_source(order: &mut WorkflowRun, folder: &Path) -> Result<String, ActionError> {
+/// Packs the pinned commit into `folder` on the host. The token is zeroized when this ends.
+fn fetch_source(
+    order: &WorkflowRun,
+    token: Zeroizing<String>,
+    folder: &Path,
+) -> Result<String, ActionError> {
     let unavailable = |what: String| ActionError::coded(error_code::SOURCE_UNAVAILABLE, what);
-    let token = std::mem::take(&mut order.source_token);
     let url = order.source_url();
     let line = Zeroizing::new(credential_line(&url, &token).map_err(unavailable)?);
     let folder = folder
@@ -422,39 +523,11 @@ pub(in crate::executor) fn run(
     let name = container_name(order.instance_id);
     // Outside the order loop there is no order id; the folder then only needs a name of its own.
     let order_id = progress::order().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let folder = tempfile::tempdir()
-        .map_err(|_| staging_failed("Could not make a temporary folder on the host."))?;
-    let archive = fetch_source(&mut order, folder.path())?;
-    cancellation::checkpoint()?;
     let signal = cancellation::signal().unwrap_or_default();
-    let exec = |argv: &[String],
-                cwd: &str,
-                timeout: Duration,
-                limit: usize,
-                execution: Execution| {
-        let cmd = LocalCommand {
-            argv,
-            uid: 0,
-            gid: 0,
-            cwd,
-            stdin: None,
-            max_output: limit,
-        };
-        let local = Local::default();
-        let deadline = Instant::now() + timeout;
-        let read = move |reader: &mut dyn BufRead| output_tail(reader, limit);
-        let result = match execution {
-            Execution::Cancellable => {
-                let result = local
-                    .exec_read_stdout_cancellable(&project, &name, &cmd, deadline, &signal, read);
-                cancellation::checkpoint()?;
-                result
-            }
-            Execution::Settling => local.exec_read_stdout(&project, &name, &cmd, deadline, read),
-        };
-        result
-            .map(|ran| (ran.code, ran.stdout))
-            .map_err(|error| ActionError::coded(error.code, "Could not run in the Instance."))
+    let exec = |argv: &[String], cwd: &str, timeout: Duration, limit: usize, execution| {
+        exec_in(
+            &project, &name, &signal, argv, cwd, timeout, limit, execution,
+        )
     };
     let push = |source: &str, target: &str| {
         super::incus::push_node_file(
@@ -465,22 +538,160 @@ pub(in crate::executor) fn run(
             (AGENT_UID, AGENT_UID, "0600"),
         )
     };
+    let inspect = || super::incus::read(&project, &name);
     let guest = Guest {
         workspace: WORKSPACE,
         at: Some(git_at(&project, &name)?),
         profile: runtime_profile(&ctx.roles.prefix),
         staging: staging_dir(&order_id),
+        order_id: &order_id,
+        unsettled: Unsettled::of(&ctx.roles),
+        inspect: &inspect,
         exec: &exec,
         push: &push,
     };
-    guest.run(&order, &archive).map(|reply| json!(reply))
+    let folder = source_folder(&ctx.roles.state)
+        .map_err(|_| staging_failed("Could not make a temporary folder on the host."))?;
+    let token = std::mem::take(&mut order.source_token);
+    let fetch = || {
+        let archive = fetch_source(&order, token, folder.path())?;
+        cancellation::checkpoint()?;
+        Ok(archive)
+    };
+    guest.run(&order, fetch).map(|reply| json!(reply))
+}
+
+/// Where the host packs the workflow repositories it fetched.
+fn sources(state: &str) -> PathBuf {
+    Path::new(state).join("workflow-sources")
+}
+
+/// A private folder for one run's fetch, removed when dropped.
+fn source_folder(state: &str) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    // `tempfile` alone leaves a folder's mode to the umask, and other host users could read the repository.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(sources(state))?;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(sources(state))
+}
+
+/// Removes what a stopped agent left of its fetches. Only for the agent's start, when no order runs yet.
+pub(crate) fn sweep_workflow_sources(state: &str) {
+    match std::fs::remove_dir_all(sources(state)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(%error, "could not remove the workflow sources of the last run");
+        }
+        _ => {}
+    }
+}
+
+/// Runs an argv as root in the container ([`Exec`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The container and signal are bound once by each caller"
+)]
+fn exec_in(
+    project: &str,
+    name: &str,
+    signal: &OutputCancel,
+    argv: &[String],
+    cwd: &str,
+    timeout: Duration,
+    limit: usize,
+    execution: Execution,
+) -> Result<(i64, Vec<u8>), ActionError> {
+    let cmd = LocalCommand {
+        argv,
+        uid: 0,
+        gid: 0,
+        cwd,
+        stdin: None,
+        max_output: limit,
+    };
+    let local = Local::default();
+    let deadline = Instant::now() + timeout;
+    let read = move |reader: &mut dyn BufRead| output_tail(reader, limit);
+    let result = match execution {
+        Execution::Cancellable => {
+            let result =
+                local.exec_read_stdout_cancellable(project, name, &cmd, deadline, signal, read);
+            cancellation::checkpoint()?;
+            result
+        }
+        Execution::Settling => local.exec_read_stdout(project, name, &cmd, deadline, read),
+    };
+    result
+        .map(|ran| (ran.code, ran.stdout))
+        .map_err(|error| ActionError::coded(error.code, "Could not run in the Instance."))
+}
+
+/// Removes the folder of every run that ended without removing its own: at start, when no order runs yet, and then as
+/// soon as the Instance can be reached. It never enters the workflow or touches the journal.
+pub(crate) async fn sweep_left_runs(ctx: Arc<Context>) {
+    loop {
+        let ctx = Arc::clone(&ctx);
+        let _ = tokio::task::spawn_blocking(move || {
+            let container = |id: u64| {
+                let project = project_of(&ctx.roles, id)?;
+                Ok::<_, String>((project, container_name(id)))
+            };
+            sweep(
+                &Unsettled::of(&ctx.roles),
+                &|id| {
+                    let (project, name) = container(id)?;
+                    Ok(super::incus::instance(&project, &name)?.map(|held| held.status))
+                },
+                &|id, staging| {
+                    let Ok((project, name)) = container(id) else {
+                        return false;
+                    };
+                    let signal = OutputCancel::default();
+                    let exec = |argv: &[String], cwd: &str, timeout, limit, execution| {
+                        exec_in(
+                            &project, &name, &signal, argv, cwd, timeout, limit, execution,
+                        )
+                    };
+                    clean(&exec, staging)
+                },
+            );
+        })
+        .await;
+        tokio::time::sleep(SWEEP_INTERVAL).await;
+    }
+}
+
+/// One pass over the recorded runs. `status` answers the container's status, `None` when it is gone, and `clean` removes
+/// a run's folder from it. A record stays until its folder or its container is gone.
+fn sweep(
+    unsettled: &Unsettled,
+    status: &dyn Fn(u64) -> Result<Option<String>, String>,
+    clean: &dyn Fn(u64, &str) -> bool,
+) {
+    for (order_id, instance_id) in unsettled.all() {
+        // A run holds its Instance from before its record until after its own cleanup, so this never meets a live one.
+        let Some(_instance) = instance_lock::try_hold_preserving_activity(instance_id) else {
+            continue;
+        };
+        let settled = match status(instance_id) {
+            Ok(None) => true,
+            Ok(Some(status)) if status == "Running" => clean(instance_id, &staging_dir(&order_id)),
+            _ => false,
+        };
+        if settled {
+            unsettled.settle(&order_id);
+            tracing::info!(order = %order_id, instance = instance_id, "removed the folder of an ended workflow run");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
-        path::PathBuf,
+        cell::{Cell, RefCell},
         process::{Command, Stdio},
     };
 
@@ -513,6 +724,15 @@ mod tests {
         seen: RefCell<Vec<String>>,
         /// Fails the runner's own exec with this error after it ran.
         fail_run: Option<ActionError>,
+        /// Stops the agent, as a panic does, once the runner ended.
+        stop: bool,
+        /// How many cleanups fail before one runs.
+        fail_clean: Cell<usize>,
+        /// The container's own configuration and devices.
+        container: (Value, Value),
+        order_id: String,
+        instance_id: u64,
+        fetched: Cell<bool>,
     }
 
     impl Case {
@@ -524,12 +744,20 @@ mod tests {
             std::fs::write(workspace.join("lock"), "one").unwrap();
             git(&workspace, &["add", "lock"]);
             git(&workspace, &["commit", "-qm", "base"]);
+            let order_id = format!("test-{}", uuid::Uuid::new_v4());
             Self {
                 base: git(&workspace, &["rev-parse", "HEAD"]),
-                staging: staging_dir(&format!("test-{}", uuid::Uuid::new_v4())),
+                staging: staging_dir(&order_id),
+                order_id,
+                // The locks are the whole test process's.
+                instance_id: u64::from(uuid::Uuid::new_v4().as_fields().0) + (1 << 33),
                 root,
                 seen: RefCell::default(),
                 fail_run: None,
+                stop: false,
+                fail_clean: Cell::new(0),
+                container: (json!({github::RESTRICTED: "true"}), json!({})),
+                fetched: Cell::new(false),
             }
         }
 
@@ -539,7 +767,7 @@ mod tests {
 
         fn order(&self) -> WorkflowRun {
             WorkflowRun::parse(&json!({
-                "instance_id": 7, "request_id": "run-1", "branch": "task",
+                "instance_id": self.instance_id, "request_id": "run-1", "branch": "task",
                 "expected_base_commit": self.base, "source_repo": "example/maintenance",
                 "source_commit": "a".repeat(40), "source_token": TOKEN, "workflow": "upgrade",
                 "context": {
@@ -587,8 +815,59 @@ mod tests {
             )
         }
 
-        /// Runs the workflow whose bundle holds `runner` as its executable `bin/swamp`.
+        fn unsettled(&self) -> Unsettled {
+            Unsettled(self.root.path().join("workflow-runs"))
+        }
+
+        fn left(&self) -> bool {
+            Path::new(&self.staging).symlink_metadata().is_ok()
+        }
+
+        /// Runs an argv as the container would, without `runuser`.
+        fn exec(
+            &self,
+            argv: &[String],
+            cwd: &str,
+            limit: usize,
+        ) -> Result<(i64, Vec<u8>), ActionError> {
+            self.seen.borrow_mut().push(argv.join(" "));
+            if argv.iter().any(|arg| arg == CLEAN) && self.fail_clean.get() > 0 {
+                self.fail_clean.set(self.fail_clean.get() - 1);
+                return Err(ActionError::coded("incus.api_failed", "gone"));
+            }
+            let argv = if argv[0] == RUNUSER { &argv[4..] } else { argv };
+            let done = Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .unwrap();
+            if argv.iter().any(|arg| arg.ends_with(RUN)) {
+                assert!(!self.stop, "the agent stops");
+                if let Some(error) = &self.fail_run {
+                    return Err(error.clone());
+                }
+            }
+            let kept = output_tail(&mut std::io::Cursor::new(done.stdout), limit).unwrap();
+            Ok((i64::from(done.status.code().unwrap_or(-1)), kept))
+        }
+
+        /// How often the workflow itself ran.
+        fn runs(&self) -> usize {
+            let seen = self.seen.borrow();
+            seen.iter().filter(|argv| argv.contains(RUN)).count()
+        }
+
+        /// Runs the workflow whose bundle holds `runner` as its executable `bin/swamp`, and checks that its folder goes.
         fn run(&self, runner: Option<&str>) -> Result<WorkflowReply, ActionError> {
+            let result = self.attempt(runner);
+            assert!(!self.left(), "the run's folder is left: {result:?}");
+            assert!(self.unsettled().all().is_empty());
+            result
+        }
+
+        fn attempt(&self, runner: Option<&str>) -> Result<WorkflowReply, ActionError> {
             let bundle = self.root.path().join("source");
             std::fs::create_dir_all(bundle.join("bin")).unwrap();
             if let Some(runner) = runner {
@@ -608,24 +887,15 @@ mod tests {
                 .unwrap();
             assert!(packed.success());
 
-            // As the container would run it, without `runuser`.
             let exec = |argv: &[String], cwd: &str, _: Duration, limit: usize, _: Execution| {
-                self.seen.borrow_mut().push(argv.join(" "));
-                let argv = if argv[0] == RUNUSER { &argv[4..] } else { argv };
-                let done = Command::new(&argv[0])
-                    .args(&argv[1..])
-                    .current_dir(cwd)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .unwrap();
-                if argv.iter().any(|arg| arg.ends_with(RUN))
-                    && let Some(error) = &self.fail_run
-                {
-                    return Err(error.clone());
-                }
-                let kept = output_tail(&mut std::io::Cursor::new(done.stdout), limit).unwrap();
-                Ok((i64::from(done.status.code().unwrap_or(-1)), kept))
+                self.exec(argv, cwd, limit)
+            };
+            let inspect = || {
+                Ok(Some(ExpandedInstance {
+                    status: "Running".into(),
+                    config: serde_json::from_value(self.container.0.clone()).unwrap(),
+                    expanded_devices: serde_json::from_value(self.container.1.clone()).unwrap(),
+                }))
             };
             let push = |source: &str, target: &str| {
                 std::fs::copy(source, target)
@@ -638,15 +908,27 @@ mod tests {
                 at: None,
                 profile: "/nonexistent/runtime.sh".into(),
                 staging: self.staging.clone(),
+                order_id: &self.order_id,
+                unsettled: self.unsettled(),
+                inspect: &inspect,
                 exec: &exec,
                 push: &push,
             };
-            let result = guest.run(&self.order(), archive.to_str().unwrap());
-            assert!(
-                Path::new(&self.staging).symlink_metadata().is_err(),
-                "the run's folder is left: {result:?}"
-            );
-            result
+            guest.run(&self.order(), || {
+                self.fetched.set(true);
+                Ok(archive.to_str().unwrap().to_owned())
+            })
+        }
+
+        /// One sweep that finds the container in `status`.
+        fn sweep(&self, status: &Result<Option<String>, String>) {
+            sweep(&self.unsettled(), &|_| status.clone(), &|id, staging| {
+                assert_eq!(id, self.instance_id);
+                let exec = |argv: &[String], cwd: &str, _: Duration, limit: usize, _: Execution| {
+                    self.exec(argv, cwd, limit)
+                };
+                clean(&exec, staging)
+            });
         }
 
         fn code(&self, runner: &str) -> String {
@@ -735,6 +1017,156 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_development_guest_is_refused_before_anything_happens() {
+        let socket = json!({github::DEVICE_NAME: {"type": "disk"}});
+        for (config, devices) in [
+            (json!({}), socket.clone()),
+            (json!({}), json!({})),
+            (json!({github::RESTRICTED: "false"}), json!({})),
+            // A mark does not outweigh a credential socket that is there.
+            (json!({github::RESTRICTED: "true"}), socket),
+        ] {
+            let mut case = Case::new();
+            case.container = (config, devices);
+            let runner = case.runner("commit", Some(&case.receipt("ready_for_pr")), 0);
+            assert_eq!(case.code(&runner), error_code::INSTANCE_UNRESTRICTED);
+            assert!(!case.fetched.get() && case.seen.borrow().is_empty());
+            assert_eq!(git(&case.workspace(), &["rev-parse", "HEAD"]), case.base);
+
+            case.container = (json!({github::RESTRICTED: "true"}), json!({}));
+            assert!(case.run(Some(&runner)).is_ok());
+        }
+        let stopped = ExpandedInstance {
+            status: "Stopped".into(),
+            config: [(github::RESTRICTED.into(), "true".into())].into(),
+            ..ExpandedInstance::default()
+        };
+        for held in [Ok(Some(stopped)), Ok(None), Err("away".into())] {
+            assert_eq!(admit(held).unwrap_err().code(), error_code::STAGING_FAILED);
+        }
+    }
+
+    #[test]
+    fn a_receipt_that_leaves_a_field_out_never_counts() {
+        for outcome in ["ready_for_pr", "tests_failed"] {
+            let case = Case::new();
+            let full = case.receipt(outcome);
+            let mut short = full.clone();
+            for name in ["failed_command", "exit_code", "evidence_excerpt"] {
+                short.as_object_mut().unwrap().remove(name);
+            }
+            let positional: Value = full.as_object().unwrap().values().cloned().collect();
+            for receipt in [short, positional] {
+                for (code, refusal) in [
+                    (0, error_code::INVALID_RECEIPT),
+                    (1, error_code::RUNNER_FAILED),
+                ] {
+                    assert_eq!(case.code(&case.runner("", Some(&receipt), code)), refusal);
+                }
+            }
+        }
+    }
+
+    /// The agent stops in the middle of a run. The journal answers the order as interrupted; the folder goes once the
+    /// Instance can be reached, and nothing runs the workflow again.
+    #[test]
+    fn the_folder_of_an_interrupted_run_goes_after_the_restart() {
+        use crate::journal::{Journal, Recall};
+        use orbit_proto::action::INSTANCE_WORKFLOW_RUN;
+
+        let mut case = Case::new();
+        case.stop = true;
+        let journal = Journal::open(&case.root.path().join("journal")).unwrap();
+        journal
+            .start(&case.order_id, INSTANCE_WORKFLOW_RUN)
+            .unwrap();
+        let runner = case.runner("setsid sleep 300 >/dev/null 2>&1 &", None, 0);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _instance = instance_lock::hold(case.instance_id);
+            let _ = case.attempt(Some(&runner));
+        }));
+        assert!(stopped.is_err() && case.left());
+
+        let recall = || {
+            journal
+                .recall(&case.order_id, INSTANCE_WORKFLOW_RUN)
+                .unwrap()
+        };
+        let Recall::Answer(answer) = recall() else {
+            panic!("the interrupted run may start again");
+        };
+        assert_eq!(answer.error_code.as_deref(), Some("operation.interrupted"));
+
+        let running = Ok(Some("Running".to_owned()));
+        for unreachable in [Err("away".into()), Ok(Some("Stopped".to_owned()))] {
+            case.sweep(&unreachable);
+            assert!(case.left() && case.unsettled().all().len() == 1);
+        }
+        {
+            let _instance = instance_lock::hold(case.instance_id);
+            case.sweep(&running);
+            assert!(case.left(), "a sweep met a held Instance");
+        }
+        case.fail_clean.set(1);
+        case.sweep(&running);
+        assert!(case.left() && case.unsettled().all().len() == 1);
+        case.sweep(&running);
+        assert!(!case.left() && case.unsettled().all().is_empty());
+        assert_eq!(case.runs(), 1);
+        assert_eq!(recall(), Recall::Answer(answer));
+    }
+
+    #[test]
+    fn a_fetch_the_agent_stopped_in_is_removed_at_its_start() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().to_str().unwrap();
+        sweep_workflow_sources(path);
+        let left = source_folder(path).unwrap().keep();
+        std::fs::write(left.join("source.tar"), "private").unwrap();
+        sweep_workflow_sources(path);
+        assert!(!left.exists());
+        let folder = source_folder(path).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &folder.path().metadata().unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_run_whose_folder_stays_fails_and_is_swept_later() {
+        for (fail_run, code) in [
+            (None, error_code::CLEANUP_FAILED),
+            (
+                Some(orbit_proto::rpc::cancelled()),
+                orbit_proto::rpc::CANCELLED,
+            ),
+        ] {
+            let mut case = Case::new();
+            case.fail_run = fail_run;
+            let runner = case.runner("commit", Some(&case.receipt("ready_for_pr")), 0);
+            case.fail_clean.set(2);
+            let error = case.attempt(Some(&runner)).expect_err("a folder is left");
+            assert_eq!(error.code(), code);
+            assert!(error.message().contains("could not be removed"), "{error}");
+            assert!(case.left() && case.unsettled().all().len() == 1);
+            case.sweep(&Ok(Some("Running".into())));
+            assert!(!case.left() && case.unsettled().all().is_empty());
+        }
+        // One failure is retried at once, and a container that is gone took its folder along.
+        let case = Case::new();
+        case.fail_clean.set(1);
+        assert!(
+            case.run(Some(&case.runner("", Some(&case.receipt("noop")), 0)))
+                .is_ok()
+        );
+        case.unsettled()
+            .record(&case.order_id, case.instance_id)
+            .unwrap();
+        case.sweep(&Ok(None));
+        assert!(case.unsettled().all().is_empty());
+    }
+
+    #[test]
     fn a_missing_foreign_or_unsafe_receipt_is_refused() {
         let case = Case::new();
         let error = case
@@ -789,6 +1221,19 @@ mod tests {
                 "git -c user.name=W -c user.email=w@orbit.test commit -q --amend -m rewritten",
             ),
             ("tests_failed", "commit; rm -rf .git"),
+            // A change Git's status does not show.
+            (
+                "ready_for_pr",
+                "commit; git update-index --skip-worktree lock; echo three > lock",
+            ),
+            (
+                "tests_failed",
+                "commit; git update-index --assume-unchanged lock; echo three > lock",
+            ),
+            (
+                "noop",
+                "git update-index --assume-unchanged lock; echo three > lock",
+            ),
             ("noop", "commit"),
             ("noop", "touch untracked"),
         ] {

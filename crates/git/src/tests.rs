@@ -5056,6 +5056,52 @@ fn counts_only_reports_hidden_index_flags_when_asked() {
 }
 
 #[test]
+fn an_exactly_clean_work_tree_hides_no_change() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let name = tree.to_str().expect("UTF-8 path");
+    let clean = || crate::worktree_exactly_clean(&s.system, name, None).expect("read");
+    git(&tree, &["reset", "-q", "--hard"]);
+    git(&tree, &["clean", "-qfd"]);
+    assert!(clean());
+
+    let held = std::fs::read(tree.join("a.txt")).expect("file");
+    let other = vec![b'x'; held.len()];
+    for (set, clear) in [
+        ("--skip-worktree", "--no-skip-worktree"),
+        ("--assume-unchanged", "--no-assume-unchanged"),
+    ] {
+        git(&tree, &["update-index", set, "--", "a.txt"]);
+        std::fs::write(tree.join("a.txt"), &other).expect("write");
+        assert_eq!(git(&tree, &["status", "--porcelain"]), "", "{set}");
+        assert!(!clean(), "{set}");
+        std::fs::write(tree.join("a.txt"), &held).expect("write");
+        git(&tree, &["update-index", clear, "--", "a.txt"]);
+        assert!(clean(), "{clear}");
+    }
+
+    // The repository asks Git to trust size and time alone, and the change keeps both.
+    git(&tree, &["config", "core.checkStat", "minimal"]);
+    git(&tree, &["config", "core.trustctime", "false"]);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let write = |bytes: &[u8]| {
+        std::fs::write(tree.join("a.txt"), bytes).expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(tree.join("a.txt"))
+            .and_then(|file| file.set_modified(old))
+            .expect("time");
+    };
+    write(&held);
+    git(&tree, &["update-index", "--refresh"]);
+    // Git compares the change time, which nothing can set back, in whole seconds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&other);
+    assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    assert!(!clean());
+}
+
+#[test]
 fn worktree_read_tracked_answers_only_whether_the_index_holds_each_path() {
     let s = scratch();
     let (tree, _, _) = work(&s);

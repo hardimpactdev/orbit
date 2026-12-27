@@ -597,6 +597,52 @@ pub fn worktree_clean(
     Ok(paths.modified.is_empty() && paths.untracked.is_empty())
 }
 
+/// Settings under which a status misses the least: the repository's own cannot make it ignore a file's change time, mode
+/// or link. Git compares change times in whole seconds, so a rewrite that keeps size and modification time within the
+/// second of the index's own stays unseen.
+const EXACT: [&str; 4] = [
+    "core.checkStat=default",
+    "core.trustctime=true",
+    "core.fileMode=true",
+    "core.symlinks=true",
+];
+
+/// Whether the work tree holds its `HEAD` and nothing else, for a work tree whose owner may have hidden a change:
+/// an index entry with skip-worktree or assume-unchanged set answers `false`, whatever its file holds. Only the
+/// repository's own ignore rules hide an untracked path, and every submodule change counts.
+///
+/// # Errors
+///
+/// As [`worktree_clean`].
+pub fn worktree_exactly_clean(
+    system: &NodeSystem,
+    worktree: &str,
+    guest: Option<&crate::At>,
+) -> Result<bool, Failure> {
+    let input = ReadInput::verification(worktree, guest.cloned())?;
+    let tree = path(worktree, "worktree")?;
+    crate::trustable(guest, &tree)?;
+    let mut system = system
+        .targeted(guest, None)?
+        .excluding(Some(Path::new("/dev/null")));
+    system.settings.extend(EXACT.map(str::to_owned));
+    check_tree(&system, &tree)?;
+    if hidden_entries(&system, &tree)? {
+        return Ok(false);
+    }
+    let status = system.bytes(CODE, &tree, &status_args(&input))?;
+    let paths = listed(&status)?;
+    Ok(paths.modified.is_empty() && paths.untracked.is_empty())
+}
+
+/// Whether an index entry has skip-worktree or assume-unchanged set, so a status never compares its file.
+fn hidden_entries(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
+    let flags = system.bytes(CODE, tree, &["ls-files", "-v", "-z"])?;
+    let hidden = entries(&flags)
+        .any(|entry| entry.len() > 2 && (entry[0] == b'S' || entry[0].is_ascii_lowercase()));
+    Ok(hidden)
+}
+
 /// The status call; with `renames` it takes no rename flag.
 fn status_args(input: &ReadInput) -> Vec<&'static str> {
     let mut args = vec![
@@ -662,10 +708,7 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
         count(entries(&log).count())
     };
     let hidden_index_flags = if input.index_flags {
-        let flags = system.bytes(CODE, tree, &["ls-files", "-v", "-z"])?;
-        let hidden = entries(&flags)
-            .any(|entry| entry.len() > 2 && (entry[0] == b'S' || entry[0].is_ascii_lowercase()));
-        Some(hidden)
+        Some(hidden_entries(system, tree)?)
     } else {
         None
     };

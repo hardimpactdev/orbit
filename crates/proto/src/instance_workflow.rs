@@ -7,7 +7,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
@@ -57,6 +59,8 @@ const PR_BODY: usize = 16_000;
 pub mod error_code {
     /// The order breaks this contract. Nothing ran.
     pub const INPUT_INVALID: &str = "workflow.input_invalid";
+    /// The Instance is no restricted task guest, so its guest may reach GitHub credentials. Nothing ran.
+    pub const INSTANCE_UNRESTRICTED: &str = "workflow.instance_unrestricted";
     /// The host could not fetch the pinned commit of the workflow repository.
     pub const SOURCE_UNAVAILABLE: &str = "workflow.source_unavailable";
     /// The bundle could not be placed in the Instance.
@@ -73,6 +77,8 @@ pub mod error_code {
     pub const INVALID_RECEIPT_EXIT_CODE: &str = "workflow.invalid_receipt_exit_code";
     /// The workspace is not in the state the receipt describes.
     pub const INVALID_WORKSPACE_STATE: &str = "workflow.invalid_workspace_state";
+    /// The workflow ran, but its folder could not be removed from the Instance yet. The agent keeps trying.
+    pub const CLEANUP_FAILED: &str = "workflow.cleanup_failed";
     /// The Hub received an answer that breaks this contract.
     pub const INVALID_REPLY: &str = "workflow.invalid_reply";
 }
@@ -315,31 +321,73 @@ impl WorkflowOutcome {
     }
 }
 
-/// The canonical `receipt.json` a workflow writes, version [`RECEIPT_VERSION`].
+/// The canonical `receipt.json` a workflow writes, version [`RECEIPT_VERSION`]: a JSON object that names all 17 fields, a missing value
+/// as `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct WorkflowReceipt {
     pub schema_version: u32,
     pub request_id: String,
     pub outcome: WorkflowOutcome,
     pub base_commit: String,
     /// The workflow's commit: set for `ready_for_pr` and `tests_failed` only.
+    #[serde(deserialize_with = "nullable")]
     pub head_commit: Option<String>,
     pub changed_files: Vec<String>,
     pub ecosystems: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
     pub package_summary: Option<String>,
     /// The SHA-256 of the whole patch: set for `ready_for_pr` and `tests_failed` only.
+    #[serde(deserialize_with = "nullable")]
     pub patch_sha256: Option<String>,
     pub patch_bytes: u64,
+    #[serde(deserialize_with = "nullable")]
     pub failed_command: Option<String>,
+    #[serde(deserialize_with = "nullable")]
     pub exit_code: Option<i32>,
     pub sanitized_summary: String,
+    #[serde(deserialize_with = "nullable")]
     pub evidence_excerpt: Option<String>,
     pub evidence_truncated: bool,
     /// Set for `ready_for_pr`.
+    #[serde(deserialize_with = "nullable")]
     pub pr_title: Option<String>,
     /// Set for `ready_for_pr`.
+    #[serde(deserialize_with = "nullable")]
     pub pr_body: Option<String>,
+}
+
+/// A field that may be `null` but not left out: with a deserializer of its own, serde gives a missing field no default.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+impl Serialize for WorkflowReceipt {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The derived function of the same name, from `remote = "Self"`.
+        Self::serialize(self, serializer)
+    }
+}
+
+/// Reads an object only. A derived struct also reads a JSON array by position, which names no field.
+impl<'de> Deserialize<'de> for WorkflowReceipt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = WorkflowReceipt;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("a workflow receipt object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                WorkflowReceipt::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
 }
 
 impl WorkflowReceipt {
@@ -589,7 +637,38 @@ mod tests {
             assert_eq!(null.is_ok(), nullable, "{name} null");
             let object = parse(&changed(json!({ name.as_str(): {} })));
             assert!(object.is_err(), "{name} object");
+            // A nullable field is named all the same.
+            let mut short = canonical();
+            short.as_object_mut().unwrap().remove(name);
+            assert!(parse(&short).is_err(), "{name} left out");
         }
+        // The same values by position name no field, on their own or in an answer.
+        let fields = [
+            "schema_version",
+            "request_id",
+            "outcome",
+            "base_commit",
+            "head_commit",
+            "changed_files",
+            "ecosystems",
+            "package_summary",
+            "patch_sha256",
+            "patch_bytes",
+            "failed_command",
+            "exit_code",
+            "sanitized_summary",
+            "evidence_excerpt",
+            "evidence_truncated",
+            "pr_title",
+            "pr_body",
+        ];
+        let positional: Value = fields
+            .iter()
+            .map(|name| canonical()[name].clone())
+            .collect();
+        assert!(parse(&positional).is_err());
+        let reply = json!({"receipt": positional, "output_tail": "", "process_exit_code": 0});
+        assert!(serde_json::from_value::<WorkflowReply>(reply).is_err());
     }
 
     #[test]

@@ -570,6 +570,7 @@ async fn serve() -> anyhow::Result<()> {
     ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);
+    executor::instance::sweep_workflow_sources(&config.roles.state);
     // Reconcile any interrupted owned CI runner containers by durable exact identity only.
     executor::scaleset::reconcile_on_startup(&config.roles);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
@@ -680,6 +681,10 @@ async fn serve() -> anyhow::Result<()> {
             std::sync::Arc::clone(&ctx),
             deferred_shutdown_rx,
         ));
+    // An interrupted workflow run is never entered again; what it left in its Instance goes from here.
+    let workflow_sweep = tokio::spawn(executor::instance::sweep_left_runs(std::sync::Arc::clone(
+        &ctx,
+    )));
     // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
     let wake = tokio::spawn(wake::run(
         std::sync::Arc::clone(&ctx),
@@ -722,6 +727,8 @@ async fn serve() -> anyhow::Result<()> {
     let _ = deferred_shutdown_tx.send(true);
     deferred_conn_server_sweep.abort();
     let _ = deferred_conn_server_sweep.await;
+    workflow_sweep.abort();
+    let _ = workflow_sweep.await;
     lan_shutdown.cancel();
     let _ = lan_peers.await;
     host_conn_server_registration.abort();

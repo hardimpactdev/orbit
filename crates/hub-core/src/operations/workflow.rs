@@ -3,20 +3,20 @@
 
 use std::time::Duration;
 
-use orbit_proto::instance_workflow::{WorkflowReply, WorkflowRun};
+use orbit_proto::instance_workflow::{WorkflowReply, WorkflowRun, error_code};
 use orbit_proto::rpc::{CancelOrder, CancelOrderReply};
 use orbit_proto::{ActionResult, action};
 
 use super::{
     ACTION_TIMEOUT, JobError, call_retry_window, recall_order_journal, seal_recipient, send_order,
 };
-use crate::AppState;
+use crate::{AppState, db::instances};
 
 /// Sends `run` to `node` as order `order_id` ([`super::step_order_id`]), sealed to the node's key, and answers its checked
 /// receipt. When the job is cancelled, the order is fenced before it starts or its running workflow is stopped.
 ///
 /// # Errors
-/// `workflow.input_invalid` before anything is sent, `workflow.invalid_reply` for an answer that is not this run's
+/// `workflow.input_invalid` or `workflow.instance_unrestricted` before anything is sent, `workflow.invalid_reply` for an answer that is not this run's
 /// receipt, or the order's own failure.
 pub async fn send_workflow_run(
     state: &AppState,
@@ -25,6 +25,19 @@ pub async fn send_workflow_run(
     order_id: String,
 ) -> Result<WorkflowReply, JobError> {
     run.validate()?;
+    // The agent checks its container too; here the token does not even leave the Hub.
+    let restricted = match i64::try_from(run.instance_id) {
+        Ok(id) => instances::restricted_guest(id)
+            .await
+            .map_err(super::db_err)?,
+        Err(_) => false,
+    };
+    if !restricted {
+        return Err(JobError::coded(
+            error_code::INSTANCE_UNRESTRICTED,
+            "A workflow runs only in a restricted task Instance.",
+        ));
+    }
     let params = serde_json::to_value(run)
         .map_err(|_| JobError::from("the workflow order could not be encoded"))?;
     let kind = action::INSTANCE_WORKFLOW_RUN;
@@ -81,7 +94,6 @@ pub async fn cancel_workflow_run(
 mod tests {
     use std::sync::Arc;
 
-    use orbit_proto::instance_workflow::error_code;
     use orbit_proto::rpc::Call as _;
     use serde_json::{Value, json};
 
@@ -91,9 +103,9 @@ mod tests {
     const TOKEN: &str = "ghs_syntheticWorkflowToken0123456789";
     const NODE: &str = "nick";
 
-    fn run(request: &str) -> WorkflowRun {
+    fn run(instance: i64, request: &str) -> WorkflowRun {
         WorkflowRun::parse(&json!({
-            "instance_id": 7, "request_id": request, "branch": "task",
+            "instance_id": instance, "request_id": request, "branch": "task",
             "expected_base_commit": "a".repeat(40), "source_repo": "example/maintenance",
             "source_commit": "b".repeat(40), "source_token": TOKEN, "workflow": "upgrade",
             "context": {
@@ -124,7 +136,8 @@ mod tests {
         }
     }
 
-    async fn fleet(app: &laravel::Application) -> (AppState, Arc<Agent>) {
+    /// The Hub, its node's agent and a restricted Instance on that node.
+    async fn fleet(app: &laravel::Application) -> (AppState, Arc<Agent>, i64) {
         let mut state = (*crate::api::tests::state(app).await).clone();
         let agent = Agent::new(answer);
         state.bus = Arc::new(
@@ -137,15 +150,17 @@ mod tests {
         crate::db::record_seal_key(NODE, &agent.seal_key(NODE))
             .await
             .unwrap();
-        (state, agent)
+        let id = crate::testing::instance_on(NODE, "shop", "laravel-app", "active").await;
+        instances::restrict_guest(id).await.unwrap();
+        (state, agent, id)
     }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn a_run_is_sent_sealed_once_and_recalled_without_running_again(
         app: laravel::Application,
     ) {
-        let (state, agent) = fleet(&app).await;
-        let run = run("run-1");
+        let (state, agent, instance) = fleet(&app).await;
+        let run = run(instance, "run-1");
         let id = "op.instance.workflow-run.0";
         let sent = send_workflow_run(&state, NODE, &run, id.into())
             .await
@@ -172,16 +187,22 @@ mod tests {
     async fn a_bad_order_is_not_sent_and_a_failed_runner_is_not_believed(
         app: laravel::Application,
     ) {
-        let (state, agent) = fleet(&app).await;
-        let mut bad = run("run-1");
+        let (state, agent, instance) = fleet(&app).await;
+        let mut bad = run(instance, "run-1");
         bad.workflow = "../x".into();
         let error = send_workflow_run(&state, NODE, &bad, "op.a.0".into())
             .await
             .unwrap_err();
         assert_eq!(error.code(), error_code::INPUT_INVALID);
+        // The Project's ordinary Instance in place of its task copy.
+        let ordinary = crate::testing::instance_on(NODE, "blog", "laravel-app", "active").await;
+        let error = send_workflow_run(&state, NODE, &run(ordinary, "run-1"), "op.a.0".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), error_code::INSTANCE_UNRESTRICTED);
         assert!(agent.wire_orders().is_empty());
 
-        let error = send_workflow_run(&state, NODE, &run("failed"), "op.a.1".into())
+        let error = send_workflow_run(&state, NODE, &run(instance, "failed"), "op.a.1".into())
             .await
             .unwrap_err();
         assert_eq!(error.code(), error_code::INVALID_RECEIPT_EXIT_CODE);
@@ -189,7 +210,7 @@ mod tests {
 
     #[laravel::test(app = crate::testing::testing)]
     async fn a_cancel_names_the_exact_order(app: laravel::Application) {
-        let (state, agent) = fleet(&app).await;
+        let (state, agent, _) = fleet(&app).await;
         let id = "op.instance.workflow-run.0";
         let reply = cancel_workflow_run(&state, NODE, id).await.unwrap();
         assert_eq!(reply, CancelOrderReply::Signaled);

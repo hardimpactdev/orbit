@@ -97,6 +97,7 @@ pub use rootfs::log_root;
 pub use transfer::{
     sweep_seed_archives, transfer_export, transfer_import, transfer_publish_conn, transfer_restore,
 };
+pub(crate) use workflow::{sweep_left_runs, sweep_workflow_sources};
 
 /// The workspace inside the container.
 const WORKSPACE: &str = instances::WORKSPACE;
