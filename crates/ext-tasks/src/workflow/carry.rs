@@ -133,70 +133,63 @@ async fn recorded(
     .map(|base| base.as_deref().and_then(Commit::parse)))
 }
 
-/// An approval carried to a task's published head.
-pub(crate) struct Carried {
-    pub task: i64,
-    pub review: ReviewedPullRequest,
-    /// A fix-up waits or runs, which an approval to correct must not have.
-    pub feedback: bool,
-}
-
-/// The approvals carried to the given heads, for admission: each only while its head is the task's published one on the
-/// pull request it was carried on, and the original review is still the task's latest and assessed the same objectives.
-/// One statement whatever it is asked, as a page of tasks needs.
-pub(crate) async fn approvals(heads: &[(&Row, &Commit)]) -> HostResult<Vec<Carried>> {
-    let asked: Vec<_> = heads
-        .iter()
-        .map(|(group, head)| (group.id, head.as_str()))
-        .collect();
-    let rows = sql(
-        "SELECT k.task_id, k.approved_head, h.receipt, h.objectives_sha256,
-                EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = k.task_id AND f.completed_at IS NULL)
-         FROM json_each(?1) c
-         JOIN task_approval_carries k ON k.task_id = json_extract(c.value, '$[0]')
-              AND k.candidate_head = json_extract(c.value, '$[1]') AND k.kind IS NOT NULL
+/// The approval carried to `commit`, for admission: only while `commit` is the task's published head on the pull request
+/// it was carried on, and the original review is still the task's latest and assessed the same objectives.
+pub(crate) async fn approval(
+    group: &Row,
+    commit: &Commit,
+) -> HostResult<Option<ReviewedPullRequest>> {
+    let Some(row) = sql(
+        "SELECT k.approved_head, h.receipt, h.objectives_sha256
+         FROM task_approval_carries k
          JOIN task_publications p ON p.task_id = k.task_id
               AND json_extract(p.pull_request, '$.commit') = k.candidate_head
               AND json_extract(p.pull_request, '$.number') = k.pull_request
          JOIN task_handoffs h ON h.id = k.review_handoff_id AND h.task_id = k.task_id AND h.work_id = h.task_id
               AND h.commit_sha = k.approved_head AND h.objectives_sha256 = k.objectives_sha256
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id AND a.role = 'reviewer'
-         WHERE h.id = (SELECT max(r.id) FROM task_handoffs r WHERE r.task_id = k.task_id AND r.kind = 'review')",
+         WHERE k.task_id = ?1 AND k.candidate_head = ?2 AND k.kind IS NOT NULL
+           AND h.id = (SELECT max(r.id) FROM task_handoffs r WHERE r.task_id = k.task_id AND r.kind = 'review')",
     )?
-    .bind(serde_json::to_string(&asked).map_err(store::invalid_record)?)
-    .select()
+    .bind(group.id)
+    .bind(commit.as_str())
+    .select_one()
     .await
-    .map_err(crate::database_error)?;
-    let mut carried = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let task: i64 = row.try_get(0).map_err(crate::database_error)?;
-        let approved: String = row.try_get(1).map_err(crate::database_error)?;
-        let receipt: String = row.try_get(2).map_err(crate::database_error)?;
-        let assessed: String = row.try_get(3).map_err(crate::database_error)?;
-        let (Some((group, head)), Some(approved), Ok(review)) = (
-            heads.iter().find(|(group, _)| group.id == task),
-            Commit::parse(&approved),
-            serde_json::from_str::<Review>(&receipt),
-        ) else {
-            continue;
-        };
-        let Some(items) = group.objectives.as_deref() else {
-            continue;
-        };
-        if assessed == digest(items)?
-            && let Some(review) = crate::merge::verified_review(group, &approved, review)
-        {
-            carried.push(Carried {
-                task,
-                review: ReviewedPullRequest {
-                    commit: (*head).clone(),
-                    ..review
-                },
-                feedback: row.try_get(4).map_err(crate::database_error)?,
-            });
-        }
+    .map_err(crate::database_error)?
+    else {
+        return Ok(None);
+    };
+    let approved: String = row.try_get(0).map_err(crate::database_error)?;
+    let receipt: String = row.try_get(1).map_err(crate::database_error)?;
+    let assessed: Option<String> = row.try_get(2).map_err(crate::database_error)?;
+    Ok(
+        verified(group, &approved, assessed.as_deref(), &receipt)?.map(|review| {
+            ReviewedPullRequest {
+                commit: commit.clone(),
+                ..review
+            }
+        }),
+    )
+}
+
+/// The approval of `approved` in `receipt`, when it assessed the objectives `group` has now.
+pub(crate) fn verified(
+    group: &Row,
+    approved: &str,
+    assessed: Option<&str>,
+    receipt: &str,
+) -> HostResult<Option<ReviewedPullRequest>> {
+    let (Some(items), Some(approved), Ok(review)) = (
+        group.objectives.as_deref(),
+        Commit::parse(approved),
+        serde_json::from_str::<Review>(receipt),
+    ) else {
+        return Ok(None);
+    };
+    if assessed != Some(digest(items)?.as_str()) {
+        return Ok(None);
     }
-    Ok(carried)
+    Ok(crate::merge::verified_review(group, &approved, review))
 }
 
 /// What an admission of a carried head must still check against GitHub.
@@ -204,14 +197,14 @@ pub(crate) async fn approvals(heads: &[(&Row, &Commit)]) -> HostResult<Vec<Carri
 pub(crate) struct Binding {
     /// The branch the update was proven against. The same head may hold anything against another one.
     pub target_branch: String,
-    /// An objective needs hosted CI, and no results of this head were verified yet.
+    /// An objective needs hosted CI, and no green results of this head were verified yet.
     pub hosted_pending: bool,
 }
 
 /// The binding of `head`, or `None` for a head with a review of its own, whose reviewer saw its hosted results.
 pub(crate) async fn binding(task: i64, head: &Commit) -> HostResult<Option<Binding>> {
     sql(
-        "SELECT k.target_branch, k.hosted_ci IS 'pending' FROM task_approval_carries k
+        "SELECT k.target_branch, coalesce(k.hosted_ci IN ('pending', 'red'), 0) FROM task_approval_carries k
          WHERE k.task_id = ?1 AND k.candidate_head = ?2 AND k.kind IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM task_handoffs h
                            WHERE h.task_id = k.task_id AND h.kind = 'review' AND h.commit_sha = k.candidate_head)
@@ -239,12 +232,17 @@ pub(crate) async fn hosted_pending(task: i64, head: &Commit) -> HostResult<bool>
         .is_some_and(|binding| binding.hosted_pending))
 }
 
-/// Records that the hosted jobs of exactly `head` were verified.
-pub(crate) async fn hosted_verified(task: i64, head: &Commit) -> HostResult<()> {
-    sql("UPDATE task_approval_carries SET hosted_ci = 'verified'
-         WHERE task_id = ?1 AND candidate_head = ?2 AND hosted_ci = 'pending'")?
+/// Records that the hosted jobs of exactly `head` were verified, and whether CI on it was green then. Red results start a
+/// repair, and a rerun that turns them green is verified again.
+pub(crate) async fn hosted_verified(task: i64, head: &Commit, ci: CiOutcome) -> HostResult<()> {
+    sql("UPDATE task_approval_carries SET hosted_ci = ?3
+         WHERE task_id = ?1 AND candidate_head = ?2 AND hosted_ci IS NOT NULL")?
     .bind(task)
     .bind(head.as_str())
+    .bind(match ci {
+        CiOutcome::Green => "verified",
+        CiOutcome::Red => "red",
+    })
     .statement()
     .await
     .map_err(crate::database_error)?;

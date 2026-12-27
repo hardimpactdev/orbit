@@ -1133,6 +1133,13 @@ async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {
         let task = base_updates::approved(&s, &github, &remote).await;
         base_updates::needs_hosted_ci(task, &remote).await;
         let head = remote.rebase();
+        // Another provider fails before Actions reports: no repair round starts on it.
+        base_updates::show(&github, head, "failure");
+        denied(&app, &github, task, CI).await;
+        assert_eq!(
+            base_updates::standing(task).await,
+            (head.to_owned(), head.to_owned())
+        );
         base_updates::show(&github, head, "success");
         // Every check and status is green, and none is an Actions job.
         denied(&app, &github, task, CI).await;

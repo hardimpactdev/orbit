@@ -238,6 +238,22 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             true
         }
     };
+    // No reviewer read the hosted results of a carried head, so a failure counts only beside verified Actions jobs of that
+    // head. Another provider can report first: that starts no repair and spends no round.
+    let hosted = matches!(red.checked, Checked::Head)
+        && crate::workflow::carry::hosted_pending(red.task, red.head).await?;
+    if hosted
+        && let Err(refusal) =
+            super::verify_hosted(red.task, red.repository, red.repository_id, red.ci).await
+    {
+        if refusal.code != super::ci_not_green().code {
+            return Err(refusal);
+        }
+        reviews
+            .set_admission_refusal(red.task, Some(refusal.code.to_owned()))
+            .await?;
+        return Ok(Red::Not);
+    }
     let evidence = if draft.as_ref().is_some_and(|d| d.needs_evidence) {
         let id = red.repository_id.ok_or_else(super::outside_task)?;
         Some(
@@ -277,6 +293,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             || group.ended_at.is_some()
             || group.merged_at.is_some()
             || (current.needs_evidence && evidence.is_none())
+            // Carried since the check above.
+            || (!hosted && crate::workflow::carry::hosted_pending(red.task, red.head).await?)
         {
             return Ok(Red::Not);
         }

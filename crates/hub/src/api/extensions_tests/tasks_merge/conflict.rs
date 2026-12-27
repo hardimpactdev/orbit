@@ -1176,6 +1176,15 @@ async fn clean_update_carries_once() {
             assert_eq!(shown["pull_request"]["commit"], head);
             assert_eq!(shown["status"], "waiting_for_review");
             assert_eq!(shown["hub"]["head_sha"], head, "{}", shown["hub"]);
+            // The board reads the same approval for its whole page at once.
+            let (_, page) = call(&s, Method::GET, "/api/v1/tasks?view=summary", None).await;
+            let row = page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == task)
+                .unwrap();
+            assert_eq!(row["hub"]["head_sha"], head, "{}", row["hub"]);
 
             // The next clean update is proven from the same receipt.
             remote.advance("second\nfirst\n");
@@ -1387,4 +1396,103 @@ async fn carried_draft_waits_for_verified_hosted_ci_on_its_own_head() {
         assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
     })
     .await;
+}
+
+/// Another provider reports a failure before Actions posts its first job, on a project without required contexts and with
+/// a green base. That starts no repair and spends or exhausts no round; once Actions jobs of this head are verified, the
+/// same failure joins the carried review once.
+#[tokio::test]
+async fn carried_draft_joins_red_ci_only_beside_verified_hosted_jobs() {
+    for exhausted in [false, true] {
+        let remote = Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            node_order,
+            None,
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = base_updates::approved(&s, &github, &remote).await;
+            assert_eq!(
+                patch_project(&s, json!({"auto_merge": "off"})).await.0,
+                StatusCode::OK
+            );
+            base_updates::needs_hosted_ci(task, &remote).await;
+            let head = remote.merge();
+            base_updates::show(&github, head, "failure");
+            base_updates::delivered(&github, &remote, task, head).await;
+            if exhausted {
+                // With the round that delivered this head, both repairs ran: the next red join holds the task.
+                db::sql("INSERT INTO task_feedback_fixups (task_id, source, completed_at) VALUES (?1, 'checks:earlier', ?2)")
+                    .unwrap().bind(task).bind(db::ts(Utc::now())).statement().await.unwrap();
+            }
+            let refresh = async || {
+                reconcile::tick().await;
+                crate::extensions::settle_background().await;
+            };
+            let repair = format!("checks:{head}");
+            let repaired = async || {
+                db::sql("SELECT count(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2")
+                    .unwrap().bind(task).bind(repair.as_str()).scalar::<i64>().await.unwrap().unwrap()
+            };
+            // The carried review still waits: no join consumed it, nothing holds the task and nobody was asked.
+            let waits = async || {
+                let row = db::sql(
+                    "SELECT json_extract(w.state, '$.step.Agent.candidate'), json_extract(w.state, '$.review.draft.reviewed'),
+                            json_extract(w.state, '$.review.draft.ci'), t.attention_reason
+                     FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ?1",
+                )
+                .unwrap().bind(task).select_one().await.unwrap().unwrap();
+                assert_eq!(row.try_get::<Option<String>>(0).unwrap().as_deref(), Some(head));
+                assert_eq!(row.try_get::<Option<bool>>(1).unwrap(), Some(true));
+                assert_eq!(row.try_get::<Option<String>>(2).unwrap(), None);
+                assert_eq!(row.try_get::<Option<String>>(3).unwrap(), None);
+                assert_eq!(repaired().await, 0);
+                assert_eq!(base_updates::hosted(task).await.as_deref(), Some("pending"));
+                assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+                assert_eq!(github.lock().unwrap().ready_calls, 0);
+            };
+
+            github.lock().unwrap().check_page = Some(json!({"total_count": 0, "check_runs": []}));
+            for _ in 0..2 {
+                refresh().await;
+                assert_eq!(base_updates::carries(task).await, [(head.to_owned(), "merge".to_owned())]);
+                waits().await;
+                assert_eq!(
+                    webhook::admission_refusal(&s, task).await,
+                    "tasks.pr_merge.ci_not_green"
+                );
+            }
+            // A finished Actions job that ran on another head proves nothing either.
+            {
+                let mut gh = github.lock().unwrap();
+                gh.check_page = None;
+                gh.actions = vec![("verify", "completed", Some("success"))];
+                gh.logs.insert("verify", Ok("verified".into()));
+            }
+            refresh().await;
+            waits().await;
+
+            github.lock().unwrap().run_head = Some(head);
+            let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            queue.task_published(task).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert_eq!(base_updates::hosted(task).await.as_deref(), Some("red"));
+            assert_eq!(repaired().await, i64::from(!exhausted));
+            let state = db::sql(
+                "SELECT json_extract(state, '$.review.rejected'), coalesce(json_extract(state, '$.review.held'), 0)
+                 FROM task_workflows WHERE task_id = ?1",
+            )
+            .unwrap().bind(task).select_one().await.unwrap().unwrap();
+            assert_eq!(state.try_get::<Option<String>>(0).unwrap().as_deref(), Some(head));
+            assert_eq!(state.try_get::<bool>(1).unwrap(), exhausted);
+            // The join happened once.
+            refresh().await;
+            assert_eq!(repaired().await, i64::from(!exhausted));
+            assert_eq!(github.lock().unwrap().ready_calls, 0);
+        })
+        .await;
+    }
 }

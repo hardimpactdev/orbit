@@ -1958,8 +1958,20 @@ async fn clean_update_keeps_the_hosted_ci_requirement(_app: Application) {
     };
     assert_eq!(binding(update.clone()).await, expected(true));
     assert_eq!(binding(sha(1)).await, None, "the head with its own review");
-    carry::hosted_verified(task, &sha(1)).await.unwrap();
+    carry::hosted_verified(task, &sha(1), CiOutcome::Green)
+        .await
+        .unwrap();
     assert_eq!(binding(update.clone()).await, expected(true));
-    carry::hosted_verified(task, &update).await.unwrap();
+    carry::hosted_verified(task, &update, CiOutcome::Red)
+        .await
+        .unwrap();
+    assert_eq!(
+        binding(update.clone()).await,
+        expected(true),
+        "red results do not settle a later green rerun"
+    );
+    carry::hosted_verified(task, &update, CiOutcome::Green)
+        .await
+        .unwrap();
     assert_eq!(binding(update).await, expected(false));
 }

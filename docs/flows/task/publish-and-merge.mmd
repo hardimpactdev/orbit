@@ -68,7 +68,7 @@ sequenceDiagram
           %%> - Start-time guidance, trusted feedback, a correction, a conflict round, changed objectives, a later or rejecting review, an unsupported history, a missing object or a failed fetch goes to the reviewer.
           G->>D: Carry the approval once to this exact head · no reviewer turn, review receipt or round
           %%> - Bind the original receipt, objectives, task, pull request, bases and both heads. Check them again in the same transaction. A retry or restart finds the saved result.
-          %%> - Hosted CI still runs on this head. Join it as for any approved draft below. If an objective requires_hosted_ci, the Hub first verifies the Actions jobs of this head itself. A missing check, a commit status or another App's check never counts for them.
+          %%> - Hosted CI still runs on this head. Join it as for any approved draft below. If an objective requires_hosted_ci, the Hub first verifies the Actions jobs of this head itself, whether CI is green or red. A missing check, a commit status or another App's check never counts for them. A failure another provider reports first waits with `tasks.pr_merge.ci_not_green`. It starts no repair, spends no round and holds nothing.
         end
         G->>I: Otherwise start fresh independent review alongside hosted checks
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.

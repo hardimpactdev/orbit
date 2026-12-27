@@ -9,7 +9,8 @@ use laravel::db::Transaction;
 /// proven, so the same two heads are never proven twice.
 ///
 /// `published_base` is the base of `previous_head`, which the update had to move past. `hosted_ci` is `pending` while an
-/// objective that needs hosted CI has no verified results for the new head, then `verified`; null when none needs it.
+/// objective that needs hosted CI has no verified results for the new head, `red` once verified while CI on it failed, and
+/// `verified` once verified green; null when no objective needs it.
 ///
 /// `task_handoffs.objectives_sha256` and `assessed_base` keep which objectives a review assessed and the base it compared
 /// with. They stay null for a receipt from before these columns, and such an approval is never carried.
@@ -34,7 +35,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             candidate_base    TEXT,
             target_head       TEXT,
             refusal           TEXT,
-            hosted_ci         TEXT CHECK (hosted_ci IN ('pending', 'verified')),
+            hosted_ci         TEXT CHECK (hosted_ci IN ('pending', 'red', 'verified')),
             created_at        TEXT NOT NULL,
             CHECK ((kind IS NULL) = (refusal IS NOT NULL)),
             CHECK (kind IS NULL OR (approved_base IS NOT NULL AND candidate_base IS NOT NULL AND target_head IS NOT NULL)),

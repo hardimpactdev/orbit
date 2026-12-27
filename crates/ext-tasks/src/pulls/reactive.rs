@@ -692,8 +692,9 @@ async fn candidate(
     } else {
         None
     };
+    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
     if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green)
-        && let Err(refusal) = super::verify_hosted(task, repository, pull, ci).await
+        && let Err(refusal) = super::verify_hosted(task, repository, repository_id, ci).await
     {
         if RECORDED.contains(&refusal.code) {
             refuse(reviews, task, refusal.code).await?;
@@ -708,7 +709,8 @@ async fn candidate(
     else {
         return Ok(None);
     };
-    // Carried since the check above, or still without results: the next refresh verifies them first.
+    // Carried since the check above, or still without results: the next refresh verifies them first. Red CI goes on to
+    // `red_ci::checks`, which verifies them after its holds.
     if ci.as_ref().is_none_or(|ci| ci.failure().is_none())
         && crate::workflow::carry::hosted_pending(task, head).await?
         && !draft.return_findings()
@@ -959,9 +961,14 @@ async fn reconcile_task(
         let verified = ci.settled()
             && ci.green
             && (!crate::workflow::carry::hosted_pending(task, &head).await?
-                || super::verify_hosted(task, repository, &pull, &ci)
-                    .await
-                    .is_ok());
+                || super::verify_hosted(
+                    task,
+                    repository,
+                    pull.base.repo.as_ref().map(|repo| repo.id),
+                    &ci,
+                )
+                .await
+                .is_ok());
         if verified {
             let lock = host.lock(TASKS, &task.to_string()).await?;
             let live = repository.pull(pull.number).await?;

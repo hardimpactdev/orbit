@@ -37,8 +37,7 @@ pub(crate) async fn approval(
     else {
         // No review of its own: the head may hold an approval carried from an earlier one.
         let group = crate::tasks::find(task).await?;
-        let mut carried = workflow::carry::approvals(&[(&group, commit)]).await?;
-        return Ok(carried.pop().map(|carried| carried.review));
+        return workflow::carry::approval(&group, commit).await;
     };
     if !row.try_get::<bool>(0).map_err(database_error)? {
         return Ok(None);
@@ -83,23 +82,33 @@ pub(crate) fn verified_review(
 /// Check the latest reviewer receipt for each held head in one read. As in
 /// `approval()`, apply the parent/migration constraint *after* selecting the latest
 /// verdict. A pending feedback round also disqualifies the head for corrections.
+/// A head without a review of its own can hold an approval carried to it on the pull
+/// request number the page shows. The same statement reads that review, so a page
+/// reads each table once whatever it holds.
 pub(crate) async fn correction_approvals(
-    mut candidates: HashMap<i64, (&store::Row, workflow::HeldApproval)>,
+    mut candidates: HashMap<i64, (&store::Row, u64, workflow::HeldApproval)>,
 ) -> HostResult<Vec<(i64, workflow::HeldApproval)>> {
     let heads: Vec<_> = candidates
         .values()
-        .map(|(task, approval)| (task.id, approval.commit.as_str()))
+        .map(|(task, number, approval)| (task.id, approval.commit.as_str(), number))
         .collect();
     let rows = store::sql(
-        "SELECT h.task_id, h.receipt
+        "SELECT h.task_id, h.receipt, h.commit_sha, h.objectives_sha256
          FROM json_each(?1) c
-         JOIN task_handoffs h ON h.id = (
+         LEFT JOIN task_approval_carries k ON k.task_id = json_extract(c.value,'$[0]')
+              AND k.candidate_head = json_extract(c.value,'$[1]') AND k.pull_request = json_extract(c.value,'$[2]')
+              AND k.kind IS NOT NULL
+              AND k.review_handoff_id = (SELECT max(r.id) FROM task_handoffs r
+                                         WHERE r.task_id = k.task_id AND r.kind = 'review')
+         JOIN task_handoffs h ON h.id = coalesce((
             SELECT r.id FROM task_handoffs r
             JOIN task_agents a ON a.id = r.agent_id AND a.task_id = r.task_id
             WHERE r.task_id = json_extract(c.value,'$[0]') AND r.kind = 'review'
               AND r.commit_sha = json_extract(c.value,'$[1]') AND a.role = 'reviewer'
             ORDER BY r.id DESC LIMIT 1
-         )
+         ), k.review_handoff_id)
+         JOIN task_agents reviewer ON reviewer.id = h.agent_id AND reviewer.task_id = h.task_id
+              AND reviewer.role = 'reviewer'
          JOIN task_workflows w ON w.task_id = h.task_id
          WHERE coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
            AND NOT EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id=h.task_id AND f.completed_at IS NULL)",
@@ -109,30 +118,19 @@ pub(crate) async fn correction_approvals(
     let mut verified = Vec::new();
     for row in rows {
         let id = row.try_get::<i64>(0).map_err(database_error)?;
-        let Some((task, approval)) = candidates.remove(&id) else {
+        let Some((task, _, approval)) = candidates.remove(&id) else {
             continue;
         };
         let json: String = row.try_get(1).map_err(database_error)?;
-        if let Ok(review) = serde_json::from_str(&json)
-            && verified_review(task, &approval.commit, review).is_some()
-        {
-            verified.push((id, approval));
-        }
-    }
-    // The heads left have no review of their own that approves them; an approval may have been carried to some. Asked for
-    // every page alike, so a page runs the same statements whatever it holds.
-    let heads: Vec<_> = candidates
-        .values()
-        .map(|(task, approval)| (*task, &approval.commit))
-        .collect();
-    let carried: Vec<_> = workflow::carry::approvals(&heads)
-        .await?
-        .into_iter()
-        .filter(|carried| !carried.feedback)
-        .map(|carried| carried.task)
-        .collect();
-    for id in carried {
-        if let Some((_, approval)) = candidates.remove(&id) {
+        let reviewed: String = row.try_get(2).map_err(database_error)?;
+        let approved = if reviewed == approval.commit.as_str() {
+            serde_json::from_str(&json)
+                .is_ok_and(|review| verified_review(task, &approval.commit, review).is_some())
+        } else {
+            let assessed: Option<String> = row.try_get(3).map_err(database_error)?;
+            workflow::carry::verified(task, &reviewed, assessed.as_deref(), &json)?.is_some()
+        };
+        if approved {
             verified.push((id, approval));
         }
     }

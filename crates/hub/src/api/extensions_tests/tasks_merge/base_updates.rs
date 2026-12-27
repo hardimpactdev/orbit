@@ -248,7 +248,7 @@ pub(super) async fn delivered(github: &MockGitHub, remote: &Remote, task: i64, h
     });
     for (statement, value) in [
         (
-            "INSERT INTO task_feedback_fixups (task_id, source) VALUES (?1, ?2)",
+            "INSERT INTO task_feedback_fixups (task_id, source, brief) VALUES (?1, ?2, 'lint (failure)')",
             source,
         ),
         (

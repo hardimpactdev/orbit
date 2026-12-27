@@ -7003,16 +7003,14 @@ pub(crate) async fn page_state(
             && workflow.publish_operation.is_none()
             && !editing(task, Some(&workflow))
             && let Step::Approved(commit) = workflow.step
-            && data
-                .card
-                .pull
-                .as_ref()
-                .is_some_and(|pull| pull.commit == commit)
+            && let Some(pull) = data.card.pull.as_ref()
+            && pull.commit == commit
         {
             candidates.insert(
                 task.id,
                 (
                     task,
+                    pull.number,
                     HeldApproval {
                         commit,
                         approval_id: workflow.review_approval_id,
