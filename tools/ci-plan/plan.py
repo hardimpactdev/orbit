@@ -2,10 +2,11 @@
 
 import argparse
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 import hashlib
 import json
+import os
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
@@ -384,6 +385,7 @@ class Plan:
     docs: bool
     proof: bool
     nightly: bool = False  # the Core YAML nightly updater's feature-enabled clippy and tests
+    direct: list[str] = field(default_factory=list)  # packages that own or read a changed path, for attribution
 
     def outputs(self):
         return {
@@ -459,6 +461,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     if releases_only:
         return binaries
 
+    direct = set(sources)
     all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
     all_tests |= full or any(
         p.startswith("tools/ci-plan/") and not PurePosixPath(p).name.startswith("test_")
@@ -482,7 +485,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 binaries,
                 full or docs or ".github/workflows/ci.yml" in changed,
-                proof, nightly or CORE_YAML in tests)
+                proof, nightly or CORE_YAML in tests, sorted(direct))
 
 
 def with_base(root, base, changed, full=False, *, releases_only=False):
@@ -554,6 +557,42 @@ def plan_paths(root, changed, base=None):
     return orbit, selection
 
 
+def scope_identity(root):
+    """What the scope was computed for: this run attempt and the merge commit it checked out."""
+    merge, base, head = run("git", "rev-list", "--parents", "-n", "1", "HEAD", cwd=root).decode().split()
+    if head != os.environ["PULL_REQUEST_HEAD"]:
+        raise SystemExit("the checkout does not merge the pull request's head")
+    repository = os.environ["GITHUB_REPOSITORY"]
+    return {
+        "repository": repository,
+        "workflow": os.environ["GITHUB_WORKFLOW_REF"].partition("@")[0].removeprefix(f"{repository}/"),
+        "run": int(os.environ["GITHUB_RUN_ID"]),
+        "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        "pull_request": int(os.environ["PULL_REQUEST"]),
+        "base": base,
+        "head": head,
+        "merge": merge,
+        "tree": run("git", "rev-parse", "HEAD^{tree}", cwd=root).decode().strip(),
+    }
+
+
+def write_scope(root, file):
+    """Publishes what the pull request's whole diff can break. A diff only: `--paths` is a narrowed local selection."""
+    identity = scope_identity(root)
+    changed = changed_paths(root, identity["base"])
+    precise = changed - surfaces.planner_inputs(changed)
+    graphs = surfaces.load_graphs(root)
+    selection = surfaces.select(precise, root, graphs)
+    orbit = with_base(root, identity["base"], selection.orbit_paths)
+    known = set(metadata(root).paths)
+    text = json.dumps(surfaces.attribution_scope(
+        identity, root, changed, graphs, selection, orbit_known=known,
+        orbit_direct=set(orbit.direct), orbit_affected=set(orbit.packages)), separators=(",", ":"))
+    if len(text) > surfaces.SCOPE_BYTES:
+        raise SystemExit("the attribution scope is too large to publish")
+    Path(file).write_text(text)
+
+
 def release_paths(root, paths):
     """Project surfaces.select onto orbit_paths without loading Conn test graphs."""
     paths = paths - {""}
@@ -586,6 +625,8 @@ def main():
     parser.add_argument("--base", dest="base_option", help="same as the positional base")
     parser.add_argument(RELEASES_ONLY_FLAG, action="store_true", help="print only the releases output")
     parser.add_argument("--paths", nargs="+", help="plan these paths instead of a diff (local use)")
+    parser.add_argument("--scope", metavar="FILE",
+                        help="write the checked-out pull request's failure attribution scope and print nothing")
     parser.add_argument("--explain", action="store_true", help="also print why to stderr")
     args = parser.parse_args()
     if args.base_option is not None:
@@ -593,6 +634,11 @@ def main():
             parser.error("give the base only once")
         args.base = args.base_option
     root = Path(run("git", "rev-parse", "--show-toplevel").decode().strip()).resolve()
+    if args.scope:
+        if args.base or args.paths or args.releases_only:
+            parser.error("--scope reads the whole pull request diff and takes no selection")
+        write_scope(root, args.scope)
+        return
     if args.releases_only:
         publishing.enabled("builds-main")  # Validate the same trusted switch as outputs().
         if args.paths:

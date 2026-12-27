@@ -29,6 +29,9 @@ use crate::{
     db::{self, instances},
 };
 
+#[path = "tasks_merge/actions.rs"]
+mod actions;
+
 #[path = "tasks_merge/webhook.rs"]
 mod webhook;
 
@@ -63,6 +66,8 @@ const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 /// A synthetic merge group commit.
 const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
 const ACTIONS_TOKEN: &str = "ghs_tasks_actions";
+/// The token that may only run failed jobs again.
+const RERUN_TOKEN: &str = "ghs_tasks_actions_rerun";
 /// The first job ID the fixture gives a run with a log.
 const JOB: u64 = 9000;
 const BUILD_NODE: &str = "factory-build";
@@ -129,6 +134,8 @@ struct GitHub {
     merge_status: StatusCode,
     break_merge_response: bool,
     enqueue_error: Option<Value>,
+    /// The published head's workflow run and those of other work.
+    ci: actions::Actions,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -166,6 +173,8 @@ fn merge_app_on(
         )
         .route("/pulls", get(open_pulls))
         .route("/pulls/{number}", get(pull).patch(close_pull))
+        .route("/pulls/{number}/files", get(actions::files))
+        .route("/git/commits/{sha}", get(actions::commit))
         .route("/pulls/{number}/reviews", get(pull_reviews))
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
         .route(
@@ -201,27 +210,7 @@ fn merge_app_on(
                 Json(json!({"id": 1, "full_name": "acme/probe-project"}))
             }),
         )
-        .route("/repositories/1/actions/runs/7", get(|State(github): State<MockGitHub>|async move {Json(json!({
-          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":github.lock().unwrap().run_head.unwrap_or(MOVED),
-          "event":"pull_request","status":"completed","conclusion":"success",
-          "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
-        }))}))
-        .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(|State(github): State<MockGitHub>|async move {Json(json!({
-          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":github.lock().unwrap().run_head.unwrap_or(MOVED),
-          "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}]
-        }))}))
-        .route("/repositories/1/actions/runs/8", get(||async {Json(json!({
-          "id":8,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":MOVED,
-          "event":"pull_request","status":"in_progress","conclusion":null,
-          "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
-        }))}))
-        .route("/repositories/1/actions/runs/8/attempts/1/jobs", get(||async {Json(json!({
-          "total_count":2,"jobs":[{"id":JOB,"run_id":8,"run_attempt":1,"name":"verify","head_sha":MOVED,
-          "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"},
-          {"id":JOB+1,"run_id":8,"run_attempt":1,"name":"optional","head_sha":MOVED,
-          "status":"in_progress","conclusion":null,"created_at":"2026-01-01T00:00:00Z"}]
-        }))}))
-        .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
+        .nest("/repositories/1/actions", actions::routes())
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&github),
             record_request,
@@ -297,16 +286,26 @@ async fn mint(
     State(github): State<MockGitHub>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     app_auth(&headers);
     if let Some(ids) = body.get("repository_ids") {
         assert_eq!(ids, &json!([1]));
-        assert_eq!(body["permissions"], json!({"actions": "read"}));
-        return Json(json!({
-            "token": ACTIONS_TOKEN, "permissions": {"actions": "read", "metadata": "read"},
+        let level = body["permissions"]["actions"].as_str().unwrap();
+        assert_eq!(body["permissions"], json!({"actions": level}));
+        if level == "write" && github.lock().unwrap().ci.read_only {
+            let refused = json!({"message": "The permissions requested are not granted to this installation."});
+            return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(refused)));
+        }
+        let token = if level == "write" {
+            RERUN_TOKEN
+        } else {
+            ACTIONS_TOKEN
+        };
+        return Ok(Json(json!({
+            "token": token, "permissions": {"actions": level, "metadata": "read"},
             "repositories": [{"id": 1}],
             "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
-        }));
+        })));
     }
     assert!([json!(["probe-project"]), json!(["orbit"])].contains(&body["repositories"]));
     let permissions = &body["permissions"];
@@ -327,10 +326,10 @@ async fn mint(
             TOKEN
         }
     };
-    Json(json!({
+    Ok(Json(json!({
         "token": token, "permissions": permissions,
         "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
-    }))
+    })))
 }
 
 fn app_bot() -> Value {
@@ -367,8 +366,22 @@ async fn pull(
     if github.lock().unwrap().gone.contains(&number) {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(pull) = github.lock().unwrap().pulls.get(&number) {
-        return Json(pull.clone()).into_response();
+    {
+        let github = github.lock().unwrap();
+        let files = actions::changed(&github, number);
+        let peer = github
+            .ci
+            .peers
+            .iter()
+            .any(|peer| peer.pull_request == Some(number));
+        if let Some(mut pull) = github.pulls.get(&number).cloned().or_else(|| {
+            let mut pull = peer.then(|| pull_json(number, "other-work"))?;
+            pull["head"]["sha"] = json!(actions::PEER_HEAD);
+            Some(pull)
+        }) {
+            pull["changed_files"] = json!(files.len());
+            return Json(pull).into_response();
+        }
     }
     let mut pr = pull_json(number, BRANCH);
     match number {
@@ -496,6 +509,7 @@ async fn checks(
     if sha == BASE && github.base_fails {
         return Err(StatusCode::BAD_GATEWAY);
     }
+    actions::note_base(&mut github);
     let actions = match sha.as_str() {
         BASE | GROUP => github
             .commits
@@ -518,8 +532,14 @@ async fn checks(
         if let Some(app) = github.check_apps.get(name) {
             run["app"] = app.clone();
         }
-        if let Some(job) = job_id(&github, name) {
-            let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
+        let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
+        let job = if matches!(sha.as_str(), BASE | GROUP) {
+            actions::base_job(&github, &sha, name)
+                .or_else(|| Some((workflow, job_id(&github, name)?)))
+        } else {
+            actions::head_job(&github, name).map(|job| (workflow, job))
+        };
+        if let Some((workflow, job)) = job {
             run["id"] = json!(job);
             run["details_url"] = json!(format!(
                 "https://github.com/acme/probe-project/actions/runs/{workflow}/job/{job}"
@@ -569,26 +589,6 @@ async fn statuses(
 fn job_id(github: &GitHub, name: &str) -> Option<u64> {
     let index = github.logs.keys().position(|logged| *logged == name)?;
     Some(JOB + u64::try_from(index).unwrap())
-}
-
-async fn job_log(
-    State(github): State<MockGitHub>,
-    Path(job): Path<u64>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
-    let github = github.lock().unwrap();
-    let index = usize::try_from(job - JOB).unwrap();
-    match github.logs.values().nth(index).cloned() {
-        Some(Ok(log)) => log.into_response(),
-        Some(Err(status)) => (
-            axum::http::StatusCode::from_u16(status).unwrap(),
-            Json(json!({"message": "unavailable"})),
-        )
-            .into_response(),
-        None => panic!("unexpected job {job}"),
-    }
 }
 
 async fn merge_pull(

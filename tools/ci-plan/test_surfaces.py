@@ -1,6 +1,7 @@
 """The monorepo selector on fake Cargo graphs: fast, no cargo. The real graphs are checked in
 monorepo/test_check.py, which runs where every toolchain is installed."""
 
+import importlib.util
 from pathlib import Path
 import sys
 import tempfile
@@ -77,6 +78,45 @@ def orbit_workspace(root, packages):
                      "manifest_path": str(manifest), "targets": [{"doctest": False}]})
         nodes.append({"id": name, "deps": [{"pkg": dep, "dep_kinds": [{"kind": None}]} for dep in deps]})
     return plan.Workspace(root, {"packages": rows, "workspace_members": list(packages), "resolve": {"nodes": nodes}})
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER_FIXTURE = ROOT / "crates/hub-projects/src/github/actions/testdata/gpui-runner.txt"
+
+
+def runner_fixture():
+    """Failed runs of conn/apps/gpui/scripts/run-tests-parallel.py as its `main` prints them, by case."""
+    spec = importlib.util.spec_from_file_location("gpui_runner", ROOT / "conn/apps/gpui/scripts/run-tests-parallel.py")
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+
+    def libtest(file, tests, message="not reconnected"):
+        details = "".join(f"---- {test} stdout ----\n\nthread '{test}' (81) panicked at {file}:201:5:\n{message}\n"
+                          "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n" for test in tests)
+        listed = "".join(f"    {test}\n" for test in tests)
+        return (f"\nrunning {len(tests) + 9} tests\n" + "".join(f"test {test} ... FAILED\n" for test in tests)
+                + f"\nfailures:\n\n{details}\nfailures:\n{listed}\n"
+                f"test result: FAILED. 9 passed; {len(tests)} failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n")
+
+    device = "crates/conn-panel-device/src/tests/hub_hosts.rs"
+    one = ("conn-panel-device (lib)", 101, libtest(device, ["tests::hub_hosts::hub_host_reconnects"]))
+    many = ("conn-app (lib)", 101, libtest("crates/conn-app/src/lib.rs", [f"tests::many::case_{i}" for i in range(30)], "x" * 150))
+    crash = ("conn-cef-host :: live_cef (test)", 101,
+             "starting\nthread 'main' (9) panicked at crates/conn-cef-host/tests/live_cef.rs:33:9:\nhost did not exit\n")
+    doctest = ("workspace --doc", 101, "   Doc-tests conn_ui\n"
+               + libtest("crates/conn-ui/src/lib.rs", ["crates/conn-ui/src/lib.rs - button (line 12)"])
+               + "error: doctest failed, to rerun pass `-p conn-ui --doc`\n")
+    crowd = [(f"conn-crate{i} (lib)", 101, libtest(f"crates/conn-crate{i}/src/lib.rs", [f"tests::t{j}" for j in range(3)], "y" * 90))
+             for i in range(18)]
+    text = ""
+    for name, failed in (("one", [one]), ("many", [one, many]), ("crash", [crash]), ("doctest", [doctest]), ("crowd", crowd)):
+        text += f"=== {name}\n"
+        for label, rc, out in failed:
+            result = next((f" — {line}" for line in reversed(out.splitlines()) if "test result:" in line), "")
+            text += f"  [FAILED (exit {rc})   1.2s] {label}{result}\n--- output: {label} ---\n{out}\n--- end: {label} ---\n"
+        text += runner.failure_recap(failed, 12.3) + "\n##[error]Process completed with exit code 1.\n"
+    return text
 
 
 class SelectorTests(unittest.TestCase):
@@ -1040,6 +1080,111 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(other_ios.orbit_paths, set())
         self.assertTrue(other_ios.ios)
 
+    def scope(self, *paths, orbit=None):
+        """The published scope of a diff over the fake Conn graphs and an Orbit workspace."""
+        orbit = orbit or self.orbit
+        selection = self.select(*(set(paths) - surfaces.planner_inputs(set(paths))))
+        planned = plan.plan(orbit, None, selection.orbit_paths)
+        return surfaces.attribution_scope(
+            {"run": 1}, Path(__file__).resolve().parents[2], set(paths), self.graphs, selection,
+            orbit_known=set(orbit.paths),
+            orbit_direct=set(planned.direct), orbit_affected=set(planned.packages))
+
+    def test_attribution_uses_consumers_and_recent_peers(self):
+        """The planner's half: what a whole diff can break, to the package. The Hub compares it with recent peers
+        (crates/hub/src/api/extensions_tests/tasks_merge/red_ci.rs, the test of the same name)."""
+        self.orbit = orbit_workspace(self.root / "orbit", {
+            "orbit-proto": ("crates/proto", []),
+            "orbit-agent": ("crates/agent", ["orbit-proto"]),
+            "orbit-hub": ("crates/hub", ["orbit-agent"]),
+            "orbit-dns": ("crates/dns", []),
+        })
+        self.orbit.dev["orbit-dns"].add("orbit-proto")
+        # Prose reaches no package, whichever job runs a whole workspace.
+        prose = self.scope("docs/guide.md")
+        self.assertEqual((prose["direct"], prose["related"], prose["suites"]), ([], [], []))
+        self.assertTrue(prose["complete"])
+        self.assertLessEqual({"conn-panel-browser", "orbit-agent", "conn-server"}, set(prose["known"]))
+        # Normal and build consumers follow transitively; a dev consumer is one hop.
+        self.assertEqual(self.scope("crates/proto/src/lib.rs")["related"],
+                         ["orbit-agent", "orbit-hub", "orbit-proto", "remote-control"])
+        dns = self.scope("crates/dns/src/lib.rs")
+        self.assertEqual((dns["direct"], dns["related"]), (["orbit-dns"], ["orbit-dns", "orbit-proto"]))
+        # A Conn crate reaches its users in the other workspaces, never the whole Desktop workspace its job tests.
+        wire = self.scope("conn/apps/server/crates/conn-ws/src/lib.rs")
+        self.assertEqual(wire["direct"], ["conn-ws"])
+        self.assertLessEqual({"conn-desktop", "conn-state", "conn-server"}, set(wire["related"]))
+        self.assertNotIn("conn-panel-browser", wire["related"])
+        self.assertIn("conn-panel-browser", wire["known"])
+        self.assertIn("conn-cache", self.scope("conn/crates/conn-testkit/src/lib.rs")["related"])
+        # Both ends of a rename, a deletion among them, and a change in both products.
+        both = self.scope("crates/dns/src/old.rs", "crates/agent/src/new.rs", "conn/crates/conn-theme/src/gone.rs")
+        self.assertEqual(both["direct"], ["conn-theme", "orbit-agent", "orbit-dns"])
+        self.assertEqual(both["paths"], sorted(both["paths"]))
+        self.assertEqual(len(both["paths"]), 3)
+        # A workspace manifest reaches every member.
+        self.assertIn("conn-panel-browser", self.scope("conn/apps/gpui/Cargo.lock")["related"])
+        # A planner or workflow edit relates to the planning suites and the workflow it edits, and calls no package
+        # affected only because it runs every check.
+        def suites(*paths):
+            return {(entry["job"], entry["suite"], entry["prefix"]) for entry in self.scope(*paths)["suites"]}
+
+        planner = self.scope("tools/ci-plan/plan.py", "crates/dns/src/lib.rs")
+        self.assertEqual(planner["related"], dns["related"])
+        self.assertIn("tools/ci-plan/plan.py", planner["paths"])
+        lint, tooling = "Format and planner tests", "CI and monorepo tooling"
+        self.assertLessEqual({(lint, "unittest", "test_plan."), (tooling, "unittest", "monorepo.test_check.")},
+                             suites("tools/ci-plan/plan.py"))
+        self.assertIn(("Conn iOS / ", "", ""), suites(".github/workflows/conn-ios-checks.yml"))
+        # One job runs independent suites: a change relates only to those that test it, never to the whole job.
+        static_php = suites("tools/static-php/build.py")
+        self.assertTrue(static_php)
+        self.assertTrue(all(job == tooling and not prefix.startswith("monorepo.") for job, _, prefix in static_php))
+        self.assertIn((tooling, "bun", "proofs/offline/"), suites("proofs/run.ts"))
+        self.assertEqual(suites("crates/dns/src/lib.rs"), set())
+        # Two suites of that job have a `test_check.py` each: only the changed one's classes are named.
+        cli = "test_check.ManagedCliCheckTests."
+        router = {prefix for _, _, prefix in suites("tools/provider-proofs/ai-router-release/check.py")}
+        self.assertIn("test_check.Probes.", router)
+        self.assertFalse(router & {cli, "test_check."})
+        self.assertEqual({prefix for _, _, prefix in suites("tools/provider-proofs/managed-cli/check.py")}, {cli})
+        self.assertLessEqual({cli} | router, {prefix for _, _, prefix in suites("crates/core-yaml/core.yaml")})
+        # A selection that runs every check for an unknown path relates to no suite either.
+        self.assertEqual(suites("newthing/file.txt"), set())
+        # A path the selector does not know leaves the scope incomplete, so it proves nothing unrelated.
+        self.assertFalse(self.scope("newthing/file.txt")["complete"])
+
+    def test_scope_job_names_are_the_workflows_own(self):
+        root = Path(__file__).resolve().parents[2]
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(set(surfaces.CHECK_JOB_NAMES), set(surfaces.CHECK_JOBS))
+        for name in (surfaces.SCOPE_AGGREGATE, *surfaces.CHECK_JOB_NAMES.values()):
+            with self.subTest(name):
+                shown = name.removesuffix(" / ")
+                self.assertIn(f"    name: {shown}" + ("$" if shown.endswith("(") else "\n"), ci)
+        # The aggregate needs the verdict, and the verdict every check job.
+        required = ci[ci.index("\n  required:\n"):]
+        self.assertRegex(required[:required.index("steps:")], r"needs: \[[^\]]*\bverdict\b")
+        for job, folder, *_ in surfaces.UNITTEST_SUITES:
+            self.assertTrue(list((root / folder).glob("test_*.py")), folder)
+            self.assertIn(job, surfaces.CHECK_JOB_NAMES)
+
+    def test_the_hub_reads_the_scope_the_planner_writes(self):
+        root = Path(__file__).resolve().parents[2]
+        attribution = (root / "crates/ext-tasks/src/pulls/attribution.rs").read_text()
+        for prefix in surfaces.PLANNER_INPUTS:
+            self.assertIn(f'"{prefix}"', attribution)
+        reader = (root / "crates/hub-projects/src/github/actions/failures.rs").read_text()
+        self.assertIn(f"const SCOPE_VERSION: u32 = {surfaces.SCOPE_VERSION};", reader)
+        self.assertIn(f"const SCOPE_BYTES: usize = {surfaces.SCOPE_BYTES // 1024} * 1024;", reader)
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertIn(f"name: ci-scope-v{surfaces.SCOPE_VERSION}-attempt-${{{{ github.run_attempt }}}}", ci)
+
+    def test_the_hub_reads_what_the_gpui_test_runner_prints(self):
+        """The fixture the Hub's log reader is tested on is this runner's real output, so neither changes alone:
+        `python3 tools/ci-plan/test_surfaces.py write-runner-fixture` writes it again."""
+        self.assertEqual(RUNNER_FIXTURE.read_text(), runner_fixture())
+
     def test_glob_star_does_not_cross_folders(self):
         self.assertTrue(surfaces.match("conn/README.md", "conn/*.md"))
         self.assertFalse(surfaces.match("conn/crates/a/README.md", "conn/*.md"))
@@ -1096,4 +1241,7 @@ class SelectorTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["write-runner-fixture"]:
+        RUNNER_FIXTURE.write_text(runner_fixture())
+    else:
+        unittest.main()

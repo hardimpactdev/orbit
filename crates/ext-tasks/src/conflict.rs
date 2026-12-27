@@ -493,7 +493,7 @@ async fn admissible(
             },
         );
     }
-    if task.attention.is_some() {
+    if crate::pulls::blocked(task) {
         return Err(held(
             "The task needs attention. Clear the reason it names before resolving conflicts.",
         )
@@ -959,7 +959,7 @@ async fn check(
         }
         // Without its Instance, a round whose first turn never went out cannot go on.
         if matches!(saved, Saved::Active(_))
-            && task.attention.is_none()
+            && !crate::pulls::blocked(&task)
             && workflow::conflict_view(id)
                 .await?
                 .is_some_and(|view| view.unacknowledged.is_some())

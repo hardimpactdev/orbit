@@ -1,0 +1,1069 @@
+=== one
+  [FAILED (exit 101)   1.2s] conn-panel-device (lib) — test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-panel-device (lib) ---
+
+running 10 tests
+test tests::hub_hosts::hub_host_reconnects ... FAILED
+
+failures:
+
+---- tests::hub_hosts::hub_host_reconnects stdout ----
+
+thread 'tests::hub_hosts::hub_host_reconnects' (81) panicked at crates/conn-panel-device/src/tests/hub_hosts.rs:201:5:
+not reconnected
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::hub_hosts::hub_host_reconnects
+
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-panel-device (lib) ---
+==> failure recap (full output above)
+FAILED conn-panel-device (lib) (exit 101)
+  thread 'tests::hub_hosts::hub_host_reconnects' (81) panicked at crates/conn-panel-device/src/tests/hub_hosts.rs:201:5:
+  not reconnected
+==> 1 test target(s) failed in 12.3s
+##[error]Process completed with exit code 1.
+=== many
+  [FAILED (exit 101)   1.2s] conn-panel-device (lib) — test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-panel-device (lib) ---
+
+running 10 tests
+test tests::hub_hosts::hub_host_reconnects ... FAILED
+
+failures:
+
+---- tests::hub_hosts::hub_host_reconnects stdout ----
+
+thread 'tests::hub_hosts::hub_host_reconnects' (81) panicked at crates/conn-panel-device/src/tests/hub_hosts.rs:201:5:
+not reconnected
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::hub_hosts::hub_host_reconnects
+
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-panel-device (lib) ---
+  [FAILED (exit 101)   1.2s] conn-app (lib) — test result: FAILED. 9 passed; 30 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-app (lib) ---
+
+running 39 tests
+test tests::many::case_0 ... FAILED
+test tests::many::case_1 ... FAILED
+test tests::many::case_2 ... FAILED
+test tests::many::case_3 ... FAILED
+test tests::many::case_4 ... FAILED
+test tests::many::case_5 ... FAILED
+test tests::many::case_6 ... FAILED
+test tests::many::case_7 ... FAILED
+test tests::many::case_8 ... FAILED
+test tests::many::case_9 ... FAILED
+test tests::many::case_10 ... FAILED
+test tests::many::case_11 ... FAILED
+test tests::many::case_12 ... FAILED
+test tests::many::case_13 ... FAILED
+test tests::many::case_14 ... FAILED
+test tests::many::case_15 ... FAILED
+test tests::many::case_16 ... FAILED
+test tests::many::case_17 ... FAILED
+test tests::many::case_18 ... FAILED
+test tests::many::case_19 ... FAILED
+test tests::many::case_20 ... FAILED
+test tests::many::case_21 ... FAILED
+test tests::many::case_22 ... FAILED
+test tests::many::case_23 ... FAILED
+test tests::many::case_24 ... FAILED
+test tests::many::case_25 ... FAILED
+test tests::many::case_26 ... FAILED
+test tests::many::case_27 ... FAILED
+test tests::many::case_28 ... FAILED
+test tests::many::case_29 ... FAILED
+
+failures:
+
+---- tests::many::case_0 stdout ----
+
+thread 'tests::many::case_0' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_1 stdout ----
+
+thread 'tests::many::case_1' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_2 stdout ----
+
+thread 'tests::many::case_2' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_3 stdout ----
+
+thread 'tests::many::case_3' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_4 stdout ----
+
+thread 'tests::many::case_4' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_5 stdout ----
+
+thread 'tests::many::case_5' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_6 stdout ----
+
+thread 'tests::many::case_6' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_7 stdout ----
+
+thread 'tests::many::case_7' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_8 stdout ----
+
+thread 'tests::many::case_8' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_9 stdout ----
+
+thread 'tests::many::case_9' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_10 stdout ----
+
+thread 'tests::many::case_10' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_11 stdout ----
+
+thread 'tests::many::case_11' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_12 stdout ----
+
+thread 'tests::many::case_12' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_13 stdout ----
+
+thread 'tests::many::case_13' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_14 stdout ----
+
+thread 'tests::many::case_14' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_15 stdout ----
+
+thread 'tests::many::case_15' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_16 stdout ----
+
+thread 'tests::many::case_16' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_17 stdout ----
+
+thread 'tests::many::case_17' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_18 stdout ----
+
+thread 'tests::many::case_18' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_19 stdout ----
+
+thread 'tests::many::case_19' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_20 stdout ----
+
+thread 'tests::many::case_20' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_21 stdout ----
+
+thread 'tests::many::case_21' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_22 stdout ----
+
+thread 'tests::many::case_22' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_23 stdout ----
+
+thread 'tests::many::case_23' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_24 stdout ----
+
+thread 'tests::many::case_24' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_25 stdout ----
+
+thread 'tests::many::case_25' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_26 stdout ----
+
+thread 'tests::many::case_26' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_27 stdout ----
+
+thread 'tests::many::case_27' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_28 stdout ----
+
+thread 'tests::many::case_28' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::many::case_29 stdout ----
+
+thread 'tests::many::case_29' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::many::case_0
+    tests::many::case_1
+    tests::many::case_2
+    tests::many::case_3
+    tests::many::case_4
+    tests::many::case_5
+    tests::many::case_6
+    tests::many::case_7
+    tests::many::case_8
+    tests::many::case_9
+    tests::many::case_10
+    tests::many::case_11
+    tests::many::case_12
+    tests::many::case_13
+    tests::many::case_14
+    tests::many::case_15
+    tests::many::case_16
+    tests::many::case_17
+    tests::many::case_18
+    tests::many::case_19
+    tests::many::case_20
+    tests::many::case_21
+    tests::many::case_22
+    tests::many::case_23
+    tests::many::case_24
+    tests::many::case_25
+    tests::many::case_26
+    tests::many::case_27
+    tests::many::case_28
+    tests::many::case_29
+
+test result: FAILED. 9 passed; 30 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-app (lib) ---
+==> failure recap (full output above)
+FAILED conn-panel-device (lib) (exit 101)
+  thread 'tests::hub_hosts::hub_host_reconnects' (81) panicked at crates/conn-panel-device/src/tests/hub_hosts.rs:201:5:
+  not reconnected
+FAILED conn-app (lib) (exit 101)
+  thread 'tests::many::case_0' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_1' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_2' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_3' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_4' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_5' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_6' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  thread 'tests::many::case_7' (81) panicked at crates/conn-app/src/lib.rs:201:5:
+  not shown in full (23): tests::many::case_7, tests::many::case_8, tests::many::case_9, tests::many::case_10, tests::many::case_11, tests::many::case_12, tests::many::case_13, tests::many::case_14, tests::many::case_15 and 14 more
+==> 2 test target(s) failed in 12.3s
+##[error]Process completed with exit code 1.
+=== crash
+  [FAILED (exit 101)   1.2s] conn-cef-host :: live_cef (test)
+--- output: conn-cef-host :: live_cef (test) ---
+starting
+thread 'main' (9) panicked at crates/conn-cef-host/tests/live_cef.rs:33:9:
+host did not exit
+
+--- end: conn-cef-host :: live_cef (test) ---
+==> failure recap (full output above)
+FAILED conn-cef-host :: live_cef (test) (exit 101)
+  thread 'main' (9) panicked at crates/conn-cef-host/tests/live_cef.rs:33:9:
+  host did not exit
+==> 1 test target(s) failed in 12.3s
+##[error]Process completed with exit code 1.
+=== doctest
+  [FAILED (exit 101)   1.2s] workspace --doc — test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: workspace --doc ---
+   Doc-tests conn_ui
+
+running 10 tests
+test crates/conn-ui/src/lib.rs - button (line 12) ... FAILED
+
+failures:
+
+---- crates/conn-ui/src/lib.rs - button (line 12) stdout ----
+
+thread 'crates/conn-ui/src/lib.rs - button (line 12)' (81) panicked at crates/conn-ui/src/lib.rs:201:5:
+not reconnected
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    crates/conn-ui/src/lib.rs - button (line 12)
+
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+error: doctest failed, to rerun pass `-p conn-ui --doc`
+
+--- end: workspace --doc ---
+==> failure recap (full output above)
+FAILED workspace --doc (exit 101)
+  thread 'crates/conn-ui/src/lib.rs - button (line 12)' (81) panicked at crates/conn-ui/src/lib.rs:201:5:
+  not reconnected
+==> 1 test target(s) failed in 12.3s
+##[error]Process completed with exit code 1.
+=== crowd
+  [FAILED (exit 101)   1.2s] conn-crate0 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate0 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate0/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate0/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate0/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate0 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate1 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate1 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate1/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate1/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate1/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate1 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate2 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate2 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate2/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate2/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate2/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate2 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate3 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate3 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate3/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate3/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate3/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate3 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate4 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate4 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate4/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate4/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate4/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate4 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate5 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate5 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate5/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate5/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate5/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate5 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate6 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate6 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate6/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate6/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate6/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate6 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate7 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate7 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate7/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate7/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate7/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate7 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate8 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate8 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate8/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate8/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate8/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate8 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate9 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate9 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate9/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate9/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate9/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate9 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate10 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate10 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate10/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate10/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate10/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate10 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate11 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate11 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate11/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate11/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate11/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate11 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate12 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate12 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate12/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate12/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate12/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate12 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate13 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate13 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate13/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate13/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate13/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate13 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate14 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate14 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate14/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate14/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate14/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate14 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate15 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate15 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate15/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate15/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate15/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate15 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate16 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate16 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate16/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate16/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate16/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate16 (lib) ---
+  [FAILED (exit 101)   1.2s] conn-crate17 (lib) — test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+--- output: conn-crate17 (lib) ---
+
+running 12 tests
+test tests::t0 ... FAILED
+test tests::t1 ... FAILED
+test tests::t2 ... FAILED
+
+failures:
+
+---- tests::t0 stdout ----
+
+thread 'tests::t0' (81) panicked at crates/conn-crate17/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t1 stdout ----
+
+thread 'tests::t1' (81) panicked at crates/conn-crate17/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::t2 stdout ----
+
+thread 'tests::t2' (81) panicked at crates/conn-crate17/src/lib.rs:201:5:
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::t0
+    tests::t1
+    tests::t2
+
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+--- end: conn-crate17 (lib) ---
+==> failure recap (full output above)
+FAILED conn-crate0 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate0/src/lib.rs:201:5:
+  not shown in full (3): tests::t0, tests::t1, tests::t2
+FAILED conn-crate1 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate1/src/lib.rs:201:5:
+  not shown in full (3): tests::t0, tests::t1, tests::t2
+FAILED conn-crate2 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate2/src/lib.rs:201:5:
+  not shown in full (3): tests::t0, tests::t1, tests::t2
+FAILED conn-crate3 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate3/src/lib.rs:201:5:
+  not shown in full (3): tests::t0, tests::t1, tests::t2
+FAILED conn-crate4 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate4/src/lib.rs:201:5:
+  not shown in full (3): tests::t0, tests::t1, tests::t2
+FAILED conn-crate5 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate5/src/lib.rs:201:5:
+  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+  not shown in full (2): tests::t1, tests::t2
+FAILED conn-crate6 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate6/src/lib.rs:201:5:
+  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+  not shown in full (2): tests::t1, tests::t2
+FAILED conn-crate7 (lib) (exit 101)
+  thread 'tests::t0' (81) panicked at crates/conn-crate7/src/lib.rs:201:5:
+  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+  thread 'tests::t1' (81) panicked at crates/conn-crate7/src/lib.rs:201:5:
+  not shown in full (2): tests::t1, tests::t2
+also FAILED (10): conn-crate8 (lib), conn-crate9 (lib), conn-crate10 (lib), conn-crate11 (lib), conn-crate12 (lib), conn-crate13 (lib), conn-crate14 (lib), conn-crate15 (lib), conn-crate16 (lib), conn-crate17 (lib)
+==> 18 test target(s) failed in 12.3s
+##[error]Process completed with exit code 1.

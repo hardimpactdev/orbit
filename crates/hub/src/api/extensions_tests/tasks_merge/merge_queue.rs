@@ -1162,3 +1162,77 @@ async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {
     })
     .await;
 }
+
+/// "Update branch" while Orbit asks about the old head's CI moves the approval as ever, and the new head's checks answer
+/// the question. A held repeat still needs its repair documented, and the delivery the update proves unchanged does that.
+#[tokio::test]
+async fn updating_the_branch_answers_a_ci_question_and_keeps_a_documented_repair() {
+    let remote = Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        db::sql(
+            "INSERT INTO task_ci_retries (project_id, pull_request, head_sha, task_id, run_id, attempt, state,
+                 signatures, evidence, repeat_head_sha, repeat_handoff_id, claimed_at, updated_at)
+             SELECT project_id, 61, ?2, id, 5, 1, 'held', '[]', 'evidence', ?2,
+                 (SELECT MAX(id) FROM task_handoffs), ?3, ?3 FROM tasks WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(PENDING)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        db::sql(
+            "UPDATE tasks SET attention_reason = 'check_failed', attention_since = created_at,
+                 attention_message = 'Hosted CI needs a person: odd failure on ' || ?2 WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(remote.approved)
+        .statement()
+        .await
+        .unwrap();
+
+        let head = remote.merge();
+        base_updates::show(&github, head, "success");
+        denied(&app, &github, task, "tasks.pr_merge.ci_repeated_failure").await;
+        assert_eq!(
+            base_updates::standing(task).await,
+            (head.to_owned(), head.to_owned())
+        );
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        let asked = shown["data"]["attention"]["message"].as_str().unwrap();
+        let name = format!("ci-repeat-{}", &PENDING[..12]);
+        assert!(asked.contains(&name) && !asked.contains("odd failure"), "{asked}");
+
+        db::sql(
+            "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+             VALUES (?1, ?1, ?1, 'repair', 'delivery', ?2, ?3, ?4)",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(remote.approved)
+        .bind(json!({"verification_summary": format!("{name}: waited for the port")}).to_string())
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(merges(&github), [(61, head.to_owned())]);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
+    })
+    .await;
+}

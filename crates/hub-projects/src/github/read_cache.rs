@@ -21,6 +21,8 @@ pub enum Permission {
     Checks,
     /// GitHub Actions runs and jobs, for the Hub's Actions observation.
     Actions,
+    /// Runs one attributed failed job again. Only [`super::actions::failures::rerun`] asks for it.
+    ActionsRerun,
     /// Pull request summaries with their checks. The check rollup hangs under a commit, and in a private repository
     /// GitHub resolves a commit only with `contents: read`; `checks` and `statuses` then cover its entries.
     PullRequests,
@@ -41,6 +43,7 @@ impl Permission {
             Self::Contents => BTreeMap::from([("contents".to_owned(), "read".to_owned())]),
             Self::Checks => BTreeMap::from([("checks".to_owned(), "read".to_owned())]),
             Self::Actions => BTreeMap::from([("actions".to_owned(), "read".to_owned())]),
+            Self::ActionsRerun => BTreeMap::from([("actions".to_owned(), "write".to_owned())]),
             Self::PullRequests => ["pull_requests", "contents", "checks", "statuses"]
                 .map(|name| (name.to_owned(), "read".to_owned()))
                 .into(),

@@ -416,10 +416,11 @@ impl Plan {
     }
 }
 
-/// Nothing holds the task, and its pull request can still take a commit.
+/// Nothing holds the task, and its pull request can still take a commit. A question about the published head's hosted CI
+/// holds nothing: updating the branch is one answer to it, and the new head's checks are judged anew.
 fn unheld(group: &Row) -> bool {
     group.parent_id.is_none()
-        && group.attention.is_none()
+        && !crate::pulls::blocked(group)
         && group.merged_at.is_none()
         && group.ended_at.is_none()
 }

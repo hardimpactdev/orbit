@@ -55,6 +55,7 @@ sequenceDiagram
   %%> - a head GitHub lists no jobs for yet is read again 30 seconds, 2 minutes and 10 minutes after that first read, then left to the scheduled pass; a retry read that fails still counts, so the retries stay bounded
   G->>GH: Mint or reuse a repository-scoped installation token<br/>actions read · metadata read
   %%> What it does:
+  %%> - observation only reads; the one Actions write, a task pull request's single rerun, mints its own token (see `task/publish-and-merge`)
   %%> - uses the Hub's in-memory installation-token cache, narrowed to the source's repository ID; the token is never stored or logged
   alt authorization lost
     %% path: unknown
