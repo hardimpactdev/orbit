@@ -5,8 +5,8 @@
 //! - "Unpushed" means reachable from a local branch (or HEAD) and from no remote-tracking ref
 //!   (`--not --remotes`), so a commit already on any remote branch is not counted. Nothing
 //!   is fetched: remote refs are as the last fetch or push left them.
-//! - The working tree comes from [`crate::status::local_status`], the same read the status
-//!   stream uses; the upstream counts come from [`crate::status::remote_status`].
+//! - The working tree comes from the read the status stream uses, but names every untracked file
+//!   in a new folder: Orbit asks an agent to commit files by name. The upstream counts come from [`crate::status::remote_status`].
 //! - Every list is capped. Text from git (paths, branch names, subjects) is passed on as is;
 //!   no file content is read.
 
@@ -112,7 +112,7 @@ async fn unpushed_work_inner(cwd: &Path) -> VcsResult<Option<UnpushedWork>> {
     if repo::toplevel(cwd).await?.is_none() {
         return Ok(None);
     }
-    let local = status::local_status(cwd).await?;
+    let local = status::local_status_every_file(cwd).await?;
     let remote = status::remote_status(cwd).await?;
     let read = |op: &'static str, args: &[&str]| {
         optional_text(git(op, cwd, args.iter().copied()).timeout(repo::PROBE_TIMEOUT))

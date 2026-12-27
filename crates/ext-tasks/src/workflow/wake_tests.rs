@@ -5210,6 +5210,41 @@ async fn the_watchdog_decides_a_valid_receipt_held_by_a_leftover_background_wait
     assert_delivered(task, &fake).await;
 }
 
+/// The newest handoff ID holds a stale receipt and an earlier one the receipt of the clean HEAD: while a leftover wait
+/// keeps Conn's settle open, the watchdog reads both and delivers the one that names HEAD.
+#[laravel::test(app = app)]
+async fn the_watchdog_delivers_the_receipt_that_names_head_past_a_newer_stale_one(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, first) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(clean_work()));
+    let second = Uuid::now_v7().to_string();
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected the implementer")
+    };
+    active.nudged = true;
+    active.handoffs.push(second.clone());
+    store::save(task, &workflow).await.unwrap();
+    let stale = super::review_guard_tests::delivery_of(&commit(BASE));
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(second.clone(), ReceiptFile::Present(stale.to_string()));
+    assert!(
+        reconcile_active_turn(&fake.host(), task, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_delivered(task, &fake).await;
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), [second, first]);
+}
+
 /// Real background work without a receipt of this turn keeps the turn waiting: a valid receipt under another handoff
 /// ID (an earlier turn's) is never read, nothing is nudged, and the settle bound does not fire while Conn holds work.
 #[laravel::test(app = app)]

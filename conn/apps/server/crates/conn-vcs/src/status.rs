@@ -99,10 +99,19 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
 }
 
 pub async fn local_status(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
-    Box::pin(local_status_inner(cwd)).await
+    Box::pin(local_status_inner(cwd, None)).await
 }
 
-async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
+/// [`local_status`] with each untracked file named, never only its new folder. Git still names
+/// a nested repository as a folder, with a trailing `/`. The output keeps the same byte limit.
+pub(crate) async fn local_status_every_file(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
+    Box::pin(local_status_inner(cwd, Some("--untracked-files=all"))).await
+}
+
+async fn local_status_inner(
+    cwd: &Path,
+    untracked: Option<&str>,
+) -> VcsResult<VcsStatusLocalResult> {
     if !cwd.is_dir() {
         return Ok(non_repo_local());
     }
@@ -135,7 +144,9 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
             "--branch",
             "-z",
             "--no-ahead-behind",
-        ],
+        ]
+        .into_iter()
+        .chain(untracked),
     )
     .max_stdout(METADATA_MAX_BYTES, OnLimit::Fail)
     .run();

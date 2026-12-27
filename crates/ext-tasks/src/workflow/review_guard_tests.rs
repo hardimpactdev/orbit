@@ -576,6 +576,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
                 id: agent_id,
                 candidate: None,
                 nudged: false,
+                correcting: false,
                 settled: Vec::new(),
                 handoffs: Vec::new(),
                 review_dispatch: None,

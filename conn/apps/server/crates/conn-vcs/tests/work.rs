@@ -75,6 +75,51 @@ async fn commits_on_no_remote_changes_and_stashes_are_work() {
     assert!(work.unpushed.branches.is_empty());
 }
 
+/// Orbit asks an agent to commit files by name, so a new folder never stands for the files in it.
+#[tokio::test]
+async fn each_untracked_file_of_a_new_folder_is_named() {
+    let fx = Fixture::new("work-untracked");
+    write(&fx.work, "public/page.html", "<p>page</p>\n");
+    write(&fx.work, "public/local.txt", "unrelated\n");
+    write(&fx.work, "public/a b/\u{fc}.txt", "x\n");
+    let work = unpushed_work(&fx.work).await.unwrap().unwrap();
+    assert_eq!(work.uncommitted.files, 3);
+    assert_eq!(
+        work.uncommitted.paths,
+        [
+            "public/a b/\u{fc}.txt",
+            "public/local.txt",
+            "public/page.html"
+        ]
+    );
+    // The status of the apps still groups them.
+    let status = conn_vcs::status::local_status(&fx.work).await.unwrap();
+    let shown: Vec<&str> = status
+        .working_tree
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(shown, ["public/"]);
+
+    // Past the limit the list is cut and says so. Another repository stays one folder.
+    for n in 0..100 {
+        write(&fx.work, &format!("many/{n}.txt"), "x\n");
+    }
+    let work = unpushed_work(&fx.work).await.unwrap().unwrap();
+    assert_eq!(
+        (work.uncommitted.files, work.uncommitted.paths.len()),
+        (103, 100)
+    );
+    assert!(work.uncommitted.truncated);
+    let nested = fx.work.join("a-nested");
+    std::fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    write(&nested, "inner.txt", "x\n");
+    let work = unpushed_work(&fx.work).await.unwrap().unwrap();
+    assert!(work.uncommitted.paths.contains(&"a-nested/".to_owned()));
+}
+
 #[tokio::test]
 async fn a_repository_without_a_remote_counts_every_commit() {
     let dir = TempDir::new("work-local");

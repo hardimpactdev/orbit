@@ -130,7 +130,7 @@ sequenceDiagram
     else automated delivery
       I-->>G: Settled work · delivery receipt · candidate commit
       G->>I: Read the whole handoff together<br/>task.receipt · task.work · branch, HEAD, uncommitted paths
-      %%> - Take a delivery only when its receipt names the HEAD of the clean task branch. Unpublished commits are expected. Staged, unstaged, deleted, renamed and untracked paths of every reported checkout count as uncommitted. A receipt that names another commit is stale and counts as missing.
+      %%> - Take a delivery only when its receipt names the HEAD of the clean task branch. Unpublished commits are expected. Staged, unstaged, deleted, renamed and untracked files of every reported checkout count as uncommitted, each by its own name. The newest valid receipt that names this HEAD counts, also when a newer handoff ID holds a stale one. A receipt that names another commit counts as missing.
       %%> - A node that does not answer the receipt read decides nothing and the settle comes back later. A work read that fails or finds an unreadable checkout is repeated for up to 30 seconds.
       %%> - Interactive edits skip this until `task:finish`. A review turn reads only its receipt.
       alt the task branch is known and only uncommitted paths or the receipt are left to settle
@@ -138,13 +138,13 @@ sequenceDiagram
           G->>D: Save the one correction as sent
           G->>I: Same conversation, handoff only<br/>exact quoted paths · why no receipt counts · resulting HEAD
           %%> - One correction covers every defect of the handoff. Path names are quoted data. It asks the worker to commit the work it knows by name, leave unknown paths alone, do nothing else and write the receipt for the resulting HEAD. Orbit never commits, discards or writes a receipt itself.
-          %%> - Repeated events, a restart, a wake, `task:start`, a retry or another defect never send a second one. Only the turn after an accepted handoff or a new round has a fresh one.
+          %%> - Repeated events, a restart, a wake, `task:start`, a retry or another defect never send a second one. A correction interrupted by a stall or a failed turn is resumed in the same conversation as that handoff only, never as a new implementation turn. The watchdog's one retry stays the limit. Only the turn after an accepted handoff or a new round has a fresh one.
           %%> - The Instance stays awake for it. When Conn does not acknowledge the correction, Orbit flags `turn_failed` and does not send it again on its own. `task:start` repeats the same request, which Conn deduplicates.
           I-->>G: Settled again · read the whole handoff again
         end
       else another branch, unknown work or paths that cannot all be named
         G->>D: Send no correction and flag unsaved_work
-        %%> - This covers a detached or wrong branch, an unreadable or missing checkout, more than 100 pending paths or 16 KiB of names, and a name that looks like a credential, which is never repeated.
+        %%> - This covers a detached or wrong branch, an unreadable or missing checkout, an untracked folder whose files are not listed, more than 100 pending paths or 16 KiB of names, and a name that looks like a credential, which is never repeated.
       end
       opt the handoff is still incomplete
         G->>D: Flag unsaved_work, or missing_receipt on a clean checkout<br/>keep the Instance and all its work · park

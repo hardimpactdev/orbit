@@ -1,4 +1,5 @@
-//! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps.
+//! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps or
+//! its implementer's last handoff was not accepted, as after a failed fixup on a published pull request.
 //! Otherwise, before completing or cancelling a task, Hub reads Conn Server's unsaved-work
 //! snapshot (`GET /api/orbit/work`, the Orbit Agent's `task.work`) and removes it only when every checkout Hub expects is
 //! there and explicitly clean, and no other checkout holds work.
@@ -349,6 +350,11 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
                 quoted(&format!("{}/{path}", row.path))
             };
             match name {
+                // Git names a folder only when it cannot list its files, such as another repository inside this one.
+                Some(name) if path.ends_with('/') => unsafe_work.push(format!(
+                    "{} holds the untracked folder {name}, whose files are not listed",
+                    row.path
+                )),
                 Some(name) => pending.push(name),
                 None => unsafe_work.push(format!(
                     "{} holds an uncommitted path whose name looks like a credential",
@@ -493,6 +499,10 @@ fn waking() -> Refusal {
 async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool> {
     if task.merged_at.is_none() || facts.status != "active" || facts.busy || facts.power != "asleep"
     {
+        return Ok(false);
+    }
+    // The work of an unaccepted handoff is on no published commit: it is read before anything is removed.
+    if workflow::handoff_unresolved(task.id).await? {
         return Ok(false);
     }
     Ok(facts.vm_template.is_none() || !store::has_teardown_steps(task.project_id).await?)

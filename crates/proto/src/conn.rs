@@ -341,7 +341,8 @@ pub struct UnpushedCommit {
     pub subject: String,
 }
 
-/// Changed paths, untracked ones included.
+/// Changed files, each untracked one by its own name. Only a nested repository, or a new folder an
+/// older Conn Server reports, ends in `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Uncommitted {

@@ -283,7 +283,8 @@ fn handoff_snapshot_covers_dirty_and_missing() {
         "unstaged.rs",
         "deleted.rs",
         "renamed-to.rs",
-        "untracked/",
+        "untracked/page.html",
+        "untracked/local.txt",
     ];
     for missing in [false, true] {
         let file = if missing {
@@ -354,6 +355,11 @@ fn handoff_snapshot_covers_dirty_and_missing() {
             "could not be read (git_failed)",
         ),
         (
+            "a folder that stands for its files",
+            uncommitted(&["wip.rs", "public/"]),
+            "untracked folder \"public/\"",
+        ),
+        (
             "more paths than listed",
             handed(&|work| {
                 work["uncommitted"] = json!({"files": 101, "paths": ["a"], "truncated": true});
@@ -397,7 +403,6 @@ fn handoff_snapshot_takes_a_late_receipt_only_for_the_resulting_head() {
         let (transition, mut agent) = settles(&uncommitted(&["wip.rs"]), ReceiptFile::Missing);
         assert!(matches!(transition, Transition::Correct(_)));
         agent.queue_prompt("correct the handoff".into());
-        assert!(agent.correcting());
         super::super::tests::dispatch(&mut agent, "run-2");
         let committed = handed(&|work| work["headCommit"] = json!(OTHER));
         let files = [
@@ -415,6 +420,35 @@ fn handoff_snapshot_takes_a_late_receipt_only_for_the_resulting_head() {
                 matches!(&transition, Transition::MissingReceipt(why) if why.contains(OTHER)),
                 "{transition:?}"
             );
+        }
+    }
+}
+
+/// The newest handoff ID may hold a receipt of the commit before the correction's own. The valid receipt of the clean HEAD
+/// still counts, whichever ID it is under, and the newest one when several name it.
+#[test]
+fn handoff_snapshot_takes_the_receipt_that_names_head_over_a_newer_stale_one() {
+    let committed = handed(&|work| work["headCommit"] = json!(OTHER));
+    for (first, second, taken) in [
+        (OTHER, HEAD, Some("run-1")),
+        (OTHER, OTHER, Some("run-2")),
+        (HEAD, HEAD, None),
+    ] {
+        let (transition, mut agent) = settles(&uncommitted(&["wip.rs"]), ReceiptFile::Missing);
+        assert!(matches!(transition, Transition::Correct(_)));
+        super::super::tests::dispatch(&mut agent, "run-2");
+        let files = [
+            ("run-2", receipt_for(second)),
+            ("run-1", receipt_for(first)),
+        ];
+        let transition = settle_again(&mut agent, "run-2", &committed, &files);
+        match taken {
+            Some(name) => assert!(
+                matches!(&transition, Transition::Deliver(id, delivery)
+                    if id == name && delivery.candidate_commit == commit(OTHER)),
+                "{transition:?}"
+            ),
+            None => assert!(matches!(transition, Transition::MissingReceipt(_))),
         }
     }
 }
@@ -1097,6 +1131,99 @@ async fn completes_parked(fake: &Arc<Fake>, task: i64) {
     assert_eq!(calls_of(fake, "instance_wake"), 0);
     assert_eq!(calls_of(fake, "task_work"), 0);
     assert_eq!(calls_of(fake, "instance_destroy"), 1);
+}
+
+/// A fix-up round on the published pull request whose implementer left `work` and no receipt, also after its correction:
+/// flagged with `reason` and parked. Then the published head merges.
+async fn parked_fixup_merged(
+    work: orbit_proto::conn::Work,
+    reason: AttentionReason,
+) -> (i64, Arc<Fake>) {
+    let (group, fake) = waiting("awake").await;
+    feedback_round(&fake.host(), &group).await;
+    let thread = thread_of(group.id).await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(work));
+    for run in ["run-1", "run-2"] {
+        Box::pin(end_turn(&fake, &thread, run, &[])).await;
+    }
+    let row = tasks::find(group.id).await.unwrap();
+    assert_eq!(row.attention.unwrap().reason, reason);
+    super::park_tests::parked(&fake).await;
+    crate::park::settled().await;
+    merge(group.id).await;
+    (group.id, fake)
+}
+
+/// The Instance is still there and the task still open, flagged with what the end's own read found.
+async fn kept_after_merge(fake: &Fake, task: i64, needle: &str) {
+    assert_eq!(calls_of(fake, "instance_wake"), 1);
+    assert_eq!(calls_of(fake, "instance_destroy"), 0, "{:?}", fake.calls());
+    let binding = tasks_store::task_instance(task).await.unwrap().unwrap();
+    assert_eq!(binding.instance_id, Some(INSTANCE));
+    let row = tasks::find(task).await.unwrap();
+    assert!(row.ended_at.is_none());
+    let attention = row.attention.unwrap();
+    assert_eq!(attention.reason, AttentionReason::UnsavedWork);
+    let message = attention.message.unwrap();
+    assert!(
+        message.contains(needle) && message.contains("force: true"),
+        "{message}"
+    );
+}
+
+/// The merge of the published head never removes what a parked, failed fix-up left: the end wakes the Instance once and
+/// reads its work first.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merge_keeps_the_dirty_work_of_a_parked_fixup(_app: Application) {
+    let (task, fake) = Box::pin(parked_fixup_merged(
+        uncommitted(&["wip.rs"]),
+        AttentionReason::UnsavedWork,
+    ))
+    .await;
+    crate::merged::run_for_test(task).await.unwrap();
+    woken(&fake).await;
+    kept_after_merge(&fake, task, "wip.rs").await;
+    // Neither a repeated merge event nor an explicit completion removes it.
+    crate::merged::run_for_test(task).await.unwrap();
+    woken(&fake).await;
+    kept_after_merge(&fake, task, "wip.rs").await;
+}
+
+/// `task:complete` takes no shortcut either, here past a commit that no receipt ever delivered.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_completion_keeps_the_unpublished_commit_of_a_parked_fixup(
+    _app: Application,
+) {
+    let committed = handed(&|work| work["headCommit"] = json!(OTHER));
+    let (task, fake) = Box::pin(parked_fixup_merged(
+        committed,
+        AttentionReason::MissingReceipt,
+    ))
+    .await;
+    let host = fake.host();
+    let complete =
+        || lifecycle::close(&host, task, lifecycle::End::Complete, teardown::Check::Work);
+    assert_eq!(complete().await.unwrap_err().code, teardown::WAKING);
+    woken(&fake).await;
+    kept_after_merge(&fake, task, "1 unpushed commit(s)").await;
+    assert_eq!(complete().await.unwrap_err().code, teardown::HELD);
+}
+
+/// A failed fix-up that left nothing behind ends once its work was read.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merge_completes_a_parked_fixup_that_left_nothing(
+    _app: Application,
+) {
+    let (task, fake) = Box::pin(parked_fixup_merged(
+        clean_work(),
+        AttentionReason::MissingReceipt,
+    ))
+    .await;
+    crate::merged::run_for_test(task).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+    ended(task, TaskStatus::Completed).await;
 }
 
 async fn teardown_steps() {

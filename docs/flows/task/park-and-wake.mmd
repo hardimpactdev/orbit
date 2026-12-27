@@ -145,11 +145,11 @@ sequenceDiagram
   end
   opt finish: the task ends while its task instance is parked
     C->>G: Pull request merged or closed<br/>task:cancel · task:complete
-    alt merged and parked without a running wake, except a Mac with Project teardown steps
+    alt merged and parked without a running wake or unaccepted handoff, except a Mac with Project teardown steps
       G->>D: Use the last park capture<br/>no task wake, slot claim or work read
       %%> What it does:
       %%> - a queued completion drops its pending end and wake request and releases its slot. A running wake finishes normally
-    else cancel, unmerged end or a Mac with teardown steps, unless forced
+    else cancel, unmerged end, unaccepted handoff or a Mac with teardown steps, unless forced
       G-)I: Request one safety wake and resume the end<br/>see task/cancel and task/complete
       G->>I: Read unsaved work before removal<br/>retry failed reads for up to 30 seconds
       %%> What it does:

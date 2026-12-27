@@ -591,10 +591,10 @@ class AgentShellTest(unittest.TestCase):
         first = call('Implement the requested work.\nPROOF-HANDOFF', FIRST)
         self.assertEqual((first['rule'], self.wrapped(first['command'])), ('leave', 0))
         self.assertEqual((self.head(), self.receipts()), (base, {}))
-        self.assertEqual(self.git('status', '--porcelain'), '?? public/')
+        self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all'), '?? public/orbit-proof.html')
         correction = ('Your turn ended with work that is not committed. Your turn also ended without a valid delivery '
                       f'receipt: no receipt was written under handoff ID {FIRST}. Orbit sends one correction for a '
-                      'handoff, and this is it.\n- "public/"\n')
+                      'handoff, and this is it.\n- "public/orbit-proof.html"\n')
         second = call(correction, SECOND)
         self.assertEqual((second['rule'], self.wrapped(second['command'])), ('correct', 0))
         self.assertEqual(self.git('status', '--porcelain'), '')

@@ -165,7 +165,8 @@ most 32, in path order; `truncated` is `true` when it left some out.
   Nothing is fetched first. With no remote, every commit is unpushed.
 - `unpushed.count` covers every local branch; `head` only HEAD. `branches` checks at most 50
   branches; `commits` lists HEAD's newest 20.
-- `uncommitted` counts changed and untracked paths (at most 100 listed).
+- `uncommitted` counts changed and untracked files (at most 100 listed). Each file in a new
+  folder counts by itself. Only a nested repository is named as a folder, with a trailing `/`.
 - A checkout's `state` is `dirty` when it has unpushed commits, uncommitted changes or
   stashes. The top `state` is `dirty` when any listed checkout is, `unknown` when none is but
   one could not be read or `truncated` is `true`, else `clean`. `clean` therefore means every

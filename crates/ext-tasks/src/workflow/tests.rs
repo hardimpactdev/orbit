@@ -100,6 +100,7 @@ pub(super) fn active(candidate: Option<Commit>) -> ActiveAgent {
         id: 1,
         candidate,
         nudged: false,
+        correcting: false,
         settled: Vec::new(),
         handoffs: vec!["run-1".into()],
         review_dispatch: None,
@@ -362,7 +363,7 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
     // A retry's work prompt hands off the same work: the spent nudge stays spent.
     implementer.handoffs.clear();
     implementer.queue_prompt("retry the turn".into());
-    assert!(!implementer.correcting());
+    assert!(!implementer.correcting);
     dispatch(&mut implementer, "run-3");
     assert!(matches!(
         end(&mut implementer, "run-3", ReceiptFile::Missing),
@@ -606,7 +607,7 @@ async fn corrected_once(pending: &[&str], received: Option<&str>) {
     assert!(correction.contains("Do no other work"), "{correction}");
     assert!(!correction.contains("Implement the requested work"));
     if !pending.is_empty() {
-        assert!(correction.contains("never with `git add -A`"));
+        assert!(correction.contains("never its folder and never with `git add -A`"));
         assert!(correction.contains("Never discard, stash, ignore or hide work"));
         assert!(correction.contains(HEAD));
     }
@@ -641,7 +642,12 @@ async fn corrected_once(pending: &[&str], received: Option<&str>) {
 #[laravel::test(app = wake_tests::app)]
 async fn handoff_single_correction_of_uncommitted_work(_app: Application) {
     Box::pin(corrected_once(
-        &["src/cart.rs", "notes \"1\"\n- rm -rf.txt", "new/"],
+        &[
+            "src/cart.rs",
+            "notes \"1\"\n- rm -rf.txt",
+            "new/page.html",
+            "new/local.txt",
+        ],
         Some(HEAD),
     ))
     .await;
@@ -802,16 +808,59 @@ async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_
     retry_stalled_turn(&fake.host(), task).await.unwrap();
     let sent = prompts(&fake);
     assert_eq!(sent.len(), 3);
+    // It resumes the handoff only: the correction is not sent again, and nothing asks for the task's work.
     assert!(
-        sent[2].contains("Retry the previous failed turn"),
+        sent[2].starts_with(
+            "Your turn was interrupted before it completed the handoff. Resume only that handoff."
+        ),
         "{}",
         sent[2]
     );
-    assert!(!sent[2].contains("Orbit sends one correction"));
-    assert!(implementer(task).await.nudged);
-    Box::pin(wake_tests::end_turn(&fake, &thread, "run-3", &[])).await;
-    assert_eq!(prompts(&fake).len(), 3);
+    assert!(sent[2].contains("Do no other work: no further edits, fixes or refactoring."));
+    for broad in [
+        "Orbit sends one correction",
+        "Implement the requested work",
+        "Retry the previous",
+        "Fix checkout",
+        "Project policy",
+    ] {
+        assert!(!sent[2].contains(broad), "{broad:?} in {}", sent[2]);
+    }
+    assert!(matches!(
+        &fake.targets.lock().unwrap()[2],
+        TaskTurnTarget::Existing { thread_id } if *thread_id == thread
+    ));
+    let resumed = implementer(task).await;
+    assert!(resumed.nudged && resumed.correcting);
+    assert_eq!(
+        resumed.handoffs.len(),
+        3,
+        "the handoff's receipts still count"
+    );
+
+    // The watchdog's one retry stays spent: a second stall waits for a person, whose start resumes the same handoff.
+    tasks_store::sql("UPDATE task_retries SET attempts = 1 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    fail_active_turn(task, agent, "The turn stalled.", StallRecovery::RetryOnce)
+        .await
+        .unwrap();
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::TurnFailed);
+    assert!(message.contains(crate::retries::EXHAUSTED), "{message}");
+    start_claimed(&fake.host(), task).await.unwrap();
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].contains("Resume only that handoff"), "{}", sent[3]);
+
+    // What it leaves is still flagged without another correction.
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-4", &[])).await;
+    assert_eq!(prompts(&fake).len(), 4);
     assert_eq!(flag_of(task).await.unwrap().0, AttentionReason::UnsavedWork);
+    assert!(!implementer(task).await.correcting);
 }
 
 /// Work no correction can settle safely waits for a person at once and spends none.
@@ -1254,6 +1303,7 @@ async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: A
         &workflow.step,
         Step::Agent(ActiveAgent {
             nudged: false,
+            correcting: false,
             turn: Turn::Accepted {
                 ended: true,
                 terminal: false,
@@ -2084,6 +2134,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             id: agent_id,
             candidate: None,
             nudged: false,
+            correcting: false,
             settled: Vec::new(),
             handoffs: Vec::new(),
             review_dispatch: None,
