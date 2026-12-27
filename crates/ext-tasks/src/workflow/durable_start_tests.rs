@@ -1003,6 +1003,32 @@ async fn queued_task_edit_missing_objectives_cannot_be_edited_or_bound(_app: App
     assert_eq!(tasks::show(id).await.unwrap(), before);
 }
 
+/// The only slot gets free right after a drain passed over the older start. The younger start, checked next, sees it free
+/// and must not take it.
+#[laravel::test(app = app)]
+async fn a_slot_freed_during_a_drain_goes_to_the_older_start(_app: Application) {
+    let fake = fake("awake").await;
+    let mut names = Vec::new();
+    for name in ["task-older", "task-younger"] {
+        let id = task("todo", name).await;
+        tasks_store::request_start(id, Utc::now()).await.unwrap();
+        tasks_store::wait_linux_capacity(
+            id,
+            orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+            "No free slot.",
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        names.push(name.to_owned());
+    }
+    // Full for the older start's first check only.
+    fake.full_once.lock().unwrap().push(names[0].clone());
+    crate::queue::drain_linux(&fake.host()).await.unwrap();
+    assert_eq!(*fake.cloned_names.lock().unwrap(), names);
+}
+
 /// A Linux start leaves the node its copy failed on once, and survives a restart, a cancel or a newer attempt at every
 /// step of the move ([`crate::failover`]).
 mod start_failover_is_durable {

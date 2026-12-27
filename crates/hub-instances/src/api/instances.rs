@@ -588,10 +588,13 @@ struct ReadyTaskCandidate {
     is_default: bool,
 }
 
-/// A capacity signal can concern a different Project. This snapshot reserves nothing.
+/// Whether core would admit the Linux start that reserved `name` now. A capacity signal can concern a different Project,
+/// so the queue asks this of every start in its order. This snapshot reserves nothing. A failed copy under the name is
+/// created again on its own node, so that node decides. A start waits for an offline node, as its create would fail.
 pub async fn check_linux_task_placement(
     state: &AppState,
     project: i64,
+    name: &str,
     excluded: Option<&str>,
 ) -> ApiResult<()> {
     let p = pdb::get_project_by_id(project)
@@ -601,7 +604,28 @@ pub async fn check_linux_task_placement(
         .kind
         .parse()
         .map_err(|error| ApiError::validation("type", error))?;
-    linux_task_node(state, &p, kind, excluded).await.map(|_| ())
+    if let Some(copy) = idb::by_name(p.id, name).await? {
+        return match db::get_node(&copy.node).await? {
+            Some(node) if copy.status == status::FAILED => {
+                let nested = db::nested_fleets::instance(copy.id).await?.is_some();
+                enforce_pinned_linux_task_capacity(state, &node, nested).await
+            }
+            // Admitted already, or for the attempt itself to refuse.
+            _ => Ok(()),
+        };
+    }
+    let (node, ..) = linux_task_node(state, &p, kind, excluded).await?;
+    if !state.presence.is_online(&node.name) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+            format!(
+                "Linux task node {} is currently offline; the start will wait until it comes online.",
+                node.name
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Atomically derives eligible Linux task nodes for a fresh restricted clone inside
@@ -804,7 +828,7 @@ async fn linux_task_node(
             ));
         }
         if let Some(cap) = node.settings.task_slots {
-            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
+            let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -859,10 +883,7 @@ async fn linux_task_node(
             {
                 continue;
             }
-            let mut occupied = idb::reserved_linux_task_slots(&node.name).await?;
-            if excluded.is_some() {
-                occupied += crate::extensions::waking_linux_task_slots(&node.name).await?;
-            }
+            let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 continue;
             }
@@ -929,7 +950,7 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     if let Some(cap) = node.settings.task_slots {
-        let occupied = idb::reserved_linux_task_slots(&node.name).await?;
+        let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
         if occupied >= usize::from(cap) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,

@@ -330,20 +330,13 @@ pub enum TaskTurnStatus {
     Unknown,
 }
 
-/// Live Linux task-slot capacity snapshot for one managed Linux `app-dev` node.
+/// The task placement setting of one managed Linux `app-dev` node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxTaskNode {
     /// The node's name.
     pub name: String,
-    /// Whether its presence is current.
-    pub online: bool,
-    /// Whether this macOS or Linux `app-dev` node is opted into running Orbit task Instances.
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances.
     pub task_instances: Option<bool>,
-    /// Maximum number of awake or waking task Instances on this node (`None` = uncapped).
-    pub task_slots: Option<u16>,
-    /// Awake Linux task Instances plus sleeping Linux task Instances with an open
-    /// (`queued`/`running`) `instance.wake` Operation.
-    pub occupied_slots: usize,
 }
 
 /// A development Instance cloned from its Project's default seed, with guest GitHub credentials disabled.
@@ -1006,7 +999,7 @@ pub trait Host: Transactions {
     /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
     /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
     fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>>;
-    /// Live slot capacity snapshot of every managed Linux `app-dev` node.
+    /// The task placement setting of every managed Linux `app-dev` node.
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>>;
     /// Exports a restricted Instance's reviewed branch without GitHub credentials.
     fn export_task_branch(
@@ -1034,13 +1027,15 @@ pub trait Host: Transactions {
         project: i64,
         name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>>;
-    /// Read-only placement check for a fresh Linux task copy. Only the clone can claim a slot. With `excluded`, that
+    /// Read-only placement check for the Linux task start that reserved `name`. Only the clone can claim a slot. A failed
+    /// copy under that name is checked on its own node, any other start against its Project's nodes. With `excluded`, that
     /// node is no candidate, and a fleet without another node that can still take the copy is
     /// `instance.no_eligible_task_node`, also while the default's seed is in flight. A full node can, and so can one
     /// whose replica is being refreshed: `instance.task_capacity_reached` waits for either.
     fn check_linux_task_placement<'a>(
         &'a self,
         project: i64,
+        name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>>;
     /// Whether an opted-in Linux task node other than `node` is healthy now and holds the Project's current seed,

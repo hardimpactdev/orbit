@@ -1360,7 +1360,10 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     // node only checks again.
     let lost_replica =
         op.kind == orbit_proto::action::INSTANCE_REPLICA && op.status != Status::Succeeded;
-    if released_incoming_task_slot || lost_replica {
+    // A wake holds its node's slot from its record on, so one that failed gives a slot back.
+    let failed_wake = op.kind == crate::operations::kinds::INSTANCE_WAKE
+        && matches!(op.status, Status::Failed | Status::Cancelled);
+    if released_incoming_task_slot || lost_replica || failed_wake {
         crate::extensions::linux_task_capacity_changed().await?;
     }
     realtime::updated(Record::Operation(op.id)).await?;

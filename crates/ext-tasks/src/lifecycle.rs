@@ -971,20 +971,45 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
     start_resumed(host, lock, id, Trigger::Resumed, None).await
 }
 
+/// Whether core would make the queued Linux start `id` wait now: read only, with no Operation. A free slot elsewhere
+/// cannot advance a wait, so core decides from the start's own copy or its Project's nodes. While the default's seed is in
+/// flight the start keeps its place too, because the seed's end wakes this queue. A changed runner and other refusals need
+/// the normal attempt.
+pub(crate) async fn linux_start_waits(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
+    let (Some(task), Some(binding)) = (store::get(id).await?, store::start_record(id).await?)
+    else {
+        return Ok(false);
+    };
+    if !matches!(target(&**host, &task).await, Ok(Target::Linux { .. })) {
+        return Ok(false);
+    }
+    let excluded = failover::excluded_node(id).await?;
+    let placed = host
+        .check_linux_task_placement(task.project_id, &binding.name, excluded.as_deref())
+        .await;
+    Ok(placed
+        .is_err_and(|error| matches!(error.code, INSTANCE_TASK_CAPACITY_REACHED | SEED_IN_FLIGHT))
+        && check_start(&task, None).await.is_ok()
+        && matches!(
+            dependencies::gate(id, task.project_id).await,
+            Ok(dependencies::Gate::Clear)
+        ))
+}
+
 /// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
 /// admission decision (never the container build) so the FIFO worker preserves strict admission
-/// order without head-of-line blocking later tasks.
-pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+/// order without head-of-line blocking later tasks. Answers whether the start keeps its place without an attempt.
+pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
     // A start whose blockers have not all completed leaves the queue and waits for them.
     if dependencies::held(host, id).await? {
-        return Ok(());
+        return Ok(false);
     }
     let Some(task) = store::get(id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(binding) = store::start_record(id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if tasks::status_of(&task)? != TaskStatus::Todo
         || !binding.requested
@@ -995,32 +1020,15 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
             .as_ref()
             .is_none_or(|wait| wait.code != INSTANCE_TASK_CAPACITY_REACHED)
     {
-        return Ok(());
+        return Ok(false);
     }
-    // A free slot elsewhere cannot advance this wait. Leave the durable entry in place.
-    // Reserved copies, a changed runner and other refusals need the normal attempt.
-    // A start that left a node also keeps its place while the default's seed is in flight, so losing its last other node
-    // still ends it here: the seed's end wakes this queue as well.
-    let excluded = failover::excluded_node(id).await?;
-    if !binding.reserved
-        && matches!(target(&**host, &task).await, Ok(Target::Linux { .. }))
-        && let Err(error) = host
-            .check_linux_task_placement(task.project_id, excluded.as_deref())
-            .await
-        && (error.code == INSTANCE_TASK_CAPACITY_REACHED
-            || (excluded.is_some() && error.code == SEED_IN_FLIGHT))
-        && check_start(&task, None).await.is_ok()
-        && matches!(
-            dependencies::gate(id, task.project_id).await,
-            Ok(dependencies::Gate::Clear)
-        )
-    {
-        return Ok(());
+    if linux_start_waits(host, id).await? {
+        return Ok(true);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     start_resumed(host, lock, id, Trigger::LinuxDrain, Some(tx)).await?;
     let _ = rx.await;
-    Ok(())
+    Ok(false)
 }
 
 /// Releases the Linux FIFO drain handoff once core admission has either admitted the clone or

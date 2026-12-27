@@ -464,10 +464,14 @@ impl Resources for HubResources {
     fn check_linux_task_placement<'a>(
         &'a self,
         project: i64,
+        name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
-            Ok(api::instances::check_linux_task_placement(&self.state, project, excluded).await?)
+            Ok(
+                api::instances::check_linux_task_placement(&self.state, project, name, excluded)
+                    .await?,
+            )
         })
     }
 

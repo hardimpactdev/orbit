@@ -415,6 +415,7 @@ pub trait Resources: Send + Sync + 'static {
     fn check_linux_task_placement<'a>(
         &'a self,
         project: i64,
+        name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>>;
 
@@ -1176,20 +1177,9 @@ impl<S: Resources> Host for HubHost<S> {
                 {
                     continue;
                 }
-                // A node an app-dev relocation empties takes no task copy: it counts as offline until the move ends.
-                // So does one that could not activate its approved provider CLIs, until it does.
-                let online = self.state.presence.is_online(&node.name)
-                    && !self.state.node_states.provider_clis_failed(&node.name)
-                    && !db::role_relocation_running("app-dev", Some(&node.name))
-                        .await
-                        .map_err(db_error)?;
-                let occupied_slots = occupied_linux_task_slots(&node.name).await?;
                 result.push(LinuxTaskNode {
                     name: node.name,
-                    online,
                     task_instances: node.settings.task_instances,
-                    task_slots: node.settings.task_slots,
-                    occupied_slots,
                 });
             }
             Ok(result)
@@ -1238,9 +1228,11 @@ impl<S: Resources> Host for HubHost<S> {
     fn check_linux_task_placement<'a>(
         &'a self,
         project: i64,
+        name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>> {
-        self.resources.check_linux_task_placement(project, excluded)
+        self.resources
+            .check_linux_task_placement(project, name, excluded)
     }
 
     fn other_linux_task_node<'a>(

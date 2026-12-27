@@ -201,6 +201,10 @@ pub(crate) struct Fake {
     pub(super) destroy_refusal: Mutex<Option<Refusal>>,
     /// Runs once before the next Instance destroy, while set: something that lands while a teardown runs.
     pub(super) before_destroy: Mutex<Option<BeforeDestroy>>,
+    /// The names whose next placement checks core makes wait, in order; each is taken once.
+    pub(super) full_once: Mutex<Vec<String>>,
+    /// The name of each restricted clone core was asked for, in order.
+    pub(super) cloned_names: Mutex<Vec<String>>,
     /// While set, core keeps the start's copy across clones, lookups and destroys.
     pub(super) placed: Mutex<Option<Placed>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
@@ -1058,15 +1062,10 @@ impl Host for Fake {
     }
 
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
-        let task_slots = *self.node_task_slots.lock().unwrap();
-        let occupied_slots = *self.awake_task_copies.lock().unwrap();
         Box::pin(async move {
             Ok(vec![LinuxTaskNode {
                 name: "dev".into(),
-                online: true,
                 task_instances: Some(true),
-                task_slots,
-                occupied_slots,
             }])
         })
     }
@@ -1129,8 +1128,18 @@ impl Host for Fake {
     fn check_linux_task_placement<'a>(
         &'a self,
         _project: i64,
+        name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>> {
+        let mut full = self.full_once.lock().unwrap();
+        if let Some(at) = full.iter().position(|full| full == name) {
+            full.remove(at);
+            return Box::pin(async {
+                let code = orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+                Err(Refusal::new(429, code, "No free slot."))
+            });
+        }
+        drop(full);
         let refusal = excluded.and_then(|_| {
             let placed = self.placed.lock().unwrap();
             placed.as_ref().and_then(|placed| placed.lost.clone())
@@ -1154,6 +1163,7 @@ impl Host for Fake {
         &self,
         clone: RestrictedClone,
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        self.cloned_names.lock().unwrap().push(clone.name.clone());
         // A start reaches core's clone and fails there cleanly: no copy is made.
         self.clones
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4378,13 +4388,9 @@ async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscr
     wake::wake_deferred(&fake.host()).await.unwrap();
     wake::settled_claims().await;
 
-    // The deferred wake claimed the 1 freed slot immediately: `has_free_linux_task_slot` now
-    // reports `false` so `queue::drain_linux` cannot oversubscribe the node with a `todo` task.
-    assert!(
-        !crate::queue::has_free_linux_task_slot(&*fake.host())
-            .await
-            .unwrap()
-    );
+    // The deferred wake claimed the 1 freed slot immediately, and core hears of it while it decides on a queued start,
+    // so it cannot oversubscribe the node with a `todo` task.
+    assert_eq!(wake::claimed_on("dev").await, [INSTANCE]);
 
     gate.notify_one();
     woken(&fake).await;
@@ -4453,17 +4459,11 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
     let unconfigured = vec![
         LinuxTaskNode {
             name: "dev-a".into(),
-            online: true,
             task_instances: None,
-            task_slots: Some(2),
-            occupied_slots: 0,
         },
         LinuxTaskNode {
             name: "dev-disabled".into(),
-            online: true,
             task_instances: Some(false),
-            task_slots: Some(2),
-            occupied_slots: 0,
         },
     ];
     assert!(crate::queue::is_eligible_linux_task_node(
@@ -4482,17 +4482,11 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
     let opted_in = vec![
         LinuxTaskNode {
             name: "beast".into(),
-            online: true,
             task_instances: Some(true),
-            task_slots: Some(3),
-            occupied_slots: 0,
         },
         LinuxTaskNode {
             name: "unopted".into(),
-            online: true,
             task_instances: None,
-            task_slots: Some(2),
-            occupied_slots: 0,
         },
     ];
     assert!(crate::queue::is_eligible_linux_task_node(

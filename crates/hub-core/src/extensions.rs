@@ -228,16 +228,18 @@ async fn copy_admission_may_have_reopened(project: i64) {
     }
 }
 
-/// The task slots of Linux node `node` that wakes hold: the recorded ones, and those an enabled extension claimed and
-/// has yet to record ([`orbit_extension::Extension::claimed_linux_wakes`]).
-pub async fn waking_linux_task_slots(node: &str) -> crate::db::Result<usize> {
+/// The task slots of Linux node `node` that no start may take: those its awake copies and incoming transfers hold, and
+/// those of wakes, recorded or claimed by an enabled extension that has yet to record them
+/// ([`orbit_extension::Extension::claimed_linux_wakes`]).
+pub async fn taken_linux_task_slots(node: &str) -> crate::db::Result<usize> {
     let mut claimed = Vec::new();
     for slug in crate::db::extensions::enabled().await? {
         if let Some(extension) = registry().find(&slug) {
             claimed.extend(extension.claimed_linux_wakes(node).await);
         }
     }
-    crate::db::instances::waking_linux_task_slots(node, &claimed).await
+    Ok(crate::db::instances::reserved_linux_task_slots(node).await?
+        + crate::db::instances::waking_linux_task_slots(node, &claimed).await?)
 }
 
 /// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).
