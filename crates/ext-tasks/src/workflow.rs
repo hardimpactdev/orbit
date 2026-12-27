@@ -259,6 +259,10 @@ struct Workflow {
     /// The review round guard of the current piece of work.
     #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
     review: ReviewRounds,
+    /// The commit of the last accepted automated delivery, when its Instance held no other local work then: no stash and
+    /// no commit outside it. Unset is no proof, as in a new round or a record saved before this was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    only_work: Option<Commit>,
     step: Step,
 }
 
@@ -846,7 +850,7 @@ impl ActiveAgent {
             .as_ref()
             .map_or_else(String::new, |why| format!(" No valid receipt: {why}."));
         let (head, pending) = match checkout {
-            Some(Handoff::Read { head, pending }) => (head, pending),
+            Some(Handoff::Read { head, pending, .. }) => (head, pending),
             other => {
                 // No correction goes out, so none is spent.
                 self.nudged = spent;
@@ -1276,6 +1280,7 @@ async fn queue_with(
         review_approval_id: None,
         legacy: None,
         review: ReviewRounds::default(),
+        only_work: None,
         step,
     })
 }
@@ -1719,6 +1724,7 @@ async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> H
     next.feedback_source = workflow.feedback_source.take();
     next.interactive = workflow.interactive.take();
     next.review = std::mem::take(&mut workflow.review);
+    next.only_work = workflow.only_work.take();
     *workflow = next;
     Ok(())
 }
@@ -2963,6 +2969,13 @@ async fn prepare(
         }
     };
     let transition = active.settle(&observation.event, mode, evidence, &objectives);
+    if let Transition::Deliver(_, delivery) = &transition {
+        workflow.only_work = evidence
+            .checkout
+            .as_ref()
+            .is_some_and(Handoff::only_head)
+            .then(|| delivery.candidate_commit.clone());
+    }
     Ok(
         (!matches!(transition, Transition::Ignore)).then_some(ObservedTurn {
             workflow,
@@ -4170,9 +4183,10 @@ pub(crate) async fn parkable_attention(
     }
 }
 
-/// Whether the commit a parked task stopped at is the one Orbit published, so its Instance holds no newer work of the
-/// task: neither a delivery that was checked or approved but not published, nor what a turn without an accepted handoff
-/// left. A turn the review limit holds was never sent, so the rejected commit is the last one. Anything else is no proof.
+/// Whether the commit a parked task stopped at is the one Orbit published, and was the only local work when its delivery
+/// was accepted. Then its Instance holds nothing else of the task: no delivery that was checked or approved but not
+/// published, nothing a turn without an accepted handoff left, and no stash or commit beside the delivery. A turn the
+/// review limit holds was never sent, so the rejected commit is the last one. Anything else is no proof.
 pub(crate) async fn parked_work_published(task: i64) -> HostResult<bool> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
@@ -4184,8 +4198,10 @@ pub(crate) async fn parked_work_published(task: i64) -> HostResult<bool> {
         Step::Agent(_) | Step::InteractiveIdle { .. } => None,
     };
     match last {
-        Some(commit) => publish::already_published(task, commit).await,
-        None => Ok(false),
+        Some(commit) if workflow.only_work.as_ref() == Some(commit) => {
+            publish::already_published(task, commit).await
+        }
+        _ => Ok(false),
     }
 }
 
@@ -5880,6 +5896,7 @@ async fn checked_delivery(
     next.feedback_source = workflow.feedback_source;
     next.interactive = workflow.interactive;
     next.review = review;
+    next.only_work = workflow.only_work;
     store::save(task, &next).await
 }
 

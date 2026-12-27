@@ -213,7 +213,7 @@ fn reconciled(work: &orbit_proto::conn::Work) -> Handoff {
 
 /// The task checkout at [`HEAD`] with one unpublished commit, as `change` left it.
 fn handed(change: &dyn Fn(&mut serde_json::Value)) -> orbit_proto::conn::Work {
-    let mut row = checkout_row(WORKSPACE, &[], 1, 0);
+    let mut row = published_row(WORKSPACE, 1);
     change(&mut row["work"]);
     conn_server_work("dirty", &[row])
 }
@@ -489,7 +489,8 @@ fn handoff_snapshot_treats_path_names_as_data() {
         reconciled(&work),
         Handoff::Read {
             head: commit(HEAD),
-            pending: vec!["\"/srv/workspace/.worktrees/t1/a.rs\"".into()]
+            pending: vec!["\"/srv/workspace/.worktrees/t1/a.rs\"".into()],
+            only_head: false,
         }
     );
 }
@@ -1273,6 +1274,129 @@ async fn task_teardown_safety_completion_keeps_an_accepted_commit_parked_on_a_ch
     kept_after_merge(&fake, task, "1 unpushed commit(s)").await;
 }
 
+/// The first delivery of a task whose implementer left `work` in a clean checkout and needed the correction only for its
+/// receipt: it is accepted, checked, published and approved, and the task parks. Then the pull request merges.
+async fn receipt_only_correction_merged(work: orbit_proto::conn::Work) -> (i64, Arc<Fake>) {
+    let group = task_with_instance().await;
+    let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    let task = group.id;
+    start_claimed(&fake.host(), task).await.unwrap();
+    let thread = thread_of(task).await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(work));
+    Box::pin(end_turn(&fake, &thread, "run-1", &[])).await;
+    let correction = fake.prompts.lock().unwrap()[1].clone();
+    assert!(correction.contains("without a valid delivery receipt"));
+    let second = handoff_in(&correction);
+    let files = [(second.as_str(), valid_delivery())];
+    Box::pin(end_turn(&fake, &thread, "run-2", &files)).await;
+    wait_for_publication().await;
+
+    let reviewer = thread_of(task).await;
+    assert!(reviewer.starts_with(rpc::REVIEW_THREAD));
+    let review = fake.request_ids.lock().unwrap()[2].to_string();
+    let approval = super::super::review_guard_tests::approval_of(&commit(HEAD));
+    let files = [(review.as_str(), ReceiptFile::Present(approval.to_string()))];
+    Box::pin(end_turn(&fake, &reviewer, "run-3", &files)).await;
+    observe_ci(task, &commit(HEAD), CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &commit(HEAD), None))
+            .await
+            .unwrap()
+    );
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(&saved.step, Step::Approved(at) if *at == commit(HEAD)));
+    assert!(
+        publish::already_published(task, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    crate::park::consider(&fake.host(), task).await.unwrap();
+    super::park_tests::parked(&fake).await;
+    crate::park::settled().await;
+    merge(task).await;
+    (task, fake)
+}
+
+/// A stash is no part of the delivered commit. The handoff that was accepted beside it says so through check, review and
+/// parking, and the merge keeps the Instance that holds its only copy.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merge_keeps_the_stash_beside_a_corrected_delivery(
+    _app: Application,
+) {
+    let stashed = handed(&|work| work["stashes"] = json!(1));
+    let (task, fake) = Box::pin(receipt_only_correction_merged(stashed)).await;
+    let reads = calls_of(&fake, "task_work");
+    for _ in 0..2 {
+        crate::merged::run_for_test(task).await.unwrap();
+        woken(&fake).await;
+        kept_after_merge(&fake, task, "1 stash(es)").await;
+    }
+    assert!(calls_of(&fake, "task_work") > reads);
+}
+
+/// The same delivery with nothing beside it still ends parked, without a wake or another read.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merge_completes_a_corrected_delivery_that_was_all_the_work(
+    _app: Application,
+) {
+    let (task, fake) = Box::pin(receipt_only_correction_merged(handed(&|_| {}))).await;
+    let reads = calls_of(&fake, "task_work");
+    crate::merged::run_for_test(task).await.unwrap();
+    let (id, _, _) = fake.operation_inputs().pop().unwrap();
+    fake.settle(id).await;
+    ended(task, TaskStatus::Completed).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    assert_eq!(calls_of(&fake, "task_work"), reads);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+}
+
+/// Local work beside a clean HEAD does not stop its handoff, and is never taken for part of it.
+#[test]
+fn handoff_snapshot_tells_the_delivered_commit_from_other_local_work() {
+    let beside: Vec<(&str, orbit_proto::conn::Work, bool)> = vec![
+        ("nothing", handed(&|_| {}), true),
+        ("nothing unpublished", clean_work(), true),
+        ("a stash", handed(&|work| work["stashes"] = json!(1)), false),
+        (
+            "a commit on another branch",
+            handed(&|work| {
+                work["unpushed"]["count"] = json!(2);
+                work["unpushed"]["branches"] =
+                    json!([{"name": NAME, "count": 1}, {"name": "spike", "count": 1}]);
+            }),
+            false,
+        ),
+        (
+            "branches Conn Server does not list",
+            handed(&|work| {
+                work["unpushed"]["commits"] = listed_commits(1);
+                work["unpushed"]["truncated"] = json!(true);
+            }),
+            false,
+        ),
+        (
+            "a commit in another checkout",
+            conn_server_work(
+                "dirty",
+                &[
+                    published_row(WORKSPACE, 1),
+                    published_row("/srv/workspace/.worktrees/t1", 1),
+                ],
+            ),
+            false,
+        ),
+    ];
+    for (case, work, only_head) in beside {
+        let handoff = reconciled(&work);
+        assert!(handoff.is(&commit(HEAD)), "{case}: {handoff:?}");
+        assert_eq!(handoff.only_head(), only_head, "{case}");
+    }
+}
+
 /// Only a parked task whose last commit is the published one may end unread, whatever step it stopped at.
 #[laravel::test(app = app)]
 async fn task_teardown_safety_only_the_published_commit_skips_the_work_read(_app: Application) {
@@ -1300,6 +1424,11 @@ async fn task_teardown_safety_only_the_published_commit_skips_the_work_read(_app
         ),
     ] {
         let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+        workflow.only_work = match &step {
+            Step::Approved(commit) | Step::Checking { commit, .. } => Some(commit.clone()),
+            Step::Agent(active) => active.candidate.clone(),
+            Step::InteractiveIdle { .. } => None,
+        };
         workflow.step = step;
         store::save(group.id, &workflow).await.unwrap();
         assert_eq!(
@@ -1315,8 +1444,17 @@ async fn task_teardown_safety_only_the_published_commit_skips_the_work_read(_app
         workflow.step = Step::Agent(super::super::tests::active(None));
         workflow.review.held = true;
         workflow.review.rejected = Some(commit(rejected));
+        workflow.only_work = Some(commit(rejected));
         store::save(group.id, &workflow).await.unwrap();
         assert_eq!(parked_work_published(group.id).await.unwrap(), published);
+    }
+    // Without the handoff's own proof, or with that of an earlier commit, the published commit proves nothing.
+    for proof in [None, Some(commit(OTHER))] {
+        let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+        workflow.step = Step::Approved(commit(HEAD));
+        workflow.only_work = proof;
+        store::save(group.id, &workflow).await.unwrap();
+        assert!(!parked_work_published(group.id).await.unwrap());
     }
     store::stop(group.id).await.unwrap();
     assert!(!parked_work_published(group.id).await.unwrap());

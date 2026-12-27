@@ -1810,6 +1810,7 @@ async fn published(group: &Row) {
         .await
         .unwrap();
     workflow.step = Step::Approved(commit(HEAD));
+    workflow.only_work = Some(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
     store::progress(group.id, TaskStatus::WaitingForReview)
         .await

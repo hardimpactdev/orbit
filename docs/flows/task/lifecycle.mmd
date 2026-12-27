@@ -132,6 +132,7 @@ sequenceDiagram
       G->>I: Read the whole handoff together<br/>task.receipt · task.work · branch, HEAD, uncommitted paths
       %%> - Take a delivery only when its receipt names the HEAD of the clean task branch. Unpublished commits are expected. Staged, unstaged, deleted, renamed and untracked files of every reported checkout count as uncommitted, each by its own name. The newest valid receipt that names this HEAD counts, also when a newer handoff ID holds a stale one. A receipt that names another commit counts as missing.
       %%> - A node that does not answer the receipt read decides nothing and the settle comes back later. A work read that fails or finds an unreadable checkout is repeated for up to 30 seconds.
+      %%> - A stash, or a commit on another branch or in another checkout, does not stop the delivery. Orbit records that it was there, so a later merge never removes the parked Instance without reading its work (see `task/complete`).
       %%> - Interactive edits skip this until `task:finish`. A review turn reads only its receipt.
       alt the task branch is known and only uncommitted paths or the receipt are left to settle
         opt this handoff had no correction yet

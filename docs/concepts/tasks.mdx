@@ -144,7 +144,7 @@ Orbit checks whether a task can park after work finishes, at Hub startup and whe
 - **Linux** freezes the container, preserving the agents' Conn threads. If its memory does not fit in swap, the container stays awake and keeps its task slot.
 - **macOS** stops the VM with `vmpal stop`. The VM keeps its disk and pinned `host`. Its running slot returns to the shared Mac pool.
 
-Before sleep, Orbit reads usage and saves agent history in Hub. Later parks and awake teardown refresh each conversation and its directly delegated threads. A failed or partial capture preserves earlier history and lets parking proceed. For a parked Instance, [completion](/api/task/complete#unsaved-work) can use that snapshot without waking the task, unless its last work is not the published commit.
+Before sleep, Orbit reads usage and saves agent history in Hub. Later parks and awake teardown refresh each conversation and its directly delegated threads. A failed or partial capture preserves earlier history and lets parking proceed. For a parked Instance, [completion](/api/task/complete#unsaved-work) can use that snapshot without waking the task, unless the published commit may not be all of its work.
 
 When a turn, check or publication needs the task instance, Orbit records the pending step and requests a wake without holding the task lock. A parked VM must reclaim a slot on its original Mac. If that Mac is offline, full or reports `instance.vm_limit_reached`, the automatic wake waits for the next capacity change. Orbit checks pending wakes before queued starts and continues work on other Macs. Once the instance is awake and its Conn Server answers, the step resumes. Other wake failures flag `wake_failed`. [`task:start`](/api/task/start) requests the wake again.
 

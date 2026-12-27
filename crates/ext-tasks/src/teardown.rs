@@ -1,6 +1,6 @@
 //! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps or
 //! the commit it stopped at is not the published one, as after a fixup on a published pull request that failed or was not
-//! published yet.
+//! published yet, or other local work, such as a stash, was there when that commit was handed off.
 //! Otherwise, before completing or cancelling a task, Hub reads Conn Server's unsaved-work
 //! snapshot (`GET /api/orbit/work`, the Orbit Agent's `task.work`) and removes it only when every checkout Hub expects is
 //! there and explicitly clean, and no other checkout holds work.
@@ -280,7 +280,13 @@ pub(crate) enum Handoff {
     /// The task branch is checked out at `head`. `pending` names every path not committed, staged, unstaged, deleted,
     /// renamed and untracked ones alike, each quoted ([`quoted`]); one of another checkout is absolute. Unpushed commits
     /// are how a delivery looks before Orbit publishes it, and stashes stay with [`guard`]: neither is pending here.
-    Read { head: Commit, pending: Vec<String> },
+    /// `only_head` says that [`problems`] would find nothing at risk once `head` is published: no stash, and no commit on
+    /// another branch or in another checkout.
+    Read {
+        head: Commit,
+        pending: Vec<String>,
+        only_head: bool,
+    },
     /// The work was read, but no correction can safely settle it: another branch, or paths that cannot all be named.
     Held(String),
     /// The work could not be read, so it is unknown.
@@ -290,7 +296,18 @@ pub(crate) enum Handoff {
 impl Handoff {
     /// Whether the checkout is exactly the delivered `commit`, with nothing left to commit.
     pub(crate) fn is(&self, commit: &Commit) -> bool {
-        matches!(self, Self::Read { head, pending } if head == commit && pending.is_empty())
+        matches!(self, Self::Read { head, pending, .. } if head == commit && pending.is_empty())
+    }
+
+    /// Whether publishing HEAD saves all the work there is.
+    pub(crate) fn only_head(&self) -> bool {
+        matches!(
+            self,
+            Self::Read {
+                only_head: true,
+                ..
+            }
+        )
     }
 }
 
@@ -395,7 +412,11 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
             unknown.append(&mut unsafe_work);
             Handoff::Unknown(unknown.join("; "))
         }
-        Some(head) if unsafe_work.is_empty() => Handoff::Read { head, pending },
+        Some(head) if unsafe_work.is_empty() => Handoff::Read {
+            only_head: problems(work, expected, Some(&head)).is_empty(),
+            head,
+            pending,
+        },
         _ => Handoff::Held(unsafe_work.join("; ")),
     }
 }

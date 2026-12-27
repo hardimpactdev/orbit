@@ -1001,6 +1001,7 @@ pub(super) fn evidence(receipts: &Receipts) -> SettleEvidence {
         checkout: Some(Handoff::Read {
             head,
             pending: Vec::new(),
+            only_head: true,
         }),
     }
 }
@@ -2119,6 +2120,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         review_approval_id: None,
         legacy: None,
         review: ReviewRounds::default(),
+        only_work: None,
         interactive: Some(InteractiveWorkflow {
             turns: 1,
             last_request: Some(InteractiveRequest {
