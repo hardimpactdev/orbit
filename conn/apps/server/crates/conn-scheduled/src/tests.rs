@@ -1932,6 +1932,111 @@ async fn the_store_survives_a_restart_and_runs_use_upstream_ids() {
     assert_eq!(stored_count, 1);
 }
 
+/// Makes the store write that `writes` counts down to commit, then lose its connection before the
+/// caller hears of it.
+pub(super) async fn lose_ack(
+    writes: &std::sync::atomic::AtomicUsize,
+    tx: &laravel::db::Transaction<'_>,
+) -> laravel::Result<()> {
+    use std::sync::atomic::Ordering;
+    let counted = writes.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    if counted != Ok(1) {
+        return Ok(());
+    }
+    tx.after_commit(|| async {
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let lost = laravel::Error::from(laravel::db::DatabaseError::Io(lost));
+        assert!(
+            laravel::db::is_lost_connection(&lost),
+            "the error Laravel reconnects on"
+        );
+        Err(lost)
+    })
+    .await
+}
+
+/// Laravel 0.5 and later run a write again when its connection drops. A due run whose write
+/// commits but whose answer is lost keeps one row and launches its job once.
+#[tokio::test(start_paused = true)]
+async fn scheduled_write_reconnect_once() {
+    use std::sync::atomic::Ordering;
+
+    // The embedded store runs in this process. What a dead SQLite worker reports is not a lost
+    // connection, so Laravel has no error to run an `app.sqlite` write again on.
+    let dead_worker = laravel::Error::from(laravel::db::DatabaseError::Protocol(
+        "SQLite worker thread panicked or closed without replying".to_owned(),
+    ));
+    assert!(!laravel::db::is_lost_connection(&dead_worker));
+
+    async fn stored(env: &Env) -> Vec<(String, i64)> {
+        env.app()
+            .await
+            .scope(async || -> laravel::Result<Vec<(String, i64)>> {
+                // Every read and later write opens a new connection.
+                laravel::db::default_connection()?.disconnect();
+                laravel::db::query!("SELECT last_run_status, run_count FROM scheduled_tasks")
+                    .select()
+                    .await?
+                    .into_iter()
+                    .map(|row| Ok((row.try_get("last_run_status")?, row.try_get("run_count")?)))
+                    .collect()
+            })
+            .await
+            .expect("stored rows")
+    }
+    let row = |status: &str, runs: i64| vec![(status.to_owned(), runs)];
+
+    let env = Env::new("reconnect-once", "2026-07-01T09:00:00.000Z");
+    let launched: Arc<StdMutex<Vec<String>>> = Arc::default();
+    let record = launched.clone();
+    let fake = Fake {
+        launch: Box::new(move |request| {
+            record.lock().expect("lock").push(request.command_id);
+            Box::pin(async { Ok("thread:new".to_owned()) })
+        }),
+        ..Fake::default()
+    };
+    let launches = || launched.lock().expect("lock").len();
+    let service = env.start(fake, "UTC", false).await;
+    upsert(
+        &service,
+        json!({"id": "task:once", "threadId": null, "threadMode": "new_thread"}),
+    )
+    .await;
+
+    // Normal dispatch.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(service.run_due().await.failures.is_empty());
+    assert_eq!((launches(), stored(&env).await), (1, row("succeeded", 1)));
+    service.run_due().await;
+    assert_eq!(launches(), 1, "the occurrence is spent");
+
+    // The answer to "mark running" is lost: nothing launched yet, so the next pass launches once.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    service.inner.lose_ack_in.store(1, Ordering::SeqCst);
+    let pass = service.run_due().await;
+    assert_eq!(pass.failures.len(), 1, "surfaced: {pass:?}");
+    assert_eq!((launches(), stored(&env).await), (1, row("running", 1)));
+    tokio::time::advance(super::STALLED_RETRY).await;
+    assert!(service.run_due().await.failures.is_empty());
+    assert_eq!((launches(), stored(&env).await), (2, row("succeeded", 2)));
+
+    // The answer to the run's record is lost after its launch: the job does not go out again.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    service.inner.lose_ack_in.store(2, Ordering::SeqCst);
+    let pass = service.run_due().await;
+    assert_eq!(pass.failures.len(), 1, "surfaced: {pass:?}");
+    assert_eq!((launches(), stored(&env).await), (3, row("succeeded", 3)));
+    tokio::time::advance(super::STALLED_RETRY).await;
+    assert!(service.run_due().await.failures.is_empty());
+    assert_eq!((launches(), stored(&env).await), (3, row("succeeded", 3)));
+
+    let mut commands = launched.lock().expect("lock").clone();
+    commands.sort();
+    commands.dedup();
+    assert_eq!(commands.len(), 3, "one command id for each occurrence");
+}
+
 /// Finding 3: a due bound task whose thread holds a queued copy, while the store cannot be
 /// written. `reschedule_missed` cannot save, so the row stays due; the timer then waits
 /// `STALLED_RETRY` (upstream's poll interval) instead of looping with a zero wait.
