@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use orbit_proto::ActionError;
 use orbit_proto::nested_fleet::{NestedFleet, PHASE_SECONDS, budget};
+use orbit_proto::phases::millis;
 use serde_json::{Value, json};
 
 pub use published::{BRANCH, GitHub, Releases, github_repository};
@@ -909,7 +910,7 @@ pub fn converge(
     let mut last = sh.now();
     let budget = Budget(last + Duration::from_secs(PHASE_SECONDS));
     let mut lap = |now: Instant| {
-        let elapsed = now.duration_since(last).as_millis();
+        let elapsed = millis(now.duration_since(last));
         last = now;
         elapsed
     };
@@ -1128,25 +1129,6 @@ pub fn converge(
     .map_err(|e| unhealthy("record", e))?;
     let record_ms = lap(sh.now());
     trim_agents(sh, fleet, &budget, &switched, &joined);
-    tracing::info!(
-        start_ms,
-        runtime_ms,
-        hub_ready_ms,
-        agents_ms,
-        agent_settle_retries = agent_stats.retries,
-        agent_settle_sleep_ms = agent_stats.sleep.as_millis(),
-        join_ms,
-        converge_ms,
-        proof_ms,
-        proof_rounds,
-        proof_sleep_ms = proof_sleep.as_millis(),
-        record_ms,
-        kept = rt.kept,
-        published = rt.published,
-        converged,
-        started_count = started.len(),
-        "fleet convergence timings"
-    );
     Ok(json!({
         "commit": commit,
         "started": started,
@@ -1154,6 +1136,20 @@ pub fn converge(
         "converged": converged,
         "runtime": rt.value(),
         "nodes": fleet.nodes,
+        "timings": {
+            "start_ms": start_ms,
+            "runtime_ms": runtime_ms,
+            "hub_ready_ms": hub_ready_ms,
+            "agents_ms": agents_ms,
+            "agent_settle_retries": agent_stats.retries,
+            "agent_settle_sleep_ms": millis(agent_stats.sleep),
+            "join_ms": join_ms,
+            "converge_ms": converge_ms,
+            "proof_ms": proof_ms,
+            "proof_rounds": proof_rounds,
+            "proof_sleep_ms": millis(proof_sleep),
+            "record_ms": record_ms,
+        },
     }))
 }
 
@@ -2191,6 +2187,27 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(out["changed"], json!(["runtime", "agents"]));
         assert_eq!(out["converged"], true);
         assert_eq!(out["started"], json!(["app-prod"]));
+        let timings = out["timings"].as_object().unwrap();
+        for name in [
+            "start_ms",
+            "runtime_ms",
+            "hub_ready_ms",
+            "agents_ms",
+            "agent_settle_retries",
+            "agent_settle_sleep_ms",
+            "join_ms",
+            "converge_ms",
+            "proof_ms",
+            "proof_rounds",
+            "proof_sleep_ms",
+            "record_ms",
+        ] {
+            assert!(timings[name].is_u64(), "{name}");
+        }
+        assert_eq!(timings.len(), 12);
+        // Its two pauses were the proof's.
+        assert_eq!(timings["proof_rounds"], 3);
+        assert_eq!(timings["proof_ms"], timings["proof_sleep_ms"]);
         assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
         assert_eq!(
             out["runtime"]["gateway"],

@@ -95,6 +95,7 @@
       "      G->>D: Compare intent, source, Cluster, eligibility and version in one transaction",
       "      alt Complete and current",
       "        G->>D: Publish verified generation and succeed",
+      "        %%> The result's phases each hold state, seconds and ms. One whose orders used a Node's ZFS volume lock (inner_offer, inner_pull) also holds zfs_lock with the wait_ms and hold_ms of all its uses.",
       "        G->>D: Retain the current and previous verified generations",
       "      else Offline, failed, incomplete or superseded",
       "        G->>D: Fail only this Operation and keep previous verified data",

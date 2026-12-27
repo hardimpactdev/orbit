@@ -13,11 +13,14 @@
 
 use crate::operations::JobError;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_extension::DatabaseCredentialTarget;
-use orbit_proto::action;
+use orbit_proto::{
+    action,
+    phases::{self as timings, Phases, State as PhaseState},
+};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -150,7 +153,7 @@ async fn provision_rollback(state: &AppState, id: i64, rollback: &Value) -> JobR
         record_step(STEP_ROLLBACK_STATUS, &json!({})).await?;
     }
     if load_step(STEP_ROLLBACK_WITHDRAW_ROUTES).await?.is_none() {
-        if let Err(w) = withdraw_routes(state, id, false).await {
+        if let Err(w) = withdraw_routes(state, id, false, &Phases::default()).await {
             // A VM that may still run outranks the Route: its slot and Mac depend on this code.
             let code = if destroy_failed.is_some() {
                 orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED
@@ -228,13 +231,22 @@ pub async fn create(
     databases: Vec<AttachDatabase>,
     files: Option<Vec<orbit_proto::instance::AgentHomeFile>>,
 ) -> JobResult {
-    let job = Instant::now();
+    let mut work = Work::start();
     let operation = super::current_operation();
     tracing::info!(id, ?operation, "create job started");
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_failed_provision_rollback(&state, id, &rollback).await;
     }
-    match create_phases(&state, id, seed_archive, &databases, files.as_deref()).await {
+    let made = create_phases(
+        &state,
+        id,
+        seed_archive,
+        &databases,
+        files.as_deref(),
+        &mut work,
+    )
+    .await;
+    match made {
         Ok(mut out) => {
             idb::set_status(id, status::ACTIVE, Utc::now())
                 .await
@@ -243,35 +255,27 @@ pub async fn create(
                 .await?
                 .and_then(|saved| saved["automatic_sleep"].as_bool())
                 == Some(true);
-            let sleep = match load_step(STEP_CREATE_SLEEP).await? {
-                Some(saved) => saved,
-                None if supports_auto_sleep => {
-                    let outcome =
-                        super::power::auto_sleep_default(&state, id, "create-sleep", false)
-                            .await?
-                            .unwrap_or(Value::Null);
-                    record_step(STEP_CREATE_SLEEP, &outcome).await?;
-                    outcome
-                }
-                // Mixed-version safety: an older agent that did not signal `automatic_sleep: true`
-                // ignores automatic sleep guards; skip automatic sleep until the node upgrades.
-                None => Value::Null,
-            };
-            if sleep.is_object() {
-                out["power"] = sleep["power"].clone();
-                out["sleep"] = sleep["sleep"].clone();
+            // Mixed-version safety: an older agent that did not signal `automatic_sleep: true`
+            // ignores automatic sleep guards; skip automatic sleep until the node upgrades.
+            if supports_auto_sleep {
+                let order = "create-sleep";
+                let sleep =
+                    auto_sleep_step(&state, id, STEP_CREATE_SLEEP, order, false, &mut work).await?;
+                add_sleep(&mut out, &sleep);
+                out["seconds"] = json!(work.seconds(&out["phases"]));
             }
             state.catalog_ready.instance(id).await;
-            tracing::info!(
-                id,
-                ?operation,
-                job_ms = job.elapsed().as_millis(),
-                "create job ready"
-            );
             Ok(out)
         }
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
         Err(e) => {
+            tracing::info!(
+                id,
+                ?operation,
+                code = e.code(),
+                elapsed_ms = work.ms(),
+                "create job failed"
+            );
             let rollback = json!(e.map_message(|text| orbit_redact::redact_credentials(&text)));
             record_step(STEP_ROLLBACK_START, &rollback).await?;
             finish_failed_provision_rollback(&state, id, &rollback).await
@@ -350,11 +354,12 @@ fn recorded_previous_status<'a>(plan: &'a WithdrawPlan, id: i64, fallback: &'a s
 /// destroy, and deleted when the Instance goes. Active and removing Routes can still be on Caddy. When none is, or when
 /// a failed create's node is offline, the records change without the node, whose next converge drops any site left.
 /// The withdraw plan records whether to send a converge and what status to restore on failure. A resumed create uses
-/// the same plan.
+/// the same plan. `phases` gets its `caddy` and `cluster` parts.
 pub(super) async fn withdraw_routes(
     state: &AppState,
     id: i64,
     delete: bool,
+    phases: &Phases,
 ) -> Result<(), crate::operations::JobError> {
     let (node, routes) = {
         let Some(i) = idb::get(id).await.map_err(db_err)? else {
@@ -419,20 +424,12 @@ pub(super) async fn withdraw_routes(
     }
     let res = if plan.contact {
         let converge = crate::api::routes::converge_step(state, &node, &[], None, step);
-        if delete {
-            destroy_phase(id, "caddy", converge).await
-        } else {
-            converge.await
-        }
+        phases.run_async("caddy", converge).await
     } else {
         Ok(Value::Null)
     };
     if res.is_ok() {
-        if delete {
-            destroy_phase(id, "cluster", cluster.refresh()).await?;
-        } else {
-            cluster.refresh().await?;
-        }
+        phases.run_async("cluster", cluster.refresh()).await?;
     }
     for r in &routes {
         match (&res, delete) {
@@ -567,15 +564,18 @@ async fn create_phases(
     seed_archive: Option<Value>,
     databases: &[AttachDatabase],
     files: Option<&[orbit_proto::instance::AgentHomeFile]>,
+    work: &mut Work,
 ) -> JobResult {
-    let started = Instant::now();
     let (i, p) = load(id).await?;
     require_online(state, &i.node).await?;
     if let Some(template) = idb::vm_template(id).await.map_err(db_err)? {
-        return create_vm(state, &i, template, files, started).await;
+        return create_vm(state, &i, template, files, work).await;
     }
     let container_step = match load_step(STEP_CREATE_CONTAINER).await? {
-        Some(saved) => saved,
+        Some(saved) => {
+            work.resume(&saved);
+            saved
+        }
         None => {
             let mut seed_source = None;
             let (source, base_branch) = match i.source_instance_id {
@@ -664,12 +664,7 @@ async fn create_phases(
             let generation = params["source"]["replica"]["generation"]
                 .as_str()
                 .map(str::to_owned);
-            tracing::info!(
-                id,
-                prep_ms = started.elapsed().as_millis(),
-                "create prepared"
-            );
-            let sent = Instant::now();
+            let prep = timings::entry(PhaseState::Done, work.since.elapsed());
             let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
                 Ok(made) => made,
                 Err(e) => {
@@ -690,11 +685,6 @@ async fn create_phases(
                     return Err(e);
                 }
             };
-            tracing::info!(
-                id,
-                round_trip_ms = sent.elapsed().as_millis(),
-                "create answered"
-            );
             let units = &made["started"];
             crate::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
                 .await
@@ -726,6 +716,8 @@ async fn create_phases(
                     .map_err(db_err)?;
             }
             attachments.record(id).await?;
+            let mut phases = made["phases"].clone();
+            add_phase(&mut phases, "prep", &prep);
             let saved = json!({
                 "container": container,
                 "address": address,
@@ -739,7 +731,8 @@ async fn create_phases(
                 "conn_environment_id": environment,
                 "databases": attachments.summaries,
                 "mail": made["mail"],
-                "phases": made["phases"],
+                "phases": phases,
+                "elapsed_ms": work.ms(),
                 "automatic_sleep": made["automatic_sleep"].as_bool() == Some(true),
             });
             let saved = with_fleet(saved, &made["fleet"]);
@@ -756,7 +749,9 @@ async fn create_phases(
     // The Instance's own Route, reserved at admission, goes live as soon as FrankenPHP answers, before installing
     // disabled Schedule timers. If Schedule installation fails later, the create's rollback withdraws the Route.
     let t = Instant::now();
-    let route = match load_step(STEP_CREATE_ROUTE).await? {
+    let published = load_step(STEP_CREATE_ROUTE).await?;
+    let resumed = published.is_some();
+    let route = match published {
         Some(saved) => saved.as_str().map(str::to_owned),
         None => {
             let published = publish_routes(state, &i).await?;
@@ -764,23 +759,25 @@ async fn create_phases(
             published
         }
     };
-    let route_seconds = secs(t);
+    let route_phase = phase_step(STEP_CREATE_ROUTE, resumed, t.elapsed(), work).await?;
 
     // As Orbit: the Instance's Schedules come from its Project schedules, timers disabled; the install also removes
     // the Schedules a copy brought from its seed.
     let t = Instant::now();
-    let schedules = match load_step(STEP_CREATE_SCHEDULES).await? {
+    let installed = load_step(STEP_CREATE_SCHEDULES).await?;
+    let resumed = installed.is_some();
+    let schedules = match installed {
         Some(saved) => saved,
         None => {
             super::schedules::install_for_instance(state, &i, &p, STEP_CREATE_SCHEDULES).await?
         }
     };
-    let schedules_seconds = secs(t);
+    let schedules_phase = phase_step(STEP_CREATE_SCHEDULES, resumed, t.elapsed(), work).await?;
     let mut phases = container_step["phases"].clone();
     if route.is_some() {
-        phases["route"] = json!({"state": "done", "seconds": route_seconds});
+        add_phase(&mut phases, "route", &route_phase);
     }
-    phases["schedules"] = json!({"state": "done", "seconds": schedules_seconds});
+    add_phase(&mut phases, "schedules", &schedules_phase);
     let out = json!({
         "instance_id": i.id,
         "container": container_step["container"],
@@ -798,7 +795,7 @@ async fn create_phases(
         "schedules": schedules["installed"],
         "route": route,
         "phases": phases,
-        "seconds": secs(started),
+        "seconds": work.seconds(&phases),
     });
     let out = with_fleet(out, &container_step["fleet"]);
     // Keep the upload available for retries until the container result and remaining create phases have succeeded.
@@ -819,13 +816,17 @@ async fn create_vm(
     i: &Instance,
     template: String,
     files: Option<&[orbit_proto::instance::AgentHomeFile]>,
-    started: Instant,
+    work: &mut Work,
 ) -> JobResult {
     let made = match load_step(STEP_CREATE_CONTAINER).await? {
-        Some(saved) => saved,
+        Some(saved) => {
+            work.resume(&saved);
+            saved
+        }
         None => {
             let p = project_by_id(i.project_id).await?;
             let params = vm_create_params(state, i, &p, template, files).await?;
+            let prep = timings::entry(PhaseState::Done, work.since.elapsed());
             let made = send_action(state, &i.node, action::INSTANCE_CREATE, params).await?;
             let answer = VmAnswer::read(&made, i)?;
             idb::set_vm(
@@ -841,13 +842,16 @@ async fn create_vm(
             crate::db::conn::set_environment_id(i.id, &answer.environment, Utc::now())
                 .await
                 .map_err(db_err)?;
+            let mut phases = made["phases"].clone();
+            add_phase(&mut phases, "prep", &prep);
             let saved = json!({
                 "container": answer.container,
                 "address": answer.address,
                 "branch": answer.branch,
                 "commit": answer.commit.as_str(),
                 "conn_environment_id": answer.environment,
-                "phases": made["phases"],
+                "phases": phases,
+                "elapsed_ms": work.ms(),
             });
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
             saved
@@ -861,7 +865,7 @@ async fn create_vm(
         "commit": made["commit"],
         "conn": {"environment_id": made["conn_environment_id"], "url": conn_url(i.id).await?},
         "phases": made["phases"],
-        "seconds": secs(started),
+        "seconds": work.seconds(&made["phases"]),
     }))
 }
 
@@ -1309,27 +1313,42 @@ async fn deploy_default(
     commit: Option<String>,
     origin: &str,
 ) -> JobResult {
-    let started = Instant::now();
+    let mut work = Work::start();
     let id = i.id;
     let (i, p) = (i.clone(), p.clone());
     let committed = match load_step(STEP_DEPLOY_COMMITTED).await? {
-        Some(saved) => saved,
+        Some(saved) => {
+            work.resume(&saved);
+            saved
+        }
         None => {
             require_online(state, &i.node).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
-            let wake_supports_auto_sleep = if let Some(saved) = &woke_step {
-                saved["automatic_sleep"].as_bool() == Some(true)
+            let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {
+                work.resume(saved);
+                (
+                    saved["automatic_sleep"].as_bool() == Some(true),
+                    saved["phase"].clone(),
+                )
             } else {
+                let t = Instant::now();
                 let supported = super::power::ensure_awake(state, &i, Some("deploy-wake")).await?;
+                let mut wake = Value::Null;
                 if was_asleep {
+                    wake = timings::entry(PhaseState::Done, t.elapsed());
                     record_step(
                         STEP_DEPLOY_WOKE,
-                        &json!({"woke": true, "automatic_sleep": supported}),
+                        &json!({
+                            "woke": true,
+                            "automatic_sleep": supported,
+                            "phase": wake,
+                            "elapsed_ms": work.ms(),
+                        }),
                     )
                     .await?;
                 }
-                supported
+                (supported, wake)
             };
             let run_deploy = async {
                 let branch = i.branch.clone().ok_or_else(|| {
@@ -1401,6 +1420,8 @@ async fn deploy_default(
                 };
                 let deployed = out["deployed"].as_bool() == Some(true);
                 let woke_for_deploy = was_asleep || out["woke"].as_bool() == Some(true);
+                let mut phases = out["phases"].clone();
+                add_phase(&mut phases, "wake", &wake);
                 // Whether or not the default moved, the agent converged its Processes to the plan.
                 let now = Utc::now();
                 let saved = crate::db::transaction(async |_| {
@@ -1429,13 +1450,14 @@ async fn deploy_default(
                             "best_effort_steps": best_effort_steps(&out["steps"]),
                             "cleaned": out["cleaned"],
                             "processes_removed": removed,
-                            "phases": out["phases"],
+                            "phases": phases,
                         }),
                         &out["fleet"],
                     );
                     let saved = json!({
                         "was_asleep": woke_for_deploy,
                         "automatic_sleep": out["automatic_sleep"].as_bool() == Some(true),
+                        "elapsed_ms": work.ms(),
                         "result": result,
                     });
                     if let Some(op) = super::current_operation() {
@@ -1476,64 +1498,151 @@ async fn deploy_default(
     };
     let woke_for_deploy = committed["was_asleep"].as_bool().unwrap_or(false);
     let supports_auto_sleep = committed["automatic_sleep"].as_bool() == Some(true);
-    let sleep = match load_step(STEP_DEPLOY_SLEEP).await? {
-        Some(saved) => saved,
-        None if supports_auto_sleep => {
-            let outcome =
-                super::power::auto_sleep_default(state, id, "deploy-sleep", !woke_for_deploy)
-                    .await?
-                    .unwrap_or(Value::Null);
-            record_step(STEP_DEPLOY_SLEEP, &outcome).await?;
-            outcome
-        }
-        None => Value::Null,
-    };
     let mut result = committed["result"].clone();
-    if sleep.is_object() {
-        result["power"] = sleep["power"].clone();
-        result["sleep"] = sleep["sleep"].clone();
+    if supports_auto_sleep {
+        let sleep = auto_sleep_step(
+            state,
+            id,
+            STEP_DEPLOY_SLEEP,
+            "deploy-sleep",
+            !woke_for_deploy,
+            &mut work,
+        )
+        .await?;
+        add_sleep(&mut result, &sleep);
     }
-    result["seconds"] = json!(secs(started));
+    result["seconds"] = json!(work.seconds(&result["phases"]));
     Ok(result)
 }
 
-async fn destroy_phase<T, E>(
-    instance_id: i64,
-    phase: &'static str,
-    work: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    let start = Instant::now();
-    let result = work.await;
-    tracing::info!(
-        instance_id,
-        phase,
-        elapsed_ms = start.elapsed().as_millis(),
-        ok = result.is_ok(),
-        "instance.destroy"
-    );
-    result
+/// The work a create or deploy did: this run's, and what the checkpoints it resumed from recorded of earlier runs. The
+/// time a Hub was down does not count.
+struct Work {
+    before_ms: u64,
+    since: Instant,
+}
+
+impl Work {
+    fn start() -> Self {
+        Self {
+            before_ms: 0,
+            since: Instant::now(),
+        }
+    }
+
+    /// Adds the work up to the checkpoint `saved`; a row from before `elapsed_ms` adds nothing.
+    fn resume(&mut self, saved: &Value) {
+        self.add(saved["elapsed_ms"].as_u64().unwrap_or_default());
+    }
+
+    fn add(&mut self, ms: u64) {
+        self.before_ms = self.before_ms.saturating_add(ms);
+    }
+
+    fn ms(&self) -> u64 {
+        self.before_ms
+            .saturating_add(timings::millis(self.since.elapsed()))
+    }
+
+    /// The seconds of a result with `phases`. They run one after another, so their total is the least the work took: a
+    /// Hub that restarted while the agent worked measured only the end of that order.
+    fn seconds(&self, phases: &Value) -> f64 {
+        timings::seconds(self.ms().max(timings::total_ms(phases)))
+    }
+}
+
+/// Adds the Hub's own phase to an agent's `phases`, which an older agent does not answer. A null `entry`, from a step row
+/// that kept none, adds nothing.
+fn add_phase(phases: &mut Value, name: &str, entry: &Value) {
+    if entry.is_null() {
+        return;
+    }
+    if !phases.is_object() {
+        *phases = json!({});
+    }
+    phases[name] = entry.clone();
+}
+
+/// The entry of the create phase behind `step`, kept beside it: a `resumed` create that found the step done reports what
+/// the phase took, not its lookup.
+async fn phase_step(
+    step: &str,
+    resumed: bool,
+    elapsed: Duration,
+    work: &mut Work,
+) -> Result<Value, String> {
+    let step = format!("{step}.phase");
+    if resumed && let Some(saved) = load_step(&step).await? {
+        work.add(timings::entry_ms(&saved));
+        return Ok(saved);
+    }
+    let entry = timings::entry(PhaseState::Done, elapsed);
+    record_step(&step, &entry).await?;
+    Ok(entry)
+}
+
+/// The automatic sleep that ends a default's create or deploy, once per Operation. `step` keeps its outcome with its
+/// phase's entry; null when the Instance does not sleep by itself.
+async fn auto_sleep_step(
+    state: &AppState,
+    id: i64,
+    step: &str,
+    order: &str,
+    respect_recent_activity: bool,
+    work: &mut Work,
+) -> Result<Value, String> {
+    if let Some(saved) = load_step(step).await? {
+        work.add(timings::entry_ms(&saved["phase"]));
+        return Ok(saved);
+    }
+    let t = Instant::now();
+    let slept = super::power::auto_sleep_default(state, id, order, respect_recent_activity).await?;
+    let outcome = slept.map_or(Value::Null, |mut outcome| {
+        let state = if outcome["sleep"]["skipped"] == true {
+            PhaseState::Skipped
+        } else if outcome["sleep"]["error"].is_null() {
+            PhaseState::Done
+        } else {
+            PhaseState::Failed
+        };
+        outcome["phase"] = timings::entry(state, t.elapsed());
+        outcome
+    });
+    record_step(step, &outcome).await?;
+    Ok(outcome)
+}
+
+/// Adds an [`auto_sleep_step`]'s outcome to the result.
+fn add_sleep(result: &mut Value, sleep: &Value) {
+    if sleep.is_object() {
+        result["power"] = sleep["power"].clone();
+        result["sleep"] = sleep["sleep"].clone();
+        add_phase(&mut result["phases"], "sleep", &sleep["phase"]);
+    }
 }
 
 /// instance.destroy: the node deletes the container and the mirror, then the record goes. On failure the Instance is
 /// `failed`.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
+    let started = Instant::now();
+    let phases = Phases::default();
     let res = async {
-        let (i, p) = destroy_phase(id, "load", load(id)).await?;
-        destroy_phase(id, "online", require_online(&state, &i.node)).await?;
+        let (i, p) = phases.run_async("load", load(id)).await?;
+        phases.run_async("online", require_online(&state, &i.node)).await?;
         if let Some(worker_node) = i.worker_node.as_deref() {
-            destroy_phase(id, "worker_online", require_online(&state, worker_node)).await?;
+            phases.run_async("worker_online", require_online(&state, worker_node)).await?;
         }
         // The Routes go first, so Caddy never proxies to a container that is gone and nothing writes to the application
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.
-        destroy_phase(id, "routes", withdraw_routes(&state, id, true)).await?;
+        phases.run_async("routes", withdraw_routes(&state, id, true, &phases)).await?;
         let params = if i.is_production() {
             json!({"instance_id": i.id, "flavor": "production"})
         } else {
-            let teardown = destroy_phase(id, "steps", crate::db::steps::teardown_steps(p.id))
+            let teardown = phases.run_async("steps", crate::db::steps::teardown_steps(p.id))
                 .await
                 .map_err(db_err)?;
-            let nested = destroy_phase(id, "membership", crate::db::nested_fleets::instance(i.id))
+            let nested = phases.run_async("membership", crate::db::nested_fleets::instance(i.id))
                 .await
                 .map_err(db_err)?
                 .is_some();
@@ -1541,7 +1650,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             // frozen one is woken first, as one with teardown steps is.
             if (!teardown.is_empty() || nested) && i.power == idb::power::ASLEEP {
                 let wake = super::power::ensure_awake(&state, &i, Some("destroy-wake"));
-                match destroy_phase(id, "wake", wake).await {
+                match phases.run_async("wake", wake).await {
                     Ok(_) => {}
                     // A failed Instance's container may already be gone; let destroy finish cleaning up.
                     Err(e) if e.message().contains("unknown_target") => {}
@@ -1549,7 +1658,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 }
             }
             let fleet = if nested {
-                destroy_phase(id, "fleet", crate::db::nested_fleets::get(p.id))
+                phases.run_async("fleet", crate::db::nested_fleets::get(p.id))
                     .await
                     .map_err(db_err)?
             } else {
@@ -1565,7 +1674,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 "destroy-web",
                 params.clone(),
             );
-            let mut web_out = destroy_phase(id, "web", web).await?;
+            let mut web_out = phases.run_async("web", web).await?;
             let worker = send_step(
                 &state,
                 worker_node,
@@ -1573,18 +1682,21 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 "destroy-worker",
                 params,
             );
-            let worker_out = destroy_phase(id, "worker", worker).await?;
+            let worker_out = phases.run_async("worker", worker).await?;
             if let Some(obj) = web_out.as_object_mut() {
                 obj.insert("worker".into(), worker_out);
             }
             web_out
         } else {
             let send = send_action(&state, &i.node, action::INSTANCE_DESTROY, params);
-            destroy_phase(id, "agent", send).await?
+            phases.run_async("agent", send).await?
         };
+        // The agent's own phases are parts of `agent` (or `web`). A split worker's stay in `worker`.
+        phases.merge(&out["phases"]);
         for extension in crate::extensions::registry().iter() {
             let teardown = extension.teardown_instance(id);
-            destroy_phase(id, extension.slug(), teardown).await.map_err(|error| {
+            let phase = format!("extension:{}", extension.slug());
+            phases.run_async(&phase, teardown).await.map_err(|error| {
                 JobError::from_parts(error.message, Some(error.code.to_owned()), None)
             })?;
         }
@@ -1592,7 +1704,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     }
     .await;
     match res {
-        Ok(out) => {
+        Ok(mut out) => {
             // The Instance's leases and database ownership go with it, in the same transaction.
             let records = crate::db::transaction(async |_| {
                 ddb::forget_instance(id, Utc::now()).await?;
@@ -1606,22 +1718,31 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 }
                 idb::delete(id).await
             });
-            destroy_phase(id, "records", records)
-                .await
-                .map_err(db_err)?;
+            let forgotten = phases.run_async("records", records).await;
+            if let Err(error) = forgotten {
+                log_failed_destroy(id, "database", &phases);
+                return Err(db_err(error).into());
+            }
+            if let Some(result) = out.as_object_mut() {
+                result.insert("phases".into(), phases.to_value());
+                result.insert("seconds".into(), json!(secs(started)));
+            }
             Ok(out)
         }
         Err(e) => {
-            destroy_phase(
-                id,
-                "failed",
-                idb::set_status(id, status::FAILED, Utc::now()),
-            )
-            .await
-            .map_err(db_err)?;
+            let failed = phases
+                .run_async("failed", idb::set_status(id, status::FAILED, Utc::now()))
+                .await;
+            log_failed_destroy(id, e.code(), &phases);
+            failed.map_err(db_err)?;
             Err(e)
         }
     }
+}
+
+/// A failed destroy has no result to keep its phases. Only the error's code: its text can hold a command's output.
+fn log_failed_destroy(instance_id: i64, code: &str, phases: &Phases) {
+    tracing::info!(instance_id, code, phases = %phases.to_value(), "instance.destroy failed");
 }
 
 /// A nested Instance's result carries the agent's `fleet` answer: what its inner fleet was brought onto and how (the
@@ -1646,7 +1767,7 @@ fn best_effort_steps(steps: &Value) -> Value {
 }
 
 pub(super) fn secs(t: Instant) -> f64 {
-    (t.elapsed().as_secs_f64() * 10.0).round() / 10.0
+    timings::seconds(timings::millis(t.elapsed()))
 }
 
 #[cfg(test)]
@@ -2082,7 +2203,8 @@ mod tests {
 
     #[test]
     fn a_nested_result_carries_the_fleet_answer_and_a_plain_one_does_not() {
-        let fleet = json!({"runtime": {"kept": "unchanged"}, "converged": false});
+        let fleet = json!({"runtime": {"kept": "unchanged"}, "converged": false,
+            "timings": {"start_ms": 12, "proof_rounds": 1}});
         assert_eq!(with_fleet(json!({"commit": "c"}), &fleet)["fleet"], fleet);
         assert!(
             with_fleet(json!({"commit": "c"}), &Value::Null)
@@ -2241,12 +2363,16 @@ mod tests {
             rdb::set_status(id, status, now).await.unwrap();
             ids.push(id);
         }
-        withdraw_routes(&s, i.id, false).await.unwrap();
+        withdraw_routes(&s, i.id, false, &Phases::default())
+            .await
+            .unwrap();
         for id in &ids {
             assert_eq!(rdb::get(*id).await.unwrap().unwrap().status, "failed");
         }
         assert!(rdb::served_on("n1").await.unwrap().is_empty());
-        withdraw_routes(&s, i.id, true).await.unwrap();
+        withdraw_routes(&s, i.id, true, &Phases::default())
+            .await
+            .unwrap();
         assert!(rdb::for_instance(i.id).await.unwrap().is_empty());
     }
 

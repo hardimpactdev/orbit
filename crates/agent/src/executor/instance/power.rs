@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use orbit_power::{Paths, Power, WebProbe};
+use orbit_proto::phases::{Phases, State};
 use orbit_proto::websocket_apps::InstanceEnv;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -112,41 +113,8 @@ struct SleepParams {
     respect_recent_activity: bool,
 }
 
-fn timed<T>(ms: &mut u128, work: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let result = work();
-    *ms = start.elapsed().as_millis();
-    result
-}
-
-#[derive(Default)]
-struct SleepTiming {
-    target: u128,
-    autostart: u128,
-    pin: u128,
-    caddy: u128,
-    power_sleep: u128,
-    owner: u128,
-}
-
-impl SleepTiming {
-    fn log(&self, instance_id: u64, frozen_only: bool, started: Instant) {
-        tracing::info!(
-            instance_id,
-            frozen_only,
-            target_ms = self.target,
-            autostart_ms = self.autostart,
-            pin_ms = self.pin,
-            caddy_ms = self.caddy,
-            power_sleep_ms = self.power_sleep,
-            owner_ms = self.owner,
-            total_ms = started.elapsed().as_millis(),
-            "instance sleep"
-        );
-    }
-}
-
-/// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
+/// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, phases,
+/// ...}`.
 pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     let p: SleepParams = parse(params)?;
     sleep_instance(ctx, &p, false)
@@ -164,34 +132,30 @@ pub fn sleep_frozen(ctx: &Context, params: &Value) -> Result<Value, orbit_proto:
             "A freeze-only sleep puts a development Instance to sleep on request only.",
         ));
     }
-    let started = Instant::now();
-    let mut timing = SleepTiming::default();
+    let target = Instant::now();
+    let phases = Phases::default();
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
     let result = locked(power, &id, || {
         if !power.target_exists(&id) {
             return Err(format!("container {} not found", container_name(p.instance_id)).into());
         }
-        timing.target = started.elapsed().as_millis();
+        phases.record("target", State::Done, target.elapsed());
         if let Some(ip) = &p.address {
             let project = project_of(&ctx.roles, p.instance_id)?;
-            timed(&mut timing.pin, || {
+            phases.run("pin", || {
                 super::pin_address(&project, &container_name(p.instance_id), ip)
             })?;
         }
         sleep_with(
-            || timed(&mut timing.caddy, || swap(&ctx.roles, p.instance_id, true)),
-            || {
-                timed(&mut timing.power_sleep, || {
-                    power.sleep_frozen(&id, orbit_proto::action::INSTANCE_SLEEP_FROZEN)
-                })
-            },
+            &phases,
+            || swap(&ctx.roles, p.instance_id, true),
+            || power.sleep_frozen(&id, orbit_proto::action::INSTANCE_SLEEP_FROZEN),
             || power.target_running(&id),
             || swap(&ctx.roles, p.instance_id, false),
         )
     });
-    timing.log(p.instance_id, true, started);
-    result
+    super::with_phases(result, &phases, Some(p.instance_id), "sleep_frozen")
 }
 
 fn sleep_instance(
@@ -199,18 +163,20 @@ fn sleep_instance(
     p: &SleepParams,
     idle: bool,
 ) -> Result<Value, orbit_proto::ActionError> {
-    let started = Instant::now();
-    let mut timing = SleepTiming::default();
+    let phases = Phases::default();
     let mut container = None;
-    let result = sleep_inner(ctx, p, idle, &mut timing, &mut container);
-    timed(&mut timing.owner, || match &container {
+    let result = sleep_inner(ctx, p, idle, &phases, &mut container);
+    phases.time("owner", || match &container {
         Some((project, name)) => {
             crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, project, name);
         }
         None => crate::executor::roles::egress::owners::refresh(&ctx.roles),
     });
-    timing.log(p.instance_id, false, started);
-    result
+    if idle && result.is_ok() {
+        // No Operation keeps the answer of the agent's own sleep.
+        tracing::info!(instance_id = p.instance_id, phases = %phases.to_value(), "idle sleep");
+    }
+    super::with_phases(result, &phases, Some(p.instance_id), "sleep")
 }
 
 /// Sets `resolved` to the project and name of the container once it is known, whether or not the sleep then succeeds.
@@ -218,11 +184,11 @@ fn sleep_inner(
     ctx: &Context,
     p: &SleepParams,
     idle: bool,
-    timing: &mut SleepTiming,
+    phases: &Phases,
     resolved: &mut Option<(String, String)>,
 ) -> Result<Value, orbit_proto::ActionError> {
     if p.production {
-        return sleep_live(ctx, p.instance_id, timing, resolved);
+        return sleep_live(ctx, p.instance_id, phases, resolved);
     }
     let target = Instant::now();
     let agent_exempt = ctx.hibernation.never_sleep.contains(&p.instance_id);
@@ -244,6 +210,7 @@ fn sleep_inner(
                     "clear boot.autostart on agent-exempt running default failed"
                 );
             }
+            phases.record("target", State::Skipped, target.elapsed());
             return Ok(json!({"skipped": true, "reason": "never_sleep"}));
         }
         if p.respect_recent_activity
@@ -253,6 +220,7 @@ fn sleep_inner(
                 Duration::from_secs(ctx.hibernation.idle_seconds.unsigned_abs()),
             )
         {
+            phases.record("target", State::Skipped, target.elapsed());
             return Ok(json!({"skipped": true, "reason": "active_use"}));
         }
     }
@@ -271,24 +239,19 @@ fn sleep_inner(
         let project = project_of(&ctx.roles, p.instance_id)?;
         let container = container_name(p.instance_id);
         *resolved = Some((project.clone(), container.clone()));
-        timing.target = target.elapsed().as_millis();
+        phases.record("target", State::Done, target.elapsed());
         if p.disable_autostart && !agent_exempt {
-            let _ = timed(&mut timing.autostart, || {
+            let _ = phases.run("autostart", || {
                 super::incus::set_boot_autostart(&project, &container, Some(false))
             })?;
         }
         if let Some(ip) = &p.address {
-            timed(&mut timing.pin, || {
-                super::pin_address(&project, &container, ip)
-            })?;
+            phases.run("pin", || super::pin_address(&project, &container, ip))?;
         }
         sleep_with(
-            || timed(&mut timing.caddy, || swap(&ctx.roles, p.instance_id, true)),
-            || {
-                timed(&mut timing.power_sleep, || {
-                    power.sleep(&id, orbit_proto::action::INSTANCE_SLEEP)
-                })
-            },
+            phases,
+            || swap(&ctx.roles, p.instance_id, true),
+            || power.sleep(&id, orbit_proto::action::INSTANCE_SLEEP),
             || power.target_running(&id),
             || swap(&ctx.roles, p.instance_id, false),
         )
@@ -298,7 +261,7 @@ fn sleep_inner(
 fn sleep_live(
     ctx: &Context,
     instance_id: u64,
-    timing: &mut SleepTiming,
+    phases: &Phases,
     resolved: &mut Option<(String, String)>,
 ) -> Result<Value, orbit_proto::ActionError> {
     let target = Instant::now();
@@ -326,25 +289,20 @@ fn sleep_live(
                 Ok(state.wake_at.get(&instance_id).copied())
             })??
         };
-        timing.target = target.elapsed().as_millis();
+        phases.record("target", State::Done, target.elapsed());
         sleep_with(
+            phases,
             || {
-                timed(&mut timing.caddy, || {
-                    caddy::block_on(
-                        crate::executor::roles::caddy::node(&ctx.roles).swap_upstream(
-                            instance_id,
-                            Some(Dial::unix(&wake_socket(&ctx.roles))),
-                            at,
-                        ),
-                    )?
-                    .map(drop)
-                })
+                caddy::block_on(
+                    crate::executor::roles::caddy::node(&ctx.roles).swap_upstream(
+                        instance_id,
+                        Some(Dial::unix(&wake_socket(&ctx.roles))),
+                        at,
+                    ),
+                )?
+                .map(drop)
             },
-            || {
-                timed(&mut timing.power_sleep, || {
-                    power.sleep(id, orbit_proto::action::INSTANCE_SLEEP)
-                })
-            },
+            || power.sleep(id, orbit_proto::action::INSTANCE_SLEEP),
             || power.target_running(id),
             || swap(&ctx.roles, instance_id, false),
         )
@@ -443,8 +401,17 @@ pub(in crate::executor) fn wake_live(
     live: &super::Live,
     ready: Option<Duration>,
 ) -> Result<orbit_power::WakeReceipt, String> {
-    wake_live_with_ready(ctx, instance_id, live, WebProbe::Required, ready, None)
-        .map(|(_, receipt)| receipt)
+    let phases = Phases::default();
+    wake_live_with_ready(
+        ctx,
+        instance_id,
+        live,
+        WebProbe::Required,
+        ready,
+        &phases,
+        None,
+    )
+    .map(|(_, receipt)| receipt)
 }
 
 /// Wakes a live release, and boots it first when it stopped while asleep (an OOM kill, a reboot): the stopped wake
@@ -456,17 +423,26 @@ fn wake_live_with_ready(
     live: &super::Live,
     probe: WebProbe,
     ready: Option<Duration>,
+    phases: &Phases,
     on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
-    let woke = wake_release(
-        || resume_release(&ctx.roles, &live.name, probe, ready),
-        || start_container(&live.project, &live.name, None),
-    )?;
-    crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, &live.project, &live.name);
+    let woke = phases.run("wake", || {
+        wake_release(
+            || resume_release(&ctx.roles, &live.name, probe, ready),
+            || start_container(&live.project, &live.name, None),
+        )
+    })?;
+    phases.time("owner", || {
+        crate::executor::roles::egress::owners::refresh_instance(
+            &ctx.roles,
+            &live.project,
+            &live.name,
+        );
+    });
     if let Some(cb) = on_ready {
         cb();
     }
-    swap(&ctx.roles, instance_id, false)?;
+    phases.run("caddy", || swap(&ctx.roles, instance_id, false))?;
     Ok(woke)
 }
 
@@ -759,17 +735,18 @@ pub fn reconcile_stopped_defaults(ctx: &Context) -> Result<Vec<u64>, String> {
     Ok(recovered)
 }
 
-/// The sleep's order: `to_wake` (visits go to `wake.sock`), then `freeze`. When the freeze fails and the container
-/// still runs, `back` swaps the visits back to it; a container left frozen or stopped keeps the swap, so its next
-/// visit or the Hub's rollback wake brings it back.
+/// The sleep's order: `to_wake` (phase `caddy`: visits go to `wake.sock`), then `freeze` (phase `power_sleep`). When the
+/// freeze fails and the container still runs, `back` swaps the visits back to it; a container left frozen or stopped
+/// keeps the swap, so its next visit or the Hub's rollback wake brings it back.
 fn sleep_with(
+    phases: &Phases,
     to_wake: impl FnOnce() -> Result<(), String>,
     freeze: impl FnOnce() -> std::io::Result<orbit_power::Receipt>,
     running: impl FnOnce() -> bool,
     back: impl FnOnce() -> Result<(), String>,
 ) -> Result<Value, orbit_proto::ActionError> {
-    to_wake()?;
-    match freeze() {
+    phases.run("caddy", to_wake)?;
+    match phases.run("power_sleep", freeze) {
         Ok(receipt) => serde_json::to_value(receipt).map_err(|e| e.to_string().into()),
         Err(error) => {
             if running() {
@@ -906,34 +883,39 @@ fn wake_container(
     instance_id: u64,
     wake: Wake<'_>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
-    wake_container_with_ready(ctx, instance_id, wake, None)
+    let phases = Phases::default();
+    let woke = wake_container_with_ready(ctx, instance_id, wake, &phases, None);
+    log_wake(instance_id, &woke, &phases);
+    woke
 }
 
+/// Logs what a wake took when no Operation result carries its phases: the agent's own wakes, and those that failed.
+fn log_wake(
+    instance_id: u64,
+    woke: &Result<(&'static str, orbit_power::WakeReceipt), String>,
+    phases: &Phases,
+) {
+    let (how, restore) = woke.as_ref().map_or(("failed", ""), |(how, receipt)| {
+        (*how, receipt.restore.as_str())
+    });
+    tracing::info!(instance_id, how, restore, phases = %phases.to_value(), "instance wake");
+}
+
+/// Records its phases in `phases`, also when it fails.
 fn wake_container_with_ready(
     ctx: &Context,
     instance_id: u64,
     wake: Wake<'_>,
+    phases: &Phases,
     on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
-    let started = Instant::now();
-    let mut power_lock_ms = 0;
-    let mut wake_ms = 0;
-    let mut owner_ms = 0;
-    let mut systemd_ms = 0;
-    let mut env_ms = 0;
-    let mut php_bridge_ms = 0;
-    let mut second_resume_ms = 0;
-    let mut runtime_env_ms = 0;
-    let mut model_sync_ms = 0;
-    let mut conn_ms = 0;
-    let mut provider_refresh_ms = 0;
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
     let project = project_of(&ctx.roles, instance_id)?;
     let name = container_name(instance_id);
     let wait = Instant::now();
     let mut result = locked(power, &id, || {
-        power_lock_ms = wait.elapsed().as_millis();
+        phases.record("power_lock", State::Done, wait.elapsed());
         let wake_start = Instant::now();
         let env = wake_env(wake.env, pending::read(&ctx.roles, instance_id)?);
         let staged = super::environment::pending_websocket(&ctx.roles, instance_id)?;
@@ -1027,15 +1009,24 @@ fn wake_container_with_ready(
                 }
             },
         );
-        wake_ms = wake_start.elapsed().as_millis();
-        let owners = Instant::now();
-        crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, &project, &name);
-        owner_ms = owners.elapsed().as_millis();
+        let state = if woke.is_ok() {
+            State::Done
+        } else {
+            State::Failed
+        };
+        phases.record("wake", state, wake_start.elapsed());
+        phases.time("owner", || {
+            crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, &project, &name);
+        });
         let woke = woke.and_then(|(how, outcome)| {
             let env_start = Instant::now();
+            let mut systemd = Duration::ZERO;
             {
                 let mut ready = lazy_systemd(how, || {
-                    timed(&mut systemd_ms, || wait_systemd(&project, &name))
+                    let wait = Instant::now();
+                    let up = phases.run("systemd", || wait_systemd(&project, &name));
+                    systemd = wait.elapsed();
+                    up
                 });
                 if let Some(websocket_env) = websocket_env {
                     super::environment::apply_websocket(
@@ -1050,17 +1041,19 @@ fn wake_container_with_ready(
                     apply_dev_env(ctx, instance_id, &project, &name, env, &mut ready)?;
                 }
             }
-            env_ms = env_start.elapsed().as_millis().saturating_sub(systemd_ms);
+            // `systemd` is a phase of its own.
+            let env_took = env_start.elapsed().saturating_sub(systemd);
+            phases.record("env", State::Done, env_took);
             // A frozen Instance was skipped by app-dev. Reconcile before releasing held visits.
             let bridge_changed = wake.probe != WebProbe::NotConfigured
-                && timed(&mut php_bridge_ms, || {
+                && phases.run("php_bridge", || {
                     super::php_bridge::existing(&ctx.roles.prefix, &project, &name, true)
                 })?;
             if needs_second_resume(
                 strict_probe,
                 env.is_some() || websocket_env.is_some() || bridge_changed,
             ) {
-                timed(&mut second_resume_ms, || resume(strict_probe))?;
+                phases.run("second_resume", || resume(strict_probe))?;
             }
             Ok((how, outcome.receipt))
         });
@@ -1089,13 +1082,13 @@ fn wake_container_with_ready(
                         Ok(())
                     },
                 )?;
-                timed(&mut runtime_env_ms, || {
-                    refresh_resumed(how, instance_id, || {
+                refresh_resumed(how, instance_id, || {
+                    phases.run("runtime_env", || {
                         super::rebind::refresh_running_runtime_env(ctx, &project, &name)
                     })
                 });
                 if how == "resumed"
-                    && let Err(error) = timed(&mut model_sync_ms, || {
+                    && let Err(error) = phases.run("model_sync", || {
                         super::rebind::sync_running_model_env_changed(ctx, &project, &name)
                     })
                 {
@@ -1125,7 +1118,7 @@ fn wake_container_with_ready(
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
     result = result.and_then(|(how, receipt)| {
-        let identity = timed(&mut conn_ms, || {
+        let identity = phases.run("conn", || {
             if wake.ensure_conn {
                 super::conn::ensure_ready(
                     &ctx.roles.effective(),
@@ -1146,33 +1139,11 @@ fn wake_container_with_ready(
                 }))
             }
         })?;
-        refresh_providers_on_resume(how, &mut provider_refresh_ms, || {
+        refresh_providers_on_resume(how, phases, || {
             super::rebind::refresh_providers(ctx, &project, &name, instance_id, identity);
         });
         Ok((how, receipt))
     });
-    let (how, restore) = result
-        .as_ref()
-        .map(|(how, receipt)| (*how, receipt.restore.as_str()))
-        .unwrap_or(("failed", ""));
-    tracing::info!(
-        instance_id,
-        how,
-        restore,
-        power_lock_ms,
-        wake_ms,
-        owner_ms,
-        systemd_ms,
-        env_ms,
-        php_bridge_ms,
-        second_resume_ms,
-        runtime_env_ms,
-        model_sync_ms,
-        conn_ms,
-        provider_refresh_ms,
-        total_ms = started.elapsed().as_millis(),
-        "wake refreshed"
-    );
     result
 }
 
@@ -1204,9 +1175,9 @@ fn refresh_resumed(how: &str, instance_id: u64, refresh: impl FnOnce() -> Result
 }
 
 // A freshly booted Conn Server discovers its providers at startup.
-fn refresh_providers_on_resume(how: &str, ms: &mut u128, refresh: impl FnOnce()) {
+fn refresh_providers_on_resume(how: &str, phases: &Phases, refresh: impl FnOnce()) {
     if how == "resumed" {
-        timed(ms, refresh);
+        phases.time("provider_refresh", refresh);
     }
 }
 
@@ -1426,8 +1397,8 @@ pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
     wake_container(ctx, instance_id, wake).map(|_| ())
 }
 
-/// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
-/// wake keeps the sites on `wake.sock`, so visitors never reach an app that does not answer.
+/// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, phases, ...}`. A
+/// failed wake keeps the sites on `wake.sock`, so visitors never reach an app that does not answer.
 pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: WakeParams = parse(params)?;
     let _ = checked_id(p.instance_id)?;
@@ -1436,7 +1407,12 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
-    let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, p.wake())?;
+    let phases = Phases::default();
+    let woke = wake_selected_with_ready(ctx, p.instance_id, p.production, p.wake(), &phases, None);
+    if woke.is_err() {
+        log_wake(p.instance_id, &woke, &phases);
+    }
+    let (how, receipt) = woke?;
     if !p.production && p.restore_autostart {
         let project = project_of(&ctx.roles, p.instance_id)?;
         let _ = super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None)?;
@@ -1447,6 +1423,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     answer["automatic_sleep"] = json!(true);
+    answer["phases"] = phases.to_value();
     Ok(answer)
 }
 
@@ -1456,7 +1433,10 @@ fn wake_selected(
     production: bool,
     wake: Wake<'_>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
-    wake_selected_with_ready(ctx, instance_id, production, wake, None)
+    let phases = Phases::default();
+    let woke = wake_selected_with_ready(ctx, instance_id, production, wake, &phases, None);
+    log_wake(instance_id, &woke, &phases);
+    woke
 }
 
 fn wake_selected_with_ready(
@@ -1464,15 +1444,24 @@ fn wake_selected_with_ready(
     instance_id: u64,
     production: bool,
     wake: Wake<'_>,
+    phases: &Phases,
     on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     if production {
         let live = super::live(ctx, instance_id)
             .map_err(|error| error.to_string())?
             .ok_or("instance has no live release")?;
-        return wake_live_with_ready(ctx, instance_id, &live, wake.probe, wake.ready, on_ready);
+        return wake_live_with_ready(
+            ctx,
+            instance_id,
+            &live,
+            wake.probe,
+            wake.ready,
+            phases,
+            on_ready,
+        );
     }
-    wake_container_with_ready(ctx, instance_id, wake, on_ready)
+    wake_container_with_ready(ctx, instance_id, wake, phases, on_ready)
 }
 
 /// The agent's own wake on a visit to `wake.sock`, under Instance `instance_id`'s order hold, so it never runs beside an
@@ -1543,8 +1532,17 @@ pub fn wake_on_visit<G>(
             _ready_guard = Some(cb(addr));
         }
     };
-    let (how, receipt) =
-        wake_selected_with_ready(ctx, instance_id, production, wake, Some(&mut fire_ready))?;
+    let phases = Phases::default();
+    let woke = wake_selected_with_ready(
+        ctx,
+        instance_id,
+        production,
+        wake,
+        &phases,
+        Some(&mut fire_ready),
+    );
+    log_wake(instance_id, &woke, &phases);
+    let (how, receipt) = woke?;
     tracing::info!(
         instance = instance_id,
         wake = how,
@@ -1744,7 +1742,9 @@ mod tests {
             swap_subtree: 0,
         };
         let events = RefCell::new(Vec::new());
+        let phases = Phases::default();
         let ok = sleep_with(
+            &phases,
             || {
                 events.borrow_mut().push("to_wake");
                 Ok(())
@@ -1759,10 +1759,14 @@ mod tests {
         .unwrap();
         assert_eq!(ok["sleep"], "frozen");
         assert_eq!(*events.borrow(), ["to_wake", "freeze"]);
+        for phase in ["caddy", "power_sleep"] {
+            assert_eq!(phases.to_value()[phase]["state"], "done");
+        }
 
         for (running, swapped_back) in [(true, true), (false, false)] {
             let events = RefCell::new(Vec::new());
             let error = sleep_with(
+                &phases,
                 || Ok(()),
                 || Err(std::io::Error::other("instance.container_freeze_failed")),
                 || running,
@@ -1777,6 +1781,7 @@ mod tests {
         }
         // A swap that failed leaves the container untouched.
         let error = sleep_with(
+            &phases,
             || Err("caddy.admin_unreachable".into()),
             || panic!("no freeze without the swap"),
             || true,
@@ -1784,6 +1789,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.message(), "caddy.admin_unreachable");
+        assert_eq!(phases.to_value()["caddy"]["state"], "failed");
     }
 
     #[test]
@@ -1873,10 +1879,12 @@ mod tests {
     #[test]
     fn only_a_resumed_wake_refreshes_providers() {
         let mut calls = 0;
-        let mut ms = 0;
-        refresh_providers_on_resume("booted", &mut ms, || calls += 1);
+        let phases = Phases::default();
+        refresh_providers_on_resume("booted", &phases, || calls += 1);
         assert_eq!(calls, 0);
-        refresh_providers_on_resume("resumed", &mut ms, || calls += 1);
+        assert_eq!(phases.to_value(), json!({}));
+        refresh_providers_on_resume("resumed", &phases, || calls += 1);
+        assert_eq!(phases.to_value()["provider_refresh"]["state"], "done");
         assert_eq!(calls, 1);
     }
 
@@ -2145,6 +2153,15 @@ mod tests {
         assert!(bad_pin.starts_with("instance.address_changed"), "{bad_pin}");
     }
 
+    /// A skipped sleep answers what it did before phases, and what its check and the owner refresh took.
+    fn assert_skipped(mut answer: Value, reason: &str) {
+        let phases = answer.as_object_mut().unwrap().remove("phases").unwrap();
+        assert_eq!(answer, json!({"skipped": true, "reason": reason}));
+        assert_eq!(phases["target"]["state"], "skipped");
+        assert!(phases["owner"]["ms"].is_u64());
+        assert!(phases.get("power_sleep").is_none());
+    }
+
     #[test]
     fn automatic_sleep_skips_node_never_sleep_and_active_use_without_touching_incus() {
         let mut ctx = crate::executor::tests::ctx();
@@ -2159,7 +2176,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(skipped, json!({"skipped": true, "reason": "never_sleep"}));
+        assert_skipped(skipped, "never_sleep");
 
         ctx.recent_use.record_use(200);
         let active = sleep(
@@ -2172,7 +2189,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(active, json!({"skipped": true, "reason": "active_use"}));
+        assert_skipped(active, "active_use");
     }
 
     #[test]

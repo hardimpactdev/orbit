@@ -83,11 +83,15 @@ fn replica_app() -> Application {
                     }
                     "stage_inner" => json!({
                         "generation":p["plan"]["generation"], "inner_transfer":"zfs_refresh",
-                        "snapshot_digest":"a".repeat(64)
+                        "snapshot_digest":"a".repeat(64), "zfs_lock":{"wait_ms":5,"hold_ms":70}
                     }),
                     "offer_staged_inner" => {
                         assert_eq!(p["action"]["staged"]["generation"], p["plan"]["generation"]);
-                        json!({"sealed":"fixture","operation":"inner","inner_transfer":"zfs_refresh"})
+                        json!({"sealed":"fixture","operation":"inner","inner_transfer":"zfs_refresh",
+                            "zfs_lock":{"wait_ms":1,"hold_ms":0}})
+                    }
+                    "pull_inner_refresh" if p["plan"]["snapshot"] == "seed-0000006" => {
+                        json!({"generation":p["plan"]["generation"],"zfs_lock":{"wait_ms":0,"hold_ms":9}})
                     }
                     "offer" if p["plan"]["snapshot"] == "seed-0000004" => {
                         json!({"sealed":"fixture","operation":"root","concurrent_parts":true})
@@ -237,6 +241,7 @@ fn assert_replica_timings(result: &Value, nested: bool) {
     for name in expected {
         assert_eq!(phases[name]["state"], "done", "{name}");
         assert!(phases[name]["seconds"].is_number(), "{name}");
+        assert!(phases[name]["ms"].is_u64(), "{name}");
     }
 }
 
@@ -2102,6 +2107,27 @@ async fn replica_overlap_defers_the_inner_offer_until_a_slow_root_finishes(app: 
                     "inspect",
                     "verify"
                 ]
+            );
+            // The staging and the offer count together, and the peers get their receipts back without the stats.
+            let phases = &result["result"]["phases"];
+            assert_eq!(
+                phases["inner_offer"]["zfs_lock"],
+                json!({"wait_ms":6,"hold_ms":70})
+            );
+            assert_eq!(
+                phases["inner_pull"]["zfs_lock"],
+                json!({"wait_ms":0,"hold_ms":9})
+            );
+            assert!(phases["root_offer"].get("zfs_lock").is_none());
+            assert!(
+                orders[6].params["action"]["staged"]
+                    .get("zfs_lock")
+                    .is_none()
+            );
+            assert!(
+                orders[7].params["action"]["offer"]
+                    .get("zfs_lock")
+                    .is_none()
             );
             assert_eq!(orders[5].params["action"]["operation"], "root");
             assert_eq!(orders[7].params["action"]["offer"]["operation"], "inner");

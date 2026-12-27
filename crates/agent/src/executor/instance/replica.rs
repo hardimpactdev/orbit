@@ -387,6 +387,7 @@ impl Store {
                 generation: p.generation,
                 inner_transfer: mode,
                 snapshot_digest: format!("{:x}", hash.finalize()),
+                zfs_lock: None,
             },
         ))
     }
@@ -1056,10 +1057,27 @@ fn offer(
         sealed,
         inner_transfer,
         stage_inner: part == Part::Container && p.nested.is_some(),
+        zfs_lock: None,
     }))
 }
 
+/// Runs one step of a replica refresh. The answer of a step that used the ZFS volume lock carries `zfs_lock`
+/// ([`replica::ZfsLock`]).
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let (answer, lock) = super::nested::zfs_lock_scope(|| run_step(ctx, params));
+    answer.map(|answer| with_zfs_lock(answer, lock))
+}
+
+fn with_zfs_lock(mut answer: Value, lock: replica::ZfsLock) -> Value {
+    if !lock.is_zero()
+        && let Some(answer) = answer.as_object_mut()
+    {
+        answer.insert("zfs_lock".into(), json!(lock));
+    }
+    answer
+}
+
+fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let order: Order = super::parse(params)?;
     if ctx.node != order.node() {
         return Err(invalid());
@@ -1162,7 +1180,12 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             let (_, staged) = store.staged_inner(&p, mode)?;
             return Ok(json!(staged));
         }
-        Step::OfferStagedInner { recipient, staged } => {
+        Step::OfferStagedInner {
+            recipient,
+            mut staged,
+        } => {
+            // The receipt binds the volume, not what its staging took.
+            staged.zfs_lock = None;
             return offer(ctx, &store, &p, Part::Inner, &recipient, || {
                 store.reopen_inner(&p, &staged)
             });

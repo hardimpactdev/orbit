@@ -52,6 +52,7 @@ pub mod metrics;
 pub mod nats;
 pub mod nested_fleet;
 pub mod object;
+pub mod phases;
 pub mod pki;
 pub mod production;
 pub mod provider_cli;

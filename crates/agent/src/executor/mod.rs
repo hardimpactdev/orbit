@@ -36,7 +36,8 @@ pub mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
+use orbit_proto::{ActionError, ActionRequest, ActionResult, action, phases::Phases};
+use serde_json::Value;
 
 use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
@@ -114,17 +115,11 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let _span = create.then(|| {
         tracing::info_span!("create", instance = req.params["instance_id"].as_u64()).entered()
     });
-    let start = std::time::Instant::now();
-    let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
-    if create {
-        tracing::info!(
-            instance_lock_ms = start.elapsed().as_millis(),
-            "create lock acquired"
-        );
-    } else if req.kind == action::INSTANCE_DESTROY {
-        tracing::info!(order = %req.id, instance_id = req.params["instance_id"].as_u64(), phase = "lock", elapsed_ms = start.elapsed().as_millis(), "instance.destroy");
-    }
-    let result = match req.kind.as_str() {
+    let phases = Phases::default();
+    let _instance = phases.time("lock", || {
+        instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold)
+    });
+    let mut result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
@@ -348,19 +343,33 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             | action::INSTANCE_SPLIT_WORKER_CUTOVER
             | action::NODE_CONVERGE
     ) {
-        let refresh = std::time::Instant::now();
-        roles::egress::owners::refresh(&ctx.roles);
-        if create {
-            tracing::info!(
-                owner_ms = refresh.elapsed().as_millis(),
-                action_ms = start.elapsed().as_millis(),
-                "create refreshed"
-            );
-        } else if req.kind == action::INSTANCE_DESTROY {
-            tracing::info!(order = %req.id, phase = "egress", elapsed_ms = refresh.elapsed().as_millis(), "instance.destroy");
-        }
+        phases.time("egress", || {
+            roles::egress::owners::refresh(&ctx.roles);
+        });
+    }
+    if create || req.kind == action::INSTANCE_DESTROY {
+        add_order_phases(&mut result, req, &phases);
     }
     finalize(req.id, &req.kind, result)
+}
+
+/// Adds the phases around an order's work, its wait for the Instance (`lock`) and the egress refresh after it, to the
+/// phases it answers.
+fn add_order_phases(result: &mut Result<Value, ActionError>, req: &ActionRequest, phases: &Phases) {
+    match result {
+        Ok(answer) => {
+            phases.merge(&answer["phases"]);
+            answer["phases"] = phases.to_value();
+        }
+        Err(error) => tracing::info!(
+            order = %req.id,
+            kind = req.kind,
+            instance_id = req.params["instance_id"].as_u64(),
+            code = error.code(),
+            phases = %phases.to_value(),
+            "instance order failed"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +463,26 @@ pub(crate) mod tests {
         );
         assert!(res.output["agent_uptime_secs"].is_number());
         assert!(res.error.is_none());
+    }
+
+    #[test]
+    fn an_orders_lock_and_egress_join_the_phases_it_answers() {
+        let phases = Phases::default();
+        phases.time("lock", || ());
+        phases.time("egress", || ());
+        let container = json!({"state": "done", "seconds": 1.0, "ms": 1000});
+        let answer = json!({"removed": true, "phases": {"container": container}});
+        let mut result = Ok(answer);
+        add_order_phases(&mut result, &req(action::INSTANCE_DESTROY), &phases);
+        let answer = result.unwrap();
+        assert_eq!(answer["removed"], true);
+        assert_eq!(answer["phases"]["container"], container);
+        for phase in ["lock", "egress"] {
+            assert!(answer["phases"][phase]["ms"].is_u64(), "{phase}");
+        }
+        let mut failed = Err(ActionError::coded("instance.nested_detach_unsafe", "no"));
+        add_order_phases(&mut failed, &req(action::INSTANCE_DESTROY), &phases);
+        assert_eq!(failed.unwrap_err().code(), "instance.nested_detach_unsafe");
     }
 
     fn req_with(kind: &str, params: serde_json::Value) -> ActionRequest {

@@ -304,6 +304,9 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
             action::INSTANCE_DESTROY => Ok(json!({
                 "removed": [],
                 "volume": format!("instance-{}-shared", params["instance_id"]),
+                "phases": {"releases": {
+                    "state": "done", "seconds": 0.0, "ms": if node == "web" { 1 } else { 2 },
+                }},
             })),
             _ => Ok(json!({"state": "active"})),
         }
@@ -1017,6 +1020,25 @@ async fn split_database_attachment_and_destroy_both_fan_out_to_web_and_worker(ap
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let op = wait_op(&s, &body).await;
     assert_eq!(op["status"], "succeeded", "{op}");
+    let result = &op["result"];
+    assert!(result["seconds"].is_number(), "{result}");
+    assert_eq!(result["phases"]["releases"]["ms"], 1, "the web node's");
+    assert_eq!(result["worker"]["phases"]["releases"]["ms"], 2);
+    assert_eq!(result["worker"]["removed"], json!([]));
+    for phase in [
+        "load",
+        "worker_online",
+        "routes",
+        "web",
+        "worker",
+        "records",
+    ] {
+        assert_eq!(
+            result["phases"][phase]["state"], "done",
+            "{phase}: {result}"
+        );
+        assert!(result["phases"][phase]["ms"].is_u64(), "{phase}: {result}");
+    }
 
     let runs_after = agent.runs();
     let web_destroy = find_runs(&runs_after, "web", action::INSTANCE_DESTROY);

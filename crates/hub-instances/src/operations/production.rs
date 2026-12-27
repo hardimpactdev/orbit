@@ -17,7 +17,7 @@
 
 use crate::operations::JobError;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -147,10 +147,7 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     idb::set_production(id, candidate.id, branch, commit, Utc::now())
         .await
         .map_err(db_err)?;
-    phases.insert(
-        "candidate".into(),
-        json!({"state": "done", "seconds": secs(t)}),
-    );
+    phases.insert("candidate".into(), done(t.elapsed()));
     let t = Instant::now();
     let create_params = json!({"flavor": "production", "instance_id": i.id});
     let made = if let Some(worker_node) = i.worker_node.as_deref() {
@@ -173,13 +170,10 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     } else {
         send_action(state, &i.node, action::INSTANCE_CREATE, create_params).await?
     };
-    phases.insert(
-        "volume".into(),
-        json!({"state": "done", "seconds": secs(t)}),
-    );
+    phases.insert("volume".into(), done(t.elapsed()));
     let t = Instant::now();
     let route = publish_routes(state, &i).await?;
-    phases.insert("route".into(), json!({"state": "done", "seconds": secs(t)}));
+    phases.insert("route".into(), done(t.elapsed()));
     // The production Schedules wait for the first release, which installs them.
     let scheduled = schedules::record_for_production(&i, &p).await?;
     Ok(json!({
@@ -193,6 +187,10 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
         "phases": phases,
         "seconds": secs(started),
     }))
+}
+
+fn done(elapsed: Duration) -> Value {
+    orbit_proto::phases::entry(orbit_proto::phases::State::Done, elapsed)
 }
 
 /// The Routes a release checks and switches: the Instance's active ones, as Caddy serves them. A Route that failed,
@@ -363,7 +361,7 @@ pub async fn deploy(
         let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
         let t = Instant::now();
         reserve_split(state, i, worker_node, &operation).await?;
-        let capacity_secs = secs(t);
+        let capacity = t.elapsed();
         let released =
             release_split(state, i, p, worker_node, peers, &operation, &commit, routes).await;
         cdb::free(&operation).await.map_err(db_err)?;
@@ -375,7 +373,7 @@ pub async fn deploy(
                 commit: &commit,
                 prepared: &prepared,
                 started,
-                capacity_secs: Some(capacity_secs),
+                capacity: Some(capacity),
                 is_rollback: false,
                 prefetched_read: settled.prefetched_read,
                 worker_activated: settled.worker_activated,
@@ -386,7 +384,7 @@ pub async fn deploy(
     }
     let t = Instant::now();
     reserve(state, i, &operation).await?;
-    let capacity_secs = secs(t);
+    let capacity = t.elapsed();
     let released = release(state, i, p, &commit, routes).await;
     // The release ended: its preparation and candidate hold nothing the node's figures do not show.
     cdb::free(&operation).await.map_err(db_err)?;
@@ -398,7 +396,7 @@ pub async fn deploy(
             commit: &commit,
             prepared: &prepared,
             started,
-            capacity_secs: Some(capacity_secs),
+            capacity: Some(capacity),
             is_rollback: false,
             prefetched_read: None,
             worker_activated: None,
@@ -1180,7 +1178,7 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
             commit: &old,
             prepared: &prepared,
             started,
-            capacity_secs: None,
+            capacity: None,
             is_rollback: true,
             prefetched_read: None,
             worker_activated: None,
@@ -1269,7 +1267,7 @@ async fn roll_back_split(
                     commit: old,
                     prepared: &prepared,
                     started,
-                    capacity_secs: None,
+                    capacity: None,
                     is_rollback: true,
                     prefetched_read: None,
                     worker_activated: Some(false),
@@ -1374,7 +1372,7 @@ async fn roll_back_split(
             commit: old,
             prepared: &prepared,
             started,
-            capacity_secs: None,
+            capacity: None,
             is_rollback: true,
             prefetched_read: settled.prefetched_read,
             worker_activated: settled.worker_activated,
@@ -1392,7 +1390,7 @@ struct ReleaseFinish<'a> {
     commit: &'a str,
     prepared: &'a jobs::InstancePlan,
     started: Instant,
-    capacity_secs: Option<f64>,
+    capacity: Option<Duration>,
     is_rollback: bool,
     /// Pre-fetched web readback from split recovery so `finish` does not repeat a readback
     /// (or double-wait an unreachable web node) when web was not touched afterwards.
@@ -1494,8 +1492,8 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         read.map_err(|e| JobError::coded("deployment.selection_unconfirmed", format_args!("{e}")))?;
     purge_edge_caches(state, ctx.instance, ctx.is_rollback).await;
     let mut phases = out["phases"].clone();
-    if let Some(s) = ctx.capacity_secs {
-        phases["capacity"] = json!({"state": "done", "seconds": s});
+    if let Some(capacity) = ctx.capacity {
+        phases["capacity"] = done(capacity);
     }
     Ok(json!({
         "instance_id": ctx.instance.id,

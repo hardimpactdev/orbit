@@ -157,6 +157,7 @@ sequenceDiagram
       %%> - deletes the Instance record (cascading its Processes, Schedules, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
       %%> - in the same transaction, expires the Instance's test-pool leases and clears it as owner of its databases (the databases stay)
       %%> - signals capacity for a macOS host in that transaction
+      %%> - `phases` by name, each `{state: done|skipped|failed, seconds, ms}`: the Hub's steps (`agent` is the order, or `web` and `worker` for split production), `extension:<slug>` per teardown hook, and the agent's parts of its order; a split worker's stay in `worker.phases`. `seconds` is the whole Operation. A failed destroy logs its phases instead
     else Node offline or withdrawal, agent or extension fails
       G->>D: Mark Instance failed<br/>status: failed · Operation failed
       %%> Result:
