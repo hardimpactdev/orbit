@@ -333,32 +333,22 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 .with_code("action.unknown"))
         }
     };
-    // A failed order may still have started or removed a container.
-    if matches!(
-        req.kind.as_str(),
-        action::INSTANCE_CREATE
-            | action::INSTANCE_DESTROY
-            | action::INSTANCE_DEPLOY
-            | action::INSTANCE_ROLLBACK
-            | action::INSTANCE_TRANSFER_EXPORT
-            | action::INSTANCE_TRANSFER_IMPORT
-            | action::INSTANCE_TRANSFER_RESTORE
-            | action::INSTANCE_SPLIT_WORKER_PREPARE
-            | action::INSTANCE_SPLIT_WEB_DEPLOY
-            | action::INSTANCE_SPLIT_WORKER_CUTOVER
-            | action::NODE_CONVERGE
-    ) {
-        let refresh = std::time::Instant::now();
-        roles::egress::owners::refresh(&ctx.roles);
-        if create {
-            tracing::info!(
-                owner_ms = refresh.elapsed().as_millis(),
-                action_ms = start.elapsed().as_millis(),
-                "create refreshed"
-            );
-        } else if req.kind == action::INSTANCE_DESTROY {
-            tracing::info!(order = %req.id, phase = "egress", elapsed_ms = refresh.elapsed().as_millis(), "instance.destroy");
+    let refresh = std::time::Instant::now();
+    match instance::owner_refresh(&ctx.roles, &req.kind, &req.params, result.is_ok()) {
+        instance::OwnerRefresh::Skip => {}
+        instance::OwnerRefresh::Instance { project, name } => {
+            roles::egress::owners::refresh_instance(&ctx.roles, &project, &name);
         }
+        instance::OwnerRefresh::Full => roles::egress::owners::refresh(&ctx.roles),
+    }
+    if create {
+        tracing::info!(
+            owner_ms = refresh.elapsed().as_millis(),
+            action_ms = start.elapsed().as_millis(),
+            "create refreshed"
+        );
+    } else if req.kind == action::INSTANCE_DESTROY {
+        tracing::info!(order = %req.id, phase = "egress", elapsed_ms = refresh.elapsed().as_millis(), "instance.destroy");
     }
     finalize(req.id, &req.kind, result)
 }
