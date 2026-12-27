@@ -4226,6 +4226,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-websockets",
+ "tracing",
  "tungstenite",
  "uuid",
 ]

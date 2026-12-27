@@ -417,14 +417,77 @@ pub struct Target<'a> {
     pub instance_id: u64,
 }
 
+/// A first install has no activation to recover and nothing to restart. A missing
+/// or unexpected systemd row keeps the normal recovery path.
+fn first_activation(rows: &Rows, units: &[String], record: &Path) -> bool {
+    matches!(record.try_exists(), Ok(false))
+        && units.iter().all(|u| {
+            row(rows, u, "LoadState") == Some("not-found")
+                && row(rows, u, "ActiveState") == Some("inactive")
+        })
+}
+
+/// Stage beside the units and publish all four with one guest exec. Each hard
+/// link installs a complete inode and refuses to replace a racing destination.
+/// The pending record covers partial success, as it does with individual writes.
+fn install_new_units(project: &str, name: &str, units: &[(String, String)]) -> Result<(), String> {
+    use orbit_incus::{FileOwner, FilePath, Local};
+    use std::time::{Duration, Instant};
+
+    let local = Local::default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let stage = format!("{UNITS}/.orbit-mail-{}", uuid::Uuid::new_v4());
+    let dir = FilePath::new(project, name, &stage).map_err(incus::incus_error)?;
+    let root = FileOwner {
+        uid: 0,
+        gid: 0,
+        mode: 0o700,
+    };
+    local
+        .make_dir(dir, root, deadline)
+        .map_err(incus::incus_error)?;
+    let install = || {
+        let mut paths = Vec::new();
+        for (unit, content) in units {
+            if unit.contains('/') {
+                return Err("invalid unit name".to_owned());
+            }
+            let path = format!("{stage}/{unit}");
+            let file = FilePath::new(project, name, &path).map_err(incus::incus_error)?;
+            let owner = FileOwner {
+                mode: 0o644,
+                ..root
+            };
+            let length = u64::try_from(content.len()).map_err(|e| e.to_string())?;
+            local
+                .put_file(file, owner, length, content.as_bytes(), deadline)
+                .map_err(incus::incus_error)?;
+            if !incus::pull_file(project, name, &path)?.is_some_and(|(bytes, info)| {
+                bytes == content.as_bytes() && info.uid == 0 && info.gid == 0 && info.mode == "0644"
+            }) {
+                return Err(format!("mail unit {unit} failed read-back"));
+            }
+            paths.push(path);
+        }
+        let mut argv = vec!["ln", "-t", UNITS, "--"];
+        argv.extend(paths.iter().map(String::as_str));
+        exec(project, name, 60, &argv).map(drop)
+    };
+    let result = install();
+    let cleanup = local.delete_tree(dir, Instant::now() + Duration::from_secs(30));
+    result.and(cleanup.map(drop).map_err(incus::incus_error))
+}
+
 /// Sets up the mail path in a running container. Answers `{status, units}`: `applied` or `unchanged` with the units it
 /// wrote, or `skipped` with a `reason` (`mail_unit_conflict`, `mail_port_in_use`) and nothing changed.
 pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError> {
     let wanted = units(t.prefix, t.smtp);
+    let mut empty = true;
     let mut changed = Vec::new();
     for (unit, content) in &wanted {
         let path = format!("/etc/systemd/system/{unit}");
         if let Some((bytes, owner)) = incus::pull_file(project, name, &path)? {
+            empty = false;
             if !bytes.starts_with(MARKER.as_bytes()) {
                 return Ok(
                     json!({"status": "skipped", "reason": "mail_unit_conflict", "units": []}),
@@ -540,6 +603,7 @@ done
 
     // The units to activate: this run's changes and any an earlier, unfinished run wrote.
     let record = pending(t.state, t.instance_id);
+    let fresh = empty && unlinked == names && first_activation(&rows, &every, &record);
     let mut activation = activation_units(&record);
     activation.extend(changed.iter().cloned());
     activation.retain(|u| wanted.iter().any(|(w, _)| w == u));
@@ -569,20 +633,23 @@ done
             argv.extend(running.iter().map(String::as_str));
             exec(project, name, 60, &argv)?;
         }
-        for (unit, content) in &wanted {
-            if changed.contains(unit) {
-                push_file(
-                    project,
-                    name,
-                    &format!("/etc/systemd/system/{unit}"),
-                    0,
-                    0,
-                    "0644",
-                    content.as_bytes(),
-                )?;
+        if fresh {
+            // Grouped enable --now reloads systemd before starting both new sockets.
+            install_new_units(project, name, &wanted)?;
+        } else if !activation.is_empty() {
+            for (unit, content) in &wanted {
+                if changed.contains(unit) {
+                    push_file(
+                        project,
+                        name,
+                        &format!("/etc/systemd/system/{unit}"),
+                        0,
+                        0,
+                        "0644",
+                        content.as_bytes(),
+                    )?;
+                }
             }
-        }
-        if !activation.is_empty() {
             exec(project, name, 60, &["systemctl", "daemon-reload"])?;
             let services: Vec<&str> = activation
                 .iter()
@@ -945,6 +1012,36 @@ mod tests {
             Line::Changed { content, .. } => String::from_utf8(content).unwrap(),
             other => panic!("not changed: {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_a_first_activation_can_rely_on_enable_to_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("pending");
+        let units = all_units("orbit");
+        let mut rows = Rows::new();
+        assert!(!first_activation(&rows, &units, &record));
+        for unit in &units {
+            rows.insert(
+                unit.clone(),
+                [
+                    ("LoadState".into(), "not-found".into()),
+                    ("ActiveState".into(), "inactive".into()),
+                ]
+                .into(),
+            );
+        }
+        assert!(first_activation(&rows, &units, &record));
+        let service = &units[1];
+        rows.get_mut(service)
+            .unwrap()
+            .insert("ActiveState".into(), "active".into());
+        assert!(!first_activation(&rows, &units, &record));
+        rows.get_mut(service)
+            .unwrap()
+            .insert("ActiveState".into(), "inactive".into());
+        write_record(&record, &units).unwrap();
+        assert!(!first_activation(&rows, &units, &record));
     }
 
     #[test]

@@ -836,7 +836,10 @@ fn wake_container_with_ready(
     let power = power(&ctx.roles)?;
     let project = project_of(&ctx.roles, instance_id)?;
     let name = container_name(instance_id);
+    let wait = std::time::Instant::now();
     let result = locked(power, &id, || {
+        let power_lock_ms = wait.elapsed().as_millis();
+        let wake_start = std::time::Instant::now();
         let env = wake_env(wake.env, pending::read(&ctx.roles, instance_id)?);
         let staged = super::environment::pending_websocket(&ctx.roles, instance_id)?;
         let websocket_env = match (wake.websocket_env, staged.as_ref()) {
@@ -909,9 +912,18 @@ fn wake_container_with_ready(
                 }
             },
         );
+        let wake_ms = wake_start.elapsed().as_millis();
+        let owners = std::time::Instant::now();
         crate::executor::roles::egress::owners::refresh(&ctx.roles);
+        tracing::info!(
+            instance_id,
+            power_lock_ms,
+            wake_ms,
+            owner_ms = owners.elapsed().as_millis(),
+            "wake refreshed"
+        );
         let woke = woke.and_then(|(how, outcome)| {
-            if env.is_some() || websocket_env.is_some() {
+            if how != "booted" && (env.is_some() || websocket_env.is_some()) {
                 wait_systemd(&project, &name)?;
             }
             if let Some(websocket_env) = websocket_env {
@@ -1188,11 +1200,23 @@ pub fn ensure_created_awake(ctx: &Context, instance_id: u64) -> Result<(), Strin
 }
 
 fn wake_and_wait(ctx: &Context, instance_id: u64, wake: Wake<'_>) -> Result<(), String> {
-    let _ = wake_container(ctx, instance_id, wake)?;
+    let (how, _) = wake_container(ctx, instance_id, wake)?;
+    // The boot path already waited for systemd before the readiness probe.
+    if how == "booted" {
+        return Ok(());
+    }
+    let t = std::time::Instant::now();
     wait_systemd(
         &project_of(&ctx.roles, instance_id)?,
         &container_name(instance_id),
-    )
+    )?;
+    tracing::info!(
+        instance_id,
+        how,
+        systemd_ms = t.elapsed().as_millis(),
+        "wake ready"
+    );
+    Ok(())
 }
 
 /// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:

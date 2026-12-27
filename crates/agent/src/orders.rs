@@ -205,6 +205,9 @@ where
             settle_logged(&delivery, Verdict::Term, &order.id).await;
             return;
         }
+        if order.kind == action::INSTANCE_CREATE {
+            tracing::info!(order = %order.id, "create received");
+        }
         let claim = match self.handler.claim(&order.id) {
             Ok(claim) => claim,
             Err(ClaimBusy::Running) => {

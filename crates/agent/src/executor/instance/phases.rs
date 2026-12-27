@@ -225,6 +225,7 @@ fn fleet(
 /// The seconds of each phase and its outcome, reported as progress while the action runs and returned in its answer.
 #[derive(Debug, Default)]
 pub struct Phases {
+    creating: bool,
     done: Map<String, Value>,
 }
 
@@ -245,6 +246,9 @@ impl Phases {
         let t = Instant::now();
         let res = f();
         let secs = seconds(t);
+        if self.creating {
+            tracing::info!(phase = name, ms = t.elapsed().as_millis(), "create phase");
+        }
         match res {
             Ok(Outcome::Done(v)) => {
                 progress::report(name, "done", Some(secs), None);
@@ -299,7 +303,10 @@ pub struct CreatePlan<'a> {
 /// `instance.create`: container, checkout, `.env`, the attached databases, setup steps, Processes, start and, for a
 /// default, the seed, which holds none of the attachments.
 pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, ActionError> {
-    let mut phases = Phases::default();
+    let mut phases = Phases {
+        creating: true,
+        ..Phases::default()
+    };
     let from = phases.run("container", || {
         if m.container_exists()? {
             m.start_container()?;
@@ -313,8 +320,16 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     // Before anything runs in it: a copy must not reach the servers its default attached.
     let access = phases.run("access", || m.own_access().map(Outcome::Done))?;
     // The Hub records this address as the site's upstream: the container keeps it on every boot.
+    let start = Instant::now();
     let address = m.address()?;
+    let address_ms = start.elapsed().as_millis();
+    let pin = Instant::now();
     m.pin_address(&address)?;
+    tracing::info!(
+        address_ms,
+        pin_ms = pin.elapsed().as_millis(),
+        "create network"
+    );
     let (branch, commit) = phases.run("checkout", || match m.checkout_mark()? {
         Some(commit) => Ok(Outcome::Skipped((None, commit))),
         None => {
@@ -787,7 +802,12 @@ fn seed(
     if take {
         let units = m.stop_units()?;
         let taken = (if detach { m.detach() } else { Ok(()) })
-            .and_then(|()| m.write_manifest(commit))
+            .and_then(|()| {
+                let t = Instant::now();
+                let result = m.write_manifest(commit);
+                tracing::info!(manifest_ms = t.elapsed().as_millis(), "seed manifest");
+                result
+            })
             .and_then(|()| m.snapshot_create(&next));
         // The attachments come back whatever the take did, before any unit starts again.
         let back = if detach { m.attach().map(drop) } else { Ok(()) };

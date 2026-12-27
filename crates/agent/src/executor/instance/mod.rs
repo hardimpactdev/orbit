@@ -713,12 +713,7 @@ fn copy_seed(
         return nested::FreshTask::copy(&order).map(Some);
     }
     orbit_incus::instance_ensure(&order).map_err(incus::incus_error)?;
-    // The copy is where the Instance's project says, never beside its source in another one.
-    if !incus::exists(target, name)? {
-        return Err(format!(
-            "instance.container_seed_failed: the copy {target}/{name} is missing after its create"
-        ));
-    }
+    // instance_ensure already read the target back in its project and verified its state.
     Ok(None)
 }
 
@@ -773,6 +768,10 @@ fn copy_order(
 fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
     let copied =
         incus::instance(project, name)?.ok_or_else(|| format!("the copy {name} is missing"))?;
+    write_machine_id(project, name, &copied)
+}
+
+fn write_machine_id(project: &str, name: &str, copied: &incus::Present) -> Result<(), String> {
     let id = copied
         .config
         .get("volatile.uuid")
@@ -796,14 +795,30 @@ fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
 /// (Orbit's `unshift`): Incus copies them as they are on disk but drops the copy's record of the map, so the first start
 /// would shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
 fn start_container(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
-    unshift_start(project, name, unshift)?;
-    wait_systemd(project, name)
+    let stopped = incus::instance(project, name)?.is_some_and(|c| c.status != "Running");
+    unshift_start(project, name, unshift, stopped)?;
+    let t = Instant::now();
+    wait_systemd(project, name)?;
+    tracing::info!(
+        container = name,
+        systemd_ms = t.elapsed().as_millis(),
+        "boot ready"
+    );
+    Ok(())
 }
 
-fn unshift_start(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
-    if incus::instance(project, name)?.is_some_and(|c| c.status != "Running") {
+fn unshift_start(
+    project: &str,
+    name: &str,
+    unshift: Option<(&str, &str)>,
+    stopped: bool,
+) -> Result<(), String> {
+    let t = Instant::now();
+    if stopped {
         incus::mask_wait_online(project, name)?;
     }
+    let mask_ms = t.elapsed().as_millis();
+    let ensure = Instant::now();
     let order = InstanceRequest {
         unshift: unshift.map(|(from, source)| UnshiftSource {
             project: from.into(),
@@ -855,6 +870,12 @@ fn unshift_start(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Re
         }
         return Err(e);
     }
+    tracing::info!(
+        container = name,
+        mask_ms,
+        ensure_ms = ensure.elapsed().as_millis(),
+        "boot ensured"
+    );
     Ok(())
 }
 

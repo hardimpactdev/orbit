@@ -18,8 +18,8 @@ use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prep
 use super::{
     AGENT_UID, CopyFrom, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent,
     bridge_gateway, checkout, container_name, copy, copy_seed, create_from_image, exec, fetch,
-    git_at, git_error, in_workspace, incus, mail, mark_checkout, mirror, nested, own_machine_id,
-    parse, project_mailer, pull_file, push_file, remote_head, snapshot, step_command::StepCommand,
+    git_at, git_error, in_workspace, incus, mail, mark_checkout, mirror, nested, parse,
+    project_mailer, pull_file, push_file, remote_head, snapshot, step_command::StepCommand,
     valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
@@ -605,7 +605,7 @@ struct Container<'a> {
     /// Whether stale step records in [`STEP_RECORDS`] have already been pruned during this action.
     step_records_pruned: bool,
     /// Host mirror fetch started concurrently with container creation so the network round-trip overlaps boot.
-    prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+    prefetched: Option<std::thread::JoinHandle<Result<Option<super::Start>, String>>>,
     copy_ms: (u128, u128, u128),
     /// A create's PHP and Bun minors, recorded on the container as soon as it exists.
     runtime: Option<instances::Selection>,
@@ -616,6 +616,36 @@ struct Container<'a> {
     seed: SeedTimings,
     /// A staged nested default's source pair ([`nested::Source`]).
     adopt: Option<nested::Source>,
+}
+
+/// Incus serializes proxy startup. Overlap one device update with independent
+/// guest work and always settle both before the next device update or rollback.
+fn join_proxy<T>(
+    publish: impl FnOnce() -> Result<(), String> + Send,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let proxy = scope.spawn(publish);
+        let result = work();
+        proxy.join().map_err(|_| "Conn proxy worker panicked")??;
+        result
+    })
+}
+
+// Only a confirmed missing branch permits the base fetch. Both fetches use the
+// same credential and any transport failure reaches checkout through the join.
+fn fetch_start(
+    mirror: &str,
+    url: &str,
+    branch: &str,
+    required: bool,
+    base: Option<&str>,
+    token: Option<&str>,
+) -> Result<Option<super::Start>, String> {
+    let fetched = fetch(mirror, url, branch, required, token)?;
+    super::checkout_start(branch, fetched, base, |b| {
+        fetch(mirror, url, b, false, token)
+    })
 }
 
 impl Drop for Container<'_> {
@@ -1168,8 +1198,16 @@ impl Machine for Container<'_> {
             let url = self.url.clone();
             let required = self.source.is_none();
             let token = self.token.clone();
+            let base = self.base_branch.clone();
             self.prefetched = Some(std::thread::spawn(move || {
-                fetch(&mirror, &url, &branch, required, token.as_deref())
+                fetch_start(
+                    &mirror,
+                    &url,
+                    &branch,
+                    required,
+                    base.as_deref(),
+                    token.as_deref(),
+                )
             }));
         }
         let mut copy = Instant::now();
@@ -1345,8 +1383,8 @@ impl Machine for Container<'_> {
                     // default: keep Incus's normal last-power-state behavior.
                     let _ = incus::set_boot_autostart(&self.project, &self.name, None)?;
                 }
-                own_machine_id(&self.project, &self.name)?;
-                // The seed holds its default's unit and proxy port; the copy starts with its own.
+                super::write_machine_id(&self.project, &self.name, &present)?;
+                // Boot with the copy's identity, without either of the seed's listeners.
                 if let Some(conn) = &self.conn {
                     super::conn::prepare_copy(
                         &self.ctx.roles,
@@ -1366,10 +1404,22 @@ impl Machine for Container<'_> {
                 &self.project,
                 &self.name,
                 unshift.as_ref().map(|(p, i)| (p.as_str(), i.as_str())),
+                stopped,
             )?;
             unshift_start_ms = elapsed_ms();
-            super::wait_systemd(&self.project, &self.name)?;
-            systemd_ms = elapsed_ms();
+            let (project, name) = (&self.project, &self.name);
+            let wait = || {
+                let t = Instant::now();
+                super::wait_systemd(project, name)?;
+                Ok::<_, String>(t.elapsed().as_millis())
+            };
+            systemd_ms = if stopped && let Some(conn) = &self.conn {
+                join_proxy(|| super::conn::publish_udp(project, name, conn), wait)?
+            } else {
+                wait()?
+            };
+            let udp_and_systemd_ms = elapsed_ms();
+            tracing::info!(udp_and_systemd_ms, "boot ready");
             if let Some(files) = &self.agent_home_files {
                 // Boot establishes the clone's UID map. Install before checkout, project steps, or Conn.
                 super::bootstrap::install(&self.project, &self.name, files)?;
@@ -1405,7 +1455,9 @@ impl Machine for Container<'_> {
 
     fn address(&mut self) -> Result<String, ActionError> {
         let address = address(&self.project, &self.name)?;
+        let t = Instant::now();
         crate::executor::roles::egress::owners::refresh(&self.ctx.roles);
+        tracing::info!(owner_ms = t.elapsed().as_millis(), "address refreshed");
         Ok(address)
     }
 
@@ -1459,30 +1511,38 @@ impl Machine for Container<'_> {
         };
         // An adopted seed's workspace holds its old checkout, which moves to the branch as a copy's does.
         let fresh = self.source.is_none() && self.seed_archive.is_none() && self.adopt.is_none();
-        let fetched = match self.prefetched.take() {
+        let start = match self.prefetched.take() {
             Some(handle) => handle
                 .join()
                 .map_err(|_| ActionError::from("mirror fetch thread panicked"))??,
-            None => fetch(
+            None => fetch_start(
                 &self.mirror,
                 &self.url,
                 &branch,
                 self.source.is_none(),
+                self.base_branch.as_deref(),
                 self.token.as_deref(),
             )?,
         };
-        // A copy's branch the origin lacks starts at the base branch's fresh head, not at the seed's commit.
-        let start = super::checkout_start(&branch, fetched, self.base_branch.as_deref(), |base| {
-            fetch(&self.mirror, &self.url, base, false, self.token.as_deref())
-        })?;
-        let commit = checkout(
-            &self.project,
-            &self.name,
-            &self.mirror,
-            &branch,
-            start.as_ref(),
-            fresh,
-        )?;
+        let checkout = || {
+            checkout(
+                &self.project,
+                &self.name,
+                &self.mirror,
+                &branch,
+                start.as_ref(),
+                fresh,
+            )
+        };
+        // The NIC write is done. GitHub changes devices again after checkout.
+        // Join even on failure. A resumed create still converges both in start_conn.
+        let commit = if !fresh && let Some(conn) = &self.conn {
+            let (project, name) = (&self.project, &self.name);
+            // UDP should already be present. Recheck it before adding TCP.
+            join_proxy(|| super::conn::publish(project, name, conn), checkout)?
+        } else {
+            checkout()?
+        };
         mark_checkout(&self.ctx.roles, &self.project, &self.name, self.id, &commit)?;
         self.branch = Some(branch.clone());
         Ok((branch, commit))
@@ -2094,9 +2154,11 @@ fi
     }
 
     fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError> {
+        let started = Instant::now();
         let at = git_at(&self.project, &self.name)?;
-        let state = read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?;
-        let clean = !state.workspace.dirty && state.untracked == 0;
+        let clean = orbit_git::worktree_clean(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))
+            .map_err(git_error)?;
+        tracing::info!(worktree_ms = started.elapsed().as_millis(), "seed worktree");
         let manifest = json!({
             "instance_id": self.id,
             "commit": commit,
@@ -2219,6 +2281,22 @@ mod tests {
     use std::process::Command;
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn proxy_failure_prevents_completion_and_a_failed_checkout_joins_the_proxy() {
+        let proxy = super::join_proxy(|| Err("port in use".into()), || Ok(()));
+        assert_eq!(proxy.unwrap_err(), "port in use");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let work = super::join_proxy(
+            || {
+                done.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+            || Err::<(), _>("checkout failed".into()),
+        );
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(work.unwrap_err(), "checkout failed");
+    }
 
     #[test]
     fn replica_publishes_selected_runtime_only_at_rebind() {

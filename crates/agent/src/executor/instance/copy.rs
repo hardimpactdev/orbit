@@ -120,11 +120,14 @@ pub fn disable_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<Vec<Str
 
 /// Disables inherited boot units and removes Schedule, Process and mail artifacts while the container is stopped.
 pub fn prepare_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
+    let t = std::time::Instant::now();
     disable_boot_units(fs, prefix)
         .and_then(|_| purge_schedules(fs, prefix))
         .and_then(|_| purge_processes(fs, prefix))
         .and_then(|_| purge_mail(fs, prefix))
-        .map_err(|error| ActionError::coded("schedule.container_clone_cleanup_failed", error))
+        .map_err(|error| ActionError::coded("schedule.container_clone_cleanup_failed", error))?;
+    tracing::info!(units_ms = t.elapsed().as_millis(), "copy boot cleanup");
+    Ok(())
 }
 
 /// Removes inherited `<prefix>-process-<id>-<name>.service` unit files carrying Orbit's process marker and their

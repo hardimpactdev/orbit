@@ -9,8 +9,8 @@
 //!   own, starts/restarts the service against the host's canonical pinned binary, removes legacy
 //!   `/opt/conn-server` inside the guest once running from the host mount, publishes the `conn` (TCP) and
 //!   `conn-udp` (QUIC) proxy devices, and adds the workspace as its project once. Answers `{environment_id, version}`.
-//! - Before a copy's first start ([`prepare_copy`]): the copy's own proxy port and unit. The seed holds its default's, and
-//!   two proxies on one port would stop the copy's start.
+//! - Before a copy's first start ([`prepare_copy`]): write its own unit and remove the seed's proxies.
+//!   The copy adds UDP while waiting for systemd and TCP during checkout, after pinning the NIC.
 //! - `/etc/orbit/instance` ([`Conn::orbit_instance_file`]): the Instance's Orbit Project and identity, which Conn Server
 //!   reads for its `orbitInstance`. [`start`], [`prepare_copy`] (before the copy's server first boots) and a transfer's
 //!   import and publication write it; `instance.dev_env` rewrites its `ORBIT_URL` when the domain changes. It is
@@ -430,7 +430,7 @@ fn probe_binary_socket_activation_with_limit(binary: &Path, limit: Duration) -> 
     output.success() && output.stdout_lossy().contains(SOCKET_ACTIVATION_MARKER)
 }
 
-/// Before a copy's first start: its own unit, optional socket unit, and proxy port in place of its seed's.
+/// Before a copy's first start: its own unit and optional socket unit, without the seed's listeners.
 pub fn prepare_copy(
     s: &roles::Settings,
     project: &str,
@@ -461,7 +461,37 @@ pub fn prepare_copy(
             .map_err(incus_error)?;
     }
     write_orbit_instance(project, name, conn)?;
-    publish(project, name, conn)
+    remove_seed_proxies(project, name, None)?;
+    // A profile must never bring back a listener on the seed's port.
+    let guest = incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if [DEVICE, DEVICE_UDP]
+        .iter()
+        .any(|d| guest.expanded_devices.contains_key(*d))
+    {
+        return Err("a profile supplies a Conn proxy on the copy".into());
+    }
+    Ok(())
+}
+
+fn remove_seed_proxies(project: &str, name: &str, socket: Option<String>) -> Result<(), String> {
+    for device in [DEVICE, DEVICE_UDP] {
+        orbit_incus::device_ensure(&DeviceRequest {
+            project: project.into(),
+            instance: name.into(),
+            device: device.into(),
+            socket: socket.clone(),
+            state: orbit_incus::State::Absent,
+            timeout_ms: 30_000,
+            ..DeviceRequest::default()
+        })
+        .map_err(incus_error)?;
+    }
+    Ok(())
+}
+
+/// Add the copy's UDP device while systemd comes up. Finish before any NIC change.
+pub(super) fn publish_udp(project: &str, name: &str, conn: &Conn) -> Result<(), String> {
+    ensure_device(project, name, DEVICE_UDP, conn.udp_device(), None)
 }
 
 /// The proxy devices `conn` and `conn-udp` at `conn`'s node address and port: a copy's or a moved container's own.
@@ -3276,6 +3306,27 @@ pub(super) mod tests {
             assert_eq!(guest_devices(&fake), wanted);
             assert_eq!(device_writes(&fake), 2, "a repeat only reads");
         }
+    }
+
+    #[test]
+    fn copy_boot_has_neither_listener_and_keeps_the_nic() {
+        let fake = orbit_incus::fake::Fake::new();
+        let eth0 = json!({"type": "nic", "ipv4.address": "10.0.0.12"});
+        let seed = Conn {
+            port: 4700,
+            ..conn()
+        };
+        fake.insert(GUEST, json!({"devices": {"eth0": eth0, "conn": seed.device(), "conn-udp": seed.udp_device()}}));
+        for _ in 0..2 {
+            remove_seed_proxies("p", "instance-7", Some(fake.socket())).unwrap();
+            assert_eq!(guest_devices(&fake), json!({"eth0": eth0}));
+            assert_eq!(device_writes(&fake), 2);
+        }
+        publish_at("p", "instance-7", &conn(), Some(fake.socket())).unwrap();
+        assert_eq!(
+            guest_devices(&fake),
+            json!({"eth0": eth0, "conn": conn().device(), "conn-udp": conn().udp_device()})
+        );
     }
 
     #[test]

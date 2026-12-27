@@ -348,11 +348,16 @@ pub fn instance_ensure(input: &Input) -> Result<u32, Failure> {
         changes += 1;
     }
     // After the config, whose change carries the first read's ETag: the unshift reads the copy again to claim it.
+    let start = Instant::now();
     if let (Some(Change::Start), Some(source)) = (action, &input.unshift) {
         changes += u32::from(unshift(&incus, input, &url, source)?);
     }
+    let unshift_ms = start.elapsed().as_millis();
     if let Some(action) = action {
         change(&incus, input, action)?;
+        if input.state == State::Running {
+            tracing::info!(container = %input.name, unshift_ms, start_ms = start.elapsed().as_millis() - unshift_ms, "Incus boot");
+        }
         changes += 1;
     }
     let want = if input.state == State::Running {
@@ -882,9 +887,11 @@ fn unshift(
         }
         (answer, _) => settle(incus, answer, url)?,
     }
+    let started = Instant::now();
     walk(&root, &rootfs, &ranges, &mut || {
         Instant::now() >= incus.deadline()
     })?;
+    tracing::info!(container = %input.name, walk_ms = started.elapsed().as_millis(), "Incus unshift");
     Ok(true)
 }
 

@@ -386,13 +386,7 @@ pub fn worktree_read(system: &NodeSystem, input: &ReadInput) -> Result<Worktree,
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
     }
-    let identity = crate::identified(system, CODE, &tree, crate::Kind::WorkTree)?;
-    if split_index(system, &tree, identity.git_dir)? {
-        return Err(Failure::new(
-            "git.repository_refused",
-            "the work tree uses a split index",
-        ));
-    }
+    check_tree(system, &tree)?;
     if let Some(paths) = &input.tracked {
         return tracked(system, &tree, paths);
     }
@@ -568,6 +562,39 @@ fn excepted(
         )));
     }
     Ok(names.into_iter().collect())
+}
+
+fn check_tree(system: &NodeSystem, tree: &Path) -> Result<(), Failure> {
+    let identity = crate::identified(system, CODE, tree, crate::Kind::WorkTree)?;
+    if split_index(system, tree, identity.git_dir)? {
+        return Err(Failure::new(
+            "git.repository_refused",
+            "the work tree uses a split index",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the same status used for worktree counts has no modified or untracked paths.
+/// A seed manifest does not need branch names, stash history or a root path in the answer.
+///
+/// # Errors
+///
+/// Refuses an invalid or unsafe repository, a split index or a failed status read.
+pub fn worktree_clean(
+    system: &NodeSystem,
+    worktree: &str,
+    guest: Option<&crate::At>,
+) -> Result<bool, Failure> {
+    let tree = path(worktree, "worktree")?;
+    crate::trustable(guest, &tree)?;
+    let system = system.targeted(guest, None)?;
+    check_tree(&system, &tree)?;
+    // Preserve the refusal of a symbolic branch even though we need no branch name.
+    head_branch_ref(&system, &tree)?;
+    let status = system.bytes(CODE, &tree, &status_args(&ReadInput::default()))?;
+    let paths = listed(&status)?;
+    Ok(paths.modified.is_empty() && paths.untracked.is_empty())
 }
 
 /// The status call; with `renames` it takes no rename flag.

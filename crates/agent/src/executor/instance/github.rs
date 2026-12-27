@@ -231,9 +231,7 @@ fn write_helpers(
     };
     for (path, body) in [(&*helper_path, helper()), (GH_WRAPPER, gh_wrapper())] {
         let path = FilePath::new(project, name, path).map_err(incus_error)?;
-        client
-            .publish_file(path, owner, body.as_bytes(), deadline)
-            .map_err(incus_error)?;
+        super::incus::ensure_file(client, path, owner, body.as_bytes(), deadline)?;
     }
     Ok(helper_path)
 }
