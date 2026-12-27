@@ -81,7 +81,7 @@ getrandom = "0.4"
 # Each crate adds the features it needs.
 rustix = { version = "1", default-features = false, features = ["std"] }
 # Bundled SQLite with JSON1 (built in since 3.38) and statement cache (`prepare_cached`);
-# aligned with laravel-rust 0.4.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
+# aligned with laravel-rust 0.7.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 # conn-engine search: case and accent folding and NFC queries, as upstream folds.
 unicode-normalization = "0.1.26"
@@ -126,7 +126,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 futures-util = { version = "0.3", default-features = false }
 # Embedded Laravel application foundation (`app.sqlite`, migrations, models, encryption, HTTP/CLI).
-laravel-rust = { version = "0.4.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.7.0", default-features = false, features = ["database-sqlite"] }
 stats_alloc = "0.1"
 
 # BeautifulRust's lint set (lints/beautiful-rust/lints.toml), stage 1, plus `large_futures`.

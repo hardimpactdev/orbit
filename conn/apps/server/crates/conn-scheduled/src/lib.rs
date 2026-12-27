@@ -361,6 +361,10 @@ struct Inner {
     /// Fails store writes in tests (simulating a read-only or full disk).
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
+    /// Counts down store writes in tests: the one that reaches zero commits, then reports a lost
+    /// connection.
+    #[cfg(test)]
+    lose_ack_in: std::sync::atomic::AtomicUsize,
     /// Test-only override for `stop()`'s drain deadline so abort-path tests run quickly.
     #[cfg(test)]
     stop_drain_timeout: StdMutex<Duration>,
@@ -1010,6 +1014,8 @@ impl ScheduledTasks {
                 #[cfg(test)]
                 fail_writes: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
+                lose_ack_in: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
                 stop_drain_timeout: StdMutex::new(Duration::from_secs(5)),
                 hooks,
             }),
@@ -1216,6 +1222,8 @@ impl ScheduledTasks {
                     for (task, credentials) in rows {
                         upsert_task_in_tx(tx, task, credentials.as_ref()).await?;
                     }
+                    #[cfg(test)]
+                    tests::lose_ack(&self.inner.lose_ack_in, tx).await?;
                     Ok(())
                 })
                 .await

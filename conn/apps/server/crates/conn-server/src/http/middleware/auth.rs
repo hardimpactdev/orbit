@@ -345,6 +345,124 @@ mod tests {
         app.shutdown().await;
     }
 
+    /// The whole 401 and 403 envelopes that installed clients decode, and a session issued before a
+    /// restart, on the product's own routes.
+    #[tokio::test]
+    async fn session_and_denial_contracts() {
+        async fn denied(
+            app: &AppHandle,
+            path: &str,
+            token: Option<&str>,
+            status: StatusCode,
+        ) -> Value {
+            let mut request = app.app().get(path);
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let res = request.await;
+            res.assert_status(status);
+            assert_eq!(
+                res.header("content-type"),
+                Some("application/json"),
+                "{path} content type"
+            );
+            let mut body: Value = res.json();
+            let trace = body
+                .as_object_mut()
+                .and_then(|body| body.remove("traceId"))
+                .expect("traceId");
+            let trace = trace.as_str().expect("text traceId");
+            assert!(
+                trace.len() == 32 && trace.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{path} traceId: {trace}"
+            );
+            body
+        }
+
+        let dir = TempDir::new("contracts");
+        let boot = || async {
+            let app = crate::laravel_app::boot_with_options(
+                &dir.0,
+                None,
+                Some(Box::new(|routing| {
+                    routing.api(|route| {
+                        route
+                            .get("/test/session", |req: Request| async move {
+                                let principal = req.extension::<Principal>().expect("Principal");
+                                Json(json!([principal.session_id, principal.scopes]))
+                            })
+                            .middleware(require_bearer);
+                    });
+                })),
+            )
+            .await
+            .expect("boot app");
+            let auth = AuthStore::open_with_app(dir.0.clone(), app.clone()).expect("open auth");
+            (app, auth)
+        };
+        let (app, auth) = boot().await;
+        let issued = auth
+            .issue_session(SessionRequest {
+                scopes: vec!["orchestration:read".into()],
+                label: Some("existing".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .expect("issue session");
+        drop(auth);
+        app.shutdown().await;
+
+        let (app, _auth) = boot().await;
+        let res = app
+            .app()
+            .get("/api/test/session")
+            .header("authorization", format!("Bearer {}", issued.token))
+            .await;
+        res.assert_ok();
+        let body: Value = res.json();
+        assert_eq!(
+            body,
+            json!([issued.principal.session_id, ["orchestration:read"]]),
+            "the session outlives a restart"
+        );
+
+        for (token, reason) in [
+            (None, "missing_credential"),
+            (Some("forged-token"), "invalid_credential"),
+        ] {
+            assert_eq!(
+                denied(&app, "/api/auth/clients", token, StatusCode::UNAUTHORIZED).await,
+                json!({
+                    "_tag": "EnvironmentAuthInvalidError",
+                    "code": "auth_invalid",
+                    "reason": reason,
+                })
+            );
+        }
+        let token = Some(issued.token.as_str());
+        assert_eq!(
+            denied(&app, "/api/auth/clients", token, StatusCode::FORBIDDEN).await,
+            json!({
+                "_tag": "EnvironmentScopeRequiredError",
+                "code": "insufficient_scope",
+                "requiredScope": "access:read",
+                "requiredPermission": "access:read",
+            })
+        );
+        let settings = "/api/settings/provider-instances";
+        assert_eq!(
+            denied(&app, settings, token, StatusCode::FORBIDDEN).await,
+            json!({
+                "_tag": "EnvironmentScopeRequiredError",
+                "code": "insufficient_scope",
+                "requiredScope": "orchestration:operate",
+                "requiredPermission": "providers:manage",
+                "reason": "scope_required",
+            })
+        );
+        app.shutdown().await;
+    }
+
     #[tokio::test]
     async fn middleware_returns_500_on_missing_or_failing_auth_store() {
         // Case 1: AuthStore not registered in container -> 500 EnvironmentInternalError.
