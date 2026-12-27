@@ -285,6 +285,25 @@ test(
         const turns = records(w, `SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${last} ORDER BY t.id`);
         expect(turns[0]).toEqual({ provider: "codex-work", model: choice.model, effort: "high", state: "accepted" });
         await cancel(last);
+      });
+
+      await section(observations, "a node that cannot make the copy", async () => {
+        // The Node loses the seed's snapshot, so it proves itself unable. No other Node may take the task's one other copy.
+        const { container, seed } = show(copy.home.id);
+        const rename = (from: string, to: string) => exec(w, node, ["incus", "snapshot", "rename", "--project", "orbit-instances", container, from, to]);
+        rename(seed.snapshot, seed.snapshot + "-away");
+        const stuck = todo(shop.id, "Proof stuck task", brief("The proof page lacks PROOF-EDIT-A."));
+        await until("the failed start", 180, () => task(stuck).needs_attention);
+        expect(task(stuck)).toMatchObject({ status: "todo", instance_id: null, start_waiting: null, attention: { reason: "start_failed" } });
+        expect(task(stuck).attention.message).toMatch(/node dev \(instance\.default_seed_moved, .*No other healthy Linux task node/);
+        const copies = () => ok("GET", "/instances?project=" + slug).data.filter((row: any) => row.id !== copy.home.id);
+        const [failed, ...others] = copies();
+        expect([others, failed.status, failed.node]).toEqual([[], "failed", node]);
+        // Repaired, the Node makes the same copy for a new start.
+        rename(seed.snapshot + "-away", seed.snapshot);
+        expect((await start(stuck)).result.instance_id).toBe(failed.id);
+        expect(copies().map((row: any) => [row.id, row.status])).toEqual([[failed.id, "active"]]);
+        await cancel(stuck);
         expect(ok("GET", "/instances?project=" + slug).data.map((row: any) => row.id)).toEqual([copy.home.id]);
         outcomes.push({ id: "tasks", lane: "LIVE", status: "cancelled", code: "only the default is left" });
       });
