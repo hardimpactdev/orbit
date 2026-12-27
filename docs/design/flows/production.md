@@ -105,7 +105,7 @@ sequenceDiagram
   G->>B: Switch Instance Routes<br/>hand over Processes and Schedules
   B->>A: Caddy switch under the agent's admin mutex · replace the upstream file (first release patches the routes) · then the live link · restore on failure
   B->>A: incus.config.ensure B autostart false · systemd.unit.ensure(at) stop B timers, then B Processes · enable and start A units · A autostart true
-  %%> deviation: the switch is several orders under one Gateway fence, as the old Rust Hub's rollback plan does, not one phase-script call; a failure after publication runs restore orders
+  %%> deviation: the switch is several orders under one Hub fence, as the old Rust Hub's rollback plan does, not one phase-script call; a failure after publication runs restore orders
   G->>B: Verify the public release
   B->>A: http.probe each Route over HTTPS · systemd.unit.read(at) · config.apply inventory (live = commit, old = B)
   alt public check fails

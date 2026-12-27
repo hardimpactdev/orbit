@@ -121,15 +121,15 @@ It is idempotent: a second run on a healthy Instance answers `unchanged`, `alrea
 
 | Old PHP Orbit | Rust Orbit |
 | --- | --- |
-| `apps/gateway/config/instances.php` `mailpit` (`process`, `port`) | Fixed ports 1025 and 8026; Mailpit is the `mail-dev` role's, not a node Docker Process |
-| `apps/gateway/app/Domain/Instances/DevelopmentMail.php` (`endpoint`, `units`) | `agent/src/executor/instance/mail.rs` (`units`); the endpoint is the stored target (`instance/mail_target.rs`) |
-| `apps/gateway/app/Domain/Instances/Environment/DevelopmentMailUpdate.php` (`instance.mail_update`) | `instance.mailpit_setup` (`instance/mod.rs` `mailpit_setup`); the Hub admission above |
+| The old PHP Hub's `config/instances.php` `mailpit` (`process`, `port`) | Fixed ports 1025 and 8026; Mailpit is the `mail-dev` role's, not a node Docker Process |
+| The old PHP Hub's `app/Domain/Instances/DevelopmentMail.php` (`endpoint`, `units`) | `agent/src/executor/instance/mail.rs` (`units`); the endpoint is the stored target (`instance/mail_target.rs`) |
+| The old PHP Hub's `app/Domain/Instances/Environment/DevelopmentMailUpdate.php` (`instance.mail_update`) | `instance.mailpit_setup` (`instance/mod.rs` `mailpit_setup`); the Hub admission above |
 | `instance_mail.py` (`guest inspect`/`install`, `socket_actions`, `linked`, activation record) | `instance/mail.rs` `proxy`, `ready`, `names_unit`, `port_in_use`, `{state}/mail/<id>/activation.json` |
 | `instance_mail_line.py`, `tasks/instance-mail-line.yml` | `instance/mail.rs` `mailer_line`, `prefix_guard_line`, `apply_mailer` |
 | `instance-mail-update.yml`, `tasks/instance-mail.yml` | `instance.mailpit_setup` |
 | Refresh after the line changed (`config:clear`, `try-restart` web and queue units) | `attach::refresh`, shared with `instance.connection_environment` |
 | The old Rust Hub's `src/families/instance/mail_update.rs` on the Rust migration branch (`e3644ad`): `owned_fragment`, the link check, `listeners_available` | `instance/mail.rs` `owned_fragment`, `enablement`, `port_in_use`: a unit with a drop-in or another fragment, or an enablement entry Orbit did not make, is `mail_unit_conflict` |
-| The old Rust Hub's `src/families/instance/mail_update/{admit,refresh}.rs` | the Gateway admission above, and `attach::refresh` |
+| The old Rust Hub's `src/families/instance/mail_update/{admit,refresh}.rs` | the Hub admission above, and `attach::refresh` |
 | `docs/reference/development-containers.md#development-mail` | `docs/concepts/projects-and-instances.mdx#development-mail` |
 
 ## Changed from Orbit

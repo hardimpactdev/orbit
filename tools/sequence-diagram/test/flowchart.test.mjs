@@ -1328,6 +1328,8 @@ test('applies final rules for icons, images, and animation safely', () => {
     assert.ok(g.includes(expected), `icon row node ${ln.node.id} must include Orbit "${name}" icon path`);
     assert.ok(g.includes(`>${ln.node.label}</text>`));
   }
+  // Each label's own icon, in the row's order: the shield is the fifth icon's display label.
+  assert.deepEqual(orbitLaid.nodes.map((ln) => ln.node.media.icon), [...ICON_NAMES]);
   assert.deepEqual(
     orbitLaid.nodes.map((ln) => ln.node.label),
     ['terminal', 'desktop', 'mobile', 'browser', 'shield', 'workflow', 'server', 'database', 'cloud', 'lsp']
