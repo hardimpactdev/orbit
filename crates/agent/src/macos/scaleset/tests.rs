@@ -3829,10 +3829,29 @@ exit 0
     assert!(out_unblocked.cleanup_verified);
 }
 
-/// The slot's verdict depends on the pipe, not on when the drainer thread got to run.
+/// The slot's verdict depends on the pipe, not on when the drainer thread got to run. The check runs alone in a child
+/// process: here a concurrent `fork()` in another test could inherit the write end and keep a closed pipe open.
 #[test]
 fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
-    let reports_closed = |held: bool| {
+    const CHILD: &str = "ORBIT_TEST_PIPE_DRAINER_CHILD";
+    const NAME: &str = "macos::scaleset::tests::a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, "1")
+            .args(["--exact", NAME])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "the child exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for held in [false, true] {
         let (read, mut write) = io::pipe().unwrap();
         write.write_all(b"last words").unwrap();
         let holder = held.then_some(write);
@@ -3842,20 +3861,12 @@ fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
         spawn_bounded_pipe_drainer(read, Arc::clone(&tail), tx, stop)
             .join()
             .unwrap();
+        assert_eq!(
+            matches!(events.try_recv(), Ok(WaitEvent::PipeClosed)),
+            !held
+        );
         assert_eq!(tail.lock().unwrap().take_lossy(), "last words");
         drop(holder);
-        matches!(events.try_recv(), Ok(WaitEvent::PipeClosed))
-    };
-    assert!(!reports_closed(true));
-    // A concurrent `fork()` child in another test can inherit the write end, and then holds the pipe open after it
-    // is closed here. Only a new pipe tells that apart from a drainer that misses the end.
-    let until = Instant::now() + Duration::from_secs(15);
-    while !reports_closed(false) {
-        assert!(
-            Instant::now() < until,
-            "a stopped drainer never reports a closed pipe"
-        );
-        thread::sleep(Duration::from_millis(20));
     }
 }
 
