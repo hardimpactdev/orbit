@@ -1849,6 +1849,29 @@ async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
     dispatch_feedback(&**host, group.id).await.unwrap();
 }
 
+/// Waits until every background park and publication follow-up has ended, then wakes the task instance if one of them
+/// put it to sleep: a test goes on from a known state, whichever of the two came first.
+pub(super) async fn rested(fake: &Fake) {
+    crate::park::settled().await;
+    let running = || {
+        let operations = fake.operations.lock().unwrap();
+        operations
+            .iter()
+            .find(|run| run.facts.status == OperationStatus::Running)
+            .map(|run| run.facts.id)
+    };
+    // The park that started a sleep may run it itself, so its Operation can have no job left here and still go on.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(id) = running() {
+            fake.settle(id).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the background Operations end");
+    *fake.power.lock().unwrap() = "awake";
+}
+
 /// Waits for the background wake a step just requested to start and end, with every Operation it started.
 pub(super) async fn woken(fake: &Fake) {
     for _ in 0..400 {

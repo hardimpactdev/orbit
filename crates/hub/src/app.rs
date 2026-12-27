@@ -1438,6 +1438,7 @@ mod tests {
             "DROP TABLE task_published_revisions".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
+            "DROP TABLE task_approval_carries".to_owned(),
             "DROP TABLE task_handoffs".to_owned(),
             "DROP TABLE model_prices".to_owned(),
             "DROP TABLE task_agents".to_owned(),

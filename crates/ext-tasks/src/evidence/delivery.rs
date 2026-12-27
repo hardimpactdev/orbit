@@ -846,9 +846,9 @@ mod tests {
         let carried = "d".repeat(40);
         assert!(review(task, &carried).await.unwrap().is_none());
         run("INSERT INTO task_approval_carries (task_id, pull_request, review_handoff_id, objectives_sha256, source,
-                 approved_head, previous_head, candidate_head, target_branch, kind, approved_base, candidate_base,
+                 approved_head, previous_head, published_base, candidate_head, target_branch, kind, approved_base, candidate_base,
                  target_head, created_at)
-             VALUES (1, 7, 3, 'x', 'push', ?1, ?1, ?2, 'main', 'merge', 'old', 'new', 'tip', '2026-12-20 11:00:00+00:00')",
+             VALUES (1, 7, 3, 'x', 'push', ?1, ?1, 'old', ?2, 'main', 'merge', 'old', 'new', 'tip', '2026-12-20 11:00:00+00:00')",
             &[A, &carried]).await;
         let fact = review(task, &carried).await.unwrap().unwrap();
         let shown = stages(&revision(), true, &auto(), None, Some(&fact), None).review;

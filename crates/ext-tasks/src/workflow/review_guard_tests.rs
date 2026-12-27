@@ -1491,6 +1491,8 @@ async fn a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not(_ap
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Obstacle {
     None,
+    /// None for the carry, and the objective needs hosted CI on whatever head it lands.
+    Hosted,
     /// The proof found something else in the delivery.
     Unproven,
     /// The Git objects could not be read.
@@ -1568,6 +1570,14 @@ async fn repaired(obstacle: Obstacle) -> (i64, Arc<super::wake_tests::Fake>) {
         sha(9).as_str().to_owned(),
     )
     .await;
+    if obstacle == Obstacle::Hosted {
+        change(
+            "UPDATE tasks SET objectives = json_set(objectives, '$[0].requires_hosted_ci', json(?2)) WHERE id = ?1",
+            task,
+            "true".into(),
+        )
+        .await;
+    }
     let fake = super::wake_tests::fake("awake").await;
     let host = fake.host();
     let first = queue(
@@ -1688,8 +1698,9 @@ async fn clean_update_carries_once(_app: Application) {
     let (task, fake) = repaired(Obstacle::None).await;
     let host = fake.host();
     let (approved, update, tip) = (sha(1), sha(2), sha(3));
-    let expected = |candidate: &Commit, onto: &Commit| BaseUpdate {
+    let expected = |candidate: &Commit, onto: &Commit, published_base: &Commit| BaseUpdate {
         approved_base: sha(9),
+        published_base: published_base.clone(),
         approved: approved.clone(),
         onto: Some(onto.clone()),
         candidate: candidate.clone(),
@@ -1697,7 +1708,7 @@ async fn clean_update_carries_once(_app: Application) {
     };
     assert_eq!(
         *fake.base_updates.lock().unwrap(),
-        [expected(&update, &approved)]
+        [expected(&update, &approved, &sha(9))]
     );
     // Published, and no reviewer asked.
     assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
@@ -1727,9 +1738,12 @@ async fn clean_update_carries_once(_app: Application) {
     green(task, &update).await;
     assert!(admits(task, &update).await);
     assert!(!admits(task, &approved).await, "a stale head");
+    // The approved head only waits now, so the follow-up may have parked the Instance the next round needs.
+    super::wake_tests::rested(&fake).await;
     let binding: String = tasks_store::sql(
         "SELECT json_array(c.pull_request, c.approved_head, c.previous_head, c.candidate_head, c.approved_base,
-                c.candidate_base, c.target_head, c.kind, c.source, c.objectives_sha256 = h.objectives_sha256, h.commit_sha)
+                c.candidate_base, c.target_head, c.kind, c.source, c.objectives_sha256 = h.objectives_sha256, h.commit_sha,
+                h.assessed_base, c.published_base, c.hosted_ci)
          FROM task_approval_carries c JOIN task_handoffs h ON h.id = c.review_handoff_id WHERE c.task_id = ?1",
     )
     .unwrap()
@@ -1751,7 +1765,10 @@ async fn clean_update_carries_once(_app: Application) {
             "merge",
             "delivery",
             1,
-            approved
+            approved,
+            sha(9),
+            sha(9),
+            null
         ])
     );
 
@@ -1775,7 +1792,7 @@ async fn clean_update_carries_once(_app: Application) {
     release_checked(task, &host).await;
     assert_eq!(
         fake.base_updates.lock().unwrap().last(),
-        Some(&expected(&next, &update))
+        Some(&expected(&next, &update, &tip))
     );
     green(task, &next).await;
     assert!(admits(task, &next).await);
@@ -1804,20 +1821,20 @@ async fn clean_update_carries_once(_app: Application) {
         .await
         .unwrap();
     assert!(
-        carry::settle_pushed(&*host, task, &plan, Some(&verdict))
+        carry::settle_pushed(&*host, task, &plan, &verdict)
             .await
             .unwrap()
             .is_none()
     );
     assert_eq!(count(CARRIES, task).await, 2);
     feedback::complete(task, "review:9").await.unwrap();
-    let moved = carry::settle_pushed(&*host, task, &plan, Some(&verdict))
+    let moved = carry::settle_pushed(&*host, task, &plan, &verdict)
         .await
         .unwrap()
         .unwrap();
     assert_eq!((moved.number, &moved.commit), (7, &pushed));
     assert!(
-        carry::settle_pushed(&*host, task, &plan, Some(&verdict))
+        carry::settle_pushed(&*host, task, &plan, &verdict)
             .await
             .unwrap()
             .is_none(),
@@ -1836,6 +1853,29 @@ async fn clean_update_carries_once(_app: Application) {
     assert_eq!(
         carry::delivered_head(task, next.clone()).await.unwrap(),
         next
+    );
+
+    // GitHub shows a head the approval has left. It was proven once, but going back there is no update.
+    for old in [&approved, &update, &next] {
+        assert!(
+            carry::pushed(&*host, task, 7, old).await.unwrap().is_none(),
+            "a rewind"
+        );
+        assert!(!admits(task, old).await);
+    }
+    // The next push must move past the base of the head published now.
+    let plan = carry::pushed(&*host, task, 7, &sha(10))
+        .await
+        .unwrap()
+        .unwrap();
+    fake.base_updates.lock().unwrap().clear();
+    assert!(carry::prove(&*host, task, &plan).await.is_some());
+    assert_eq!(
+        fake.base_updates.lock().unwrap()[0],
+        BaseUpdate {
+            onto: None,
+            ..expected(&sha(10), &pushed, &sha(7))
+        }
     );
 
     // The binding ends with what it rests on.
@@ -1898,4 +1938,28 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
             })
             .await;
     }
+}
+
+/// The carry comes before any hosted result of the new head, asks no reviewer to wait for one, and keeps the requirement
+/// until the jobs of exactly that head are verified. A review of the head itself settles it, as its reviewer saw them.
+#[laravel::test(app = super::wake_tests::app)]
+async fn clean_update_keeps_the_hosted_ci_requirement(_app: Application) {
+    let (task, fake) = repaired(Obstacle::Hosted).await;
+    let update = sha(2);
+    assert_eq!(count(CARRIES, task).await, 1);
+    assert!(!fake.calls().contains(&"task_turn"));
+    assert!(draft(task).await.unwrap().unwrap().reviewed);
+    let binding = |head: Commit| async move { carry::binding(task, &head).await.unwrap() };
+    let expected = |hosted_pending| {
+        Some(carry::Binding {
+            target_branch: "main".into(),
+            hosted_pending,
+        })
+    };
+    assert_eq!(binding(update.clone()).await, expected(true));
+    assert_eq!(binding(sha(1)).await, None, "the head with its own review");
+    carry::hosted_verified(task, &sha(1)).await.unwrap();
+    assert_eq!(binding(update.clone()).await, expected(true));
+    carry::hosted_verified(task, &update).await.unwrap();
+    assert_eq!(binding(update).await, expected(false));
 }

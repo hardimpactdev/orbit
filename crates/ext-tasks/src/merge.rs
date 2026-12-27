@@ -36,7 +36,9 @@ pub(crate) async fn approval(
     .map_err(database_error)?
     else {
         // No review of its own: the head may hold an approval carried from an earlier one.
-        return workflow::carry::approval(&crate::tasks::find(task).await?, commit).await;
+        let group = crate::tasks::find(task).await?;
+        let mut carried = workflow::carry::approvals(&[(&group, commit)]).await?;
+        return Ok(carried.pop().map(|carried| carried.review));
     };
     if !row.try_get::<bool>(0).map_err(database_error)? {
         return Ok(None);
@@ -117,33 +119,20 @@ pub(crate) async fn correction_approvals(
             verified.push((id, approval));
         }
     }
-    // The heads without a review of their own; few were carried, and only those are read again.
+    // The heads left have no review of their own that approves them; an approval may have been carried to some. Asked for
+    // every page alike, so a page runs the same statements whatever it holds.
     let heads: Vec<_> = candidates
         .values()
-        .map(|(task, approval)| (task.id, approval.commit.as_str()))
+        .map(|(task, approval)| (*task, &approval.commit))
         .collect();
-    if heads.is_empty() {
-        return Ok(verified);
-    }
-    let carried = store::sql(
-        "SELECT DISTINCT k.task_id FROM json_each(?1) c
-         JOIN task_approval_carries k ON k.task_id = json_extract(c.value,'$[0]')
-           AND k.candidate_head = json_extract(c.value,'$[1]') AND k.kind IS NOT NULL
-         WHERE NOT EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id=k.task_id AND f.completed_at IS NULL)
-           AND NOT EXISTS (SELECT 1 FROM task_handoffs h WHERE h.task_id=k.task_id AND h.kind='review'
-                             AND h.commit_sha=k.candidate_head)",
-    )?
-    .bind(serde_json::to_string(&heads).expect("task ids and commit strings serialize"))
-    .select()
-    .await
-    .map_err(database_error)?;
-    for row in carried {
-        let id = row.try_get::<i64>(0).map_err(database_error)?;
-        if let Some((task, approval)) = candidates.remove(&id)
-            && workflow::carry::approval(task, &approval.commit)
-                .await?
-                .is_some()
-        {
+    let carried: Vec<_> = workflow::carry::approvals(&heads)
+        .await?
+        .into_iter()
+        .filter(|carried| !carried.feedback)
+        .map(|carried| carried.task)
+        .collect();
+    for id in carried {
+        if let Some((_, approval)) = candidates.remove(&id) {
             verified.push((id, approval));
         }
     }

@@ -2,7 +2,7 @@ use chrono::Utc;
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
 use orbit_proto::{
     conn::{LineDiff, Usage},
-    instance_check::Commit,
+    instance_check::{Commit, MergeRound},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -363,13 +363,19 @@ pub(super) async fn handoff(
     }
     .map_err(invalid_record)?;
     let (kind, commit, json) = receipt.encoded()?;
-    // What a review assessed, so its approval is never carried to a head of a task with other objectives.
-    let assessed = match receipt {
-        Receipt::Review(_) => Some(super::carry::digest(items)?),
-        Receipt::Delivery(_) => None,
+    // What a review assessed, so its approval is never carried past other objectives or another base.
+    let (assessed, base) = match receipt {
+        Receipt::Review(_) => {
+            let round = workflow(task).await?.and_then(|saved| saved.merge_round);
+            (
+                Some(super::carry::digest(items)?),
+                review_base(task, round.as_ref()).await?,
+            )
+        }
+        Receipt::Delivery(_) => (None, None),
     };
-    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at, objectives_sha256)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id")?
+    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at, objectives_sha256, assessed_base)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id")?
         .bind(task)
         .bind(work)
         .bind(agent)
@@ -379,6 +385,7 @@ pub(super) async fn handoff(
         .bind(json)
         .bind(ts(Utc::now()))
         .bind(assessed)
+        .bind(base.as_ref().map(Commit::as_str))
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
         .ok_or_else(|| invalid_record("missing handoff ID"))?;
@@ -433,6 +440,17 @@ pub(super) async fn review_at(
 /// A bound task keeps its actual runner even if its Project changes placement.
 pub(crate) async fn provisioned_runner(task: i64) -> HostResult<Option<crate::runner::Runner>> {
     Ok(checkout(task).await?.and_then(|copy| copy.runner))
+}
+
+/// The base a reviewer compares the whole task with: the pinned one of a conflict round, otherwise the starting commit.
+pub(super) async fn review_base(
+    task: i64,
+    round: Option<&MergeRound>,
+) -> HostResult<Option<Commit>> {
+    match round {
+        Some(round) => Ok(Some(round.base.clone())),
+        None => Ok(checkout(task).await?.and_then(|copy| copy.base)),
+    }
 }
 
 /// The task Instance's checkout as the Hub records it: its branch, the commit it started from, its effective

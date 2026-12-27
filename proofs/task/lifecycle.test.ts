@@ -162,8 +162,8 @@ test(
         expect(model.calls()).toEqual([["edit-a", "medium"], ["edit-b", "medium"], ["review", "high"]].map(([rule, effort]) => ({ rule, effort, model: claude.opus }) as any));
         const handoffs = records(w, `SELECT count(*) AS n, count(DISTINCT id) AS ids FROM task_handoffs WHERE task_id = ${web}`)[0];
         expect(handoffs.n).toBe(handoffs.ids);
-        // The one review says which objectives it assessed. Its approval was carried nowhere: no pull request exists.
-        expect(records(w, `SELECT length(objectives_sha256) AS assessed FROM task_handoffs WHERE task_id = ${web} AND kind = 'review'`)).toEqual([{ assessed: 64 }]);
+        // The one review says which objectives it assessed and against which base. Its approval was carried nowhere: no pull request exists.
+        expect(records(w, `SELECT length(objectives_sha256) AS assessed, length(assessed_base) AS base FROM task_handoffs WHERE task_id = ${web} AND kind = 'review'`)).toEqual([{ assessed: 64, base: 40 }]);
         expect(records(w, `SELECT count(*) AS n FROM task_approval_carries WHERE task_id = ${web}`)).toEqual([{ n: 0 }]);
         facts.push({ handoffs, syncs: kinds("tasks.sync").length });
         expect(marks(copy.domain)).toBe("AB");

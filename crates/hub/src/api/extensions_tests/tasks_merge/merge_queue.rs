@@ -1081,6 +1081,11 @@ async fn carried_review_requires_current_ci() {
                 denied(&app, &github, task, "tasks.pr_merge.review_required").await;
                 set(release).await;
             }
+            // Someone retargets the pull request. The update was proven against main, so the same green head is no
+            // approved one for release, whether or not that branch has a queue.
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("release");
+            denied(&app, &github, task, "tasks.pr_merge.review_required").await;
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("main");
             github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
             denied(&app, &github, task, "tasks.pr_merge.not_ready").await;
             github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(false);
@@ -1110,4 +1115,43 @@ async fn carried_review_requires_current_ci() {
         })
         .await;
     }
+}
+
+/// A pull request that is Ready already goes straight to admission, so the shared gate verifies hosted CI there too.
+#[tokio::test]
+async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {
+    let remote = Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        base_updates::needs_hosted_ci(task, &remote).await;
+        let head = remote.rebase();
+        base_updates::show(&github, head, "success");
+        // Every check and status is green, and none is an Actions job.
+        denied(&app, &github, task, CI).await;
+        assert_eq!(base_updates::hosted(task).await.as_deref(), Some("pending"));
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![("verify", "completed", Some("success"))];
+            gh.logs.insert("verify", Ok("verified".into()));
+            gh.run_head = Some(head);
+        }
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(
+            base_updates::hosted(task).await.as_deref(),
+            Some("verified")
+        );
+        assert_eq!(merges(&github), [(61, head.to_owned())]);
+    })
+    .await;
 }

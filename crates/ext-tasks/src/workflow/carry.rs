@@ -40,6 +40,8 @@ impl Source {
 struct Original {
     handoff: i64,
     head: Commit,
+    /// The base the reviewer compared the head with.
+    base: Commit,
     objectives: String,
 }
 
@@ -53,8 +55,8 @@ pub(crate) struct Plan {
     /// The published head that has the approval now: the original one or one it was carried to.
     previous: Commit,
     update: BaseUpdate,
-    /// These two heads were proven before, so no new proof is made.
-    proven: bool,
+    /// An objective needs hosted CI, so the new head's own results must be verified before the approval counts.
+    hosted: bool,
 }
 
 /// Which objectives a review assesses, whatever progress a delivery reported on them.
@@ -71,15 +73,17 @@ pub(super) fn digest(items: &[TaskObjective]) -> HostResult<String> {
 
 /// The task's latest review receipt of any commit, if it approves: a later verdict on another head supersedes an
 /// approval, and one whose objectives were not recorded, or changed since, proves nothing about the task as it is now.
-async fn original(group: &Row) -> HostResult<Option<(Original, ReviewedPullRequest)>> {
+async fn original(group: &Row) -> HostResult<Option<Original>> {
     let Some(items) = group.objectives.as_deref() else {
         return Ok(None);
     };
-    let Some(row) = sql("SELECT h.id, h.commit_sha, h.receipt, h.objectives_sha256
+    let Some(row) = sql(
+        "SELECT h.id, h.commit_sha, h.receipt, h.objectives_sha256, h.assessed_base
          FROM task_handoffs h
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
          WHERE h.id = (SELECT max(id) FROM task_handoffs WHERE task_id = ?1 AND kind = 'review')
-           AND h.work_id = h.task_id AND a.role = 'reviewer'")?
+           AND h.work_id = h.task_id AND a.role = 'reviewer'",
+    )?
     .bind(group.id)
     .select_one()
     .await
@@ -90,75 +94,161 @@ async fn original(group: &Row) -> HostResult<Option<(Original, ReviewedPullReque
     let head: String = row.try_get(1).map_err(crate::database_error)?;
     let receipt: String = row.try_get(2).map_err(crate::database_error)?;
     let assessed: Option<String> = row.try_get(3).map_err(crate::database_error)?;
-    let (Some(head), Ok(review), Some(objectives)) = (
+    let base: Option<String> = row.try_get(4).map_err(crate::database_error)?;
+    let (Some(head), Ok(review), Some(objectives), Some(base)) = (
         Commit::parse(&head),
         serde_json::from_str::<Review>(&receipt),
         assessed,
+        base.as_deref().and_then(Commit::parse),
     ) else {
         return Ok(None);
     };
-    if objectives != digest(items)? {
+    if objectives != digest(items)? || crate::merge::verified_review(group, &head, review).is_none()
+    {
         return Ok(None);
     }
-    let Some(approval) = crate::merge::verified_review(group, &head, review) else {
-        return Ok(None);
-    };
-    Ok(Some((
-        Original {
-            handoff: row.try_get(0).map_err(crate::database_error)?,
-            head,
-            objectives,
-        },
-        approval,
-    )))
+    Ok(Some(Original {
+        handoff: row.try_get(0).map_err(crate::database_error)?,
+        head,
+        base,
+        objectives,
+    }))
 }
 
-/// What was recorded for `original` at `head`: `Some(true)` once carried there, `Some(false)` once refused.
-async fn recorded(task: i64, original: &Original, head: &Commit) -> HostResult<Option<bool>> {
-    sql(
-        "SELECT kind IS NOT NULL FROM task_approval_carries
-         WHERE task_id = ?1 AND candidate_head = ?2 AND review_handoff_id = ?3 AND objectives_sha256 = ?4",
-    )?
+/// The base an earlier carry of `original` proved for `head`: `None` when nothing was compared there, `Some(None)` when
+/// the comparison refused.
+async fn recorded(
+    task: i64,
+    original: &Original,
+    head: &Commit,
+) -> HostResult<Option<Option<Commit>>> {
+    Ok(sql("SELECT candidate_base FROM task_approval_carries
+         WHERE task_id = ?1 AND candidate_head = ?2 AND review_handoff_id = ?3")?
     .bind(task)
     .bind(head.as_str())
     .bind(original.handoff)
-    .bind(original.objectives.as_str())
-    .scalar::<bool>()
+    .scalar::<Option<String>>()
     .await
+    .map_err(crate::database_error)?
+    .map(|base| base.as_deref().and_then(Commit::parse)))
+}
+
+/// An approval carried to a task's published head.
+pub(crate) struct Carried {
+    pub task: i64,
+    pub review: ReviewedPullRequest,
+    /// A fix-up waits or runs, which an approval to correct must not have.
+    pub feedback: bool,
+}
+
+/// The approvals carried to the given heads, for admission: each only while its head is the task's published one on the
+/// pull request it was carried on, and the original review is still the task's latest and assessed the same objectives.
+/// One statement whatever it is asked, as a page of tasks needs.
+pub(crate) async fn approvals(heads: &[(&Row, &Commit)]) -> HostResult<Vec<Carried>> {
+    let asked: Vec<_> = heads
+        .iter()
+        .map(|(group, head)| (group.id, head.as_str()))
+        .collect();
+    let rows = sql(
+        "SELECT k.task_id, k.approved_head, h.receipt, h.objectives_sha256,
+                EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = k.task_id AND f.completed_at IS NULL)
+         FROM json_each(?1) c
+         JOIN task_approval_carries k ON k.task_id = json_extract(c.value, '$[0]')
+              AND k.candidate_head = json_extract(c.value, '$[1]') AND k.kind IS NOT NULL
+         JOIN task_publications p ON p.task_id = k.task_id
+              AND json_extract(p.pull_request, '$.commit') = k.candidate_head
+              AND json_extract(p.pull_request, '$.number') = k.pull_request
+         JOIN task_handoffs h ON h.id = k.review_handoff_id AND h.task_id = k.task_id AND h.work_id = h.task_id
+              AND h.commit_sha = k.approved_head AND h.objectives_sha256 = k.objectives_sha256
+         JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id AND a.role = 'reviewer'
+         WHERE h.id = (SELECT max(r.id) FROM task_handoffs r WHERE r.task_id = k.task_id AND r.kind = 'review')",
+    )?
+    .bind(serde_json::to_string(&asked).map_err(store::invalid_record)?)
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    let mut carried = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let task: i64 = row.try_get(0).map_err(crate::database_error)?;
+        let approved: String = row.try_get(1).map_err(crate::database_error)?;
+        let receipt: String = row.try_get(2).map_err(crate::database_error)?;
+        let assessed: String = row.try_get(3).map_err(crate::database_error)?;
+        let (Some((group, head)), Some(approved), Ok(review)) = (
+            heads.iter().find(|(group, _)| group.id == task),
+            Commit::parse(&approved),
+            serde_json::from_str::<Review>(&receipt),
+        ) else {
+            continue;
+        };
+        let Some(items) = group.objectives.as_deref() else {
+            continue;
+        };
+        if assessed == digest(items)?
+            && let Some(review) = crate::merge::verified_review(group, &approved, review)
+        {
+            carried.push(Carried {
+                task,
+                review: ReviewedPullRequest {
+                    commit: (*head).clone(),
+                    ..review
+                },
+                feedback: row.try_get(4).map_err(crate::database_error)?,
+            });
+        }
+    }
+    Ok(carried)
+}
+
+/// What an admission of a carried head must still check against GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Binding {
+    /// The branch the update was proven against. The same head may hold anything against another one.
+    pub target_branch: String,
+    /// An objective needs hosted CI, and no results of this head were verified yet.
+    pub hosted_pending: bool,
+}
+
+/// The binding of `head`, or `None` for a head with a review of its own, whose reviewer saw its hosted results.
+pub(crate) async fn binding(task: i64, head: &Commit) -> HostResult<Option<Binding>> {
+    sql(
+        "SELECT k.target_branch, k.hosted_ci IS 'pending' FROM task_approval_carries k
+         WHERE k.task_id = ?1 AND k.candidate_head = ?2 AND k.kind IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM task_handoffs h
+                           WHERE h.task_id = k.task_id AND h.kind = 'review' AND h.commit_sha = k.candidate_head)
+         ORDER BY k.id DESC LIMIT 1",
+    )?
+    .bind(task)
+    .bind(head.as_str())
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    .map(|row| {
+        Ok(Binding {
+            target_branch: row.try_get(0)?,
+            hosted_pending: row.try_get(1)?,
+        })
+    })
+    .transpose()
     .map_err(crate::database_error)
 }
 
-/// The approval carried to `commit`, for admission: only while `commit` is the task's published head on the pull request
-/// it was carried on, and the original review is still the task's latest and assessed the same objectives.
-pub(crate) async fn approval(
-    group: &Row,
-    commit: &Commit,
-) -> HostResult<Option<ReviewedPullRequest>> {
-    let Some((original, approval)) = original(group).await? else {
-        return Ok(None);
-    };
-    let Some(pull) = publish::pull_request(group.id)
+/// Whether `head` holds a carried approval whose hosted results are not verified yet.
+pub(crate) async fn hosted_pending(task: i64, head: &Commit) -> HostResult<bool> {
+    Ok(binding(task, head)
         .await?
-        .filter(|pull| pull.commit == *commit)
-    else {
-        return Ok(None);
-    };
-    let bound = sql("SELECT 1 FROM task_approval_carries
-         WHERE task_id = ?1 AND candidate_head = ?2 AND review_handoff_id = ?3 AND objectives_sha256 = ?4
-           AND approved_head = ?5 AND pull_request = ?6 AND kind IS NOT NULL")?
-    .bind(group.id)
-    .bind(commit.as_str())
-    .bind(original.handoff)
-    .bind(original.objectives.as_str())
-    .bind(original.head.as_str())
-    .bind(i64::try_from(pull.number).unwrap_or(i64::MAX))
-    .scalar::<i64>()
+        .is_some_and(|binding| binding.hosted_pending))
+}
+
+/// Records that the hosted jobs of exactly `head` were verified.
+pub(crate) async fn hosted_verified(task: i64, head: &Commit) -> HostResult<()> {
+    sql("UPDATE task_approval_carries SET hosted_ci = 'verified'
+         WHERE task_id = ?1 AND candidate_head = ?2 AND hosted_ci = 'pending'")?
+    .bind(task)
+    .bind(head.as_str())
+    .statement()
     .await
     .map_err(crate::database_error)?;
-    Ok(bound.map(|_| ReviewedPullRequest {
-        commit: commit.clone(),
-        ..approval
-    }))
+    Ok(())
 }
 
 /// The original receipt behind a carried head, naming that head, for the steps that read back an earlier verdict. It
@@ -216,42 +306,50 @@ struct Move {
 /// The part of a plan both sources share. Nothing here reads GitHub.
 async fn plan(host: &dyn Host, group: &Row, step: Move) -> HostResult<Option<Plan>> {
     let task = group.id;
-    let Some((original, _)) = original(group).await? else {
+    let Some(original) = original(group).await? else {
         return Ok(None);
     };
-    // The approval must stand at the previous head, by its own receipt or by a carry of it.
+    // A head is compared once. One that held the approval before and comes back is a rewind, never an update: the task
+    // moved past it, and the event that carried it finds it published already.
     if original.head == step.candidate
-        || (original.head != step.previous
-            && recorded(task, &original, &step.previous).await? != Some(true))
+        || recorded(task, &original, &step.candidate).await?.is_some()
     {
         return Ok(None);
     }
-    let proven = recorded(task, &original, &step.candidate).await?;
-    if proven == Some(false) {
+    // The approval must stand at the previous head, by its own receipt or by a carry of it.
+    let published_base = if original.head == step.previous {
+        original.base.clone()
+    } else if let Some(Some(base)) = recorded(task, &original, &step.previous).await? {
+        base
+    } else {
         return Ok(None);
-    }
-    let base = store::checkout(task).await?.and_then(|copy| copy.base);
-    let target = host
+    };
+    let Some(target_branch) = host
         .project_by_id(group.project_id)
         .await?
-        .and_then(|project| project.default_branch);
-    let (Some(approved_base), Some(target_branch)) = (base, target) else {
+        .and_then(|project| project.default_branch)
+    else {
         return Ok(None);
     };
     Ok(Some(Plan {
         project: group.project_id,
         pull_request: step.pull_request,
         source: step.source,
+        hosted: group
+            .objectives
+            .iter()
+            .flatten()
+            .any(|item| item.requires_hosted_ci),
         update: BaseUpdate {
-            approved_base,
+            approved_base: original.base.clone(),
             approved: original.head.clone(),
+            published_base,
             onto: (step.source == Source::Delivery).then(|| step.previous.clone()),
             candidate: step.candidate,
             target_branch,
         },
         previous: step.previous,
         original,
-        proven: proven.is_some(),
     }))
 }
 
@@ -274,24 +372,19 @@ pub(crate) async fn prove(host: &dyn Host, task: i64, plan: &Plan) -> Option<Bas
 }
 
 impl Plan {
-    /// Whether these two heads were proven before.
-    pub(crate) fn proven(&self) -> bool {
-        self.proven
-    }
-
     /// Records the verdict once and answers whether the approval may move. Called with the task lock, in the transaction
-    /// that moves it. `verdict` is `None` only for a plan that was proven before.
-    async fn record(&self, task: i64, verdict: Option<&BaseUpdateVerdict>) -> HostResult<bool> {
+    /// that moves it.
+    async fn record(&self, task: i64, verdict: &BaseUpdateVerdict) -> HostResult<bool> {
         let (proof, refusal) = match verdict {
-            None => return Ok(self.proven),
-            Some(BaseUpdateVerdict::Proven(proof)) => (Some(proof), None),
-            Some(BaseUpdateVerdict::Unproven(reason)) => (None, Some(*reason)),
-            Some(_) => return Ok(false),
+            BaseUpdateVerdict::Proven(proof) => (Some(proof), None),
+            BaseUpdateVerdict::Unproven(reason) => (None, Some(*reason)),
+            _ => return Ok(false),
         };
         sql("INSERT INTO task_approval_carries
                 (task_id, pull_request, review_handoff_id, objectives_sha256, source, approved_head, previous_head,
-                 candidate_head, target_branch, kind, approved_base, candidate_base, target_head, refusal, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)")?
+                 candidate_head, target_branch, kind, approved_base, candidate_base, target_head, refusal, created_at,
+                 published_base, hosted_ci)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)")?
         .bind(task)
         .bind(i64::try_from(self.pull_request).map_err(store::invalid_record)?)
         .bind(self.original.handoff)
@@ -307,6 +400,8 @@ impl Plan {
         .bind(proof.map(|proof| proof.target.as_str()))
         .bind(refusal)
         .bind(tasks_store::ts(Utc::now()))
+        .bind(self.update.published_base.as_str())
+        .bind((self.hosted && proof.is_some()).then_some("pending"))
         .statement()
         .await
         .map_err(crate::database_error)?;
@@ -402,23 +497,19 @@ pub(super) async fn delivered(host: &dyn Host, task: i64, workflow: &Workflow) -
     let Some(planned) = delivery_plan(host, task, workflow).await? else {
         return Ok(false);
     };
-    let verdict = if planned.proven() {
-        None
-    } else {
-        let Some(verdict) = prove(host, task, &planned).await else {
-            return Ok(false);
-        };
-        Some(verdict)
+    let Some(verdict) = prove(host, task, &planned).await else {
+        return Ok(false);
     };
     tasks::transaction(async {
         let Some(mut current) = store::workflow(task).await? else {
             return Ok(false);
         };
         if delivery_plan(host, task, &current).await?.as_ref() != Some(&planned)
-            || !planned.record(task, verdict.as_ref()).await?
+            || !planned.record(task, &verdict).await?
         {
             return Ok(false);
         }
+        // The reviewer that would have waited for hosted results is not asked. `hosted_ci` keeps the requirement.
         if let Some(draft) = &mut current.review.draft {
             draft.reviewed = true;
             draft.needs_evidence = false;
@@ -485,7 +576,7 @@ pub(crate) async fn settle_pushed(
     host: &dyn Host,
     task: i64,
     planned: &Plan,
-    verdict: Option<&BaseUpdateVerdict>,
+    verdict: &BaseUpdateVerdict,
 ) -> HostResult<Option<orbit_extension::TaskPullRequest>> {
     let head = &planned.update.candidate;
     tasks::transaction(async {

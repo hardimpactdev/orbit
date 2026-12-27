@@ -603,6 +603,18 @@ async fn eligible_with(
             "The task has no approved review receipt for the pull request head.",
         ));
     }
+    let carried = crate::workflow::carry::binding(task, &head).await?;
+    // The proof compared the head with one branch. Against another one it can hold anything.
+    if carried
+        .as_ref()
+        .is_some_and(|carried| carried.target_branch != pull.base.name)
+    {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.review_required",
+            "The approval was carried for another base branch than the pull request targets now.",
+        ));
+    }
+    let hosted = carried.is_some_and(|carried| carried.hosted_pending);
     if let Some(hold) = state::read(repository.project, pull.number)
         .await?
         .hold(&head)
@@ -612,17 +624,20 @@ async fn eligible_with(
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
-    if ci_gate == CiGate::Required {
-        let green = match cached {
-            Some(ci) if ci.head == head && ci.base == pull.base.name => ci.green,
+    if ci_gate == CiGate::Required || hosted {
+        let read;
+        let ci = match cached {
+            Some(ci) if ci.head == head && ci.base == pull.base.name => ci,
             _ => {
-                Ci::read(repository, &pull.base.name, head.clone())
-                    .await?
-                    .green
+                read = Ci::read(repository, &pull.base.name, head.clone()).await?;
+                &read
             }
         };
-        if !green {
+        if !ci.green {
             return Err(ci_not_green());
+        }
+        if hosted {
+            verify_hosted(task, repository, pull, ci).await?;
         }
     }
     // A previous approval of a different revision must never admit a head
@@ -639,6 +654,31 @@ async fn eligible_with(
         ));
     }
     Ok(head)
+}
+
+/// Verifies the GitHub Actions jobs behind the green `ci` of a carried head, against their latest attempts, for an
+/// objective that needs hosted CI, and records it. No reviewer sees these results, so a commit status or another App's
+/// check never stands in for them, and neither does a head without any check.
+async fn verify_hosted(
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+    ci: &Ci,
+) -> HostResult<()> {
+    let id = pull
+        .base
+        .repo
+        .as_ref()
+        .map(|repo| repo.id)
+        .ok_or_else(outside_task)?;
+    let (host, _) = resolve_services().await?;
+    let evidence = host
+        .github_review_evidence(repository.project, id, ci.head.clone(), ci.action_checks()?)
+        .await?;
+    if evidence.trim().is_empty() {
+        return Err(ci_not_green());
+    }
+    crate::workflow::carry::hosted_verified(task, &ci.head).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

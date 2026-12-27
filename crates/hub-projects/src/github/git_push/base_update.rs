@@ -92,6 +92,7 @@ impl Repo<'_> {
             remote.url()?,
             &refspec,
             update.approved_base.as_str(),
+            update.published_base.as_str(),
             approved,
             update.candidate.as_str(),
         ]);
@@ -238,7 +239,8 @@ impl Repo<'_> {
 
     async fn prove(&self, update: &BaseUpdate) -> Step<BaseUpdateProof> {
         let target = self.object(TARGET, "commit").await?;
-        let recorded_base = self.commit(&update.approved_base).await?;
+        let assessed_base = self.commit(&update.approved_base).await?;
+        let published_base = self.commit(&update.published_base).await?;
         let approved = self.commit(&update.approved).await?;
         let candidate = self.commit(&update.candidate).await?;
 
@@ -252,16 +254,19 @@ impl Repo<'_> {
 
         let approved_base = self.merge_base(&approved, &target).await?;
         let candidate_base = self.merge_base(&candidate, &target).await?;
-        if approved_base == approved || candidate_base == candidate {
-            return Err(Stop::Unproven("the target already contains the head"));
-        }
-        if !self.is_ancestor(&recorded_base, &approved_base).await? {
+        // Once the target took in part of the approved commits, the merge base lies inside them and hides that part, also
+        // from the replay. Only the base the review itself compared with shows the whole approved patch.
+        if approved_base != assessed_base {
             return Err(Stop::Unproven(
-                "the approved head does not build on its recorded base",
+                "the approved head no longer has the base its review assessed",
             ));
         }
-        if approved_base == candidate_base
-            || !self.is_ancestor(&approved_base, &candidate_base).await?
+        if candidate_base == candidate {
+            return Err(Stop::Unproven("the target already contains the head"));
+        }
+        // Against the published head, not only the approved one: a rewind to an earlier update is a step back.
+        if published_base == candidate_base
+            || !self.is_ancestor(&published_base, &candidate_base).await?
         {
             return Err(Stop::Unproven("the base did not advance"));
         }
@@ -493,18 +498,19 @@ mod tests {
             self.git(&["clean", "-fdq"]);
         }
 
+        fn update(&self, candidate: &Commit) -> BaseUpdate {
+            BaseUpdate {
+                approved_base: self.base.clone(),
+                approved: self.approved.clone(),
+                published_base: self.base.clone(),
+                onto: None,
+                candidate: candidate.clone(),
+                target_branch: "main".into(),
+            }
+        }
+
         async fn prove(&self, candidate: &Commit) -> HostResult<BaseUpdateVerdict> {
-            prove(
-                &BaseUpdate {
-                    approved_base: self.base.clone(),
-                    approved: self.approved.clone(),
-                    onto: None,
-                    candidate: candidate.clone(),
-                    target_branch: "main".into(),
-                },
-                Remote::Local(&self.at),
-            )
-            .await
+            prove(&self.update(candidate), Remote::Local(&self.at)).await
         }
 
         async fn proven(&self, candidate: &Commit, kind: BaseUpdateKind) {
@@ -548,11 +554,8 @@ mod tests {
         // The same rebase from a worker, which may only add to the published head.
         for (onto, proven) in [(&f.approved, false), (&f.base, true)] {
             let update = BaseUpdate {
-                approved_base: f.base.clone(),
-                approved: f.approved.clone(),
                 onto: Some(onto.clone()),
-                candidate: f.head(),
-                target_branch: "main".into(),
+                ..f.update(&f.head())
             };
             let verdict = prove(&update, Remote::Local(&f.at)).await.unwrap();
             assert_eq!(
@@ -721,6 +724,79 @@ mod tests {
         assert!(matches!(criss, Err(Stop::Unproven(reason)) if reason.contains("ambiguous")));
     }
 
+    /// Main takes in the first approved commit as it is and reverts it, while the later ones edit other files. A rebase
+    /// then drops that commit, and the merge base of today would hide it from both sides alike.
+    #[tokio::test]
+    async fn clean_base_update_keeps_approved_commits_the_target_integrated_and_reverted() {
+        let f = Fixture::new();
+        f.git(&["checkout", "-qB", "task", f.base.as_str()]);
+        f.write("first", "approved\n");
+        let first = f.commit("first");
+        f.write("second", "approved\n");
+        let approved = f.commit("second");
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--no-ff", "--no-edit", first.as_str()]);
+        f.git(&["revert", "--no-edit", first.as_str()]);
+        f.git(&["checkout", "-q", "task"]);
+        for rebase in [true, false] {
+            f.git(&["checkout", "-qB", "task", approved.as_str()]);
+            let head = if rebase { f.rebase() } else { f.merge() };
+            assert!(!f.at.join("first").exists(), "the update lost the commit");
+            let update = BaseUpdate {
+                approved: approved.clone(),
+                ..f.update(&head)
+            };
+            let verdict = prove(&update, Remote::Local(&f.at)).await.unwrap();
+            assert!(
+                matches!(verdict, BaseUpdateVerdict::Unproven(reason) if reason.contains("review assessed")),
+                "{verdict:?}"
+            );
+        }
+    }
+
+    /// Both heads are clean updates of the approved one. Going from the later back to the earlier is not an update.
+    #[tokio::test]
+    async fn clean_base_update_only_moves_forward_from_the_published_head() {
+        let f = Fixture::new();
+        let older = f.git(&["rev-parse", "main"]);
+        for rebase in [true, false] {
+            f.reset();
+            let first = if rebase { f.rebase() } else { f.merge() };
+            f.advance(if rebase { "minus one" } else { "minus two" });
+            let first_base =
+                Commit::parse(&f.git(&["merge-base", first.as_str(), "main"])).unwrap();
+            let second = if rebase { f.rebase() } else { f.merge() };
+            let second_base = Commit::parse(&f.git(&["rev-parse", "main"])).unwrap();
+            // Another rebase or merge of the older main, never seen before.
+            f.reset();
+            if rebase {
+                f.git(&["rebase", "-q", "--force-rebase", &older]);
+            } else {
+                f.git(&["merge", "-q", "-m", "again", &older]);
+            }
+            let stale = f.head();
+            for (published_base, candidate, proven) in [
+                (&first_base, &second, true),
+                (&second_base, &first, false),
+                (&second_base, &second, false),
+                (&second_base, &stale, false),
+            ] {
+                let update = BaseUpdate {
+                    published_base: published_base.clone(),
+                    ..f.update(candidate)
+                };
+                let verdict = prove(&update, Remote::Local(&f.at)).await.unwrap();
+                match verdict {
+                    BaseUpdateVerdict::Proven(_) => assert!(proven),
+                    BaseUpdateVerdict::Unproven(reason) => {
+                        assert!(!proven && reason.contains("did not advance"), "{reason}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn clean_base_update_needs_every_object() {
         let f = Fixture::new();
@@ -743,13 +819,7 @@ mod tests {
             &source,
             shallow.to_str().unwrap(),
         ]);
-        let update = BaseUpdate {
-            approved_base: f.base.clone(),
-            approved: f.approved.clone(),
-            onto: None,
-            candidate,
-            target_branch: "main".into(),
-        };
+        let update = f.update(&candidate);
         assert!(prove(&update, Remote::Local(&shallow)).await.is_err());
         // One lost blob of the approved head, with every commit still there.
         let blob = f.git(&["rev-parse", &format!("{}:blob", f.approved.as_str())]);

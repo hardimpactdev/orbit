@@ -11,10 +11,12 @@ use crate::{Host, HostResult, OperationFacts, TaskPullRequest};
 /// A pull request head that moved since its approval, for the Hub to prove from Git objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseUpdate {
-    /// The commit the approved work started from.
+    /// The base the independent review compared the approved head with. A merge base that differs now proves nothing.
     pub approved_base: Commit,
     /// The head an independent reviewer approved.
     pub approved: Commit,
+    /// The base of the published head, which the update must move past: a move back to an older head is no update.
+    pub published_base: Commit,
     /// The published head the candidate must build on, for one Orbit pushed: it never rewrites a branch.
     pub onto: Option<Commit>,
     /// The head now on the pull request.

@@ -8,11 +8,15 @@ use laravel::db::Transaction;
 /// that GitHub already showed. `kind` is `merge` or `rebase` for a proven update; otherwise `refusal` says why nothing was
 /// proven, so the same two heads are never proven twice.
 ///
-/// `task_handoffs.objectives_sha256` keeps which objectives a review assessed. It stays null for a receipt from before
-/// this column, and such an approval is never carried.
+/// `published_base` is the base of `previous_head`, which the update had to move past. `hosted_ci` is `pending` while an
+/// objective that needs hosted CI has no verified results for the new head, then `verified`; null when none needs it.
+///
+/// `task_handoffs.objectives_sha256` and `assessed_base` keep which objectives a review assessed and the base it compared
+/// with. They stay null for a receipt from before these columns, and such an approval is never carried.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in [
         "ALTER TABLE task_handoffs ADD COLUMN objectives_sha256 TEXT",
+        "ALTER TABLE task_handoffs ADD COLUMN assessed_base TEXT",
         "CREATE TABLE task_approval_carries (
             id                INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id           INTEGER NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
@@ -22,6 +26,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             source            TEXT NOT NULL CHECK (source IN ('delivery', 'push')),
             approved_head     TEXT NOT NULL,
             previous_head     TEXT NOT NULL,
+            published_base    TEXT NOT NULL,
             candidate_head    TEXT NOT NULL,
             target_branch     TEXT NOT NULL,
             kind              TEXT CHECK (kind IN ('merge', 'rebase')),
@@ -29,6 +34,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             candidate_base    TEXT,
             target_head       TEXT,
             refusal           TEXT,
+            hosted_ci         TEXT CHECK (hosted_ci IN ('pending', 'verified')),
             created_at        TEXT NOT NULL,
             CHECK ((kind IS NULL) = (refusal IS NOT NULL)),
             CHECK (kind IS NULL OR (approved_base IS NOT NULL AND candidate_base IS NOT NULL AND target_head IS NOT NULL)),

@@ -124,6 +124,8 @@ struct GitHub {
     merges: Vec<(u64, String)>,
     /// Real commits of a [`base_updates::Remote`], each with its CI state: `success`, `pending` or `failure`.
     known: HashMap<&'static str, &'static str>,
+    /// The head Actions run 7 and its job ran on, when it is not [`MOVED`].
+    run_head: Option<&'static str>,
     merge_status: StatusCode,
     break_merge_response: bool,
     enqueue_error: Option<Value>,
@@ -199,13 +201,13 @@ fn merge_app_on(
                 Json(json!({"id": 1, "full_name": "acme/probe-project"}))
             }),
         )
-        .route("/repositories/1/actions/runs/7", get(||async {Json(json!({
-          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":MOVED,
+        .route("/repositories/1/actions/runs/7", get(|State(github): State<MockGitHub>|async move {Json(json!({
+          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":github.lock().unwrap().run_head.unwrap_or(MOVED),
           "event":"pull_request","status":"completed","conclusion":"success",
           "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
         }))}))
-        .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(||async {Json(json!({
-          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":MOVED,
+        .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(|State(github): State<MockGitHub>|async move {Json(json!({
+          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":github.lock().unwrap().run_head.unwrap_or(MOVED),
           "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}]
         }))}))
         .route("/repositories/1/actions/runs/8", get(||async {Json(json!({

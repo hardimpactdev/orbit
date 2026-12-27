@@ -632,6 +632,8 @@ async fn candidate(
             crate::workflow::dispatch_with_host(host, task).await?;
         }
     }
+    // A carried approval of an objective that needs hosted CI counts only with verified jobs of this very head.
+    let hosted = crate::workflow::carry::hosted_pending(task, head).await?;
     // GitHub may suppress all pull_request runs on a conflicted head.
     // Hand it to conflict_event for a second read under the task lock.
     if pull.mergeable == Some(false) {
@@ -667,7 +669,8 @@ async fn candidate(
         (None, early_red)
     } else {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        let no_checks = draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
+        let no_checks =
+            !hosted && draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
         if !ci.settled() && !no_checks {
             return Ok(None);
         }
@@ -689,6 +692,15 @@ async fn candidate(
     } else {
         None
     };
+    if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green)
+        && let Err(refusal) = super::verify_hosted(task, repository, pull, ci).await
+    {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(None);
+        }
+        return Err(refusal);
+    }
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
         .await?
@@ -696,6 +708,13 @@ async fn candidate(
     else {
         return Ok(None);
     };
+    // Carried since the check above, or still without results: the next refresh verifies them first.
+    if ci.as_ref().is_none_or(|ci| ci.failure().is_none())
+        && crate::workflow::carry::hosted_pending(task, head).await?
+        && !draft.return_findings()
+    {
+        return Ok(None);
+    }
     let group = crate::tasks::find(task).await?;
     if group.attention.is_some()
         || group.merged_at.is_some()
@@ -833,13 +852,8 @@ async fn carry_approval(
     ) {
         return Ok(());
     }
-    let verdict = if plan.proven() {
-        None
-    } else {
-        let Some(verdict) = carry::prove(&**host, task, &plan).await else {
-            return Ok(());
-        };
-        Some(verdict)
+    let Some(verdict) = carry::prove(&**host, task, &plan).await else {
+        return Ok(());
     };
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let live = repository.pull(pull.number).await?;
@@ -855,7 +869,7 @@ async fn carry_approval(
     {
         return Ok(());
     }
-    let moved = carry::settle_pushed(&**host, task, &plan, verdict.as_ref()).await?;
+    let moved = carry::settle_pushed(&**host, task, &plan, &verdict).await?;
     drop(lock);
     if let Some(pull_request) = moved {
         crate::publish::announce(
@@ -941,7 +955,14 @@ async fn reconcile_task(
             && !recorded.evicted_for_ci(&head)
     }) {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        if ci.settled() && ci.green {
+        // A carried head that needs hosted CI has shown none to a reviewer, so its rerun must be verified first.
+        let verified = ci.settled()
+            && ci.green
+            && (!crate::workflow::carry::hosted_pending(task, &head).await?
+                || super::verify_hosted(task, repository, &pull, &ci)
+                    .await
+                    .is_ok());
+        if verified {
             let lock = host.lock(TASKS, &task.to_string()).await?;
             let live = repository.pull(pull.number).await?;
             if live.state == "open"

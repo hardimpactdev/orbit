@@ -84,7 +84,9 @@ A clean update from the default branch keeps the approval. Orbit carries it to t
 
 Orbit fetches both commits from GitHub and proves the update itself. The pull request's patch must be the same against its own base, including whitespace, file modes and binary files. Replaying the merge or each rebased commit without a conflict must give exactly the files of the new commit. An edit, a resolved conflict, a changed commit message, changed objectives, a later review or an object Orbit cannot read means the approval stays where it was, and a delivery goes to a fresh reviewer.
 
-The new commit still needs its own green CI, and the pull request keeps its draft status and merge rules. On [task:show](/api/task/show), the `review` stage of that revision in `delivery_revisions` names the approval it carries.
+The update must move forward: the new commit builds on a later commit of the default branch than the published one. Going back to an earlier commit, even one that was approved, carries nothing. The approved commit must also still have the base its review compared it with. If the implementer merged the default branch before that review, or the default branch has since taken in some of the approved commits, the update needs a review.
+
+The new commit still needs its own green CI, and the pull request keeps its draft status and merge rules. When an objective sets `requires_hosted_ci`, Orbit checks the GitHub Actions jobs of the new commit itself, so a commit status or a missing check never counts. If the pull request targets another branch later, the carried approval does not admit it. On [task:show](/api/task/show), the `review` stage of that revision in `delivery_revisions` names the approval it carries.
 
 A commit someone pushed on GitHub does not reach the task Instance. A later repair in that Instance starts from its own last delivery, and Orbit refuses to publish one that does not contain the pull request's head.
 

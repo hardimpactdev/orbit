@@ -117,7 +117,7 @@ pub(super) async fn approved(s: &TestState, github: &MockGitHub, remote: &Remote
     publication(task, 61, remote.approved).await;
     // `task` recorded approvals of other heads. The latest review is the one of the published head.
     approve(task, remote.approved).await;
-    assessed(task).await;
+    assessed(task, remote.base).await;
     db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
         .unwrap()
         .bind(task)
@@ -134,8 +134,9 @@ pub(super) async fn approved(s: &TestState, github: &MockGitHub, remote: &Remote
     task
 }
 
-/// Records what the task's reviews assessed, as the Hub does with each receipt: its objectives without their progress.
-async fn assessed(task: i64) {
+/// Records what the task's reviews assessed, as the Hub does with each receipt: its objectives without their progress,
+/// and the base they compared with.
+pub(super) async fn assessed(task: i64, base: &str) {
     use sha2::{Digest as _, Sha256};
     let text = db::sql("SELECT objectives FROM tasks WHERE id = ?1")
         .unwrap()
@@ -152,11 +153,12 @@ async fn assessed(task: i64) {
     let digest = Sha256::digest(serde_json::to_string(&items).unwrap());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     db::sql(
-        "UPDATE task_handoffs SET objectives_sha256 = ?2 WHERE task_id = ?1 AND kind = 'review'",
+        "UPDATE task_handoffs SET objectives_sha256 = ?2, assessed_base = ?3 WHERE task_id = ?1 AND kind = 'review'",
     )
     .unwrap()
     .bind(task)
     .bind(hex)
+    .bind(base)
     .statement()
     .await
     .unwrap();
@@ -205,4 +207,65 @@ pub(super) async fn reviews(task: i64) -> i64 {
         .await
         .unwrap()
         .unwrap()
+}
+
+/// The task's objective needs hosted CI, and its reviews assessed it so.
+pub(super) async fn needs_hosted_ci(task: i64, remote: &Remote) {
+    db::sql("UPDATE tasks SET objectives = json_set(objectives, '$[0].requires_hosted_ci', json('true')) WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    assessed(task, remote.base).await;
+}
+
+/// Whether hosted results of the last carried head are `pending` or `verified`; `None` when no objective needs them.
+pub(super) async fn hosted(task: i64) -> Option<String> {
+    db::sql(
+        "SELECT hosted_ci FROM task_approval_carries WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar::<Option<String>>()
+    .await
+    .unwrap()
+    .flatten()
+}
+
+/// The implementer repaired red CI on the approved head with `head`, which passed its check and is published as a draft.
+/// Its reviewer has not been asked.
+pub(super) async fn delivered(github: &MockGitHub, remote: &Remote, task: i64, head: &'static str) {
+    github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+    publication(task, 61, head).await;
+    let source = format!("checks:{}", remote.approved);
+    let state = json!({
+        "feedback_base": remote.approved, "feedback_source": source,
+        "step": {"Agent": {"id": task, "candidate": head, "nudged": false, "turn": {"Pending":
+            {"request_id": uuid::Uuid::now_v7(), "prompt": "Review", "event_id": null}}}},
+        "review": {"draft":
+            {"head": head, "needs_evidence": false, "reviewed": false, "ci": null}}
+    });
+    for (statement, value) in [
+        (
+            "INSERT INTO task_feedback_fixups (task_id, source) VALUES (?1, ?2)",
+            source,
+        ),
+        (
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            "reviewing".to_owned(),
+        ),
+        (
+            "UPDATE task_workflows SET state = ?2 WHERE task_id = ?1",
+            state.to_string(),
+        ),
+    ] {
+        db::sql(statement)
+            .unwrap()
+            .bind(task)
+            .bind(value)
+            .statement()
+            .await
+            .unwrap();
+    }
 }
