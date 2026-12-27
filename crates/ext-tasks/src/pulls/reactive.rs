@@ -25,6 +25,7 @@ use crate::{
     github::{Review, workflow_run},
     model::HoldReason,
     problem::{self, Decision},
+    workflow::CiOutcome,
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
@@ -600,25 +601,17 @@ fn draft_red<'a>(
     }
 }
 
-/// The failures of `draft`'s unfinished CI that are already proven to be the task's. A repair of them need not wait for
-/// the checks that still run. Anything that takes the settled read to decide shows none: a hold for an outage, a rerun
-/// or the base branch, a failure that came back after its rerun, or a question a person was asked.
-async fn proven_early(
-    host: &dyn Host,
+/// Whether only settled CI may decide about `head` now: a person was asked, the task waits for an outage, the base branch
+/// or a rerun, or a failure came back after its rerun. Decides only while the task lock is held.
+async fn waits_for_settled_ci(
     reviews: &dyn TaskReviews,
-    red: RedCi<'_>,
-    draft: &crate::workflow::Draft,
-) -> HostResult<Early> {
-    // A head already known to be red only waits for its verdict.
-    let known = !draft.reviewed && draft.ci == Some(crate::workflow::CiOutcome::Red);
-    let pull = super::retry::Pull {
-        project: red.repository.project,
-        number: red.number,
-    };
-    if known
-        || crate::tasks::find(red.task).await?.attention.is_some()
+    task: i64,
+    pull: super::retry::Pull,
+    head: &Commit,
+) -> HostResult<bool> {
+    Ok(crate::tasks::find(task).await?.attention.is_some()
         || matches!(
-            reviews.admission_refusal(red.task).await?.as_deref(),
+            reviews.admission_refusal(task).await?.as_deref(),
             Some(
                 super::repairs::MAIN_RED
                     | super::red_ci::CI_INFRA_FAILURE
@@ -626,8 +619,25 @@ async fn proven_early(
                     | super::retry::CI_REPEATED
             )
         )
-        || super::retry::held(pull).await?.is_some()
-    {
+        || super::retry::read(pull, head)
+            .await?
+            .is_some_and(|retry| retry.open())
+        || super::retry::held(pull).await?.is_some())
+}
+
+/// The finished failures of `draft`'s CI, with a brief of those already proven to be the task's: a repair of them need not
+/// wait for the checks that still run. Read without the task lock, so the brief counts only once
+/// [`waits_for_settled_ci`] allows it under that lock. Asked here too, it saves the reads.
+async fn proven_early(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    red: RedCi<'_>,
+    pull: super::retry::Pull,
+    draft: &crate::workflow::Draft,
+) -> HostResult<Early> {
+    // A head already known to be red only waits for its verdict.
+    let known = !draft.reviewed && draft.ci == Some(CiOutcome::Red);
+    if known || waits_for_settled_ci(reviews, red.task, pull, red.head).await? {
         return Ok(Early::default());
     }
     Ok(super::red_ci::early(host, &red).await)
@@ -674,33 +684,39 @@ async fn candidate(
     if pull.mergeable == Some(false) {
         return Ok(Some(pull.clone()));
     }
-    let (ci, early_red) = if draft.return_findings() {
-        let early_red = if super::blocked(&crate::tasks::find(task).await?) {
-            Early::default()
-        } else {
-            match Ci::read(repository, &pull.base.name, head.clone()).await {
-                Ok(ci) => {
-                    super::red_ci::early(&**host, &draft_red(repository, task, pull, head, &ci))
-                        .await
-                }
-                Err(_) => Early::default(),
+    let rerun = super::retry::Pull {
+        project,
+        number: pull.number,
+    };
+    let live_ci = Ci::read(repository, &pull.base.name, head.clone()).await;
+    let (ci, early_red) = if draft.rejected() {
+        // Findings go back whatever CI says, also when it cannot be read. Only a failure that is still there goes along.
+        match live_ci {
+            Ok(ci)
+                if draft.ci == Some(CiOutcome::Red) && ci.settled() && ci.failure().is_some() =>
+            {
+                (Some(ci), Early::default())
             }
-        };
-        (None, early_red)
+            Ok(ci) if !ci.green => {
+                let red = draft_red(repository, task, pull, head, &ci);
+                let early = Box::pin(proven_early(&**host, reviews, red, rerun, draft)).await?;
+                (None, early)
+            }
+            _ => (None, Early::default()),
+        }
     } else {
-        let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+        let ci = live_ci?;
         let no_checks =
             !hosted && draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
         if ci.settled() || no_checks {
             (Some(ci), Early::default())
         } else {
             let red = draft_red(repository, task, pull, head, &ci);
-            let early_red = Box::pin(proven_early(&**host, reviews, red, draft)).await?;
-            // Findings never wait for the rest of CI, also when the failure recorded beside them is no longer proven.
-            if early_red.brief.is_none() && !draft.rejected() {
+            let early = Box::pin(proven_early(&**host, reviews, red, rerun, draft)).await?;
+            if early.brief.is_none() {
                 return Ok(None);
             }
-            (None, early_red)
+            (None, early)
         }
     };
     // Red CI must clear the infrastructure and shared-base holds before red_ci::checks verifies it.
@@ -727,7 +743,7 @@ async fn candidate(
     // `red_ci::checks`, which verifies them after its holds.
     if ci.as_ref().is_none_or(|ci| ci.failure().is_none())
         && crate::workflow::carry::hosted_pending(task, head).await?
-        && !draft.return_findings()
+        && !draft.rejected()
     {
         return Ok(None);
     }
@@ -753,15 +769,28 @@ async fn candidate(
     if live.mergeable == Some(false) {
         return Ok(Some(live));
     }
-    if draft.return_findings() || (ci.is_none() && draft.rejected() && early_red.brief.is_none()) {
-        if let Some(failed) = &early_red.first {
+    // The early read ran without the lock: a hold or green CI recorded since leaves its failures to the settled read.
+    let Early { first, brief } = early_red;
+    let proven = if brief.is_some()
+        && draft.ci != Some(CiOutcome::Green)
+        && !waits_for_settled_ci(reviews, task, rerun, head).await?
+    {
+        brief
+    } else {
+        None
+    };
+    // Red CI joins a change request only when it was recorded before the verdict and is still red. Everything else sends
+    // the findings back by themselves, which spends no CI repair.
+    let still_red = proven.is_some() || ci.as_ref().is_some_and(|ci| ci.failure().is_some());
+    if draft.rejected() && !(draft.ci == Some(CiOutcome::Red) && still_red) {
+        if let Some(failed) = &first {
             state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(failed))
                 .await?;
         }
         if crate::tasks::transaction(crate::workflow::return_findings(
             task,
             head,
-            early_red.brief.as_deref(),
+            proven.as_deref(),
         ))
         .await?
         {
@@ -770,15 +799,15 @@ async fn candidate(
         return Ok(None);
     }
     let Some(ci) = ci else {
-        let Some(brief) = &early_red.brief else {
+        let Some(brief) = &proven else {
             return Ok(None);
         };
-        if let Some(failed) = &early_red.first {
+        if let Some(failed) = &first {
             state::record_failure(project, pull.number, head, failed).await?;
             state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(failed))
                 .await?;
         }
-        crate::workflow::observe_ci(task, head, crate::workflow::CiOutcome::Red, None).await?;
+        crate::workflow::observe_ci(task, head, CiOutcome::Red, None).await?;
         // A reviewer still at work keeps its turn: the refresh after its verdict joins both. The round is recorded for
         // this head, so the rest of its checks start no second one.
         if crate::tasks::transaction(crate::workflow::join(task, head, Some(brief))).await? {
@@ -797,13 +826,7 @@ async fn candidate(
         super::red_ci::checks(draft_red(repository, task, pull, head, &ci)).await?;
         return Ok(None);
     }
-    crate::workflow::observe_ci(
-        task,
-        head,
-        crate::workflow::CiOutcome::Green,
-        evidence.as_deref(),
-    )
-    .await?;
+    crate::workflow::observe_ci(task, head, CiOutcome::Green, evidence.as_deref()).await?;
     if ci.green {
         state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
         problem::settle(task, Decision::BaseRepair, None).await?;
