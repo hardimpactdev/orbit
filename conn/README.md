@@ -14,7 +14,7 @@ The two clients share the [Rust crates](crates/). The server owns the [wire prot
 
 Start each command below in `conn/` inside the feature checkout. For Apple builds use the [Conn build environment](AGENTS.md#build-and-verification). For both products, see the [repository documentation index](../README.md#documentation).
 
-The Conn `t3.json` supplies the project actions that installed Conn clients can import. Those actions run the shared-core tests and server checks.
+The Conn project file supplies the project actions that installed Conn clients can import. Those actions run the shared-core tests and server checks.
 
 - Run `cargo test --locked --workspace` in `conn/` for the shared core.
 - Run `(cd apps/server && tools/check.sh)` for the server and `(cd apps/gpui && scripts/check.sh)` in the Apple guest for the desktop. The iPhone guide covers bindings, the simulator, and the Xcode tests.

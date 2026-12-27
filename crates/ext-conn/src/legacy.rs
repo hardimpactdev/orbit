@@ -2,9 +2,6 @@
 //!
 //! Conn no longer ships built-in panels, and the `panels` section refuses a row whose `driver` is `builtin`. A profile
 //! stored before keeps such rows until the `conn_drop_builtin_panels` migration runs [`drop_stored_builtin_panels`].
-//!
-//! Conn's stock theme is `conn`. A profile stored before names it `t3-code` until the `conn_rename_stock_theme`
-//! migration runs [`rename_stored_stock_theme`].
 
 use chrono::{SecondsFormat, Utc};
 use laravel::db::{Row, Transaction};
@@ -23,11 +20,6 @@ fn object(row: &Row, i: usize) -> laravel::Result<Option<Map<String, Value>>> {
 /// Removes the `builtin` panel rows from every stored profile in the caller's transaction ([`rewrite`]).
 pub(crate) async fn drop_stored_builtin_panels(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     rewrite(tx, sections::drop_builtin_panels).await
-}
-
-/// Gives the stock theme its current ID in every stored profile in the caller's transaction ([`rewrite`]).
-pub(crate) async fn rename_stored_stock_theme(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    rewrite(tx, sections::rename_stock_theme).await
 }
 
 /// Changes a stored profile's `settings` and `section_meta` at a time, and answers whether it did.

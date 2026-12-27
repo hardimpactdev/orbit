@@ -82,8 +82,8 @@ mod tests {
     }
 
     #[test]
-    fn chip_never_uses_the_old_upstream_scheme() {
-        assert!(!chip("e", "t", "T").contains("t3-thread"));
+    fn a_chip_uses_conns_scheme() {
+        assert_eq!(chip("e", "t", "T"), "[T](conn://thread/e/t)");
     }
 
     #[test]

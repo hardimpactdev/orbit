@@ -103,8 +103,8 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
             "CONN_ACP_MCP_ENDPOINT",
             format!("http://127.0.0.1:{port}/mcp"),
         )
-        // An entry agy persisted before the rename can carry another thread's credential.
-        .env("T3_ACP_MCP_AUTHORIZATION", "Bearer foreign")
+        // Only the bridge's own variable is a credential.
+        .env("OTHER_ACP_MCP_AUTHORIZATION", "Bearer foreign")
         .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -345,10 +345,10 @@ fn one_shot_refuses_missing_or_malformed_credentials_before_connecting() {
     refuse(&mut command);
     command.env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}\n"));
     refuse(&mut command);
-    // Upstream's name is not read, alone or beside a malformed credential.
+    // Another prefix's name is not read, alone or beside a malformed credential.
     command
         .env_remove("CONN_ACP_MCP_AUTHORIZATION")
-        .env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {foreign}"));
+        .env("OTHER_ACP_MCP_AUTHORIZATION", format!("Bearer {foreign}"));
     refuse(&mut command);
     for suffix in ["\r\nInjected: value", "\r", "\n", "\u{7f}", "\u{1}"] {
         command.env(

@@ -146,6 +146,7 @@ ALLOWED = (
           ("com.nckrtl.conn.ios", "com.nckrtl.conn.ios.uitests")),
 
     # Records that must not change.
+    Allow("the upstream project's copyright notice, which its license requires", paths=("conn/LICENSE",)),
     Allow("this check, its tests and its list spell the names out",
           paths=("contracts/check_naming_audit.py", "contracts/test_check_naming_audit.py", EXCEPTIONS)),
     Allow("migrations", paths=MIGRATIONS),

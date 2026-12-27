@@ -272,7 +272,7 @@ mod tests {
                     json!({"data": [
                         {"environment_id": "env 1", "thread_id": "t1", "project": {"id": 7, "slug": "acme"}, "updated_at": "x"},
                         {"environment_id": "env 1", "thread_id": "t2", "project": {"id": "odd"}},
-                        {"environment_id": "other", "thread_id": "t3", "project": {"id": 8, "slug": "b"}},
+                        {"environment_id": "other", "thread_id": "third", "project": {"id": 8, "slug": "b"}},
                     ]}),
                 ))
             },

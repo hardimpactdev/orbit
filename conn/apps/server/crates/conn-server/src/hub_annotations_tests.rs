@@ -233,8 +233,8 @@ fn instance_file(dir: &Path) -> PathBuf {
         &file,
         format!(
             "# Managed by Orbit.\nORBIT_PROJECT_ID={ORBIT_PROJECT}\nORBIT_INSTANCE_ID=41\n\
-             ORBIT_PROJECT=hauzer\nORBIT_INSTANCE=t3-1\nORBIT_NODE=beast\n\
-             ORBIT_URL=https://t3-1.Hauzer.test\n"
+             ORBIT_PROJECT=hauzer\nORBIT_INSTANCE=conn-1\nORBIT_NODE=beast\n\
+             ORBIT_URL=https://conn-1.Hauzer.test\n"
         ),
     )
     .unwrap();
@@ -764,7 +764,7 @@ fn target_of(capture: Value, orbit: &OrbitFacts) -> Result<Value, AnnotationErro
 
 #[test]
 fn annotation_target_follows_panel_then_app_then_https_origin() {
-    let orbit = facts(Some("https://t3-1.hauzer.test"));
+    let orbit = facts(Some("https://conn-1.hauzer.test"));
     let expected = json!({"project_id": ORBIT_PROJECT});
     // A panel id in `metadata` wins over an app and an address.
     let panel = target_of(
@@ -800,7 +800,7 @@ fn annotation_target_follows_panel_then_app_then_https_origin() {
     );
     // No capture address (the Device panel): the Instance's own address.
     let device = target_of(json!({"id": "a", "comment": "c"}), &orbit).unwrap();
-    assert_eq!(device["origin"], "https://t3-1.hauzer.test");
+    assert_eq!(device["origin"], "https://conn-1.hauzer.test");
 }
 
 #[test]
@@ -809,7 +809,7 @@ fn annotation_target_that_cannot_be_mapped_fails_loudly() {
         (json!({"id": "a", "comment": "c"}), facts(None)),
         (
             json!({"id": "a", "comment": "c", "url": "http://localhost:3000/x"}),
-            facts(Some("https://t3-1.hauzer.test")),
+            facts(Some("https://conn-1.hauzer.test")),
         ),
         (
             json!({"id": "a", "comment": "c", "url": "https://127.0.0.1/x"}),

@@ -284,7 +284,7 @@ fn an_engine_that_no_longer_owns_the_store_writes_nothing() {
     // A newer engine opens the same database: the older one is fenced.
     let mut newer = Store::open(&t.0.join("engine.sqlite")).unwrap();
     let released = newer.take_ownership(None).unwrap();
-    enqueue(&mut newer, &[start("t3", "r3")]);
+    enqueue(&mut newer, &[start("third", "r3")]);
     assert!(t.1.claim_effects(64).unwrap().is_empty());
     assert!(
         !t.1.settle_effect(running[0].0, Settled::Succeeded, None)
@@ -622,7 +622,7 @@ fn a_migration_reconciles_rows_the_previous_build_left() {
     let mut tx = t.1.tx().unwrap();
     tx.enqueue(None, &[rollback_row("t2", "rb-sent")]).unwrap();
     tx.commit(None).unwrap();
-    enqueue(&mut t.1, &[rollback_row("t3", "rb-gone")]);
+    enqueue(&mut t.1, &[rollback_row("third", "rb-gone")]);
     set_status(&t.1, "rb-done", "running");
     set_status(&t.1, "rb-gone", "running");
     legacy_journal(
@@ -720,7 +720,7 @@ fn an_interrupted_migration_leaves_nothing() {
 #[test]
 fn process_loss_cancels_process_bound_rows_and_requeues_the_rest() {
     let mut t = TempStore::new("reconcile");
-    enqueue(&mut t.1, &[start("t1", "r1"), close("t2"), close("t3")]);
+    enqueue(&mut t.1, &[start("t1", "r1"), close("t2"), close("third")]);
     t.1.raw()
         .execute(
             "UPDATE effect_outbox SET status = 'running' WHERE id IN (1, 2)",

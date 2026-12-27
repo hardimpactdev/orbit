@@ -518,9 +518,9 @@ fn shared_logs_are_bounded_by_age_and_count_and_keep_the_live_ones() {
     let live = antigravity::profile_mcp_log_file(&f.profile());
     f.write(&live, "live", 40);
     let running = antigravity::LiveLog::new(&live);
-    f.write(&dir.join("acp-server-t3-old.log"), "old", 15);
+    f.write(&dir.join("acp-server-conn-old.log"), "old", 15);
     for n in 0..MAX_LOGS + 3 {
-        let log = dir.join(format!("acp-server-t3-{n}.log"));
+        let log = dir.join(format!("acp-server-conn-{n}.log"));
         f.write(&log, "log", 0);
         let at = f.now - Duration::from_secs(60 * n as u64);
         fs::File::options()
@@ -536,12 +536,12 @@ fn shared_logs_are_bounded_by_age_and_count_and_keep_the_live_ones() {
 
     assert_eq!(f.sweep(&[]).logs_removed, 4);
     assert!(live.exists());
-    assert!(!dir.join("acp-server-t3-old.log").exists());
+    assert!(!dir.join("acp-server-conn-old.log").exists());
     assert!(
-        dir.join(format!("acp-server-t3-{}.log", MAX_LOGS - 1))
+        dir.join(format!("acp-server-conn-{}.log", MAX_LOGS - 1))
             .exists()
     );
-    assert!(!dir.join(format!("acp-server-t3-{MAX_LOGS}.log")).exists());
+    assert!(!dir.join(format!("acp-server-conn-{MAX_LOGS}.log")).exists());
     assert!(outside.exists() && dir.join("current").symlink_metadata().is_ok());
     drop(running);
     assert_eq!(f.sweep(&[]).logs_removed, 1, "its process ended");

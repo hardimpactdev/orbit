@@ -480,7 +480,7 @@ fn work_checkouts_name_rowless_bound_folders() {
              "folderPath": "/srv/workspace"},
             {"id": "t2", "projectId": null, "worktreePath": null,
              "folderPath": "/srv/workspace"},
-            {"id": "t3", "projectId": null, "worktreePath": null, "folderPath": "/srv/other"},
+            {"id": "third", "projectId": null, "worktreePath": null, "folderPath": "/srv/other"},
             // The same thread twice (a live and an archived read) is listed once.
             {"id": "t1", "projectId": null, "worktreePath": null,
              "folderPath": "/srv/workspace"},
@@ -489,7 +489,7 @@ fn work_checkouts_name_rowless_bound_folders() {
     assert_eq!(
         listed(&shell),
         [
-            ("/srv/other".into(), Value::Null, ids(&["t3"])),
+            ("/srv/other".into(), Value::Null, ids(&["third"])),
             ("/srv/workspace".into(), Value::Null, ids(&["t1", "t2"])),
         ]
     );
@@ -584,14 +584,14 @@ fn work_checkouts_merge_a_legacy_root_spelling_with_its_bound_folder() {
             {"id": "t1", "projectId": null, "worktreePath": null,
              "folderPath": "/srv/workspace"},
             {"id": "t2", "projectId": "p1", "worktreePath": "//srv/wt/./"},
-            {"id": "t3", "projectId": "p1", "worktreePath": "/srv/wt"},
+            {"id": "third", "projectId": "p1", "worktreePath": "/srv/wt"},
         ],
     });
     assert_eq!(
         listed(&shell),
         [
             ("/srv/workspace".into(), json!("p1"), ids(&["t1"])),
-            ("/srv/wt".into(), json!("p1"), ids(&["t2", "t3"])),
+            ("/srv/wt".into(), json!("p1"), ids(&["t2", "third"])),
             ("legacy/root".into(), json!("p2"), vec![]),
         ]
     );
@@ -644,7 +644,7 @@ async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
             "workspaceStrategy": {"type": "existing_folder", "folderPath": folder.to_string_lossy()},
         })
     };
-    for (id, folder) in [("t1", &workspace), ("t2", &workspace), ("t3", &other)] {
+    for (id, folder) in [("t1", &workspace), ("t2", &workspace), ("third", &other)] {
         if let Err(error) = server.engine.launch_thread(launch(id, folder)).await {
             panic!("the rowless launch of {id} was refused: {error:?}");
         }
@@ -672,11 +672,11 @@ async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
     assert_eq!(listed["threadIds"], json!(["t1", "t2"]));
     assert_eq!(listed["work"]["state"], "clean");
     let listed = row(&body, &other).unwrap_or_else(|| panic!("other listed: {body}"));
-    assert_eq!(listed["threadIds"], json!(["t3"]));
+    assert_eq!(listed["threadIds"], json!(["third"]));
 
     // Work in an archived thread's folder still shows.
     for command in [
-        json!({"type": "thread.archive", "commandId": "t3:archive", "threadId": "t3"}),
+        json!({"type": "thread.archive", "commandId": "third:archive", "threadId": "third"}),
         json!({"type": "thread.delete", "commandId": "t2:delete", "threadId": "t2"}),
     ] {
         server
@@ -690,7 +690,7 @@ async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
     let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
     assert_eq!(body["state"], "dirty", "{body}");
     let listed = row(&body, &other).unwrap_or_else(|| panic!("archived listed: {body}"));
-    assert_eq!(listed["threadIds"], json!(["t3"]));
+    assert_eq!(listed["threadIds"], json!(["third"]));
     assert_eq!(listed["work"]["uncommitted"]["paths"], json!(["new.txt"]));
     let listed = row(&body, &workspace).unwrap_or_else(|| panic!("workspace listed: {body}"));
     assert_eq!(listed["threadIds"], json!(["t1"]), "the deleted t2 is gone");

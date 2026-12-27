@@ -318,7 +318,7 @@ candidate counts. Identical tokens in separate modules can call different code.
 
 The largest verified method pair is the 49-line CLI argument tokenizer in
 conn-provider-claude/src/launch_args.rs and conn-provider-codex/src/launch.rs.
-Both upstream adapters use the same tokenizeCliArgs from @t3tools/shared. Both Rust
+Both upstream adapters use the same tokenizeCliArgs from upstream's shared package. Both Rust
 crates already use conn-provider-support. Moving the tokenizer there would
 remove one complete copy while preserving quoting, escaping and empty arguments.
 The two Rust tokenizers returned identical tokens for 7,405 generated inputs.

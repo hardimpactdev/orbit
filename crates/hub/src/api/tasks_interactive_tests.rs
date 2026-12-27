@@ -803,7 +803,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             .to_owned();
         finish(
             instance_id as u64,
-            "ev-t3-done",
+            "ev-third-done",
             "thread-1",
             run_3,
             delivery_receipt(COMMIT_2),
@@ -1575,7 +1575,7 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         };
         observe(
             instance_id as u64,
-            "ev-t3-early-failed",
+            "ev-third-early-failed",
             "thread-1",
             Event::TurnFailed {
                 run_id: run_3.clone(),

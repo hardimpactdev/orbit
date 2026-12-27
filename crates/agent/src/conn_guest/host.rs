@@ -29,13 +29,8 @@ pub type ConnServerCli<'a> =
 
 /// The systemd unit a Linux host Conn Server runs as.
 pub const SYSTEMD_UNIT: &str = "conn-server.service";
-/// The launchd job labels a macOS host Conn Server runs as: Conn Server, Conn Server under its earlier label, then an upstream
-/// server, whose CLI takes the same `auth session` commands.
-pub const LAUNCHD_LABELS: [&str; 3] = [
-    "dev.hardimpact.conn.server",
-    "com.nckrtl.conn-server",
-    "com.t3tools.t3code.service",
-];
+/// The launchd job labels a macOS host Conn Server runs as: its own, then its earlier one.
+pub const LAUNCHD_LABELS: [&str; 2] = ["dev.hardimpact.conn.server", "com.nckrtl.conn-server"];
 /// The file in a Conn Server's state folder that names its environment.
 pub const ENVIRONMENT_ID_FILE: &str = "environment-id";
 /// The prefix of the subject the Hub issues a held session under; 32 lowercase hex digits follow.
@@ -226,23 +221,15 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostConnServer, 
             .map(|(_, v)| v.clone())
             .filter(|v| !v.is_empty())
     };
-    let state_dirs = state_dirs(args, &env, &account.home)
+    let state_dir = state_dir(args, &env, &account.home)
         .ok_or_else(|| format!("{source} names no absolute state folder"))?;
-    let mut served = None;
-    for dir in &state_dirs {
-        // A folder that cannot be read stops the search: the server may well run on it.
-        if let Some(id) = host.environment_id(dir)?.filter(|id| environment_id(id)) {
-            served = Some((dir.clone(), id));
-            break;
-        }
-    }
-    let (state_dir, environment_id) = served.ok_or_else(|| {
-        let files: Vec<String> = state_dirs
-            .iter()
-            .map(|dir| dir.join(ENVIRONMENT_ID_FILE).display().to_string())
-            .collect();
-        format!("{source}: {} names no environment", files.join(" or "))
-    })?;
+    let environment_id = host
+        .environment_id(&state_dir)?
+        .filter(|id| environment_id(id))
+        .ok_or_else(|| {
+            let file = state_dir.join(ENVIRONMENT_ID_FILE);
+            format!("{source}: {} names no environment", file.display())
+        })?;
     let port =
         listen_port(args, &env).ok_or_else(|| format!("{source} names no valid listening port"))?;
     Ok(HostConnServer {
@@ -319,15 +306,12 @@ fn flag_value(args: &[String], names: &[&str]) -> Option<String> {
     value.filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
 }
 
-/// The port as `conn-server`'s CLI reads it: `--listen host:port`, else `--port`, else `$CONN_PORT`, else the older
-/// `$T3CODE_PORT`, else the default. `None` for a value that is not a port.
+/// The port as `conn-server`'s CLI reads it: `--listen host:port`, else `--port`, else `$CONN_PORT`, else the
+/// default. `None` for a value that is not a port.
 fn listen_port(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<u16> {
     let raw = match flag_value(args, &["--listen"]) {
         Some(listen) => listen.rsplit_once(':')?.1.to_owned(),
-        None => match flag_value(args, &["--port"])
-            .or_else(|| env("CONN_PORT"))
-            .or_else(|| env("T3CODE_PORT"))
-        {
+        None => match flag_value(args, &["--port"]).or_else(|| env("CONN_PORT")) {
             Some(port) => port,
             None => return Some(super::PORT),
         },
@@ -336,13 +320,11 @@ fn listen_port(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<
 }
 
 /// The listen host with the same precedence as [`listen_port`]: `--listen host:port`, else `--host`, else
-/// `$CONN_HOST`, else the older `$T3CODE_HOST`.
+/// `$CONN_HOST`.
 fn listen_host(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     match flag_value(args, &["--listen"]) {
         Some(listen) => listen.rsplit_once(':').map(|(host, _)| host.to_owned()),
-        None => flag_value(args, &["--host"])
-            .or_else(|| env("CONN_HOST"))
-            .or_else(|| env("T3CODE_HOST")),
+        None => flag_value(args, &["--host"]).or_else(|| env("CONN_HOST")),
     }
 }
 
@@ -377,15 +359,14 @@ fn assignment(word: &str) -> Option<(String, String)> {
     valid.then(|| (name.to_owned(), value.to_owned()))
 }
 
-/// The state folders the service may run on, in the order they are tried: `--state-dir`, else `<--base-dir>/userdata`
-/// (also `--home-dir`), else `$CONN_HOME/userdata`, else the older `$T3CODE_HOME/userdata`. A service that names none
-/// runs on `$HOME/.conn/userdata`, or on `$HOME/.t3/userdata` while its Conn Server still has the upstream defaults. `~`
-/// expands to the home; a relative folder is refused, as the service's working folder is not known.
-fn state_dirs(
+/// The state folder the service runs on: `--state-dir`, else `<--base-dir>/userdata` (also `--home-dir`), else
+/// `$CONN_HOME/userdata`, else `$HOME/.conn/userdata`. `~` expands to the home; a relative folder is refused, as the
+/// service's working folder is not known.
+fn state_dir(
     args: &[String],
     env: &dyn Fn(&str) -> Option<String>,
     account_home: &Path,
-) -> Option<Vec<PathBuf>> {
+) -> Option<PathBuf> {
     let flag = |names: &[&str]| flag_value(args, names);
     let home = env("HOME").map_or_else(|| account_home.to_owned(), PathBuf::from);
     let expand = |raw: String| match raw.strip_prefix('~') {
@@ -393,21 +374,15 @@ fn state_dirs(
         Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
         _ => PathBuf::from(raw),
     };
-    let named = flag(&["--base-dir", "--home-dir"])
-        .or_else(|| env("CONN_HOME"))
-        .or_else(|| env("T3CODE_HOME"));
-    let raw = if let Some(dir) = flag(&["--state-dir"]) {
-        vec![expand(dir)]
-    } else if let Some(base) = named {
-        vec![expand(base).join("userdata")]
+    let named = flag(&["--base-dir", "--home-dir"]).or_else(|| env("CONN_HOME"));
+    let dir = if let Some(dir) = flag(&["--state-dir"]) {
+        expand(dir)
     } else {
-        [".conn", ".t3"]
-            .map(|base| home.join(base).join("userdata"))
-            .into()
+        named
+            .map_or_else(|| home.join(".conn"), expand)
+            .join("userdata")
     };
-    raw.iter()
-        .map(|dir| dir.is_absolute().then(|| normalize(dir)))
-        .collect()
+    dir.is_absolute().then(|| normalize(&dir))
 }
 
 /// `.` and `..` resolved by name, as the server resolves its folder; symlinks are not followed.

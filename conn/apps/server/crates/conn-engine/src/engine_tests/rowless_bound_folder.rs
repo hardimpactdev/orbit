@@ -482,10 +482,10 @@ async fn rowless_bound_folder_does_not_block_an_unrelated_isolated_rollback() {
     git_at(Path::new(&repo.root()), &["status", "--porcelain"]);
     accepted(
         &engine,
-        rowless_launch("t3", "hi", inside.to_str().unwrap()),
+        rowless_launch("third", "hi", inside.to_str().unwrap()),
     )
     .await;
-    run_to_end(&engine, "t3", "run:t3:1").await;
+    run_to_end(&engine, "third", "run:third:1").await;
     let refused = engine
         .dispatch(from_json(rollback_of("t1", "rb-2", &target)).unwrap())
         .await;
@@ -499,7 +499,7 @@ async fn rowless_bound_folder_does_not_block_an_unrelated_isolated_rollback() {
     // alone never blocked anything.
     dispatch(
         &engine,
-        json!({"type": "thread.delete", "commandId": "del-t3", "threadId": "t3"}),
+        json!({"type": "thread.delete", "commandId": "del-third", "threadId": "third"}),
     )
     .await;
     let refused = engine

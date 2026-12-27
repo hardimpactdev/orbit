@@ -57,17 +57,19 @@ def prepare(source, archive, output):
             mode, path = blobs[oid]
             if mode not in (b"100644", b"100755"):
                 raise ValueError(f"missing non-regular file {path}")
-            missing[f"t3code-{TARGET}/{path}"] = oid
+            missing[path] = oid
     print(f"{len(missing)} missing Git blobs")
     # Read only requested regular files. Never unpack paths or follow archive links.
     with tarfile.open(archive, "r|gz") as tar:
         for member in tar:
-            if member.name not in missing:
+            # The archive holds one folder, named after the repository and the commit.
+            root, _, path = member.name.partition("/")
+            if not root.endswith(f"-{TARGET}") or path not in missing:
                 continue
             if not member.isfile():
                 raise ValueError(f"not a regular file: {member.name}")
             data = tar.extractfile(member).read()
-            oid = missing.pop(member.name)
+            oid = missing.pop(path)
             if git(output, "hash-object", "--stdin", data=data).strip() != oid:
                 raise ValueError(f"Git blob ID mismatch: {member.name}")
             git(output, "hash-object", "-w", "--stdin", data=data)

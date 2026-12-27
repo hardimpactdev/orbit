@@ -174,8 +174,8 @@ impl Manager for Fixture {
         };
         current.listener = Listener::parse(
             &unit.program.iter().map(String::as_str).collect::<Vec<_>>(),
-            env("T3CODE_HOST"),
-            env("T3CODE_PORT"),
+            env("CONN_HOST"),
+            env("CONN_PORT"),
         )
         .map_err(|_| Unready::unavailable("listener"))?;
         Ok(Some(current))

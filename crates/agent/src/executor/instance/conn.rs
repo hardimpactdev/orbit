@@ -62,19 +62,6 @@ pub(crate) const SOCKET_UNIT: &str = "conn-server.socket";
 pub(super) const SOCKET_UNIT_PATH: &str = "/etc/systemd/system/conn-server.socket";
 pub(super) const SOCKET_WANTS_PATH: &str =
     "/etc/systemd/system/sockets.target.wants/conn-server.socket";
-/// What an upstream server from before Conn Server left in a container. Nothing Orbit runs uses it.
-const UPSTREAM_UNIT: &str = "t3.service";
-pub(super) const UPSTREAM_UNIT_PATH: &str = "/etc/systemd/system/t3.service";
-pub(super) const UPSTREAM_WANTS_PATH: &str =
-    "/etc/systemd/system/multi-user.target.wants/t3.service";
-pub(super) const UPSTREAM_STATE: &str = "/home/agent/.t3";
-pub(super) const UPSTREAM_CONFIG: &str = "/home/agent/.config/t3";
-const UPSTREAM_LEFTOVERS: [&str; 4] = [
-    UPSTREAM_UNIT_PATH,
-    UPSTREAM_WANTS_PATH,
-    UPSTREAM_STATE,
-    UPSTREAM_CONFIG,
-];
 const SOCKETS_WANTS_DIR: &str = "/etc/systemd/system/sockets.target.wants";
 /// Marker printed in `conn-server serve --help` by Conn Server binaries that support systemd
 /// `LISTEN_FDS` socket activation.
@@ -1336,93 +1323,6 @@ fn cleanup_legacy_guest_install(client: &Local, project: &str, name: &str, runti
     }
 }
 
-/// Prints `stale` when any of its arguments exists, a dangling link included.
-const FIND_LEFTOVERS_SCRIPT: &str = r#"
-set -eu
-for path do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        echo stale
-        exit 0
-    fi
-done
-"#;
-
-/// Stops, disables and removes the upstream unit and deletes the upstream leftovers, only while the active `$unit` serves the
-/// Instance's own state folder `$state`. Prints `removed` when it did. An upstream server that does not stop keeps its files.
-const REMOVE_UPSTREAM_SCRIPT: &str = r#"
-set -eu
-unit=$1 state=$2 t3=$3 proc=$4
-shift 4
-props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
-active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
-pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
-[ "$active" = active ] && [ "$pid" -gt 0 ] || exit 0
-tr '\0' '\n' <"$proc/$pid/cmdline" | grep -Fxq -- "$state" || exit 0
-systemctl stop -- "$t3" 2>/dev/null || true
-case "$(systemctl show --property=ActiveState --value -- "$t3")" in
-    inactive|failed) ;;
-    *) echo "$t3 did not stop" >&2; exit 1 ;;
-esac
-systemctl disable --no-reload --quiet -- "$t3" 2>/dev/null || true
-rm -rf -- "$@"
-systemctl daemon-reload
-echo removed
-"#;
-
-/// Removes what an upstream server left in a running container whose Conn Server is up to date, once no turn runs. Best
-/// effort: a busy or unprobed container keeps the leftovers until a later converge.
-fn cleanup_upstream(s: &roles::Settings, project: &str, name: &str, id: u64, running_exe: &str) {
-    let removed = cleanup_upstream_with(
-        id,
-        "/proc",
-        &UPSTREAM_LEFTOVERS,
-        |secs, argv| exec(project, name, secs, argv),
-        || probe_active_turns(s, project, name, id, Some(running_exe)),
-    );
-    match removed {
-        Ok(true) => tracing::info!(
-            instance = id,
-            "removed the upstream unit and state of an idle container"
-        ),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(instance = id, %error, "could not remove a container's upstream leftovers; continuing");
-        }
-    }
-}
-
-/// [`cleanup_upstream`] over `leftovers`, with the container's commands and active-turn probe. The probe runs only when
-/// there is something to remove. Answers whether it removed anything.
-fn cleanup_upstream_with(
-    id: u64,
-    proc: &str,
-    leftovers: &[&str],
-    run: impl Fn(u64, &[&str]) -> Result<String, String>,
-    probe: impl FnOnce() -> Result<TurnActivity, String>,
-) -> Result<bool, String> {
-    let mut find = vec!["sh", "-c", FIND_LEFTOVERS_SCRIPT, "sh"];
-    find.extend(leftovers);
-    if run(15, &find)?.trim() != "stale" {
-        return Ok(false);
-    }
-    if probe()? != TurnActivity::Idle {
-        return Ok(false);
-    }
-    let state = state_dir(id);
-    let mut remove = vec![
-        "sh",
-        "-c",
-        REMOVE_UPSTREAM_SCRIPT,
-        "sh",
-        UNIT,
-        &state,
-        UPSTREAM_UNIT,
-        proc,
-    ];
-    remove.extend(leftovers);
-    Ok(run(120, &remove)?.trim() == "removed")
-}
-
 /// Decision for active-turn-safe Conn Server reconciliation on a running container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileDecision {
@@ -1597,7 +1497,6 @@ pub(crate) fn container_run(project: &str, name: &str) -> Option<String> {
 ///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
 ///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
 ///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
-/// 4. On an up-to-date, idle Conn Server, removes what an upstream server left behind ([`cleanup_upstream`]).
 pub(super) fn reconcile_running_conn_server(
     s: &roles::Settings,
     project: &str,
@@ -1645,7 +1544,6 @@ pub(super) fn reconcile_running_conn_server(
         ReconcileDecision::NotRunning => Ok(ConnServerReconcileOutcome::NotRunning),
         ReconcileDecision::UpToDate => {
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            cleanup_upstream(s, project, name, id, &expected_exe);
             Ok(ConnServerReconcileOutcome::UpToDate { target: active_id })
         }
         ReconcileDecision::RestartNow => {
@@ -1724,7 +1622,6 @@ pub(super) fn reconcile_running_conn_server(
                 return Err("conn.provider_path_pending".into());
             }
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            cleanup_upstream(s, project, name, id, &expected_exe);
             tracing::info!(
                 instance = id,
                 conn_server = %active_id,
@@ -2816,7 +2713,7 @@ pub(super) mod tests {
     #[test]
     fn only_conn_servers_after_0_4_0_get_sighup() {
         for yes in [
-            "conn-server 0.4.1 (T3 server 1 contract, contract digest abc)",
+            "conn-server 0.4.1 (upstream server 1 contract, contract digest abc)",
             "conn-server 0.7.7",
             "conn-server 1.0.0-rc.1 (x)",
         ] {
@@ -2825,7 +2722,7 @@ pub(super) mod tests {
         for no in [
             "conn-server 0.4.0",
             "conn-server 0.3.9 (x)",
-            "t3 0.9.0",
+            "other 0.9.0",
             "",
             "conn-server x.y",
         ] {
@@ -3632,101 +3529,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn upstream_leftovers_go_only_from_an_idle_container_running_its_own_conn_server() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // `base` is the folder the running Conn Server serves; `upstream` the state `t3.service` is in after a stop.
-        let case =
-            |stale: bool, turns: Result<TurnActivity, String>, base: &str, upstream: &str| {
-                let dir = tempfile::tempdir().unwrap();
-                let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
-                let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
-                let kept = at(".conn");
-                std::fs::create_dir(&kept).unwrap();
-                if stale {
-                    std::fs::write(&paths[0], "[Service]\n").unwrap();
-                    std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
-                    std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
-                    // A link goes; what it points to stays.
-                    std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
-                }
-                std::fs::create_dir_all(at("proc/42")).unwrap();
-                let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
-                std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
-                std::fs::create_dir(at("bin")).unwrap();
-                let log = at("log");
-                let stub = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
-                 *MainPID*) printf 'ActiveState=active\\nMainPID=42\\n' ;;\n\
-                 show*) echo {upstream} ;;\n\
-                 stop*) exit 5 ;;\n\
-                 esac\n"
-                );
-                std::fs::write(at("bin/systemctl"), stub).unwrap();
-                let mode = std::fs::Permissions::from_mode(0o755);
-                std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
-                let run = |_: u64, argv: &[&str]| {
-                    let out = std::process::Command::new(argv[0])
-                        .args(&argv[1..])
-                        .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
-                        .output()
-                        .unwrap();
-                    if out.status.success() {
-                        Ok(String::from_utf8(out.stdout).unwrap())
-                    } else {
-                        Err(String::from_utf8(out.stderr).unwrap())
-                    }
-                };
-                let probed = std::cell::Cell::new(false);
-                let result = cleanup_upstream_with(
-                    7,
-                    &at("proc"),
-                    &paths.each_ref().map(String::as_str),
-                    run,
-                    || {
-                        probed.set(true);
-                        turns
-                    },
-                );
-                let left = paths
-                    .iter()
-                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                    .count();
-                assert!(std::path::Path::new(&kept).is_dir());
-                let calls = std::fs::read_to_string(&log).unwrap_or_default();
-                (result, left, probed.get(), calls)
-            };
-        let own = "/home/agent/.conn/instance-7";
-        let idle = || Ok(TurnActivity::Idle);
-
-        // A clean container is not even probed for turns.
-        let (result, _, probed, calls) = case(false, idle(), own, "inactive");
-        assert_eq!((result, probed, calls.as_str()), (Ok(false), false, ""));
-
-        let (result, left, _, calls) = case(true, idle(), own, "inactive");
-        assert_eq!((result, left), (Ok(true), 0));
-        let calls: Vec<&str> = calls.lines().skip(1).collect();
-        assert_eq!(
-            calls,
-            [
-                "stop -- t3.service",
-                "show --property=ActiveState --value -- t3.service",
-                "disable --no-reload --quiet -- t3.service",
-                "daemon-reload",
-            ]
-        );
-
-        // Busy, unprobed, serving another folder, or an upstream server that keeps running: nothing goes.
-        let (result, left, _, calls) = case(true, Ok(TurnActivity::Active(1)), own, "inactive");
-        assert_eq!((result, left, calls.as_str()), (Ok(false), 4, ""));
-        let (result, left, _, _) = case(true, Err("probe".into()), own, "inactive");
-        assert_eq!((result, left), (Err("probe".into()), 4));
-        let (result, left, _, _) = case(true, idle(), "/home/agent/.t3", "inactive");
-        assert_eq!((result, left), (Ok(false), 4));
-        let (result, left, _, _) = case(true, idle(), own, "active");
-        assert_eq!((result, left), (Err("t3.service did not stop\n".into()), 4));
-    }
-
-    #[test]
     fn running_from_runtime_guards_legacy_cleanup() {
         assert!(running_from_runtime(
             &format!(
@@ -3763,7 +3565,7 @@ pub(super) mod tests {
         let s = roles::tests::settings("orbit");
         let current = unit(&s, 12, &conn());
         assert_eq!(rewrite_unit_ready(&current), None);
-        let former = current.replace(":3773/health", ":3773/.well-known/t3/environment");
+        let former = current.replace(":3773/health", ":3773/.well-known/conn/environment");
         assert_ne!(former, current);
         assert_eq!(rewrite_unit_ready(&former), Some(current));
         let other = "[Service]\nExecStartPost=/bin/true\n";
@@ -4044,12 +3846,12 @@ pub(super) mod tests {
 
         std::fs::write(
             &new_bin,
-            "#!/bin/sh\necho 'Environment: T3CODE_HOME, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.'\n",
+            "#!/bin/sh\necho 'Environment: CONN_HOME, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.'\n",
         )
         .unwrap();
         std::fs::write(
             &old_bin,
-            "#!/bin/sh\necho 'Environment: T3CODE_HOME, CONN_SERVER_INERT.'\n",
+            "#!/bin/sh\necho 'Environment: CONN_HOME, CONN_SERVER_INERT.'\n",
         )
         .unwrap();
         std::fs::write(&broken_bin, "#!/bin/sh\nexit 2\n").unwrap();
