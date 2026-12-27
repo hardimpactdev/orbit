@@ -144,15 +144,27 @@ fn usage_json(tokens: u64, missing: u64) -> String {
 }
 
 async fn published(task: i64, number: u64, at: DateTime<Utc>) {
+    let url = format!("https://github.com/o/r/pull/{number}");
+    let commit = "a".repeat(40);
     db::sql(
         "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
     )
     .unwrap()
     .bind(task)
-    .bind(
-        json!({"number": number, "url": "https://github.com/o/r/pull/1", "commit": "a".repeat(40)})
-            .to_string(),
+    .bind(json!({"number": number, "url": url, "commit": commit}).to_string())
+    .bind(db::ts(at))
+    .statement()
+    .await
+    .unwrap();
+    db::sql(
+        "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )
+    .unwrap()
+    .bind(task)
+    .bind(commit)
+    .bind(i64::try_from(number).unwrap())
+    .bind(url)
     .bind(db::ts(at))
     .statement()
     .await
@@ -210,9 +222,10 @@ async fn report(s: &TestState, query: &str) -> Value {
 fn empty_summary() -> Value {
     json!({
         "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
-        "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null, "pr_merge_wait_ms": null,
-        "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
-        "pr_first_pass": null, "wasted_share": null, "review_rounds": null, "touchless_share": null,
+        "wait_time_ms": null, "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null,
+        "pr_merge_wait_ms": null, "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null,
+        "pr_queue_wait_ms": null, "pr_first_pass": null, "wasted_share": null, "review_rounds": null,
+        "checks_reruns": null, "stuck_prs": null, "touchless_share": null,
         "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
         "maintenance_tasks": 0, "maintenance_share": null
     })
@@ -268,7 +281,9 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     let beta = project(&s, "beta").await;
     let idle = project(&s, "idle").await;
     let empty = report(&s, &format!("period=24h&project_id={idle}")).await;
-    assert_eq!(empty["current"], empty_summary());
+    let mut empty_current = empty_summary();
+    empty_current["stuck_prs"] = json!(0);
+    assert_eq!(empty["current"], empty_current);
     assert_eq!(empty["previous"], empty_summary());
     assert_eq!(empty["breakdowns"], json!({"model": []}));
     assert_eq!(empty["projects"], json!([]));
@@ -372,6 +387,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     )
     .await;
     fixup(fixed, fix).await;
+    published(fixed, 2, at(-60)).await;
     first_ci(fixed, alpha, "passed").await;
     operator(fixed, "task:request-changes", at(-200)).await;
     agent(
@@ -533,19 +549,22 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     assert!(to > now && to - now <= TimeDelta::hours(1), "{to}");
     assert_eq!(data["from"], hour(from));
     // Tokens: 1000 + 500 + 2000 + 400 + 600 complete tokens; the open task's partial usage is unknown. Waste: the
-    // failed task's 600 and the fixup agent's 400. First pass: the fixup is rework, and the open merge has no CI
-    // result. Touchless: of the two ready tasks, the one an operator touched after it was ready is not.
+    // failed task's 600 and the fixup agent's 400. First pass: `first` has 1 revision and no changes requested,
+    // `fixed` has a `review:1` fixup, and the open merge has no PR recorded. Touchless: of the two ready tasks, the
+    // one an operator touched after it was ready is not.
     assert_eq!(
         data["current"],
         json!({
             "tasks": 6, "completed": 3, "merged": 3, "tokens": 4500,
             "tokens_per_merged_pr": 2250,
-            "lead_time_ms": 110_000, "delivery_time_ms": null, "deploy_wait_ms": null,
+            "wait_time_ms": 20_000, "lead_time_ms": 110_000, "delivery_time_ms": 60_000, "deploy_wait_ms": null,
             "pr_merge_wait_ms": 60_000,
             "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
             "pr_first_pass": 0.5,
             "wasted_share": 1000.0 / 4500.0,
             "review_rounds": 4.0 / 3.0,
+            "checks_reruns": 0.0,
+            "stuck_prs": 0,
             "touchless_share": 0.5,
             "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
             "maintenance_tasks": 0, "maintenance_share": 0.0
@@ -555,9 +574,10 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
         data["previous"],
         json!({
             "tasks": 1, "completed": 1, "merged": 1, "tokens": 800, "tokens_per_merged_pr": 800,
-            "lead_time_ms": 200_000, "delivery_time_ms": null, "deploy_wait_ms": null,
+            "wait_time_ms": 50_000, "lead_time_ms": 200_000, "delivery_time_ms": 150_000, "deploy_wait_ms": null,
             "pr_merge_wait_ms": null, "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
-            "pr_first_pass": 1.0, "wasted_share": 0.0, "review_rounds": null,
+            "pr_first_pass": null, "wasted_share": 0.0, "review_rounds": null,
+            "checks_reruns": 0.0, "stuck_prs": null,
             "touchless_share": 1.0,
             "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
             "maintenance_tasks": 0, "maintenance_share": 0.0
@@ -567,11 +587,14 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
         data["breakdowns"]["model"],
         json!([
             {"key": "", "label": "Unknown", "tasks": 2, "completed": 1, "merged": 0, "tokens_per_merged_pr": null,
-             "lead_time_ms": null, "yield": 0.0, "touchless_share": null},
+             "wait_time_ms": null, "lead_time_ms": null, "delivery_time_ms": 60_000, "checks_reruns": null,
+             "yield": 0.0, "touchless_share": null},
             {"key": "claude-opus-5-5", "label": "claude-opus-5-5", "tasks": 1, "completed": 1, "merged": 1,
-             "tokens_per_merged_pr": 2400, "lead_time_ms": 300_000, "yield": 1.0, "touchless_share": 0.0},
+             "tokens_per_merged_pr": 2400, "wait_time_ms": 50_000, "lead_time_ms": 300_000,
+             "delivery_time_ms": 250_000, "checks_reruns": 0.0, "yield": 1.0, "touchless_share": 0.0},
             {"key": "gpt-6.2-sol", "label": "gpt-6.2-sol", "tasks": 3, "completed": 1, "merged": 2,
-             "tokens_per_merged_pr": 2100, "lead_time_ms": 110_000, "yield": 2.0 / 3.0, "touchless_share": 1.0}
+             "tokens_per_merged_pr": 2100, "wait_time_ms": 20_000, "lead_time_ms": 110_000,
+             "delivery_time_ms": 60_000, "checks_reruns": 0.0, "yield": 2.0 / 3.0, "touchless_share": 1.0}
         ])
     );
     // Open now: the merged task still waiting and the red one; the backlog and ended tasks are not.
@@ -612,6 +635,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     assert_eq!(hourly[0]["hour"], hour(from));
     let mut current = data["current"].clone();
     current["hour"] = json!(hour(end));
+    current["stuck_prs"] = Value::Null;
     let (found, others) = bucket(hourly, "hour", &hour(end));
     assert_eq!(found, &current);
     assert_eq!(others, 0);
@@ -674,6 +698,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     let mut cancelled = empty_summary();
     cancelled["tasks"] = json!(1);
     cancelled["maintenance_share"] = json!(0.0);
+    cancelled["stuck_prs"] = json!(0);
     assert_eq!(beta_only["current"], cancelled);
     assert_eq!(beta_only["previous"], empty_summary());
     assert_eq!(beta_only["breakdowns"]["model"][0]["label"], "Unknown");
@@ -1160,7 +1185,7 @@ async fn tasks_insights_count_github_touches_and_stuck_refusals(app: Application
     let end = now - TimeDelta::hours(2);
     let plain = project(&s, "plain").await;
     let mut merges = Vec::new();
-    for _ in 0..2 {
+    for index in 0..2u64 {
         let id = task(
             plain,
             None,
@@ -1172,6 +1197,7 @@ async fn tasks_insights_count_github_touches_and_stuck_refusals(app: Application
         )
         .await;
         ready(id, end - TimeDelta::seconds(60)).await;
+        published(id, 100 + index, end - TimeDelta::seconds(30)).await;
         first_ci(id, plain, "passed").await;
         merges.push(id);
     }

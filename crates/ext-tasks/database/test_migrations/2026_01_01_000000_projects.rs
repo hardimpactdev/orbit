@@ -30,11 +30,27 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         id              INTEGER PRIMARY KEY,
         project_id      INTEGER NOT NULL,
         node            TEXT NOT NULL DEFAULT 'linux-1',
+        name            TEXT NOT NULL DEFAULT '',
         branch          TEXT,
         root            TEXT,
         status          TEXT NOT NULL DEFAULT 'active',
+        kind            TEXT NOT NULL DEFAULT 'development',
+        auto_deploy     INTEGER NOT NULL DEFAULT 0,
         power           TEXT NOT NULL DEFAULT 'awake',
         starting_commit TEXT
+    )",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "CREATE TABLE activities (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        command     TEXT NOT NULL,
+        method      TEXT NOT NULL,
+        http_status INTEGER,
+        target_type TEXT,
+        target_id   TEXT,
+        created_at  TEXT NOT NULL
     )",
     )
     .statement()
@@ -62,6 +78,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         checks_state  TEXT,
         additions     INTEGER NOT NULL DEFAULT 0,
         deletions     INTEGER NOT NULL DEFAULT 0,
+        created_at    TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (project_id, repository_id, number)
     )",
     )
