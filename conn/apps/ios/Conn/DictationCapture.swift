@@ -1,10 +1,15 @@
 import AVFoundation
 import Foundation
 
-// The Operator engine's capture, ported from Operator's iPhone `Recorder`: an AVAudioEngine tap
-// converted to 16 kHz mono int16. Every chunk goes to the stream and to a WAV file on disk, the
-// fallback if the stream fails. The engine starts off the main thread, so the tap never waits for
-// the audio session, the microphone or the network.
+// The capture of both engines, ported from Operator's iPhone `Recorder`: an AVAudioEngine tap
+// converted to 16 kHz mono int16. Every chunk goes to a WAV file on disk, which the device engine
+// transcribes at the stop. The Operator engine also streams each chunk and uploads the file only if
+// the stream fails. The audio engine starts off the main thread, so the tap never waits for the
+// audio session, the microphone or the network.
+//
+// The `audio` background mode keeps a running capture alive while the iPhone is locked. Nothing here
+// follows the app's scene phase: only `start` opens the microphone, and only an interruption that
+// ended with iOS's permission, or a new input route, opens it again.
 
 // MARK: WAV file
 
@@ -76,97 +81,67 @@ final class PCMFileWriter: @unchecked Sendable {
 
 // MARK: Microphone
 
+/// What iOS tells about an open microphone.
+enum MicrophoneEvent: Equatable, Sendable {
+    /// A call, Siri or another app took the audio session.
+    case interrupted
+    /// The interruption is over. The recording goes on only when iOS recommends it.
+    case interruptionEnded(mayResume: Bool)
+    /// iOS stopped the audio engine for a new input route, such as AirPods.
+    case routeChanged
+}
+
+/// The audio hardware of one recording. `StreamRecorder` decides when it runs; tests replace it.
+protocol DictationMicrophone: AnyObject, Sendable {
+    var isRunning: Bool { get }
+    /// `handler` can run on any thread.
+    func observe(_ handler: @escaping @Sendable (MicrophoneEvent) -> Void)
+    /// Starts, or starts again. `sink` gets each chunk in order on the audio thread.
+    func open(_ sink: @escaping @Sendable ([Int16]) -> Void) throws
+    func pause()
+    /// Stops and gives the audio session back.
+    func close()
+}
+
 /// The tap's converter, boxed so the audio callback can hold it.
 private final class ConverterBox: @unchecked Sendable {
     let converter: AVAudioConverter
     init(_ converter: AVAudioConverter) { self.converter = converter }
 }
 
-final class StreamRecorder: @unchecked Sendable {
+/// The iPhone's microphone. `open`, `pause` and `close` run on the recorder's audio queue.
+final class EngineMicrophone: DictationMicrophone, @unchecked Sendable {
     private let engine = AVAudioEngine()
-    private let timeline: DictationTimeline
-    private let sink: @Sendable ([Int16]) -> Void
-    private let lock = NSLock()
-    private var capturing = true
-    private var wanted = true
+    private let voice: VoiceEngine
     private var observers: [NSObjectProtocol] = []
     private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: StreamProtocol.rate, channels: 1, interleaved: false)!
-    /// Every engine and audio session change runs here, in order: activating the session and
-    /// starting the engine takes a noticeable moment (more with Bluetooth).
-    private let audioQueue = DispatchQueue(label: "com.nckrtl.conn.dictation.audio", qos: .userInteractive)
 
-    /// `sink` gets each chunk in order on the audio thread.
-    init(timeline: DictationTimeline, sink: @escaping @Sendable ([Int16]) -> Void) {
-        self.timeline = timeline
-        self.sink = sink
-        // iOS stops the engine for a new input route (AirPods) or after a call or Siri.
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            self?.recover()
-        })
-        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
-            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
-            if type == .ended { self?.recover() }
-        })
-    }
+    init(voice: VoiceEngine) { self.voice = voice }
 
     deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
-    /// Opens the microphone off the main thread; `done` gets the error, or `nil` once it runs.
-    func start(_ done: @escaping @Sendable (Error?) -> Void) {
-        audioQueue.async { [self] in
-            guard lock.withLock({ wanted }) else { return done(nil) }  // stopped before it opened
-            do {
-                try startEngine()
-                timeline.mark("microphone-open")
-                done(nil)
-            } catch {
-                done(error)
-            }
-        }
-    }
+    var isRunning: Bool { engine.isRunning }
 
-    /// No more samples reach the sink after this returns; the engine stops in the background.
-    func stop() {
-        lock.withLock {
-            capturing = false
-            wanted = false
-        }
-        audioQueue.async { [self] in
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
-    }
-
-    private func recover() {
-        audioQueue.async { [self] in
-            guard lock.withLock({ wanted }), !engine.isRunning else { return }
-            do {
-                try startEngine()
-                timeline.mark("microphone-restarted")
-            } catch {
-                timeline.mark("microphone-restart-failed", error.localizedDescription)
-            }
-        }
-    }
-
-    /// Same session as Operator's iPhone app, so Bluetooth and the speaker behave the same.
-    private func setCategory() throws {
-        let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
-        if session.category != .playAndRecord || session.mode != .default || session.categoryOptions != options {
-            try session.setCategory(.playAndRecord, mode: .default, options: options)
-        }
-        if !session.allowHapticsAndSystemSoundsDuringRecording {
-            try session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        }
+    func observe(_ handler: @escaping @Sendable (MicrophoneEvent) -> Void) {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { _ in
+            handler(.routeChanged)
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: nil) { note in
+            // `.app` is Conn's own deactivation at a stop.
+            let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+            if context?.source == .system { handler(.interrupted) }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: nil) { note in
+            let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+            handler(.interruptionEnded(mayResume: context?.recommendation == .shouldResume))
+        })
     }
 
     /// Also restarts a stopped engine: the input's format can differ after a route change.
-    private func startEngine() throws {
+    func open(_ sink: @escaping @Sendable ([Int16]) -> Void) throws {
         try setCategory()
         try AVAudioSession.sharedInstance().setActive(true)
         let input = engine.inputNode
@@ -178,15 +153,42 @@ final class StreamRecorder: @unchecked Sendable {
         let box = ConverterBox(converter)
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            self?.receive(buffer, box.converter)
+            guard let chunk = self?.convert(buffer, box.converter) else { return }
+            sink(chunk)
         }
         engine.prepare()
         try engine.start()
     }
 
-    private func receive(_ buffer: AVAudioPCMBuffer, _ converter: AVAudioConverter) {
+    func pause() { engine.stop() }
+
+    func close() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// The device engine silences other audio while it records. The Operator engine uses the same
+    /// session as Operator's iPhone app, so Bluetooth and the speaker behave the same.
+    private func setCategory() throws {
+        let session = AVAudioSession.sharedInstance()
+        switch voice {
+        case .device:
+            try session.setCategory(.record, mode: .default, options: [.allowBluetoothHFP])
+        case .operator:
+            let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
+            if session.category != .playAndRecord || session.mode != .default || session.categoryOptions != options {
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+            }
+            if !session.allowHapticsAndSystemSoundsDuringRecording {
+                try session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            }
+        }
+    }
+
+    private func convert(_ buffer: AVAudioPCMBuffer, _ converter: AVAudioConverter) -> [Int16]? {
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * StreamProtocol.rate / buffer.format.sampleRate) + 16
-        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var fed = false
         var error: NSError?
         converter.convert(to: output, error: &error) { _, status in
@@ -195,11 +197,109 @@ final class StreamRecorder: @unchecked Sendable {
             status.pointee = .haveData
             return buffer
         }
-        guard error == nil, let channel = output.int16ChannelData?[0], output.frameLength > 0 else { return }
-        let chunk = Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+        guard error == nil, let channel = output.int16ChannelData?[0], output.frameLength > 0 else { return nil }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+    }
+}
+
+/// Runs one recording's microphone from the tap to the stop, through locks and interruptions.
+final class StreamRecorder: @unchecked Sendable {
+    private enum State {
+        /// The microphone may run.
+        case wanted
+        /// Another app has the microphone. Only iOS's permission to resume leads back to `wanted`.
+        case interrupted
+        /// Finished or cancelled. Nothing leads out of it.
+        case ended
+    }
+
+    private let microphone: any DictationMicrophone
+    private let timeline: DictationTimeline
+    private let sink: @Sendable ([Int16]) -> Void
+    private let lock = NSLock()
+    private var state = State.wanted
+    /// Every engine and audio session change runs here, in order: activating the session and
+    /// starting the engine takes a noticeable moment (more with Bluetooth).
+    private let audioQueue = DispatchQueue(label: "com.nckrtl.conn.dictation.audio", qos: .userInteractive)
+
+    /// `sink` gets each chunk in order on the audio thread.
+    init(microphone: any DictationMicrophone, timeline: DictationTimeline, sink: @escaping @Sendable ([Int16]) -> Void) {
+        self.microphone = microphone
+        self.timeline = timeline
+        self.sink = sink
+        microphone.observe { [weak self] event in self?.handle(event) }
+    }
+
+    /// The composer went away while recording: the microphone must not stay open in the background.
+    deinit {
+        guard state != .ended else { return }
+        audioQueue.async { [microphone] in microphone.close() }
+    }
+
+    /// Opens the microphone off the main thread; `done` gets the error, or `nil` once it runs.
+    func start(_ done: @escaping @Sendable (Error?) -> Void) {
+        audioQueue.async { [self] in
+            guard isWanted else { return done(nil) }  // stopped or interrupted before it opened
+            do {
+                try open()
+                timeline.mark("microphone-open")
+                done(nil)
+            } catch {
+                done(error)
+            }
+        }
+    }
+
+    /// No more samples reach the sink after this returns; the engine stops in the background.
+    func stop() {
+        lock.withLock { state = .ended }
+        audioQueue.async { [self] in microphone.close() }
+    }
+
+    private var isWanted: Bool { lock.withLock { state == .wanted } }
+
+    private func change(from old: State, to new: State) -> Bool {
+        lock.withLock {
+            guard state == old else { return false }
+            state = new
+            return true
+        }
+    }
+
+    private func handle(_ event: MicrophoneEvent) {
+        switch event {
+        case .interrupted:
+            guard change(from: .wanted, to: .interrupted) else { return }
+            timeline.mark("interrupted")
+            audioQueue.async { [self] in microphone.pause() }
+        case let .interruptionEnded(mayResume):
+            guard mayResume, change(from: .interrupted, to: .wanted) else { return }
+            recover()
+        case .routeChanged:
+            recover()
+        }
+    }
+
+    private func recover() {
+        audioQueue.async { [self] in
+            guard isWanted, !microphone.isRunning else { return }
+            do {
+                try open()
+                timeline.mark("microphone-restarted")
+            } catch {
+                timeline.mark("microphone-restart-failed", error.localizedDescription)
+            }
+        }
+    }
+
+    private func open() throws {
+        try microphone.open { [weak self] chunk in self?.receive(chunk) }
+    }
+
+    private func receive(_ chunk: [Int16]) {
         // The sink runs under the lock, so `stop` returns only after the last chunk went in.
         lock.withLock {
-            guard capturing else { return }
+            guard state != .ended else { return }
             timeline.markOnce("first-audio")
             sink(chunk)
         }
@@ -208,28 +308,26 @@ final class StreamRecorder: @unchecked Sendable {
 
 // MARK: One dictation's capture
 
-/// The microphone, the stream and the file of one Operator dictation. Not signed in: it records
-/// the same, with no stream, and the stop shows the sign-in hint.
-final class OperatorCapture: @unchecked Sendable {
+/// The microphone and the file of one dictation, and the stream of an Operator one. Not signed in:
+/// it records the same, with no stream, and the stop shows the sign-in hint.
+final class DictationCapture: @unchecked Sendable {
     let route: VoiceRoute
-    let stream: DictationStream?
-    private let timeline: DictationTimeline
+    let stream: (any DictationStreaming)?
     private let writer: PCMFileWriter
     private var recorder: StreamRecorder?
     private let lock = NSLock()
     private var total = 0
 
-    init(route: VoiceRoute, timeline: DictationTimeline, onEarlyText: @escaping @Sendable (String) -> Void) throws {
+    init(route: VoiceRoute, microphone: any DictationMicrophone, stream: (any DictationStreaming)?,
+         timeline: DictationTimeline) throws {
         self.route = route
-        self.timeline = timeline
+        self.stream = stream
         writer = try PCMFileWriter()
-        if case let .operator(speech, token) = route, let request = StreamProtocol.request(speech: speech, token: token) {
-            stream = DictationStream(request: request, timeline: timeline, onEarlyText: onEarlyText)
-        } else {
-            stream = nil
-        }
-        recorder = StreamRecorder(timeline: timeline) { [weak self] chunk in self?.receive(chunk) }
+        recorder = StreamRecorder(microphone: microphone, timeline: timeline) { [weak self] chunk in self?.receive(chunk) }
     }
+
+    /// Seconds of audio captured so far. Time without audio does not count.
+    var seconds: Double { Double(lock.withLock { total }) / StreamProtocol.rate }
 
     /// Opens the microphone in the background. `done` gets the error if it cannot open.
     func start(_ done: @escaping @Sendable (Error?) -> Void) {
@@ -243,7 +341,7 @@ final class OperatorCapture: @unchecked Sendable {
         return lock.withLock { total }
     }
 
-    /// The WAV file with every captured sample, for the upload. Call after `endCapture`.
+    /// The WAV file with every captured sample. Call after `endCapture`.
     func closeFile() -> URL { writer.close() }
 
     /// Removes the file. Call when the dictation is over.

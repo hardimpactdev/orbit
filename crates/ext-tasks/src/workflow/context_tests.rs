@@ -417,7 +417,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         "    - orbit / cargo test: passed",
         "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
-        "use view file or search to check callers, tests and seams outside the diff",
+        "use view paths, search or file to check callers, tests and seams outside the diff",
         "Request changes only for a blocking defect",
         "Never block on a rare theoretical race",
         "Ask for a test only inside a blocking finding",
@@ -867,6 +867,9 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     assert_ne!(policy(&review), policy(&missing));
 }
 
+const REPAIR_CONTEXT: &str =
+    "Search callers or read base files only to check the repair, a listed finding or an objective.";
+
 #[test]
 fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit_rules() {
     let passed = live(
@@ -921,6 +924,21 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             let first_policy = policy(&first);
             assert!(first_policy.contains("Request changes only for a blocking defect"));
             assert!(!first_policy.contains("- Re-review:"));
+            // Round 1 finds consumers the diff does not show and reads the version before the change.
+            for expected in [
+                "- First review: before the verdict, trace each changed name, file and contract",
+                "including unchanged files",
+                "by filename (view paths) and by symbol (view search)",
+                "read the version before the change with at task",
+                "until the results are complete",
+                "Then give one comprehensive verdict.",
+            ] {
+                assert!(
+                    first_policy.contains(expected),
+                    "{expected}\n{first_policy}"
+                );
+            }
+            assert!(!first_policy.contains(REPAIR_CONTEXT));
             assert_eq!(
                 first_policy.contains("Never rerun a failed PR or merge-group check"),
                 orbit
@@ -930,6 +948,11 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             let rereview_policy = policy(&rereview);
             assert!(rereview_policy.contains("Request changes only for a blocking defect"));
             assert!(rereview_policy.contains("- Re-review:"));
+            // A repair review may look around, but keeps its scope.
+            assert!(rereview_policy.contains("use view paths, search or file to check callers"));
+            assert!(rereview_policy.contains(REPAIR_CONTEXT));
+            assert!(rereview_policy.contains("Do not reopen settled choices"));
+            assert!(!rereview_policy.contains("- First review:"));
             assert!(rereview_policy.contains("start with the listed findings and the Repair diff"));
             assert!(rereview_policy.contains("If a listed finding does not meet this bar"));
             assert!(!rereview_policy.contains("synthetic-untrusted-finding-text"));
@@ -988,6 +1011,7 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         "{rendered}"
     );
     assert!(!rendered.contains("- Task diff:"), "{rendered}");
+    assert!(!rendered_policy.contains("- First review:"));
     assert!(
         rendered_policy
             .contains("- Conflict review: the prior published head already passed review."),
@@ -1061,6 +1085,7 @@ fn post_approval_ci_fix_review_is_scoped_to_the_diff_since_approval() {
                 assert!(rules.contains(expected), "{expected}\n{rules}");
             }
             assert!(!rules.contains("- Re-review:"), "{rules}");
+            assert!(!rules.contains("- First review:"), "{rules}");
         }
     }
     let first = context::render(&facts(false, None));

@@ -155,8 +155,7 @@ debounced 200 ms, as upstream's `ws.ts`). The periodic probe follows upstream's 
   out: `error`, "Run `grok login`."; a failed ACP probe or no models: `warning`, "Model
   options may be incomplete." upstream has no minimum Grok version: an old CLI is reported with its
   version and whatever its probes give.
-- **A disabled instance** is refused at dispatch by the engine, as upstream does (see
-  `docs/status.md`, "ACP provider, part 3"); the provider's own refusal of the session stays as
+- **A disabled instance** is refused at dispatch by the engine, as upstream does; the provider's own refusal of the session stays as
   a second guard.
 - **Not ported, on purpose:** `readGrokAccount` (it reads Grok's credentials file and calls
   xAI's billing API; this server never reads credentials) and the version advisory (it asks a

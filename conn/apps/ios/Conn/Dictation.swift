@@ -5,11 +5,11 @@ import Speech
 import SwiftUI
 import UIKit
 
-// Dictation, ported from Conn mobile. On this device: record an M4A, then transcribe it with Apple
-// SpeechAnalyzer (iOS 26). On an Operator server: record at once, stream the audio over a
-// WebSocket while recording (DictationStream.swift) and insert the text when the stop's tail
-// arrives; if the stream fails, upload the WAV kept on disk. An Operator failure is shown, never
-// retried on the device.
+// Dictation, ported from Conn mobile. Both engines record the same way (DictationCapture.swift). On
+// this device: transcribe the recorded WAV at the stop with Apple SpeechAnalyzer (iOS 26). On an
+// Operator server: stream the audio over a WebSocket while recording (DictationStream.swift) and
+// insert the text when the stop's tail arrives; if the stream fails, upload the WAV kept on disk. An
+// Operator failure is shown, never retried on the device.
 
 // MARK: Settings and Operator sign-in
 
@@ -147,47 +147,6 @@ private final class OperatorSignInSheet: NSObject, ASWebAuthenticationPresentati
     }
 }
 
-// MARK: Recording
-
-@MainActor
-final class VoiceRecorder {
-    private var recorder: AVAudioRecorder?
-
-    func start() async throws {
-        guard await AVAudioApplication.requestRecordPermission() else {
-            throw VoiceError("Allow microphone access for Conn in Settings to dictate.")
-        }
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .default, options: [.allowBluetoothHFP])
-        try session.setActive(true)
-        let url = FileManager.default.temporaryDirectory.appending(path: "conn-dictation-\(UUID().uuidString).m4a")
-        let recorder = try AVAudioRecorder(
-            url: url,
-            settings: [
-                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 44_100,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            ]
-        )
-        guard recorder.record() else { throw VoiceError("Conn could not start recording.") }
-        self.recorder = recorder
-    }
-
-    /// Stops and returns the recording, or `nil` when none was running.
-    func stop() -> URL? {
-        guard let recorder else { return nil }
-        recorder.stop()
-        self.recorder = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        return recorder.url
-    }
-
-    func discard() {
-        if let url = stop() { try? FileManager.default.removeItem(at: url) }
-    }
-}
-
 // MARK: Transcription
 
 enum VoiceTranscription {
@@ -199,12 +158,10 @@ enum VoiceTranscription {
         }
     }
 
-    static func operatorTranscribe(
-        _ file: URL, speech: String, token: String, filename: String = "dictation.m4a", contentType: String = "audio/m4a"
-    ) async throws -> String {
+    private static func operatorTranscribe(_ file: URL, speech: String, token: String) async throws -> String {
         let host = URL(string: speech)?.host ?? speech
         let request = try OperatorVoice.transcriptionRequest(
-            speech: speech, token: token, audio: try Data(contentsOf: file), filename: filename, contentType: contentType
+            speech: speech, token: token, audio: try Data(contentsOf: file), filename: "dictation.wav", contentType: "audio/wav"
         )
         let data: Data
         let response: URLResponse
@@ -287,17 +244,32 @@ enum OnDeviceTranscriber {
 
 // MARK: Controller
 
+/// What a dictation reaches outside its composer. Tests replace the hardware and the network.
+@MainActor
+struct DictationEnvironment {
+    var settings: () -> VoiceSettings = { VoiceSettingsModel.shared.settings }
+    var permission: () -> AVAudioApplication.recordPermission = { AVAudioApplication.shared.recordPermission }
+    var requestPermission: () async -> Bool = { await AVAudioApplication.requestRecordPermission() }
+    var microphone: (VoiceEngine) -> any DictationMicrophone = { EngineMicrophone(voice: $0) }
+    /// The stream of an Operator dictation. The closure gets the text once at most, when the tail has it.
+    var stream: (URLRequest, DictationTimeline, @escaping @Sendable (String) -> Void) -> any DictationStreaming = {
+        DictationStream(request: $0, timeline: $1, onEarlyText: $2)
+    }
+    var transcribe: (URL, VoiceRoute) async throws -> String = { try await VoiceTranscription.transcribe($0, route: $1) }
+}
+
 /// One composer's dictation: tap to record, stop to transcribe and hand the text back.
 ///
-/// The Operator engine records at the tap (microphone permission is asked only on first use) and
-/// streams while recording; see `OperatorCapture`. The device engine records an M4A first and
-/// transcribes it at the stop, as before.
+/// Both engines record at the tap (microphone permission is asked only on first use) into one file;
+/// see `DictationCapture`. The Operator engine also streams while recording. The device engine
+/// transcribes the file at the stop. The recording is this composer's until `finish` or `cancel`:
+/// locking the iPhone and coming back change nothing here.
 @MainActor @Observable
 final class DictationController {
     enum Phase: Equatable {
         case idle
         case starting
-        case recording(since: Date)
+        case recording
         case transcribing
     }
 
@@ -306,10 +278,18 @@ final class DictationController {
 
     var isActive: Bool { phase != .idle }
 
-    private static let microphoneDenied = "Allow microphone access for Conn in Settings to dictate."
+    /// Seconds of captured audio: so far while recording, then the finished recording's.
+    var recordedSeconds: Double { capture?.seconds ?? finishedSeconds }
 
-    private let recorder = VoiceRecorder()
-    private var capture: OperatorCapture?
+    /// The composer's timer, such as `1:05`.
+    var elapsed: String {
+        let seconds = Int(recordedSeconds)
+        return "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
+    }
+
+    private let environment: DictationEnvironment
+    private var capture: DictationCapture?
+    private var finishedSeconds = 0.0
     private var timeline: DictationTimeline?
     private var work: Task<Void, Never>?
     /// Counts dictations, so a late answer of an earlier one never touches the current one.
@@ -317,17 +297,39 @@ final class DictationController {
     private var pendingInsert: (@MainActor (String) -> Void)?
     private var earlyInserted = false
 
+    init(environment: DictationEnvironment = DictationEnvironment()) { self.environment = environment }
+
+    /// Recording starts at once when the microphone is already allowed. Nothing here waits for the
+    /// network or the sign-in: an Operator dictation that is not signed in records anyway and shows
+    /// the sign-in hint, and the stop ends with that hint.
     func start() {
         guard phase == .idle else { return }
         error = nil
         generation += 1
-        let settings = VoiceSettingsModel.shared.settings
+        finishedSeconds = 0
+        let id = generation
+        let settings = environment.settings()
         let timeline = DictationTimeline()
         self.timeline = timeline
         timeline.mark("tap", "engine=\(settings.engine.rawValue)")
-        switch settings.engine {
-        case .device: startDevice(timeline)
-        case .operator: startOperator(settings, timeline)
+        if OperatorVoice.route(for: settings) == .needsSignIn { error = OperatorVoice.signInHint }
+        switch environment.permission() {
+        case .granted:
+            beginCapture(settings, timeline)
+        case .undetermined:
+            phase = .starting
+            work = Task {
+                let allowed = await environment.requestPermission()
+                guard phase == .starting, generation == id else { return }
+                guard allowed else {
+                    phase = .idle
+                    error = Self.microphoneDenied
+                    return
+                }
+                beginCapture(settings, timeline)
+            }
+        default:
+            error = Self.microphoneDenied
         }
     }
 
@@ -338,106 +340,46 @@ final class DictationController {
         capture?.cancel()
         capture = nil
         pendingInsert = nil
-        recorder.discard()
         timeline?.mark("cancelled")
         phase = .idle
     }
 
     /// Stops recording and transcribes it. `insert` runs on success with the text.
     func finish(insert: @escaping @MainActor (String) -> Void) {
-        guard case let .recording(since) = phase else { return }
-        let timeline = self.timeline ?? DictationTimeline()
-        if let capture {
-            finishOperator(capture, timeline: timeline, insert: insert)
-        } else {
-            finishDevice(since: since, timeline: timeline, insert: insert)
-        }
-    }
-
-    // MARK: On this device
-
-    private func startDevice(_ timeline: DictationTimeline) {
-        phase = .starting
-        work = Task {
-            do {
-                try await recorder.start()
-                guard phase == .starting else { return recorder.discard() }
-                phase = .recording(since: Date())
-                timeline.mark("recording")
-            } catch {
-                guard phase == .starting else { return }
-                phase = .idle
-                self.error = error.localizedDescription
-            }
-        }
-    }
-
-    private func finishDevice(since: Date, timeline: DictationTimeline, insert: @escaping @MainActor (String) -> Void) {
-        guard let file = recorder.stop() else { return }
-        let seconds = Date().timeIntervalSince(since)
-        timeline.mark("stop-tapped", "engine=device seconds=\(String(format: "%.2f", seconds))")
-        phase = .transcribing
-        let route = OperatorVoice.route(for: VoiceSettingsModel.shared.settings)
-        work = Task {
-            defer { try? FileManager.default.removeItem(at: file) }
-            do {
-                let text = try await VoiceTranscription.transcribe(file, route: route)
-                guard phase == .transcribing else { return }
-                phase = .idle
-                if text.isEmpty {
-                    error = "No speech was heard."
-                } else {
-                    insert(text)
-                    timeline.mark("inserted", "chars=\(text.count)")
-                }
-                timeline.mark("done", "engine=device path=device seconds=\(String(format: "%.2f", seconds))")
-            } catch is CancellationError {
-            } catch {
-                guard phase == .transcribing else { return }
-                phase = .idle
-                self.error = error.localizedDescription
-            }
-        }
-    }
-
-    // MARK: On an Operator server
-
-    /// Recording starts at once when the microphone is already allowed. Nothing here waits for the
-    /// network or the sign-in: not signed in, it records anyway and shows the sign-in hint, and the
-    /// stop ends with that hint.
-    private func startOperator(_ settings: VoiceSettings, _ timeline: DictationTimeline) {
-        let route = OperatorVoice.route(for: settings)
-        if route == .needsSignIn { error = OperatorVoice.signInHint }
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted:
-            beginCapture(route, timeline)
-        case .undetermined:
-            phase = .starting
-            let id = generation
-            work = Task {
-                let allowed = await AVAudioApplication.requestRecordPermission()
-                guard phase == .starting, generation == id else { return }
-                guard allowed else {
-                    phase = .idle
-                    error = Self.microphoneDenied
-                    return
-                }
-                beginCapture(route, timeline)
-            }
-        default:
-            error = Self.microphoneDenied
-        }
-    }
-
-    private func beginCapture(_ route: VoiceRoute, _ timeline: DictationTimeline) {
+        guard phase == .recording, let capture, let timeline else { return }
+        timeline.mark("stop-tapped")
+        let samples = capture.endCapture()
+        finishedSeconds = capture.seconds
+        self.capture = nil
         let id = generation
+        timeline.mark("capture-ended", "samples=\(samples) seconds=\(String(format: "%.2f", finishedSeconds))")
+        phase = .transcribing
+        pendingInsert = insert
+        earlyInserted = false
+        work = Task {
+            defer { Task.detached { capture.discardFile() } }
+            await settle(capture, samples: samples, timeline: timeline, generation: id)
+        }
+    }
+
+    private static let microphoneDenied = "Allow microphone access for Conn in Settings to dictate."
+
+    private func beginCapture(_ settings: VoiceSettings, _ timeline: DictationTimeline) {
+        let id = generation
+        let route = OperatorVoice.route(for: settings)
         do {
-            let capture = try OperatorCapture(route: route, timeline: timeline) { [weak self] text in
-                Task { @MainActor in self?.receivedEarly(text, generation: id) }
+            var stream: (any DictationStreaming)?
+            if case let .operator(speech, token) = route, let request = StreamProtocol.request(speech: speech, token: token) {
+                stream = environment.stream(request, timeline) { [weak self] text in
+                    Task { @MainActor in self?.receivedEarly(text, generation: id) }
+                }
             }
+            let capture = try DictationCapture(
+                route: route, microphone: environment.microphone(settings.engine), stream: stream, timeline: timeline
+            )
             self.capture = capture
-            phase = .recording(since: Date())
-            timeline.mark("recording", "route=\(route == .needsSignIn ? "signed-out" : "operator")")
+            phase = .recording
+            timeline.mark("recording")
             capture.start { [weak self] failure in
                 guard let failure else { return }
                 Task { @MainActor in self?.captureFailed(failure, generation: id) }
@@ -450,28 +392,12 @@ final class DictationController {
 
     /// The microphone could not open.
     private func captureFailed(_ failure: Error, generation id: Int) {
-        guard generation == id, case .recording = phase else { return }
+        guard generation == id, phase == .recording else { return }
         timeline?.mark("microphone-failed", failure.localizedDescription)
         capture?.cancel()
         capture = nil
         phase = .idle
         error = (failure as? VoiceError)?.message ?? "Conn could not start recording."
-    }
-
-    private func finishOperator(_ capture: OperatorCapture, timeline: DictationTimeline, insert: @escaping @MainActor (String) -> Void) {
-        timeline.mark("stop-tapped", "engine=operator")
-        self.capture = nil
-        let id = generation
-        let samples = capture.endCapture()
-        let seconds = Double(samples) / StreamProtocol.rate
-        timeline.mark("capture-ended", "samples=\(samples) seconds=\(String(format: "%.2f", seconds))")
-        phase = .transcribing
-        pendingInsert = insert
-        earlyInserted = false
-        work = Task {
-            defer { Task.detached { capture.discardFile() } }
-            await settle(capture, samples: samples, seconds: seconds, timeline: timeline, generation: id)
-        }
     }
 
     /// The tail arrived with the whole text: it goes into the draft now, before the final text.
@@ -484,59 +410,63 @@ final class DictationController {
         timeline?.mark("inserted", "chars=\(text.count) source=tail")
     }
 
-    /// After the stop: the stream's final text, or, when the stream failed, the upload of the file.
-    private func settle(_ capture: OperatorCapture, samples: Int, seconds: Double, timeline: DictationTimeline, generation id: Int) async {
-        let length = String(format: "%.2f", seconds)
-        guard case let .operator(speech, token) = capture.route else {
+    /// After the stop: the device transcribes the file. An Operator dictation takes the stream's
+    /// final text, or, when the stream failed, uploads the file.
+    private func settle(_ capture: DictationCapture, samples: Int, timeline: DictationTimeline, generation id: Int) async {
+        switch capture.route {
+        case .needsSignIn:
             guard generation == id else { return }
-            phase = .idle
-            pendingInsert = nil
-            error = OperatorVoice.signInHint
-            timeline.mark("done", "engine=operator path=signed-out seconds=\(length)")
-            return
-        }
-        var finalText: String?
-        var streamError = "no stream"
-        if let stream = capture.stream {
-            do {
-                finalText = try await stream.finish(samples: samples)
-            } catch is CancellationError {
-                return
-            } catch {
-                streamError = error.localizedDescription
+            fail(OperatorVoice.signInHint, path: "signed-out", timeline: timeline)
+        case .device:
+            if samples == 0 { return complete("", path: "device", timeline: timeline, generation: id) }
+            await transcribeFile(capture, path: "device", timeline: timeline, generation: id)
+        case .operator:
+            var finalText: String?
+            var streamError = "no stream"
+            if let stream = capture.stream {
+                do {
+                    finalText = try await stream.finish(samples: samples)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    streamError = error.localizedDescription
+                }
             }
-        }
-        guard generation == id else { return }
-        switch DictationFallback.afterStream(earlyInserted: earlyInserted, streamSucceeded: finalText != nil) {
-        case .skip:
-            timeline.mark("done", "engine=operator path=stream-tail seconds=\(length)")
-        case .insertStreamText:
-            complete(finalText ?? "", path: "stream", seconds: length, timeline: timeline)
-        case .upload:
-            timeline.mark("fallback", "reason=\(streamError)")
-            let file = await Task.detached { capture.closeFile() }.value
-            timeline.mark("upload-start")
-            do {
-                let text = try await VoiceTranscription.operatorTranscribe(
-                    file, speech: speech, token: token, filename: "dictation.wav", contentType: "audio/wav"
-                )
-                timeline.mark("upload-end", "ok")
-                guard generation == id else { return }
-                complete(text, path: "fallback", seconds: length, timeline: timeline)
-            } catch is CancellationError {
-            } catch {
-                timeline.mark("upload-end", "failed \(error.localizedDescription)")
-                guard generation == id, phase == .transcribing else { return }
-                phase = .idle
-                pendingInsert = nil
-                self.error = error.localizedDescription
-                timeline.mark("done", "engine=operator path=fallback-failed seconds=\(length)")
+            guard generation == id else { return }
+            switch DictationFallback.afterStream(earlyInserted: earlyInserted, streamSucceeded: finalText != nil) {
+            case .skip:
+                timeline.mark("done", "path=stream-tail")
+            case .insertStreamText:
+                complete(finalText ?? "", path: "stream", timeline: timeline, generation: id)
+            case .upload:
+                timeline.mark("fallback", "reason=\(streamError)")
+                await transcribeFile(capture, path: "fallback", timeline: timeline, generation: id)
             }
         }
     }
 
-    private func complete(_ text: String, path: String, seconds: String, timeline: DictationTimeline) {
-        guard phase == .transcribing, let insert = pendingInsert else { return }
+    private func transcribeFile(_ capture: DictationCapture, path: String, timeline: DictationTimeline, generation id: Int) async {
+        let file = await Task.detached { capture.closeFile() }.value
+        timeline.mark("transcribe-start", "path=\(path)")
+        do {
+            let text = try await environment.transcribe(file, capture.route)
+            complete(text, path: path, timeline: timeline, generation: id)
+        } catch is CancellationError {
+        } catch {
+            guard generation == id, phase == .transcribing else { return }
+            fail(error.localizedDescription, path: "\(path)-failed", timeline: timeline)
+        }
+    }
+
+    private func fail(_ message: String, path: String, timeline: DictationTimeline) {
+        phase = .idle
+        pendingInsert = nil
+        error = message
+        timeline.mark("done", "path=\(path)")
+    }
+
+    private func complete(_ text: String, path: String, timeline: DictationTimeline, generation id: Int) {
+        guard generation == id, phase == .transcribing, let insert = pendingInsert else { return }
         pendingInsert = nil
         phase = .idle
         if text.isEmpty {
@@ -545,6 +475,6 @@ final class DictationController {
             insert(text)
             timeline.mark("inserted", "chars=\(text.count) source=\(path)")
         }
-        timeline.mark("done", "engine=operator path=\(path) seconds=\(seconds)")
+        timeline.mark("done", "path=\(path)")
     }
 }

@@ -6,7 +6,7 @@ One repository, two products that build, release, and deploy separately. **Orbit
 
 | I want to… | Orbit | Conn |
 | --- | --- | --- |
-| Get started | [Use Orbit](docs/index.mdx) · [Create a Project and Instance](docs/guides/first-project-and-instance.mdx) | [Use Conn](conn/docs/index.mdx) · [Connect a client](conn/apps/server/README.md#pair-a-client) |
+| Get started | [Use Orbit](docs/index.mdx) · [Create a Project and Instance](docs/guides/first-project-and-instance.mdx) | [Use Conn](conn/docs/index.mdx) · [Connect a client](conn/apps/server/README.md#connect-a-client) |
 | Understand the architecture | [Hub, agents and Nodes](docs/architecture.mdx) · [Architectural Charter](docs/design/architecture-charter.md) | [Server, shared core and clients](conn/docs/architecture.mdx) |
 | Integrate a client | [Hub HTTP API](docs/api/overview.mdx) · [MCP tools](docs/api/mcp/tools.mdx) · [Live events](docs/concepts/live-events.mdx) | [Server wire protocol](conn/docs/reference/wire-protocol.mdx) · [MCP tools](conn/docs/reference/mcp-tools.mdx) |
 | Follow work across products | [Follow an Operation](docs/guides/follow-an-operation.mdx) · [Get an Instance session](docs/api/conn/environment-session.mdx) | [Start a thread on an Orbit Project](conn/docs/flows/orbit-project-thread.mdx) |
