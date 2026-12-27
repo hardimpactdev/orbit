@@ -1275,8 +1275,8 @@ async fn task_teardown_safety_completion_keeps_an_accepted_commit_parked_on_a_ch
 }
 
 /// The first delivery of a task whose implementer left `work` in a clean checkout and needed the correction only for its
-/// receipt: it is accepted, checked, published and approved, and the task parks. Then the pull request merges.
-async fn receipt_only_correction_merged(work: orbit_proto::conn::Work) -> (i64, Arc<Fake>) {
+/// receipt: it is accepted, checked, published as a draft and approved by the reviewer. Its CI has not settled.
+async fn corrected_delivery_reviewed(work: orbit_proto::conn::Work) -> (i64, Arc<Fake>) {
     let group = task_with_instance().await;
     let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
@@ -1299,6 +1299,20 @@ async fn receipt_only_correction_merged(work: orbit_proto::conn::Work) -> (i64, 
     let approval = super::super::review_guard_tests::approval_of(&commit(HEAD));
     let files = [(review.as_str(), ReceiptFile::Present(approval.to_string()))];
     Box::pin(end_turn(&fake, &reviewer, "run-3", &files)).await;
+    assert_eq!(only_work(task).await.is_some(), {
+        let work = fake.work_reply.lock().unwrap().clone().unwrap().unwrap();
+        reconciled(&work).only_head()
+    });
+    (task, fake)
+}
+
+async fn only_work(task: i64) -> Option<Commit> {
+    store::workflow(task).await.unwrap().unwrap().only_work
+}
+
+/// [`corrected_delivery_reviewed`], then green CI: the approved task parks and its pull request merges.
+async fn receipt_only_correction_merged(work: orbit_proto::conn::Work) -> (i64, Arc<Fake>) {
+    let (task, fake) = corrected_delivery_reviewed(work).await;
     observe_ci(task, &commit(HEAD), CiOutcome::Green, None)
         .await
         .unwrap();
@@ -1352,6 +1366,95 @@ async fn task_teardown_safety_a_merge_completes_a_corrected_delivery_that_was_al
     assert_eq!(calls_of(&fake, "instance_wake"), 0);
     assert_eq!(calls_of(&fake, "task_work"), reads);
     assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+}
+
+/// [`corrected_delivery_reviewed`], then red CI on the approved draft: its repair turn is queued and not sent.
+async fn red_ci_repair_queued() -> (i64, Arc<Fake>) {
+    let (task, fake) = Box::pin(corrected_delivery_reviewed(handed(&|_| {}))).await;
+    observe_ci(task, &commit(HEAD), CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &commit(HEAD), Some("lint (failure)")))
+            .await
+            .unwrap()
+    );
+    assert_eq!(only_work(task).await, Some(commit(HEAD)));
+    (task, fake)
+}
+
+/// CI turns green on the approved head after all: the repair round is given up and the approval stands again.
+async fn recovers_green(task: i64, draft: PullDraftState) {
+    assert!(
+        tasks::transaction(recover_green_rerun(task, &commit(HEAD), draft))
+            .await
+            .unwrap()
+    );
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(&saved.step, Step::Approved(at) if *at == commit(HEAD)));
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+}
+
+/// A repair turn may leave work behind although its round is given up. The approved head's earlier proof ends when the
+/// turn goes out, so the merge reads the Instance again and keeps the file.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_green_rerun_keeps_what_its_abandoned_repair_left(
+    _app: Application,
+) {
+    let (task, fake) = Box::pin(red_ci_repair_queued()).await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert_eq!(only_work(task).await, None);
+    let thread = thread_of(task).await;
+    // The worker leaves a file it does not recognize alone, also after its one correction.
+    *fake.work_reply.lock().unwrap() = Some(Ok(uncommitted(&["left.txt"])));
+    for run in ["run-4", "run-5"] {
+        Box::pin(end_turn(&fake, &thread, run, &[])).await;
+    }
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(row.attention.unwrap().reason, AttentionReason::UnsavedWork);
+    super::park_tests::parked(&fake).await;
+    crate::park::settled().await;
+
+    recovers_green(task, PullDraftState::Draft).await;
+    assert_eq!(only_work(task).await, None);
+    merge(task).await;
+    let reads = calls_of(&fake, "task_work");
+    for _ in 0..2 {
+        crate::merged::run_for_test(task).await.unwrap();
+        woken(&fake).await;
+        kept_after_merge(&fake, task, "left.txt").await;
+    }
+    assert!(calls_of(&fake, "task_work") > reads);
+}
+
+/// A repair Conn may have received counts as sent, also when its answer never came.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_an_unacknowledged_repair_ends_the_proof(_app: Application) {
+    let (task, fake) = Box::pin(red_ci_repair_queued()).await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(502, "conn.prompt_failed", "no answer"));
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert_eq!(only_work(task).await, None);
+}
+
+/// A repair that was never sent left nothing: the approved head keeps its proof and the task ends parked.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_green_rerun_before_the_repair_went_out_keeps_the_proof(
+    _app: Application,
+) {
+    let (task, fake) = Box::pin(red_ci_repair_queued()).await;
+    recovers_green(task, PullDraftState::Ready).await;
+    assert_eq!(only_work(task).await, Some(commit(HEAD)));
+    crate::park::consider(&fake.host(), task).await.unwrap();
+    super::park_tests::parked(&fake).await;
+    crate::park::settled().await;
+    merge(task).await;
+    let reads = calls_of(&fake, "task_work");
+    crate::merged::run_for_test(task).await.unwrap();
+    let (id, _, _) = fake.operation_inputs().pop().unwrap();
+    fake.settle(id).await;
+    ended(task, TaskStatus::Completed).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    assert_eq!(calls_of(&fake, "task_work"), reads);
 }
 
 /// Local work beside a clean HEAD does not stop its handoff, and is never taken for part of it.

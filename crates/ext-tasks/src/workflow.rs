@@ -260,7 +260,8 @@ struct Workflow {
     #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
     review: ReviewRounds,
     /// The commit of the last accepted automated delivery, when its Instance held no other local work then: no stash and
-    /// no commit outside it. Unset is no proof, as in a new round or a record saved before this was read.
+    /// no commit outside it. The next implementer turn drops it before it is sent, as that turn may leave work of its own
+    /// even when its round is given up later. Unset is no proof, also in a record saved before this was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     only_work: Option<Commit>,
     step: Step,
@@ -2409,6 +2410,8 @@ fn dispatch_inner<'a>(
                                 }
                             };
                             let restore = workflow.review.restore.take();
+                            let drops_proof =
+                                active.candidate.is_none() && workflow.only_work.take().is_some();
                             let result = async {
                                 if active.candidate.is_none()
                                     && let Some(head) = restore
@@ -2422,6 +2425,8 @@ fn dispatch_inner<'a>(
                                         publish::restore_draft(task, pr, &head).await?;
                                         restoring = false;
                                     }
+                                    store::save(task, &workflow).await?;
+                                } else if drops_proof {
                                     store::save(task, &workflow).await?;
                                 }
                                 relay::turn(host, task, handoff_id, target, text).await
