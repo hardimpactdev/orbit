@@ -1600,6 +1600,12 @@ pub(crate) mod fake {
         released(|| TcpListener::bind(placed(at)))
     }
 
+    /// Claims `at` for the route's next bind, after the route that held it has been closed: as [`bind_released`], it waits
+    /// for a concurrent `fork()` child to let go of the closed socket.
+    pub(crate) fn claim_released(at: SocketAddrV4) -> Claim {
+        released(|| claim(at)).unwrap_or_else(|e| panic!("{at} is not released: {e}"))
+    }
+
     fn released<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {

@@ -746,9 +746,9 @@ mod tests {
 
     use super::lifecycle::fake::{FakeHost, FakeOrigin, exit_error, model_files, ok};
     use super::route::fake::{
-        FakeGuest, bind_released, claim, claimed, claimed_guest, connect, echo, ended, holder,
-        open_stream, refused, refuses_now, retry_taken_port, routes_for, stand_in, status,
-        unbound_port, unreachable,
+        FakeGuest, bind_released, claim, claim_released, claimed, claimed_guest, connect, echo,
+        ended, holder, open_stream, refused, refuses_now, retry_taken_port, routes_for, stand_in,
+        status, unbound_port, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -1318,9 +1318,20 @@ mod tests {
         recovering(&host, &ports, &routes).unwrap();
         assert_eq!(routes.instances(), [7, 8]);
         routes.close(7);
+        let rc_claim7 = claim_released(rc7);
+        let claim7 = claim_released(at7);
         routes.open(7, at7).unwrap();
         assert_eq!(routes.at(Key::remote_control(7)), None);
-        assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
+        let waiting = recovering(&host, &ports, &routes).unwrap();
+        if !waiting.is_empty() {
+            // The pass closes the Conn route and binds its endpoint again at once. A child another test forks in between
+            // still holds the closed socket, so the Instance waits whole for the agent's next pass, which recovers it.
+            assert_eq!(waiting, [7]);
+            assert_eq!(routes.instances(), [8]);
+            drop((claim7, rc_claim7));
+            let _claims = [at7, rc7].map(claim_released);
+            assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
+        }
         assert_eq!(routes.at(Key::remote_control(7)), Some(rc7));
         assert_eq!(status(rc7, "/api/threads", Some(HELD)), 200);
 
