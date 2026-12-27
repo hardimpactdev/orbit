@@ -135,6 +135,15 @@ async fn within<T>(
     })?
 }
 
+/// How long `attachments.createUploadUrl` may take before the upload fails.
+const UPLOAD_URL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long an upload `POST` of `len` bytes may take, from connecting to the answer: a minute,
+/// and the time the bytes need at 128 KiB/s, so a slow link still gets a large file through.
+fn upload_post_deadline(len: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(60 + len as u64 / (128 * 1024))
+}
+
 /// `GET`s `url` and reads the whole body, within `deadline` when given. Needs a Tokio runtime.
 async fn download_bytes(
     http: reqwest::Client,
@@ -784,6 +793,9 @@ impl Connection {
 
     /// [`Connection::upload_chat_attachment`], reporting the share of bytes sent (0 to 1).
     ///
+    /// The `attachments.createUploadUrl` call and the `POST` each fail with a timeout once their
+    /// deadline passes. Neither error shows the signed upload URL.
+    ///
     /// # Errors
     ///
     /// As [`Connection::upload_chat_attachment`].
@@ -821,56 +833,40 @@ impl Connection {
             }),
         };
 
-        let prepared = self
-            .call::<conn_contract::rpc::attachments::create_upload_url::Payload, conn_contract::rpc::attachments::create_upload_url::Success>(
-                "attachments.createUploadUrl",
-                &payload,
+        let this = self.clone();
+        let upload_mime = mime_type.clone();
+        let attachment_id = self
+            .run_on_tokio(
+                async move {
+                    let prepared: conn_contract::rpc::attachments::create_upload_url::Success =
+                        within(
+                            UPLOAD_URL_DEADLINE,
+                            "attachment upload url",
+                            this.call("attachments.createUploadUrl", &payload),
+                        )
+                        .await?;
+                    let upload_url = this.http_base_url.join(&prepared.relative_url)?;
+                    if upload_url.origin() != this.http_base_url.origin() {
+                        return Err(ClientError::Connection(
+                            "Unexpected attachment upload origin".into(),
+                        ));
+                    }
+                    within(
+                        upload_post_deadline(bytes.len()),
+                        "attachment upload",
+                        this.post_upload(upload_url, &upload_mime, bytes, progress),
+                    )
+                    .await?;
+                    Ok(prepared.attachment_id)
+                },
+                "attachment upload",
             )
             .await?;
-
-        let upload_url = self.http_base_url.join(&prepared.relative_url)?;
-        if upload_url.origin() != self.http_base_url.origin() {
-            return Err(ClientError::Connection(
-                "Unexpected attachment upload origin".into(),
-            ));
-        }
-        let http = self.http.clone();
-        let bearer = self.bearer.read().ok().and_then(|g| g.clone());
-        let upload_mime = mime_type.clone();
-
-        self.run_on_tokio(
-            async move {
-                let mut req = http
-                    .post(upload_url)
-                    .header(reqwest::header::CONTENT_TYPE, upload_mime.as_str())
-                    .header(reqwest::header::CONTENT_LENGTH, bytes.len())
-                    .body(reqwest::Body::wrap(uploads::ProgressBody::new(
-                        bytes, progress,
-                    )));
-                if let Some(token) = bearer {
-                    req = req.bearer_auth(token);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|err| ClientError::Connection(err.to_string()))?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(ClientError::Connection(format!(
-                        "attachment upload failed ({status}): {body}"
-                    )));
-                }
-                Ok(())
-            },
-            "attachment upload",
-        )
-        .await?;
 
         if image_mime.is_some() {
             Ok(ChatAttachment::Image(ChatImageAttachment {
                 r#type: lit::Image,
-                id: prepared.attachment_id,
+                id: attachment_id,
                 name,
                 mime_type,
                 size_bytes,
@@ -879,13 +875,46 @@ impl Connection {
         } else {
             Ok(ChatAttachment::File(ChatFileAttachment {
                 r#type: lit::File,
-                id: prepared.attachment_id,
+                id: attachment_id,
                 name,
                 mime_type,
                 size_bytes,
                 source: None,
             }))
         }
+    }
+
+    /// `POST`s an upload's bytes to its signed URL. An error names neither the URL nor the
+    /// answer's body, which may quote it.
+    async fn post_upload(
+        &self,
+        url: url::Url,
+        mime_type: &str,
+        bytes: Vec<u8>,
+        progress: Arc<dyn Fn(f32) + Send + Sync>,
+    ) -> Result<(), ClientError> {
+        let mut req = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, mime_type)
+            .header(reqwest::header::CONTENT_LENGTH, bytes.len())
+            .body(reqwest::Body::wrap(uploads::ProgressBody::new(
+                bytes, progress,
+            )));
+        if let Some(token) = self.bearer.read().ok().and_then(|g| g.clone()) {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| ClientError::Connection(err.without_url().to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ClientError::Connection(format!(
+                "attachment upload failed ({})",
+                resp.status()
+            )));
+        }
+        Ok(())
     }
 
     /// Downloads a stored chat attachment (`assets.createUrl` for an `attachment` resource,
