@@ -509,10 +509,17 @@ fn read_process(
 /// that runs and the one that replaces it both answer this. Ask only a process that holds the port, since the session
 /// goes to whoever does.
 fn serves(at: SocketAddrV4, service: &ConnServer) -> bool {
-    conn_guest::with_provider_session(at, &|args| service.conn_server.cli(args), |token| {
-        conn_guest::session_environment(at, token)
-    })
-    .is_ok_and(|id| id == service.conn_server.environment_id)
+    let result =
+        conn_guest::with_provider_session(at, &|args| service.conn_server.cli(args), |token| {
+            conn_guest::session_environment(at, token)
+        });
+    let reason = match &result {
+        Ok(id) if *id == service.conn_server.environment_id => return true,
+        Ok(_) => "environment ID mismatch",
+        Err(reason) => reason.as_str(),
+    };
+    tracing::warn!(reason, "host Conn Server identity check failed");
+    false
 }
 
 pub(super) struct PreparedRefresh {

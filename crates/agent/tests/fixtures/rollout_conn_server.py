@@ -18,6 +18,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = 'fixture-only'
+# Only the process started before the rollout lacks the config and refresh routes.
+NO_CONFIG = pathlib.Path('no-config').exists()
 RUNTIME = pathlib.Path(os.environ.get('ROLLOUT_PROOF_RUNTIME', '/opt/orbit-runtime'))
 DRIVERS = {'claudeAgent': 'claude', 'codex': 'codex', 'antigravity': 'agy', 'grok': 'grok'}
 
@@ -76,6 +78,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {'status': 'ok', 'server': 'conn-server'})
         if path == '/.well-known/conn/environment':
             return self.answer(200, {'environmentId': read('state/environment-id')})
+        if path == '/api/auth/session':
+            authenticated = self.headers.get('Authorization') == f'Bearer {TOKEN}'
+            if NO_CONFIG and authenticated:
+                pathlib.Path('state/session-checked').touch()
+            return self.answer(200, {'authenticated': authenticated})
+        if NO_CONFIG and path == '/api/orbit/config':
+            return self.answer(404, {})
         if path.startswith('/api/orchestration/') and self.headers.get('X-Conn-Orchestration-Protocol') != '2':
             return self.answer(400, {'reason': 'invalid_command'})
         if not self.authorized():
@@ -96,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/api/auth/logout':
             return self.answer(200, {'ok': True})
         if self.path == '/api/orbit/providers/refresh':
+            if NO_CONFIG:
+                return self.answer(404, {})
             return self.answer(200, {'providers': providers()})
         if self.path == '/api/orbit/message':
             return self.message(body)

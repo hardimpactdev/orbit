@@ -382,6 +382,8 @@ fn requests(step: &str) -> Vec<&str> {
     match step {
         // The identity check signs out of the session it asked with.
         "env" | "foreign" => vec![step, "logout"],
+        "old-env" | "old-foreign" => vec!["no-config", "session", step, "logout"],
+        "wrong-session" => vec!["no-config", step, "logout"],
         "refresh" => vec!["config", "refresh"],
         "stale" => vec!["config", "stale", "stale"],
         _ => vec![step],
@@ -394,8 +396,6 @@ fn respond(stream: TcpStream, step: &str) {
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).unwrap(), 0)
     }
-    // A server that runs until it is replaced can lack the public document.
-    assert!(!request.contains("well-known"));
     if step == "refused" {
         reader
             .get_mut()
@@ -420,6 +420,15 @@ fn respond(stream: TcpStream, step: &str) {
             json!({"status":if step == "health" {"ok"} else {"failed"},"server":"conn-server"}),
         ),
         "logout" => ("POST /api/auth/logout", json!({})),
+        "no-config" => ("GET /api/orbit/config", json!({})),
+        "session" | "wrong-session" => (
+            "GET /api/auth/session",
+            json!({"authenticated":step == "session","detail":"synthetic-private"}),
+        ),
+        "old-env" | "old-foreign" => (
+            "GET /.well-known/conn/environment",
+            json!({"environmentId":if step == "old-env" {"fixture"} else {"another"}}),
+        ),
         "env" | "foreign" => {
             let id = if step == "env" { "fixture" } else { "another" };
             (
@@ -479,16 +488,17 @@ fn respond(stream: TcpStream, step: &str) {
     );
     assert_eq!(
         request.contains("\r\nAuthorization: Bearer synthetic-private\r\n"),
-        route != "GET /health"
+        !matches!(route, "GET /health" | "GET /.well-known/conn/environment")
     );
     assert_eq!(
         request.contains("\r\nX-Conn-Orchestration-Protocol: 2\r\n"),
         matches!(route, SHELL | THREAD)
     );
     let body = body.to_string();
+    let status = if step == "no-config" { 404 } else { 200 };
     write!(
         reader.get_mut(),
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
