@@ -182,9 +182,15 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     workflow::dispatch_with_host(host, task).await
 }
 
+/// Records that the task's pull request moved to a head Orbit did not push, in the caller's transaction, once its
+/// approval was carried there. It clears no flag and ends no round.
+pub(crate) async fn moved(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
+    record(task, pull, Utc::now()).await
+}
+
 /// Tells the bound [`TaskPublicationHook`], if any, about a committed publication. It returns at once and cannot fail
 /// the publication; a pull request whose repository GitHub did not name is not announced.
-async fn announce(task: i64, published: &PublishedPullRequest) {
+pub(crate) async fn announce(task: i64, published: &PublishedPullRequest) {
     let Some(repository_id) = published.repository_id else {
         return;
     };

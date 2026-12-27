@@ -671,9 +671,11 @@ pub(crate) async fn guard(
                 .map_err(|_| Refusal::new(500, "internal", "The task Instance ID is invalid."))?,
         };
         // Recorded only once the task branch was pushed and its pull request opened or updated.
-        let saved = crate::publish::pull_request(task.id)
-            .await?
-            .map(|pull| pull.commit);
+        let saved = match crate::publish::pull_request(task.id).await? {
+            // An update someone pushed on GitHub is not in the checkout, which still holds the delivery it updates.
+            Some(pull) => Some(workflow::carry::delivered_head(task.id, pull.commit).await?),
+            None => None,
+        };
         let problems = match read_work(&**host, call, check).await {
             Ok(work) => problems(&work, &expected(binding), saved.as_ref()),
             Err(error) => vec![format!(

@@ -338,8 +338,10 @@ wrap_request_handler! {
             };
             let url = CefString::from(&request.url()).to_string();
             if main_frame {
-                super::view::trace(&format!(
-                    "on_before_browse {url} gesture={user_gesture} redirect={is_redirect}"
+                super::view::trace(&crate::load_trace::before_browse(
+                    &url,
+                    user_gesture,
+                    is_redirect,
                 ));
             }
             let origin = self

@@ -228,11 +228,9 @@ impl Composer {
             action,
             ComposerSendAction::RedirectApprovals | ComposerSendAction::DeclineWithFeedback
         );
-        let still_uploading = self
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
-        if still_uploading {
+        // A message goes with every file of its draft or not at all: a failed one is retried or
+        // removed first.
+        if !self.attachments_ready() {
             return;
         }
         let ready_attachments: Vec<ChatAttachment> = self
@@ -329,6 +327,13 @@ impl Composer {
         });
         cx.emit(ComposerEvent::TypingGuard(TypingGuardInput::Send));
         cx.notify();
+    }
+
+    /// Whether every attached file has the reference a send needs.
+    pub(super) fn attachments_ready(&self) -> bool {
+        self.attachments
+            .iter()
+            .all(|a| matches!(a.status, AttachmentUploadStatus::Ready(_)))
     }
 
     /// What the pending question's panel needs from the composer (`pendingPanelActions`).

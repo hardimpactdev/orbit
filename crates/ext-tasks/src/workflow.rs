@@ -1,5 +1,6 @@
 //! Receipt-driven transitions. A task group has one active step and one Wave 2 lock.
 
+pub(crate) mod carry;
 mod context;
 mod failed_turn;
 pub(crate) mod store;
@@ -2073,8 +2074,8 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         _ => None,
     };
     // A draft is installed only by published(), after checking its delivery.
-    // Pending sends can already be in Conn. Only the hosted-evidence wait
-    // guarantees that the reviewer hasn't been sent.
+    // Pending sends can already be in Conn. Only the hosted-evidence wait and a
+    // carried approval guarantee that the reviewer hasn't been sent.
     let draft = workflow.review.draft.as_ref().filter(|draft| {
         !draft.ready
             && !workflow.review.held
@@ -2083,7 +2084,7 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
                 Step::Approved(commit) => draft.reviewed && *commit == draft.head,
                 Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
                     match &active.turn {
-                        Turn::Pending { .. } => draft.needs_evidence,
+                        Turn::Pending { .. } => draft.needs_evidence || draft.reviewed,
                         Turn::Accepted { terminal, .. } => *terminal && draft.reviewed,
                     }
                 }
@@ -2336,6 +2337,14 @@ fn dispatch_inner<'a>(
             let Step::Agent(active) = &workflow.step else {
                 return Ok(Ok(first_accepted));
             };
+            // A delivery that only updates an approved head from its target takes that approval, without a reviewer.
+            if carry::delivered(host, task, &workflow).await? {
+                // CI may have settled on the head already, and no verdict will come to look at it.
+                if let Some(arc) = arc_host {
+                    publish::follow_up(Arc::clone(arc), task, &Ok(())).await;
+                }
+                return Ok(Ok(first_accepted));
+            }
             // A turn the review round guard holds (`review_limit`) waits for `task:start`.
             if workflow.review.held || workflow.review.waiting() {
                 return Ok(Ok(first_accepted));
@@ -2407,10 +2416,8 @@ fn dispatch_inner<'a>(
                                 (Role::Reviewer, Some(commit)) => rpc::TaskTurnTarget::Review {
                                     target: Box::new(target),
                                     commit: commit.clone(),
-                                    base: match &workflow.merge_round {
-                                        Some(merge) => Some(merge.base.clone()),
-                                        None => store::checkout(task).await?.and_then(|c| c.base),
-                                    },
+                                    base: store::review_base(task, workflow.merge_round.as_ref())
+                                        .await?,
                                     round: match (&workflow.feedback_base, &workflow.merge_round) {
                                         (Some(base), _) => Some(base.clone()),
                                         (_, Some(merge)) => Some(merge.head.clone()),
@@ -4272,7 +4279,8 @@ pub(crate) async fn parkable_attention(
 /// Whether the commit a parked task stopped at is the one Orbit published, and was the only local work when its delivery
 /// was accepted. Then its Instance holds nothing else of the task: no delivery that was checked or approved but not
 /// published, nothing a turn without an accepted handoff left, and no stash or commit beside the delivery. A turn the
-/// review limit holds was never sent, so the rejected commit is the last one. Anything else is no proof.
+/// review limit holds was never sent, so the rejected commit is the last one. A published head the approval was carried to
+/// on GitHub stands for the delivery it updates. Anything else is no proof.
 pub(crate) async fn parked_work_published(task: i64) -> HostResult<bool> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
@@ -4284,8 +4292,9 @@ pub(crate) async fn parked_work_published(task: i64) -> HostResult<bool> {
         Step::Agent(_) | Step::InteractiveIdle { .. } => None,
     };
     match last {
-        Some(commit) if workflow.only_work.as_ref() == Some(commit) => {
-            publish::already_published(task, commit).await
+        Some(commit) if publish::already_published(task, commit).await? => {
+            let delivered = carry::delivered_head(task, commit.clone()).await?;
+            Ok(workflow.only_work == Some(delivered))
         }
         _ => Ok(false),
     }
@@ -7633,16 +7642,14 @@ pub(crate) async fn page_state(
             && workflow.publish_operation.is_none()
             && !editing(task, Some(&workflow))
             && let Step::Approved(commit) = workflow.step
-            && data
-                .card
-                .pull
-                .as_ref()
-                .is_some_and(|pull| pull.commit == commit)
+            && let Some(pull) = data.card.pull.as_ref()
+            && pull.commit == commit
         {
             candidates.insert(
                 task.id,
                 (
                     task,
+                    pull.number,
                     HeldApproval {
                         commit,
                         approval_id: workflow.review_approval_id,

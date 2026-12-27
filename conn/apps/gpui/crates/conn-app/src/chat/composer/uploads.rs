@@ -71,14 +71,17 @@ impl Composer {
         self.upload_queues.retain(|q| q.server != server);
         let uploads = Uploads::new(connection.clone());
         uploads.set_codec(Arc::new(upload_codec::DesktopImageCodec));
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, Option<UploadStatus>)>();
-        uploads.set_listener(Arc::new(move |id, status| {
-            let _ = tx.unbounded_send((id.to_owned(), status.cloned()));
+        // The events only say which upload changed. Its state is read from the queue when the
+        // event gets here, so an event a retry or a removal overtook applies nothing old.
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+        uploads.set_listener(Arc::new(move |id, _| {
+            let _ = tx.unbounded_send(id.to_owned());
         }));
         let queue = uploads.clone();
         let events = cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
-            while let Some((id, status)) = rx.next().await {
+            while let Some(id) = rx.next().await {
+                let status = queue.status(&id);
                 let ready = matches!(status, Some(UploadStatus::Ready))
                     .then(|| queue.uploaded(&id))
                     .flatten();
