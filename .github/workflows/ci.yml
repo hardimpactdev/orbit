@@ -1107,9 +1107,8 @@ jobs:
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
           [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
           chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/target" "$work_root/tmp"
+          mkdir -m 700 "$work_root/tmp"
           {
-            echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
@@ -1120,16 +1119,34 @@ jobs:
           CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           umask 077
+          if command -v sha256sum >/dev/null 2>&1; then
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | sha256sum | awk '{print $1}')"
+          else
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | shasum -a 256 | awk '{print $1}')"
+          fi
+          [[ "$slot_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Failed to compute release target cache slot digest" >&2; exit 1; }
+          slot_prefix="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
+          slot_prefix="${slot_prefix:0:24}"
+          [[ "$slot_prefix" =~ ^[A-Za-z0-9] ]] || slot_prefix="local"
+          slot="${slot_prefix}-${slot_hash}"
           cache_root="${HOME:?}/.cache/orbit-release-target"
-          target_dir="$cache_root/linux"
-          mkdir -p "$cache_root"
-          chmod 700 "$cache_root"
+          target_dir="$cache_root/linux/${slot}"
+          mkdir -p "$cache_root/linux"
+          chmod 700 "$cache_root" "$cache_root/linux"
           if [[ "$CLEAN_BUILD" == "true" && -d "$target_dir" ]]; then
             rm -rf -- "$target_dir"
           fi
           mkdir -p "$target_dir"
           chmod 700 "$target_dir"
+          size_kb="$(du -sk "$target_dir" 2>/dev/null | awk '{print $1+0}')"
+          if (( size_kb > 4194304 )); then
+            echo "Pruning oversized self-hosted release target ($((size_kb / 1024)) MiB): $target_dir"
+            rm -rf -- "$target_dir"
+            mkdir -p "$target_dir"
+            chmod 700 "$target_dir"
+          fi
           echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
           if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
@@ -1373,9 +1390,8 @@ jobs:
           trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
           [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
           chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/target" "$work_root/tmp"
+          mkdir -m 700 "$work_root/tmp"
           {
-            echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
@@ -1386,10 +1402,22 @@ jobs:
           CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           umask 077
-          slot="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
-          [[ -n "$slot" ]] || slot="local"
-          target_dir="${HOME:?}/.cache/orbit-ci-release-agent/${slot}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | sha256sum | awk '{print $1}')"
+          else
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | shasum -a 256 | awk '{print $1}')"
+          fi
+          [[ "$slot_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Failed to compute release target cache slot digest" >&2; exit 1; }
+          slot_prefix="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
+          slot_prefix="${slot_prefix:0:24}"
+          [[ "$slot_prefix" =~ ^[A-Za-z0-9] ]] || slot_prefix="local"
+          slot="${slot_prefix}-${slot_hash}"
+          cache_root="${HOME:?}/.cache/orbit-ci-release-agent"
+          target_dir="$cache_root/${slot}"
+          mkdir -p "$cache_root"
+          chmod 700 "$cache_root"
           if [[ "$CLEAN_BUILD" == "true" && -d "$target_dir" ]]; then
             rm -rf -- "$target_dir"
           fi
