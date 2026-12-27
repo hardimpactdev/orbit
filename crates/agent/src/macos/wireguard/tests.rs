@@ -1518,19 +1518,38 @@ fn loopback_peer(key: String, port: u16, host: u8) -> orbit_proto::lan_route::La
     }
 }
 
-/// A connected manager that owns one loopback UDP port for the whole test. Every bind gets a clone of the held socket,
-/// so no parallel test can take the port between a shutdown and the restore that needs it back.
-fn lan_manager(dir: &Path, key: &str, host: u8) -> (WireGuardManager, Ends) {
+/// A connected manager that owns one loopback UDP port for the whole test, so no parallel test can take the port between
+/// a shutdown and the restore that needs it back.
+struct LanFixture {
+    wg: WireGuardManager,
+    ends: Ends,
+    held: std::net::UdpSocket,
+}
+
+impl LanFixture {
+    /// A clone of the held socket, for a test that sends from the engine's own port.
+    fn socket(&self) -> std::net::UdpSocket {
+        self.held.try_clone().unwrap()
+    }
+}
+
+/// Every bind gets a clone of the held socket. Only the first connect may leave the port open: a later bind must ask for
+/// the port the order persisted, as the real one would get another port without it.
+fn lan_manager(dir: &Path, key: &str, host: u8) -> LanFixture {
     let held = bind_loopback(None).unwrap();
     let held_port = held.local_addr().unwrap().port();
+    let socket = held.try_clone().unwrap();
+    let connected = std::sync::atomic::AtomicBool::new(false);
     let (base, ends) = mock_manager(dir, Arc::default());
     let backend = Backend {
         bind_socket: Arc::new(move |port| {
+            let first = !connected.swap(true, Ordering::SeqCst);
             assert!(
-                port.is_none_or(|port| port == held_port),
-                "asked for UDP port {port:?}, the fixture holds {held_port}"
+                port == Some(held_port) || (first && port.is_none()),
+                "asked for UDP port {port:?} (first bind: {first}), the fixture holds {held_port}"
             );
-            held.try_clone()
+            socket
+                .try_clone()
                 .map_err(|e| format!("clone the held UDP socket: {e}"))
         }),
         ..base.backend.clone()
@@ -1543,7 +1562,7 @@ fn lan_manager(dir: &Path, key: &str, host: u8) -> (WireGuardManager, Ends) {
     );
     wg.import("home", None, &profile).unwrap();
     wg.connect("home").unwrap();
-    (wg, ends)
+    LanFixture { wg, ends, held }
 }
 
 fn controller(
@@ -1566,8 +1585,8 @@ async fn restart_pair(restart: usize) {
     let pair = [0, 1].map(|i| lan_manager(dirs[i].path(), keys[i], hosts[i]));
     let ports = pair
         .each_ref()
-        .map(|(wg, _)| wg.current_handle().unwrap().rebind_port(None).unwrap());
-    for (i, (wg, _)) in pair.iter().enumerate() {
+        .map(|side| side.wg.current_handle().unwrap().rebind_port(None).unwrap());
+    for (i, LanFixture { wg, .. }) in pair.iter().enumerate() {
         let other = 1 - i;
         wg.apply_lan_peers_order(&WireGuardLanPeers {
             lan_ip: Some("192.168.1.180".parse().unwrap()),
@@ -1581,8 +1600,12 @@ async fn restart_pair(restart: usize) {
         .unwrap();
     }
     let survivor = 1 - restart;
-    let (wg, ends) = &pair[restart];
-    let (other, other_ends) = &pair[survivor];
+    let LanFixture { wg, ends, .. } = &pair[restart];
+    let LanFixture {
+        wg: other,
+        ends: other_ends,
+        ..
+    } = &pair[survivor];
     let stop = CancellationToken::new();
     let old_stop = stop.child_token();
     let old_controller = controller(wg, Arc::default(), &old_stop);
@@ -1676,14 +1699,14 @@ const MARKER: &[u8] = b"marker";
 struct HandPeer {
     tunn: Tunn,
     udp: tokio::net::UdpSocket,
-    /// A clone of the socket the manager holds, and its address.
+    /// A clone of the socket the fixture holds, and its address.
     engine_udp: std::net::UdpSocket,
     engine: SocketAddr,
 }
 
 impl HandPeer {
-    async fn new(wg: &WireGuardManager) -> Self {
-        let engine_udp = (wg.backend.bind_socket)(None).unwrap();
+    async fn new(fixture: &LanFixture) -> Self {
+        let engine_udp = fixture.socket();
         let port = engine_udp.local_addr().unwrap().port();
         Self {
             tunn: Self::session(),
@@ -1835,8 +1858,9 @@ fn assert_probe_requested(wg: &WireGuardManager) {
 async fn lan_restart_by_hand_restarted_side_probes_confirms_and_recovers() {
     or_hung(async {
         let dir = tempfile::tempdir().unwrap();
-        let (wg, ends) = lan_manager(dir.path(), KEY_A, 6);
-        let mut peer = HandPeer::new(&wg).await;
+        let fixture = lan_manager(dir.path(), KEY_A, 6);
+        let mut peer = HandPeer::new(&fixture).await;
+        let LanFixture { wg, ends, .. } = fixture;
         assert_probe_requested(&wg);
         wg.apply_lan_peers_order(&peer.order()).unwrap();
         peer.answer_probe(&wg).await;
@@ -1866,8 +1890,9 @@ async fn lan_restart_by_hand_restarted_side_probes_confirms_and_recovers() {
 async fn lan_restart_by_hand_survivor_side_answers_and_recovers() {
     or_hung(async {
         let dir = tempfile::tempdir().unwrap();
-        let (wg, ends) = lan_manager(dir.path(), KEY_A, 6);
-        let mut peer = HandPeer::new(&wg).await;
+        let fixture = lan_manager(dir.path(), KEY_A, 6);
+        let mut peer = HandPeer::new(&fixture).await;
+        let LanFixture { wg, ends, .. } = fixture;
         wg.apply_lan_peers_order(&peer.order()).unwrap();
         peer.answer_probe(&wg).await;
         let mut device = ends.lock().unwrap().pop().unwrap();
@@ -1902,7 +1927,9 @@ async fn lan_restart_by_hand_survivor_side_answers_and_recovers() {
 #[tokio::test]
 async fn lan_restart_unanswered_probe_keeps_deadline() {
     let dir = tempfile::tempdir().unwrap();
-    let (wg, _ends) = lan_manager(dir.path(), KEY_A, 6);
+    let LanFixture {
+        wg, ends: _ends, ..
+    } = lan_manager(dir.path(), KEY_A, 6);
     let handle = wg.current_handle().unwrap();
     let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
