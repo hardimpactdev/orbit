@@ -445,8 +445,14 @@ impl ThreadPanels {
     }
 
     /// Reads back what [`Self::save`] wrote, for threads this session has not shown or prepared
-    /// yet. Returns the restored browser tabs with the address each should load.
-    pub fn restore(&mut self, saved: SavedThreadPanels) -> Vec<(BrowserTabId, String)> {
+    /// yet. Returns the restored browser tabs with the address each should load. `shown` is the
+    /// shown thread's tabs, which share the id range.
+    pub fn restore(
+        &mut self,
+        saved: SavedThreadPanels,
+        shown: &mut RightPanelTabs,
+    ) -> Vec<(BrowserTabId, String)> {
+        self.next_browser = self.next_browser.max(shown.next_browser);
         let mut addresses = Vec::new();
         // Saved newest first; recency is oldest first.
         for thread in saved.threads.into_iter().rev() {
@@ -485,6 +491,7 @@ impl ThreadPanels {
             self.recency.push(thread.owner.clone());
             self.parked.insert(thread.owner, panel);
         }
+        shown.next_browser = self.next_browser;
         addresses
     }
 
@@ -492,11 +499,15 @@ impl ThreadPanels {
     /// update handover). Every panel here, the shown thread's too, is replaced or dropped; the
     /// shown owner is cleared, so the caller's next [`Self::switch`] puts its saved panel (or a
     /// fresh one) in place. Browser ids keep counting up.
-    pub fn restore_replacing(&mut self, saved: SavedThreadPanels) -> Vec<(BrowserTabId, String)> {
+    pub fn restore_replacing(
+        &mut self,
+        saved: SavedThreadPanels,
+        shown: &mut RightPanelTabs,
+    ) -> Vec<(BrowserTabId, String)> {
         self.parked.clear();
         self.recency.clear();
         self.owner = None;
-        self.restore(saved)
+        self.restore(saved, shown)
     }
 
     fn touch(&mut self, owner: &PanelOwner) {
@@ -931,7 +942,10 @@ mod tests {
         );
         assert!(panels.forget(&primary).is_empty());
         let mut fresh = ThreadPanels::default();
-        fresh.restore(SavedThreadPanels::from_json(&json).expect("this format"));
+        fresh.restore(
+            SavedThreadPanels::from_json(&json).expect("this format"),
+            &mut RightPanelTabs::default(),
+        );
         let mut restored = ThreadPanel::default();
         fresh.switch(Some(primary), &mut restored);
         assert_eq!(
@@ -963,7 +977,7 @@ mod tests {
         let json = panels.save(&shown, |_| None).to_json();
         let saved = SavedThreadPanels::from_json(&json).expect("this format");
         let mut fresh = ThreadPanels::default();
-        fresh.restore(saved);
+        fresh.restore(saved, &mut RightPanelTabs::default());
         let mut restored = ThreadPanel::default();
         fresh.switch(Some("a".into()), &mut restored);
         assert_eq!(
@@ -987,7 +1001,10 @@ mod tests {
         panels.switch(Some("a".into()), &mut shown);
         shown.tabs.add(RightPanelTab::Terminal);
         assert!(
-            panels.restore(saved.clone()).is_empty() && panels.owner().is_some(),
+            panels
+                .restore(saved.clone(), &mut RightPanelTabs::default())
+                .is_empty()
+                && panels.owner().is_some(),
             "a plain restore leaves the shown thread alone"
         );
         // "b" is parked here but gone from the snapshot (its last tab closed during warm-up).
@@ -995,7 +1012,7 @@ mod tests {
         shown.tabs.add(RightPanelTab::Terminal);
         shown.open = true;
         panels.switch(Some("a".into()), &mut shown);
-        panels.restore_replacing(saved);
+        panels.restore_replacing(saved, &mut RightPanelTabs::default());
         assert_eq!(panels.owner(), None);
         panels.switch(Some("a".into()), &mut shown);
         assert_eq!(shown.tabs.tabs(), [PanelSurface::Kind(RightPanelTab::Diff)]);
@@ -1007,6 +1024,34 @@ mod tests {
             gone.tabs.tabs().is_empty() && !gone.open,
             "an absent owner is dropped"
         );
+    }
+
+    /// A browser id names one tab: an address waiting for a restored tab never reaches one the
+    /// shown thread opened, before the restore or after it.
+    #[test]
+    fn restored_browser_tabs_share_no_id_with_the_shown_thread() {
+        let mut writer = ThreadPanels::default();
+        let mut written = ThreadPanel::default();
+        writer.switch(Some("a".into()), &mut written);
+        written.tabs.new_browser();
+        let saved = writer.save(&written, |_| Some("https://a.test/".to_owned()));
+
+        for replacing in [false, true] {
+            let mut panels = ThreadPanels::default();
+            let mut shown = ThreadPanel::default();
+            panels.switch(Some("b".into()), &mut shown);
+            let before = shown.tabs.new_browser();
+            let restored = if replacing {
+                panels.restore_replacing(saved.clone(), &mut shown.tabs)
+            } else {
+                panels.restore(saved.clone(), &mut shown.tabs)
+            };
+            let after = shown.tabs.new_browser();
+            let [(id, _)] = &restored[..] else {
+                panic!("one saved browser tab, not {restored:?}");
+            };
+            assert!(![before, after].contains(id), "replacing: {replacing}");
+        }
     }
 
     #[test]
@@ -1044,7 +1089,7 @@ mod tests {
             "newest first; an untouched thread is not written"
         );
         let mut fresh = ThreadPanels::default();
-        let addresses = fresh.restore(saved);
+        let addresses = fresh.restore(saved, &mut RightPanelTabs::default());
         let [(restored_id, url)] = addresses.as_slice() else {
             panic!("one browser tab to load")
         };
@@ -1129,7 +1174,7 @@ mod tests {
         let mut fresh = ThreadPanels::default();
         let mut live = ThreadPanel::default();
         fresh.switch(Some("a".into()), &mut live);
-        fresh.restore(read);
+        fresh.restore(read, &mut RightPanelTabs::default());
         assert!(live.tabs.tabs().is_empty());
     }
 
@@ -1189,7 +1234,7 @@ mod tests {
 
         let mut restored = ThreadPanels::default();
         let mut restored_shown = ThreadPanel::default();
-        restored.restore(parsed);
+        restored.restore(parsed, &mut RightPanelTabs::default());
         restored.switch(Some("a".into()), &mut restored_shown);
         assert_eq!(restored_shown.tabs.active(), Some(&addon_surface));
         assert_eq!(

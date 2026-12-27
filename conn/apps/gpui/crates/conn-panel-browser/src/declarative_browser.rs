@@ -132,15 +132,9 @@ pub fn set_test_enabled(enabled: Option<bool>) -> TestDeclarativeBrowserGuard {
         *slot.borrow_mut() = enabled;
         prev
     });
-    // Avoid spawning an external `conn-browser-panel` child on the Tokio runtime inside
-    // deterministic GPUI `TestAppContext` tests (which forbid off-thread scheduler wakes).
-    let previous_binary = TEST_BINARY_OVERRIDE.with(|slot| {
-        let prev = slot.borrow().clone();
-        if enabled == Some(true) {
-            *slot.borrow_mut() = Some(Some(PathBuf::from("/nonexistent/conn-browser-panel-test")));
-        }
-        prev
-    });
+    // No binary is pinned, so the panel draws its built-in toolbar and page: `resolve_binary_path`
+    // finds none in tests, and deterministic GPUI tests forbid a child's off-thread wakes.
+    let previous_binary = TEST_BINARY_OVERRIDE.with(|slot| slot.replace(None));
     TestDeclarativeBrowserGuard {
         previous_enabled,
         previous_binary,
@@ -394,13 +388,14 @@ pub struct DeclarativeBrowserPanel {
     /// Saved titles of parked surfaces evicted by [`MAX_PARKED_SURFACES`].
     parked_titles: HashMap<String, String>,
     active_surface_id: Option<String>,
-    pending_initial_url: Option<String>,
     preview_handles: Option<Arc<Handles>>,
     direct_host_handle: Option<Arc<BrowserHandle>>,
     tab_surfaces: HashMap<BrowserTabId, String>,
     tab_owners: HashMap<BrowserTabId, String>,
     active_tab_id: Option<BrowserTabId>,
+    /// Addresses waiting for their tab's page to be made.
     pending_tab_urls: HashMap<BrowserTabId, (String, Navigation)>,
+    /// Addresses waiting for a surface no tab is bound to.
     pending_surface_urls: HashMap<String, (String, Navigation)>,
     #[cfg(any(test, feature = "test-support"))]
     inbound_observer: Option<UnboundedSender<PanelInbound>>,
@@ -464,7 +459,6 @@ impl DeclarativeBrowserPanel {
             surfaces_by_use: Vec::new(),
             parked_titles: HashMap::new(),
             active_surface_id: None,
-            pending_initial_url: None,
             preview_handles: None,
             direct_host_handle: None,
             tab_surfaces: HashMap::new(),
@@ -817,14 +811,25 @@ impl DeclarativeBrowserPanel {
             let page = entry.browser.read(cx);
             let (url, title) = (page.page_url(), page.tab_title());
             drop(entry);
-            self.pending_surface_urls
-                .insert(sid.clone(), (url.clone(), Navigation::Restore));
-            self.parked_titles.insert(sid.clone(), title);
-            for (&tab_id, bound_sid) in &self.tab_surfaces {
-                if bound_sid == &sid {
-                    self.pending_tab_urls
-                        .insert(tab_id, (url.clone(), Navigation::Restore));
-                }
+            self.queue_surface_url(&sid, url, Navigation::Restore);
+            self.parked_titles.insert(sid, title);
+        }
+    }
+
+    /// Keeps `url` until `surface_id`'s page is made: with the tab bound to it, so no later tab
+    /// that reuses the surface id can load it.
+    fn queue_surface_url(&mut self, surface_id: &str, url: String, source: Navigation) {
+        let tab = self
+            .tab_surfaces
+            .iter()
+            .find_map(|(tab, sid)| (sid == surface_id).then_some(*tab));
+        match tab {
+            Some(tab) => {
+                self.pending_tab_urls.insert(tab, (url, source));
+            }
+            None => {
+                self.pending_surface_urls
+                    .insert(surface_id.to_owned(), (url, source));
             }
         }
     }
@@ -896,6 +901,7 @@ impl DeclarativeBrowserPanel {
         surface_id
     }
 
+    /// Gives `tab_id` an address to load as `source` says, once its page is made.
     pub fn queue_tab_url(
         &mut self,
         tab_id: BrowserTabId,
@@ -905,8 +911,8 @@ impl DeclarativeBrowserPanel {
     ) {
         if let Some(surface_id) = self.tab_surfaces.get(&tab_id).cloned()
             && let Some(browser) = self.surfaces.get(&surface_id).map(|e| e.browser.clone())
-            && browser.update(cx, |b, _| b.queue_initial_url(url.clone()))
         {
+            Self::apply_navigation(&browser, url, source, cx);
             return;
         }
         self.pending_tab_urls.insert(tab_id, (url, source));
@@ -975,48 +981,27 @@ impl DeclarativeBrowserPanel {
         Some(browser)
     }
 
-    /// Navigates `tab_id` (or the active surface) and syncs `PageFacts`, `RightPanel` title/URL,
-    /// and `PanelInbound::BrowserState` to `conn-browser-panel`.
+    /// Navigates `tab_id` and syncs `PageFacts`, `RightPanel` title/URL, and
+    /// `PanelInbound::BrowserState` to `conn-browser-panel`. A tab without a page keeps the
+    /// address until its page is made.
     pub fn navigate_tab(
         &mut self,
-        tab_id: Option<BrowserTabId>,
+        tab_id: BrowserTabId,
         owner_key: &str,
         url: String,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.navigate_tab_with_source(tab_id, owner_key, url, Navigation::User, window, cx);
-    }
-
-    pub fn navigate_tab_with_source(
-        &mut self,
-        tab_id: Option<BrowserTabId>,
-        owner_key: &str,
-        url: String,
-        source: Navigation,
-        window: Option<&mut Window>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let surface_id = match tab_id {
-            Some(id) => Some(self.bind_tab(id, owner_key, window, cx)),
-            None => self.active_surface_id.clone(),
-        };
-        let Some(surface_id) = surface_id else {
-            self.navigate(url, cx);
-            return;
-        };
+        // `url` replaces an address that still waits for this tab.
+        self.pending_tab_urls.remove(&tab_id);
+        let surface_id = self.bind_tab(tab_id, owner_key, window, cx);
         if let Some(browser) = self.surfaces.get(&surface_id).map(|e| e.browser.clone()) {
-            Self::apply_navigation(&browser, url, source, cx);
+            Self::apply_navigation(&browser, url, Navigation::User, cx);
             self.send_surface_state(&surface_id, cx);
         } else {
-            if let Some(id) = tab_id {
-                self.pending_tab_urls.insert(id, (url.clone(), source));
-            }
-            self.pending_surface_urls
-                .insert(surface_id.clone(), (url.clone(), source));
-            if let Some(id) = tab_id
-                && let Some(handle) = self.handle_for_tab(id)
-            {
+            self.pending_tab_urls
+                .insert(tab_id, (url.clone(), Navigation::User));
+            if let Some(handle) = self.handle_for_tab(tab_id) {
                 let blank = is_blank_page(&url);
                 if handle.set_facts(PageFacts {
                     url: if blank { String::new() } else { url.clone() },
@@ -1028,19 +1013,15 @@ impl DeclarativeBrowserPanel {
             }
             cx.emit(DeclarativeBrowserEvent::TitleChanged);
             cx.emit(DeclarativeBrowserEvent::AddressChanged);
-            if self.child.is_some() {
-                self.send_to_child(PanelInbound::BrowserState {
-                    surface_id,
-                    url,
-                    title: String::new(),
-                    loading: true,
-                    can_go_back: false,
-                    can_go_forward: false,
-                    appearance: None,
-                });
-            } else {
-                self.pending_initial_url = Some(url);
-            }
+            self.send_to_child(PanelInbound::BrowserState {
+                surface_id,
+                url,
+                title: String::new(),
+                loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+                appearance: None,
+            });
         }
         cx.notify();
     }
@@ -1054,15 +1035,8 @@ impl DeclarativeBrowserPanel {
         navigated_url: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(surface_id) = self
-            .tab_surfaces
-            .get(&tab_id)
-            .cloned()
-            .or_else(|| self.active_surface_id.clone())
-        else {
-            if let Some(url) = navigated_url {
-                self.navigate(url, cx);
-            }
+        // A report can outlive its tab. It never touches the page of another one.
+        let Some(surface_id) = self.tab_surfaces.get(&tab_id).cloned() else {
             return;
         };
         if let Some(browser) = self.surfaces.get(&surface_id).map(|e| e.browser.clone()) {
@@ -1338,18 +1312,6 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    pub fn navigate(&mut self, url: String, cx: &mut Context<'_, Self>) {
-        if self.child.is_some() {
-            self.send_to_child(PanelInbound::UiEvent {
-                id: "url.submit".to_owned(),
-                kind: UiEventKind::Submit { value: url },
-            });
-        } else {
-            self.pending_initial_url = Some(url);
-        }
-        cx.notify();
-    }
-
     /// Restarts the `conn-browser-panel` child in place without dropping any live [`BrowserPanel`]
     /// in `self.surfaces`.
     pub fn restart_child(&mut self, cx: &mut Context<'_, Self>) {
@@ -1549,18 +1511,6 @@ impl DeclarativeBrowserPanel {
             session.send(select_msg);
         }
 
-        if let Some(url) = self.pending_initial_url.take() {
-            let submit_msg = PanelInbound::UiEvent {
-                id: "url.submit".to_owned(),
-                kind: UiEventKind::Submit { value: url },
-            };
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(observer) = &self.inbound_observer {
-                let _ = observer.send(submit_msg.clone());
-            }
-            session.send(submit_msg);
-        }
-
         self.child_error = None;
         self.child = Some(session);
     }
@@ -1603,9 +1553,7 @@ impl DeclarativeBrowserPanel {
                     self.send_surface_state(surface_id, cx);
                 } else {
                     // Surface will be created when BrowserSlot renders; remember the target URL.
-                    self.pending_initial_url = None;
-                    self.pending_surface_urls
-                        .insert(surface_id.to_owned(), (url, Navigation::User));
+                    self.queue_surface_url(surface_id, url, Navigation::User);
                     self.active_surface_id = Some(surface_id.to_owned());
                 }
             }
@@ -2842,7 +2790,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             panel.update(cx, |p, cx| {
                 p.navigate_tab(
-                    Some(tab_id),
+                    tab_id,
                     "thread:t1",
                     "https://www.bol.com/".to_owned(),
                     Some(window),

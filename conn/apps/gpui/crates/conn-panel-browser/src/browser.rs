@@ -808,17 +808,6 @@ impl BrowserPanel {
         cx.notify();
     }
 
-    /// Queues an initial URL before CEF creates a view, if the tab is still blank.
-    pub fn queue_initial_url(&mut self, url: String) -> bool {
-        if self.view.borrow().is_none() && is_blank_page(&self.url) {
-            self.url = normalize_url(&url);
-            self.user_load = !is_blank_page(&self.url);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Syncs navigation facts after an external `preview_host` agent operation.
     pub fn sync_from_agent(&mut self, navigated_url: Option<String>, cx: &mut Context<'_, Self>) {
         if let Some(url) = navigated_url
