@@ -132,7 +132,15 @@ The VPN hub, `gateway.orbit`, the serving host and the message bus don't change.
 2. The Hub connects to it, which proves that it runs and that the network reaches it (`bus.target_unreachable` otherwise).
 3. One transaction makes the destination the one `active` `bus` Node and the source `removing`.
 4. The Hub leaves the old bus, connects to the new one and gives it the list of who may connect. Nodes and apps see the Hub go, ask it over HTTP where the bus is, and follow. No agent restarts, and a Mac's tunnel stays up.
-5. The source stops its `orbit-bus.service`.
+5. While both nodes are connected to the new bus, the source stops its `orbit-bus.service`.
+
+   When the source is the Hub's own Node and runs no Orbit Agent, the Hub stops and disables the unit itself. It doesn't run as root, so its host must allow its user that one command, in a file such as `/etc/sudoers.d/orbit-bus`. `bus.source_not_stopped` says why it failed:
+
+   ```text
+   orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.service
+   ```
+
+   Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a restart of the Hub would start the old bus again. `After=` is enough.
 
 An order that runs during the move goes on at its Node, and the Hub asks for its result again over the new bus.
 

@@ -8411,6 +8411,16 @@
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           },
+          "429": {
+            "description": "The Hub follows 16 live logs already (`log.limit`), with `follow=true`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The agent could not read the logs (`process.logs_failed`).",
             "content": {
@@ -20214,8 +20224,28 @@
               }
             }
           },
+          "409": {
+            "description": "A change of the node's identity or grants still runs (`node.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The message bus does not know the machine's present identity yet (`bus.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -22516,6 +22546,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "description": "The Hub follows 16 live logs already (`log.limit`), with `follow=true`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "502": {
             "description": "The node could not read the log or refused the stream (`instance.logs_failed`).",

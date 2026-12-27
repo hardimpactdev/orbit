@@ -16,8 +16,10 @@ sequenceDiagram
   %%> - requires active WireGuard peer identity (`403 peer.identity_unknown`)
   %%> - refuses cross-origin browser requests (`403 peer.origin_forbidden`)
   %%> - requires Hub access (`403 node_access.required`)
+  %%> - waits for a change of the caller's identity or grants that runs, for up to 10 seconds (`409 node.busy`)
+  %%> - the machine that asked still has the node's identity (`403 peer.identity_unknown`), and the bus confirmed that identity (`503 bus.unavailable`)
   alt refused
-    G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required<br/>422 validation.failed
+    G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required<br/>409 node.busy · 422 validation.failed · 503 bus.unavailable
     %%> Result:
     %%> - the standard error envelope and no ticket. A body that is no JSON object is `422`
   else allowed

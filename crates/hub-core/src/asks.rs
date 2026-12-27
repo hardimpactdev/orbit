@@ -13,6 +13,7 @@ use futures::future::BoxFuture;
 use laravel::context::Context;
 use orbit_bus_client::client::Serving;
 use orbit_bus_client::{Client, Error};
+use orbit_bus_proto::directory::Generation;
 use orbit_bus_proto::{Principal, Refusal, fleet};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,7 +25,8 @@ pub const INVALID: &str = "hub.request_invalid";
 /// The Hub could not answer. Its log says why.
 pub const FAILED: &str = "hub.failed";
 
-type Handler = dyn Fn(String, Bytes) -> BoxFuture<'static, Result<Bytes, Refusal>> + Send + Sync;
+type Handler =
+    dyn Fn(String, Generation, Bytes) -> BoxFuture<'static, Result<Bytes, Refusal>> + Send + Sync;
 
 /// Who answers what.
 #[derive(Clone, Default)]
@@ -57,8 +59,22 @@ impl Asks {
         T: Serialize,
         E: Into<Failure>,
     {
-        let handler: Arc<Handler> = Arc::new(move |node: String, payload| {
-            let answer = handler(node.clone(), payload);
+        self.on_credential(what, move |node, _, payload| handler(node, payload));
+    }
+
+    /// [`Self::on`], and `handler` also gets which of its credentials the node asked with. A new key may have ended them since
+    /// the bus let the request through.
+    pub fn on_credential<F, T, E>(
+        &self,
+        what: &'static str,
+        handler: impl Fn(String, Generation, Bytes) -> F + Send + Sync + 'static,
+    ) where
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Serialize,
+        E: Into<Failure>,
+    {
+        let handler: Arc<Handler> = Arc::new(move |node: String, generation, payload| {
+            let answer = handler(node.clone(), generation, payload);
             Box::pin(async move {
                 let failed = |why: &dyn std::fmt::Display| {
                     tracing::warn!(%node, what, error = %why, "a node's request failed");
@@ -79,7 +95,7 @@ impl Asks {
             .insert(what, handler);
     }
 
-    /// The answer to one request on `subject` from `from`.
+    /// The answer to one request on `subject` from `from` with its credentials of `generation`.
     ///
     /// # Errors
     /// A refusal, which the node gets.
@@ -87,6 +103,7 @@ impl Asks {
         &self,
         subject: &str,
         from: &Principal,
+        generation: Generation,
         payload: Bytes,
     ) -> Result<Bytes, Refusal> {
         let invalid = || Refusal::new(INVALID, "no node asks this");
@@ -106,7 +123,7 @@ impl Asks {
             .get(what)
             .cloned();
         match handler {
-            Some(handler) => handler(node.to_owned(), payload).await,
+            Some(handler) => handler(node.to_owned(), generation, payload).await,
             None => Err(Refusal::new(NOT_READY, "the Hub does not answer this yet")),
         }
     }
@@ -122,7 +139,8 @@ impl Asks {
         bus.serve_calls("hub.*.*", move |request| {
             let asks = asks.clone();
             context.clone().scope(async move {
-                asks.answer(&request.subject, &request.from, request.payload)
+                let (from, generation) = (&request.from, request.generation);
+                asks.answer(&request.subject, from, generation, request.payload)
                     .await
             })
         })
@@ -172,7 +190,8 @@ mod tests {
         });
         let ask = async |subject: &str, from: &str, payload: &'static str| {
             let from = Principal::Node(from.into());
-            let answer = asks.answer(subject, &from, Bytes::from_static(payload.as_bytes()));
+            let payload = Bytes::from_static(payload.as_bytes());
+            let answer = asks.answer(subject, &from, Generation::default(), payload);
             let answer = answer.await.map_err(|refusal| {
                 assert!(!refusal.message.contains("hunter2"), "{refusal}");
                 refusal.code

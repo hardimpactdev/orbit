@@ -1351,38 +1351,125 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
 }
 
 /// The Hub stops before the agent's answer to its removal reaches it. The agent leaves only once the Hub confirmed that it
-/// recorded the answer, so it is still there when the removal is asked for again.
+/// recorded the answer, so it is still there when the restarted Hub asks for it again.
 #[test]
-fn a_removal_whose_answer_was_lost_can_be_repeated() {
-    interrupted_during(
-        async |agent| {
+fn a_removal_whose_answer_was_lost_goes_on_after_a_restart() {
+    restart_with(
+        async |agent, _| {
             seed_online_node_with_roles(agent, &[]).await;
             let force = Some(json!({"force": true}));
             (Method::DELETE, "/api/v1/nodes/n".into(), force)
         },
-        async |done, _| {
-            assert_eq!(done["error_code"], "operation.interrupted", "{done}");
-            let state = laravel::resolve::<crate::AppState>().await.unwrap();
-            let job = |state| operations::node_remove(state, "n".into(), false);
-            let input = json!({"offline": false, "force": true});
-            let again = operations::start(&state, "n", "node.remove", input, job)
-                .await
-                .unwrap();
-            let ended = async {
-                loop {
-                    let op = db::get_operation(again.id).await.unwrap().unwrap();
-                    if op.finished_at.is_some() {
-                        return op;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            };
-            let limit = std::time::Duration::from_secs(10);
-            let op = tokio::time::timeout(limit, ended).await.unwrap();
-            assert_eq!(op.result.unwrap()["agent"]["leaves"], true);
+        async |_| {},
+        async |done, runs| {
+            assert_eq!(done["result"]["contacted"], true, "{done}");
+            assert_eq!(runs.len(), 1, "{runs:?}");
             assert!(db::get_node("n").await.unwrap().is_none());
         },
     );
+}
+
+/// The Hub stops after the agent was told that it may leave. The agent is gone when the Hub is back, which finishes the removal
+/// from what it recorded, wherever it stopped, and asks the node nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn a_confirmed_removal_ends_after_a_restart_without_the_agent(app: laravel::Application) {
+    use crate::api::tests::SERVING_NODE;
+    use crate::operations::kind;
+
+    let state = state(&app).await;
+    let now = Utc::now();
+    crate::api::tests::record_serving().await;
+    let answer = json!({"stopping": true});
+    let deleted = json!({"contacted": true, "agent": answer, "roles_removed": []});
+    let confirmed = [
+        ("node.remove", &answer),
+        ("node.remove.confirmed", &json!({})),
+    ];
+    let after_delete = [&confirmed[..], &[("node.deleted", &deleted)]].concat();
+    for (node, kind, steps) in [
+        ("n", kind::NODE_REMOVE, &confirmed[..]),
+        ("gone", kind::NODE_REMOVE, &after_delete[..]),
+        (SERVING_NODE, kind::NODE_AGENT_REMOVE, &confirmed[..]),
+    ] {
+        if node != "gone" {
+            db::insert_node(node, "10.44.0.5", &[], now).await.unwrap();
+            db::enable_node_agent(node, "its key").await.unwrap();
+        }
+        let op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: node.into(),
+            kind: kind.into(),
+            input: json!({"offline": false, "force": true}),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        state.locks.release(op.id);
+        for (step, result) in steps {
+            db::put_operation_step(op.id, step, result, now)
+                .await
+                .unwrap();
+        }
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{node}: {done}");
+        assert_eq!(done["result"]["agent"], answer, "{node}: {done}");
+        let left = db::get_node(node).await.unwrap();
+        if node == SERVING_NODE {
+            let left = left.expect("the Hub's own node stays");
+            assert!(!left.agent && left.node_key.is_none());
+        } else {
+            assert!(left.is_none(), "{node}");
+        }
+    }
+}
+
+/// An agent that never answers that it leaves is not cut off from the Hub: it would stay on its host for good. The removal
+/// fails, and the next request ends it.
+#[test]
+fn a_removal_the_agent_did_not_confirm_can_be_repeated() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SILENT: AtomicBool = AtomicBool::new(true);
+    fn silent_once(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        let confirms = <orbit_proto::rpc::ConfirmRemoval as orbit_proto::rpc::Call>::KIND;
+        if kind == confirms && SILENT.load(Ordering::Relaxed) {
+            return Err("no answer".into());
+        }
+        answer(kind, params)
+    }
+
+    let (_dir, path) = crate::app::test_database();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(silent_once);
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        let state = state(&app).await;
+        seed_online_node_with_roles(&agent, &[]).await;
+        db::set_node_key("n", "its key").await.unwrap();
+        db::record_seal_key("n", &agent.seal_key("n"))
+            .await
+            .unwrap();
+        let remove = async || {
+            let force = Some(json!({"force": true}));
+            let (status, res) = call(&state, Method::DELETE, "/api/v1/nodes/n", force).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            finished(&state, res["data"]["id"].as_str().unwrap()).await
+        };
+        let done = remove().await;
+        assert_eq!(done["error_code"], "node.removal_unconfirmed", "{done}");
+        let node = db::get_node("n").await.unwrap().unwrap();
+        assert_eq!(node.node_key.as_deref(), Some("its key"));
+        assert!(!db::node_removal::claimed("n").await.unwrap());
+
+        SILENT.store(false, Ordering::Relaxed);
+        let done = remove().await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("n").await.unwrap().is_none());
+    }));
 }
 
 /// When a role removal refuses (for example `instance.host_busy` from an Incus container still on

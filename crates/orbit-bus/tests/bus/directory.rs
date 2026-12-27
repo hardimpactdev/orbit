@@ -30,7 +30,7 @@ async fn nobody_comes_in_before_the_hub_gave_a_directory() {
 }
 
 /// Another run of the Hub may count its versions anew, such as after its database was restored. Its whole directory
-/// counts, and what an earlier connection of the Hub still sends does not.
+/// counts, and the Hub before it sends nothing any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_newest_hub_owns_the_directory() {
     let fleet = Fleet::new();
@@ -49,14 +49,13 @@ async fn the_newest_hub_owns_the_directory() {
     assert_eq!(connected(&a).await, before);
     let late = fleet.directory(10, &[node("a"), node("b")]);
     let update = Update::Snapshot(late.clone());
-    let refusal = first.sync_directory(late.stamp(), &update).await;
-    assert_eq!(code_of(refusal), code::DIRECTORY_STALE);
+    assert!(first.sync_directory(late.stamp(), &update).await.is_err());
     let shown = second.inspect().await.unwrap().directory.unwrap();
     assert_eq!((shown.version, shown.principals), (2, 1));
 }
 
-/// The newer Hub goes away while the older one still has its connection. The Hub is away then: the older one gets neither
-/// its place nor the directory back.
+/// The newer Hub goes away while the older one still runs. The Hub is away then: the older one gets neither its place nor the
+/// directory back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_hub_stays_replaced_when_the_newer_one_goes() {
     let fleet = Fleet::new();
@@ -78,12 +77,20 @@ async fn a_replaced_hub_stays_replaced_when_the_newer_one_goes() {
     assert_eq!(*hub.borrow_and_update(), HubPresence::Offline);
 
     let later = fleet.directory(3, &[node("a"), node("b"), user("7")]);
+    refused(&first, code::HUB_SUPERSEDED).await;
     for directory in [&known, &later] {
         let update = Update::Snapshot(directory.clone());
-        let refusal = first.sync_directory(directory.stamp(), &update).await;
-        assert_eq!(code_of(refusal), code::DIRECTORY_STALE);
+        assert!(
+            first
+                .sync_directory(directory.stamp(), &update)
+                .await
+                .is_err()
+        );
     }
-    let shown = first.inspect().await.unwrap();
+    let server = fleet
+        .connect(&Principal::Bus("one".into()), all(&bus))
+        .await;
+    let shown = server.inspect().await.unwrap();
     assert_eq!(shown.hub_session_id, None);
     assert_eq!(shown.directory.unwrap().version, 2);
     let revoked = fleet.start(&node("b"), all(&bus));

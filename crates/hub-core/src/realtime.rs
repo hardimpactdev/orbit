@@ -308,6 +308,10 @@ async fn queue(kind: &'static str, data: EventData) -> db::Result<()> {
             ) {
                 state.egress_changed.notify_one();
             }
+            // Its key, address or name may be another one, and so who may use the message bus.
+            if kind.starts_with("node.") {
+                state.access.unconfirmed();
+            }
             state.events.send(event);
         }
         Ok(())

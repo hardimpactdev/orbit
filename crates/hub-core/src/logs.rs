@@ -2,9 +2,11 @@
 //!
 //! Each is one live log of the node on the message bus. The node sends the stream's frames, and this redacts them again
 //! against the stored environment values and writes one JSON frame per line (`application/x-ndjson`). A `log.ended` frame, or
-//! the client closing the response, ends the stream at its source. A client that reads slowly slows the source down.
+//! the client closing the response, ends the stream at its source. A client that reads slowly slows the source down, and one that
+//! takes nothing for [`STALL`] loses the log: what waits for it takes room on the Hub's one connection to the bus.
 
 use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
@@ -13,10 +15,23 @@ use axum::{
 };
 use orbit_bus_client::Error;
 use orbit_bus_client::client::LogReader;
+use orbit_bus_client::link::STREAM_WINDOW;
 use orbit_bus_proto::{code, fleet};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 
-use crate::{AppState, api::ApiError, redact};
+use crate::{AppState, api::ApiError, bus_link::HUB_WINDOW, redact};
+
+/// The live logs the Hub follows at once. All of them may stand still, and the rest of its connection goes on.
+pub const MAX_FOLLOWS: usize = 16;
+const _: () = assert!(MAX_FOLLOWS * STREAM_WINDOW < HUB_WINDOW);
+/// How long a client may take none of its log.
+const STALL: Duration = if cfg!(any(test, feature = "test-fixtures")) {
+    Duration::from_secs(6)
+} else {
+    Duration::from_secs(30)
+};
 
 /// What one agent frame becomes for the client: its JSON line with the log lines redacted, and whether it ends the
 /// stream. None for a frame that is not JSON.
@@ -72,6 +87,13 @@ pub async fn follow(
     values: Vec<String>,
     failed: &'static str,
 ) -> Result<Response, ApiError> {
+    let slot = state.bus.follow_slot().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "log.limit",
+            format!("The Hub follows {MAX_FOLLOWS} live logs already. Close one and try again."),
+        )
+    })?;
     let request = json!({"lines": lines, "source": source}).to_string();
     let mut log = state
         .bus
@@ -83,11 +105,26 @@ pub async fn follow(
         .next()
         .await
         .map_err(|error| refused(&error, &values, failed))?;
-    let body = futures::stream::unfold(opened.map(|_| (log, values)), |open| async {
-        let (mut log, values) = open?;
-        let (line, ended) = next_line(&mut log, &values).await?;
-        let rest = (!ended).then_some((log, values));
-        Some((Ok::<_, Infallible>(Bytes::from(line)), rest))
+    let (lines, body) = mpsc::channel(1);
+    if opened.is_some() {
+        laravel::task::spawn(async move {
+            let _slot = slot;
+            loop {
+                let next = tokio::select! {
+                    next = next_line(&mut log, &values) => next,
+                    () = lines.closed() => None,
+                };
+                let Some((line, ended)) = next else { return };
+                let taken = timeout(STALL, lines.send(Bytes::from(line))).await;
+                if ended || !matches!(taken, Ok(Ok(()))) {
+                    return;
+                }
+            }
+        });
+    }
+    let body = futures::stream::unfold(body, |mut body| async {
+        let line = body.recv().await?;
+        Some((Ok::<_, Infallible>(line), body))
     });
     Ok((
         [

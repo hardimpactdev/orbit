@@ -117,7 +117,11 @@ pub(crate) async fn report_chat(
     let subject = orbit_bus_proto::fleet::to_hub(orbit_proto::ask::CHAT, node);
     let from = orbit_bus_proto::Principal::Node(node.into());
     let payload = serde_json::to_vec(chat).unwrap().into();
-    let answer = state.asks.answer(&subject, &from, payload).await;
+    let generation = orbit_bus_proto::directory::Generation::default();
+    let answer = state
+        .asks
+        .answer(&subject, &from, generation, payload)
+        .await;
     answer.map(drop).map_err(|refusal| refusal.code)
 }
 
@@ -3196,17 +3200,15 @@ fn role_add_hub_is_refused_during_node_remove() {
 
         remove_op["data"]["id"].as_str().unwrap().to_owned()
     }));
-    // A fresh Hub does not resume the short node.remove: it ends interrupted, the node stays, and its removal
-    // claim is released so node:remove runs again.
+    // A fresh Hub goes on with the removal: the agent's answer is still at the node, and no claim is left behind.
     agent.hold(false);
     let restarted = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(restarted.scope(async || {
         let state = state(&restarted).await;
         crate::operations::resume(&state).await.unwrap();
         let done = finished(&state, &remove_id).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert_eq!(done["error"], crate::operations::interrupt::ERROR);
-        assert!(db::get_node("x").await.unwrap().is_some());
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("x").await.unwrap().is_none());
         assert!(!db::node_removal::claimed("x").await.unwrap());
     }));
     std::fs::remove_dir_all(&dir).unwrap();

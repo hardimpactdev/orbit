@@ -2,17 +2,23 @@
 //! that does not start and leaves the source in charge, and a source that fails to stop and is retired by a new request.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
+use orbit_bus_client::Client;
+use orbit_bus_client::client::Serving;
+use orbit_bus_proto::{fleet, order};
 use orbit_proto::bus_role::BusRole;
-use orbit_proto::{ActionError, action};
+use orbit_proto::node_key::NodeKey;
+use orbit_proto::{ActionError, ActionResult, action};
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, finished, state};
 use crate::bus::fake::Agent;
-use crate::db;
+use crate::{AppState, db, live_bus::LiveBus};
 
 const WORKS: u8 = 0;
 const NEVER_STARTS: u8 = 1;
@@ -136,4 +142,118 @@ async fn a_source_that_does_not_stop_is_retired_by_the_next_request(app: Applica
         ["dst role.add", "src role.remove", "src role.remove"]
     );
     assert_eq!(holders().await, [None, Some("active".into())]);
+}
+
+const LIMIT: Duration = Duration::from_secs(15);
+
+/// The agent of `node` on `live`. It carries out every order, and notes those about roles.
+async fn agent(
+    live: &LiveBus,
+    s: &AppState,
+    node: &'static str,
+    key: &NodeKey,
+    taken: &Arc<Mutex<Vec<String>>>,
+) -> (Client, Serving) {
+    let client = live.node(s, node, key).await;
+    let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
+    let (taken, address) = (Arc::clone(taken), live.endpoint());
+    let subject = fleet::to_node(node, fleet::ORDER);
+    let serve = client.serve_calls(&subject, move |request| {
+        let now = Utc::now().timestamp();
+        let order = order::Order::verify(&request.payload, &hub.to_bytes(), node, now).unwrap();
+        if order.kind.starts_with("role.") {
+            let note = format!("{node} {} over {address}", order.kind);
+            taken.lock().unwrap().push(note);
+        }
+        async {
+            let result = ActionResult::success(uuid::Uuid::nil(), json!({}));
+            Ok(serde_json::to_vec(&result).unwrap().into())
+        }
+    });
+    let serving = tokio::time::timeout(LIMIT, serve).await.unwrap().unwrap();
+    (client, serving)
+}
+
+/// Two real buses. The source reaches the target's bus and is gone again: it counts as online there for a while, and nobody
+/// could tell it to stop. Its bus stops only once it is back.
+#[laravel::test(app = crate::app::testing)]
+async fn a_source_that_only_counts_as_online_is_not_retired(app: Application) {
+    let test = state(&app).await;
+    let s: AppState = (*test).clone();
+    let [from, to] = [LiveBus::alone().await, LiveBus::alone().await];
+    let mut keys = Vec::new();
+    for (node, address, live) in [("src", "10.44.0.1", &from), ("dst", "10.44.0.5", &to)] {
+        s.bus.listens(address, live.endpoint());
+        db::insert_node(node, node, &[], Utc::now()).await.unwrap();
+        db::access::set_address(node, Some(address)).await.unwrap();
+        let key = NodeKey::generate().unwrap();
+        db::set_node_key(node, &key.public()).await.unwrap();
+        db::record_seal_key(node, "seal").await.unwrap();
+        db::record_version(node, "0.1.0").await.unwrap();
+        keys.push(key);
+    }
+    db::set_role("src", "bus", "active", Utc::now())
+        .await
+        .unwrap();
+    let (ready, known) = tokio::sync::oneshot::channel();
+    laravel::task::spawn(orbit_hub_core::bus_link::follow(s.clone(), ready));
+    tokio::time::timeout(LIMIT, known).await.unwrap().unwrap();
+    let taken = Arc::default();
+    let _src = agent(&from, &s, "src", &keys[0], &taken).await;
+    let _dst = agent(&from, &s, "dst", &keys[1], &taken).await;
+    let until = async |what: &str, check: &dyn Fn() -> bool| {
+        let held = async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let held = tokio::time::timeout(LIMIT, held).await;
+        assert!(held.is_ok(), "never happened: {what}");
+    };
+    until("both nodes are online", &|| {
+        s.presence.is_online("src") && s.presence.is_online("dst")
+    })
+    .await;
+
+    let (status, reply) = call(
+        &test,
+        Method::POST,
+        "/api/v1/nodes/dst/roles/bus/relocate",
+        Some(json!({"force": true, "from": "src"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let operation = reply["data"]["id"].as_str().unwrap();
+    // The Hub is on the target's bus once that lets the nodes in.
+    let (src, serving) = agent(&to, &s, "src", &keys[0], &taken).await;
+    drop(serving);
+    src.close().await;
+    let _dst_moved = agent(&to, &s, "dst", &keys[1], &taken).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(s.presence.is_online("src") && s.presence.is_online("dst"));
+    let bus = s.bus.client().unwrap().inspect().await.unwrap();
+    assert_eq!(bus.nodes_online, ["dst", "src"]);
+    assert!(!orbit_hub_core::bus_link::met(&s, &["dst", "src"]).await);
+    let first = format!("dst role.add over {}", from.endpoint());
+    assert_eq!(*taken.lock().unwrap(), [&*first]);
+    assert_eq!(
+        holders().await,
+        [Some("removing".into()), Some("active".into())]
+    );
+
+    let _src_moved = agent(&to, &s, "src", &keys[0], &taken).await;
+    let done = finished(&test, operation).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let last = format!("src role.remove over {}", to.endpoint());
+    assert_eq!(*taken.lock().unwrap(), [first, last]);
+    assert_eq!(holders().await, [None, Some("active".into())]);
+}
+
+/// The Hub is not root. Its host lets it run exactly what stops the bus beside it.
+#[test]
+fn the_hubs_host_allows_the_command_that_stops_its_bus() {
+    let script = include_str!("../../../../../dev/fanout/orbit-runtime-refresh");
+    let command = super::stop_command("orbit-bus.service").join(" ");
+    let rule = format!("\"orbit-hub ALL=(root) NOPASSWD: {command}\"");
+    assert!(script.contains(&rule), "{rule}");
 }

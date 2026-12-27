@@ -548,10 +548,12 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
     let forged_hub = Caller {
         node: SERVING_NODE.into(),
         idempotency_scope: "10.44.0.99 forged".into(),
+        generation: Default::default(),
     };
     let unknown_caller = Caller {
         node: "stranger".into(),
         idempotency_scope: "10.44.0.99 2026-01-01".into(),
+        generation: Default::default(),
     };
 
     for denied in [ci_caller, mini_caller, forged_hub, unknown_caller] {
@@ -4134,6 +4136,7 @@ async fn lookup_retained_darwin_agent_verifies_archive_vs_binary_digest_signatur
     let non_hub = Caller {
         node: SIGNING_HOST.into(),
         idempotency_scope: "10.44.0.20 2026-01-01".into(),
+        generation: Default::default(),
     };
     let err = lookup_retained_darwin_agent(&s, &non_hub, SAMPLE_COMMIT, &store)
         .await

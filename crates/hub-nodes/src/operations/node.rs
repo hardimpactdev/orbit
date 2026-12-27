@@ -1,7 +1,7 @@
 //! Enrollment and role jobs.
 use super::{
-    JobError, JobResult, cancel, current_operation, db_err, load_node, online, require_online,
-    send_action, send_step,
+    JobError, JobResult, cancel, current_operation, db_err, load_node, load_step, online,
+    record_step, require_online, send_action, send_step,
 };
 use crate::{AppState, bootstrap::Target, db};
 use chrono::{DateTime, Utc};
@@ -52,9 +52,8 @@ pub async fn node_add(
         if revoked {
             state.presence.forget(&name);
             state.node_states.forget(&name);
-            if is_serving {
-                crate::bus_link::changed(&state, "a node that never joined").await;
-            } else {
+            crate::bus_link::changed(&state, "a node that never joined").await;
+            if !is_serving {
                 crate::vpn::refresh(&state).await;
             }
         }
@@ -217,6 +216,8 @@ async fn bootstrap_node(
     target: &Target,
     operation: Uuid,
 ) -> Result<db::OperationStep, crate::operations::JobError> {
+    // The enrollment took the key of an earlier one away. The login below can take minutes.
+    crate::bus_link::changed(state, "a node that enrolls again").await;
     let wireguard_peer = if state.is_serving_node(&target.name) {
         None
     } else {
@@ -642,8 +643,11 @@ pub async fn role_remove(
     Ok(out)
 }
 
-/// The `node.remove` step a resumed `node.remove` skips once the agent has answered.
-const NODE_REMOVE_STEP: &str = "node.remove";
+/// The steps a resumed removal skips. The agent answered that it can leave; it was told that this is recorded, and leaves; the
+/// node's record is gone. A step is recorded once, so each has a name of its own.
+const PREPARED: &str = "node.remove";
+const CONFIRMED: &str = "node.remove.confirmed";
+const DELETED: &str = "node.deleted";
 
 /// Roles protected from node removal on checked-in nodes (the Hub's role under either name, `vpn` and its `dns`).
 const PROTECTED_NODE_ROLES: &[&str] = &[HUB_ROLE, LEGACY_HUB_ROLE, "vpn", "dns"];
@@ -673,12 +677,31 @@ fn removal_roles(roles: &[db::Role]) -> Vec<String> {
 /// record once `role.remove` succeeds), and then sends `node.remove` (which stops the agent itself). An offline node
 /// refuses with `node.unreachable`; a failure after claiming leaves already-removed roles deleted, marks every
 /// remaining claimed role `failed` (matching Orbit's `NodeRemovalRecords::fail`), frees the claim, and keeps the node.
-/// On success, the node is deleted with its own configuration.
+/// On success, the node is deleted with its own configuration. A Hub that restarts goes on after the last step it recorded.
 pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobResult {
-    let Some(record) = load_node(&node).await? else {
+    let out = match load_step(DELETED).await? {
+        Some(done) => done,
+        None => remove_node(&state, &node, offline).await?,
+    };
+    crate::extensions::node_removed(&node).await;
+    state.presence.forget(&node);
+    state.node_states.forget(&node);
+    state.artifacts.forget_node(&node);
+    crate::vpn::refresh(&state).await;
+    Ok(out)
+}
+
+/// Whether the current removal came so far that the node may be gone, and nothing is checked with it any more.
+pub async fn removal_prepared() -> Result<bool, String> {
+    Ok(load_step(PREPARED).await?.is_some() || load_step(DELETED).await?.is_some())
+}
+
+/// Has the node's agent leave, ends its identity and deletes its record.
+async fn remove_node(state: &AppState, node: &str, offline: bool) -> JobResult {
+    let Some(record) = load_node(node).await? else {
         return Err(format!("node {node} not found").into());
     };
-    if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now())
+    if let Some(refused) = db::node_removal::claim(node, offline, Utc::now())
         .await
         .map_err(db_err)?
     {
@@ -688,12 +711,12 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         (None, Vec::new())
     } else {
         let roles_to_remove = removal_roles(&record.roles);
-        match remove_online_node(&state, &node, &roles_to_remove).await {
+        match remove_online_node(state, node, &roles_to_remove).await {
             Ok((agent, roles_removed)) => (Some(agent), roles_removed),
             Err(e) => {
                 crate::db::transaction(async |_| {
-                    db::fail_removing_roles(&node, &roles_to_remove).await?;
-                    db::node_removal::release(&node).await
+                    db::fail_removing_roles(node, &roles_to_remove).await?;
+                    db::node_removal::release(node).await
                 })
                 .await
                 .map_err(db_err)?;
@@ -702,23 +725,24 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         }
     };
     // It is gone only once its key opens nothing any more. A failure leaves the record, so that the request can be repeated.
-    if let Err(error) = end_identity(&state, &node).await {
-        db::node_removal::release(&node).await.map_err(db_err)?;
+    if let Err(error) = end_identity(state, node).await {
+        db::node_removal::release(node).await.map_err(db_err)?;
         return Err(error);
     }
-    db::node_removal::delete(&node, offline)
-        .await
-        .map_err(db_err)?;
-    crate::extensions::node_removed(&node).await;
-    state.presence.forget(&node);
-    state.node_states.forget(&node);
-    state.artifacts.forget_node(&node);
-    crate::vpn::refresh(&state).await;
-    Ok(json!({
+    let out = json!({
         "contacted": agent.is_some(),
         "agent": agent,
         "roles_removed": roles_removed,
-    }))
+    });
+    db::transaction(async |_| {
+        db::node_removal::delete(node, offline).await?;
+        record_step(DELETED, &out)
+            .await
+            .map_err(laravel::Error::msg)
+    })
+    .await
+    .map_err(db_err)?;
+    Ok(out)
 }
 
 /// Takes the node's key away and waits until the message bus cut it off.
@@ -730,38 +754,29 @@ async fn end_identity(state: &AppState, node: &str) -> Result<(), JobError> {
 }
 
 /// How long the Hub tries to tell an agent that its removal is recorded.
-const CONFIRM_REMOVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const CONFIRM_REMOVAL: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(any(test, feature = "test-fixtures")) {
+        2
+    } else {
+        60
+    });
 
 /// Has the agent on `node` leave: it checks that it can, the Hub records its answer, and only then the agent is told to stop
 /// and delete what it holds. So an answer that is lost on its way is still at the node when the Hub asks again.
-/// `leaves` in the answer is false when the agent never heard that it may.
+/// One that never heard that it may leave goes on, with its key: the removal failed, and can be asked for again.
 async fn remove_agent(state: &AppState, node: &str, params: Value) -> JobResult {
-    let operation = current_operation();
-    let done = match operation {
-        Some(op) => db::operation_step(op, NODE_REMOVE_STEP)
-            .await
-            .map_err(db_err)?,
-        None => None,
-    };
-    if let Some(done) = &done
-        && done.result.get("leaves").is_some()
-    {
-        return Ok(done.result.clone());
-    }
-    let mut out = match done {
-        Some(done) => done.result,
+    let out = match load_step(PREPARED).await? {
+        Some(done) => done,
         None => {
             require_node_remove_online(state, node).await?;
-            send_step(state, node, action::NODE_REMOVE, "agent", params).await?
+            let out = send_step(state, node, action::NODE_REMOVE, "agent", params).await?;
+            record_step(PREPARED, &out).await?;
+            out
         }
     };
-    let record = async |out: &Value| match operation {
-        Some(op) => db::put_operation_step(op, NODE_REMOVE_STEP, out, Utc::now())
-            .await
-            .map_err(db_err),
-        None => Ok(()),
-    };
-    record(&out).await?;
+    if load_step(CONFIRMED).await?.is_some() {
+        return Ok(out);
+    }
     let removal = rpc::ConfirmRemoval {
         order: orbit_hub_core::operations::step_order_id(action::NODE_REMOVE, "agent"),
     };
@@ -771,9 +786,15 @@ async fn remove_agent(state: &AppState, node: &str, params: Value) -> JobResult 
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     };
-    let told = tokio::time::timeout(CONFIRM_REMOVAL, told).await.is_ok();
-    out["leaves"] = json!(told);
-    record(&out).await?;
+    tokio::time::timeout(CONFIRM_REMOVAL, told)
+        .await
+        .map_err(|_| {
+            JobError::coded(
+                "node.removal_unconfirmed",
+                "The agent did not answer that it leaves, so the Node keeps its record and key. Repeat the request.",
+            )
+        })?;
+    record_step(CONFIRMED, &json!({})).await?;
     Ok(out)
 }
 
@@ -860,6 +881,10 @@ async fn remove_online_node(
 async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), JobError> {
     match online(state, node).await? {
         Some(true) => Ok(()),
+        _ if state.is_serving_node(node) => Err(JobError::coded(
+            "node.unreachable",
+            "The Node does not answer.",
+        )),
         _ => Err(JobError::coded(
             "node.unreachable",
             "The Node does not answer. Remove it with offline and force.",
@@ -881,20 +906,12 @@ pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
     let Some(record) = load_node(&node).await? else {
         return Err(format!("node {node} not found").into());
     };
-    if !record.agent || record.platform != "linux" {
+    // An agent that left already is not asked for again.
+    if load_step(CONFIRMED).await?.is_none() && (!record.agent || record.platform != "linux") {
         return Err(JobError::coded(
             "node.executor_unavailable",
             "This Node runs no agent to remove.",
         ));
-    }
-    match online(&state, &node).await? {
-        Some(true) => {}
-        _ => {
-            return Err(JobError::coded(
-                "node.unreachable",
-                "The Node does not answer.",
-            ));
-        }
     }
     let agent = remove_agent(&state, &node, json!({"remove_firewall": true})).await?;
     db::return_node_to_agentless(&node).await.map_err(db_err)?;

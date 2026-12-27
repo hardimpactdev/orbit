@@ -150,6 +150,7 @@ At startup the Hub restores locks and queue order for open Operations (`queued` 
 | Operation kind | Recovery after restart |
 | --- | --- |
 | `node.add` | Its target in `input`, its recorded `bootstrap` and `setup` steps, and each role's status. |
+| `node.remove`, `node.agent_remove` | The recorded removal of each role, the agent's answer and its confirmation. An agent that was told to leave is asked nothing more. |
 | `instance.create` | The Instance, its Project and the databases named in `input`, read from their records. |
 | `instance.deploy` | The Instance, its Project, the commit in `input` and the recorded deploy steps. |
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |

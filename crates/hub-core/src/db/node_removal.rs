@@ -252,6 +252,7 @@ pub async fn claim(node: &str, offline: bool, now: DateTime<Utc>) -> Result<Opti
             .bind(ts(now))
             .statement()
             .await?;
+        super::bus_access::changed().await?;
         Ok(None)
     })
     .await
@@ -263,7 +264,7 @@ pub async fn release(node: &str) -> Result<()> {
         .bind(node)
         .statement()
         .await?;
-    Ok(())
+    super::bus_access::changed().await
 }
 
 /// Whether `node` is claimed by a removal.
@@ -284,7 +285,7 @@ pub async fn end_identity(node: &str) -> Result<()> {
         .bind(node)
         .statement()
         .await?;
-    Ok(())
+    super::bus_access::changed().await
 }
 
 /// Deletes `node` with its own configuration (including its Mailpit Route), and for an

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use orbit_bus_client::client::{Event, Presence};
+use orbit_bus_client::client::{Delivery, Event, Presence};
 use orbit_bus_proto::control::HubPresence;
 use orbit_bus_proto::{Principal, code};
 
@@ -156,10 +156,10 @@ async fn a_client_goes_on_after_the_bus_restarts() {
     assert!(matches!(messages.next().await.unwrap(), Event::Item(_)));
 }
 
-/// A Hub that another one replaced can still be connected, and can still register: it gets no call and no notice for the Hub
-/// any more, not even while no other Hub is there.
+/// A Hub that another one replaced is out for good. It asks, tells and answers nothing any more, and its client does not
+/// come back, not even while no other Hub is there.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replaced_hub_is_asked_and_told_nothing() {
+async fn a_replaced_hub_is_out_for_good() {
     let fleet = Fleet::new();
     let bus = fleet.bus(limits());
     let first = fleet.connect(&Principal::Hub, all(&bus)).await;
@@ -167,28 +167,52 @@ async fn a_replaced_hub_is_asked_and_told_nothing() {
     let a = fleet.connect(&node("a"), all(&bus)).await;
     let answers = |name: &'static str| move |_| async move { Ok(bytes(name)) };
     let ask = async || a.call("hub.state.a", bytes("?"), SOON).await;
+    let _echo = a.serve_calls("a.echo", answers("a")).await.unwrap();
+    let _hangs = a
+        .serve_calls("a.hang", async |_| std::future::pending().await)
+        .await;
+    let _log = a
+        .serve_logs("a.log", async |_, log| {
+            while log.send(bytes("line")).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(())
+        })
+        .await;
+    let mut orders = a.subscribe("a.orders").await.unwrap();
     let _old = first.serve_calls("hub.state.*", answers("first")).await;
-    let mut told = first.subscribe("hub.notice.>").await.unwrap();
     assert_eq!(ask().await.unwrap(), bytes("first"));
+    let mut log = first.open_log("a.log", bytes("")).await.unwrap();
+    assert_eq!(log.next().await.unwrap(), Some(bytes("line")));
+    let caller = first.clone();
+    let waiting = tokio::spawn(async move { caller.call("a.hang", bytes(""), SOON).await });
 
     let second = fleet.connect(&Principal::Hub, all(&bus)).await;
+    refused(&first, code::HUB_SUPERSEDED).await;
+    // What it had open is over.
+    assert!(waiting.await.unwrap().is_err());
+    while log.next().await.is_ok() {}
     // Nobody serves it, rather than the Hub that was replaced.
     assert_eq!(code_of(ask().await), code::NO_SERVICE);
     let _new = second.serve_calls("hub.state.*", answers("second")).await;
-    // It registers again after the newer one.
-    let _late = first.serve_calls("hub.state.*", answers("first")).await;
     assert_eq!(ask().await.unwrap(), bytes("second"));
-    let mut newer = second.subscribe("hub.notice.>").await.unwrap();
-    a.publish("hub.notice.a", bytes("changed")).await.unwrap();
-    let event = tokio::time::timeout(SOON, newer.next()).await;
-    assert!(matches!(event.unwrap(), Ok(Event::Item(_))));
-    // Both had the message by now, if the first one got any.
-    let nothing = tokio::time::timeout(Duration::from_millis(200), told.next()).await;
-    assert!(nothing.is_err(), "{nothing:?}");
 
     second.close().await;
     eventually("the newer Hub is gone", async || {
         code_of(ask().await) == code::NO_SERVICE
     })
     .await;
+    // Its place is free, and the former one had time enough to try for it several times.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*a.hub().borrow(), HubPresence::Offline);
+    assert!(first.call("a.echo", bytes(""), SOON).await.is_err());
+    assert!(first.publish("a.orders", bytes("forged")).await.is_err());
+    assert!(first.open_log("a.log", bytes("")).await.is_err());
+
+    let third = fleet.connect(&Principal::Hub, all(&bus)).await;
+    third.publish("a.orders", bytes("go")).await.unwrap();
+    let Event::Item(Delivery::Message { payload, .. }) = orders.next().await.unwrap() else {
+        panic!("no message");
+    };
+    assert_eq!(payload, bytes("go"));
 }

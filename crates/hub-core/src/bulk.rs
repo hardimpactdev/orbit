@@ -26,7 +26,8 @@ const SERVICE_CERTIFICATE: TimeDelta = TimeDelta::days(365);
 /// Where the bulk lane listens and what tickets tell nodes to dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// `ORBIT_BULK_LISTEN`: where the Hub serves its store. Every connection proves itself with a certificate.
+    /// `ORBIT_BULK_LISTEN`: where the Hub serves its store; the serving address by default, or every one when
+    /// `ORBIT_BULK_ENDPOINT` names another. Every connection proves itself with a certificate.
     pub listen: SocketAddr,
     /// `ORBIT_BULK_ENDPOINT`: where nodes reach it; the serving address and the listen port by default.
     pub endpoint: Option<SocketAddr>,
@@ -49,14 +50,17 @@ impl Settings {
                 .parse()
                 .with_context(|| format!("{name} must hold <ip>:<port>, not {text}"))
         };
+        let elsewhere = var("ORBIT_BULK_ENDPOINT")
+            .map(|text| address("ORBIT_BULK_ENDPOINT", &text))
+            .transpose()?;
         let listen = match var("ORBIT_BULK_LISTEN") {
             Some(text) => address("ORBIT_BULK_LISTEN", &text)?,
-            None => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), HUB_PORT),
+            None => {
+                let own = serving.filter(|_| elsewhere.is_none());
+                SocketAddr::new(own.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), HUB_PORT)
+            }
         };
-        let endpoint = match var("ORBIT_BULK_ENDPOINT") {
-            Some(text) => Some(address("ORBIT_BULK_ENDPOINT", &text)?),
-            None => serving.map(|ip| SocketAddr::new(ip, listen.port())),
-        };
+        let endpoint = elsewhere.or(serving.map(|ip| SocketAddr::new(ip, listen.port())));
         Ok(Self { listen, endpoint })
     }
 }

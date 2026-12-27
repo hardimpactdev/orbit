@@ -48,6 +48,9 @@ fn the_settings_name_the_hub_by_its_serving_address() {
     };
     let plain = vars(&[]).unwrap();
     assert_eq!(plain.endpoint, Some("10.0.0.1:4461".parse().unwrap()));
+    assert_eq!(plain.listen, "10.0.0.1:4461".parse().unwrap());
+    let elsewhere = vars(&[("ORBIT_BULK_ENDPOINT", "192.168.6.1:4461")]).unwrap();
+    assert_eq!(elsewhere.listen, "0.0.0.0:4461".parse().unwrap());
     let set = vars(&[("ORBIT_BULK_LISTEN", "10.0.0.1:5000")]).unwrap();
     assert_eq!(set.endpoint, Some("10.0.0.1:5000".parse().unwrap()));
     assert!(vars(&[("ORBIT_BULK_ENDPOINT", "hub")]).is_err());

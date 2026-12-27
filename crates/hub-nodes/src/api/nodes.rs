@@ -34,7 +34,9 @@ pub fn routes(route: &mut super::Api<'_>) {
         .post("node:add", "/nodes", add)
         .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.get("node:whoami", "/nodes/whoami", whoami);
-    route.post("node:self-enroll", "/nodes/whoami/enroll", self_enroll);
+    route
+        .post("node:self-enroll", "/nodes/whoami/enroll", self_enroll)
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.http_only("node:self-enroll");
     route.post(
         "node:bus-certificate",
@@ -61,7 +63,9 @@ pub fn routes(route: &mut super::Api<'_>) {
         pool_expand,
     );
     route.post("node:action", "/nodes/{node}/actions", run_action);
-    route.post("node:credentials", "/nodes/{node}/credentials", credentials);
+    route
+        .post("node:credentials", "/nodes/{node}/credentials", credentials)
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.http_only("node:credentials");
 }
 
@@ -1308,6 +1312,22 @@ async fn prepare_removal(
         return Err(error);
     }
     Ok(())
+}
+
+/// Goes on with a removal after a restart of the Hub.
+pub async fn resume_removal(state: AppState, op: db::Operation) -> operations::JobResult {
+    let flag = |name: &str| op.input[name] == Value::Bool(true);
+    let (offline, force) = (flag("offline"), flag("force"));
+    if !operations::removal_prepared().await?
+        && let Err(error) = prepare_removal(&state, &op.node, offline, force).await
+    {
+        // The claim of the run before the restart goes too.
+        operations::interrupt::release(&op)
+            .await
+            .map_err(operations::db_err)?;
+        return Err(operations::JobError::coded(error.code, error.message));
+    }
+    operations::node_remove(state, op.node, offline).await
 }
 
 /// Orbit's node removal admission: consent, then the records the node still owns, then whether its agent can be

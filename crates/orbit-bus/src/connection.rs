@@ -135,7 +135,8 @@ pub(crate) async fn serve(
     let reason = tokio::select! {
         biased;
         ended = link.closed() => match ended {
-            Error::Refused(refusal) => refusal,
+            // What the client says about it is the client's, and nothing the bus repeats.
+            Error::Refused(_) => protocol("the client closed the connection"),
             other => protocol(other),
         },
         reason = ticket_end(&session) => reason,
@@ -251,7 +252,7 @@ async fn tell(
 async fn publish(broker: &Broker, session: &Session, mut from: Receiver) -> Result<(), Error> {
     while let Some(frame) = from.recv::<FromClient>().await? {
         let FromClient::Publish { subject } = frame.head;
-        if let Err(refusal) = broker.publish(&session.principal, &subject, frame.payload) {
+        if let Err(refusal) = broker.publish(session, &subject, frame.payload) {
             broker.count_refusal(&refusal);
             let notice = FromBus::PublishRefused { subject, refusal };
             let _ = session.notices.try_send(notice);
@@ -507,6 +508,7 @@ impl Request {
                     service: serving.service.number,
                     subject,
                     from: from.clone(),
+                    generation: self.session.generation,
                     kind,
                 };
                 let to = toward.sender.insert(to);
@@ -551,10 +553,18 @@ impl Request {
                         return Err(Ended::from(protocol(broken)));
                     }
                 };
+                // The frame may be half sent when its time is over, so nothing can follow it: the stream is reset.
+                let stalled = async {
+                    match kind {
+                        ServiceKind::Call => (&mut deadline).await,
+                        ServiceKind::Log => sleep(self.broker.limits.log_stall).await,
+                    }
+                };
                 unless(&grant.end, receiver, async {
                     tokio::select! {
                         // What a revoked client said does not go on.
                         () = gone.cancelled() => Err(Ended::Lost),
+                        () = stalled => Err(Ended::Lost),
                         sent = sender.send_encoded(&frame) => Ok(sent?),
                     }
                 })

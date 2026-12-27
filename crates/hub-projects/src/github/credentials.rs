@@ -133,7 +133,10 @@ mod tests {
             let subject = orbit_bus_proto::fleet::to_hub(orbit_proto::ask::GITHUB_CREDENTIAL, node);
             let from = orbit_bus_proto::Principal::Node(from.into());
             let body = serde_json::to_vec(&request).unwrap().into();
-            state.asks.answer(&subject, &from, body).await
+            state
+                .asks
+                .answer(&subject, &from, Default::default(), body)
+                .await
         };
         for (node, request) in [
             ("dev", request(shop, Some("a/other"))),

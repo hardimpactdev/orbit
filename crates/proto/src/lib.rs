@@ -1193,7 +1193,7 @@ pub struct Heartbeat {
     #[serde(default)]
     pub install: Option<InstallRecord>,
     /// The public half of the node's seal key (base64 X25519). The Hub records the first one it
-    /// gets and seals every order's params to it.
+    /// gets, and secrets that pass through another program on their way to the node are sealed to it.
     pub seal_key: String,
 }
 

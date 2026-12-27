@@ -24,6 +24,13 @@ impl LiveBus {
     /// Starts a bus under the test Hub's Fleet Root CA and connects `state` to it. The Hub answers what the test registered
     /// with `state.asks`.
     pub async fn start(state: &AppState) -> Self {
+        let live = Self::alone().await;
+        bus_link::test_connect(state, live.endpoint()).await;
+        live
+    }
+
+    /// Starts a bus under the test Hub's Fleet Root CA that nobody is connected to.
+    pub async fn alone() -> Self {
         let root = pki::root().await.unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = pki::issue_bus(
@@ -42,12 +49,10 @@ impl LiveBus {
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         };
         let bus = Bus::start(&config, Limits::default()).unwrap();
-        let live = Self {
+        Self {
             bus,
             root: root.certificate,
-        };
-        bus_link::test_connect(state, live.endpoint()).await;
-        live
+        }
     }
 
     pub fn endpoint(&self) -> Endpoint {

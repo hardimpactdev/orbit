@@ -115,7 +115,11 @@ mod tests {
         let ask = async |node: &str| {
             let from = Principal::Node(node.into());
             let subject = orbit_bus_proto::fleet::to_hub(ask::WEBSOCKET_APPS, node);
-            state.asks.answer(&subject, &from, Bytes::new()).await
+            let generation = orbit_bus_proto::directory::Generation::default();
+            state
+                .asks
+                .answer(&subject, &from, generation, Bytes::new())
+                .await
         };
         let answer: wire::Registry = serde_json::from_slice(&ask("holder").await.unwrap()).unwrap();
         assert_eq!(answer.revision, version.revision);

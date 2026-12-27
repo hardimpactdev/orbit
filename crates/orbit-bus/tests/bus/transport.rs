@@ -157,7 +157,8 @@ async fn the_bus_refuses_a_client_certificate_an_intermediate_ca_signed() {
     // The client's half of the handshake ends first, so the refusal comes right after it.
     let link = dial(&all(&bus)[0], &tls, tuning()).await.unwrap();
     let reason = tokio::time::timeout(SOON, link.closed()).await.unwrap();
-    assert!(reason.to_string().contains("nknown"), "{reason}");
+    // TLS alert 48: the bus knows no such CA.
+    assert!(reason.to_string().ends_with("error 48"), "{reason}");
 
     // The forged leaf alone, without the chain that explains it.
     let forged = fleet.client(credentials(leaf), all(&bus));

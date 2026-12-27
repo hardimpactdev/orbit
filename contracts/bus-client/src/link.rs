@@ -16,6 +16,12 @@ use crate::Error;
 
 const PREFIX: usize = 4;
 
+/// How many bytes of one stream may wait for its reader.
+pub const STREAM_WINDOW: usize = 1 << 20;
+/// How many bytes of a whole connection may wait. Streams that nobody reads stop all of it once they fill this, so whoever
+/// opens or serves live logs keeps to fewer than fit.
+pub const CONNECTION_WINDOW: usize = 8 << 20;
+
 /// The limits of a connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
@@ -36,8 +42,8 @@ impl Default for Tuning {
         Self {
             keep_alive: Duration::from_secs(5),
             idle: Duration::from_secs(15),
-            stream_window: 1 << 20,
-            connection_window: 8 << 20,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
             max_streams: 1024,
         }
     }
@@ -84,7 +90,7 @@ impl Link {
     /// # Errors
     /// [`Error::Lost`].
     pub async fn open(&self) -> Result<(Sender, Receiver), Error> {
-        let (send, recv) = self.connection.open_bi().await.map_err(Error::lost)?;
+        let (send, recv) = self.connection.open_bi().await.map_err(ended)?;
         Ok(halves(send, recv))
     }
 
@@ -93,7 +99,7 @@ impl Link {
     /// # Errors
     /// [`Error::Lost`].
     pub async fn accept(&self) -> Result<(Sender, Receiver), Error> {
-        let (send, recv) = self.connection.accept_bi().await.map_err(Error::lost)?;
+        let (send, recv) = self.connection.accept_bi().await.map_err(ended)?;
         Ok(halves(send, recv))
     }
 
@@ -119,8 +125,22 @@ impl Link {
                 let Ok(refusal) = String::from_utf8_lossy(&close.reason).parse();
                 Error::Refused(refusal)
             }
-            other => Error::lost(other),
+            other => ended(other),
         }
+    }
+}
+
+/// Why a connection is over, in this end's own words: a peer can write anything into its close, so that text goes into no
+/// error and no log.
+#[must_use]
+pub fn ended(error: quinn::ConnectionError) -> Error {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(_) => Error::lost("the other end closed it"),
+        quinn::ConnectionError::ConnectionClosed(close) => Error::lost(format_args!(
+            "the other end's transport closed it: {}",
+            close.error_code
+        )),
+        other => Error::lost(other),
     }
 }
 
@@ -343,7 +363,7 @@ async fn dial_address(
         .connect_with(config, address, &endpoint.host)
         .map_err(Error::lost)?
         .await
-        .map_err(Error::lost)?;
+        .map_err(ended)?;
     Ok(Link {
         connection,
         socket: Some(socket),

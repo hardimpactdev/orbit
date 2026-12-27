@@ -13,6 +13,7 @@ An app gets a ticket before it connects to the [message bus](/concepts/live-even
 - **Request**: No body, or a JSON object. The Hub reads nothing from it.
 - **Response**: HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"ticket", "expires_at"}}`. `expires_at` is a Unix timestamp in seconds, 15 minutes ahead.
 - **What a ticket allows**: The bus lets the app in as the calling node, and only to hear `conn.events`. The Hub signs the ticket with its Ed25519 key and the bus checks it without asking the Hub.
+- **Who gets it**: Only the machine that has the node's WireGuard key, address and record when the Hub signs. One that lost them after it asked gets `403 peer.identity_unknown`.
 - **When access ends**: The bus also checks its own list of who may connect. When the node loses its grant to the Hub or is removed, the bus ends the connection at once.
 - **Activity**: Audited under `realtime:auth` with `input: null`; the ticket is never written to Activity or logs.
 - **Scope**: Contacts no node and starts no Operation. HTTP only, since the answer is a secret.
@@ -31,5 +32,7 @@ An app gets a ticket before it connects to the [message bus](/concepts/live-even
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, cross-origin browser request, or missing Hub access. |
+| `409` | `node.busy` | A change of the node's identity or grants still runs. Try again. |
 | `422` | `validation.failed` | The body is not a JSON object. |
 | `500` | `internal` | Internal server error. |
+| `503` | `bus.unavailable` | The message bus does not know the machine's present identity yet. Try again. |

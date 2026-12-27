@@ -28,6 +28,8 @@ pub mod instance_caller;
 pub struct Caller {
     pub node: String,
     pub idempotency_scope: String,
+    /// Which machine asked, as the message bus counts it: a ticket is only for the one that had the address then.
+    pub generation: orbit_bus_proto::directory::Generation,
 }
 
 impl From<&Caller> for orbit_extension::Caller {
@@ -313,10 +315,16 @@ pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
     if ip.is_unspecified() {
         return Ok(None);
     }
-    Ok(adb::node_at(&ip.to_string()).await?.map(|peer| Caller {
+    let address = ip.to_string();
+    Ok(adb::node_at(&address).await?.map(|peer| Caller {
+        generation: db::bus_access::user_generation(
+            peer.wireguard_public_key.as_deref(),
+            Some(&address),
+            &peer.created_at,
+        ),
         node: peer.name,
         // A rename keeps the same scope. A new node at this address starts a new scope.
-        idempotency_scope: format!("{ip} {}", peer.created_at),
+        idempotency_scope: format!("{address} {}", peer.created_at),
     }))
 }
 

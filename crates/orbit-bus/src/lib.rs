@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use orbit_bus_client::link::{Link, Tuning, server};
+use orbit_bus_client::link::{Link, Tuning, ended, server};
 use orbit_bus_client::tls;
 use orbit_bus_proto::stream::LONGEST_CALL;
 use orbit_bus_proto::{Principal, Refusal, code};
@@ -44,6 +44,8 @@ pub struct Limits {
     pub conn_offline_grace: Duration,
     /// The longest a call may take, whatever its caller asks for.
     pub longest_call: Duration,
+    /// How long the reader of a live log may take no more of it before the log ends. One that reads may go on for ever.
+    pub log_stall: Duration,
     /// The connections at once.
     pub connections: usize,
     /// The part of them that may belong to clients whom no certificate of the directory names, until they are let in.
@@ -62,6 +64,7 @@ impl Default for Limits {
             node_grace: Duration::from_secs(10),
             conn_offline_grace: Duration::from_secs(60),
             longest_call: LONGEST_CALL,
+            log_stall: Duration::from_secs(30),
             connections: 4096,
             unproven: 256,
             quota: Quota::CLIENT,
@@ -165,7 +168,7 @@ async fn serve(broker: Arc<Broker>, endpoint: quinn::Endpoint) {
             let remote = incoming.remote_address();
             let connection = match timeout(HANDSHAKE, incoming).await {
                 Ok(Ok(connection)) => connection,
-                Ok(Err(error)) => return refused(&broker, remote, &error),
+                Ok(Err(error)) => return refused(&broker, remote, &ended(error)),
                 Err(error) => return refused(&broker, remote, &error),
             };
             let certificate = connection

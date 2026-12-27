@@ -36,6 +36,14 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             let job: Job = Box::pin(node_add(s, target, started, check_in_deadline));
             Resumed::from(job)
         }
+        kind::NODE_REMOVE => {
+            let job: Job = Box::pin(crate::api::nodes::resume_removal(s, op.clone()));
+            job.into()
+        }
+        kind::NODE_AGENT_REMOVE => {
+            let job: Job = Box::pin(node_agent_remove(s, op.node.clone()));
+            job.into()
+        }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),
         kinds::tools::UPDATE
@@ -236,6 +244,8 @@ mod resume_tests {
                 kinds::ROLE_RELOCATE,
                 json!({"role": "websocket", "from": "a"}),
             ),
+            (kind::NODE_REMOVE, json!({"offline": false, "force": false})),
+            (kind::NODE_AGENT_REMOVE, json!({})),
             (
                 kinds::CI_SCALESET_PROOF,
                 json!({"node": "n1", "run_id": "proof-1"}),
@@ -254,7 +264,6 @@ mod resume_tests {
         }
         // Every other kind is short: a restart fails it, whatever its input holds.
         for (kind, input) in [
-            (kind::NODE_REMOVE, json!({"offline": false, "force": false})),
             (kind::ACTION, json!({"kind": "ping", "params": null})),
             (kind::ROLE_ADD, json!({"role": "database"})),
             (

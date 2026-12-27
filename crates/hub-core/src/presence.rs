@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use orbit_bus_client::client::{Event, Presence as BusPresence};
 use orbit_bus_client::{Client, Error};
 use orbit_bus_proto::Id;
+use orbit_bus_proto::directory::Generation;
 use orbit_proto::{
     InstallOutcome, ask, seal,
     state::{AgentState, KnownRoles, NodeState},
@@ -120,8 +121,6 @@ struct NodePresence {
 pub struct Presence {
     nodes: Arc<RwLock<HashMap<String, NodePresence>>>,
     grace: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
-    /// The Hub's connection to the bus that brought every live connection in `nodes`; none until one brought them all.
-    brought: Arc<RwLock<Option<ConnId>>>,
     changed: Arc<watch::Sender<u64>>,
 }
 
@@ -130,7 +129,6 @@ impl Default for Presence {
         Self {
             nodes: Arc::default(),
             grace: Arc::default(),
-            brought: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
         }
     }
@@ -387,18 +385,6 @@ impl Presence {
         self.seen(node).is_some_and(|s| s.online)
     }
 
-    /// Whether the bus that the Hub reaches over its `connection` has a live connection of `node`. Unlike
-    /// [`Self::is_online`], no grace time counts, nor what another bus said.
-    #[must_use]
-    pub fn is_connected(&self, node: &str, connection: ConnId) -> bool {
-        *self.brought.read().expect("presence lock poisoned") == Some(connection)
-            && self.seen(node).is_some_and(|s| s.connection.is_some())
-    }
-
-    fn brought_by(&self, connection: Option<ConnId>) {
-        *self.brought.write().expect("presence lock poisoned") = connection;
-    }
-
     /// The nodes that are online now.
     #[must_use]
     pub fn online(&self) -> Vec<String> {
@@ -557,13 +543,13 @@ pub async fn test_node_state_put(
 ) -> bool {
     let node = observed.node.clone();
     let payload = serde_json::to_vec(&observed).expect("NodeState serializes");
-    if connect
-        && let Ok(Some(record)) = db::get_node(&node).await
-        && record.node_key.is_some()
-    {
+    let record = db::get_node(&node).await.ok().flatten();
+    let key = record.and_then(|record| record.node_key);
+    if connect && key.is_some() {
         main_connected(state, &node, TEST_CONNECTION, at).await;
     }
-    apply_node_state_bytes(state, &node, &payload, at, true).await
+    let generation = db::bus_access::node_generation(&key.unwrap_or_default());
+    apply_node_state_bytes(state, &node, &generation, &payload, at, true).await
 }
 
 /// Arms a one-shot [`DISCONNECT_GRACE`] deadline for `node`. When it fires, if `conn_gen` still
@@ -711,18 +697,43 @@ fn devices_starting(report: Option<&NodeState>) -> bool {
         .is_some_and(|devices| [devices.ios, devices.android].contains(&Some(Starting)))
 }
 
-/// Records `observed`, the state report of `node` stored at `at`. A report that shows the node's
+/// What the Hub knew of a node before a report, and whether the report changed it.
+struct Noted {
+    observed: NodeState,
+    previous: Option<NodeState>,
+    was_on_lan: bool,
+    changed: bool,
+}
+
+/// The LAN address of a machine that moves between networks.
+fn roaming_lan_ip(node: &db::Node) -> Option<std::net::Ipv4Addr> {
+    (node.platform != "linux")
+        .then(|| node.lan_ip.as_deref().and_then(crate::lan::private_host))
+        .flatten()
+}
+
+/// Remembers `observed`, the state report of `node` stored at `at`. It waits for nothing.
+fn note(state: &AppState, node: &db::Node, observed: NodeState, at: DateTime<Utc>) -> Noted {
+    Noted {
+        previous: state.node_states.reported(&node.name),
+        was_on_lan: roaming_lan_ip(node)
+            .is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip)),
+        changed: state.node_states.record(observed.clone(), at),
+        observed,
+    }
+}
+
+/// Does what a report that was [noted](note) asks for. A report that shows the node's
 /// settings applied when its last report did not retries the replica refreshes that waited on it,
 /// unless it comes from a seed. It compares reports only: a converge receipt that showed them
 /// applied first does not hide the change.
-async fn record_state(
-    state: &AppState,
-    node: &db::Node,
-    observed: NodeState,
-    at: DateTime<Utc>,
-    queue_events: bool,
-) {
-    let previous = state.node_states.reported(&node.name);
+async fn act_on(state: &AppState, node: &db::Node, noted: Noted, queue_events: bool) {
+    let Noted {
+        observed,
+        previous,
+        was_on_lan,
+        changed,
+    } = noted;
     if queue_events {
         state.catalog_ready.reported(previous.as_ref(), &observed);
     }
@@ -730,11 +741,7 @@ async fn record_state(
         && !previous
             .as_ref()
             .is_some_and(|before| crate::converge::settings_applied(before, node));
-    let lan_ip = (node.platform != "linux")
-        .then(|| node.lan_ip.as_deref().and_then(crate::lan::private_host))
-        .flatten();
-    let was_on_lan = lan_ip.is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip));
-    let now_on_lan = lan_ip.is_some_and(|ip| observed.lan_addresses.contains(&ip));
+    let now_on_lan = roaming_lan_ip(node).is_some_and(|ip| observed.lan_addresses.contains(&ip));
     let templates_changed = node.platform == "macos"
         && previous.as_ref().is_none_or(|before| {
             before.vm_templates != observed.vm_templates
@@ -766,7 +773,6 @@ async fn record_state(
         && node.agent
         && devices_starting(previous.as_ref())
         && !devices_starting(Some(&observed));
-    let changed = state.node_states.record(observed, at);
     if returned || devices_came_up {
         reconcile_mac(state, &node.name);
     }
@@ -839,7 +845,8 @@ pub async fn test_reseed_node_states(
 ) -> db::Result<()> {
     for observed in states {
         if let Some(node) = db::get_node(&observed.node).await? {
-            record_state(state, &node, observed, at, false).await;
+            let noted = note(state, &node, observed, at);
+            act_on(state, &node, noted, false).await;
         }
     }
     reconcile_vpn_peers(state);
@@ -855,7 +862,8 @@ pub async fn test_report(
     at: DateTime<Utc>,
 ) -> db::Result<()> {
     if let Some(node) = db::get_node(&observed.node).await? {
-        record_state(state, &node, observed, at, true).await;
+        let noted = note(state, &node, observed, at);
+        act_on(state, &node, noted, true).await;
     }
     Ok(())
 }
@@ -887,11 +895,12 @@ fn refresh_cluster_lan_peers(state: &AppState, node: &str) {
     });
 }
 
-/// Takes the raw `NodeState` that node `key` told at `at`. Returns whether it
-/// was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
+/// Takes the raw `NodeState` that node `key` told at `at` with its credentials of `generation`. Returns whether it
+/// was accepted (false if invalid, unknown node, credentials that a new key ended, or stale `(boot_id, seq)`).
 async fn apply_node_state_bytes(
     state: &AppState,
     key: &str,
+    generation: &Generation,
     value: &[u8],
     at: DateTime<Utc>,
     queue_events: bool,
@@ -908,23 +917,48 @@ async fn apply_node_state_bytes(
         return false;
     }
     let known_roles = serde_json::from_slice::<KnownRoles>(value).unwrap_or_default();
-    let node_record = match db::get_node(&observed.node).await {
-        Ok(Some(n)) if n.node_key.is_some() => n,
-        Ok(_) => return false,
+    // A new key is committed, and then what its node said before is forgotten. All of a report is taken in one transaction,
+    // which holds that commit up, so a report of the former agent is either forgotten too or finds the new key. It is boxed
+    // because it holds the whole report, and debug builds would keep that on the stack several times.
+    let take = db::transaction(async |_| {
+        let node = db::get_node(&observed.node).await?.filter(|node| {
+            let own = node
+                .node_key
+                .as_deref()
+                .map(db::bus_access::node_generation);
+            own.as_ref() == Some(generation)
+        });
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        if !state
+            .node_states
+            .accept_order(&observed.node, observed.boot_id, observed.seq)
+        {
+            return Ok(None);
+        }
+        let admitted = match observed.agent.clone() {
+            Some(agent) => admit_agent(state, &node, agent, at).await?,
+            None => None,
+        };
+        state
+            .node_states
+            .record_known_roles(&node.name, known_roles);
+        let noted = note(state, &node, observed, at);
+        Ok(Some((node, admitted, noted)))
+    });
+    let (node_record, admitted, noted) = match Box::pin(take).await {
+        Ok(Some(taken)) => taken,
+        Ok(None) => return false,
         Err(err) => {
-            tracing::error!(%err, "read node for state");
+            tracing::error!(%err, node = %key, "take a node's state");
             return false;
         }
     };
-    if !state
-        .node_states
-        .accept_order(&observed.node, observed.boot_id, observed.seq)
-    {
-        return false;
+    if let Some(admitted) = admitted {
+        agent_admitted(state, &node_record, admitted, queue_events);
     }
-    if let Some(agent) = observed.agent.clone() {
-        apply_agent_state(state, &node_record, agent, at, queue_events).await;
-    }
+    let observed = &noted.observed;
     if !observed.instance_power.is_empty() || !observed.vm_observations.is_empty() {
         let state = state.clone();
         let report = observed.clone();
@@ -956,59 +990,65 @@ async fn apply_node_state_bytes(
             }
         });
     }
-    state
-        .node_states
-        .record_known_roles(&node_record.name, known_roles);
-    record_state(state, &node_record, observed, at, queue_events).await;
+    act_on(state, &node_record, noted, queue_events).await;
     true
 }
 
-/// Admits `agent` facts from `NodeState.agent` for `node_record`, updating SQLite only on first
-/// check-in or when seal key, version, or stable runtime version changes.
-async fn apply_agent_state(
+/// What a node's agent facts were to the Hub.
+struct Admitted {
+    seal: SealKeyRecord,
+    /// The agent runs anew.
+    restarted: bool,
+}
+
+/// Admits `agent` facts from `NodeState.agent` for `node`, updating SQLite only on first check-in or when seal key, version, or
+/// stable runtime version changes.
+async fn admit_agent(
     state: &AppState,
-    node_record: &db::Node,
+    node: &db::Node,
     agent: AgentState,
     at: DateTime<Utc>,
-    queue_events: bool,
-) {
+) -> db::Result<Option<Admitted>> {
     if !seal::contributory(&agent.seal_key) {
-        tracing::warn!(node = %node_record.name, "node state with an unusable seal key ignored");
-        return;
+        tracing::warn!(node = %node.name, "node state with an unusable seal key ignored");
+        return Ok(None);
     }
-    let admitted = node_record.seal_key.is_some()
-        && state
-            .presence
-            .last_agent(&node_record.name)
-            .is_some_and(|k| {
-                k.seal_key == agent.seal_key
-                    && k.version == agent.version
-                    && (stable_runtime(&agent).is_none()
-                        || stable_runtime(&k) == stable_runtime(&agent))
-            });
-    let seal = if admitted {
+    let known = node.seal_key.is_some()
+        && state.presence.last_agent(&node.name).is_some_and(|k| {
+            k.seal_key == agent.seal_key
+                && k.version == agent.version
+                && (stable_runtime(&agent).is_none()
+                    || stable_runtime(&k) == stable_runtime(&agent))
+        });
+    let seal = if known {
         SealKeyRecord::Same
     } else {
-        let Some(seal) = admit(&node_record.name, &agent).await else {
-            return;
+        let Some(seal) = admit(&node.name, &agent).await? else {
+            return Ok(None);
         };
         seal
     };
-    let restarted = state.presence.record_agent(&node_record.name, agent, at);
+    let restarted = state.presence.record_agent(&node.name, agent, at);
+    Ok(Some(Admitted { seal, restarted }))
+}
+
+/// Does what an agent that checked in for the first time, or runs anew, asks for.
+fn agent_admitted(state: &AppState, node: &db::Node, admitted: Admitted, queue_events: bool) {
+    let Admitted { seal, restarted } = admitted;
     if restarted || seal == SealKeyRecord::Recorded {
-        state.catalog_ready.node(&node_record.name);
+        state.catalog_ready.node(&node.name);
     }
     if restarted && queue_events {
-        let node = node_record.name.clone();
+        let node = node.name.clone();
         laravel::task::spawn(async move {
             if task_node(&node).await.is_some() {
                 crate::extensions::spawn_node_agent_returned(node).await;
             }
         });
     }
-    if seal == SealKeyRecord::Recorded && node_record.platform == "macos" && node_record.agent {
+    if seal == SealKeyRecord::Recorded && node.platform == "macos" && node.agent {
         // Linux dispatches convergence after setup and role application.
-        let node = node_record.name.clone();
+        let node = node.name.clone();
         laravel::task::spawn(async move { crate::extensions::node_converged(&node).await });
     }
 }
@@ -1023,29 +1063,18 @@ fn stable_runtime(agent: &AgentState) -> Option<&str> {
 }
 
 /// Admits known nodes that hold a key and records their initial seal key and changed agent version.
-async fn admit(node: &str, agent: &AgentState) -> Option<SealKeyRecord> {
-    match db::admit_presence(node, &agent.seal_key, &agent.version, stable_runtime(agent)).await {
-        Ok(Some(SealKeyRecord::Recorded)) => {
-            tracing::info!(node, "seal key recorded");
-            Some(SealKeyRecord::Recorded)
-        }
-        Ok(Some(SealKeyRecord::Different)) => {
-            tracing::warn!(
-                node,
-                "node state carries another seal key than the one recorded; what others seal for it keeps going to the recorded key (issue new credentials to change it)"
-            );
-            Some(SealKeyRecord::Different)
-        }
-        Ok(Some(seal)) => Some(seal),
-        Ok(None) => {
-            tracing::debug!(node, "node state from unknown or unkeyed node ignored");
-            None
-        }
-        Err(err) => {
-            tracing::error!(%err, node, "admit node state");
-            None
-        }
+async fn admit(node: &str, agent: &AgentState) -> db::Result<Option<SealKeyRecord>> {
+    let seal =
+        db::admit_presence(node, &agent.seal_key, &agent.version, stable_runtime(agent)).await?;
+    match &seal {
+        Some(SealKeyRecord::Recorded) => tracing::info!(node, "seal key recorded"),
+        Some(SealKeyRecord::Different) => tracing::warn!(
+            node,
+            "node state carries another seal key than the one recorded; what others seal for it keeps going to the recorded key (issue new credentials to change it)"
+        ),
+        _ => {}
     }
+    Ok(seal)
 }
 
 async fn node_updated(node: &str) {
@@ -1113,14 +1142,17 @@ async fn task_node(node: &str) -> Option<TaskNode> {
 /// Takes the nodes' states from now on.
 pub fn answer(state: &AppState) {
     let app = state.clone();
-    state.asks.on(ask::STATE, move |node, payload| {
-        let state = app.clone();
-        async move {
-            // An older report than the one the Hub has is no error of the node.
-            apply_node_state_bytes(&state, &node, &payload, Utc::now(), true).await;
-            Ok::<_, crate::asks::Failure>(())
-        }
-    });
+    state
+        .asks
+        .on_credential(ask::STATE, move |node, generation, payload| {
+            let state = app.clone();
+            async move {
+                // An older report than the one the Hub has is no error of the node.
+                apply_node_state_bytes(&state, &node, &generation, &payload, Utc::now(), true)
+                    .await;
+                Ok::<_, crate::asks::Failure>(())
+            }
+        });
 }
 
 /// Follows who is online on `bus` until the connection is given up. It first brings everybody who is there, and `ready` is
@@ -1133,7 +1165,6 @@ pub async fn follow(
     bus: &Client,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(), Error> {
-    state.presence.brought_by(None);
     let mut feed = bus.watch_presence().await?;
     let mut ready = Some(ready);
     // Everybody who is there, while the bus still tells it.
@@ -1156,22 +1187,12 @@ pub async fn follow(
                         .is_none_or(tokio::sync::oneshot::Sender::is_closed);
                     apply_all(state, all, up, DISCONNECT_GRACE).await;
                 }
-                let connection = bus
-                    .status()
-                    .borrow()
-                    .connected
-                    .as_ref()
-                    .map(|c| c.connection_id);
-                state.presence.brought_by(connection);
                 match ready.take() {
                     Some(ready) => drop(ready.send(())),
                     None => reconcile_vpn_peers(state),
                 }
             }
-            Event::Interrupted => {
-                state.presence.brought_by(None);
-                all = Some(HashMap::new());
-            }
+            Event::Interrupted => all = Some(HashMap::new()),
         }
     }
 }
@@ -1255,25 +1276,6 @@ mod tests {
             Liveness::Offline { since: Some(now) }
         );
         assert_eq!(p.leave("beast"), None, "it is offline already");
-    }
-
-    /// A bus role that moves waits for nodes on the new bus. One that is online only because it was on the former one, or has
-    /// time left to come back, is not there.
-    #[test]
-    fn a_node_from_the_former_bus_is_not_connected_to_the_new_one() {
-        let (p, now) = (Presence::default(), Utc::now());
-        let [former, new] = [Id([8; 16]), Id([9; 16])];
-        p.reconcile(HashMap::from([("a".to_owned(), Id([1; 16]))]), now);
-        p.brought_by(Some(former));
-        assert!(p.is_connected("a", former) && !p.is_connected("a", new));
-
-        p.brought_by(None);
-        assert!(p.is_online("a") && !p.is_connected("a", new));
-        p.reconcile(HashMap::new(), now);
-        p.brought_by(Some(new));
-        assert!(p.is_online("a") && !p.is_connected("a", new));
-        p.connect("a", Id([2; 16]), now);
-        assert!(p.is_connected("a", new));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1501,6 +1503,47 @@ mod tests {
             )
             .await
         );
+    }
+
+    /// A report that was on its way while its node got a new key says nothing about the node any more: the seal key in it is the
+    /// former agent's, and the new agent's would count as another one.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_report_with_former_credentials_leaves_nothing() {
+        let state = AppState::offline().await;
+        let now = Utc::now();
+        db::insert_node("n1", "192.0.2.1", &[], now).await.unwrap();
+        db::set_node_key("n1", "former").await.unwrap();
+        let report = |seal: &seal::SealKey, seq| {
+            let agent = AgentState {
+                version: "0.1.0".into(),
+                started_at: now,
+                runtime_version: None,
+                sha256: None,
+                install: None,
+                seal_key: seal.public(),
+            };
+            let report = minimal_state("n1", Some(Uuid::from_u128(1)), seq, Some(agent));
+            serde_json::to_vec(&report).unwrap()
+        };
+        let [former, new] = ["former", "new"].map(db::bus_access::node_generation);
+        let [stolen, own] = [seal::SealKey::generate(), seal::SealKey::generate()];
+
+        db::set_node_key("n1", "new").await.unwrap();
+        state.presence.forget("n1");
+        state.node_states.forget("n1");
+        let late = report(&stolen, 9);
+        assert!(!apply_node_state_bytes(&state, "n1", &former, &late, now, true).await);
+        assert_eq!(db::node_seal_key("n1").await.unwrap(), Some(None));
+        assert!(state.presence.last_agent("n1").is_none());
+        assert!(state.node_states.newest("n1").is_none());
+
+        let first = report(&own, 1);
+        assert!(apply_node_state_bytes(&state, "n1", &new, &first, now, true).await);
+        let recorded = db::node_seal_key("n1").await.unwrap().flatten();
+        assert_eq!(recorded, Some(own.public()));
+        assert!(!apply_node_state_bytes(&state, "n1", &former, &late, now, true).await);
+        let known = state.presence.last_agent("n1").unwrap();
+        assert_eq!(known.seal_key, own.public());
     }
 
     #[laravel::test(app = crate::testing::testing)]

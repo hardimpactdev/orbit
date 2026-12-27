@@ -60,7 +60,8 @@ async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
 }
 
 /// Signs the caller a ticket. The bus lets it in as the caller's node, and only while that node may read the Hub: a grant that
-/// ends cuts the app off, however long its ticket still counts.
+/// ends cuts the app off, however long its ticket still counts. The machine that asked may lose the node's identity to another
+/// one meanwhile. Nothing changes that identity from here on, and only the machine that has it gets the ticket.
 async fn authenticate(
     state: Inject<AppState>,
     caller: Option<Extension<Caller>>,
@@ -76,6 +77,7 @@ async fn authenticate(
     };
     let _: serde_json::Map<String, serde_json::Value> = optional_json(&body)
         .map_err(|_| ApiError::validation("body", "Expected no body or a JSON object."))?;
+    let _claim = state.locks.claim_revoking([&*caller.node]).await?;
     let Some(generation) = state.access.user(&caller.node).await? else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -83,6 +85,20 @@ async fn authenticate(
             "The caller needs a grant to the Hub.",
         ));
     };
+    if generation != caller.generation {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Another machine has this node's identity now.",
+        ));
+    }
+    if !bus_link::admits(&state, &caller.node, &generation).await {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "bus.unavailable",
+            "The message bus does not know this machine yet. Try again.",
+        ));
+    }
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + TICKET;
     let claims = Claims {

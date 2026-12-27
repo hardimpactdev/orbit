@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use orbit_bus_client::client::LogWriter;
+use orbit_bus_client::link::{CONNECTION_WINDOW, STREAM_WINDOW};
 use orbit_bus_proto::Refusal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,8 +34,9 @@ use orbit_redact::Redactor;
 
 pub use controller::Streams;
 
-/// The most streams one node runs at once.
-pub const MAX_STREAMS: usize = 16;
+/// The most streams one node runs at once. All of them may stand still, and the rest of the node's connection goes on.
+pub const MAX_STREAMS: usize = 6;
+const _: () = assert!(MAX_STREAMS * STREAM_WINDOW < CONNECTION_WINDOW);
 /// The most first lines a stream or a one-shot read asks for.
 pub const MAX_LINES: u64 = 1_000;
 

@@ -11,47 +11,64 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_bus_client::{Client, Config, Credentials, Error, link::Tuning};
-use orbit_bus_proto::{Endpoint, PORT, Principal, principal::generation_name};
+use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
+use orbit_bus_client::{Client, Config, Credentials, Error};
+use orbit_bus_proto::directory::Generation;
+use orbit_bus_proto::{Endpoint, PORT, Principal, code, principal::generation_name};
 use orbit_proto::node_key::{Certified, Certify};
 use tokio::sync::oneshot;
 
 use crate::bus_access::SyncError;
-use crate::{AppState, access, db, pki, presence};
+use crate::{AppState, access, bus_role, db, pki, presence};
 
 /// How long the Hub's certificate lasts. Each start makes a new one.
 const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
 /// How long a node's certificate lasts. Its agent asks for a new one well before.
 const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
+/// How many bytes may wait for the Hub, which reads the live logs of the whole fleet over one connection.
+pub const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
 /// How long the Hub waits before it gives the bus the list again that it did not take.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// Where the bus is: the address of the node that holds the role, in the fleet's network, or the Hub's own.
+/// Where the bus is: the address of the node that holds the role, in the fleet's network, or the Hub's own there.
 ///
 /// # Errors
-/// The records could not be read.
+/// The records could not be read, or that node has no address in the network.
 pub async fn endpoint(state: &AppState) -> db::Result<Option<Endpoint>> {
     let holder = db::sql(
-        "SELECT coalesce(n.wireguard_ip, n.host) FROM node_roles r JOIN nodes n ON n.name = r.node
+        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.name = r.node
          WHERE r.role = 'bus' AND r.status = 'active'",
     )?
-    .scalar::<String>()
+    .select_one()
     .await?;
-    let host = match holder {
-        Some(host) => host,
+    let address = match holder {
+        Some(row) => {
+            let (node, address): (String, Option<String>) = (row.try_get(0)?, row.try_get(1)?);
+            bus_role::address(&node, address.as_deref()).map_err(laravel::Error::msg)?
+        }
         None => match state.node_http_address {
-            Some(own) => own.ip().to_string(),
+            Some(own) => own.ip(),
             None => return Ok(None),
         },
     };
-    Ok(Some(Endpoint { host, port: PORT }))
+    Ok(Some(Endpoint {
+        host: address.to_string(),
+        port: PORT,
+    }))
 }
 
 /// Dials the bus at `endpoint` as the Hub.
 ///
 /// # Errors
 /// The Hub's certificate could not be made.
-pub async fn connect(endpoint: Endpoint, now: DateTime<Utc>) -> anyhow::Result<Client> {
+pub async fn connect(
+    #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(unused_variables))]
+    state: &AppState,
+    endpoint: Endpoint,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Client> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    let endpoint = state.bus.dialed(endpoint);
     let root = pki::root().await?;
     let key = rcgen::KeyPair::generate()?;
     let certificate = pki::issue_bus(
@@ -69,7 +86,10 @@ pub async fn connect(endpoint: Endpoint, now: DateTime<Utc>) -> anyhow::Result<C
             certificate,
             key: key.serialize_pem(),
         },
-        tuning: Tuning::default(),
+        tuning: Tuning {
+            connection_window: HUB_WINDOW,
+            ..Tuning::default()
+        },
     })
     .map_err(anyhow::Error::msg)
 }
@@ -101,11 +121,11 @@ async fn run(state: &AppState, client: &Client, ready: oneshot::Sender<()>) -> a
                 changed = status.changed() => if changed.is_err() {
                     return;
                 },
-                // A change that the bus did not confirm counts there only once it does.
-                () = state.access.retry() => {
+                // Every change of the records, whether or not somebody waits for it. A new connection meanwhile brings all.
+                () = async {
+                    state.access.retry().await;
                     tokio::time::sleep(RETRY).await;
-                    changed(state, "a change it did not confirm").await;
-                }
+                } => changed(state, "a change of the records").await,
             }
         }
     };
@@ -115,8 +135,8 @@ async fn run(state: &AppState, client: &Client, ready: oneshot::Sender<()>) -> a
     }
 }
 
-/// Connects to the bus and stays connected, wherever it is, until the Hub stops. `ready` is told once the Hub first knows
-/// who is online.
+/// Connects to the bus and stays connected, wherever it is, until the Hub stops or another Hub took its place. `ready` is told
+/// once the Hub first knows who is online.
 pub async fn follow(state: AppState, ready: oneshot::Sender<()>) {
     let mut ready = Some(ready);
     let mut moved = state.bus_moved.subscribe();
@@ -132,7 +152,10 @@ pub async fn follow(state: AppState, ready: oneshot::Sender<()>) {
                     )
                 })?;
             tracing::info!(%endpoint, "connecting to the message bus");
-            Ok((connect(endpoint.clone(), Utc::now()).await?, endpoint))
+            Ok((
+                connect(&state, endpoint.clone(), Utc::now()).await?,
+                endpoint,
+            ))
         }
         .await;
         match started {
@@ -143,6 +166,11 @@ pub async fn follow(state: AppState, ready: oneshot::Sender<()>) {
                 let ready = ready.take().unwrap_or_else(|| oneshot::channel().0);
                 tokio::select! {
                     ended = run(&state, &client, ready) => if let Err(error) = ended {
+                        let last = client.status().borrow().last_error.clone();
+                        if last.as_ref().and_then(Error::code) == Some(code::HUB_SUPERSEDED) {
+                            tracing::error!("another Hub took this one's place on the message bus; it stays away from it");
+                            return;
+                        }
                         tracing::warn!(%error, "the message bus is lost; connecting again");
                     },
                     _ = moved.changed() => continue,
@@ -163,7 +191,7 @@ pub async fn follow(state: AppState, ready: oneshot::Sender<()>) {
 /// Tests: connects to the bus at `endpoint` and stays there, as [`follow`] does with the one the records name.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_connect(state: &AppState, endpoint: Endpoint) {
-    let client = connect(endpoint.clone(), Utc::now())
+    let client = connect(state, endpoint.clone(), Utc::now())
         .await
         .expect("connect to the test bus");
     drop(state.bus.connect(client.clone(), endpoint));
@@ -174,7 +202,7 @@ pub async fn test_connect(state: &AppState, endpoint: Endpoint) {
 }
 
 /// Whether the Hub and each of `nodes` meet on the bus the records name now: it took the list of who may connect from this
-/// connection of the Hub, and has a live one of every node. What the Hub knew from another bus does not count.
+/// connection of the Hub, and has a connection of every node this moment. That a node still counts as online does not do.
 pub async fn met(state: &AppState, nodes: &[&str]) -> bool {
     #[cfg(any(test, feature = "test-fixtures"))]
     if state.bus.agent().is_some() {
@@ -192,11 +220,18 @@ pub async fn met(state: &AppState, nodes: &[&str]) -> bool {
     let Some(connection) = connected else {
         return false;
     };
-    endpoint(state).await.is_ok_and(|now| now == Some(at))
-        && state.access.holds(connection).await
-        && nodes
-            .iter()
-            .all(|node| state.presence.is_connected(node, connection))
+    if endpoint(state).await.ok().flatten() != Some(at) || !state.access.holds(connection).await {
+        return false;
+    }
+    let report = tokio::time::timeout(RETRY, client.inspect()).await;
+    report.is_ok_and(|report| {
+        report.is_ok_and(|report| {
+            nodes.iter().all(|node| {
+                let node = Principal::Node((*node).to_owned()).to_string();
+                report.connections.iter().any(|one| one.principal == node)
+            })
+        })
+    })
 }
 
 /// Why a node got no certificate.
@@ -316,6 +351,18 @@ pub async fn sync(state: &AppState) -> Result<(), access::RevokeFailureCode> {
         state.access.unconfirmed();
     }
     synced
+}
+
+/// Whether the bus took the records that let the app of `user` in with tickets of `generation`. While a change of who the user
+/// is has not come that far, nobody gets one.
+pub async fn admits(state: &AppState, user: &str, generation: &Generation) -> bool {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if state.bus.client().is_none() {
+        return true;
+    }
+    // A change that is on its way to a bus that is away takes long, and the caller holds up every other one of this user.
+    let admits = state.access.admits(user, generation);
+    tokio::time::timeout(RETRY, admits).await.unwrap_or(false)
 }
 
 /// [`sync`] after `what` was committed, for a change that adds access or ends what nobody uses. The Hub sends it again by

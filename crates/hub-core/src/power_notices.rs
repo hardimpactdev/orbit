@@ -220,7 +220,7 @@ mod tests {
         let from = orbit_bus_proto::Principal::Node(node.into());
         let answer = state
             .asks
-            .answer(&subject, &from, what.to_string().into())
+            .answer(&subject, &from, Default::default(), what.to_string().into())
             .await
             .unwrap();
         serde_json::from_slice::<PowerNoticeReply>(&answer)

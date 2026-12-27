@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Principal, Refusal, directory::Stamp};
+use crate::{
+    Id, Principal, Refusal,
+    directory::{Generation, Stamp},
+};
 
 /// The code a caller, and the bus for it, resets its half of a call's stream with to cancel the call.
 pub const CANCELLED: u32 = 1;
@@ -78,6 +81,8 @@ pub struct Incoming {
     pub subject: String,
     /// Who calls. The bus checked it.
     pub from: Principal,
+    /// Which of the caller's credentials it came in with. They may be void by the time the request is acted on.
+    pub generation: Generation,
     /// What the caller opened.
     pub kind: ServiceKind,
 }

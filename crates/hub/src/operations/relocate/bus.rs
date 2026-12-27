@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use orbit_hub_core::bus_link;
+use orbit_hub_core::{bus_link, bus_role};
 use orbit_proto::BUS_ROLE;
 use serde_json::{Map, Value, json};
 use tokio::time::timeout;
@@ -59,15 +59,7 @@ impl Playbook for Bus {
 
     fn admit<'a>(&'a self, a: Admission<'a>) -> BoxFuture<'a, ApiResult<Map<String, Value>>> {
         Box::pin(async move {
-            address(a.target).ok_or_else(|| {
-                ApiError::validation(
-                    "role",
-                    format!(
-                        "Node [{}] has no WireGuard address; the message bus runs inside the WireGuard network.",
-                        a.target.name
-                    ),
-                )
-            })?;
+            address(a.target).map_err(|error| ApiError::validation("role", error))?;
             Ok(Map::from_iter([(
                 "local_source".into(),
                 json!(!a.source.agent),
@@ -80,11 +72,8 @@ impl Playbook for Bus {
             let target = db::get_node(&m.to)
                 .await
                 .map_err(|error| error.to_string())?;
-            let address = target
-                .as_ref()
-                .and_then(address)
-                .ok_or("the target has no WireGuard address")?;
-            reach(m, address).await?;
+            let target = target.ok_or("the target was removed")?;
+            reach(m, address(&target)?).await?;
             Ok(Value::Null)
         })
     }
@@ -125,8 +114,8 @@ impl Playbook for Bus {
     }
 }
 
-fn address(node: &db::Node) -> Option<IpAddr> {
-    node.wireguard_ip.as_deref()?.parse().ok()
+fn address(node: &db::Node) -> Result<IpAddr, String> {
+    bus_role::address(&node.name, node.wireguard_ip.as_deref())
 }
 
 /// Dials the target's bus as the Hub and leaves again.
@@ -145,7 +134,7 @@ async fn reach(m: &Movement, address: IpAddr) -> Result<(), JobError> {
             format!("The Hub does not reach the message bus at {}: {why}", m.to),
         )
     };
-    let client = bus_link::connect(endpoint, Utc::now())
+    let client = bus_link::connect(&m.state, endpoint, Utc::now())
         .await
         .map_err(|error| unreachable(format!("{error:#}")))?;
     let reached = timeout(REACHED, client.connected()).await;
@@ -168,8 +157,8 @@ async fn follow(m: &Movement) -> Result<(), JobError> {
     let joined = async {
         loop {
             changes.borrow_and_update();
-            // The source may stop only once these nodes are on the target's bus. That they still count as online from
-            // the source's says nothing.
+            // The source may stop only while these nodes are on the target's bus. That they still count as online, from
+            // the source's or for the time a node has to come back, says nothing.
             if bus_link::met(&m.state, &nodes).await {
                 return;
             }
@@ -190,6 +179,12 @@ async fn follow(m: &Movement) -> Result<(), JobError> {
     })
 }
 
+/// What stops the bus beside the Hub and keeps it from starting again. The Hub does not run as root: its host allows its user
+/// exactly this command (`dev/fanout/orbit-runtime-refresh`), and none for another unit.
+fn stop_command(unit: &str) -> [&str; 4] {
+    ["/usr/bin/systemctl", "disable", "--now", unit]
+}
+
 /// Stops the bus that ran beside a Hub whose own node has no agent.
 async fn stop_local(m: &Movement) -> Result<(), JobError> {
     #[cfg(test)]
@@ -203,8 +198,9 @@ async fn stop_local(m: &Movement) -> Result<(), JobError> {
             format!("{unit} on the Hub's host still runs: {why}"),
         )
     };
-    let out = tokio::process::Command::new("systemctl")
-        .args(["disable", "--now", &unit])
+    let out = tokio::process::Command::new("sudo")
+        .arg("-n")
+        .args(stop_command(&unit))
         .output()
         .await
         .map_err(|error| failed(error.to_string()))?;

@@ -11,7 +11,9 @@ use super::{ApiError, ApiResult, data, nodes::find_node};
 use crate::{AppState, access, bus_link, db::access as adb};
 
 pub fn routes(route: &mut super::Api<'_>) {
-    route.put("node:access:add", "/nodes/{node}/access/{consumer}", add);
+    route
+        .put("node:access:add", "/nodes/{node}/access/{consumer}", add)
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route
         .delete(
             "node:access:remove",

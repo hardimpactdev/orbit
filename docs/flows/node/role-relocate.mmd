@@ -145,7 +145,7 @@ sequenceDiagram
         G->>T: Leave the source's bus, connect here and give it the list of who may connect
         Note over S: Nodes and apps see the Hub go, ask it over HTTP where the bus is, and follow. Nothing restarts
         S->>T: The source's Orbit Agent connects here
-        Note over G: Both count only once the destination's bus took the list over the Hub's present connection and reports a live connection of each. What the source's bus said counts for nothing
+        Note over G: Both count only once the destination's bus took the list over the Hub's present connection and has a connection of each at that moment. What the source's bus said counts for nothing, nor that a Node which left is still within its 10 s to come back
         alt destination and source do not both connect within 120 s
           G-->>C: Operation fails bus.not_followed with no rollback
           Note over T: The destination keeps the bus, and a new request continues forward
@@ -169,7 +169,7 @@ sequenceDiagram
         Note over S: A failed resolver convergence or removal leaves the target active and the source removing or failed, never active, a new request continues
       else bus
         G->>S: Remove role over the destination's bus, which stops the old one (role.remove bus)
-        Note over S: Beside a Hub whose Node has no Orbit Agent, the Hub stops the unit itself
+        Note over S: Beside a Hub whose Node has no Orbit Agent, the Hub stops and disables the unit itself, with the one sudo command its host allows it
         G->>G: Delete the source bus row
       else other roles
         G->>S: Remove role

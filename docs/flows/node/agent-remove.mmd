@@ -49,7 +49,8 @@ sequenceDiagram
     Note over GW: Record the answer with the Operation
     GW->>N: Confirm the removal over orbit-bus<br/>node.remove_confirmed
     %%> What it does:
-    %%> - the agent leaves only now, so an answer that was lost is still at the node when the Hub asks again. The Hub repeats the confirmation for up to 60 seconds; `agent.leaves` says whether the agent took it
+    %%> - the agent leaves only now, so an answer that was lost is still at the node when the Hub asks again. The Hub repeats the confirmation for up to 60 seconds. If the agent never answers it, the Operation fails with `node.removal_unconfirmed` and the agent stays, with its key, so the request can be repeated
+    %%> - the answer and the confirmation are recorded apart. A Hub that restarts goes on after the last one, and asks an agent that was told to leave nothing more
     Note over N: Short-lived removal unit<br/>stop · delete orbit_firewall · clean agent files
     %%> What it does:
     %%> - under systemd, launches a short-lived unit (`orbit-agent-remove`) outside the agent's cgroup to stop `orbit-agent.service` and verify its state is `inactive` or `failed`

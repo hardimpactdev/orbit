@@ -218,8 +218,8 @@ impl Call for ProcessLogs {
     type Reply = ProcessLogsReply;
 }
 
-/// A Schedule's newest journal entries. The request is sealed because the values used to
-/// redact the reply include the Instance's environment and the Schedule command.
+/// A Schedule's newest journal entries. The values used to redact the reply include the
+/// Instance's environment and the Schedule command, so nothing logs the request.
 #[derive(Serialize, Deserialize)]
 pub struct ScheduleLogs {
     pub instance_id: Option<u64>,

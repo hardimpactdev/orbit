@@ -658,7 +658,7 @@ fn migrated_database() -> Vec<u8> {
 /// The migrations that give the Hub's and Tasks' records their present names, and the ones after them that take records
 /// away an earlier release reads.
 #[cfg(test)]
-const PRESENT_NAMES: [&str; 4] = [
+pub(crate) const PRESENT_NAMES: [&str; 4] = [
     "2026_12_26_120000_hub_release_names",
     "2026_12_26_950000_fold_factory_tables",
     "2026_12_26_160000_node_router_keys",
@@ -669,6 +669,12 @@ const PRESENT_NAMES: [&str; 4] = [
 /// [`migrate`] still leaves the names as they are.
 #[cfg(test)]
 pub(crate) async fn migrate_to_former_names() -> laravel::Result<()> {
+    migrate_without(&PRESENT_NAMES).await
+}
+
+/// Migrates as a release that does not hold `later` did. They stay out until their marks go ([`to_present_names`]).
+#[cfg(test)]
+pub(crate) async fn migrate_without(later: &[&str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
     laravel_database::db::migrations::Migrator {
         connection: laravel::db::default_connection()?,
@@ -676,9 +682,9 @@ pub(crate) async fn migrate_to_former_names() -> laravel::Result<()> {
     }
     .migrate(|_| {})
     .await?;
-    for name in PRESENT_NAMES {
+    for name in later {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
-            .bind(name)
+            .bind(*name)
             .statement()
             .await?;
     }

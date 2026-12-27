@@ -34,10 +34,11 @@ sequenceDiagram
   else follow=true
     GW->>A: Open the live log<br/>node.{node}.log · source · lines
     %%> What it does:
-    %%> - one log on the message bus per viewer, at most 16 on one node at once
+    %%> - one log on the message bus per viewer, at most 16 through the Hub (`429 log.limit`) and 6 on one node at once: what waits for viewers that do not read never fills a connection
+    %%> - a viewer that takes nothing for 30 seconds loses the log
     alt the node refuses the log or is away
       A--xGW: Refusal
-      GW--xC: 409 process.target_inactive · 502 · 503 node.unavailable
+      GW--xC: 409 process.target_inactive · 429 log.limit · 502 · 503 node.unavailable
     else opened
       A-->>GW: One empty frame<br/>the log is open
       GW-->>C: 200 OK<br/>application/x-ndjson

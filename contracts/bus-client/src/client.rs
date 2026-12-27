@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use orbit_bus_proto::control::{Auth, FromBus, FromClient, Hello, HubPresence, Welcome};
-use orbit_bus_proto::directory::{Update, from_bytes, to_bytes};
+use orbit_bus_proto::directory::{Generation, Update, from_bytes, to_bytes};
 use orbit_bus_proto::inspect::Report;
 use orbit_bus_proto::stream::{Answer, Incoming, Open, ServiceKind};
 use orbit_bus_proto::{Endpoint, Frame, FrameError, Id, Principal, Refusal, Stamp, VERSION, code};
@@ -121,7 +121,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// One lasting session with the bus. Its last copy ends it.
 ///
-/// It connects again on its own. Subscriptions, watches and services are opened again on the new connection, and a
+/// It connects again on its own, unless it is a Hub that another one replaced. Subscriptions, watches and services are opened again on the new connection, and a
 /// [`Feed`] says that it was interrupted. A call, a log and a publication belong to the connection they began on.
 #[derive(Clone)]
 pub struct Client {
@@ -144,6 +144,8 @@ pub struct Request {
     pub subject: String,
     /// Who asks. The bus checked it.
     pub from: Principal,
+    /// Which of its credentials it asked with.
+    pub generation: Generation,
     /// What it sent.
     pub payload: Bytes,
 }
@@ -702,7 +704,7 @@ impl Shared {
         .ok_or_else(|| Error::lost("the client ended"))
     }
 
-    /// Connects, stays connected, and connects again.
+    /// Connects, stays connected, and connects again. It ends only when another Hub took this one's place.
     async fn drive(
         self: Arc<Self>,
         endpoints: Vec<Endpoint>,
@@ -742,10 +744,15 @@ impl Shared {
                 Err(_) => Error::lost("the bus did not answer in time"),
             };
             tracing::info!(error = %ended, "the bus connection ended");
+            let superseded = ended.code() == Some(code::HUB_SUPERSEDED);
             self.status.send_modify(|status| {
                 status.connected = None;
                 status.last_error = Some(ended);
             });
+            if superseded {
+                self.stop.cancel();
+                return;
+            }
             sleep(jittered(pause)).await;
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
@@ -830,6 +837,7 @@ impl Shared {
         let request = Request {
             subject: frame.head.subject,
             from: frame.head.from,
+            generation: frame.head.generation,
             payload: frame.payload,
         };
         let work = async {

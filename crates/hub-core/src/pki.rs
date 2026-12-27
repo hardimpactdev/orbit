@@ -7,15 +7,13 @@
 //!
 //! Each node that serves sites gets its own intermediate CA ([`for_node`]): ECDSA P-256, path length 0, valid for
 //! [`INTERMEDIATE_DAYS`] days and only for names under the fleet's private domain. The Hub sends it with the root in
-//! the sealed params of `role.add` and `node.converge`; the node's Caddy issues its private sites' certificates with
+//! the params of `role.add` and `node.converge`; the node's Caddy issues its private sites' certificates with
 //! it. A converge reissues it when fewer than [`RENEW_DAYS`] days are left, when the root changed, or when the domain
 //! changed. Without a converge, the Hub renews it on its own when fewer than [`RENEW_DAYS`] days are left
 //! ([`renewal`]).
 
 use std::collections::BTreeSet;
-use std::net::IpAddr;
 
-use anyhow::Context as _;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::pki::NodePki;
 use rcgen::{
@@ -24,7 +22,6 @@ use rcgen::{
     PKCS_ECDSA_P256_SHA256, PublicKeyData as _,
 };
 use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::GeneralName;
 use zeroize::Zeroizing;
 
 use crate::db::{self, Encrypted};
@@ -291,29 +288,6 @@ fn bare(host: &str) -> &str {
     host.trim_matches(['[', ']'])
 }
 
-/// A P-256 TLS server leaf for `hosts`, one or more DNS names and IP addresses, valid for up to one year under the Fleet
-/// Root CA.
-pub fn issue_server(
-    root: &Authority,
-    hosts: &[&str],
-    now: DateTime<Utc>,
-) -> Result<(String, Zeroizing<String>), Error> {
-    let first = hosts
-        .first()
-        .ok_or_else(|| failed("a server certificate needs a host"))?;
-    let pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed)?;
-    let certificate = sign_leaf(
-        root,
-        bare(first),
-        hosts.iter().map(|host| bare(host).to_owned()).collect(),
-        vec![ExtendedKeyUsagePurpose::ServerAuth],
-        &pair,
-        TimeDelta::days(365),
-        now,
-    )?;
-    Ok((certificate, Zeroizing::new(pair.serialize_pem())))
-}
-
 /// A leaf that proves a principal to both ends of a connection, over the public key it holds (a PEM `PUBLIC KEY`).
 fn issue_principal(
     root: &Authority,
@@ -366,131 +340,6 @@ pub fn issue_bus(
     // A common name holds at most 64 characters, and nothing reads it.
     let common: String = common.chars().take(64).collect();
     issue_principal(root, &common, names, public_key, lifetime, now)
-}
-
-/// Whether `pem` holds one TLS server leaf certificate and its matching private key, signed by
-/// `root_certificate`, for exactly `hosts` (DNS names and IP addresses in any order), and valid at `now` with at least
-/// [`RENEW_DAYS`] days left (or until `root_certificate` expires when that is sooner).
-pub fn server_pem_valid(
-    root_certificate: &str,
-    pem: &str,
-    hosts: &[&str],
-    now: DateTime<Utc>,
-) -> bool {
-    let Ok(root_der) = der_of(root_certificate) else {
-        return false;
-    };
-    let Ok(root_cert) = parse(&root_der) else {
-        return false;
-    };
-    let Ok(root_end) = not_after(&root_cert) else {
-        return false;
-    };
-    if root_end <= now {
-        return false;
-    }
-    let Ok(blocks) = ::pem::parse_many(pem) else {
-        return false;
-    };
-    let (mut cert_der, mut key_pem) = (None, None);
-    for block in blocks {
-        match block.tag() {
-            "CERTIFICATE" if cert_der.is_none() => cert_der = Some(block.into_contents()),
-            "PRIVATE KEY" | "RSA PRIVATE KEY" if key_pem.is_none() => {
-                key_pem = Some(Zeroizing::new(::pem::encode(&block)));
-            }
-            _ => return false,
-        }
-    }
-    let (Some(cert_der), Some(key_pem)) = (cert_der, key_pem) else {
-        return false;
-    };
-    let Ok(leaf) = parse(&cert_der) else {
-        return false;
-    };
-    if leaf.verify_signature(Some(root_cert.public_key())).is_err() {
-        return false;
-    }
-    let Ok(pair) = key_pair(&key_pem) else {
-        return false;
-    };
-    if pair.subject_public_key_info() != leaf.tbs_certificate.subject_pki.raw {
-        return false;
-    }
-    let Some(start) = DateTime::from_timestamp(leaf.validity().not_before.timestamp(), 0) else {
-        return false;
-    };
-    let Ok(end) = not_after(&leaf) else {
-        return false;
-    };
-    let threshold = (now + TimeDelta::days(RENEW_DAYS)).min(root_end);
-    if start > now || end <= now || end < threshold {
-        return false;
-    }
-    let Ok(Some(san)) = leaf.subject_alternative_name() else {
-        return false;
-    };
-    let held: Option<BTreeSet<String>> = san
-        .value
-        .general_names
-        .iter()
-        .map(|name| match name {
-            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
-            GeneralName::IPAddress(bytes) => <[u8; 4]>::try_from(*bytes)
-                .map(IpAddr::from)
-                .or_else(|_| <[u8; 16]>::try_from(*bytes).map(IpAddr::from))
-                .ok()
-                .map(|ip| ip.to_string()),
-            _ => None,
-        })
-        .collect();
-    let wanted: BTreeSet<String> = hosts
-        .iter()
-        .map(|host| bare(host))
-        .map(|host| match host.parse::<IpAddr>() {
-            Ok(ip) => ip.to_string(),
-            Err(_) => host.to_ascii_lowercase(),
-        })
-        .collect();
-    held == Some(wanted)
-}
-
-/// [`server_pem_valid`] for the PEM file at `path`. One that cannot be read is not valid.
-pub fn held_pem_valid(
-    root_certificate: &str,
-    path: &std::path::Path,
-    hosts: &[&str],
-    now: DateTime<Utc>,
-) -> bool {
-    std::fs::read_to_string(path)
-        .map(Zeroizing::new)
-        .is_ok_and(|held| server_pem_valid(root_certificate, &held, hosts, now))
-}
-
-/// Keeps the PEM file at `path`, a server's certificate and key in one file so that both change together. It is issued
-/// anew when [`server_pem_valid`] refuses it: it nears its end, the root changed, or `hosts` did. Answers whether it was.
-/// A file that is replaced keeps its owner and mode.
-pub fn keep_server_pem(
-    root: &Authority,
-    path: &std::path::Path,
-    hosts: &[&str],
-    now: DateTime<Utc>,
-) -> anyhow::Result<bool> {
-    use std::os::unix::fs::MetadataExt as _;
-    if held_pem_valid(&root.certificate, path, hosts, now) {
-        return Ok(false);
-    }
-    let (certificate, key) = issue_server(root, hosts, now)?;
-    let pem = Zeroizing::new([certificate.as_str(), key.as_str()].concat());
-    // A setgid folder can grant the server's group access when it runs under another user.
-    let publish = match std::fs::metadata(path) {
-        Ok(old) => orbit_atomic_file::Publish::new(old.mode() & 0o7777).owner(old.uid(), old.gid()),
-        Err(_) => orbit_atomic_file::Publish::new(0o640),
-    };
-    publish
-        .write(path, pem.as_bytes())
-        .with_context(|| format!("install {}", path.display()))?;
-    Ok(true)
 }
 
 /// A node's intermediate: ECDSA P-256, `CA:TRUE` with path length 0, `keyCertSign`, valid for [`INTERMEDIATE_DAYS`]

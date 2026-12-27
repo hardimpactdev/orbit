@@ -143,7 +143,8 @@ pub fn release(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     Ok(json!({"artifact": release.artifact}))
 }
 
-/// Opens the bulk port. The agent works without it, and no peer reads from it then.
+/// Opens the bulk port, on every address: a peer on the same LAN reads over that, and the firewall lets in only the peer of an
+/// offer. The agent works without it, and no peer reads from it then.
 pub fn bind(settings: &Settings) -> Option<std::net::TcpListener> {
     let port: NonZeroU16 = firewall::bulk_port(settings);
     let bound = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.get()))

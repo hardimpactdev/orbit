@@ -34,7 +34,7 @@ With `follow=true` the response is `application/x-ndjson`: one JSON frame per li
 {"event":"log.ended","data":{"stream":"5f0c…","reason":"source_unavailable"}}
 ```
 
-The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame (`source_unavailable`) when the log or its node goes away. [`process:logs`](/api/process/logs) follows a Process's journal the same way.
+The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame (`source_unavailable`) when the log or its node goes away. A reader that takes nothing for 30 seconds loses the stream. [`process:logs`](/api/process/logs) follows a Process's journal the same way.
 
 ## Flow
 
@@ -54,5 +54,6 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_conflict` | The Instance has no container yet, such as a production Instance before its first release. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or `follow` is not `true` or `false` (per-field messages in `error.details`). |
+| `429` | `log.limit` | The Hub follows 16 live logs already. Close one and try again. |
 | `502` | `instance.logs_failed` | The node could not read the log, refused the stream, or did not answer. |
 | `503` | `node.unavailable` | The Instance's node is offline. |

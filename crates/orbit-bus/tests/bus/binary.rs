@@ -2,7 +2,10 @@
 
 use std::process::{Command, Stdio};
 
-use orbit_bus_proto::{Principal, inspect::Report};
+use orbit_bus_client::link::dial;
+use orbit_bus_client::tls;
+use orbit_bus_proto::control::{Auth, FromBus, Hello};
+use orbit_bus_proto::{Frame, Id, Principal, Refusal, VERSION, inspect::Report};
 
 use crate::fleet::*;
 
@@ -64,6 +67,56 @@ async fn the_program_serves_and_inspects_itself() {
     assert!(server.0.wait().unwrap().success());
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert_eq!(left.len(), 1, "only its config file: {left:?}");
+}
+
+/// The program's log names who came and went in its own words. What a client writes into its close is the client's: it could
+/// hold a secret, or look like a line of the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_repeats_nothing_a_client_wrote() {
+    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let (file, log) = (dir.path().join("config.json"), dir.path().join("log"));
+    std::fs::write(&file, serde_json::to_vec(&fleet.config(address)).unwrap()).unwrap();
+    let output = std::fs::File::create(&log).unwrap();
+    let server = Command::new(env!("CARGO_BIN_EXE_orbit-bus"))
+        .env("ORBIT_BUS_CONFIG", &file)
+        .env("RUST_LOG", "trace,quinn=info,quinn_proto=info,rustls=info")
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn();
+    let _server = Killed(server.unwrap());
+    let endpoint = format!("quic://{address}").parse().unwrap();
+    // The first one has the server listen before the raw connections below.
+    let hub = fleet.connect(&Principal::Hub, vec![endpoint]).await;
+    sync(&hub, &fleet.directory(1, &[node("a")])).await;
+    let endpoint = format!("quic://{address}").parse().unwrap();
+    let own = fleet.leaf(&node("a"));
+    let own = tls::Identity::from_pem(&own.certificate, &own.key).unwrap();
+    let own = tls::client(&fleet.root, Some(&own)).unwrap();
+    let said = Refusal::new("bus.shutdown", "hunter2");
+    for enters in [true, false] {
+        let link = dial(&endpoint, &own, tuning()).await.unwrap();
+        let (mut control, mut welcome) = link.open().await.unwrap();
+        if enters {
+            let hello = Hello {
+                version: VERSION,
+                session_id: Id([9; 16]),
+                auth: Auth::Certificate,
+            };
+            control.send(Frame::from(hello)).await.unwrap();
+            assert!(welcome.recv::<FromBus>().await.unwrap().is_some());
+        }
+        link.close(&said);
+        link.flush().await;
+    }
+    let read = || std::fs::read_to_string(&log).unwrap();
+    eventually("both ends are logged", async || {
+        read().contains("a connection was not let in") && read().contains("a connection ended")
+    })
+    .await;
+    assert!(!read().contains("hunter2"), "{}", read());
 }
 
 /// The regular files that the process `id` has open for writing.

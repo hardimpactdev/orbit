@@ -523,7 +523,7 @@
       "crates/hub/src/hub_release/automation/fleet.rs": {"gateway_sha": 2},
       "crates/hub/src/hub_release/automation/fleet/tests.rs": {"gateway": 5, "gateway_sha": 2, "host_station": 1, "host_station_error": 1, "host_station_restart_failed": 2},
       "crates/hub/src/hub_release/backup.rs": {"GATEWAY_RELEASE_AUTOMATION": 1, "gateway": 18, "gateway_fleet_rollout": 3, "gateway_release_automation": 3, "gateway_releases": 3, "last_rolled_out_gateway_sha": 2},
-      "crates/hub/src/hub_release/candidate.rs": {"factory_ci_places": 4, "factory_first_ci": 2, "factory_main_repairs": 2, "factory_project_settings": 5, "factory_pull_state": 2, "gateway": 13, "gateway_fleet_rollout": 4, "gateway_release": 1, "gateway_release_automation": 5, "gateway_releases": 11, "last_rolled_out_gateway_sha": 4},
+      "crates/hub/src/hub_release/candidate.rs": {"factory_ci_places": 4, "factory_first_ci": 2, "factory_main_repairs": 2, "factory_project_settings": 5, "factory_pull_state": 2, "gateway": 13, "gateway_fleet_rollout": 4, "gateway_release": 1, "gateway_release_automation": 5, "gateway_releases": 10, "last_rolled_out_gateway_sha": 4},
       "crates/hub/src/hub_release/conn_server.rs": {"host_station": 2, "host_station_busy": 4, "host_station_error": 1, "host_station_problem": 2, "host_station_restart_failed": 1, "linux_station_release": 1, "orbit-station": 3, "station": 10, "station-delivery": 1},
       "crates/hub/src/hub_release/fixtures/pre-rollback-plan.json": {"gateway": 1, "orbit-gateway": 3},
       "crates/hub/src/hub_release/install.rs": {"gateway": 6},

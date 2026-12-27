@@ -13,16 +13,17 @@ use crate::{
 };
 
 async fn inventory() -> db::Result<BTreeMap<String, Policy>> {
-    // One SQLite statement sees one committed version, including both ends of a move.
+    // One SQLite statement sees one committed version, including both ends of a move. One that waits for its turn counts too:
+    // nothing looks at the size again once it runs.
     let rows = db::sql(
         "WITH placement(id, node) AS (
             SELECT id, node FROM instances
             UNION SELECT id, worker_node FROM instances WHERE worker_node IS NOT NULL
             UNION SELECT json_extract(params, '$.instance_id'), json_extract(params, '$.destination')
-                FROM operations WHERE kind = 'instance.transfer' AND status = 'running'
+                FROM operations WHERE kind = 'instance.transfer' AND status IN ('queued', 'running')
             UNION SELECT member.value, o.node
                 FROM operations o, json_each(o.params, '$.instance_ids') member
-                WHERE o.kind = 'node.role_relocate' AND o.status = 'running'
+                WHERE o.kind = 'node.role_relocate' AND o.status IN ('queued', 'running')
                   AND json_extract(o.params, '$.role') IN ('app-dev', 'app-prod')
         )
         SELECT n.name, h.egress_allow_domains, i.id, i.project_id, p.egress_allow_domains
@@ -285,6 +286,20 @@ mod tests {
                 ["example.org"]
             );
         }
+        // One that waits for its turn takes its room at once: the next request finds it taken.
+        for status in ["queued", "running"] {
+            db::sql("UPDATE operations SET status = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(op.id.to_string())
+                .bind(status)
+                .update()
+                .await
+                .unwrap();
+            assert_eq!(inventory().await.unwrap(), before, "{status}");
+        }
+        let size = serde_json::to_vec(&before["dest"]).unwrap().len();
+        let error = ensure_within(size).await.unwrap_err();
+        assert_eq!(error.code, "egress.policy_too_large");
         let _ = state.egress_changed.notified().now_or_never();
         op.status = db::Status::Failed;
         op.finished_at = Some(now);
@@ -303,6 +318,13 @@ mod tests {
         op.status = db::Status::Running;
         op.finished_at = None;
         db::insert_operation(&op).await.unwrap();
+        assert_eq!(inventory().await.unwrap()["dest"], before["dest"]);
+        db::sql("UPDATE operations SET status = 'queued' WHERE id = ?1")
+            .unwrap()
+            .bind(op.id.to_string())
+            .update()
+            .await
+            .unwrap();
         assert_eq!(inventory().await.unwrap()["dest"], before["dest"]);
     }
 }

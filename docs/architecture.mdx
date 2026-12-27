@@ -30,10 +30,10 @@ Every state change runs asynchronously as an [Operation](/concepts/operations). 
 
 `orbit-bus` is a server of its own, `orbit-bus.service` on the node with the `bus` role, or beside the Hub when no node holds it. It speaks QUIC on UDP port 4470, listens on the node's WireGuard address only, and never writes to disk. It has five jobs:
 
-- **Who may connect.** The Hub gives the bus the list of nodes and people's apps when it connects, and every change of it. Until then the bus lets in only the Hub. The bus decides with that list alone, so nodes stay connected and can come back while the Hub is away. When the Hub revokes somebody, the bus ends their connections, streams and calls before it confirms the change. New apps get in for 60 seconds after the Hub left.
-- **Calls.** One question and one answer of up to 16 MiB each, open for up to 2 hours. Orders, fast reads and everything a node asks or tells the Hub are calls.
+- **Who may connect.** The Hub gives the bus the list of nodes and people's apps when it connects, and every change of it. Until then the bus lets in only the Hub. The bus decides with that list alone, so nodes stay connected and can come back while the Hub is away. When the Hub revokes somebody, the bus ends their connections, streams and calls before it confirms the change. New apps get in for 60 seconds after the Hub left. A Hub that starts takes the place of the one before for good: the bus ends that one's connection and never lets it in again.
+- **Calls.** One question and one answer of up to 16 MiB each, open for up to 6 hours, the time its answer waits for the caller included. Orders, fast reads and everything a node asks or tells the Hub are calls.
 - **Notices.** A few words that something changed. Nobody learns whether one arrived, so whoever missed some asks for everything again.
-- **Live logs.** A stream from a node to one reader. A slow reader slows the source down.
+- **Live logs.** A stream from a node to one reader. A slow reader slows the source down, and one that takes nothing for 30 seconds loses the log.
 - **Who is online.** The bus tells the Hub which nodes are connected and counts one out after 10 seconds, and it tells everybody when the Hub leaves and comes back.
 
 The Hub proves itself with a certificate under the Fleet Root CA, a node with a [certificate the Hub issued for its key](/concepts/nodes-and-roles#message-bus-access-and-signed-orders), and a person's app with a [ticket](/api/realtime/auth). `orbit-bus inspect <endpoint>` prints what a running bus holds, without any contents.

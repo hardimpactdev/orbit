@@ -9,7 +9,7 @@
 //!
 //! Orders and calls can hold passwords. Nothing here logs one, or puts one into an error.
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use orbit_bus_client::{Client, Error};
 use orbit_bus_proto::fleet::{self, Notice};
 use orbit_bus_proto::{Endpoint, Refusal, code};
 use orbit_proto::{ActionError, ActionResult, Order, rpc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The first and the longest pause before an order is called again.
 const ORDER_RETRY: Duration = Duration::from_millis(250);
@@ -37,11 +38,24 @@ const NO_RESPONDERS_MAX_BACKOFF: Duration = Duration::from_secs(2);
 pub struct Bus {
     /// The connection; none before the Hub knows where the bus is. A bus that moves replaces it.
     client: RwLock<Option<(Client, Endpoint)>>,
+    follows: Follows,
     /// Tests: the agent that takes every order and call in place of the bus.
     #[cfg(any(test, feature = "test-fixtures"))]
     agent: Option<std::sync::Arc<fake::Agent>>,
     #[cfg(any(test, feature = "test-fixtures"))]
     call_delay: Duration,
+    /// Tests: where the bus at an address of the records really listens.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    listening: std::sync::Mutex<std::collections::HashMap<String, Endpoint>>,
+}
+
+/// The live logs that may still be followed.
+struct Follows(Arc<Semaphore>);
+
+impl Default for Follows {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(crate::logs::MAX_FOLLOWS)))
+    }
 }
 
 /// Whether the order's answer may still come: the node, the bus or the connection is away, or the node could not write its
@@ -96,6 +110,20 @@ impl Bus {
             .map(|(former, _)| former)
     }
 
+    /// Tests: the bus at `address` of the records listens at `endpoint`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn listens(&self, address: &str, endpoint: Endpoint) {
+        let mut listening = self.listening.lock().expect("no test panicked with it");
+        listening.insert(address.to_owned(), endpoint);
+    }
+
+    /// Tests: what to dial for `endpoint` of the records.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn dialed(&self, endpoint: Endpoint) -> Endpoint {
+        let listening = self.listening.lock().expect("no test panicked with it");
+        listening.get(&endpoint.host).cloned().unwrap_or(endpoint)
+    }
+
     /// The connection, when the Hub knows where the bus is.
     pub fn client(&self) -> Option<Client> {
         self.connection().map(|(client, _)| client)
@@ -126,6 +154,11 @@ impl Bus {
             Some(client) => client.call(subject, payload, limit).await,
             None => Err(Refusal::new(code::NO_SERVICE, "the Hub has no bus yet").into()),
         }
+    }
+
+    /// Room for one more live log; none when the Hub follows as many as it may.
+    pub(crate) fn follow_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.follows.0).try_acquire_owned().ok()
     }
 
     /// Opens the live log `subject`.
@@ -871,6 +904,10 @@ pub mod fake {
                 return serde_json::from_value(outcome).map_err(|error| error.to_string());
             }
             if request.kind == <rpc::ConfirmRemoval as rpc::Call>::KIND {
+                // A test's agent may never answer it.
+                if let Err(error) = (self.answer)(node, &request.kind, &params).into_result() {
+                    return Err(error.to_string());
+                }
                 let journal = self.journal.lock().expect("fake agent lock poisoned");
                 let known = params["order"]
                     .as_str()

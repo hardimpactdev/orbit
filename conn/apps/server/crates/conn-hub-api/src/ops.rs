@@ -500,7 +500,7 @@ impl crate::HubOperation for RealtimeAuth {
     const PATH_TEMPLATE: &'static str = "/api/v1/realtime/auth";
     const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
     const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 422];
+    const ERROR_STATUSES: &'static [u16] = &[403, 409, 422, 503];
     type Body = crate::NoBody;
     type Success = crate::types::RealtimeAuthResponse;
     type Error = crate::types::ErrorResponse;

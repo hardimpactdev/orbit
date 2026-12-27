@@ -1,7 +1,7 @@
 //! What the bus knows and decides. One lock guards the state, and nothing waits while it is held. Who may do something
 //! is checked under the same lock that a new directory takes, so a revocation misses nobody who comes in meanwhile.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -166,6 +166,12 @@ struct Node {
     left: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NewestHub {
+    connection: Id,
+    session: Id,
+}
+
 #[derive(Debug, Default)]
 struct State {
     directory: Option<Arc<HeldDirectory>>,
@@ -175,9 +181,10 @@ struct State {
     services: BTreeMap<u64, Service>,
     watches: HashMap<u64, Arc<Watch>>,
     nodes: BTreeMap<String, Node>,
-    /// The connection of the Hub that came last, also when it is gone. An older one never takes its place again: it may be
-    /// of a Hub that another one replaced.
-    newest_hub: Option<Id>,
+    /// The Hub that came last, also when it is gone. Only this connection acts for the Hub.
+    newest_hub: Option<NewestHub>,
+    /// The sessions of the Hubs before it, 16 bytes for each start of a Hub. None of them comes in again.
+    former_hubs: HashSet<Id>,
     /// Since when that Hub is not connected; none while it is.
     hub_left: Option<Instant>,
     /// The server stops: nobody comes in any more.
@@ -254,8 +261,15 @@ impl State {
         }
     }
 
+    /// Whether `session` is a Hub's connection that a newer one replaced.
+    fn is_former_hub(&self, session: &Session) -> bool {
+        session.principal == Principal::Hub
+            && self.newest_hub.map(|hub| hub.connection) != Some(session.id)
+    }
+
     fn hub_presence(&self) -> HubPresence {
-        match self.newest_hub.and_then(|id| self.sessions.get(&id)) {
+        let hub = self.newest_hub.map(|hub| hub.connection);
+        match hub.and_then(|id| self.sessions.get(&id)) {
             Some(hub) => HubPresence::Online {
                 hub_session_id: hub.client,
             },
@@ -338,7 +352,8 @@ impl Broker {
         )
     }
 
-    /// Lets a connection in, or says why not. An older connection of the same session ends.
+    /// Lets a connection in, or says why not. An older connection of the same session ends, and so does the Hub that a new
+    /// one replaces, for good.
     pub(crate) fn join(&self, session: &Arc<Session>) -> Result<HubPresence, Refusal> {
         let mut state = self.state();
         let ticket = *session.ticket.borrow();
@@ -363,6 +378,9 @@ impl Broker {
                 format_args!("the directory does not admit {}", session.principal),
             ));
         }
+        if session.principal == Principal::Hub && state.former_hubs.contains(&session.client) {
+            return Err(superseded());
+        }
         // The Hub vouches for people. Without it nobody new comes in for long: it may have revoked them since.
         if ticket.is_some()
             && state
@@ -377,7 +395,10 @@ impl Broker {
         let older = state
             .sessions
             .values()
-            .find(|other| other.client == session.client && other.principal == session.principal)
+            .find(|other| {
+                other.principal == session.principal
+                    && (other.client == session.client || other.principal == Principal::Hub)
+            })
             .cloned();
         state.sessions.insert(session.id, Arc::clone(session));
         match &session.principal {
@@ -392,14 +413,25 @@ impl Broker {
                 state.mark_node(name);
             }
             Principal::Hub => {
-                state.newest_hub = Some(session.id);
+                let newest = NewestHub {
+                    connection: session.id,
+                    session: session.client,
+                };
+                let former = state.newest_hub.replace(newest);
+                if let Some(former) = former.filter(|former| former.session != session.client) {
+                    state.former_hubs.insert(former.session);
+                }
                 state.hub_left = None;
             }
             _ => {}
         }
         if let Some(older) = older {
-            let replaced = Refusal::new(code::REPLACED, "a newer connection took its place");
-            self.end(&mut state, &older, &replaced);
+            let reason = if older.client == session.client {
+                Refusal::new(code::REPLACED, "a newer connection took its place")
+            } else {
+                superseded()
+            };
+            self.end(&mut state, &older, &reason);
         }
         let hub = state.hub_presence();
         self.hub.send_replace(hub);
@@ -440,7 +472,7 @@ impl Broker {
                     state.mark_node(name);
                 }
             }
-            Principal::Hub if state.newest_hub == Some(session.id) => {
+            Principal::Hub if !state.is_former_hub(session) => {
                 state.hub_left = Some(Instant::now());
                 self.hub.send_replace(state.hub_presence());
             }
@@ -486,12 +518,12 @@ impl Broker {
         }
     }
 
-    fn check(
-        state: &State,
-        principal: &Principal,
-        right: Right,
-        subject: &str,
-    ) -> Result<(), Refusal> {
+    fn check(state: &State, session: &Session, right: Right, subject: &str) -> Result<(), Refusal> {
+        if state.is_former_hub(session) {
+            let why = "a newer connection of the Hub took its place";
+            return Err(Refusal::new(code::REPLACED, why));
+        }
+        let principal = &session.principal;
         let valid = match right {
             Right::Publish => subject::is_subject(subject),
             Right::Subscribe => subject::is_pattern(subject),
@@ -519,7 +551,7 @@ impl Broker {
         subject: &str,
     ) -> Result<Grant, Refusal> {
         let mut state = self.state();
-        Self::check(&state, &session.principal, right, subject)?;
+        Self::check(&state, session, right, subject)?;
         Ok(self.lasting(&mut state, session, right, subject))
     }
 
@@ -579,14 +611,15 @@ impl Broker {
     /// another one replaced gets nothing any more.
     pub(crate) fn publish(
         &self,
-        from: &Principal,
+        session: &Session,
         subject: &str,
         payload: Bytes,
     ) -> Result<(), Refusal> {
+        let from = &session.principal;
         let newest_hub = {
             let state = self.state();
-            Self::check(&state, from, Right::Publish, subject)?;
-            state.newest_hub
+            Self::check(&state, session, Right::Publish, subject)?;
+            state.newest_hub.map(|hub| hub.connection)
         };
         let all = Arc::clone(&self.subscriptions.borrow());
         let mut matching = all
@@ -657,8 +690,7 @@ impl Broker {
         let mut state = self.state();
         let serves = |service: &&Service| {
             service.kind == kind
-                && (service.session.principal != Principal::Hub
-                    || state.newest_hub == Some(service.session.id))
+                && !state.is_former_hub(&service.session)
                 && subject::covers(&service.pattern, subject)
                 && state.may(&service.session.principal, Right::Subscribe, subject)
         };
@@ -710,7 +742,7 @@ impl Broker {
         let (revoked, forbidden) = {
             let mut state = self.state();
             // A Hub that was replaced may have sent this before, and it arrives only now.
-            if state.newest_hub != Some(hub.id) {
+            if state.is_former_hub(hub) {
                 return Err(Refusal::new(
                     code::DIRECTORY_STALE,
                     "a newer connection of the Hub owns the directory",
@@ -837,6 +869,11 @@ impl Broker {
     }
 }
 
+/// Why a Hub is out for good.
+fn superseded() -> Refusal {
+    Refusal::new(code::HUB_SUPERSEDED, "another Hub took its place")
+}
+
 /// Why nobody but the Hub comes in yet.
 pub(crate) fn no_directory() -> Refusal {
     Refusal::new(
@@ -918,6 +955,38 @@ pub(crate) mod tests {
         let hub = session(&broker, &Principal::Hub).await;
         broker.join(&hub).unwrap();
         (broker, hub)
+    }
+
+    /// What a replaced Hub sent before it was cut off may be looked at only after. None of it counts, and its session never
+    /// comes in again.
+    #[tokio::test]
+    async fn nothing_a_replaced_hub_sent_counts() {
+        let (broker, former) = broker().await;
+        broker.serve(&former, 1, "hub.>", ServiceKind::Call);
+        let newer = session(&broker, &Principal::Hub).await;
+        broker.join(&newer).unwrap();
+        assert!(former.closed.is_cancelled());
+
+        let refused = |refusal: Refusal| refusal.code;
+        let published = broker.publish(&former, "node.a.notice", Bytes::new());
+        assert_eq!(refused(published.unwrap_err()), code::REPLACED);
+        for right in [Right::Publish, Right::Subscribe] {
+            let grant = broker.grant(&former, right, "node.a.order");
+            assert_eq!(refused(grant.unwrap_err()), code::REPLACED);
+        }
+        broker.serve(&former, 2, "hub.>", ServiceKind::Call);
+        let found = broker.service("hub.state.a", ServiceKind::Call);
+        assert_eq!(refused(found.unwrap_err()), code::NO_SERVICE);
+        let directory = Directory::default();
+        let (stamp, update) = (directory.stamp(), Update::Snapshot(directory));
+        let synced = broker.sync(&former, stamp, update).await;
+        assert_eq!(refused(synced.unwrap_err()), code::DIRECTORY_STALE);
+
+        let gone = Refusal::new(code::SHUTDOWN, "it stops");
+        broker.leave(&newer, &gone);
+        let returned = broker.join(&former);
+        assert_eq!(refused(returned.unwrap_err()), code::HUB_SUPERSEDED);
+        assert_eq!(broker.report().hub_session_id, None);
     }
 
     /// The Hub hears that a directory holds only when nothing it forbids still runs, however long that takes to end.

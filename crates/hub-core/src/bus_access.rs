@@ -20,7 +20,7 @@ pub struct Access {
     /// The Hub's own host. Whoever has a grant to it may hear the Hub's notices.
     serving: Option<String>,
     held: Mutex<Held>,
-    /// The bus did not confirm the last change of the records. [`Self::retry`] says when to try again.
+    /// The records changed, or the bus did not confirm it. [`Self::retry`] says when to give them to it again.
     unconfirmed: Notify,
 }
 
@@ -143,12 +143,22 @@ impl Access {
         Ok(users.remove(user))
     }
 
+    /// Whether the bus confirmed that tickets of `user` with `generation` count.
+    pub async fn admits(&self, user: &str, generation: &Generation) -> bool {
+        let held = self.held.lock().await;
+        let own = held
+            .directory
+            .as_ref()
+            .and_then(|held| held.principals.get(&Principal::ConnUser(user.to_owned())));
+        own.is_some_and(|own| own.generation == *generation)
+    }
+
     /// Whether the bus took the directory over `connection`.
     pub async fn holds(&self, connection: Id) -> bool {
         self.held.lock().await.connection == Some(connection)
     }
 
-    /// Waits until a change was not confirmed. Whoever changed the records may be gone, so the Hub sends it again itself.
+    /// Waits until the bus may not hold what the records say. Whoever changed them may be gone, so the Hub sees to it itself.
     pub async fn retry(&self) {
         self.unconfirmed.notified().await;
     }

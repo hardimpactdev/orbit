@@ -14,10 +14,29 @@ pub const MIGRATION: &str = "2026_12_27_100000_orbit_bus";
 /// When the Hub last gave each node a certificate for the key it has now (`nodes.bus_certified_at`).
 pub const ADD_COLUMN: &str = "ALTER TABLE nodes ADD COLUMN bus_certified_at TEXT";
 
+/// Has the Hub give the bus the records again once they are committed, whatever becomes of whoever changed them. Every event
+/// of a node does the same ([`crate::realtime`]); a change of who may use the bus without one calls this.
+pub(crate) async fn changed() -> Result<()> {
+    laravel::db::after_commit(|| async {
+        if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
+            state.access.unconfirmed();
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Which credentials of a node count: those it got with `node_key`. A new key ends the ones before it.
 #[must_use]
 pub fn node_generation(node_key: &str) -> Generation {
     generation(b"orbit-bus-node:v1\0", &[Some(node_key)])
+}
+
+/// Which tickets of the app of a node's person count: those the machine got that has this WireGuard key, address and place in
+/// the records.
+#[must_use]
+pub fn user_generation(key: Option<&str>, address: Option<&str>, created: &str) -> Generation {
+    generation(b"orbit-bus-user:v1\0", &[key, address, Some(created)])
 }
 
 /// The first half of a digest over `parts`, of which none can pass for a part of its neighbour.
@@ -57,11 +76,10 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, Generation>
     .await?;
     rows.iter()
         .map(|row| {
-            let parts = [1, 2, 3].map(|column| row.try_get::<Option<String>>(column));
-            let [key, address, created] = parts;
-            let (key, address, created) = (key?, address?, created?);
-            let parts = [key.as_deref(), address.as_deref(), created.as_deref()];
-            Ok((row.try_get(0)?, generation(b"orbit-bus-user:v1\0", &parts)))
+            let [key, address] = [1, 2].map(|column| row.try_get::<Option<String>>(column));
+            let created: String = row.try_get(3)?;
+            let generation = user_generation(key?.as_deref(), address?.as_deref(), &created);
+            Ok((row.try_get(0)?, generation))
         })
         .collect()
 }

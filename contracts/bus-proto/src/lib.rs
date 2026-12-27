@@ -222,6 +222,8 @@ pub mod code {
     pub const CANCELLED: &str = "bus.cancelled";
     /// A newer connection of the same session took this one's place.
     pub const REPLACED: &str = "bus.replaced";
+    /// Another Hub took this one's place. It is final: no later connection of this Hub's session is let in either.
+    pub const HUB_SUPERSEDED: &str = "bus.hub_superseded";
     /// The bus stops.
     pub const SHUTDOWN: &str = "bus.shutdown";
     /// The directory is older than the one the bus holds from the same Hub, or a newer connection of the Hub owns it.

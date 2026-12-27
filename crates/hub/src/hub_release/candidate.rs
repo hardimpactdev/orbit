@@ -358,7 +358,7 @@ pub(super) fn reads_database(binary: &Path, restore_from: Option<&Path>) -> Resu
         needed = None;
         for (migration, added) in ONE_WAY {
             if saved.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)",
                 [added],
                 |row| row.get(0),
             )? {
@@ -1013,17 +1013,36 @@ mod tests {
         bytes.extend_from_slice(bus_access::MIGRATION.as_bytes());
         bytes.push(b'x');
         fs::write(&present, bytes).unwrap();
-        let backup = |table: &str| {
-            let source = dir.path().join(table);
-            fs::create_dir(&source).unwrap();
-            write(
-                &source.join(backup::DATABASE),
-                &format!("CREATE TABLE {table} (id INTEGER)"),
-            );
-            source
-        };
-        let (former, renamed) = (backup("gateway_releases"), backup("hub_releases"));
-        let bus = backup("node_roles_single_bus");
+        // Backups of a real database, before and after each migration.
+        let database = &dir.path().join(backup::DATABASE);
+        let [former, renamed, bus] = ["former", "renamed", "bus"].map(|name| dir.path().join(name));
+        for source in [&former, &renamed, &bus] {
+            fs::create_dir(source).unwrap();
+            laravel::testing::__run(hub(database).scope(async || {
+                if *source == former {
+                    let later = [&app::PRESENT_NAMES[..], &[bus_access::MIGRATION]].concat();
+                    app::migrate_without(&later).await.unwrap();
+                } else {
+                    // The bus's migration stays out of the second one.
+                    let held = if *source == renamed {
+                        bus_access::MIGRATION
+                    } else {
+                        ""
+                    };
+                    db::sql("DELETE FROM migrations WHERE batch = 0 AND migration != ?1")
+                        .unwrap()
+                        .bind(held)
+                        .statement()
+                        .await
+                        .unwrap();
+                    app::migrate().await.unwrap();
+                }
+                backup::vacuum(&source.join(backup::DATABASE))
+                    .await
+                    .unwrap();
+                laravel::db::default_connection().unwrap().close().await;
+            }));
+        }
         for (binary, restore_from, reads) in [
             (&earlier, None, false),
             (&earlier, Some(&renamed), false),

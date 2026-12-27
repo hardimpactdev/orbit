@@ -1188,8 +1188,10 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 13] = [
+pub const DURABLE: [&str; 15] = [
     kind::NODE_ADD,
+    kind::NODE_REMOVE,
+    kind::NODE_AGENT_REMOVE,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
     kinds::INSTANCE_TRANSFER,

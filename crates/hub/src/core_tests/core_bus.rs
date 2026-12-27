@@ -16,7 +16,7 @@ use orbit_proto::{ActionResult, Order, action};
 use serde_json::{Value, json};
 
 use crate::api::tests::{SERVING_IP, SERVING_NODE, finished, state};
-use crate::{AppState, db, live_bus::LiveBus};
+use crate::{AppState, db, live_bus::LiveBus, operations};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -178,6 +178,263 @@ async fn a_revocation_the_bus_did_not_confirm_is_reported_and_made_up_for(app: A
         .await
         .unwrap_err();
     assert_eq!(error.code, "node_access.revoke_failed");
+}
+
+/// Whoever changes the records may give up at any moment after the commit, or never tell the bus at all, as an operation that
+/// fails. The Hub does it alone then, with no other request.
+#[laravel::test(app = with_access_hook)]
+async fn a_change_its_caller_abandoned_counts_on_the_bus(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    db::insert_node("beast", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
+        .await
+        .unwrap();
+    let cut = async |client: &Client| {
+        let mut status = client.status();
+        let cut = status.wait_for(|status| status.connected.is_none());
+        tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
+        assert!(refused(client).await);
+    };
+    for sync_begins in [true, false] {
+        let agent = live
+            .enroll(&s, "beast", &NodeKey::generate().unwrap())
+            .await;
+        let new = NodeKey::generate().unwrap().public();
+        db::set_node_key("beast", &new).await.unwrap();
+        if sync_begins {
+            let mut syncing = Box::pin(orbit_hub_core::bus_link::sync(&s));
+            assert!(futures::poll!(&mut syncing).is_pending());
+            drop(syncing);
+        }
+        cut(&agent).await;
+    }
+
+    // A grant, and what takes a node's key away without telling anybody.
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let laptop = live.dial(ticket(&s, "laptop").await);
+    tokio::time::timeout(LIMIT, laptop.connected())
+        .await
+        .unwrap();
+    db::access::remove_grant("laptop", SERVING_NODE)
+        .await
+        .unwrap();
+    cut(&laptop).await;
+    let agent = live
+        .enroll(&s, "beast", &NodeKey::generate().unwrap())
+        .await;
+    db::node_removal::end_identity("beast").await.unwrap();
+    cut(&agent).await;
+}
+
+/// An enrollment that never finished is made again, and fails. The agent of the first one is cut off before the login of the
+/// second, and nobody is on the bus after it.
+#[laravel::test(app = with_access_hook)]
+async fn a_failed_enrollment_leaves_nobody_on_the_bus(app: Application) {
+    let login = Arc::new(tokio::sync::Notify::new());
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap {
+        gate: Some(Arc::clone(&login)),
+        ..Default::default()
+    });
+    let mut s: AppState = (*state(&app).await).clone();
+    s.bootstrap = bootstrap.clone();
+    s.node_add_timeout = chrono::TimeDelta::zero();
+    let live = LiveBus::start(&s).await;
+    db::insert_node("beast", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    let former = live
+        .enroll(&s, "beast", &NodeKey::generate().unwrap())
+        .await;
+    // What the admission of `node:add` commits.
+    let settings = orbit_proto::RoleSettings::default();
+    let address = Some("10.44.0.5");
+    db::reenroll_node_with_settings("beast", "10.44.0.5", &[], &settings, address, Utc::now())
+        .await
+        .unwrap();
+    let target: crate::bootstrap::Target = serde_json::from_value(json!({
+        "name": "beast", "host": "10.44.0.5", "ssh_port": 22, "ssh_user": "root",
+        "ssh_key": "hub", "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+        "login_user": "orbit", "http_port": 80, "https_port": 443, "harden_ssh": true,
+    }))
+    .unwrap();
+    let input = serde_json::to_value(&target).unwrap();
+    let now = Utc::now();
+    let enroll = move |s| operations::node_add(s, target, now, now);
+    let operation = operations::start(&s, "beast", "node.add", input, enroll)
+        .await
+        .unwrap();
+    let logs_in = async {
+        while bootstrap.targets.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, logs_in).await.unwrap();
+    assert!(former.status().borrow().connected.is_none());
+    login.notify_one();
+    let done = finished(&state(&app).await, &operation.id.to_string()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(refused(&former).await);
+
+    // The key it issued came as far as the bus, and counts there no more.
+    let issued = bootstrap.seeds.lock().unwrap()[0].clone();
+    assert!(!issued.is_empty());
+    let report = s.bus.client().unwrap().inspect().await.unwrap();
+    let directory = report.directory.unwrap();
+    assert_eq!(directory.principals, 1, "only the Hub's own person");
+}
+
+/// The report of a node was on its way while the node got a new key. The bus let it through with the former one.
+#[laravel::test(app = with_access_hook)]
+async fn a_report_says_with_which_credentials_its_node_came(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    db::insert_node("beast", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    let heard: Arc<Mutex<Vec<_>>> = Arc::default();
+    let told = Arc::clone(&heard);
+    s.asks.on_credential("state", move |_, generation, _| {
+        told.lock().unwrap().push(generation);
+        async { Ok::<_, orbit_hub_core::asks::Failure>(()) }
+    });
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let key = NodeKey::generate().unwrap();
+        let agent = live.enroll(&s, "beast", &key).await;
+        let subject = fleet::to_hub("state", "beast");
+        agent.call(&subject, "{}".into(), LIMIT).await.unwrap();
+        expected.push(db::bus_access::node_generation(&key.public()));
+    }
+    assert_eq!(*heard.lock().unwrap(), expected);
+}
+
+/// The Hub knew the caller by its address when the request came in. The machine that has the node's identity by the time the
+/// ticket is signed may be another one, or the bus may not know of it yet.
+#[laravel::test(app = with_access_hook)]
+async fn a_ticket_is_only_for_the_machine_that_asked(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let _live = LiveBus::start(&s).await;
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    orbit_hub_core::bus_link::sync(&s).await.unwrap();
+    let ask = async || {
+        let response = app
+            .post("/api/v1/realtime/auth")
+            .with_ip([10, 44, 0, 13])
+            .await;
+        let body: Value = serde_json::from_str(&response.text()).unwrap();
+        (response.status(), body["error"]["code"].clone())
+    };
+    assert_eq!(ask().await.0, StatusCode::OK);
+
+    // An identity change holds this while it runs, and the request waits for it.
+    let changing = s.locks.claim_revoking(["laptop"]).await.unwrap();
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        db::node_settings::set_wireguard_key("laptop", "another machine's")
+            .await
+            .unwrap();
+        orbit_hub_core::bus_link::sync(&s).await.unwrap();
+        drop(changing);
+    };
+    let (answer, ()) = tokio::join!(ask(), change);
+    assert_eq!(
+        answer,
+        (StatusCode::FORBIDDEN, json!("peer.identity_unknown"))
+    );
+    assert_eq!(ask().await.0, StatusCode::OK, "the new machine gets one");
+
+    // The change is committed, and the bus has not confirmed it.
+    db::node_settings::set_wireguard_key("laptop", "a third one's")
+        .await
+        .unwrap();
+    assert_eq!(
+        ask().await,
+        (StatusCode::SERVICE_UNAVAILABLE, json!("bus.unavailable"))
+    );
+    orbit_hub_core::bus_link::sync(&s).await.unwrap();
+    assert_eq!(ask().await.0, StatusCode::OK);
+}
+
+/// Every live log the Hub may follow stands still but one. Calls go on meanwhile, one log more is refused, and the logs that
+/// nobody reads end at their source.
+#[laravel::test(app = crate::app::testing)]
+async fn logs_nobody_reads_end_and_hold_nothing_up(app: Application) {
+    use futures::StreamExt as _;
+    use orbit_hub_core::logs::{MAX_FOLLOWS, follow};
+
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    let running = Arc::new(());
+    let mut agents = Vec::new();
+    for node in ["a", "b", "c"] {
+        db::insert_node(node, "10.44.0.5", &[], Utc::now())
+            .await
+            .unwrap();
+        let agent = live.enroll(&s, node, &NodeKey::generate().unwrap()).await;
+        let alive = Arc::clone(&running);
+        let logs = agent
+            .serve_logs(&fleet::to_node(node, fleet::LOG), move |_, log| {
+                let alive = Arc::clone(&alive);
+                async move {
+                    let _alive = alive;
+                    let lines = [&*"x".repeat(60_000)];
+                    let frame = json!({"event": "log.lines", "data": {"lines": lines}});
+                    let mut next = axum::body::Bytes::new();
+                    while log.send(next).await.is_ok() {
+                        next = frame.to_string().into();
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let echo = agent
+            .serve_calls(&fleet::to_node(node, fleet::RPC), async |request| {
+                Ok(request.payload)
+            })
+            .await
+            .unwrap();
+        agents.push((agent, logs, echo));
+    }
+    // One for the test and one for each service.
+    let idle = Arc::strong_count(&running);
+    let open = async |n: usize| {
+        let node = ["a", "b", "c"][n % 3];
+        follow(&s, node, json!({}), 5, Vec::new(), "logs_failed").await
+    };
+    let mut read = open(0).await.unwrap().into_body().into_data_stream();
+    let unread = futures::future::join_all((1..MAX_FOLLOWS).map(&open)).await;
+    assert!(unread.iter().all(Result::is_ok));
+    let refused = open(0).await.unwrap_err();
+    assert_eq!(refused.code, "log.limit");
+    // Long enough for all of them to fill what waits for the Hub.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let client = s.bus.client().unwrap();
+    for node in ["a", "b", "c"] {
+        let subject = fleet::to_node(node, fleet::RPC);
+        let limit = Duration::from_secs(1);
+        let answer = client.call(&subject, "on".into(), limit).await;
+        assert_eq!(answer.unwrap(), "on", "{node}");
+    }
+
+    let ended = async {
+        while Arc::strong_count(&running) > idle + 1 {
+            assert!(read.next().await.unwrap().is_ok());
+        }
+    };
+    tokio::time::timeout(LIMIT * 2, ended).await.unwrap();
+    assert!(read.next().await.unwrap().is_ok(), "the one that is read");
+    assert!(open(1).await.is_ok(), "there is room again");
 }
 
 /// The Hub starts without the bus when that does not answer in time. Who turns out to be online later is news to the apps,

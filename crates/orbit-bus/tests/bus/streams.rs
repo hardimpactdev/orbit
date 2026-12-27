@@ -4,9 +4,12 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use orbit_bus::{Bus, Limits, Quota};
-use orbit_bus_client::Client;
 use orbit_bus_client::client::{Delivery, Event};
-use orbit_bus_proto::{MAX_PAYLOAD, Principal, Refusal, code};
+use orbit_bus_client::link::dial;
+use orbit_bus_client::{Client, Error, tls};
+use orbit_bus_proto::control::{Auth, FromBus, Hello};
+use orbit_bus_proto::stream::Open;
+use orbit_bus_proto::{Frame, Id, MAX_PAYLOAD, Principal, Refusal, VERSION, code};
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -362,4 +365,106 @@ async fn a_flood_reaches_its_own_limits_and_nobody_elses() {
         }
     };
     tokio::time::timeout(SOON, calm_came).await.unwrap();
+}
+
+/// Logs that nobody reads fill the reader's connection, which holds up everything else on it. The bus ends them, and only
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_nobody_reads_do_not_hold_up_their_readers_connection() {
+    let limits = Limits {
+        log_stall: Duration::from_secs(1),
+        ..limits()
+    };
+    let (_bus, [hub, a, b], _fleet) = trio(limits).await;
+    let running = Arc::new(AtomicU32::new(0));
+    let alive = Arc::clone(&running);
+    let _log = a
+        .serve_logs("a.log", move |request, log| {
+            let alive = Alive::new(&alive);
+            async move {
+                let _alive = alive;
+                let quiet = request.payload.as_ref() == b"quiet";
+                let chunk = Bytes::from(vec![7; if quiet { 1 } else { 64 * 1024 }]);
+                while log.send(chunk.clone()).await.is_ok() {
+                    if quiet {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let _echo = b
+        .serve_calls("b.echo", async |request| Ok(request.payload))
+        .await
+        .unwrap();
+    // Over a connection of its own: on the full one it could not be sent either.
+    let mut read = b.open_log("a.log", bytes("quiet")).await.unwrap();
+    let mut unread = Vec::new();
+    for _ in 0..10 {
+        unread.push(hub.open_log("a.log", bytes("")).await.unwrap());
+    }
+    eventually("all of them run", async || {
+        running.load(Ordering::SeqCst) == 11
+    })
+    .await;
+    let answer = hub.call("b.echo", bytes("on"), SOON).await;
+    assert_eq!(answer.unwrap(), bytes("on"));
+    // The one that is read goes on for longer than a log may stand still.
+    let reading = Instant::now();
+    while reading.elapsed() < limits.log_stall * 3 {
+        assert_eq!(read.next().await.unwrap().unwrap().len(), 1);
+    }
+    eventually("the others ended at their source", async || {
+        running.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+/// The time of a call also bounds how long its answer may wait for the caller. What was half sent is reset, and the caller's
+/// room is free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_does_not_read_the_answer_has_only_the_calls_time() {
+    let limits = Limits {
+        quota: Quota {
+            waiting_bytes: 16 << 20,
+            ..Quota::CLIENT
+        },
+        ..limits()
+    };
+    let (bus, [_hub, a, b], fleet) = trio(limits).await;
+    let _large = a
+        .serve_calls("a.large", async |_| Ok(Bytes::from(vec![7; 3 << 20])))
+        .await
+        .unwrap();
+    let own = fleet.leaf(&node("b"));
+    let own = tls::Identity::from_pem(&own.certificate, &own.key).unwrap();
+    let own = tls::client(&fleet.root, Some(&own)).unwrap();
+    let link = dial(&all(&bus)[0], &own, tuning()).await.unwrap();
+    let (mut control, mut welcome) = link.open().await.unwrap();
+    let hello = Hello {
+        version: VERSION,
+        session_id: Id([9; 16]),
+        auth: Auth::Certificate,
+    };
+    control.send(Frame::from(hello)).await.unwrap();
+    assert!(welcome.recv::<FromBus>().await.unwrap().is_some());
+    let (mut asked, mut answer) = link.open().await.unwrap();
+    let call = Open::Call {
+        subject: "a.large".into(),
+        timeout_ms: 5000,
+    };
+    asked.send(Frame::from(call)).await.unwrap();
+
+    // The answer is there, and more than its start is not read.
+    let length = tokio::time::timeout(SOON, answer.next_length()).await;
+    assert!(length.unwrap().unwrap().is_some());
+
+    // Its other connection has no room for the same answer meanwhile, and has it after.
+    let again = async || b.call("a.large", bytes(""), SOON).await;
+    assert_eq!(code_of(again().await), code::QUOTA);
+    eventually("its room is free again", async || again().await.is_ok()).await;
+    let reset = tokio::time::timeout(SOON, answer.recv_encoded()).await;
+    assert!(matches!(reset.unwrap(), Err(Error::Lost(_))));
 }
