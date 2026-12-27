@@ -1,0 +1,45 @@
+{"host": "Incus container, 4 CPUs, 12th Gen Intel(R) Core(TM) i5-12500", "kernel": "7.0.0-48-generic", "rust": "1.99.1", "node": "v24.24.0", "target": "x86_64-unknown-linux-musl", "build": "cargo build-musl-release", "harness": "tools/bench/startup.mjs", "order": "ABBA, ten launches per batch"}
+{"laravelRust": "0.4.0", "source": "440bf4cefbcc98a0e2f2c5e092cf9fcabc283424", "binaryBytes": 45018960}
+{"laravelRust": "0.7.0", "source": "0bcb5ce75c1bdf49d9df066407896458e84fcf83", "binaryBytes": 45861840}
+{"loadBefore": [3.10546875, 3.234375, 2.61865234375]}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 1, "startupMs": 148.189941, "rssKiB": 19136, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 2, "startupMs": 83.24492299999997, "rssKiB": 19300, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 3, "startupMs": 71.43979499999978, "rssKiB": 19288, "pssAnonKiB": 7484}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 4, "startupMs": 83.88090300000022, "rssKiB": 19300, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 5, "startupMs": 57.84587400000055, "rssKiB": 19300, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 6, "startupMs": 75.23516400000062, "rssKiB": 19300, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 7, "startupMs": 87.08500600000025, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 8, "startupMs": 80.40921600000001, "rssKiB": 19300, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 9, "startupMs": 79.81175500000063, "rssKiB": 19304, "pssAnonKiB": 7500}
+{"laravelRust": "0.4.0", "batch": 1, "sample": 10, "startupMs": 80.6954939999996, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 1, "startupMs": 80.12232399999999, "rssKiB": 19440, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 2, "startupMs": 79.94754899999998, "rssKiB": 19616, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 3, "startupMs": 76.47817600000008, "rssKiB": 19628, "pssAnonKiB": 7568}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 4, "startupMs": 67.51444200000014, "rssKiB": 19624, "pssAnonKiB": 7564}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 5, "startupMs": 80.11365400000068, "rssKiB": 19624, "pssAnonKiB": 7564}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 6, "startupMs": 85.97513700000036, "rssKiB": 19612, "pssAnonKiB": 7552}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 7, "startupMs": 85.5888100000002, "rssKiB": 19624, "pssAnonKiB": 7564}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 8, "startupMs": 82.02052099999946, "rssKiB": 19612, "pssAnonKiB": 7552}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 9, "startupMs": 82.97727099999975, "rssKiB": 19616, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 2, "sample": 10, "startupMs": 86.49439200000052, "rssKiB": 19612, "pssAnonKiB": 7552}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 1, "startupMs": 87.814739, "rssKiB": 19620, "pssAnonKiB": 7560}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 2, "startupMs": 82.7893019999999, "rssKiB": 19612, "pssAnonKiB": 7552}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 3, "startupMs": 87.27025400000002, "rssKiB": 19616, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 4, "startupMs": 77.51456400000006, "rssKiB": 19616, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 5, "startupMs": 73.59664399999929, "rssKiB": 19616, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 6, "startupMs": 84.65903499999968, "rssKiB": 19608, "pssAnonKiB": 7548}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 7, "startupMs": 87.02489400000013, "rssKiB": 19616, "pssAnonKiB": 7556}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 8, "startupMs": 75.50375900000017, "rssKiB": 19620, "pssAnonKiB": 7560}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 9, "startupMs": 82.36875300000065, "rssKiB": 19612, "pssAnonKiB": 7548}
+{"laravelRust": "0.7.0", "batch": 3, "sample": 10, "startupMs": 79.47543600000063, "rssKiB": 19632, "pssAnonKiB": 7568}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 1, "startupMs": 94.21353200000001, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 2, "startupMs": 81.53001399999994, "rssKiB": 19300, "pssAnonKiB": 7496}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 3, "startupMs": 78.5213960000001, "rssKiB": 19292, "pssAnonKiB": 7488}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 4, "startupMs": 79.45484699999997, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 5, "startupMs": 86.40859799999998, "rssKiB": 19308, "pssAnonKiB": 7504}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 6, "startupMs": 85.7068049999998, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 7, "startupMs": 79.31515199999922, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 8, "startupMs": 85.97616199999993, "rssKiB": 19304, "pssAnonKiB": 7500}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 9, "startupMs": 66.92697000000044, "rssKiB": 19292, "pssAnonKiB": 7488}
+{"laravelRust": "0.4.0", "batch": 4, "sample": 10, "startupMs": 78.61504000000059, "rssKiB": 19296, "pssAnonKiB": 7492}
+{"loadAfter": [1.66796875, 2.84130859375, 2.513671875]}
