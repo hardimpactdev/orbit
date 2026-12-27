@@ -286,8 +286,8 @@ mod tests {
         }
         for served in [
             s.to_path_buf(),
-            s.join("worktrees/p/t3-1/a.rs"),
-            s.join("worktrees/p/t3-1/db.sqlite"),
+            s.join("worktrees/p/conn-1/a.rs"),
+            s.join("worktrees/p/conn-1/db.sqlite"),
             s.join("attachments/x.png"),
             s.join("settings.json"),
             s.join("keybindings.json"),

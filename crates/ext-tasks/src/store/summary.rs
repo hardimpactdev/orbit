@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     brief::draft, brief_review, correction, dependencies, retries, retries::RetryKind, runner,
-    runner::Runner, workflow,
+    runner::Runner, turn_failures, workflow,
 };
 
 pub(crate) struct ProjectInfo {
@@ -51,6 +51,8 @@ pub(crate) struct Summary {
     pub repairs: Repairs,
     /// The automatic retries it still waits for.
     pub retries: Vec<RetryKind>,
+    /// The failed run behind a `turn_failed` flag; `None` when no Conn run is known to have raised it.
+    pub failure: Option<turn_failures::Shown>,
     /// `interactive` of a full task; null in a summary.
     pub interactive: Value,
     /// Empty in a summary.
@@ -116,6 +118,9 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     }
     for (id, kind) in retries::pending(&ids).await? {
         page.tasks.entry(id).or_default().retries.push(kind);
+    }
+    for (id, failure) in turn_failures::shown(&ids).await? {
+        page.tasks.entry(id).or_default().failure = Some(failure);
     }
     let rows = sql(
         "SELECT t.id, max(m.finished_at IS NULL), strftime('%Y-%m-%dT%H:%M:%SZ', max(m.finished_at))

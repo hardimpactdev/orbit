@@ -23,4 +23,4 @@ Paths here start in `conn/apps/gpui/`. Read [scope](docs/scope.md), [architectur
 
 - Follow [Conn build safety](../../AGENTS.md#build-safety).
 - Run Conn Server with a disposable `--state-dir`. Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
-- Only the orchestrator launches `conn-app` windows or captures screenshots.
+- Launch `conn-app` windows or capture screenshots only when the task asks for it.

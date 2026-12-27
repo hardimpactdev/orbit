@@ -6,7 +6,7 @@
 resolver = "3"
 members = ["crates/*"]
 # Desktop and server own their workspaces and dependency patches.
-exclude = ["apps"]
+exclude = ["apps", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -118,3 +118,11 @@ overflow-checks = true
 [profile.dev-daily.package."*"]
 # Crash reports from the daily app keep file and line for dependency frames.
 debug = "line-tables-only"
+
+[patch.crates-io]
+# quinn 0.11.12 as published, without its tests, benches and examples, plus upstream #2950
+# (c2a47f6d0644, the 0.11.x backport of #2721) in vendor/quinn/src/runtime/: `poll_recv` retries
+# only `WouldBlock` and returns every other error. Before it, a socket that iOS had invalidated spun
+# on the same receive error and starved the socket that replaced it. Drop this patch and the folder
+# once a 0.11.x release has the fix.
+quinn = { path = "vendor/quinn" }

@@ -876,6 +876,8 @@ pub struct ImageBuild {
     pub stock: String,
     pub prefix: String,
     pub flavor: Flavor,
+    /// The proxy the build container fetches through.
+    pub egress: egress::Config,
     /// The runtime folder's live Vite+ home, which the image's writable home links into.
     pub shared_vp_home: String,
     /// The runtime folder's part of the image's default `PATH` ([`Runtime::Legacy`]).
@@ -902,6 +904,7 @@ impl ImageBuild {
             stock: STOCK_IMAGE.to_owned(),
             prefix: s.prefix.clone(),
             flavor,
+            egress: egress::Config::from_settings(s),
             shared_vp_home: format!("{}/current/vite-plus-home", runtime::root(s)),
             runtime_dirs: runtime_dirs(s, &Runtime::Legacy).join(":"),
             vp_home: vp_home(s),
@@ -943,18 +946,22 @@ pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let dev_pkg_cache = build.flavor == Flavor::Development
         && dev_pkg_cache_supported(&local, in_container(), &build.pool)?;
     let recipe = build.recipe(&proxy, dev_pkg_cache);
-    converge_image(&local, build, &recipe, &Pace::node())
+    let pace = Pace::node();
+    converge_image(&local, build, &recipe, &pace, |builder, alias| {
+        egress::owners::admit(&build.egress, &build.project, builder, alias, pace.deadline)
+    })
 }
 
 /// Builds or keeps the image of `build` with `recipe` and points its stable alias at it; prunes only once the stable
 /// alias reads back at the current image.
-fn converge_image(
+fn converge_image<A>(
     local: &Local,
     build: &ImageBuild,
     recipe: &[GuestStep],
     pace: &Pace,
+    admit: impl FnOnce(&str, &str) -> Result<A, String>,
 ) -> Result<bool, String> {
-    let changed = instance_image::converge(local, &image_definition(build, recipe), pace)?;
+    let changed = instance_image::converge(local, &image_definition(build, recipe), pace, admit)?;
     let pruned = prune_old_images(local, &build.project, &build.image);
     Ok(changed || !pruned.is_empty())
 }
@@ -4703,27 +4710,6 @@ mod tests {
         assert!(!prof.devices[RUNTIME_DEVICE].contains_key("security.shifted"));
     }
 
-    /// The build scrubs nothing upstream left behind because no step of it may write any.
-    #[test]
-    fn no_image_carries_a_upstream_artifact() {
-        let s = settings("orbit");
-        for flavor in [Flavor::Development, Flavor::Production] {
-            let text = recipe_text(&recipe(&s, flavor)).to_ascii_lowercase();
-            for artifact in ["/.t3", "/.config/t3", "t3.service", "t3code"] {
-                assert!(
-                    !text.contains(artifact),
-                    "{flavor:?} writes {artifact}: {text}"
-                );
-            }
-            let names = text.split(|c: char| !c.is_ascii_alphanumeric());
-            assert_eq!(
-                names.filter(|word| *word == "t3").count(),
-                0,
-                "{flavor:?}: {text}"
-            );
-        }
-    }
-
     #[test]
     fn the_recipe_never_writes_the_machine_id() {
         let p = recipe_text(&recipe(&settings("orbit"), Flavor::Development));
@@ -7275,6 +7261,16 @@ mod tests {
                 format!("/1.0/images/{failing_old_fp}?project=orbit-instances"),
             ]
         );
+    }
+
+    /// A build whose container the proxy already admits.
+    fn converge_image(
+        local: &Local,
+        build: &ImageBuild,
+        recipe: &[GuestStep],
+        pace: &Pace,
+    ) -> Result<bool, String> {
+        super::converge_image(local, build, recipe, pace, |_, _| Ok(()))
     }
 
     /// A build that ends with the stable alias read back at the new image prunes superseded images

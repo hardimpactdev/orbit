@@ -38,7 +38,7 @@ const MAX_UNBOUNDED_CLIENT_ID_REDIRECT_URIS: usize = 5;
 const MAX_CLIENT_ID_LENGTH: usize = 10_240;
 const DEFAULT_CLIENT_NAME: &str = "MCP client";
 /// `MCP_PEER_LINK_SOFTWARE_ID`.
-pub const MCP_PEER_LINK_SOFTWARE_ID: &str = "t3code-peer-link";
+pub const MCP_PEER_LINK_SOFTWARE_ID: &str = "conn-peer-link";
 /// The answer to every peer-link registration: pairing is retired, and Orbit grants access.
 pub const PEER_LINK_RETIRED_DESCRIPTION: &str =
     "Peer-link pairing is retired. Access between environments is managed through Orbit.";

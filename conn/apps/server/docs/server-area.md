@@ -56,7 +56,7 @@ The small leftovers were done instead (see the end).
   `S/persistence/DatabaseStorage.ts`. Reads `PRAGMA page_size`, `page_count`,
   `freelist_count`, `auto_vacuum`; runs `incremental_vacuum` 1,024 pages a minute; prunes the
   event store every 6 hours (`compacted-at` file). The status carries `compactCommand`
-  (`t3 doctor --base-dir ...`). It emits `null` when that command does not target this
+  (`<upstream> doctor --base-dir ...`). It emits `null` when that command does not target this
   database. Reclaim checks free disk, writes a request file, and restarts through the desktop
   or the background service; the offline `doctor` runs `VACUUM`. Scopes:
   orchestration:read, environment:maintain. Our store (`conn-engine/src/store/`) has no
@@ -95,10 +95,10 @@ The small leftovers were done instead (see the end).
 - **`server.checkOtlpEndpoint`**: `S/observability/OtlpEndpointCheck.ts`. POSTs an empty OTLP
   export to a URL the user gives (5 s, no redirects). Settings `otlpTracesUrl`,
   `otlpMetricsUrl`, `otlpLogsUrl`. This server exports no OTLP.
-- **`server.getNpmRelease`**: `S/cloud/npmRelease.ts`. `npm view t3@<spec>`, else
+- **`server.getNpmRelease`**: `S/cloud/npmRelease.ts`. `npm view <upstream package>@<spec>`, else
   `registry.npmjs.org`. 32-entry cache, 1 minute.
 - **`server.prepareTriage`**: `S/triage/TriageService.ts`. `git ls-remote` and a shallow
-  fetch of `github.com/pingdotgg/t3code` at the server's version into `<base>/source/`, then
+  fetch of upstream's GitHub repository at the server's version into `<base>/source/`, then
   writes `<state>/triage/<time>/context.md` and a playbook. A failed clone does not fail it.
 
 ### A secret provider
@@ -116,7 +116,7 @@ The small leftovers were done instead (see the end).
   (`npm i -g`, `pnpm add -g`, `bun i -g`, `yarn global add`, `volta install`, `brew upgrade`,
   `mise upgrade`, or `claude update`, `codex update`), 30 minute timeout. No credentials.
 - **`server.updateServer`**, **`server.updateServerWithProgress`**: `S/cloud/selfUpdate.ts`.
-  Downloads a release from `github.com/pingdotgg/t3code/releases` (or a mirror), checks its
+  Downloads a release from upstream's GitHub releases (or a mirror), checks its
   checksum, runs a preflight on the database, and asks the launcher or the desktop to switch.
 - **`server.commitDesktopUpdate`**: asks the desktop over its control channel; fails without
   one.
@@ -140,7 +140,7 @@ official binary or SDK touches a credential.
 | ACP registry | the agent's `authenticate` method, a terminal login, or env secrets | settings secrets | the agent |
 
 Analytics (`S/telemetry/AnalyticsService.ts`, not an RPC method) posts events to
-`ingest.t3.codes` and derives its distinct id from a hash of `~/.codex/auth.json`'s account
+upstream's ingest host and derives its distinct id from a hash of `~/.codex/auth.json`'s account
 id or `~/.claude.json`'s user id. This server sends no analytics.
 
 ## What `ServerConfig` and the capabilities advertise
@@ -173,7 +173,7 @@ that list.
 3. **Sign-in and install.** The upstream server holds tokens only for managed ChatGPT (its own
    OAuth) and Cursor (what the SDK returns). `provider.auth.*` is served as upstream serves it for
    Claude, Codex and Grok: a `ProviderSetupError`, and users run `codex login` and the
-   `claude` CLI (status.md, "Provider sign-in"). Open: run the Cursor sign-in in the SDK
+   `claude` CLI. Open: run the Cursor sign-in in the SDK
    host, where only the SDK touches the credential.
 4. **Updates and restart.** All of them change software or need a supervisor that Orbit
    containers do not have. Options: leave them unserved and unadvertised (now); or let Orbit
@@ -244,14 +244,13 @@ that list.
   chain with run ordinals, `ThreadTitleRegenerationService.forkSource`), no linked pull
   request or issue context (`ThreadTitleLinks.ts`: needs the source control link lookup of
   each host, which `conn-source-control` does not have yet).
-- **Managed policy (mapped, not built).** The upstream server reads `/etc/t3code/policy.json` on
+- **Managed policy (mapped, not built).** The upstream server reads `/etc/<upstream>/policy.json` on
   Linux (`/Library/Application Support/Upstream/policy.json` on macOS; the Windows registry),
   `apps/server/src/policy/` (about 2,900 lines with tests): locked settings, provider allow
   lists and limits, a runtime-mode ceiling, update rules and `limits.webhookTasks`. It applies
   in a container when the image has that file. Not built: it is not small, and whether Orbit
   images will carry one is Nick's call.
-- **Stricter than the upstream server, on purpose** (security faults upstream also has; see
-  `docs/status.md`, "Faults found in the upstream server"):
+- **Stricter than the upstream server, on purpose** (security faults upstream also has):
   - *The saved key and the marker.* An unsaved config whose key is the redaction marker gets
     the saved key only when the caller holds `providers:manage`; otherwise no key is sent
     (`methods/text_generation.rs`). Upstream fills it in for any `settings:write` caller, to any

@@ -884,7 +884,7 @@ fn only_contract_ids_name_files() {
 /// The upstream server's files are read as they are: a record it wrote loads here.
 #[tokio::test(flavor = "current_thread")]
 async fn reads_the_upstream_servers_files() {
-    let dir = Dir::new("t3-files");
+    let dir = Dir::new("conn-files");
     let folder = dir.0.join("annotations").join("project_annotations");
     std::fs::create_dir_all(&folder).expect("dir");
     std::fs::write(
@@ -894,9 +894,9 @@ async fn reads_the_upstream_servers_files() {
     .expect("seq");
     std::fs::write(folder.join("_deleted.json"), r#"["gone"]"#).expect("deleted");
     std::fs::write(
-        folder.join("t3.json"),
+        folder.join("third.json"),
         json!({
-            "id": "t3",
+            "id": "third",
             "comment": "From upstream",
             "projectId": PROJECT,
             "number": 4,
@@ -911,7 +911,7 @@ async fn reads_the_upstream_servers_files() {
     std::fs::write(folder.join("gone.json"), "{}").expect("stale");
 
     let (app, store) = open(&dir.0).await;
-    assert_eq!(ids(&store.list(PROJECT).await.expect("list")), ["t3"]);
+    assert_eq!(ids(&store.list(PROJECT).await.expect("list")), ["third"]);
     let next = store.create(PROJECT, capture("new")).await.expect("new");
     assert_eq!(
         (next["number"].clone(), next["revision"].clone()),

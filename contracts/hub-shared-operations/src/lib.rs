@@ -15,7 +15,8 @@
 //! and answers (`ConnEnvironmentId`, `InstanceId`, `IdempotencyKey`, `Forbidden`, `NotFound`,
 //! `ValidationFailed`) stay in the document and are named, never copied.
 //!
-//! [`device_relay`] is no Hub route: it is the wire Conn and Orbit Agent share for a Mac's simulators.
+//! [`device_relay`] is no Hub route: it is the wire Conn and Orbit Agent share for a Mac's simulators. Nor is
+//! [`turn_failure`]: it is the reason Conn Server gives Orbit for a failed run.
 //!
 //! No transport, retries or business rules: a definition says what the wire carries, not how to
 //! send it or when to read again.
@@ -27,6 +28,7 @@ pub mod instance_wake;
 pub mod operation_show;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod turn_failure;
 pub mod wire;
 
 pub use wire::{

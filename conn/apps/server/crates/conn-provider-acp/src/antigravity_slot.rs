@@ -5,7 +5,7 @@
 //! resumes the unfinished conversations it finds (`ResumeConversationsFromRestart`). With one
 //! shared folder, each new process resumed other threads' conversations: it took their
 //! persisted MCP entries and told their live conversations that "all your subagents and
-//! background tasks have been stopped due to server restart" (pingdotgg/t3code#43012).
+//! background tasks have been stopped due to server restart" (upstream issue 43012).
 //!
 //! A slot holds only its own thread's conversations, so a boot resumes nothing foreign:
 //!

@@ -85,7 +85,7 @@ the fixture's redacted proof: the session reads, the holds, the Instance wakes, 
 were subscribed with the held bearer.
 
 The Hub mock is `scripts/thread-inventory-hub.mjs`. By default it serves the current held-session
-contract (`dev/conn-client.md` at the monorepo root): the core node, Instance and Project lists,
+contract: the core node, Instance and Project lists,
 `GET /api/v1/conn/environments/{environment}/session` with its `conn.session_hold` Operation, `operation:show`,
 `operation:cancel` and `instance:wake`. Its Operations carry the producer's public fields: a v4 UUID, the Instance's
 node, and the input `{held_id, instance_id, consumer}` with `held_id` from the held row. Retired discovery and pairing routes answer 404, and the run fails if the app calls them.

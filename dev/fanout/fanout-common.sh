@@ -904,7 +904,7 @@ start_admitted() { # start_admitted <ct>
 # The fence: a marker and drop-ins that keep upstream (the Conn server) and the GitHub token timer off. Pushed into a
 # stopped or running container.
 fence_text() { printf '# %s\nFANOUT_CONTAINER=%s\nFANOUT_BASE=%s\nFANOUT_FROM=%s\nFANOUT_HOST=%s\n' "$1" "$2" "$BASE" "$3" "$FANOUT_HOST"; }
-FENCE_UNITS=(t3.service orbit-github-token.service orbit-github-token.timer)
+FENCE_UNITS=(orbit-github-token.service orbit-github-token.timer)
 push_fence() { # push_fence <ct> <marker-file> <comment> <from>
   local ct=$1 marker=$2 tmp u
   tmp=$(mktemp -d)

@@ -471,6 +471,8 @@ impl Loaded {
                     .cloned()
                     .or_else(|| (self.revision == 0).then_some(DomainPolicy::AllowAll))
             }
+            // The agent admitted this container for one image build. No allow list applies to it; the destination checks do.
+            crate::identity::Identity::Builder => Some(DomainPolicy::AllowAll),
             _ if policies.values().all(|p| *p == DomainPolicy::AllowAll) => {
                 Some(DomainPolicy::AllowAll)
             }

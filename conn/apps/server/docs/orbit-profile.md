@@ -9,7 +9,8 @@ Every statement carries its source:
 - **[code]**: read in code. A path is given. `M/` is the Conn monorepo at the pin
   (`b12470dcad`). `O/` is a shallow clone of `hardimpactdev/orbit`, taken on 2026-11-14.
   `R/` is this repository.
-- **[docs]**: read in a document. A path is given.
+- **[docs]**: read in a document. A path is given. `docs/status.md` was a log that is now only in
+  Git history.
 - **[brief]**: a fact from the orchestrator's brief. I did not check it.
 - **[estimate]**: my estimate. The basis is given.
 
@@ -53,7 +54,7 @@ Five points carry the rest of the document:
    build.
 3. **The three Orbit additions that save the most** (section 4): a credential that the
    Hub signs, which ends pairing, hourly renewal and vault round trips; start-up from
-   files Orbit writes, which ends the `t3` CLI calls in `clone-t3`; and Swamp on `/mcp`
+   files Orbit writes, which ends the CLI calls in `clone-conn`; and Swamp on `/mcp`
    with a service credential, which ends the CLI and WebSocket workaround for task turns.
 4. **Maintenance.** The host target (b) still needs 11 methods and 5 tools, and no HTTP
    route; their size has not been re-estimated. After that there is one server kind, and
@@ -61,7 +62,7 @@ Five points carry the rest of the document:
    choice plus a watch on the provider layer: 783 upstream commits and 58 k changed lines in
    30 days [measured].
 5. **Some facts in the brief do not match Orbit's code or docs** (section 1b): the 6.9 s
-   `clone-t3` step, about 1 s per CLI call, 6 s for 48 servers, and 408 to 496 MiB freed by a
+   `clone-conn` step, about 1 s per CLI call, 6 s for 48 servers, and 408 to 496 MiB freed by a
    sleeping container. The five `claudeLow` to `claudeMax` instances apply to task copies
    only.
 
@@ -77,7 +78,7 @@ a reference scan of all 236 tags].
 
 | Surface | Methods and streams (one call site each) |
 | --- | --- |
-| Connection | `GET /.well-known/t3/environment` (`client-runtime/src/environment/descriptor.ts:13`), `subscribeServerConfig` (`rpc/session.ts:301`), `server.probe` (`:451`), `subscribeServerLifecycle` (`state/server.ts:755`), `subscribeAuthAccess` (`state/auth.ts:163`), `server.reportClientActivity` |
+| Connection | `GET /.well-known/conn/environment` (`client-runtime/src/environment/descriptor.ts:13`), `subscribeServerConfig` (`rpc/session.ts:301`), `server.probe` (`:451`), `subscribeServerLifecycle` (`state/server.ts:755`), `subscribeAuthAccess` (`state/auth.ts:163`), `server.reportClientActivity` |
 | Thread view | `orchestration.subscribeShell` (`state/shell.ts:628`), `subscribeThread` (`state/threads.ts:1005`), `getTurnItem`, `getOlderSettledThreads`, `getThreadFamily`, `getThreadTitles`, `getThreadLinkMetadata`, `getNativeChildWork`, `subscribeCommandOutput`, `getArchivedShellSnapshot`, `forceStopThread`, `stopWorkflow`, `getWorkflowScript` (`state/orchestration.ts:59-241`); HTTP `threads/:id/bounded` and `/history` (`boundedThreadSnapshotHttp.ts`, `threadHistoryHttp.ts`) |
 | Composer | `orchestration.dispatchCommand` (`message.dispatch`, `thread.model-selection.set`, `runtime-mode.set`, `interaction-mode.set`; `operations/commands.ts:293-809`), `launchThread` (`:783`), `subscribePromptSuggestion`, `provider.uploadFeedback`, `secrets.answerRequest` |
 | Attachments | `attachments.createUploadUrl`, `attachments.delete` (`state/attachments.ts:26,30`), `assets.persistChatAttachments`, `assets.createUrl` |
@@ -106,44 +107,44 @@ Every call Orbit makes to the server in a container [code, `O/`]:
 
 | Caller | Call | Purpose | Where |
 | --- | --- | --- | --- |
-| Image build | writes `t3.service`, `systemctl enable` | installs the unit | `apps/gateway/app/Domain/Instances/InstanceImage.php:76,94,332-356` |
+| Image build | writes `conn-server.service`, `systemctl enable` | installs the unit | `apps/gateway/app/Domain/Instances/InstanceImage.php:76,94,332-356` |
 | `clone-container` | Incus proxy `<wg ip>:<3800-3999>` → `:3773` | publishes the server | `swamp/scripts/instance_clone.py:540-557` |
 | `clone-container` | writes `model.env`, `.claude.json`, `config.toml`, `settings.json`, `/etc/machine-info`, then `/etc/orbit/instance` last | the first boot starts the server | `instance_clone.py:361-369,662-666`; `InstanceContainer.php:397-485` |
-| `clone-t3` | `systemctl is-active/start t3.service` | starts it if the boot did not | `swamp/scripts/instance_clone_guest.py:570-577` |
-| `clone-t3` | `t3 auth session issue --label "Orbit Gateway" --token-only`, and the same for `"Orbit Swamp"` | two admin sessions | `instance_clone_guest.py:581-583` |
-| `clone-t3` | `curl --retry 30 /.well-known/t3/environment` | waits for readiness | `instance_clone_guest.py:584-604` |
-| `clone-t3` | `t3 project add /srv/workspace --title <name>` | the project | `instance_clone_guest.py:610-613` |
-| `clone-sessions` | `GET /.well-known/t3/environment`, `GET /api/auth/session` per token | checks both sessions | `instance_clone_guest.py:631-672` |
-| Hourly renewal | `incus exec … t3 auth session issue --label 'Orbit Gateway' --json`, then `/api/auth/session` | a new Hub session | `apps/gateway/extensions/conn/src/ConnServiceProvider.php:66`; `swamp/workflows/workflow-operation-conn-environment-renew.yaml:94` |
-| Hub registration | `GET /.well-known/t3/environment`, `/api/auth/session` | `POST /conn/environments` | `extensions/conn/src/Infrastructure/HttpT3ServerClient.php:34,50` |
-| Thread index (each minute, **off by default**) | `GET /api/orchestration/shell` with `x-t3-orchestration-protocol: 2`, all servers at once | `GET /conn/threads` | `HttpT3ServerClient.php:79-101`; `docs/reference/conn.md:349` |
+| `clone-conn` | `systemctl is-active/start conn-server.service` | starts it if the boot did not | `swamp/scripts/instance_clone_guest.py:570-577` |
+| `clone-conn` | `conn-server auth session issue --label "Orbit Gateway" --token-only`, and the same for `"Orbit Swamp"` | two admin sessions | `instance_clone_guest.py:581-583` |
+| `clone-conn` | `curl --retry 30 /.well-known/conn/environment` | waits for readiness | `instance_clone_guest.py:584-604` |
+| `clone-conn` | `conn-server project add /srv/workspace --title <name>` | the project | `instance_clone_guest.py:610-613` |
+| `clone-sessions` | `GET /.well-known/conn/environment`, `GET /api/auth/session` per token | checks both sessions | `instance_clone_guest.py:631-672` |
+| Hourly renewal | `incus exec … conn-server auth session issue --label 'Orbit Gateway' --json`, then `/api/auth/session` | a new Hub session | `apps/gateway/extensions/conn/src/ConnServiceProvider.php:66`; `swamp/workflows/workflow-operation-conn-environment-renew.yaml:94` |
+| Hub registration | `GET /.well-known/conn/environment`, `/api/auth/session` | `POST /conn/environments` | `extensions/conn/src/Infrastructure/HttpT3ServerClient.php:34,50` |
+| Thread index (each minute, **off by default**) | `GET /api/orchestration/shell` with `x-conn-orchestration-protocol: 2`, all servers at once | `GET /conn/threads` | `HttpT3ServerClient.php:79-101`; `docs/reference/conn.md:349` |
 | Idle sleep | `GET /api/orchestration/shell` | is the agent active? | `Domain/ConnAgentActivity.php:37` |
 | Held session | the Orbit Agent runs `auth session issue` on the host (PR #592, 7D-6a); no HTTP call | the Hub's held session for a host Node | Orbit Agent local session issue |
 | Revocation | `/ws` `subscribeAuthAccess`, `POST /api/auth/clients/revoke`, `POST /api/auth/pairing-links/revoke` | ends sessions and links | `swamp/extensions/behaviors/operations/conn-revocation/read_sessions.ts:26-47` |
 | Task turn | `cat settings.json`, `cat model-manifest.json` | checks the model | `swamp/ansible/task-copy-turn.yml:68-100` |
-| Task turn | `t3 thread start --provider P --model M --wait --json`, `t3 thread send --wait --json`, `t3 thread list --json`, `t3 thread show --messages 200 --json` | runs and reads a turn | `task-copy-turn.yml:147,251,379-381,466,480` |
-| Task turn, a run that asks | `t3_copy_rpc.mjs`: reads `server-runtime.json`, `t3 auth session issue --scope … --ttl 1m`, `POST /api/auth/websocket-ticket`, `/ws`, `orchestration.getThreadProjection`, `dispatchCommand {run.interrupt}`, `t3 auth session revoke` | reads the question, stops the run | `swamp/ansible/t3_copy_rpc.mjs:30-137` |
+| Task turn | `conn-server thread start --provider P --model M --wait --json`, `conn-server thread send --wait --json`, `conn-server thread list --json`, `conn-server thread show --messages 200 --json` | runs and reads a turn | `task-copy-turn.yml:147,251,379-381,466,480` |
+| Task turn, a run that asks | `orbit-copy-rpc.mjs`: reads `server-runtime.json`, `conn-server auth session issue --scope … --ttl 1m`, `POST /api/auth/websocket-ticket`, `/ws`, `orchestration.getThreadProjection`, `dispatchCommand {run.interrupt}`, `conn-server auth session revoke` | reads the question, stops the run | `swamp/ansible/orbit-copy-rpc.mjs:30-137` |
 
 How Orbit handles a question: the turn stops at its question. Orbit stores the question and
-interrupts the run. The answer goes in as the next `t3 thread send`. **Orbit never calls
+interrupts the run. The answer goes in as the next `conn-server thread send`. **Orbit never calls
 `runtime-request.respond`** [docs, `O/docs/reference/development-containers.md:1605-1613`].
 
 **Gaps for a drop-in: none left on the task-turn path (2026-11-14).** The four CLI items this
 path needs are built [code, `R/crates/conn-server/src/cli_thread.rs`, `cli.rs`,
 `model_manifest.rs`]:
 
-1. `t3 thread start|send|list|show`, with every option Orbit passes, the same output, error
+1. `conn-server thread start|send|list|show`, with every option Orbit passes, the same output, error
    texts and exit codes as the upstream CLI (0, 1, and 2 for a run that waits for an answer).
 2. `auth session issue` with a repeated `--scope`; `--scopes <list>` stays.
 3. `model-manifest.json` in `userdata`: the Hub's catalog, once the Orbit Agent delivered one.
 4. `auth session issue --json` in upstream's key order, with the `sessionId` that
-   `t3_copy_rpc.mjs` revokes with `t3 auth session revoke`.
+   `orbit-copy-rpc.mjs` revokes with `conn-server auth session revoke`.
 
 Proof [measured, macOS, before the TypeScript checks were removed]: `thread-cli-diff.mjs` ran Orbit's commands
-on the upstream server with its own `t3` and on the Conn Server with ours, with a stub `codex` and
+on the upstream server with its own CLI and on the Conn Server with ours, with a stub `codex` and
 Upstream's recorded transcripts: 30 steps, no difference beyond two fields the engine fills
 differently (`branch`, `itemCount`). It covers a turn that completes, fails or asks, a send,
-unknown thread, model and provider, and `t3_copy_rpc.mjs`'s read, interrupt and revoke.
+unknown thread, model and provider, and `orbit-copy-rpc.mjs`'s read, interrupt and revoke.
 `orbit-flow.mjs` runs the path in Orbit's order on the fake provider. `R/crates/conn-server/DROP-IN.md` section 1 has the table.
 
 **In a real container** [measured, Beast, 2026-11-15]: every call in the table above, issued as
@@ -179,8 +180,8 @@ when its `turn/start` reached Codex anyway (Nick's decision; the upstream server
 | Fact in the brief | Finding |
 | --- | --- |
 | Usable in 17 to 26 s | Not found. The docs say about 24 s to success, and the app answers 502 for 10 to 20 s more (`development-containers.md:1018,1038`). |
-| `clone-t3` took 6.9 s | Not found. The level that holds both `clone-workspace` and `clone-t3` takes 4.2 s (`:1014`). |
-| About 1 s per `t3` CLI call | Not found in the docs. Measured in a container (2026-11-15): 0.54 to 0.65 s for upstream 0.1.7, 34 to 75 ms for the Conn Server. |
+| `clone-conn` took 6.9 s | Not found. The level that holds both `clone-workspace` and `clone-conn` takes 4.2 s (`:1014`). |
+| About 1 s per upstream CLI call | Not found in the docs. Measured in a container (2026-11-15): 0.54 to 0.65 s for upstream 0.1.7, 34 to 75 ms for the Conn Server. |
 | About 6 s for 48 servers | **Contradicted.** 43 servers take 150 to 190 ms per pass, and 200 servers take 0.6 s (`conn.md:371-376`). The poll is off by default. |
 | A sleeping container frees 408 to 496 MiB | Not found. A frozen clone holds about 13 MiB of RAM and about 340 MiB of swap (`development-containers.md:1263`). Measured awake (2026-11-15): a container from Orbit's image with no app holds 503 to 505 MiB (`memory.current`; 378 to 381 MiB anon) with upstream 0.1.7, and 145 MiB (33 MiB anon) with the Conn Server. |
 | Five `providerInstances` | Only for task copies. Every clone gets `{"linkedEnvironmentsEnabled": true}` (`InstanceContainer.php:461-485`). The Conn Server builds them since 2026-11-14. |
@@ -432,10 +433,10 @@ fork makes them possible: the contract outside the provider protocols becomes ou
 
 ### 4a. Start from files Orbit writes before boot
 
-- **Replaces:** in `clone-t3`, two `t3 auth session issue` calls and `t3 project add`, plus
+- **Replaces:** in `clone-conn`, two `conn-server auth session issue` calls and `conn-server project add`, plus
   the readiness wait between them [code, `instance_clone_guest.py:581-613`]. The hourly
-  renewal also runs `t3 auth session issue` through `incus exec`.
-- **Cost today:** the level that holds `clone-t3` takes 4.2 s [docs, `:1014`]. The brief's
+  renewal also runs `conn-server auth session issue` through `incus exec`.
+- **Cost today:** the level that holds `clone-conn` takes 4.2 s [docs, `:1014`]. The brief's
   6.9 s and about 1 s per CLI call were not found.
 - **Proposal:** a root-owned file, for example `/etc/orbit/conn-server.json`, written in
   `clone-container` with the other boot files. The server reads it at start:
@@ -447,7 +448,7 @@ fork makes them possible: the contract outside the provider protocols becomes ou
     instances (4c).
   - `profile`: `container` (section 5).
 - **Orbit must change:** write the file; drop the session and project steps from
-  `clone-t3`; `clone-sessions` checks one signed token instead of two stored sessions.
+  `clone-conn`; `clone-sessions` checks one signed token instead of two stored sessions.
 
 ### 4b. Trust in a credential that the Hub signs
 
@@ -480,8 +481,8 @@ fork makes them possible: the contract outside the provider protocols becomes ou
 | Need | Today | Proposal |
 | --- | --- | --- |
 | Answer a pending question | Interrupt the run, then send the answer as a new turn (`development-containers.md:1605`) | `conn_pending_request` with `action: respond`, served now on `/mcp` |
-| Interrupt | `t3_copy_rpc.mjs`: a one-minute session, a ticket, `/ws`, `run.interrupt` | `conn_thread_interrupt`, served now |
-| Send and wait | `t3 thread send --wait --json` | `conn_thread_send` plus `conn_thread_wait`, served now |
+| Interrupt | `orbit-copy-rpc.mjs`: a one-minute session, a ticket, `/ws`, `run.interrupt` | `conn_thread_interrupt`, served now |
+| Send and wait | `conn-server thread send --wait --json` | `conn_thread_send` plus `conn_thread_wait`, served now |
 | List providers and models | `cat settings.json` and `model-manifest.json` | `orchestrator_capabilities`, served now |
 | Effort per turn | Five provider instances with `CLAUDE_CODE_EFFORT_LEVEL`, because "Claude Code takes `CLAUDE_CODE_EFFORT_LEVEL` over the `--effort` that upstream passes" (`:1623`) | Effort as a model option on the turn. The client already sends options with `thread.model-selection.set`. Whether `conn_thread_send` or `conn_thread_configure` takes the effort is **to check**. The router env file must not set the variable. |
 | Token use per turn | "upstream's CLI reports no token use" (`TaskCopyTurnProjection.php:20`) | Usage is in the thread projection; expose it in `conn_thread_read` |
@@ -489,7 +490,7 @@ fork makes them possible: the contract outside the provider protocols becomes ou
 
 The Conn Server already accepts an environment session on `/mcp`. So the only server work
 is effort per turn, token use, and the 4b verifier. **Orbit must change:** replace
-`task-copy-turn.yml`'s CLI calls and `t3_copy_rpc.mjs` with one MCP client.
+`task-copy-turn.yml`'s CLI calls and `orbit-copy-rpc.mjs` with one MCP client.
 
 ### 4d. A thread index the Hub can read cheaply
 
@@ -511,7 +512,7 @@ is effort per turn, token use, and the 4b verifier. **Orbit must change:** repla
   `ORBIT_PROJECT_ID`, `ORBIT_PROJECT_NAME`, `ORBIT_NODE`, `ORBIT_URL`, and optionally
   `ORBIT_DEV_PORTS` and `ORBIT_DEV_PORTS_TAKEN` [code, `InstanceContainer.php:452-457`].
 - **Proposal:** read both files on each descriptor request (they are small), or watch them.
-  Return an `orbit` object in `/.well-known/t3/environment` and in `ServerConfig`. The
+  Return an `orbit` object in `/.well-known/conn/environment` and in `ServerConfig`. The
   client shows an Orbit row: Instance, project, Node and the app URL.
 - This is a contract change: one optional field, which the client ignores until it knows it.
 
@@ -705,12 +706,13 @@ Every stage is built and proven in isolation first:
 | Stage | Proven before it (checkable) | State that moves | How it ships and starts | In isolation, in practice | First live step | Way back |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0. The isolated client copy | The copy builds with its own identity. The 22 recorder scenarios pass against the Conn Server in the copy. No file in `nckrtl/conn` changes. | None | A separate repository or fork branch of the client, never merged into Conn | Its own bundle id, URL scheme and data folder, so it never reads Conn's saved environments | Nick installs the copy beside Conn | Delete the copy |
-| 1. Orbit containers | (a) is complete: `conn_background_wait` (done 2026-11-14); the four CLI items (built 2026-11-14) or Swamp on `/mcp`. Orbit's container flow passes in a scratch container on Linux. The 4b verifier, if chosen. The section 7 flags hide what a container does not serve. A week of real use shows no "not supported" on the paths people take. | New containers start fresh. An existing container keeps settings, keybindings, its environment id, attachments and annotations (same files). Threads, pairings and scheduled tasks need the converter (below). | The musl binary in the agent bundle; `bin/t3` points at it (`DROP-IN.md` §6a) | A scratch Instance only, opened from the isolated client copy | One new scratch Instance with the Conn Server, with Nick's word | Point `bin/t3` back at the upstream tarball, then `try-restart` |
+| 1. Orbit containers | (a) is complete: `conn_background_wait` (done 2026-11-14); the four CLI items (built 2026-11-14) or Swamp on `/mcp`. Orbit's container flow passes in a scratch container on Linux. The 4b verifier, if chosen. The section 7 flags hide what a container does not serve. A week of real use shows no "not supported" on the paths people take. | New containers start fresh. An existing container keeps settings, keybindings, its environment id, attachments and annotations (same files). Threads, pairings and scheduled tasks need the converter (below). | The musl binary in the agent bundle; `bin/upstream-server` points at it (`DROP-IN.md` §6a) | A scratch Instance only, opened from the isolated client copy | One new scratch Instance with the Conn Server, with Nick's word | Point `bin/upstream-server` back at the upstream tarball, then `try-restart` |
 | 2. The Mac mini | (b) for what Nick uses there: `peerLinks`, linked environments, scheduled tasks, PR panels. A supervisor for `server.restart`. The converter, proven on a **copy** of an upstream home that Nick makes. | Threads and projects: one import event per thread from upstream's projection rows, keeping ids. Scheduled tasks: from the `scheduled_tasks` table into JSON. Settings secrets: from `secrets/*.bin` back into `settings.json`. Sessions **cannot** move (upstream signs tokens; we store hashes), so devices pair again. | A launchd service running `conn-server serve`, with its own `--base-dir` and port | A second server with its own state folder and port, beside the upstream server; the upstream service is untouched | The isolated client connects to it; Nick runs one orchestrator thread there | Stop the Conn Server service; the upstream server never stopped |
 | 3. The Mac with the desktop app | (b) for the desktop: previews and the agent browser, devices, PR panels, provider sign-in. A native spawn path (no `ELECTRON_RUN_AS_NODE`, `--bootstrap-fd 3`). A replacement for fds 4 to 7 (updates, telemetry, the in-app browser), or an explicit drop. Signed binaries. | As stage 2, from a copy of the Mac's upstream home | The binary in the isolated desktop copy's bundle. The desktop updates the server by updating itself. The SDK host could run on Electron's own Node (`ELECTRON_RUN_AS_NODE`) instead of a 152 MB single executable [estimate]. | The isolated desktop copy, with its own data folder and home; Conn's desktop keeps its upstream server | Nick uses the isolated desktop for one project | Use the normal Conn app |
 | 4. The upstream server leaves Conn | Stages 1 to 3 have run for an agreed time. The loose fork's merge gate (section 10) works. | None new | Conn's desktop and mobile take the client copy's changes | Only now does `nckrtl/conn` change | A Conn release with the Conn Server | The previous Conn release, which still bundles the upstream server |
 
-**The converter.** Built for threads and projects (2026-11-21): `conn-engine/src/upstream_import.rs`,
+**The converter.** Removed on 2026-12-21; the server now ignores upstream's state. As built for
+threads and projects (2026-11-21): `conn-engine/src/upstream_import.rs`,
 run by `serve` at the first start in an upstream state folder (`docs/status.md`, "upstream state import").
 Scheduled tasks, peer links and sessions are not converted.
 
@@ -1282,7 +1284,7 @@ counted as a separate profile row.
 | `GET /.well-known/oauth-authorization-server` | no | X | U | M | MCP OAuth for outside MCP clients and peer links |
 | `GET /.well-known/oauth-protected-resource` | no | X | U | M | MCP OAuth for outside MCP clients and peer links |
 | `GET /.well-known/oauth-protected-resource/mcp` | no | X | U | M | MCP OAuth for outside MCP clients and peer links |
-| `GET /.well-known/t3/environment` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
+| `GET /.well-known/conn/environment` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/browser-session` | no | X | X | M | cookie session for a browser web client |
 | `GET /api/auth/clients` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/clients/revoke` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
@@ -1309,11 +1311,11 @@ counted as a separate profile row.
 | `GET /api/orchestration/threads/:threadId/bounded` | no | U | U | M | long threads; the client falls back to the socket snapshot |
 | `GET /api/orchestration/threads/:threadId/history` | no | U | U | M | long threads; the client falls back to the socket snapshot |
 | `GET /api/orchestration/threads/:threadId/transcript` | yes | U | N |  | import a thread's context into the composer |
-| `GET /api/projects` | no | U | U | S | `t3 project add` reads it; not needed once projects come from boot files |
-| `POST /api/projects/mutate` | yes | N | U |  | `t3 project add` |
+| `GET /api/projects` | no | U | U | S | `conn-server project add` reads it; not needed once projects come from boot files |
+| `POST /api/projects/mutate` | yes | N | U |  | `conn-server project add` |
 | `POST /api/pull-requests/diff` | yes | X | N |  | PR code tab |
-| `POST /api/t3-connect/health` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
-| `POST /api/t3-connect/mint-credential` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/connect/health` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/connect/mint-credential` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
 | `POST /api/voice/acceleration` | no | X | X | L | server-side speech models; iOS transcribes on the device |
 | `POST /api/voice/cloud/:provider/key` | no | X | X | L | server-side speech models; iOS transcribes on the device |
 | `POST /api/voice/cloud/:provider/transcribe` | no | X | X | L | server-side speech models; iOS transcribes on the device |

@@ -263,27 +263,29 @@ async fn reports_exit_and_keeps_the_scrollback() {
 #[tokio::test(flavor = "current_thread")]
 async fn finds_terminals_by_id_and_respects_resume() {
     let manager = TerminalManager::new(config());
-    let mut unknown = attach_input("t3", "term-1");
+    let mut unknown = attach_input("third", "term-1");
     unknown.cwd = None;
     assert!(matches!(
         manager.attach(unknown, 1),
         Err(TerminalOpenError::TerminalSessionLookupError(_))
     ));
     assert!(matches!(
-        manager.observe(session("t3", "term-1")),
+        manager.observe(session("third", "term-1")),
         Err(TerminalOpenError::TerminalSessionLookupError(_))
     ));
     assert!(matches!(
-        manager.write(write_input("t3", "term-1", "x"), None).await,
+        manager
+            .write(write_input("third", "term-1", "x"), None)
+            .await,
         Err(TerminalOpenError::TerminalSessionLookupError(_))
     ));
-    let mut bad = open_input("t3", "term-1");
+    let mut bad = open_input("third", "term-1");
     bad.cwd = "/definitely/not/here".into();
     assert!(matches!(
         manager.open(bad),
         Err(TerminalOpenError::TerminalCwdNotFoundError(_))
     ));
-    let mut file = open_input("t3", "term-1");
+    let mut file = open_input("third", "term-1");
     file.cwd = "/bin/sh".into();
     assert!(matches!(
         manager.open(file),
@@ -291,30 +293,30 @@ async fn finds_terminals_by_id_and_respects_resume() {
     ));
 
     let pid = manager
-        .open(open_input("t3", "term-1"))
+        .open(open_input("third", "term-1"))
         .unwrap()
         .pid
         .unwrap();
     manager.close(TerminalCloseInput {
-        thread_id: "t3".into(),
+        thread_id: "third".into(),
         terminal_id: None,
         delete_history: Some(true),
     });
     until_dead(pid).await;
     // A reconnecting client resumes: the closed terminal stays closed.
-    let mut resume = attach_input("t3", "term-1");
+    let mut resume = attach_input("third", "term-1");
     resume.resume = Some(true);
     let mut sub = manager.attach(resume, 1).unwrap();
     assert!(matches!(sub.next().await, E::Closed(_)));
     assert!(manager.list().is_empty());
     // A first attach opens it again, and the old stream sees the new shell.
-    let mut fresh = manager.attach(attach_input("t3", "term-1"), 2).unwrap();
+    let mut fresh = manager.attach(attach_input("third", "term-1"), 2).unwrap();
     assert!(
         matches!(fresh.next().await, E::Snapshot(s) if s.snapshot.status == TerminalSessionStatus::Running)
     );
     assert!(matches!(sub.next().await, E::Snapshot(_)));
     // Observers see the same terminal and cannot resize it.
-    let mut observer = manager.observe(session("t3", "term-1")).unwrap();
+    let mut observer = manager.observe(session("third", "term-1")).unwrap();
     assert!(matches!(observer.next().await, E::Snapshot(_)));
 }
 

@@ -2964,6 +2964,10 @@ pub struct OrchestrationV2ThreadShell {
         with = "crate::support::double_option"
     )]
     pub last_error_code: Option<Option<String>>,
+    /// Conn only: why the latest run failed, as Orbit's `TurnFailureReason` writes it. Left out
+    /// when it did not fail, and on a row stored before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_reason: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -4084,6 +4088,10 @@ pub struct OrchestrationV2ProviderFailure {
         with = "crate::support::double_option"
     )]
     pub reset_at: Option<Option<String>>,
+    /// Conn only: why the turn failed, as Orbit's `TurnFailureReason` writes it, from the provider's
+    /// structured error alone. Left out by a mapper that has no such evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20476,8 +20484,8 @@ pub enum ResourceTelemetryProcessCategory {
     ElectronUtility,
     #[serde(rename = "resource-monitor")]
     ResourceMonitor,
-    #[serde(rename = "unknown-t3")]
-    UnknownT3,
+    #[serde(rename = "unknown-conn")]
+    UnknownConn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

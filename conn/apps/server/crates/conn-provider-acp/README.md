@@ -48,7 +48,7 @@ write is built from `ordered::J`, which keeps upstream's key order.
   `grokLaunchRuntimeMode` (`agent --always-approve stdio` in full access;
   `--permission-mode default agent stdio` when the policy has its own approval or sandbox
   setting), environment inherited plus the instance's entries plus
-  `GROK_OAUTH2_REFERRER=t3code`, in a new process group, working folder = the thread's cwd.
+  `GROK_OAUTH2_REFERRER=conn`, in a new process group, working folder = the thread's cwd.
 - **Requests:** `{"jsonrpc","method","params","id","traceId","spanId","sampled":true}`, ids
   from 2^30 counting up, as upstream's Effect RPC client writes them; the trace ids are random per
   request on both sides. Replies to agent requests: `{"jsonrpc","id","result"}`.
@@ -69,7 +69,7 @@ write is built from `ordered::J`, which keeps upstream's key order.
   bearer header. agy 1.5.25 persists each conversation's MCP entries, `env` included, and
   on boot resumes other threads' unfinished conversations in the same process; MCP servers
   are keyed by name process-wide, so another thread's persisted `conn` entry could win and
-  its bearer would act for the wrong thread (pingdotgg/t3code#43012). Instead the agent's
+  its bearer would act for the wrong thread (upstream issue 43012). Instead the agent's
   process environment carries the thread's bearer as `CONN_ACP_MCP_AUTHORIZATION`, which
   `acp-mcp-call` reads and the bridge inherits. Grok's entry carries both variables.
   **One more accepted difference:**
@@ -112,7 +112,7 @@ write is built from `ordered::J`, which keeps upstream's key order.
   `http.rs`).
 - **Prompt:** upstream's instruction wrapper on the first prompt and when the mode or tools change,
   the runtime notes until a prompt carrying them succeeds; Grok's `_meta.promptId` and
-  `requestId` `t3-xai-prompt-N`. A prompt settles on its reply or Grok's `prompt_complete` /
+  `requestId` `conn-xai-prompt-N`. A prompt settles on its reply or Grok's `prompt_complete` /
   `turn_completed`, whichever comes first, in order with the updates before it.
 - **Native transcript reads** use the peer's negotiated `session/load` capability.
   The active transcript retains application message IDs. Loading a saved conversation
@@ -155,8 +155,7 @@ debounced 200 ms, as upstream's `ws.ts`). The periodic probe follows upstream's 
   out: `error`, "Run `grok login`."; a failed ACP probe or no models: `warning`, "Model
   options may be incomplete." upstream has no minimum Grok version: an old CLI is reported with its
   version and whatever its probes give.
-- **A disabled instance** is refused at dispatch by the engine, as upstream does (see
-  `docs/status.md`, "ACP provider, part 3"); the provider's own refusal of the session stays as
+- **A disabled instance** is refused at dispatch by the engine, as upstream does; the provider's own refusal of the session stays as
   a second guard.
 - **Not ported, on purpose:** `readGrokAccount` (it reads Grok's credentials file and calls
   xAI's billing API; this server never reads credentials) and the version advisory (it asks a
@@ -305,7 +304,7 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   `--app-data-dir antigravity-acp`. agy resumes every unfinished conversation in its app-data
   folder on boot, so with a shared folder each new process also resumed other threads'
   conversations, with their persisted MCP entries, and sent their live conversations a
-  "server restart" notice (pingdotgg/t3code#43012). Conn gives each thread its own slot,
+  "server restart" notice (upstream issue 43012). Conn gives each thread its own slot,
   `threads/<sha256(thread id)[..24]>`. A throwaway (model refresh, credential check, text
   generation) gets `disposable/<uuid>`, which is removed when its process ends
   (`src/antigravity_slot.rs`). A slot links the account files (`acp_token.json`,

@@ -40,7 +40,6 @@ mod guard;
 mod handoff;
 mod mcp_apps;
 mod merge_back;
-mod repository_names;
 mod thread_locks;
 
 pub(crate) use conn_support::lock;
@@ -87,6 +86,7 @@ mod time;
 mod titles;
 pub mod tool_tiering;
 mod transcript;
+mod turn_failure;
 pub mod turn_store;
 pub use conn_provider::tool_output;
 mod visibility;
@@ -107,7 +107,6 @@ pub use fold::{SearchField, field_holds_words, fold, fold_field, fold_search_que
 pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
-pub use repository_names::{BranchReferences, BranchRename};
 pub use restart::RestartPolicy;
 pub use retention::{
     CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,
@@ -686,6 +685,18 @@ pub trait Engine: Send + Sync {
     fn thread_usage(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
         Box::pin(std::future::ready(Err(
             "this engine keeps no thread usage".to_owned()
+        )))
+    }
+
+    /// The state of exactly one run (`turn_failure.rs`): its status and, once it failed, the
+    /// error class, code and typed reason. `None` for an unknown or deleted thread or run.
+    fn thread_run(
+        &self,
+        _thread_id: &str,
+        _run_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no runs".to_owned()
         )))
     }
 

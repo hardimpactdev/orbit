@@ -26276,7 +26276,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 2000,
-                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed` or `missing_receipt` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
+                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed` or `missing_receipt` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. After the fourth review of a delivery loop a start needs it (`409 tasks.not_ready` without it): it is then the explicit correction that starts again at review 1. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
                   }
                 }
               }
@@ -40547,6 +40547,62 @@
           "since": {
             "type": "string",
             "format": "date-time"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskTurnFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The failed Conn run behind a `turn_failed` flag. Null for any other reason, when no Conn run raised the flag, and on a flag from before Orbit recorded typed reasons. Absent from older Hubs."
+          }
+        }
+      },
+      "TaskTurnFailure": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "reason",
+          "error_class",
+          "error_code",
+          "retries",
+          "failed_at"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "The Conn run that failed."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent."
+          },
+          "error_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Conn's error class, when it is one plain word."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's error code, when it is one plain word or number."
+          },
+          "retries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3,
+            "description": "The automatic retries spent on the consecutive failures up to this one."
+          },
+          "failed_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -41461,6 +41517,103 @@
                 "additionalProperties": {
                   "type": "integer",
                   "minimum": 0
+                }
+              }
+            }
+          },
+          "turn_failures": {
+            "type": "object",
+            "description": "Why agent runs of top-level tasks failed in the period, by typed reason (see `TaskTurnFailure.reason`). It adds to `attention_causes`, whose counts stay as they are. Absent from older Hubs.",
+            "required": [
+              "active",
+              "cleared",
+              "total",
+              "retried",
+              "recovered",
+              "runs"
+            ],
+            "properties": {
+              "active": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "The open `turn_failed` flags by reason. The values add up to `attention_causes.active.turn_failed`."
+              },
+              "cleared": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "The cleared `turn_failed` flags by reason. The values add up to `attention_causes.cleared.turn_failed`."
+              },
+              "total": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Both. The values add up to `attention_causes.total.turn_failed`."
+              },
+              "retried": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Failed runs whose retry Orbit sent. No flag was raised for them, so they are no attention cause. A retry that still waits is not counted."
+              },
+              "recovered": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Failed runs whose own turn or a later one of the task ended well."
+              },
+              "runs": {
+                "type": "array",
+                "maxItems": 100,
+                "description": "The newest failed runs of the period, newest first.",
+                "items": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/TaskTurnFailure"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "task_id",
+                        "project_id",
+                        "outcome",
+                        "recovered_at"
+                      ],
+                      "properties": {
+                        "task_id": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "project_id": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "outcome": {
+                          "type": "string",
+                          "description": "What came of the failure. `observed`: not decided yet. `waiting`: its retry waits, or never ran because the task ended. `retried`: the retry was sent. `stopped`: it flagged the task. `settled`: the turn ended well all the same, as with a valid receipt. A later Hub can add words."
+                        },
+                        "recovered_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time",
+                          "description": "When that turn or a later one of the task ended well. Null for a run that stopped the task."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -42689,7 +42842,7 @@
           },
           "reviews": {
             "type": "array",
-            "description": "Each review receipt with its verdict's own fields: `blocking_findings` (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a historical blocked review.",
+            "description": "Each review receipt with its verdict's own fields: `blocking_findings` with every finding unresolved after that review, `finding_outcomes` on a repair review (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a historical blocked review.",
             "items": {
               "type": "object",
               "required": [
@@ -42734,10 +42887,65 @@
                       "description"
                     ],
                     "properties": {
+                      "id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "pattern": "^F[1-9][0-9]{0,3}$",
+                        "description": "The finding's number. It stays the same in every later review and never names another finding. Absent or null on records from before findings were numbered."
+                      },
+                      "resolution_condition": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "What a reviewer can observe once the finding is resolved. Absent or null when none was recorded."
+                      },
+                      "repair_regression": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "introduced",
+                          "exposed",
+                          null
+                        ],
+                        "description": "For a finding first raised in a repair review, whether the repair introduced or exposed it."
+                      },
                       "category": {
                         "type": "string"
                       },
                       "description": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "finding_outcomes": {
+                  "type": "array",
+                  "description": "The decision on each finding the review before left unresolved.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "outcome",
+                      "evidence"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^F[1-9][0-9]{0,3}$"
+                      },
+                      "outcome": {
+                        "type": "string",
+                        "enum": [
+                          "resolved",
+                          "still_blocking"
+                        ]
+                      },
+                      "evidence": {
                         "type": "string"
                       }
                     }
@@ -42775,10 +42983,13 @@
           },
           "findings": {
             "type": "array",
-            "description": "Every blocking finding a reviewer raised, including ones a later round resolved.",
+            "description": "Every blocking finding of each review, including ones a later round resolved. A finding that still blocks in a later review appears again with the same `id`.",
             "items": {
               "type": "object",
               "required": [
+                "id",
+                "resolution_condition",
+                "repair_regression",
                 "handoff_id",
                 "subtask_id",
                 "commit",
@@ -42787,6 +42998,33 @@
                 "created_at"
               ],
               "properties": {
+                "id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^F[1-9][0-9]{0,3}$",
+                  "description": "The finding's number. It stays the same in every later review and never names another finding. Absent or null on records from before findings were numbered."
+                },
+                "resolution_condition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "What a reviewer can observe once the finding is resolved. Absent or null when none was recorded."
+                },
+                "repair_regression": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "introduced",
+                    "exposed",
+                    null
+                  ],
+                  "description": "For a finding first raised in a repair review, whether the repair introduced or exposed it."
+                },
                 "handoff_id": {
                   "type": "integer"
                 },

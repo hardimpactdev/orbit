@@ -17,10 +17,10 @@ cargo build --release
 ./target/release/conn-server --state-dir /tmp/conn-state ~/code/my-repo   # short form: the folder is a project
 ```
 
-The command line follows the upstream server's (`t3 serve`, `t3 pair`, `t3 auth …`,
-`t3 thread list|start|send|show`). `project add` and `--project` are gone (7D-8d): a thread
-binds its folder with no project row, and clients add projects over `projects.mutate`; [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) lists what
-Orbit and Conn desktop run and what the Conn Server does with it. `conn-server --help` prints
+The command line follows the upstream server's (`conn-server serve`, `conn-server pair`, `conn-server auth …`,
+`conn-server thread list|start|send|show`). `project add` and `--project` are gone (7D-8d): a thread
+binds its folder with no project row, and clients add projects over `projects.mutate`; [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) records what
+Orbit and Conn desktop ran against the upstream server and what the Conn Server does in its place. `conn-server --help` prints
 every command.
 
 | Flag or variable                            | Default                                                | Meaning                                                            |
@@ -117,7 +117,7 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 | Sealed run          | `node tools/sealed-run-check.mjs` | A hand run of `cargo test` is sealed, the way out works, and the runner order holds |
 | Release build       | `cargo build --release --workspace --bins --examples --features fake-provider`                                                  | The binaries and every example build                                       |
 | Capabilities        | `node crates/conn-server/tools/capabilities-check.mjs target/release/conn-server` | A capability is advertised if and only if what it promises is registered; every contract flag has a row in `capabilities.json` |
-| Orbit flow          | `node crates/conn-server/tools/orbit-flow.mjs target/release/examples/replay_server`                                            | Orbit's container flow: start, session issue, a launch on the bound folder over `/mcp` with no project row, revoke, clean stop; then its task-turn path: `conn_project_create`, the model check on the written `model-manifest.json`, `t3 thread` start, list, show, send, a turn that asks, and `t3_copy_rpc.mjs`'s read and interrupt   |
+| Orbit flow          | `node crates/conn-server/tools/orbit-flow.mjs target/release/examples/replay_server`                                            | Orbit's container flow: start, session issue, a launch on the bound folder over `/mcp` with no project row, revoke, clean stop; then its task-turn path: `conn_project_create`, the model check on the written `model-manifest.json`, `conn-server thread` start, list, show, send, a turn that asks, and `orbit-copy-rpc.mjs`'s read and interrupt   |
 | Instances flow      | `node crates/conn-server/tools/instances-flow.mjs target/release/conn-server` (skipped without `npm ci` in `helpers/sdk-host`)  | Claude and Codex instances from `providerInstances` written before start: a turn on each starts its stub with its settings; a change and a removal through `server.updateSettings` apply to the next session; disabled instances refused and listed disabled |
 | Canary (last)       | `node tools/canary.mjs verify` (set up before the first check) | No check read a decoy file of the home, changed the home, let a marker variable or file reach any output or written file, ran a provider or host CLI, or connected outside loopback; no passwd home lookup in our code |
 
@@ -527,7 +527,7 @@ thread, and runs turns through `/mcp`.
 | After 20 turns in 3 threads  | 13.1 | 13.1 | 4.3      | 4.3           |
 | After 2 idle minutes         | 12.3 | 12.3 | 4.1      | 4.2           |
 
-Five container upstream servers (`/opt/orbit-agent/current/agent/bin/t3 serve`), read at the same
+Five container upstream servers (`/opt/orbit-agent/current/agent/bin/upstream-server serve`), read at the same
 moments: `Pss_Anon` 354, 283, 285, 299 and 285 MiB (mean 301), unchanged through the run. The
 server's anonymous memory after 20 turns is about 70 times smaller. The rest of its `Rss` is the
 binary's file pages, which every container on the host shares through the page cache.

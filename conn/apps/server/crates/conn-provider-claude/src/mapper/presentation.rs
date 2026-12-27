@@ -1,7 +1,7 @@
 //! How a tool row looks, as `buildToolCallArtifacts` in `ClaudeAdapterV2.ts` builds it: the
 //! title (`formatReadToolLabel`, `formatSearchToolLabel`, `dynamicToolTitle` from
-//! `@t3tools/shared/toolActivity`, then the MCP presentation), the MCP tool's source and icon
-//! (`mcpToolPresentation` from `@t3tools/provider-core`), and a web search's patterns and
+//! upstream's shared `toolActivity`, then the MCP presentation), the MCP tool's source and icon
+//! (`mcpToolPresentation`), and a web search's patterns and
 //! results.
 
 use serde_json::{Map, Value, json};

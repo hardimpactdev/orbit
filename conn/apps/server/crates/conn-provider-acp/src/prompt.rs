@@ -1,4 +1,4 @@
-//! The text upstream sends with an ACP prompt: `t3AcpPromptWithInstructions` around the user's
+//! The text upstream sends with an ACP prompt: its instruction blocks around the user's
 //! message and the runtime notes of `buildRuntimeInstructions`, from the generated texts in
 //! [`crate::instructions`].
 
@@ -7,7 +7,7 @@ use crate::instructions::{
     RUNTIME_AFTER_MODEL_UNLINKED, RUNTIME_BEFORE_HARNESS,
 };
 
-/// `T3AcpInstructionState`.
+/// What the instruction blocks of a prompt depend on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InstructionState {
     pub plan_mode: bool,
@@ -15,7 +15,7 @@ pub(crate) struct InstructionState {
     pub has_device_tools: bool,
 }
 
-/// `t3AcpPromptWithInstructions`.
+/// The prompt with its instruction blocks, unless the agent already has them.
 pub(crate) fn wrap(
     prompt: &str,
     state: InstructionState,
@@ -269,11 +269,12 @@ mod tests {
                     state(&case["state"]),
                     previous
                 ),
-                // The recording has the fallback's variables under upstream's names.
-                case["text"]
-                    .as_str()
-                    .unwrap()
-                    .replace("T3_ACP_MCP_", "CONN_ACP_MCP_"),
+                // The fallback's variables, under the current prefix.
+                crate::replay_tests::with_prefix(
+                    case["text"].as_str().unwrap(),
+                    "CONN",
+                    "_ACP_MCP_"
+                ),
                 "prompt {case}"
             );
         }

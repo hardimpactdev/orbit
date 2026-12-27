@@ -41,7 +41,9 @@ It also defines the optional `udp_v1` hello extension, one-time bind, video data
 
 ## Conn Server sidecar (`/api/orbit/*`)
 
-Conn Server's loopback sidecar routes (`/api/orbit/events`, `/api/orbit/work`, `/api/orbit/threads/{thread_id}/{usage,line-diff,export,children}`, and `POST /api/orbit/annotations/deliver`, defined in `conn/apps/server/crates/conn-server/src/routes/orbit.rs` and documented in `conn/apps/server/docs/orbit-sidecar.md`) are consumed across the product boundary without a shared Cargo dependency: `crates/agent/src/conn_relay/` reads them, `crates/proto/src/conn.rs` decodes them, and `crates/ext-tasks/src/teardown.rs` enforces unsaved-work safety from `/api/orbit/work`. Changes to `/api/orbit/*` answers or how task threads launch must check all three Orbit consumers.
+Conn Server's loopback sidecar routes (`/api/orbit/events`, `/api/orbit/work`, `/api/orbit/threads/{thread_id}/{usage,line-diff,runs/{run_id},export,children}`, and `POST /api/orbit/annotations/deliver`, defined in `conn/apps/server/crates/conn-server/src/routes/orbit.rs` and documented in `conn/apps/server/docs/orbit-sidecar.md`) are consumed across the product boundary without a shared Cargo dependency, except for the reason a run failed: `crates/agent/src/conn_relay/` reads them, `crates/proto/src/conn.rs` decodes them, and `crates/ext-tasks/src/teardown.rs` enforces unsaved-work safety from `/api/orbit/work`. Changes to `/api/orbit/*` answers or how task threads launch must check all three Orbit consumers.
+
+[turn_failure](hub-shared-operations/src/turn_failure.rs) defines that reason once. Conn Server's provider mappers decide it from the provider's structured error (`conn-provider-support/src/turn_failure.rs`) and sends it as `errorReason` in the `turn_failed` event and the run's state. Orbit reads it as `orbit_proto::conn::TurnFailureReason` and keeps it. Only `transient()` decides what Orbit may retry. A missing or unknown word reads as `unknown`, so peers of different releases never cause a retry.
 
 ## Hub operations defined in Rust
 

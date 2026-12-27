@@ -30,7 +30,7 @@ use orbit_extension::{
     Host, HostResult, Refusal,
     task_insights::{ProjectTaskInsights, TaskCycleTime, TaskInsights, TaskThroughput},
 };
-use orbit_proto::conn::Usage;
+use orbit_proto::conn::{TurnFailureReason, Usage};
 use serde::{Deserialize, Serialize};
 
 use crate::problem::STALE_REFUSAL;
@@ -159,6 +159,8 @@ struct Report {
     open: OpenSummary,
     /// The `needs_attention` flags raised in the window, by reason.
     attention_causes: AttentionCauses,
+    /// Why agent runs failed, beside the unchanged `turn_failed` count of `attention_causes`.
+    turn_failures: TurnFailures,
 }
 
 /// The top-level tasks that have not ended and are out of the backlog, as they are now.
@@ -192,6 +194,42 @@ struct AttentionCauses {
     active: BTreeMap<String, u64>,
     cleared: BTreeMap<String, u64>,
     total: BTreeMap<String, u64>,
+}
+
+/// The most failed runs [`TurnFailures::runs`] names.
+const FAILED_RUNS: i64 = 100;
+
+/// Why agent runs of top-level tasks failed in the window, by typed reason.
+///
+/// `active`, `cleared` and `total` split the `turn_failed` flags of [`AttentionCauses`], one reason per flag, so each map
+/// adds up to that count. A flag Conn gave no reason for, or from before reasons were kept, is `unknown`. `retried` and
+/// `recovered` count failed runs instead: those Orbit continued without a flag, and those of a streak that ended in a
+/// successful turn. Neither is an attention cause.
+#[derive(Debug, Default, PartialEq, Serialize)]
+struct TurnFailures {
+    active: BTreeMap<String, u64>,
+    cleared: BTreeMap<String, u64>,
+    total: BTreeMap<String, u64>,
+    retried: BTreeMap<String, u64>,
+    recovered: BTreeMap<String, u64>,
+    /// The newest failed runs of the window, at most [`FAILED_RUNS`], newest first.
+    runs: Vec<FailedRun>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct FailedRun {
+    task_id: i64,
+    project_id: i64,
+    run_id: String,
+    reason: String,
+    error_class: Option<String>,
+    error_code: Option<String>,
+    /// The automatic retries its streak had spent when it failed.
+    retries: u64,
+    /// What was done about it: `observed`, `waiting`, `retried`, `stopped` or `settled` (`task_turn_failures`).
+    outcome: String,
+    failed_at: String,
+    recovered_at: Option<String>,
 }
 
 /// The numbers of the rows of one window. Shares run from 0 to 1, durations are nearest-rank medians in milliseconds.
@@ -397,7 +435,8 @@ async fn report(
         current: summary(&current),
         projects: summarize(db, project_id, window.clone()).await?,
         open: open(db, project_id, now).await?,
-        attention_causes: attention_causes(db, project_id, window).await?,
+        attention_causes: attention_causes(db, project_id, window.clone()).await?,
+        turn_failures: turn_failures(db, project_id, window).await?,
     })
 }
 
@@ -1093,6 +1132,107 @@ async fn attention_causes(
         *causes.total.entry(reason).or_default() += count;
     }
     Ok(causes)
+}
+
+async fn turn_failures(
+    db: &Connection,
+    project_id: Option<i64>,
+    window: Range<DateTime<Utc>>,
+) -> laravel::Result<TurnFailures> {
+    let (from, to) = (
+        window.start.timestamp_millis(),
+        window.end.timestamp_millis(),
+    );
+    let mut failures = TurnFailures::default();
+    // One row per flag, as `attention_causes` counts them: the newest failed run it was raised for names its reason.
+    let flags = db
+        .query(
+            "SELECT coalesce((SELECT f.reason FROM task_turn_failures f WHERE f.attention_event_id = e.id
+                              ORDER BY f.id DESC LIMIT 1), 'unknown'),
+                    e.cleared_at IS NULL, count(*)
+             FROM task_attention_events e JOIN tasks t ON t.id = e.task_id
+             WHERE t.parent_id IS NULL AND e.reason = 'turn_failed' AND (?1 IS NULL OR t.project_id = ?1)
+               AND unixepoch(e.flagged_at, 'subsec') >= ?2 / 1000.0
+               AND unixepoch(e.flagged_at, 'subsec') < ?3 / 1000.0
+             GROUP BY 1, 2",
+        )
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .select()
+        .await?;
+    for row in flags {
+        let reason = typed(&row.try_get::<String>(0)?);
+        let count: u64 = row.try_get(2)?;
+        let side = if row.try_get::<bool>(1)? {
+            &mut failures.active
+        } else {
+            &mut failures.cleared
+        };
+        *side.entry(reason.clone()).or_default() += count;
+        *failures.total.entry(reason).or_default() += count;
+    }
+    let runs = db
+        .query(
+            "SELECT f.reason, sum(f.outcome = 'retried'), sum(f.recovered_at IS NOT NULL)
+             FROM task_turn_failures f JOIN tasks t ON t.id = f.task_id
+             WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
+               AND unixepoch(f.failed_at, 'subsec') >= ?2 / 1000.0
+               AND unixepoch(f.failed_at, 'subsec') < ?3 / 1000.0
+             GROUP BY 1",
+        )
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .select()
+        .await?;
+    for row in runs {
+        let reason = typed(&row.try_get::<String>(0)?);
+        for (side, count) in [
+            (&mut failures.retried, row.try_get::<u64>(1)?),
+            (&mut failures.recovered, row.try_get::<u64>(2)?),
+        ] {
+            if count > 0 {
+                *side.entry(reason.clone()).or_default() += count;
+            }
+        }
+    }
+    let newest = db
+        .query(
+            "SELECT f.task_id, t.project_id, f.run_id, f.reason, f.error_class, f.error_code, f.retries, f.outcome,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', f.failed_at), strftime('%Y-%m-%dT%H:%M:%SZ', f.recovered_at)
+             FROM task_turn_failures f JOIN tasks t ON t.id = f.task_id
+             WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
+               AND unixepoch(f.failed_at, 'subsec') >= ?2 / 1000.0
+               AND unixepoch(f.failed_at, 'subsec') < ?3 / 1000.0
+             ORDER BY unixepoch(f.failed_at, 'subsec') DESC, f.id DESC LIMIT ?4",
+        )
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .bind(FAILED_RUNS)
+        .select()
+        .await?;
+    for row in newest {
+        failures.runs.push(FailedRun {
+            task_id: row.try_get(0)?,
+            project_id: row.try_get(1)?,
+            run_id: row.try_get(2)?,
+            reason: typed(&row.try_get::<String>(3)?),
+            error_class: row.try_get(4)?,
+            error_code: row.try_get(5)?,
+            retries: row.try_get(6)?,
+            outcome: row.try_get(7)?,
+            failed_at: row.try_get(8)?,
+            recovered_at: row.try_get(9)?,
+        });
+    }
+    Ok(failures)
+}
+
+/// A stored reason as this version knows it: one a later version stored is `unknown`.
+fn typed(reason: &str) -> String {
+    TurnFailureReason::parse(reason).as_str().to_owned()
 }
 
 #[derive(Default)]

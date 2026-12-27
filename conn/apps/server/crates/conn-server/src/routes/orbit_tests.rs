@@ -480,7 +480,7 @@ fn work_checkouts_name_rowless_bound_folders() {
              "folderPath": "/srv/workspace"},
             {"id": "t2", "projectId": null, "worktreePath": null,
              "folderPath": "/srv/workspace"},
-            {"id": "t3", "projectId": null, "worktreePath": null, "folderPath": "/srv/other"},
+            {"id": "third", "projectId": null, "worktreePath": null, "folderPath": "/srv/other"},
             // The same thread twice (a live and an archived read) is listed once.
             {"id": "t1", "projectId": null, "worktreePath": null,
              "folderPath": "/srv/workspace"},
@@ -489,7 +489,7 @@ fn work_checkouts_name_rowless_bound_folders() {
     assert_eq!(
         listed(&shell),
         [
-            ("/srv/other".into(), Value::Null, ids(&["t3"])),
+            ("/srv/other".into(), Value::Null, ids(&["third"])),
             ("/srv/workspace".into(), Value::Null, ids(&["t1", "t2"])),
         ]
     );
@@ -584,14 +584,14 @@ fn work_checkouts_merge_a_legacy_root_spelling_with_its_bound_folder() {
             {"id": "t1", "projectId": null, "worktreePath": null,
              "folderPath": "/srv/workspace"},
             {"id": "t2", "projectId": "p1", "worktreePath": "//srv/wt/./"},
-            {"id": "t3", "projectId": "p1", "worktreePath": "/srv/wt"},
+            {"id": "third", "projectId": "p1", "worktreePath": "/srv/wt"},
         ],
     });
     assert_eq!(
         listed(&shell),
         [
             ("/srv/workspace".into(), json!("p1"), ids(&["t1"])),
-            ("/srv/wt".into(), json!("p1"), ids(&["t2", "t3"])),
+            ("/srv/wt".into(), json!("p1"), ids(&["t2", "third"])),
             ("legacy/root".into(), json!("p2"), vec![]),
         ]
     );
@@ -644,7 +644,7 @@ async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
             "workspaceStrategy": {"type": "existing_folder", "folderPath": folder.to_string_lossy()},
         })
     };
-    for (id, folder) in [("t1", &workspace), ("t2", &workspace), ("t3", &other)] {
+    for (id, folder) in [("t1", &workspace), ("t2", &workspace), ("third", &other)] {
         if let Err(error) = server.engine.launch_thread(launch(id, folder)).await {
             panic!("the rowless launch of {id} was refused: {error:?}");
         }
@@ -672,11 +672,11 @@ async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
     assert_eq!(listed["threadIds"], json!(["t1", "t2"]));
     assert_eq!(listed["work"]["state"], "clean");
     let listed = row(&body, &other).unwrap_or_else(|| panic!("other listed: {body}"));
-    assert_eq!(listed["threadIds"], json!(["t3"]));
+    assert_eq!(listed["threadIds"], json!(["third"]));
 
     // Work in an archived thread's folder still shows.
     for command in [
-        json!({"type": "thread.archive", "commandId": "t3:archive", "threadId": "t3"}),
+        json!({"type": "thread.archive", "commandId": "third:archive", "threadId": "third"}),
         json!({"type": "thread.delete", "commandId": "t2:delete", "threadId": "t2"}),
     ] {
         server
@@ -690,7 +690,7 @@ async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
     let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
     assert_eq!(body["state"], "dirty", "{body}");
     let listed = row(&body, &other).unwrap_or_else(|| panic!("archived listed: {body}"));
-    assert_eq!(listed["threadIds"], json!(["t3"]));
+    assert_eq!(listed["threadIds"], json!(["third"]));
     assert_eq!(listed["work"]["uncommitted"]["paths"], json!(["new.txt"]));
     let listed = row(&body, &workspace).unwrap_or_else(|| panic!("workspace listed: {body}"));
     assert_eq!(listed["threadIds"], json!(["t1"]), "the deleted t2 is gone");
@@ -822,6 +822,59 @@ async fn events_give_the_current_state_then_live_turns() {
     assert_eq!(asking["initial"], false);
     assert!(asking["requestId"].is_string());
     assert!(!seen.contains("Secret title"), "no titles on the wire");
+}
+
+/// `turn_failure_roundtrip`: the failure event and the state of that exact run carry the same typed reason, also
+/// once a later run is the thread's latest, and neither carries the provider's message.
+#[tokio::test(flavor = "current_thread")]
+async fn turn_failure_roundtrip_covers_the_event_and_the_exact_run() {
+    let server = serve_folder().await;
+    server.create("t1").await;
+    server.send("t1", 1, "fail-overloaded").await;
+    server.wait_shell("t1", "status", "failed").await;
+
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let request = format!(
+        "GET /api/orbit/events HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n",
+        server.token
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut seen = String::new();
+    let events = read_events(&mut stream, &mut seen, |e| has(e, "turn_failed", "t1")).await;
+    let failed = events.iter().find(|e| e["type"] == "turn_failed").unwrap();
+    assert_eq!(failed["errorReason"], "server_error");
+    assert_eq!(failed["errorCode"], "api_error_529");
+    let run = failed["runId"].as_str().unwrap().to_owned();
+
+    let path = format!("/api/orbit/threads/t1/runs/{run}");
+    let (status, state) = server.get(&path, Some(&server.token)).await;
+    assert_eq!(status, 200);
+    assert_eq!(state["runId"], run.as_str());
+    assert_eq!(state["status"], "failed");
+    assert_eq!(state["errorClass"], failed["errorClass"]);
+    assert_eq!(state["errorCode"], failed["errorCode"]);
+    assert_eq!(state["errorReason"], failed["errorReason"]);
+    assert!(!seen.contains("synthetic-secret") && !state.to_string().contains("synthetic-secret"));
+
+    // The next run says nothing about the failed one, and the failed one keeps its own state.
+    server.send("t1", 2, "hello").await;
+    server.wait_shell("t1", "status", "completed").await;
+    assert_eq!(server.get(&path, Some(&server.token)).await.1, state);
+    let shell = server.engine.shell_snapshot().await.unwrap();
+    let latest = shell["threads"][0]["latestRunId"].as_str().unwrap();
+    assert_ne!(latest, run);
+    let next = format!("/api/orbit/threads/t1/runs/{latest}");
+    let (_, next) = server.get(&next, Some(&server.token)).await;
+    assert_eq!(next["status"], "completed");
+    assert!(next.get("errorReason").is_none());
+
+    let missing = "/api/orbit/threads/t1/runs/run:none";
+    let (status, body) = server.get(missing, Some(&server.token)).await;
+    assert_eq!(
+        (status, body["reason"].as_str()),
+        (404, Some("run_not_found"))
+    );
+    assert_eq!(server.get(&path, Some(&server.narrow)).await.0, 403);
 }
 
 #[path = "open_requests.rs"]

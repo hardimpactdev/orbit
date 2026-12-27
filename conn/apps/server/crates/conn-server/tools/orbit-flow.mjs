@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Orbit's container flow (DROP-IN.md §1) and its task-turn path (`task-copy-turn.yml`,
-// `t3_copy_rpc.mjs`) against a Conn Server binary. The turn is one Haiku
+// `orbit-copy-rpc.mjs`) against a Conn Server binary. The turn is one Haiku
 // turn with `conn-server`, and the scripted fake provider with `examples/replay_server`.
 // Usage: node orbit-flow.mjs <conn-server> [port]. The port defaults to a free one. The home is
 // a temporary CONN_HOME, never ~/.conn. Needs no monorepo. The server binds 0.0.0.0 as Orbit
@@ -224,7 +224,7 @@ try {
   if (!/orbit ok/i.test(text)) fail(`the answer is not in the read: ${text.slice(0, 600)}`);
   ok(`conn_thread_read activity: ${read.items?.length} items, the answer is there`);
 
-  // `swamp/ansible/task-copy-turn.yml`, in its order, then `t3_copy_rpc.mjs`.
+  // `swamp/ansible/task-copy-turn.yml`, in its order, then `orbit-copy-rpc.mjs`.
   step("task turn: no Hub catalog arrived, so the server keeps none on disk");
   const model = { instanceId: "claudeAgent", model: "claude-haiku-5-5" };
   if (NodeFS.existsSync(NodePath.join(home, "userdata", "model-manifest.json"))) {
@@ -282,7 +282,7 @@ try {
   if (send.status !== "completed" || send.runId === start.runId) fail(`thread send: ${sent.stdout}`);
   ok(`exit 0, ${send.status}, reply ${JSON.stringify(send.reply)}`);
 
-  step("task turn that asks: --wait exits 2, then t3_copy_rpc.mjs read and interrupt");
+  step("task turn that asks: --wait exits 2, then orbit-copy-rpc.mjs read and interrupt");
   const asked = run(
     ["thread", "start", "--provider", model.instanceId, "--model", model.model, "--title",
       "Orbit task 2 thread 1", "--wait", "--json", workspace, "-"],

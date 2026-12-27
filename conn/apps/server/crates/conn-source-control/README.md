@@ -13,13 +13,13 @@ The specification is `packages/source-control-core`, `packages/source-control-gi
 | Area | State |
 | --- | --- |
 | `server.discoverSourceControl` | Served: `git`, `jj` (from `conn-vcs`) and GitHub (see "Discovery") |
-| `sourceControl.*` (9) | All 9 served: `signInStart`, `signInWait`, `signInCancel`, `appAccess` (as a T3 server without `UPSTREAM_GITHUB_APP_CLIENT_ID`), `starred`, `star` (GitHub REST, any other host `false`); `lookupRepository`, `cloneRepository`, `publishRepository` for GitHub (see "Repositories") |
+| `sourceControl.*` (9) | All 9 served: `signInStart`, `signInWait`, `signInCancel`, `appAccess` (as an upstream server without `UPSTREAM_GITHUB_APP_CLIENT_ID`), `starred`, `star` (GitHub REST, any other host `false`); `lookupRepository`, `cloneRepository`, `publishRepository` for GitHub (see "Repositories") |
 | The host definition registry | Built (part 4): remotes, change request URLs, canonical keys, the project predicates, thread link keys (see "Registry") |
 | Provider detection | Built (part 4), not yet called by a method (see "Provider detection") |
 | GitHub's GraphQL operations | Generated from the monorepo; panel reads, viewed-file mutations and PR resolution send them. |
 | `git.*` (3) | GitHub PR resolution and checkout; commit-only stacked actions in `conn-server` |
 | `pr` in VCS status | Not served (always `null`) |
-| `pullRequests.*` (35) | GitHub panel reads and writes, including stacks and stored guides. `runAction` registers a typed refusal. `generateReviewGuide` writes a guide in a temporary checkout (`conn-server/src/methods/pull_requests/guide_writer.rs`). |
+| `pullRequests.*` (35) | GitHub panel reads and writes, including stacks and stored guides. `runAction` registers a typed refusal. `generateReviewGuide` writes a guide in a temporary checkout (`conn-pull-requests/src/guide_writer.rs`). |
 | Engine commands for linked pull requests (7) | `thread.pull-request.link` and `unlink` as upstream's decider (part 4); the other 5 refused |
 | `/mcp` pull request tools (9) | All 9 served; `pull_request_create` too (`pull_requests/create.rs`, upstream's `GitManager.createPullRequest`): the 5 link tools, `watch`/`unwatch_pull_request`, `read_pull_request_guide`, `write_pull_request_guides` |
 
@@ -142,8 +142,8 @@ Deviations:
 - The error's `cause` is not sent; clients read `detail`.
 - **A clone needs `filesystem:write` too** (a deliberate difference, `STRICTER` in
   `crates/conn-server/src/scopes.rs`). A clone creates its folder and the missing parents at
-  any path the caller names, which is a filesystem write. Upstream asks only `source-control:write`
-  (see `docs/status.md`, "Faults found in the upstream server"). A client paired with
+  any path the caller names, which is a filesystem write. Upstream asks only `source-control:write`.
+  A client paired with
   `source-control:write` but without `filesystem:write` can no longer clone; the owner's
   clients hold both.
 
@@ -200,13 +200,12 @@ and a watch wake is delivered either way. Proof: unit tests.
 `resolveTarget`, `resolveThreadPullRequestChains`, upstream's paging). Proof: `conn-mcp` tests; until
 the TypeScript checks were removed, 26 `parity.mjs` steps showed no differences. It also serves the watch and guide
 tools; the engine decides `thread.pull-request.watch` and `thread.pull-request-watch.sync`,
-and `conn-server/src/methods/pull_requests/watches.rs` is the watch loop (`docs/status.md`,
-"PR watching and review guides").
+and `conn-pull-requests/src/watches.rs` is the watch loop.
 
 ## Pull request link sync
 
 `src/pull_requests/link_sync.rs` decides what upstream's `PullRequestSyncReactor` and
-`ThreadPullRequestService` decide; `conn-server/src/methods/pull_requests/links.rs` reads GitHub
+`ThreadPullRequestService` decide; `conn-pull-requests/src/links.rs` reads GitHub
 and dispatches, in its own task beside the watch loop. The link sweep reads each due link's
 summary (and its stack when it may have changed) every minute on upstream's cadence: active links each
 minute, quiet open ones every 5 minutes, closed ones every 15, merged and day-old closed ones
@@ -393,4 +392,4 @@ marker `\n\n[truncated]`, 5 s.
 
 | Host | Discovery | Credentials | Repository and PR operations |
 | --- | --- | --- | --- |
-| GitHub | `gh --version`, `gh auth status --json hosts`; then `GET /user` when a token is saved, signed in, or in `GH_TOKEN`/`GITHUB_TOKEN` | Settings `sourceControlHosts.github.tokens[host]`; App sign-in `signIns["github.com"]` (needs `UPSTREAM_GITHUB_APP_CLIENT_ID`); `GH_TOKEN`, `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` for `GH_HOST`); `gh auth token --hostname <h> [--user <a>]` (env `GH_DEBUG=`, `GH_PROMPT_DISABLED=1`, 10 s), cached 5 min | REST `https://api.github.com` (`api.<h>` for `*.ghe.com`, `https://<h>/api/v3` for GHES) and GraphQL `/graphql`; headers `accept: application/vnd.github+json`, `x-github-api-version: 2022-11-28`, `user-agent: t3code`, `authorization: Bearer <token>`; 30 s, 8 MiB, 8 at once; quota reserve 10 %; `gh config get http_unix_socket` routes requests over a socket |
+| GitHub | `gh --version`, `gh auth status --json hosts`; then `GET /user` when a token is saved, signed in, or in `GH_TOKEN`/`GITHUB_TOKEN` | Settings `sourceControlHosts.github.tokens[host]`; App sign-in `signIns["github.com"]` (needs `UPSTREAM_GITHUB_APP_CLIENT_ID`); `GH_TOKEN`, `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` for `GH_HOST`); `gh auth token --hostname <h> [--user <a>]` (env `GH_DEBUG=`, `GH_PROMPT_DISABLED=1`, 10 s), cached 5 min | REST `https://api.github.com` (`api.<h>` for `*.ghe.com`, `https://<h>/api/v3` for GHES) and GraphQL `/graphql`; headers `accept: application/vnd.github+json`, `x-github-api-version: 2022-11-28`, `user-agent: conn`, `authorization: Bearer <token>`; 30 s, 8 MiB, 8 at once; quota reserve 10 %; `gh config get http_unix_socket` routes requests over a socket |

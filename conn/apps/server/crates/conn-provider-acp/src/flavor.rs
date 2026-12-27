@@ -344,7 +344,7 @@ fn grok_launch(
 ) -> Launch {
     let mut env: Vec<(String, String)> = environment.to_vec();
     env.retain(|(k, _)| k != "GROK_OAUTH2_REFERRER");
-    env.push(("GROK_OAUTH2_REFERRER".into(), "t3code".into()));
+    env.push(("GROK_OAUTH2_REFERRER".into(), "conn".into()));
     Launch {
         program: if binary.is_empty() {
             "grok".into()

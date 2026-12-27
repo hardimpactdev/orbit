@@ -27,7 +27,7 @@ The server then finds `helpers/sdk-host/index.mjs` and runs it with `node` from 
 ## Single executable (containers)
 
 The Orbit bundle has no `node`, so the helper ships as a Node single executable, the way the
-Upstream server ships as `t3`:
+upstream server ships:
 
 ```sh
 ./build-sea.sh      # with Node 26.12.1, the version the upstream server pins

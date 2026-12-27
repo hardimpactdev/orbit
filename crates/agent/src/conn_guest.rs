@@ -2844,7 +2844,7 @@ mod tests {
                 r#"{"threads":[
                     {"id":"t1","status":"idle","activeRunId":null,"activityRunStatus":null,"pendingRuntimeRequest":null,"openRequests":[],"pendingBackgroundTasks":[],"blockedOnThreadWait":false},
                     {"id":"t2","status":"completed","activeRunId":null,"pendingBackgroundTasks":null,"blockedOnThreadWait":null},
-                    {"id":"t3","status":"interrupted"},
+                    {"id":"third","status":"interrupted"},
                     {"id":"t4","status":"failed"},
                     {"id":"t5","status":"cancelled"},
                     {"id":"t6","status":"rolled_back"}
@@ -2861,7 +2861,7 @@ mod tests {
                 r#"{"threads":[
                     {"id":"t1","status":"running","activeRunId":"run-1"},
                     {"id":"t2","status":"idle","activeRunId":"run-2"},
-                    {"id":"t3","status":"idle","pendingRuntimeRequest":{"id":"req-1"}},
+                    {"id":"third","status":"idle","pendingRuntimeRequest":{"id":"req-1"}},
                     {"id":"t4","status":"completed","openRequests":[{"id":"req-2"}]},
                     {"id":"t5","status":"waiting"},
                     {"id":"t6","status":"completed","activeRunId":null,"pendingBackgroundTasks":[{"id":"bg-1","status":"running"}]},

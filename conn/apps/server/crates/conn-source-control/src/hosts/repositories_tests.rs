@@ -52,13 +52,13 @@ fn header<'a>(request: &'a Recorded, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-const GITHUB_REPOSITORY: &str = r#"{"full_name":"octocat/t3code","html_url":"https://github.com/octocat/t3code","ssh_url":"git@github.com:octocat/t3code.git"}"#;
+const GITHUB_REPOSITORY: &str = r#"{"full_name":"octocat/example","html_url":"https://github.com/octocat/example","ssh_url":"git@github.com:octocat/example.git"}"#;
 
 #[tokio::test(flavor = "current_thread")]
 async fn github_reads_and_creates_repositories_over_rest() {
     let server = fake::serve(|r| match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/user") => (200, r#"{"login":"octocat"}"#.into()),
-        ("GET", "/repos/octocat/t3code") | ("POST", _) => (200, GITHUB_REPOSITORY.into()),
+        ("GET", "/repos/octocat/example") | ("POST", _) => (200, GITHUB_REPOSITORY.into()),
         _ => (404, r#"{"message":"Not Found"}"#.into()),
     })
     .await;
@@ -74,20 +74,20 @@ async fn github_reads_and_creates_repositories_over_rest() {
     let hosts = hosts(&stubs, &settings, &env, &endpoints, &child);
 
     let urls = hosts
-        .clone_urls("github", &stubs.dir, "octocat/t3code")
+        .clone_urls("github", &stubs.dir, "octocat/example")
         .await
         .expect("looked up");
     assert_eq!(
         urls,
         CloneUrls {
-            name_with_owner: "octocat/t3code".into(),
-            url: "https://github.com/octocat/t3code".into(),
-            ssh_url: "git@github.com:octocat/t3code.git".into(),
+            name_with_owner: "octocat/example".into(),
+            url: "https://github.com/octocat/example".into(),
+            ssh_url: "git@github.com:octocat/example.git".into(),
         }
     );
     // A bare name belongs to the signed-in account.
     hosts
-        .clone_urls("github", &stubs.dir, "t3code.git")
+        .clone_urls("github", &stubs.dir, "example.git")
         .await
         .expect("bare name");
     let missing = hosts.clone_urls("github", &stubs.dir, "a/b/c").await;
@@ -114,9 +114,9 @@ async fn github_reads_and_creates_repositories_over_rest() {
     assert_eq!(
         seen,
         [
-            row("GET", "/repos/octocat/t3code", ""),
+            row("GET", "/repos/octocat/example", ""),
             row("GET", "/user", ""),
-            row("GET", "/repos/octocat/t3code", ""),
+            row("GET", "/repos/octocat/example", ""),
             row("GET", "/user", ""),
             row("POST", "/user/repos", r#"{"name":"new","private":true}"#),
             row("GET", "/user", ""),

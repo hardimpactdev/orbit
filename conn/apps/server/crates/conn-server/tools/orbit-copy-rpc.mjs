@@ -1,9 +1,9 @@
-// What Orbit's `swamp/ansible/t3_copy_rpc.mjs` does in a task copy, call by call, for the
+// What Orbit's copy RPC script did in a task copy, call by call, for the
 // check `orbit-flow.mjs`: read a waiting run's question, or stop
 // that run, through the server's own WebSocket RPC.
 //
 // 1. `$HOME/.conn/userdata/server-runtime.json` names the origin.
-// 2. `t3 auth session issue --scope orchestration:read [--scope orchestration:operate]
+// 2. `conn-server auth session issue --scope orchestration:read [--scope orchestration:operate]
 //    --ttl 1m --label "orbit copy turn" --json` issues the session; `sessionId` and `token`
 //    come from its JSON.
 // 3. `POST /api/auth/websocket-ticket` with the bearer token, then
@@ -11,7 +11,7 @@
 // 4. `orchestration.getThreadProjection` (`runs`, `runtimeRequests`, `turnItems`), and for an
 //    interrupt `orchestration.dispatchCommand {type: "run.interrupt"}`, then reads until the
 //    run is over.
-// 5. `t3 auth session revoke <sessionId>`.
+// 5. `conn-server auth session revoke <sessionId>`.
 //
 // The shape of the answer is the script's: `{runs, requests, stoppable}` for a read and
 // `{interrupted, error, runs, pending}` for an interrupt.
@@ -43,7 +43,7 @@ const stoppable = (seen) =>
 
 /**
  * Runs the script's `read` or `interrupt` against `side` (`env.HOME`, and `cli(args)` that runs
- * that side's `t3` with `{stdout, stderr, code}`). Returns `{out, code, stderr, revoked}`.
+ * that side's `conn-server` with `{stdout, stderr, code}`). Returns `{out, code, stderr, revoked}`.
  */
 export async function copyRpc(side, command, threadId, runId, stored) {
   const deadline = Date.now() + 42_000;
@@ -68,7 +68,7 @@ export async function copyRpc(side, command, threadId, runId, stored) {
       headers: { authorization: `Bearer ${issued.token}` },
       signal: AbortSignal.timeout(left()),
     });
-    if (!ticket.ok) throw new Error(`T3 refused a WebSocket ticket (HTTP ${ticket.status}).`);
+    if (!ticket.ok) throw new Error(`Conn Server refused a WebSocket ticket (HTTP ${ticket.status}).`);
     socket = new WebSocket(
       `${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent((await ticket.json()).ticket)}`,
     );
@@ -90,13 +90,13 @@ export async function copyRpc(side, command, threadId, runId, stored) {
     const call = (tag, payload) =>
       new Promise((resolve, reject) => {
         const id = String(++next);
-        const timer = setTimeout(() => reject(new Error(`T3 did not answer ${tag} in time.`)), left());
+        const timer = setTimeout(() => reject(new Error(`Conn Server did not answer ${tag} in time.`)), left());
         pending.set(id, (exit) => {
           clearTimeout(timer);
           pending.delete(id);
           exit._tag === "Success"
             ? resolve(exit.value)
-            : reject(new Error(`T3 answered ${tag} with ${JSON.stringify(exit).slice(0, 2000)}`));
+            : reject(new Error(`Conn Server answered ${tag} with ${JSON.stringify(exit).slice(0, 2000)}`));
         });
         socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
       });

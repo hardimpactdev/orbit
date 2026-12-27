@@ -23,6 +23,7 @@ sequenceDiagram
     %%> - a live run or unsettled background work stalls after 30 minutes without progress. Conn events, new runs or items, thread updates, usage and Git diff changes reset the timer. When Conn reports `lastWorkProgressAt`, the watchdog also counts new command output, growing output files, changes to durable work and progress in child threads that hold the turn open, even when usage and diff reads fail
     %%> - an accepted turn with no observable progress stalls after 25 minutes. An ended, idle turn missing its final settle stalls 15 minutes after the later of its end and its last progress
     %%> - the first stall keeps the task awake and records one automatic `stalled_turn` retry in `task_retries`. The retry uses `task:start` to resend the prompt and wakes a sleeping Instance first. A second stall flags turn_failed and allows parking if the automated task is idle
+    %%> - the probe names the turn's own run. When Conn says exactly that run failed or completed and the thread's work is settled, the watchdog decides it as the lost event would have (see `task/lifecycle`), never from another run of the thread. A run Conn failed, interrupted or cancelled gets no `stalled_turn` retry
     %%> - an ended turn whose `WorkSettled` the Hub missed is decided as that settle would have been, when Conn reports no live run and either its work settled or a valid receipt under the step's handoff IDs already exists while a leftover background wait keeps the settle open; without such a receipt unsettled work keeps waiting
     %%> - when the node comes online or its agent restarts, Orbit reconciles active turns and checks each open task on that node for parking again
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
@@ -31,14 +32,14 @@ sequenceDiagram
     else automated task with attention
       G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>turn_failed or missing_receipt
     end
-    Note over G: Require an active unmerged task and idle Instance<br/>no question, approval request, wake or pending stall retry
+    Note over G: Require an active unmerged task and idle Instance<br/>no question, approval request, wake or pending turn retry
     %%> Checks:
     %%> - No other attention reason qualifies. The task must be top-level.
     %%> - its restricted task instance is active, awake and free, with no pending or running wake
     %%> - An accepted turn must be terminal. A pending turn qualifies only when held for review_limit. An unacknowledged dispatch stays awake.
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight
     %%> - for an unflagged waiting task: no round waits to start (no pending feedback, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
-    %%> - `wake_failed`, `cleanup_failed`, `pull_request_merged`, `agent_question`, `approval`, interactive tasks, and tasks with an unspent automatic `stalled_turn` retry never park
+    %%> - `wake_failed`, `cleanup_failed`, `pull_request_merged`, `agent_question`, `approval`, interactive tasks, and tasks with an unspent automatic `stalled_turn` or a scheduled `turn_failure` retry never park
     %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look, usage reading and history capture run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
     alt work is pending or something runs
       G->>D: Leave the task instance awake<br/>nothing recorded

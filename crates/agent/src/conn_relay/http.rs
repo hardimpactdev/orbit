@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
 use orbit_proto::ActionError;
-use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, ThreadActivity, Usage, Work};
+use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, RunState, ThreadActivity, Usage, Work};
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
     TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
@@ -332,12 +332,13 @@ impl Session {
         &self,
         http: &Client,
         thread: &str,
+        run: Option<&str>,
         timeout: Duration,
     ) -> TaskMetricsReply {
         let (usage, line_diff, activity) = tokio::join!(
             self.metric::<Usage>(http, thread, "usage", timeout),
             self.metric::<LineDiff>(http, thread, "line-diff", timeout),
-            tokio::time::timeout(timeout, self.activity(http, thread)),
+            tokio::time::timeout(timeout, self.activity(http, thread, run, timeout)),
         );
         TaskMetricsReply {
             usage,
@@ -374,11 +375,37 @@ impl Session {
     /// The thread's live activity, from the read-only tools every Conn Server serves:
     /// `conn_thread_read` for its runs and items, and `conn_thread_wait` with
     /// `untilDelegatedWorkSettled` and a 1 ms limit for whether its delegated work is settled.
-    /// `None` when Conn did not answer the read.
-    async fn activity(&self, http: &Client, thread: &str) -> Option<ThreadActivity> {
+    /// `None` when Conn did not answer the read. With `run`, also the state of exactly that run
+    /// ([`Self::run_state`]), read last: a run that ended before the thread was read says so.
+    async fn activity(
+        &self,
+        http: &Client,
+        thread: &str,
+        run: Option<&str>,
+        timeout: Duration,
+    ) -> Option<ThreadActivity> {
         // Dropping the session closes it in Conn, also when the metrics deadline cancels the read.
         let mcp = self.wait_session(http).await.ok()?;
-        read_activity(&mcp.request(http), thread).await
+        let mut activity = read_activity(&mcp.request(http), thread).await?;
+        if let Some(run) = run {
+            activity.run = self.run_state(http, thread, run, timeout).await;
+        }
+        Some(activity)
+    }
+
+    /// The state of exactly run `run`. `None` when Conn does not know it, does not serve the route
+    /// yet, or answered about another run: the caller must read that as an unknown state.
+    async fn run_state(
+        &self,
+        http: &Client,
+        thread: &str,
+        run: &str,
+        timeout: Duration,
+    ) -> Option<RunState> {
+        self.metric::<RunState>(http, thread, &format!("runs/{run}"), timeout)
+            .await
+            .ok()
+            .filter(|state| state.run_id == run)
     }
 
     async fn metric<T: DeserializeOwned>(
@@ -592,6 +619,8 @@ async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActiv
         #[serde(default)]
         active_run_id: Option<String>,
         #[serde(default)]
+        latest_run_id: Option<String>,
+        #[serde(default)]
         run_count: u64,
         #[serde(default)]
         item_count: u64,
@@ -632,6 +661,8 @@ async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActiv
         updated_at: read.thread.updated_at,
         last_work_progress_at: read.thread.last_work_progress_at,
         work_settled: wait.map(|wait| !wait.timed_out),
+        latest_run_id: read.thread.latest_run_id,
+        run: None,
     })
 }
 
@@ -655,8 +686,12 @@ async fn prompt(
             base,
             round,
             repair,
+            target_branch,
             supersedes,
-        } => (*target, Some((commit, base, round, repair, supersedes))),
+        } => (
+            *target,
+            Some((commit, base, round, repair, target_branch, supersedes)),
+        ),
         target => (target, None),
     };
     let restricted = review.is_some();
@@ -718,7 +753,7 @@ async fn prompt(
         "mode": "queue",
         "clientRequestId": call.request_id
     });
-    let send = if let Some((commit, base, round, repair, supersedes)) = review {
+    let send = if let Some((commit, base, round, repair, target_branch, supersedes)) = review {
         let ready: serde_json::Value = tool(
             mcp,
             "orbit_review_ready",
@@ -732,6 +767,7 @@ async fn prompt(
         args["base"] = json!(base);
         args["round"] = json!(round);
         args["repair"] = json!(repair);
+        args["targetBranch"] = json!(target_branch);
         "orbit_review_send"
     } else {
         "conn_thread_send"
@@ -988,6 +1024,7 @@ fn task_refusal(content: &serde_json::value::RawValue) -> Option<String> {
     let code = match marker.code.as_str() {
         "model_refused" => orbit_proto::rpc::TASK_MODEL_REFUSED,
         "effort_refused" => orbit_proto::rpc::TASK_EFFORT_REFUSED,
+        "repair_scope_refused" => orbit_proto::rpc::REVIEW_UNAVAILABLE,
         _ => return None,
     };
     safe_refusal(&marker.message).then(|| {
@@ -1166,6 +1203,7 @@ mod tests {
                 base: Commit::parse(&"2".repeat(40)),
                 round: Commit::parse(&"3".repeat(40)),
                 repair: Commit::parse(&"4".repeat(40)),
+                target_branch: Some("main".into()),
                 supersedes: Some("old".into()),
             },
             prompt: "Review".into(),
@@ -1236,6 +1274,7 @@ mod tests {
                     assert_eq!(args["base"], "2".repeat(40));
                     assert_eq!(args["round"], "3".repeat(40));
                     assert_eq!(args["repair"], "4".repeat(40));
+                    assert_eq!(args["targetBranch"], "main");
                     assert_eq!(args["clientRequestId"], request_id.to_string());
                 }
                 "orbit_review_launch" => assert_eq!(args["runtimeMode"], "approval-required"),

@@ -85,9 +85,12 @@ impl ConnMacApp {
         normalize_retired_panel_tabs(&mut saved);
         self.primary_environment = saved.primary_environment.clone();
         self.panel_saves.written = Some(saved.clone());
-        for (id, url) in self.thread_panels.restore(saved) {
+        for (id, url) in self
+            .thread_panels
+            .restore(saved, &mut self.right_panel_tabs)
+        {
             self.right_panel
-                .update(cx, |panel, cx| panel.restore_browser(id, url, cx));
+                .update(cx, |panel, _| panel.restore_browser(id, url));
         }
     }
 
@@ -109,9 +112,12 @@ impl ConnMacApp {
         }
         self.primary_environment = saved.primary_environment.clone();
         self.panel_saves.written = Some(saved.clone());
-        for (id, url) in self.thread_panels.restore_replacing(saved) {
+        for (id, url) in self
+            .thread_panels
+            .restore_replacing(saved, &mut self.right_panel_tabs)
+        {
             self.right_panel
-                .update(cx, |panel, cx| panel.restore_browser(id, url, cx));
+                .update(cx, |panel, _| panel.restore_browser(id, url));
         }
         self.sync_chat(cx);
     }

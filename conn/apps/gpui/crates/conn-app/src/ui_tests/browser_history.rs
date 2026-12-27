@@ -4,6 +4,7 @@
 
 use gpui_kit::Context;
 
+use super::panels_load_errors::{BROWSER_RETRY, BROWSER_VIEW, shown_error};
 use super::*;
 use crate::panels::BrowserPanelHandle;
 
@@ -346,4 +347,247 @@ fn restored_tabs_do_not_move_up_recently_used_at_startup(cx: &mut TestAppContext
     with_page(cx, &page, |panel, cx| panel.navigate(TYPED, cx));
     assert_eq!(urls(KEY), [TYPED, SECOND, FIRST]);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An app whose project has visited `parked` and then `recent`, restarted with a saved Browser tab
+/// on `parked` in `thread-selected`. `thread-other` shows and nothing drew a Browser yet, unless
+/// `browser_first` opens a blank one there before the saved tabs are read.
+fn restart_with_parked_tab(
+    cx: &mut TestAppContext,
+    key: &str,
+    parked: &str,
+    recent: &str,
+    browser_first: bool,
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-parked-restore-{}",
+        crate::commands::new_thread_id()
+    ));
+    let path = dir.join("thread-panels.json");
+    let (window, app) = mount_cloned_app(cx, key);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_panels_path_for_test(path.clone(), cx);
+            app.learn_primary_environment_for_test("env-a", cx);
+        })
+    });
+    let page = open_page(cx, window, &app, "thread-selected", parked);
+    cx.update(|cx| app.update(cx, |app, cx| app.save_thread_panels_for_test(cx)));
+    cx.run_until_parked();
+    with_page(cx, &page, |panel, cx| panel.navigate(recent, cx));
+    assert_eq!(urls(key), [recent, parked]);
+
+    let (window, restarted) = mount_cloned_app(cx, key);
+    let read_saved = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            restarted.update(cx, |app, cx| {
+                app.set_thread_panels_path_for_test(path.clone(), cx);
+            })
+        });
+    };
+    if !browser_first {
+        read_saved(cx);
+    }
+    cx.update(|cx| {
+        restarted.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-other", cx);
+        })
+    });
+    if browser_first {
+        open_thread_browser(cx, window, &restarted, "thread-other");
+        read_saved(cx);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    (window, restarted)
+}
+
+/// The one Browser tab of `thread`, shown and drawn.
+fn show_only_tab(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnMacApp>,
+    thread: &str,
+) -> (conn_state::BrowserTabId, Page) {
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread(thread, cx)));
+    render_frames(cx, window);
+    let tabs: Vec<_> = cx.read(|cx| app.read(cx).right_panel_tabs().browser_ids().collect());
+    let [id] = tabs[..] else {
+        panic!("{thread} has one Browser tab, not {tabs:?}");
+    };
+    let page = cx
+        .read(|cx| app.read(cx).browser_weak_for_test(id, cx))
+        .expect("the shown tab has a browser");
+    (id, page)
+}
+
+fn target(cx: &mut TestAppContext, page: &Page) -> String {
+    with_page(cx, page, |panel, _| panel.target_url().to_owned())
+}
+
+/// Opening Browser without an address shows Recently used, whatever other threads' restored tabs
+/// still wait to load. Their addresses load in their own tabs, once, and as restores.
+#[gpui_kit::test]
+fn declarative_browser_blank_open_preserves_parked_restore(cx: &mut TestAppContext) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(true));
+    const PARKED: &str = "https://parked.blank-open.test/";
+    const RECENT: &str = "https://recent.blank-open.test/";
+    const MOVED: &str = "https://moved.blank-open.test/";
+    for (key, browser_first) in [
+        ("history-test/blank-open", false),
+        ("history-test/blank-open-mounted", true),
+    ] {
+        let (window, app) = restart_with_parked_tab(cx, key, PARKED, RECENT, browser_first);
+        if !browser_first {
+            let mounted = cx.read(|cx| {
+                let right = app.read(cx).right_panel_for_test().read(cx);
+                right.declarative_browser_for_test().is_some()
+            });
+            assert!(!mounted, "the saved address waits before the first Browser");
+            open_thread_browser(cx, window, &app, "thread-other");
+        }
+
+        let (fresh_id, fresh) = show_only_tab(cx, window, &app, "thread-other");
+        assert_eq!(target(cx, &fresh), "about:blank", "{key}: nothing loads");
+        assert!(exists(cx, window, &open_row(RECENT)), "{key}");
+        assert!(exists(cx, window, &open_row(PARKED)), "{key}");
+        assert_eq!(urls(key), [RECENT, PARKED], "{key}: no visit is recorded");
+
+        // The parked tab loads its own address, as a restore, under its own thread.
+        let (parked_id, parked) = show_only_tab(cx, window, &app, "thread-selected");
+        assert_ne!(parked_id, fresh_id);
+        assert_eq!(target(cx, &parked), PARKED, "{key}");
+        assert_eq!(urls(key), [RECENT, PARKED], "{key}: a restore is no visit");
+        let surface = cx.read(|cx| {
+            let right = app.read(cx).right_panel_for_test().read(cx);
+            let browser = right.declarative_browser_for_test()?;
+            browser.read(cx).bound_surface_for_test(parked_id)
+        });
+        assert_eq!(surface.as_deref(), Some("thread:thread-selected:tab-1"));
+
+        // Once: switching threads replays it in neither tab.
+        with_page(cx, &parked, |panel, cx| {
+            panel.commit_url_for_test(MOVED, cx)
+        });
+        let (_, fresh) = show_only_tab(cx, window, &app, "thread-other");
+        assert_eq!(target(cx, &fresh), "about:blank", "{key}");
+        assert!(exists(cx, window, &open_row(RECENT)), "{key}");
+        let (_, parked) = show_only_tab(cx, window, &app, "thread-selected");
+        assert_eq!(target(cx, &parked), MOVED, "{key}: restored once");
+        assert_eq!(urls(key), [RECENT, PARKED], "{key}");
+    }
+}
+
+/// A chosen recent page and an explicit address load in the tab they were opened in, and a real
+/// certificate error stays there with a Retry of its address. What a parked tab does late reaches
+/// no other tab.
+#[gpui_kit::test]
+fn declarative_browser_explicit_open_keeps_certificate_error(cx: &mut TestAppContext) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(true));
+    const KEY: &str = "history-test/explicit-open";
+    const PARKED: &str = "https://parked.explicit-open.test/";
+    const RECENT: &str = "https://recent.explicit-open.test/";
+    const EXPIRED: &str = "https://expired.explicit-open.test/";
+    const LATE: &str = "https://late.explicit-open.test/";
+    let date_invalid = |url: &str| conn_web::LoadError {
+        url: url.to_owned(),
+        code: -201,
+        text: "ERR_CERT_DATE_INVALID".to_owned(),
+    };
+    let (window, app) = restart_with_parked_tab(cx, KEY, PARKED, RECENT, false);
+
+    // A row of the fresh tab opens its page in that tab.
+    let (chosen_id, chosen) = open_thread_browser(cx, window, &app, "thread-other");
+    cx.update_window(window, |_, window, cx| window.click(open_row(PARKED), cx))
+        .expect("the row is on screen");
+    assert_eq!(target(cx, &chosen), PARKED);
+    assert_eq!(urls(KEY), [PARKED, RECENT], "choosing a row is a visit");
+
+    // An explicit address loads in its own tab, and its certificate error shows there.
+    let expired = open_page(cx, window, &app, "thread-other", EXPIRED);
+    let expired_id = cx
+        .read(|cx| app.read(cx).right_panel_tabs().browser_ids().last())
+        .expect("the explicit address has a tab");
+    assert_ne!(expired_id, chosen_id);
+    assert_eq!(target(cx, &expired), EXPIRED);
+    assert_eq!(target(cx, &chosen), PARKED);
+    assert_eq!(urls(KEY), [EXPIRED, PARKED, RECENT]);
+    with_page(cx, &expired, |panel, cx| {
+        panel.set_load_error_for_test(Some(date_invalid(EXPIRED)), cx)
+    });
+    let (_, description) = shown_error(cx, window, BROWSER_VIEW).expect("the warning shows");
+    assert_eq!(
+        description,
+        "The certificate of expired.explicit-open.test is not valid. (ERR_CERT_DATE_INVALID)"
+    );
+    cx.update_window(window, |_, window, cx| window.click(BROWSER_RETRY, cx))
+        .expect("Retry is on screen");
+    assert_eq!(
+        with_page(cx, &expired, |panel, _| panel.retries_for_test().to_vec()),
+        [EXPIRED]
+    );
+
+    // An agent drives the parked tab while a fresh tab shows; it navigates and fails late.
+    let (fresh_id, fresh) = open_thread_browser(cx, window, &app, "thread-other");
+    let right = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    let parked_owner = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-selected"));
+    let parked_id = cx
+        .read(|cx| app.read(cx).browser_tabs_of_for_test(&parked_owner))
+        .into_iter()
+        .next()
+        .expect("the saved tab is parked");
+    cx.update_window(window, |_, window, cx| {
+        right.update(cx, |right, cx| {
+            let owner = Some("thread:thread-selected".to_owned());
+            right.host_preview_tab(parked_id, owner, window, cx);
+        });
+    })
+    .expect("window");
+    let parked = cx
+        .read(|cx| app.read(cx).browser_weak_for_test(parked_id, cx))
+        .expect("the agent's tab has a browser");
+    assert_eq!(
+        target(cx, &parked),
+        PARKED,
+        "the parked tab kept its address"
+    );
+    let sync = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            right.update(cx, |right, cx| {
+                right.sync_preview_tab(parked_id, Some(LATE.to_owned()), cx);
+            });
+        });
+    };
+    sync(cx);
+    with_page(cx, &parked, |panel, cx| {
+        panel.set_load_error_for_test(Some(date_invalid(LATE)), cx)
+    });
+    let assert_fresh = |cx: &mut TestAppContext, when: &str| {
+        render_frames(cx, window);
+        assert_eq!(
+            cx.read(|cx| app.read(cx).right_panel_tabs().active().cloned()),
+            Some(conn_state::PanelSurface::Browser(fresh_id)),
+            "{when}"
+        );
+        assert_eq!(target(cx, &fresh), "about:blank", "{when}");
+        assert_eq!(shown_error(cx, window, BROWSER_VIEW), None, "{when}");
+        assert!(exists(cx, window, &open_row(RECENT)), "{when}");
+    };
+    assert_fresh(cx, "the parked tab navigated and failed");
+    assert_eq!(target(cx, &parked), LATE);
+
+    // The agent's last report can come after its tab closed.
+    cx.update(|cx| app.update(cx, |app, cx| app.release_thread_panel(&parked_owner, cx)));
+    sync(cx);
+    assert_fresh(cx, "the closed tab reported a navigation");
+    assert_eq!(urls(KEY), [EXPIRED, PARKED, RECENT]);
+
+    // The certificate error is still where it happened.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_surface(conn_state::PanelSurface::Browser(expired_id), cx);
+        });
+    });
+    render_frames(cx, window);
+    assert!(shown_error(cx, window, BROWSER_VIEW).is_some());
 }

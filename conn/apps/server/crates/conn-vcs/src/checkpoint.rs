@@ -10,7 +10,7 @@
 //! reuses every blob and tree, and costs one commit object.
 //!
 //! Not ported (each is an upstream refinement for a rare repository shape): the second parent for a
-//! turn that switched branches (`T3-Head-Moved-At`), re-adding hand-flagged index entries
+//! turn that switched branches, re-adding hand-flagged index entries
 //! (we rebuild the scratch index from `HEAD` instead, which reads every file once), sparse
 //! checkouts (a capture there reports [`Captured::Unsupported`]), a workspace folder that its
 //! repository ignores, and the retry that excludes uncommitted embedded repositories.

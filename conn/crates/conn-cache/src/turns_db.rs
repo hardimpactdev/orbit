@@ -53,9 +53,8 @@ CREATE TABLE IF NOT EXISTS thread_meta (
 ) WITHOUT ROWID;
 ";
 
-/// 1: turns stored before Conn's names (`conn_contract::stored_names`) are dropped. The server
-/// renamed its copies, and the cache fetches them again. A full device keeps them, and the version,
-/// for the next open.
+/// 1: turns stored before Conn's names are dropped, and the cache fetches them again. A full
+/// device keeps them, and the version, for the next open.
 const SCHEMA_VERSION: i64 = 1;
 
 async fn prepare(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {

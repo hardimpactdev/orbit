@@ -50,7 +50,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":\([0-9]*\).*/\1/p')
   case "$line" in
 {cases}
-    *'"method":"initialize"'*) emit "{{\"id\":$id,\"result\":{{\"userAgent\":\"t3code_desktop/0.167.0 (x)\"}}}}" ;;
+    *'"method":"initialize"'*) emit "{{\"id\":$id,\"result\":{{\"userAgent\":\"Conn/0.167.0 (x)\"}}}}" ;;
     *'"method":"thread/name/set"'*) emit "{{\"id\":$id,\"result\":{{}}}}" ;;
     *'"method":"model/list"'*) emit "{{\"id\":$id,\"result\":{{\"data\":[],\"nextCursor\":null}}}}" ;;
     *'"method":"thread/start"'*) emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"createdAt\":1,\"updatedAt\":2}}}}}}" ;;

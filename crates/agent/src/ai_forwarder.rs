@@ -122,7 +122,8 @@ fn peer_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder::P
                 Identity::Instance(id) => {
                     PeerIdentity::Container(crate::executor::instance::container_name(id))
                 }
-                Identity::Unknown => PeerIdentity::Unknown,
+                // An image build holds no Instance and no credential.
+                Identity::Builder | Identity::Unknown => PeerIdentity::Unknown,
                 _ => PeerIdentity::Unavailable,
             }
         })
@@ -446,6 +447,16 @@ mod tests {
         let response = request().await;
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
         assert!(response.contains("model_key_mismatch"), "{response}");
+
+        // An image build may use the internet door, never this one.
+        std::fs::write(
+            dir.path().join("owners.json"),
+            r#"{"revision":1,"owners":{},"builder":"127.0.0.1"}"#,
+        )
+        .unwrap();
+        let response = request().await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(response.contains("model_peer_unknown"), "{response}");
 
         drop(marker);
         let response = request().await;

@@ -1063,7 +1063,6 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     let mut workflow = queue(&group, Role::Implementer, None, "Fix review findings.")
         .await
         .unwrap();
-    workflow.review.count = REVIEW_LIMIT;
     workflow.review.held = true;
     store::save(group.id, &workflow).await.unwrap();
     tasks_store::flag(
@@ -1143,6 +1142,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
         event,
     };
 
+    conn_answers(&fake, Some(run_answer(&run_id, "failed", None)));
     observe(
         Arc::clone(&host),
         &obs(
@@ -1151,6 +1151,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
                 run_id: run_id.clone(),
                 error_class: Some("provider".into()),
                 error_code: None,
+                error_reason: None,
             },
         ),
     )

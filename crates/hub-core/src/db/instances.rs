@@ -768,7 +768,8 @@ pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
 /// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The
 /// restricted marker (`instance_restricted_guests`) is what makes it a task Instance: core writes it
 /// in the create transaction only for the tasks extension's restricted clone, so a feature Instance
-/// never matches. Binds `?2` production kind, `?3` default name, `?4..?6` counted statuses, `?7` awake.
+/// never matches. Binds `?2` production kind, `?3` default name, `?4..?6` counted statuses, `?7` the power: awake, or
+/// asleep for one whose wake holds a slot.
 macro_rules! counted_linux_task_copy {
     () => {
         "i.kind != ?2
@@ -803,6 +804,16 @@ fn status_counts_linux_slot(value: &str) -> bool {
 }
 
 async fn is_counted_linux_task_copy(id: i64) -> Result<bool> {
+    is_linux_task_copy(id, power::AWAKE).await
+}
+
+/// Whether Instance `id` is a sleeping Linux task Instance, whose open wake holds one of its node's `task_slots`
+/// ([`waking_linux_task_slots`]). A feature Instance's wake holds none.
+pub(super) async fn is_sleeping_linux_task_copy(id: i64) -> Result<bool> {
+    is_linux_task_copy(id, power::ASLEEP).await
+}
+
+async fn is_linux_task_copy(id: i64, power: &str) -> Result<bool> {
     Ok(sql(concat!(
         "SELECT 1 FROM instances AS i WHERE i.id = ?1 AND ",
         counted_linux_task_copy!()
@@ -813,7 +824,7 @@ async fn is_counted_linux_task_copy(id: i64) -> Result<bool> {
     .bind(status::CREATING)
     .bind(status::ACTIVE)
     .bind(status::DESTROYING)
-    .bind(power::AWAKE)
+    .bind(power)
     .select_one()
     .await?
     .is_some())
@@ -1382,6 +1393,36 @@ pub async fn incoming_production_transfer(node: &str) -> Result<bool> {
 /// onto `node` before cutover.
 pub async fn reserved_linux_task_slots(node: &str) -> Result<usize> {
     Ok(awake_task_copy_count(node).await? + incoming_task_transfer_count(node).await?)
+}
+
+/// The sleeping Linux task Instances on `node` whose wake is on its way, each counted once: those with an open
+/// `instance.wake` Operation, and those of `claimed`, whose wake the tasks extension admitted and has yet to record.
+/// [`reserved_linux_task_slots`] does not count them.
+pub async fn waking_linux_task_slots(node: &str, claimed: &[i64]) -> Result<usize> {
+    let count: i64 = sql(concat!(
+        "SELECT COUNT(*) FROM instances AS i WHERE i.node = ?1 AND ",
+        counted_linux_task_copy!(),
+        " AND (i.id IN (SELECT value FROM json_each(?9))
+               OR EXISTS (
+                   SELECT 1 FROM operations AS o
+                   WHERE o.kind = ?8
+                     AND o.status IN ('queued', 'running')
+                     AND json_extract(o.params, '$.instance_id') = i.id
+               ))"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::ASLEEP)
+    .bind(crate::operations::kinds::INSTANCE_WAKE)
+    .bind(serde_json::json!(claimed).to_string())
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 /// Whether Instance `instance_id` is a restricted Linux task copy still residing off
@@ -2267,6 +2308,76 @@ mod unit_tests {
             signals, 0,
             "failing a post-cutover task transfer does not free a destination slot"
         );
+    }
+
+    /// A start that waits for an app-dev relocation hears of its end. Another role's relocation holds no task start up.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_ended_app_dev_relocation_signals_capacity() {
+        use crate::extensions::count_linux_task_capacity_signals as count;
+
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        for (role, wanted) in [("app-dev", 1), ("ingress", 0)] {
+            let mut op = db::Operation {
+                id: uuid::Uuid::new_v4(),
+                node: "n1".into(),
+                kind: crate::operations::kinds::ROLE_RELOCATE.into(),
+                input: serde_json::json!({"role": role, "from": "n1"}),
+                status: db::Status::Running,
+                result: None,
+                error: None,
+                error_code: None,
+                created_at: now,
+                finished_at: None,
+            };
+            db::insert_operation(&op).await.unwrap();
+            op.status = db::Status::Failed;
+            op.finished_at = Some(now);
+            let (res, signals) = count(db::finish_operation(&op)).await;
+            res.unwrap();
+            assert_eq!(signals, wanted, "{role}");
+        }
+    }
+
+    /// Only the wake of a sleeping task Instance holds a slot, so only its failure gives one back.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_failed_wake_signals_capacity_only_for_a_task_instance() {
+        use crate::extensions::count_linux_task_capacity_signals as count;
+
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        let pid = project("alpha").await;
+        let def = insert(&new(pid, DEFAULT, None), now).await.unwrap();
+        for (name, slots) in [("task-asleep", 1), ("feat-asleep", 0)] {
+            let copy = insert(&new(pid, name, Some(def.id)), now).await.unwrap();
+            if slots == 1 {
+                restrict_guest(copy.id).await.unwrap();
+            }
+            set_status(copy.id, status::ACTIVE, now).await.unwrap();
+            set_power(copy.id, power::ASLEEP, now).await.unwrap();
+            for end in [db::Status::Failed, db::Status::Cancelled] {
+                let mut op = db::Operation {
+                    id: uuid::Uuid::new_v4(),
+                    node: "n1".into(),
+                    kind: crate::operations::kinds::INSTANCE_WAKE.into(),
+                    input: serde_json::json!({"instance_id": copy.id}),
+                    status: db::Status::Running,
+                    result: None,
+                    error: None,
+                    error_code: None,
+                    created_at: now,
+                    finished_at: None,
+                };
+                db::insert_operation(&op).await.unwrap();
+                assert_eq!(waking_linux_task_slots("n1", &[]).await.unwrap(), slots);
+                op.status = end;
+                op.finished_at = Some(now);
+                let (res, signals) = count(db::finish_operation(&op)).await;
+                res.unwrap();
+                assert_eq!(signals, slots, "{name} {end:?}");
+                assert_eq!(waking_linux_task_slots("n1", &[]).await.unwrap(), 0);
+            }
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]
