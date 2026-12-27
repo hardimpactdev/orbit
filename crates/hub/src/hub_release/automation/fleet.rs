@@ -686,7 +686,8 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
     let last = rollout.attempts.last()?;
     // Anchor the limit to durable history, never to the latest check or Hub boot.
     let limit = rollout.attempts.first()?.finished_at + orbit_proto::instance_check::CHECK_BUDGET;
-    if Utc::now() >= limit
+    if last.nodes.is_empty()
+        || Utc::now() >= limit
         || last.nodes.values().any(|node| {
             node.error_code != BUSY_SWAP || node.busy_reason.as_deref() != Some(ACTIVE_ORDERS)
         })
@@ -694,6 +695,8 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
     {
         return None;
     }
+    // A resent duplicate can remain unacknowledged for up to ACK_WAIT (30 s)
+    // after the check finishes, adding at most one extra poll.
     let counts = futures::future::join_all(
         last.nodes
             .keys()
@@ -781,6 +784,12 @@ async fn retry(
             return Ok(None);
         };
         if let Some(wait) = order_wait {
+            tracing::info!(
+                nodes = ?targets,
+                wait_ms = wait.as_millis() as u64,
+                limit_secs = orbit_proto::instance_check::CHECK_BUDGET.as_secs(),
+                "deferring automatic fleet retry while orders remain active"
+            );
             return Ok(Some(Work::RetryFleet(Instant::now() + wait)));
         }
         // Automatic convergence is never full: each node reconciles only its drifted roles.
