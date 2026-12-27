@@ -255,8 +255,8 @@ either server, never both at once.
 | `keybindings.json`, `keybindings-migrations`                                                                                                                       | Rules, seeded with defaults                                                                                 | **Reads and writes both** (same format and backfill)                                                                                                                                    |
 | `server-owner.sqlite`                                                                                                                                              | Ownership lock                                                                                              | **Takes the same lock**                                                                                                                                                                 |
 | `server-runtime.json`                                                                                                                                              | Running server's origin                                                                                     | **Writes the same format**; upstream's `t3 pair`/`project` CLI finds a running Conn Server                                                                                                    |
-| `statev2.sqlite` (+ `-wal`/`-shm`), `state.sqlite`                                                                                                                 | Threads, projects, auth sessions and pairing links (`auth_sessions`, `auth_pairing_links`), everything else | **Read once, never written.** At the first start (no `engine.sqlite` yet) its projects and threads become `engine.sqlite` (`conn-engine/src/upstream_import.rs`, below), and its live bearer sessions, unspent pairing codes, peer links and scheduled tasks go to `auth.json`, `peer-links.json` and `scheduled-tasks.json` (`src/upstream_carry.rs`): paired devices and Orbit keep their tokens |
-| `secrets/` (`server-signing-key.bin`, …)                                                                                                                           | Secret store, signing keys                                                                                  | Reads upstream's `server-signing-key` to accept the session tokens upstream issued (carried-over sessions only) and the `peer-link-*` tokens of peer links; writes `peer-link-*` and the MCP OAuth key in the same format |
+| `statev2.sqlite` (+ `-wal`/`-shm`), `state.sqlite`                                                                                                                 | Threads, projects, auth sessions and pairing links (`auth_sessions`, `auth_pairing_links`), everything else | Ignored: the server neither reads nor changes it (`serve_ignores_stale_state_across_restarts` in `tests/login_path.rs`) |
+| `secrets/` (`server-signing-key.bin`, …)                                                                                                                           | Secret store, signing keys                                                                                  | Does not read upstream's `server-signing-key`. Keeps the MCP OAuth key here, in its own format |
 | `model-manifest.json` | The model catalog the upstream server fetches from upstream's GitHub (`ModelManifest.ts`), `{"fetchedAtMs","manifest"}` | Holds the Hub's catalog instead: `{"fetchedAtMs","revision","catalog"}`, written when the Orbit Agent delivers one and restored at start. Upstream's `manifest` is ignored |
 | `attachments/`, `logs/`, `anonymous-id`, `themes/`, `browser-artifacts/`, `annotations/`, `speech/`, `providers/`, `usage-model-rates.json` | Feature data and caches                                                                                     | Ignored (other tracks may take attachments and logs)                                                                                                                                    |
 | `<home>/worktrees`, `caches`, `runtime`, `tools`, `projects`, `scratch`                                                                                            | Worktrees, caches, managed tools                                                                            | Ignored                                                                                                                                                                                 |
@@ -265,15 +265,6 @@ either server, never both at once.
 Switching back to the upstream server: settings, keybindings and the environment id carry over;
 threads, sessions, pairings and scheduled-task changes made on the Conn Server do
 not. A session revoked on the Conn Server is live again under the upstream server.
-
-**Thread-history import (built, 2026-11-21).** `serve` imports it itself, before it listens,
-when the state folder holds `statev2.sqlite` and no `engine.sqlite`: upstream's file is attached
-read-only, every projection row is copied with its id and its JSON body in one transaction,
-the shell rows are computed, and the new store is renamed into place when it is complete. Upstream's
-file is not changed, so the upstream server can take over again with every thread it had. Live state
-is not resumed by the import: the engine's restart recovery ends runs that were live, as after
-any restart, and the provider resumes by its own session id on the next turn. Proof and limits:
-`docs/status.md`, "upstream state import".
 
 ## 6. Making the Conn Server the default
 
@@ -286,9 +277,8 @@ works through the AI router; a container has run a week of real use with the cli
 no "not supported" error on the paths users take; memory is measured in the container.
 **Selection:** the agent bundle's `bin/t3` points at `conn-server` instead of the upstream tarball
 (the recipe's `instances.agent.t3` entry). Orbit needs no other change; rolling back is the
-recipe entry again. Moving an existing container keeps its settings, identity, threads,
-sessions and scheduled tasks (section 5). Upstream's peer links are not carried: Orbit grants the
-access.
+recipe entry again. Moving an existing container keeps its settings and identity, not its
+upstream threads, sessions, scheduled tasks or peer links (section 5).
 
 **(b) Conn desktop's local backend.** Ready when: everything a desktop user reaches from the
 chat view and Settings works (terminals, files, VCS, diffs, previews, attachments); the

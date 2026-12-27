@@ -762,6 +762,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "http",
+ "regex-automata",
  "rusqlite",
  "serde_json",
  "sha2",

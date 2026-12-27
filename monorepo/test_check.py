@@ -513,6 +513,81 @@ class ProseOnlyChanges(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(check.main(), 0, out.getvalue())
         self.assertIn("PASS  [prose] links in the changed prose", out.getvalue())
+        # A guide beside code leaves the code's selection as it is: no job or step more, none less.
+        for code in (["crates/ext-tasks/src/lib.rs"], ["conn/apps/server/crates/conn-mcp/src/lib.rs"]):
+            with self.subTest(code=code):
+                steps, info = check.plan(code, graphs=GRAPHS, workspace=WORKSPACE)
+                mixed, mixed_info = check.plan([*code, *instructions], graphs=GRAPHS, workspace=WORKSPACE)
+                self.assertTrue(steps)
+                self.assertEqual([(s.group, s.label, s.argv) for s in mixed], [(s.group, s.label, s.argv) for s in steps])
+                self.assertEqual(mixed_info["jobs"], info["jobs"])
+
+    def test_agent_instruction_size_limit(self):
+        limit = check.AGENT_INSTRUCTION_BYTES
+        self.assertEqual(limit, 8192)
+        self.assertEqual(check.oversized_instructions(sorted(tracked())), [])
+        code, nested = "crates/x/src/lib.rs", "crates/x/AGENTS.md"
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as outside:
+            root = Path(folder)
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            for path in ("conn/AGENTS.md", nested, code):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("x\n")
+
+            def run(*argv):
+                """check.main() with a stub step for a selection: (exit code, output, report, steps it ran)."""
+                ran = []
+
+                def run_steps(steps, report, *_):
+                    ran.extend(steps)
+                    return check.write_report(report, [])
+                report = root / "report.json"
+                report.unlink(missing_ok=True)
+                with patch.object(check, "plan", return_value=(["step"], {})), \
+                        patch.object(check, "run_steps", run_steps), \
+                        patch_argv(["check.py", *argv, *(["--report", str(report)] if argv[0] == "run" else [])]), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = check.main()
+                return code, out.getvalue(), json.loads(report.read_text()) if report.exists() else None, ran
+
+            with patch.object(check, "ROOT", root):
+                for content in (b"x", "\u00e9".encode()):  # 8 KiB of two-byte characters is half as many characters
+                    at_limit = content * (limit // len(content))
+                    for path, selector in (("conn/AGENTS.md", ["prose", "conn/AGENTS.md"]),
+                                           ("conn/AGENTS.md", ["run", "--strict", "--paths", "conn/AGENTS.md", code]),
+                                           (nested, ["run", "--strict", "--paths", nested]),
+                                           (nested, ["run", "--strict", "--paths", nested, code])):
+                        with self.subTest(content=content, selector=selector):
+                            (root / path).write_bytes(at_limit)
+                            result, out, _, ran = run(*selector)
+                            self.assertEqual(result, 0, out)
+                            self.assertEqual(ran, ["step"] if selector[0] == "run" else [])
+                            (root / path).write_bytes(at_limit + b"x")
+                            result, out, report, ran = run(*selector)
+                            self.assertEqual((result, ran), (1, []), out)
+                            self.assertIn(f"{path}: {limit + 1} bytes, over the {limit}-byte limit", out)
+                            if report:
+                                self.assertEqual((report["status"], report["failures"]),
+                                                 ("check_failure", {"check": 1, "setup": 0}))
+                                self.assertIn(path, report["steps"][0]["message"])
+                            (root / path).write_text("x\n")
+
+                # One guide is one problem: its CLAUDE.md link adds none, and a link out of the tree is not read.
+                (root / "conn/AGENTS.md").write_bytes(b"x" * (limit + 1))
+                (root / "conn/CLAUDE.md").symlink_to("AGENTS.md")
+                (Path(outside) / "big.md").write_bytes(b"x" * (limit + 1))
+                (root / nested).unlink()
+                (root / nested).symlink_to(Path(outside) / "big.md")
+                (root / "README.md").write_bytes(b"x" * (limit + 1))
+                self.assertEqual(len(check.oversized_instructions(
+                    ["conn/AGENTS.md", "conn/CLAUDE.md", nested, "README.md", "gone/AGENTS.md"])), 1)
+                # Ordinary long prose, an alias alone and a deleted guide reach their selection unhindered.
+                for paths in (["README.md"], ["conn/CLAUDE.md"], ["gone/AGENTS.md"], ["gone/AGENTS.md", code]):
+                    with self.subTest(paths=paths):
+                        self.assertEqual(run("run", "--strict", "--paths", *paths)[::3], (0, ["step"]))
+                # A plan reports the selection and judges nothing.
+                with patch.object(check, "print_plan"):
+                    self.assertEqual(run("plan", "--paths", "conn/AGENTS.md", code)[0], 0)
 
     def test_other_changes_gain_no_prose_step(self):
         for paths in (["CLAUDE.md"], ["AGENTS.md", "CLAUDE.md"], ["AGENTS.md", "newtop/x"], ["conn/README.md"],
@@ -613,6 +688,41 @@ class ProseOnlyChanges(unittest.TestCase):
                 code, out = prose("conn/AGENTS.md")
                 self.assertEqual(code, 1)
                 self.assertIn("AGENTS.md: links to deleted conn/AGENTS.md", out)
+
+    def test_prose_never_reads_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as outside:
+            root, external = Path(folder), Path(outside) / "AGENTS.md"
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            external.write_text("<<<<<<< synthetic-external\n[gone](synthetic-missing.md) [app](apps/server/AGENTS.md)\n"
+                                + "x" * check.AGENT_INSTRUCTION_BYTES)
+            (root / "conn/apps").mkdir(parents=True)
+            (root / "AGENTS.md").write_text("[conn](conn/AGENTS.md)\n")
+            (root / "conn/AGENTS.md").symlink_to(external)
+            (root / "conn/apps/gpui").symlink_to(outside)  # a guide below a linked folder
+            subprocess.run(["git", "-C", folder, "add", "-A"], check=True)
+
+            def prose(*paths):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = check.cmd_prose(list(paths))
+                self.assertNotIn("synthetic", out.getvalue())
+                return code, out.getvalue()
+
+            with patch.object(check, "ROOT", root):
+                for path in ("conn/AGENTS.md", "conn/apps/gpui/AGENTS.md"):
+                    with self.subTest(path=path):
+                        code, out = prose(path)
+                        self.assertEqual(code, 0, out)
+                        self.assertIn(f"SKIP {path}: reached through a symlink, not read", out)
+                # The deleted-guide scan: the external file links to the deleted guide, and is not read either.
+                code, out = prose("conn/apps/server/AGENTS.md")
+                self.assertEqual(code, 0, out)
+                # The checkout's own Markdown still counts, once: its CLAUDE.md alias repeats nothing.
+                (root / "AGENTS.md").write_text("[app](conn/apps/server/AGENTS.md)\n")
+                (root / "CLAUDE.md").symlink_to("AGENTS.md")
+                subprocess.run(["git", "-C", folder, "add", "-A"], check=True)
+                code, out = prose("conn/apps/server/AGENTS.md")
+                self.assertEqual(code, 1)
+                self.assertEqual(out.count("links to deleted conn/apps/server/AGENTS.md"), 1)
 
     def test_a_skill_is_checked_when_edited_and_when_deleted(self):
         import tempfile

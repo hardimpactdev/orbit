@@ -34,6 +34,9 @@ sha2.workspace = true
 url.workspace = true
 # Already in the binary (conn-server): `write_pull_request_guides` starts four guides at a time.
 futures-util = { workspace = true, features = ["alloc"] }
+# Already in the binary (conn-support, conn-files), no new features: reviewers match tracked paths.
+regex-automata.workspace = true
+
 [dev-dependencies]
 conn-support = { workspace = true, features = ["test-util"] }
 conn-engine = { workspace = true, features = ["fake-provider"] }

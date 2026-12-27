@@ -30,6 +30,11 @@ final class AppMetadataTests: XCTestCase {
         XCTAssertEqual(Set(schemes), ["orbit", "conn"])
     }
 
+    /// Without it iOS suspends a dictation when the iPhone locks.
+    func testAppDeclaresAudioBackgroundMode() throws {
+        XCTAssertEqual(try info["UIBackgroundModes"] as? [String], ["audio"])
+    }
+
     func testUsageDescriptionsNameConn() throws {
         let info = try info
         XCTAssertEqual(info["NSLocalNetworkUsageDescription"] as? String,

@@ -49,9 +49,7 @@ and parity work skips them:
   its retry (the Settings › Diagnostics CPU and memory panel). Orbit tracks resources.
 - The Usage page: `server.getUsageSummary` and `server.refreshUsageRates`.
 - Session import: `agentSessions.scan` and `agentSessions.import` (provider transcripts
-  turned into threads). This is not the upstream state import: a Conn Server that starts in a
-  upstream server's state folder carries that server's threads over once
-  (upstream state import).
+  turned into threads). Threads in an upstream server's state folder are not imported either.
 - Clone from the client: `projectClone.*`. The `/mcp` clone tool stays.
 - The test-login group of the browser's key menu: `credentials.listForSite` and
   `credentials.fillForSite`. Vault logins in that menu stay; the desktop fills them itself.

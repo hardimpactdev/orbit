@@ -96,8 +96,7 @@ The upstream sources are under `apps/server/src/orchestration-v2/` unless a path
   after the first failure and doubling, at most 30 s (`EffectWorker`). **Deliberate difference
   from upstream:** a retry repeats only the step that failed, so the provider rollback is sent once
   per request, and the live session moves to the rolled-back thread only after the commit. Upstream
-  repeats the provider rollback on every retry, which cuts a Codex thread again each time
-  (`docs/status.md`, "Faults found in the upstream server"). Test:
+  repeats the provider rollback on every retry, which cuts a Codex thread again each time. Test:
   `a_failing_restore_rolls_the_provider_back_once`.
   An admitted rollback's outbox row keeps its phase in `progress` until it commits or fails. A
   restart runs it again if the provider rollback was not sent, goes on from the file restore if
@@ -109,14 +108,6 @@ The upstream sources are under `apps/server/src/orchestration-v2/` unless a path
   run's turn (`Session::fork_thread`) and consumes the transfer. If the provider cannot fork or
   declines the native request, the first turn receives the visible parent history through the
   selected run. Side chats receive a bounded digest of parent activity on their first prompt.
-- **upstream state import** (`src/upstream_import.rs`). `import_upstream_state` builds `engine.sqlite` once
-  from an upstream server's `statev2.sqlite` in the same folder: projects, threads and every
-  projection row with its id and body, read-only from upstream's file, renamed into place when
-  complete. The server calls it before it opens the engine (`docs/status.md`, "upstream state
-  import"); `import_upstream_state_with_progress` reports each step for the log. Sessions, peer
-  links and scheduled tasks are the server's (`conn-server/src/upstream_carry.rs`), which reads
-  upstream's file through `open_upstream_read_only`. Tests: `upstream_import::tests`.
-
 - **Buffered delivery** (`src/streaming.rs`, upstream's `assistantStreaming.ts` and
   `RunExecutionService`). A running `assistant_message` node is never stored. A streaming
   assistant message, or a streaming `assistant_message` or `reasoning` turn item, is stored
