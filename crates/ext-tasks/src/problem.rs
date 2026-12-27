@@ -333,6 +333,14 @@ fn refusal_text(code: &str) -> Refused {
             "Checks were cut off",
             "The checks of the pull request were cancelled or timed out before they could decide. Run them again on GitHub.",
         )),
+        "tasks.pr_merge.ci_retry" => Refused::Stale(text(
+            "Checks run once more",
+            "GitHub has run a failed check that this change did not cause again for at least an hour, and it has not finished. Look at the run on GitHub.",
+        )),
+        "tasks.pr_merge.ci_repeated_failure" => Refused::AtOnce(text(
+            "Unrelated check fails again",
+            "A check that this change did not break failed again after Orbit had it run once more. Read the task's attention message, then have the cause repaired in a newer commit.",
+        )),
         "tasks.pr_merge.merge_queue_unavailable" => Refused::Stale(text(
             "No merge queue",
             "GitHub has no merge queue for the branch the pull request merges into. Turn it on in the repository's settings, or merge the pull request by hand.",

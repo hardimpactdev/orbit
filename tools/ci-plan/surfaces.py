@@ -712,6 +712,8 @@ class Selection:
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
+    direct: set[str] = field(default_factory=set)  # Conn package folders that own or read a changed path
+    affected: set[str] = field(default_factory=set)  # with their consumers: whose tests the change can break
 
     def conn_jobs(self) -> dict:
         core = "--workspace" if "" in self.core else " ".join(sorted(self.core))
@@ -1068,6 +1070,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         reference.orbit_paths, reference.unknown = result.orbit_paths, result.unknown
         return reference
 
+    result.direct = seeds | own
+    result.affected = seeds | own
     if own:
         g = graph()
         core = g.members["conn-core"]
@@ -1087,6 +1091,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         affected = g.affected(seeds | {f for key in whole for f in g.members[key]})
         for key in whole:
             affected |= set(g.members[key])
+        result.affected |= affected
         core = g.members["conn-core"]
         if "conn-core" in whole:
             result.core.add("")
@@ -1118,3 +1123,82 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         reference.orbit_paths, reference.unknown = result.orbit_paths, result.unknown
         return reference
     return result
+
+
+# ---------------------------------------------------------------- failure attribution
+
+# The scope the plan job publishes for the Hub (docs/flows/task/publish-and-merge.mmd): which packages and narrow
+# jobs a pull request's complete diff can break. The Hub reads it as data. It also reads the pull request's paths
+# from GitHub, so a scope that misses one, or that a changed planner wrote, never proves a failure unrelated.
+SCOPE_VERSION = 1
+SCOPE_BYTES = 256 * 1024
+# A change here can change the scope itself. The Hub holds the same list (ext-tasks, pulls/attribution.rs).
+PLANNER_INPUTS = (".github/", "tools/ci-plan/", "monorepo/")
+# Jobs that check one surface, by the name GitHub shows; a name that ends in " / " covers a called workflow's jobs.
+# The Cargo jobs are absent: one job tests many packages, so only the failed test's own package says whose it is.
+CONN_CHECKS = "Conn panels, API, contracts and docs / "
+SCOPE_JOBS = {
+    "lint": "Format and planner tests",
+    "docs": "Docs",
+    "tooling": "CI and monorepo tooling",
+    "macos-ipc": "macOS IPC / ",
+    "remote-control": "Remote Control",
+    "screen-helpers": "Remote Control Swift tests",
+    "gpui-scripts": "Conn core and GPUI / GPUI packaging and Chromium script tests",
+    "conn-gpui": "Conn core and GPUI / ",
+    "conn-server-checks": "Conn Server checks / ",
+    "conn-server-ci": "Conn Server CI / ",
+    "conn-checks": CONN_CHECKS,
+    "conn-panels": CONN_CHECKS + "Panels",
+    "conn-api": CONN_CHECKS + "Hub API contract and decode-check",
+    "conn-api-negative": CONN_CHECKS + "Hub API negative proofs",
+    "conn-contracts": CONN_CHECKS + "Contracts workspace and Cargo boundaries",
+    "conn-docs": CONN_CHECKS + "Conn docs",
+    "conn-ios": "Conn iOS / ",
+}
+
+
+def planner_inputs(paths: set[str]) -> set[str]:
+    return {p for p in paths if p.startswith(PLANNER_INPUTS)}
+
+
+def scope_jobs(selection: Selection, docs: bool, planner: set[str]) -> list[str]:
+    """The narrow jobs a change can break. A planner or workflow edit relates to the planning jobs and to the
+    called workflow it edits, never to every job it made run."""
+    keys = {key for key, related in (
+        ("docs", docs),
+        ("tooling", "tooling" in selection.jobs() or planner),
+        ("lint", planner),
+        ("macos-ipc", selection.macos_ipc),
+        ("remote-control", selection.remote_control),
+        ("screen-helpers", selection.screen_helper),
+        ("gpui-scripts", selection.gpui_scripts),
+        ("conn-panels", selection.panels or selection.panel_starter or selection.overlay or selection.typescript),
+        ("conn-api", selection.hub_api or selection.decode_check),
+        ("conn-api-negative", selection.hub_api),
+        ("conn-contracts", selection.contracts),
+        ("conn-docs", selection.conn_docs),
+        ("conn-ios", selection.ios),
+    ) if related}
+    keys |= {SCOPED_WORKFLOWS[p] for p in planner if SCOPED_WORKFLOWS.get(p) in SCOPE_JOBS}
+    return sorted(SCOPE_JOBS[key] for key in keys)
+
+
+def attribution_scope(identity: dict, paths: set[str], graphs: Graphs, selection: Selection, *, docs: bool,
+                      orbit_known: set[str], orbit_direct: set[str], orbit_affected: set[str]) -> dict:
+    """The published scope. `selection` is of `paths` without the planner's own inputs, whose edits select every
+    check and would call every package affected. `complete` is false when even those paths selected everything."""
+    names = {folder: name for members in graphs.members.values() for folder, name in members.items()}
+    direct = orbit_direct | {names[f] for f in selection.direct if f in names}
+    related = orbit_affected | direct | {names[f] for f in selection.affected if f in names}
+    known = orbit_known | set(names.values())
+    return {
+        "version": SCOPE_VERSION,
+        **identity,
+        "paths": sorted(paths),
+        "complete": not selection.full,
+        "jobs": scope_jobs(selection, docs, planner_inputs(paths)),
+        "direct": sorted(direct & known),
+        "related": sorted(related & known),
+        "known": sorted(known),
+    }

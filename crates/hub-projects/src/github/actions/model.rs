@@ -1,5 +1,6 @@
 //! Workflow runs, run attempts and jobs as the Actions REST API reports them. These are wire models for this
-//! client only: they keep the facts the chart names and never logs, steps or tokens.
+//! client only: they keep the facts the chart names and never logs, step names or tokens. Of a failed job's steps they
+//! keep only whether it ended before the repository's code ran.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -68,6 +69,8 @@ pub struct Run {
     pub repository_id: i64,
     pub workflow_id: i64,
     pub name: Option<String>,
+    /// The workflow file, when GitHub names it.
+    pub path: Option<String>,
     pub head_sha: String,
     pub head_branch: Option<String>,
     pub event: String,
@@ -101,9 +104,20 @@ pub struct Job {
     pub conclusion: Option<Conclusion>,
     /// The runner GitHub assigned, once it has.
     pub runner: Option<Runner>,
+    /// Where a red job stopped, when that was before any step that runs the repository's code.
+    pub stopped: Option<Stopped>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// The step before the repository's code at which a job failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// GitHub or the runner never set the job up.
+    Setup,
+    /// `actions/checkout` failed.
+    Checkout,
 }
 
 /// The runner a job was assigned to.
@@ -132,6 +146,7 @@ pub(super) struct RunRow {
     repository: RepositoryRow,
     workflow_id: i64,
     name: Option<String>,
+    path: Option<String>,
     head_sha: String,
     head_branch: Option<String>,
     event: String,
@@ -171,6 +186,46 @@ pub(super) struct JobRow {
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    steps: Vec<StepRow>,
+}
+
+#[derive(Deserialize)]
+struct StepRow {
+    #[serde(default)]
+    name: String,
+    conclusion: Option<Conclusion>,
+}
+
+/// Where the job stopped before the repository's code ran: every step before the failed one only prepared the checkout,
+/// and none after it ran but GitHub's own cleanup.
+fn stopped(conclusion: Option<Conclusion>, steps: &[StepRow]) -> Option<Stopped> {
+    if steps.is_empty() {
+        return (conclusion == Some(Conclusion::StartupFailure)).then_some(Stopped::Setup);
+    }
+    let checkout =
+        |name: &str| name.starts_with("Checkout") || name.starts_with("Run actions/checkout@");
+    let prepares = |name: &str| {
+        name == "Set up job" || checkout(name) || name.starts_with("Wait before checkout")
+    };
+    let red = |step: &StepRow| {
+        matches!(
+            step.conclusion,
+            Some(Conclusion::Failure | Conclusion::Cancelled | Conclusion::TimedOut)
+        )
+    };
+    let last = steps.iter().rposition(red)?;
+    let clean = steps[..last].iter().all(|step| prepares(&step.name))
+        && steps[last + 1..].iter().all(|step| {
+            step.conclusion == Some(Conclusion::Skipped)
+                || step.name.starts_with("Post ")
+                || step.name == "Complete job"
+        });
+    match steps[last].name.as_str() {
+        "Set up job" if clean => Some(Stopped::Setup),
+        name if clean && checkout(name) => Some(Stopped::Checkout),
+        _ => None,
+    }
 }
 
 impl RunRow {
@@ -186,6 +241,7 @@ impl RunRow {
             repository_id: self.repository.id,
             workflow_id: self.workflow_id,
             name: self.name,
+            path: self.path,
             head_sha: self.head_sha,
             head_branch: self.head_branch,
             event: self.event,
@@ -218,6 +274,7 @@ impl JobRow {
             status: self.status,
             conclusion: self.conclusion,
             runner,
+            stopped: stopped(self.conclusion, &self.steps),
             created_at: self.created_at,
             started_at: self.started_at,
             completed_at: self.completed_at,

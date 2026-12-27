@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-pub(crate) const RECORDED: [&str; 14] = [
+pub(crate) const RECORDED: [&str; 16] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -43,6 +43,8 @@ pub(crate) const RECORDED: [&str; 14] = [
     "tasks.pr_merge.dependency_waiting",
     "tasks.pr_merge.merge_queue_unavailable",
     "tasks.pr_merge.ci_infra_failure",
+    super::retry::CI_RETRY,
+    super::retry::CI_REPEATED,
 ];
 
 /// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
@@ -58,27 +60,6 @@ pub(super) enum Veto {
 const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
 
 impl Ci {
-    /// The first completed non-infrastructure failing check on the head, even while required aggregates are pending.
-    pub(super) fn early_failure(&self) -> Option<FailedCheck> {
-        self.early_failures
-            .first()
-            .map(|run| FailedCheck {
-                name: run.name.clone(),
-                id: run.id,
-                run: run.workflow_run(),
-            })
-            .or_else(|| {
-                self.statuses
-                    .iter()
-                    .find(|status| matches!(status.state.as_str(), "failure" | "error"))
-                    .map(|status| FailedCheck {
-                        name: status.context.clone(),
-                        id: None,
-                        run: status.target_url.as_deref().and_then(workflow_run),
-                    })
-            })
-    }
-
     /// The first check run or commit status that finished red.
     pub(super) fn failure(&self) -> Option<FailedCheck> {
         self.runs
@@ -627,7 +608,7 @@ async fn candidate(
     if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
         if crate::workflow::draft(task).await?.as_ref() == Some(draft)
-            && crate::tasks::find(task).await?.attention.is_none()
+            && !super::blocked(&crate::tasks::find(task).await?)
         {
             crate::workflow::dispatch_with_host(host, task).await?;
         }
@@ -638,12 +619,13 @@ async fn candidate(
         return Ok(Some(pull.clone()));
     }
     let (ci, early_red) = if draft.return_findings() {
-        let early_red = if crate::tasks::find(task).await?.attention.is_none() {
+        let early_red = if super::blocked(&crate::tasks::find(task).await?) {
+            None
+        } else {
             match Ci::read(repository, &pull.base.name, head.clone()).await {
                 Ok(ci) => {
-                    let brief = super::red_ci::settled_failures_brief(
+                    super::red_ci::related_failures_brief(
                         &**host,
-                        reviews,
                         &RedCi {
                             task,
                             number: pull.number,
@@ -656,13 +638,10 @@ async fn candidate(
                             ci: &ci,
                         },
                     )
-                    .await;
-                    brief.map(|body| (body, ci.early_failure()))
+                    .await
                 }
                 Err(_) => None,
             }
-        } else {
-            None
         };
         (None, early_red)
     } else {
@@ -697,7 +676,7 @@ async fn candidate(
         return Ok(None);
     };
     let group = crate::tasks::find(task).await?;
-    if group.attention.is_some()
+    if super::blocked(&group)
         || group.merged_at.is_some()
         || group.ended_at.is_some()
         || (ci.as_ref().is_some_and(|ci| ci.green) && draft.needs_evidence && evidence.is_none())
@@ -719,10 +698,7 @@ async fn candidate(
         return Ok(Some(live));
     }
     if draft.return_findings() {
-        let (early_body, early_failed) = match early_red {
-            Some((body, failed)) => (Some(body), failed),
-            None => (None, None),
-        };
+        let (early_body, early_failed) = early_red.unzip();
         if let Some(failed) = early_failed.as_ref() {
             state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(failed))
                 .await?;
@@ -862,6 +838,18 @@ async fn reconcile_task(
         state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
 
+    Box::pin(super::route::refresh(
+        &**host,
+        super::route::Target {
+            task,
+            number,
+            head: &head,
+            repository,
+        },
+        &pull.base.name,
+    ))
+    .await?;
+
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
     if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
@@ -982,7 +970,8 @@ async fn reconcile_task(
         // A failed round leaves the head for a later event or tick; admission still goes on.
         let red = Box::pin(red_ci(repository, &pull, task, &recorded, ci, veto)).await;
         match &red {
-            // The task waits for shared repairs of its base branch or for CI to run again, which its refusal says.
+            // The task waits for shared repairs of its base branch, for CI to run again or for a person, which its refusal
+            // says.
             Ok(Red::Held) => return Ok(false),
             Ok(Red::Round(round)) => acted = *round,
             Ok(Red::Not) => {}
@@ -998,7 +987,7 @@ async fn reconcile_task(
                 Some(super::repairs::MAIN_RED) => {
                     red.is_err() || !ci.green || recorded.evicted_for_ci(&head)
                 }
-                Some(super::red_ci::CI_INFRA_FAILURE) => unsettled,
+                Some(super::red_ci::CI_INFRA_FAILURE | super::retry::CI_RETRY) => unsettled,
                 _ => false,
             };
             if keeps {
@@ -1133,7 +1122,7 @@ async fn admit_task(
         group: &group,
         ci,
     };
-    match admission.attempt(&mut target, pull, lock).await {
+    match Box::pin(admission.attempt(&mut target, pull, lock)).await {
         Err(refusal) if RECORDED.contains(&refusal.code) => {
             refuse(&**reviews, target, refusal.code).await?;
             Ok(false)

@@ -1040,6 +1040,79 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(other_ios.orbit_paths, set())
         self.assertTrue(other_ios.ios)
 
+    def scope(self, *paths, orbit=None):
+        """The published scope of a diff over the fake Conn graphs and an Orbit workspace."""
+        orbit = orbit or self.orbit
+        selection = self.select(*(set(paths) - surfaces.planner_inputs(set(paths))))
+        planned = plan.plan(orbit, None, selection.orbit_paths)
+        return surfaces.attribution_scope(
+            {"run": 1}, set(paths), self.graphs, selection, docs=planned.docs, orbit_known=set(orbit.paths),
+            orbit_direct=set(planned.direct), orbit_affected=set(planned.packages))
+
+    def test_attribution_uses_consumers_and_recent_peers(self):
+        """The planner's half: what a whole diff can break, to the package. The Hub compares it with recent peers
+        (crates/hub/src/api/extensions_tests/tasks_merge/red_ci.rs, the test of the same name)."""
+        self.orbit = orbit_workspace(self.root / "orbit", {
+            "orbit-proto": ("crates/proto", []),
+            "orbit-agent": ("crates/agent", ["orbit-proto"]),
+            "orbit-hub": ("crates/hub", ["orbit-agent"]),
+            "orbit-dns": ("crates/dns", []),
+        })
+        self.orbit.dev["orbit-dns"].add("orbit-proto")
+        # Prose reaches no package, whichever job runs a whole workspace.
+        prose = self.scope("docs/guide.md")
+        self.assertEqual((prose["direct"], prose["related"], prose["jobs"]), ([], [], ["Docs"]))
+        self.assertTrue(prose["complete"])
+        self.assertLessEqual({"conn-panel-browser", "orbit-agent", "conn-server"}, set(prose["known"]))
+        # Normal and build consumers follow transitively; a dev consumer is one hop.
+        self.assertEqual(self.scope("crates/proto/src/lib.rs")["related"], ["orbit-agent", "orbit-hub", "orbit-proto"])
+        dns = self.scope("crates/dns/src/lib.rs")
+        self.assertEqual((dns["direct"], dns["related"]), (["orbit-dns"], ["orbit-dns", "orbit-proto"]))
+        # A Conn crate reaches its users in the other workspaces, never the whole Desktop workspace its job tests.
+        wire = self.scope("conn/apps/server/crates/conn-ws/src/lib.rs")
+        self.assertEqual(wire["direct"], ["conn-ws"])
+        self.assertLessEqual({"conn-desktop", "conn-state", "conn-server"}, set(wire["related"]))
+        self.assertNotIn("conn-panel-browser", wire["related"])
+        self.assertIn("conn-panel-browser", wire["known"])
+        self.assertIn("conn-cache", self.scope("conn/crates/conn-testkit/src/lib.rs")["related"])
+        # Both ends of a rename, a deletion among them, and a change in both products.
+        both = self.scope("crates/dns/src/old.rs", "crates/agent/src/new.rs", "conn/crates/conn-theme/src/gone.rs")
+        self.assertEqual(both["direct"], ["conn-theme", "orbit-agent", "orbit-dns"])
+        self.assertEqual(both["paths"], sorted(both["paths"]))
+        self.assertEqual(len(both["paths"]), 3)
+        # A workspace manifest reaches every member.
+        self.assertIn("conn-panel-browser", self.scope("conn/apps/gpui/Cargo.lock")["related"])
+        # A planner or workflow edit relates to the planning jobs and the workflow it edits, and calls no package
+        # affected only because it runs every check.
+        planner = self.scope("tools/ci-plan/plan.py", "crates/dns/src/lib.rs")
+        self.assertEqual(planner["related"], dns["related"])
+        self.assertLessEqual({"Format and planner tests", "CI and monorepo tooling"}, set(planner["jobs"]))
+        self.assertIn("tools/ci-plan/plan.py", planner["paths"])
+        self.assertIn("Conn iOS / ", self.scope(".github/workflows/conn-ios-checks.yml")["jobs"])
+        # A path the selector does not know leaves the scope incomplete, so it proves nothing unrelated.
+        self.assertFalse(self.scope("newthing/file.txt")["complete"])
+
+    def test_scope_job_names_are_the_workflows_own(self):
+        root = Path(__file__).resolve().parents[2]
+        text = {f.name: f.read_text() for f in (root / ".github/workflows").glob("*.yml")}
+        for key, name in surfaces.SCOPE_JOBS.items():
+            with self.subTest(key):
+                caller, separator, job = name.partition(" / ")
+                self.assertIn(f"    name: {caller}\n", text["ci.yml"])
+                if separator and job:
+                    self.assertTrue(any(f"    name: {job}\n" in body for body in text.values()), job)
+
+    def test_the_hub_reads_the_scope_the_planner_writes(self):
+        root = Path(__file__).resolve().parents[2]
+        attribution = (root / "crates/ext-tasks/src/pulls/attribution.rs").read_text()
+        for prefix in surfaces.PLANNER_INPUTS:
+            self.assertIn(f'"{prefix}"', attribution)
+        reader = (root / "crates/hub-projects/src/github/actions/failures.rs").read_text()
+        self.assertIn(f"const SCOPE_VERSION: u32 = {surfaces.SCOPE_VERSION};", reader)
+        self.assertIn(f"const SCOPE_BYTES: usize = {surfaces.SCOPE_BYTES // 1024} * 1024;", reader)
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertIn(f"name: ci-scope-v{surfaces.SCOPE_VERSION}-attempt-${{{{ github.run_attempt }}}}", ci)
+
     def test_glob_star_does_not_cross_folders(self):
         self.assertTrue(surfaces.match("conn/README.md", "conn/*.md"))
         self.assertFalse(surfaces.match("conn/crates/a/README.md", "conn/*.md"))

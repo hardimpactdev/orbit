@@ -1,6 +1,7 @@
 //! Tasks' reactions to its pull requests on GitHub (`task/publish-and-merge`): one level-triggered reconciliation of each
 //! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the failures and holds
-//! it remembers between reads ([`state`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
+//! it remembers between reads ([`state`]), whose each red check is ([`attribution`], [`route`]) with the one rerun of what
+//! is not the task's ([`retry`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
 //!
 //! Queue admission also follows the [`TaskMergePolicy`]: the Project's `auto_merge` and its declared dependency groups.
 
@@ -23,15 +24,19 @@ use crate::github::{
     RepositoryClient, RequiredCheck,
 };
 
+mod attribution;
 mod reactive;
 mod red_ci;
 mod repairs;
+mod retry;
+mod route;
 mod state;
 
 #[cfg(test)]
 pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
 pub(crate) use repairs::MAIN_RED;
+pub(crate) use route::{asked, blocked};
 
 pub(super) const TASKS: &str = crate::SLUG;
 
@@ -612,6 +617,10 @@ async fn eligible_with(
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
+    let retry_pull = retry::Pull {
+        project: repository.project,
+        number: pull.number,
+    };
     if ci_gate == CiGate::Required {
         let green = match cached {
             Some(ci) if ci.head == head && ci.base == pull.base.name => ci.green,
@@ -624,6 +633,11 @@ async fn eligible_with(
         if !green {
             return Err(ci_not_green());
         }
+        // Green CI on a newer approved head ends the hold of a repeated failure; on the head it repeated on it does not.
+        retry::repaired(retry_pull, &head).await?;
+    }
+    if let Some(hold) = retry::hold(retry_pull).await? {
+        return Err(hold);
     }
     // A previous approval of a different revision must never admit a head
     // that moved independently of this task's publication.
@@ -662,6 +676,8 @@ struct Ci {
     /// Completed non-infrastructure failures across the head, preserved even while a required
     /// aggregate check is still pending. Admission ignores this field.
     early_failures: Vec<CheckRun>,
+    /// The workflow runs that report a required context, or `None` when every check is required.
+    required_runs: Option<BTreeSet<u64>>,
 }
 
 impl Ci {
@@ -764,6 +780,15 @@ impl Ci {
             .cloned()
             .collect();
         let mut failed_siblings = Vec::<CheckRun>::new();
+        let required_runs = (!required.is_empty()).then(|| {
+            runs.iter()
+                .filter(|run| {
+                    let app = run.app.as_ref().map(|app| app.id);
+                    required.iter().any(|check| check.matches(&run.name, app))
+                })
+                .filter_map(CheckRun::workflow_run)
+                .collect()
+        });
         let scope = match required {
             [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
                 CiScope::AllWithAggregate
@@ -819,6 +844,7 @@ impl Ci {
             statuses,
             failed_siblings,
             early_failures,
+            required_runs,
         }
     }
 }
@@ -1415,9 +1441,7 @@ mod tests {
         // Early diagnostics still preserve the real failed job and omit cancelled jobs.
         assert_eq!(ci.early_failures.len(), 1);
         assert_eq!(ci.early_failures[0].name, "CI and monorepo tooling");
-        assert_eq!(
-            ci.early_failure().map(|check| check.name),
-            Some("CI and monorepo tooling".into())
-        );
+        // Its workflow is known to feed the required aggregate.
+        assert_eq!(ci.required_runs, Some(BTreeSet::from([99])));
     }
 }

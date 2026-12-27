@@ -147,7 +147,7 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 Nothing here asks a real model, GitHub, S3 or Vaultwarden:
 
 - [scripted_model.py](fixtures/scripted_model.py) answers the agents, by the rules in [scripted_rules.json](fixtures/scripted_rules.json), and names the model and effort of each call. The pinned Claude and Codex, the forwarder and the Conn Server between them are real.
-- [github_app.py](fixtures/github_app.py) is GitHub for one synthetic App. Every Hub in a proof world is started with GitHub's address on its own loopback, so none can reach the real one.
+- [github_app.py](fixtures/github_app.py) is GitHub for one synthetic App. Every Hub in a proof world is started with GitHub's address on its own loopback, so none can reach the real one. It runs no workflow, so whose a red check is and its one rerun ([publish-and-merge](../docs/flows/task/publish-and-merge.mmd)) are proven by the Hub's Rust tests in `crates/hub/src/api/extensions_tests/tasks_merge/red_ci.rs` and by the first qualifying red run after a deployment.
 - [outside.py](fixtures/outside.py) also holds the documents' bucket. It checks the whole signature of every request.
 - [vault.py](fixtures/vault.py) is both the Bitwarden CLI and its server. Orbit pins no release of that CLI, so the world pins this file, and the proof covers all the Hub does around it but not Bitwarden's encryption.
 - [stub.py](fixtures/stub.py) answers what a proof tells it to, for everything smaller.

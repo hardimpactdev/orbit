@@ -1,0 +1,448 @@
+//! GitHub Actions as the fixture serves it for the published head: its run attempt, jobs, logs, planner scope and
+//! changed files, the recent runs of other work, and the rerun endpoints.
+//!
+//! Unless a test says otherwise, each red job fails in `src/lib.rs` of package `probe`, which the pull request changes,
+//! so its failure is the task's. A check that is red on the base branch failed the same way in a run of its own.
+
+use axum::response::{IntoResponse as _, Response};
+
+use super::*;
+
+/// The merge commit the head's checks ran on, and its tree.
+pub(super) const MERGE: &str = "9999999999999999999999999999999999999999";
+const TREE: &str = "8888888888888888888888888888888888888888";
+/// The head of another pull request.
+pub(super) const PEER_HEAD: &str = "7777777777777777777777777777777777777777";
+const PEER_MERGE: &str = "6666666666666666666666666666666666666666";
+/// Job IDs of the head's jobs without a log of their own, and how far an attempt moves them.
+const UNLOGGED: u64 = 100;
+const PER_ATTEMPT: u64 = 1000;
+/// The run of the first peer. Its one job is ten times its ID.
+const PEER: u64 = 100;
+const WORKFLOW: &str = ".github/workflows/ci.yml";
+
+/// A run of other work with one failed job.
+#[derive(Clone)]
+pub(super) struct Peer {
+    pub event: &'static str,
+    pub pull_request: Option<u64>,
+    pub branch: &'static str,
+    pub job: &'static str,
+    pub log: String,
+    pub hours_ago: i64,
+    pub scope: Option<Value>,
+    pub path: &'static str,
+}
+
+impl Peer {
+    /// A push to `main` that failed in `job` with `log`.
+    pub(super) fn main(job: &'static str, log: &str) -> Self {
+        Self {
+            event: "push",
+            pull_request: None,
+            branch: "main",
+            job,
+            log: log.into(),
+            hours_ago: 2,
+            scope: None,
+            path: "docs/a.md",
+        }
+    }
+
+    /// Pull request 300, which changes only prose, failed in `job` with `log`.
+    pub(super) fn pull(job: &'static str, log: &str) -> Self {
+        Self {
+            event: "pull_request",
+            pull_request: Some(300),
+            branch: "other-work",
+            scope: Some(scope(&["docs/a.md"], &[], &[])),
+            ..Self::main(job, log)
+        }
+    }
+}
+
+/// What the fixture's GitHub Actions remembers.
+#[derive(Default)]
+pub(super) struct Actions {
+    /// Reruns GitHub accepted: the head's attempt is one more.
+    pub reruns: u32,
+    /// GitHub still shows the failed attempt after it accepted a rerun, as it does for a moment.
+    pub lags: bool,
+    /// Every rerun request, answered or not.
+    pub requested: Vec<String>,
+    /// GitHub answers a rerun with this status instead of accepting it.
+    pub rerun_status: Option<u16>,
+    /// The installation did not approve Actions write access.
+    pub read_only: bool,
+    /// The planner's scope; `Some(Null)` for a run that published none.
+    pub scope: Option<Value>,
+    /// The changed files of pull request 61 to 63, `src/lib.rs` unless set.
+    pub files: Option<Vec<Value>>,
+    /// The whole log of a job, without the failure the fixture adds to every other one.
+    pub raw_logs: HashMap<&'static str, String>,
+    /// The steps of every head job, when a test sets them.
+    pub steps: Option<Value>,
+    pub peers: Vec<Peer>,
+    /// The checks that were red on the base branch, whose runs stay listed once it recovers.
+    pub base: std::collections::BTreeSet<&'static str>,
+}
+
+/// The nextest line of `test` failing in `package`.
+pub(super) fn failed(package: &str, test: &str) -> String {
+    format!("FAIL [   0.010s] {package} {test}\n##[error]Process completed with exit code 100.\n")
+}
+
+/// The log of a failed run of several tests.
+pub(super) fn failed_all(tests: &[(&str, &str)]) -> String {
+    let mut log: String = tests
+        .iter()
+        .map(|(package, test)| format!("FAIL [   0.010s] {package} {test}\n"))
+        .collect();
+    log.push_str("##[error]Process completed with exit code 100.\n");
+    log
+}
+
+/// The scope of a change to `paths` that `direct` packages own and `related` ones can feel.
+pub(super) fn scope(paths: &[&str], direct: &[&str], related: &[&str]) -> Value {
+    json!({
+        "version": 1, "repository": "acme/probe-project", "workflow": WORKFLOW, "paths": paths, "complete": true,
+        "jobs": [], "direct": direct, "related": related,
+        "known": ["conn-panel-device", "orbit-agent", "orbit-hub", "orbit-proto", "probe"],
+    })
+}
+
+fn head(github: &GitHub) -> String {
+    github
+        .pulls
+        .get(&61)
+        .map_or(HEAD, |pull| pull["head"]["sha"].as_str().unwrap())
+        .to_owned()
+}
+
+/// The job the fixture's red or logged run `name` reports on the head.
+pub(super) fn head_job(github: &GitHub, name: &str) -> Option<u64> {
+    let attempt = u64::from(attempt(github) - 1) * PER_ATTEMPT;
+    if let Some(job) = job_id(github, name) {
+        return Some(job + attempt);
+    }
+    let index = github
+        .actions
+        .iter()
+        .position(|(run, _, conclusion)| *run == name && *conclusion == Some("failure"))?;
+    let own_app = github
+        .check_apps
+        .get(name)
+        .is_none_or(|app| app["id"] == 15368);
+    own_app.then(|| JOB + UNLOGGED + attempt + u64::try_from(index).unwrap())
+}
+
+fn attempt(github: &GitHub) -> u32 {
+    if github.ci.lags {
+        1
+    } else {
+        github.ci.reruns + 1
+    }
+}
+
+fn workflow_run(github: &GitHub, name: &str) -> u64 {
+    github.workflow_runs.get(name).copied().unwrap_or(7)
+}
+
+fn run_json(github: &GitHub, id: u64) -> Value {
+    let any = |red: &dyn Fn(&ActionsRun) -> bool| {
+        github
+            .actions
+            .iter()
+            .any(|run| workflow_run(github, run.0) == id && red(run))
+    };
+    let working = any(&|run| run.1 != "completed");
+    let failed = any(&|run| !matches!(run.2, Some("success" | "skipped")));
+    let ended = if failed { "failure" } else { "success" };
+    json!({
+        "id": id, "run_attempt": attempt(github), "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
+        "head_sha": head(github), "head_branch": format!("{BRANCH}-61"), "event": "pull_request",
+        "status": if working { "in_progress" } else { "completed" },
+        "conclusion": (!working).then_some(ended), "pull_requests": [{"number": 61}],
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:01:00Z",
+    })
+}
+
+fn peer_json(id: u64, peer: &Peer) -> Value {
+    let at = Utc::now() - TimeDelta::hours(peer.hours_ago);
+    json!({
+        "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
+        "head_sha": PEER_HEAD, "head_branch": peer.branch, "event": peer.event, "status": "completed",
+        "conclusion": "failure", "created_at": at, "updated_at": at,
+        "pull_requests": peer.pull_request.map(|number| json!({"number": number})).into_iter().collect::<Vec<_>>(),
+    })
+}
+
+fn job_json(
+    run: u64,
+    attempt: u32,
+    id: u64,
+    name: &str,
+    sha: &str,
+    status: &str,
+    conclusion: Option<&str>,
+) -> Value {
+    json!({
+        "id": id, "run_id": run, "run_attempt": attempt, "name": name, "head_sha": sha, "labels": ["ubuntu-24.04"],
+        "status": status, "conclusion": conclusion, "created_at": "2026-01-01T00:00:00Z", "completed_at": Utc::now(),
+    })
+}
+
+/// The log a red job has unless a test gives it another one.
+fn own_failure(name: &str) -> String {
+    let test = format!("tests::{}", name.replace(' ', "_"));
+    format!(
+        "thread '{test}' (1) panicked at src/lib.rs:7:5:\n{}",
+        failed("probe", &test)
+    )
+}
+
+fn peer(github: &GitHub, id: u64) -> Option<Peer> {
+    let index = usize::try_from(id.checked_sub(PEER)?).ok()?;
+    let base = github
+        .ci
+        .base
+        .iter()
+        .map(|name| Peer::main(name, &own_failure(name)));
+    github.ci.peers.iter().cloned().chain(base).nth(index)
+}
+
+/// Runs 7 and 8 as the review evidence tests need them while no test set the head's own runs.
+fn settled_run(id: u64) -> Value {
+    let done = id == 7;
+    json!({
+        "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2, "head_sha": MOVED,
+        "event": "pull_request", "status": if done { "completed" } else { "in_progress" },
+        "conclusion": done.then_some("success"),
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:01:00Z"
+    })
+}
+
+fn settled_jobs(id: u64) -> Vec<Value> {
+    let verify = job_json(id, 1, JOB, "verify", MOVED, "completed", Some("success"));
+    let optional = job_json(id, 1, JOB + 1, "optional", MOVED, "in_progress", None);
+    if id == 7 {
+        vec![verify]
+    } else {
+        vec![verify, optional]
+    }
+}
+
+async fn runs(State(github): State<MockGitHub>) -> Json<Value> {
+    let mut github = github.lock().unwrap();
+    let red: Vec<_> = github
+        .commits
+        .values()
+        .flatten()
+        .filter(|(_, _, conclusion)| *conclusion == Some("failure"))
+        .map(|(name, ..)| *name)
+        .collect();
+    github.ci.base.extend(red);
+    let mut runs: Vec<_> = (PEER..)
+        .map_while(|id| Some(peer_json(id, &peer(&github, id)?)))
+        .collect();
+    // The head's own run is listed too and never counts.
+    runs.push(run_json(&github, 7));
+    Json(json!({"total_count": runs.len(), "workflow_runs": runs}))
+}
+
+async fn run(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Value> {
+    let github = github.lock().unwrap();
+    Json(match peer(&github, id) {
+        Some(peer) => peer_json(id, &peer),
+        None if github.actions.is_empty() => settled_run(id),
+        None => run_json(&github, id),
+    })
+}
+
+async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32)>) -> Response {
+    let github = github.lock().unwrap();
+    let jobs: Vec<Value> = if let Some(peer) = peer(&github, id) {
+        let mut job = job_json(
+            id,
+            1,
+            id * 10,
+            peer.job,
+            PEER_HEAD,
+            "completed",
+            Some("failure"),
+        );
+        job["completed_at"] = json!(Utc::now() - TimeDelta::hours(peer.hours_ago));
+        vec![job]
+    } else if github.actions.is_empty() {
+        settled_jobs(id)
+    } else if read != attempt(&github) {
+        return StatusCode::NOT_FOUND.into_response();
+    } else {
+        let sha = head(&github);
+        github
+            .actions
+            .iter()
+            .filter(|(name, ..)| workflow_run(&github, name) == id)
+            .filter_map(|(name, status, conclusion)| {
+                let mut job = job_json(
+                    id,
+                    read,
+                    head_job(&github, name)?,
+                    name,
+                    &sha,
+                    status,
+                    *conclusion,
+                );
+                if let Some(steps) = &github.ci.steps {
+                    job["steps"] = steps.clone();
+                }
+                Some(job)
+            })
+            .collect()
+    };
+    Json(json!({"total_count": jobs.len(), "jobs": jobs})).into_response()
+}
+
+async fn artifacts(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Value> {
+    let github = github.lock().unwrap();
+    let (published, sha) = match peer(&github, id) {
+        Some(peer) => (peer.scope.is_some(), PEER_HEAD.to_owned()),
+        None => (github.ci.scope != Some(Value::Null), head(&github)),
+    };
+    let artifacts: Vec<_> = published
+        .then(|| {
+            json!({"id": id, "name": "ci-scope-v1-attempt-1", "size_in_bytes": 500, "expired": false,
+                   "workflow_run": {"id": id, "head_sha": sha}})
+        })
+        .into_iter()
+        .collect();
+    Json(json!({"total_count": artifacts.len(), "artifacts": artifacts}))
+}
+
+async fn artifact(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Vec<u8> {
+    use std::io::Write as _;
+    let github = github.lock().unwrap();
+    let mut scope = match peer(&github, id) {
+        Some(peer) => peer.scope.clone().unwrap(),
+        None => github
+            .ci
+            .scope
+            .clone()
+            .unwrap_or_else(|| scope(&["src/lib.rs"], &["probe"], &["probe"])),
+    };
+    let peer = peer(&github, id);
+    scope["run"] = json!(id);
+    scope["attempt"] = json!(1);
+    scope["pull_request"] = json!(peer.as_ref().map_or(Some(61), |peer| peer.pull_request));
+    scope["base"] = json!(BASE);
+    scope["head"] = peer
+        .as_ref()
+        .map_or_else(|| json!(head(&github)), |_| json!(PEER_HEAD));
+    scope["merge"] = json!(if peer.is_some() { PEER_MERGE } else { MERGE });
+    scope["tree"] = json!(TREE);
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    archive
+        .start_file("scope.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(scope.to_string().as_bytes()).unwrap();
+    archive.finish().unwrap().into_inner()
+}
+
+async fn log(
+    State(github): State<MockGitHub>,
+    Path(job): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
+    let github = github.lock().unwrap();
+    if let Some(peer) = peer(&github, job / 10) {
+        return peer.log.into_response();
+    }
+    let named = github
+        .actions
+        .iter()
+        .find(|(name, ..)| head_job(&github, name) == Some(job));
+    if let Some(raw) = named.and_then(|(name, ..)| github.ci.raw_logs.get(name)) {
+        return raw.clone().into_response();
+    }
+    let index = usize::try_from((job - JOB) % PER_ATTEMPT).unwrap();
+    let mut log = match github.logs.values().nth(index).cloned() {
+        Some(Ok(log)) => log,
+        Some(Err(status)) => {
+            let refused = Json(json!({"message": "unavailable"}));
+            return (StatusCode::from_u16(status).unwrap(), refused).into_response();
+        }
+        None => String::new(),
+    };
+    if let Some((name, ..)) = named {
+        log.push('\n');
+        log.push_str(&own_failure(name));
+    }
+    log.into_response()
+}
+
+async fn rerun(
+    State(github): State<MockGitHub>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    request: axum::extract::Request,
+) -> Response {
+    assert_eq!(
+        request.headers()[AUTHORIZATION],
+        format!("Bearer {RERUN_TOKEN}")
+    );
+    let mut github = github.lock().unwrap();
+    github.ci.requested.push(uri.path().to_owned());
+    if let Some(status) = github.ci.rerun_status {
+        return (
+            StatusCode::from_u16(status).unwrap(),
+            Json(json!({"message": "refused"})),
+        )
+            .into_response();
+    }
+    github.ci.reruns += 1;
+    StatusCode::CREATED.into_response()
+}
+
+/// `GET /pulls/{number}/files`.
+pub(super) async fn files(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+) -> Json<Value> {
+    Json(json!(changed(&github.lock().unwrap(), number)))
+}
+
+pub(super) fn changed(github: &GitHub, number: u64) -> Vec<Value> {
+    let peer = github
+        .ci
+        .peers
+        .iter()
+        .find(|peer| number != 61 && peer.pull_request == Some(number));
+    match (peer, &github.ci.files) {
+        (Some(peer), _) => vec![json!({"filename": peer.path})],
+        (None, Some(files)) => files.clone(),
+        (None, None) => vec![json!({"filename": "src/lib.rs"})],
+    }
+}
+
+/// `GET /git/commits/{sha}` for the tested merges.
+pub(super) async fn commit(State(github): State<MockGitHub>, Path(sha): Path<String>) -> Response {
+    let head = match sha.as_str() {
+        MERGE => head(&github.lock().unwrap()),
+        PEER_MERGE => PEER_HEAD.to_owned(),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    Json(json!({"sha": sha, "tree": {"sha": TREE}, "parents": [{"sha": BASE}, {"sha": head}]}))
+        .into_response()
+}
+
+pub(super) fn routes() -> Router<MockGitHub> {
+    Router::new()
+        .route("/runs", get(runs))
+        .route("/runs/{id}", get(run))
+        .route("/runs/{id}/attempts/{attempt}/jobs", get(jobs))
+        .route("/runs/{id}/artifacts", get(artifacts))
+        .route("/runs/{id}/rerun-failed-jobs", post(rerun))
+        .route("/artifacts/{id}/zip", get(artifact))
+        .route("/jobs/{job}/logs", get(log))
+        .route("/jobs/{job}/rerun", post(rerun))
+}

@@ -382,7 +382,7 @@ fn actions(runs: &[CheckRun]) -> impl Iterator<Item = &CheckRun> {
 }
 
 /// Whether `task` is an active shared repair task.
-async fn repairing(task: i64) -> HostResult<bool> {
+pub(super) async fn repairing(task: i64) -> HostResult<bool> {
     Ok(sql(
         "SELECT EXISTS (SELECT 1 FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL)",
     )?

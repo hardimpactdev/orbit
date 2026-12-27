@@ -1068,3 +1068,336 @@ fn markerless_log_tail_redacts_credentials_crossing_the_tail_boundary() {
         "expected redacted authorization line:\n{excerpt}"
     );
 }
+
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ORBIT_RUNS: &str = "api.github.com/repositories/1486801149/actions/runs";
+
+fn orbit() -> Repository {
+    Repository::parse("hardimpactdev/orbit").unwrap()
+}
+
+/// Run 42 of the Orbit pull request 61 at `HEAD`.
+fn pull_run(attempt: u32) -> Value {
+    let mut run = run(42, attempt, "completed", json!("failure"));
+    run["path"] = json!(".github/workflows/ci.yml");
+    run["head_sha"] = json!(HEAD);
+    run["head_branch"] = json!("task-61");
+    run["pull_requests"] = json!([{"number": 61}]);
+    run
+}
+
+fn red_job(id: i64, attempt: u32, name: &str) -> Value {
+    let mut job = job(
+        id,
+        attempt,
+        "completed",
+        json!("failure"),
+        (json!(3), json!("r")),
+    );
+    job["name"] = json!(name);
+    job["head_sha"] = json!(HEAD);
+    job["labels"] = json!(["ubuntu-24.04"]);
+    job["completed_at"] = json!(Utc::now());
+    job["steps"] = json!([
+        {"name": "Set up job", "conclusion": "success"},
+        {"name": "Run actions/checkout@v7", "conclusion": "success"},
+        {"name": "Nextest and doctests", "conclusion": "failure"},
+    ]);
+    job
+}
+
+fn jobs_of(jobs: &[Value]) -> Value {
+    json!({"total_count": jobs.len(), "jobs": jobs})
+}
+
+fn scope_json(attempt: u32) -> Value {
+    json!({
+        "version": 1, "repository": "hardimpactdev/orbit", "workflow": ".github/workflows/ci.yml",
+        "run": 42, "attempt": attempt, "pull_request": 61, "base": SHA, "head": HEAD, "merge": SHA, "tree": SHA,
+        "paths": ["docs/index.mdx"], "complete": true, "jobs": ["Docs"], "direct": [], "related": [],
+        "known": ["conn-panel-device"],
+    })
+}
+
+/// `scope` as GitHub packs an artifact's one file.
+fn packed(name: &str, scope: &Value) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    archive
+        .start_file(name, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(scope.to_string().as_bytes()).unwrap();
+    archive.finish().unwrap().into_inner()
+}
+
+fn artifact(id: i64, name: &str, run: i64) -> Value {
+    json!({"id": id, "name": name, "size_in_bytes": 600, "expired": false,
+           "workflow_run": {"id": run, "head_sha": HEAD}})
+}
+
+/// The answers for one read of run 42 on Orbit: its jobs, their logs by job ID and its artifacts.
+fn orbit_api(
+    runs: client::Sequence,
+    attempt: u32,
+    jobs: &[Value],
+    logs: &[(i64, String)],
+    artifacts: &[Value],
+    scope: Vec<u8>,
+) -> client::HttpFake {
+    let mut http = client::fake()
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/installation",
+            json!({"id": INSTALLATION, "app_id": 77, "app_slug": "orbit-acme"}),
+        )
+        .with(MINT, mint_reply())
+        .with(
+            "api.github.com/repositories/1486801149",
+            json!({"id": REPOSITORY, "full_name": "hardimpactdev/orbit"}),
+        )
+        .with(&format!("{ORBIT_RUNS}/42"), runs)
+        .with(
+            &format!("{ORBIT_RUNS}/42/attempts/{attempt}/jobs?*"),
+            jobs_of(jobs),
+        )
+        .with(
+            &format!("{ORBIT_RUNS}/42/artifacts?*"),
+            json!({"total_count": artifacts.len(), "artifacts": artifacts}),
+        )
+        .with(
+            "api.github.com/repositories/1486801149/actions/artifacts/9/zip",
+            client::response().body(scope),
+        );
+    for (id, log) in logs {
+        http = http.with(
+            &format!("api.github.com/repositories/1486801149/actions/jobs/{id}/logs"),
+            client::response().body(log.clone()),
+        );
+    }
+    http.prevent_stray_requests()
+}
+
+fn check(job: u64, name: &str) -> orbit_extension::ci::FailedCheckRun {
+    orbit_extension::ci::FailedCheckRun {
+        job,
+        name: name.into(),
+        conclusion: "failure".into(),
+    }
+}
+
+/// Which tests failed is read from every failed job of the exact attempt, with no run, job or shard number in the
+/// identity, and evidence of another attempt, head or job is refused.
+#[laravel::test(app = crate::app::testing)]
+async fn failed_job_signature_is_attempt_bound() {
+    store_app(TEST_KEY).await;
+    let failed = |package: &str, test: &str| {
+        format!(
+            "2026-12-27T10:00:00.1Z \u{1b}[31m        FAIL\u{1b}[0m [   0.412s] ( 7/90) {package} {test}\n\
+             2026-12-27T10:00:01.1Z Summary [  9.000s] 90 tests run: 89 passed, 1 failed, 0 skipped\n\
+             2026-12-27T10:00:02.1Z GITHUB_TOKEN=ghs_syntheticprivatevalue\n\
+             2026-12-27T10:00:02.2Z ##[error]Process completed with exit code 100.\n"
+        )
+    };
+    // Four failed jobs, one more than a brief quotes; two shards of one job fail in different tests.
+    let names = [
+        "Rust tests (hub-1)",
+        "Rust tests (hub-3)",
+        "Rust tests (ext)",
+        "Docs",
+    ];
+    let read = async |first_id: i64, attempt: u32| {
+        let ids: Vec<i64> = (first_id..first_id + 4).collect();
+        let jobs: Vec<Value> = ids
+            .iter()
+            .zip(names)
+            .map(|(id, name)| red_job(*id, attempt, name))
+            .collect();
+        let logs = [
+            (ids[0], failed("orbit-hub", "api::a")),
+            (ids[1], failed("orbit-hub", "api::b")),
+            (ids[2], failed("orbit-ext-tasks", "queue::c")),
+            // Only an exit code: no identity to compare.
+            (
+                ids[3],
+                "##[error]Process completed with exit code 1.\n".into(),
+            ),
+        ];
+        let runs = client::sequence()
+            .push(pull_run(attempt))
+            .push(pull_run(attempt));
+        // The rerun of failed jobs keeps the plan of attempt 1.
+        let artifacts = [artifact(9, "ci-scope-v1-attempt-1", 42)];
+        let _http = orbit_api(
+            runs,
+            attempt,
+            &jobs,
+            &logs,
+            &artifacts,
+            packed("scope.json", &scope_json(1)),
+        );
+        let checks: Vec<_> = ids
+            .iter()
+            .zip(names)
+            .map(|(id, name)| check(u64::try_from(*id).unwrap(), name))
+            .collect();
+        failures::attempt(API, &orbit(), REPOSITORY, HEAD, 42, &checks)
+            .await
+            .unwrap()
+    };
+    let first = read(100, 1).await;
+    let second = read(200, 2).await;
+    assert_eq!((first.run, first.attempt, second.attempt), (42, 1, 2));
+    assert!(first.completed);
+    assert_eq!(first.scope.as_ref().unwrap().pull_request, 61);
+    assert_eq!(second.scope, first.scope);
+    let signatures = |read: &orbit_extension::ci::FailedAttempt| {
+        read.jobs
+            .iter()
+            .flat_map(|job| job.failures.iter().map(|failure| failure.signature.clone()))
+            .collect::<Vec<_>>()
+    };
+    let found = signatures(&first);
+    assert_eq!(found, signatures(&second), "the identity survives a rerun");
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        (
+            found[0].job.as_str(),
+            found[0].platform.as_str(),
+            found[0].suite.as_str()
+        ),
+        ("Rust tests (hub)", "linux", "orbit-hub")
+    );
+    assert_eq!(found[0].job, found[1].job);
+    assert_ne!(found[0], found[1], "two tests of one job are two failures");
+    assert!(
+        first.jobs[..3]
+            .iter()
+            .all(|job| job.complete && !job.before_checkout)
+    );
+    assert!(!first.jobs[3].complete && first.jobs[3].failures.is_empty());
+    assert!(!format!("{first:?}").contains("syntheticprivatevalue"));
+
+    // Another head, a rerun during the read, a job of another attempt, a copied name and another conclusion.
+    let log = [(100, failed("orbit-hub", "api::a"))];
+    let job = [red_job(100, 1, names[0])];
+    let scope = packed("scope.json", &scope_json(1));
+    let refused = async |runs: client::Sequence, head: &str, wanted| {
+        let _http = orbit_api(runs, 1, &job, &log, &[], scope.clone());
+        failures::attempt(API, &orbit(), REPOSITORY, head, 42, &[wanted]).await
+    };
+    let same = || client::sequence().push(pull_run(1)).push(pull_run(1));
+    let mut cancelled = check(100, names[0]);
+    cancelled.conclusion = "cancelled".into();
+    for (runs, head, wanted) in [
+        (same(), SHA, check(100, names[0])),
+        (
+            client::sequence().push(pull_run(1)).push(pull_run(2)),
+            HEAD,
+            check(100, names[0]),
+        ),
+        (same(), HEAD, check(101, names[0])),
+        (same(), HEAD, check(100, "Docs")),
+        (same(), HEAD, cancelled),
+    ] {
+        assert_eq!(
+            refused(runs, head, wanted).await,
+            Err(ReadError::Unavailable)
+        );
+    }
+
+    // A scope that is not exactly this run's, or not exactly the schema, is no scope.
+    let with_scope = async |artifacts: &[Value], bytes: Vec<u8>| {
+        let _http = orbit_api(same(), 1, &job, &log, artifacts, bytes);
+        failures::attempt(API, &orbit(), REPOSITORY, HEAD, 42, &[check(100, names[0])])
+            .await
+            .unwrap()
+            .scope
+    };
+    let own = [artifact(9, "ci-scope-v1-attempt-1", 42)];
+    assert!(with_scope(&own, scope.clone()).await.is_some());
+    for (field, value) in [
+        ("version", json!(2)),
+        ("run", json!(41)),
+        ("attempt", json!(2)),
+        ("head", json!(SHA)),
+        ("repository", json!("someone/orbit")),
+        ("workflow", json!(".github/workflows/other.yml")),
+        ("unexpected", json!(true)),
+    ] {
+        let mut changed = scope_json(1);
+        changed[field] = value;
+        let bytes = packed("scope.json", &changed);
+        assert_eq!(with_scope(&own, bytes).await, None, "{field}");
+    }
+    assert_eq!(
+        with_scope(&own, packed("other.json", &scope_json(1))).await,
+        None
+    );
+    let mut large = own.clone();
+    large[0]["size_in_bytes"] = json!(1 << 30);
+    let twice = [own[0].clone(), artifact(10, "ci-scope-v1-attempt-1", 42)];
+    let later = [artifact(9, "ci-scope-v1-attempt-2", 42)];
+    let foreign = [artifact(9, "ci-scope-v1-attempt-1", 41)];
+    for artifacts in [&large[..], &twice, &later, &foreign, &[]] {
+        assert_eq!(
+            with_scope(artifacts, scope.clone()).await,
+            None,
+            "{artifacts:?}"
+        );
+    }
+}
+
+/// Each runner's own words give the package and test; a log that shows fewer failures than it counts is incomplete.
+#[test]
+fn failure_logs_name_the_package_and_test_of_every_runner() {
+    let read = |log: &str| {
+        let read = failure_log::read(log);
+        let found: Vec<_> = read
+            .found
+            .iter()
+            .map(|f| format!("{}|{}|{}", f.suite, f.identity, f.files.join(",")))
+            .collect();
+        (found, read.complete)
+    };
+    let one = |text: &str| (vec![text.to_owned()], true);
+    // `cargo test` names the package only after the test binary.
+    let libtest = "test tests::hub_hosts::hub_host_reconnects ... FAILED\n\nfailures:\n\n---- tests::hub_hosts::hub_host_reconnects stdout ----\nthread 'tests::hub_hosts::hub_host_reconnects' (81) panicked at crates/conn-panel-device/src/tests/hub_hosts.rs:201:5:\nboom\n\nfailures:\n    tests::hub_hosts::hub_host_reconnects\n\ntest result: FAILED. 9 passed; 1 failed; 0 ignored\n\nerror: test failed, to rerun pass `-p conn-panel-device --lib`\n";
+    assert_eq!(
+        read(libtest),
+        one(
+            "conn-panel-device|tests::hub_hosts::hub_host_reconnects|crates/conn-panel-device/src/tests/hub_hosts.rs"
+        )
+    );
+    assert!(!read(&libtest.replace("1 failed", "2 failed")).1);
+    assert_eq!(
+        read(
+            "error[E0425]: cannot find value `x`\n   --> crates/hub/src/api.rs:12:5\nwarning: unused\n  --> crates/hub/src/b.rs:1:1\nerror: could not compile `orbit-hub` (lib) due to 1 previous error; 1 warning emitted\n"
+        ),
+        one(
+            "orbit-hub|error[E0425]: cannot find value `x` in crates/hub/src/api.rs|crates/hub/src/api.rs"
+        )
+    );
+    assert_eq!(
+        read("Diff in /home/runner/work/orbit/orbit/crates/hub/src/api.rs:7:\n"),
+        one("rustfmt|unformatted crates/hub/src/api.rs|crates/hub/src/api.rs")
+    );
+    assert_eq!(
+        read(
+            "FAIL: test_a (test_surfaces.SelectorTests.test_a)\n  File \"/home/runner/work/orbit/orbit/tools/ci-plan/test_surfaces.py\", line 9, in test_a\nFAILED (failures=1)\n"
+        ),
+        one("unittest|test_surfaces.SelectorTests.test_a|tools/ci-plan/test_surfaces.py")
+    );
+    assert_eq!(
+        read("proofs/offline/a.test.ts:\n(fail) engine > stops [1.20ms]\n 1 fail\n"),
+        one("bun|engine > stops|proofs/offline/a.test.ts")
+    );
+    // nextest repeats each failed test in libtest's words.
+    let nextest = "FAIL [ 0.1s] orbit-agent::bin/orbit-agent macos::scaleset::tests::drains\ntest macos::scaleset::tests::drains ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\nSummary [ 1s] 2 tests run: 1 passed, 1 failed, 0 skipped\n";
+    assert_eq!(
+        read(nextest),
+        one("orbit-agent|orbit-agent::bin/orbit-agent macos::scaleset::tests::drains|")
+    );
+    assert_eq!(
+        read("##[error]Process completed with exit code 1.\n"),
+        (vec![], false)
+    );
+}

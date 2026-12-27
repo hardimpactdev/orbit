@@ -81,6 +81,35 @@ fn github_runner_error(error: crate::github::GitHubError) -> Refusal {
     }
 }
 
+/// The Project's GitHub App repository and GitHub's ID of it, for an Actions read or a rerun.
+async fn actions_repository(
+    project: i64,
+    repository_id: u64,
+) -> HostResult<(crate::github::Repository, i64)> {
+    outside_transaction()?;
+    let repository = projects::get_project_by_id(project)
+        .await
+        .map_err(db_error)?
+        .as_ref()
+        .and_then(crate::github::token::project_repository)
+        .ok_or_else(|| {
+            Refusal::conflict(
+                "source.github_app_required",
+                "The Project has no GitHub App repository.",
+            )
+        })?;
+    let id = i64::try_from(repository_id).map_err(|_| actions_unavailable(&"invalid ID"))?;
+    Ok((repository, id))
+}
+
+fn actions_unavailable(error: &dyn std::fmt::Display) -> Refusal {
+    Refusal::new(
+        502,
+        "github.unavailable",
+        format!("Could not use GitHub Actions: {error}."),
+    )
+}
+
 fn project_facts(project: projects::Project) -> ProjectFacts {
     let github_repository = crate::github::token::project_repository(&project)
         .map(|repository| format!("{}/{}", repository.owner, repository.name));
@@ -229,6 +258,62 @@ impl Resources for HubResources {
             )
             .await
             .map_err(|_| unavailable())
+        })
+    }
+
+    fn github_failed_attempt(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: Commit,
+        run: u64,
+        checks: Vec<orbit_extension::ci::FailedCheckRun>,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailedAttempt>> {
+        Box::pin(async move {
+            let (repository, id) = actions_repository(project, repository_id).await?;
+            crate::github::actions::failures::attempt(
+                &self.state.github_api,
+                &repository,
+                id,
+                head.as_str(),
+                run,
+                &checks,
+            )
+            .await
+            .map_err(|error| actions_unavailable(&error))
+        })
+    }
+
+    fn github_failure_history(
+        &self,
+        project: i64,
+        repository_id: u64,
+        query: orbit_extension::ci::FailureHistoryQuery,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailureHistory>> {
+        Box::pin(async move {
+            let (repository, id) = actions_repository(project, repository_id).await?;
+            crate::github::actions::failures::history(
+                &self.state.github_api,
+                &repository,
+                id,
+                &query,
+            )
+            .await
+            .map_err(|error| actions_unavailable(&error))
+        })
+    }
+
+    fn github_rerun_failed_jobs(
+        &self,
+        project: i64,
+        repository_id: u64,
+        rerun: orbit_extension::ci::FailedJobsRerun,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::RerunOutcome>> {
+        Box::pin(async move {
+            let (repository, id) = actions_repository(project, repository_id).await?;
+            crate::github::actions::failures::rerun(&self.state.github_api, &repository, id, &rerun)
+                .await
+                .map_err(|error| actions_unavailable(&error))
         })
     }
 

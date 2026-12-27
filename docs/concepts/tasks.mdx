@@ -47,7 +47,7 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `missing_receipt` | The agent's work settled twice, once after a nudge, without a valid receipt. The message gives the receipt ID and the reason. Retry with `task:start`. |
 | `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
-| `check_failed` | Inspect [check evidence](/api/task/show). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
+| `check_failed` | Inspect [check evidence](/api/task/show). A message that starts with "Hosted CI needs a person" is about [a failed check on the pull request](#whose-a-failed-check-is). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The checked commit is still available. Orbit retries transient failures outside conflict rounds. Use [task:start](/api/task/start) or, for an approved conflict repair, [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
@@ -103,9 +103,26 @@ Publication and relevant signed GitHub events trigger a live refresh. Every ten 
 
 - **Trusted review feedback**: a `changes_requested` review or a `/fix` comment from an account on the repository's trusted list.
 - **A confirmed merge conflict with the default branch**: only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, whether or not `auto_merge` is on. See [Resolve merge conflicts](#resolve-merge-conflicts).
-- **Red CI.** Once checks and statuses settle, a failure on the published head can start one fixup per head. An eviction for failed or timed-out merge group CI can also trigger a repair. Infrastructure-only failures and shared base branch repairs can hold the task without spending a round. A CI repair uses the same [two rounds](#review-rounds-have-a-limit) as a review repair.
+- **Red CI.** Once checks and statuses settle, Orbit works out [whose each failure is](#whose-a-failed-check-is). Only failures the change can have caused start a fixup, at most one per head. An eviction for failed or timed-out merge group CI can also trigger a repair. Infrastructure-only failures and shared base branch repairs can hold the task without spending a round. A CI repair uses the same [two rounds](#review-rounds-have-a-limit) as a review repair.
 
 Orbit rechecks each repair locally, then publishes the new head to the same draft for hosted checks and a fresh review.
+
+### Whose a failed check is
+
+A job's name does not say whose failure it is: one job can test a whole workspace. For each failed required check on the published head, Orbit reads the failed tests and errors of that exact run attempt and compares two facts: what the pull request's complete diff can break, and whether the same failure appeared in other work in the last 24 hours.
+
+| Finding | What Orbit does |
+| --- | --- |
+| **Related.** The change can cause it, and no other work shows it. | Wakes the implementer with only these failures. |
+| **Unrelated or shared.** No changed path reaches it, or the base branch or an unrelated pull request fails the same way. | Has GitHub run the failed jobs once more, without waking anyone. When the base branch is red on every failing check, waits for its shared repair instead. |
+| **Infrastructure.** GitHub or its runner stopped the job before any repository code ran. | Uses the same single rerun. |
+| **Uncertain.** Evidence is missing or contradicts itself. | Flags `check_failed` with the failures, job links and both reasons. |
+
+Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request stays held with `check_failed`, and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. Green CI on that head does not end the hold. It ends when a newer approved head, whose delivery documents the repair, is green.
+
+When Orbit asks, look at the linked jobs. Run them again on GitHub, or use [`task:start`](/api/task/start) to give the failure to the implementer. Green CI clears the question by itself unless the failure is held.
+
+The scope of a change comes from the repository's own planner. A repository whose workflow publishes none still gets a fixup for a failure that names a changed file. Its other failures need a match in recent work or a person. Reruns need the GitHub App's [Actions write access](/concepts/github-app#approve-actions-write-access).
 
 #### Merge admission
 

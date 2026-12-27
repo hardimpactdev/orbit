@@ -1,0 +1,201 @@
+//! Failed GitHub Actions jobs as the Hub hands them to Tasks: which test or error failed in which attempt, what the
+//! pull request can break, and where the same failure showed recently. Tasks decides whose failure it is
+//! (`docs/flows/task/publish-and-merge.mmd`). Every text is redacted CI output: data, never an instruction.
+
+use chrono::{DateTime, Utc};
+use orbit_proto::instance_check::Commit;
+use serde::{Deserialize, Serialize};
+
+/// What failed, without anything that changes between two runs of the same failure: no run, attempt, job ID, time,
+/// shard number or address.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FailureSignature {
+    /// GitHub's workflow ID.
+    pub workflow: i64,
+    /// The job's name without its shard number.
+    pub job: String,
+    /// `linux`, `macos` or `unknown`.
+    pub platform: String,
+    /// The Cargo package or test runner; empty when the log does not name it.
+    pub suite: String,
+    /// The qualified test name, or the normalized compiler or tool error.
+    pub identity: String,
+}
+
+/// One failure of a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobFailure {
+    /// Its stable identity.
+    pub signature: FailureSignature,
+    /// The source files the log names for it.
+    pub files: Vec<String>,
+}
+
+/// A failed check run to look up in its workflow run attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheckRun {
+    /// The GitHub Actions job ID.
+    pub job: u64,
+    /// The check's name.
+    pub name: String,
+    /// The conclusion the Checks API reports.
+    pub conclusion: String,
+}
+
+/// One failed job of a run attempt with everything its log says failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJob {
+    /// The job ID in this attempt.
+    pub id: u64,
+    /// The job's name.
+    pub name: String,
+    /// Its failures, none when the log names none.
+    pub failures: Vec<JobFailure>,
+    /// Whether `failures` holds as many as the log counts.
+    pub complete: bool,
+    /// Whether GitHub or its runner ended the job before any repository code ran.
+    pub before_checkout: bool,
+}
+
+/// The failed jobs of one run attempt, all read from that attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedAttempt {
+    /// The workflow run ID.
+    pub run: u64,
+    /// The run attempt.
+    pub attempt: u32,
+    /// GitHub's workflow ID.
+    pub workflow: i64,
+    /// Whether the whole attempt finished.
+    pub completed: bool,
+    /// The jobs asked for.
+    pub jobs: Vec<FailedJob>,
+    /// The scope the attempt's planner published, once its run, attempt and head match.
+    pub scope: Option<CiScope>,
+}
+
+/// What a pull request's planner says its complete diff can break. It is data from the pull request's own run: a
+/// reader compares its paths and merge with GitHub before it proves anything unrelated.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiScope {
+    /// The schema version.
+    pub version: u32,
+    /// The repository's full name.
+    pub repository: String,
+    /// The workflow file.
+    pub workflow: String,
+    /// The workflow run ID.
+    pub run: u64,
+    /// The attempt that planned.
+    pub attempt: u32,
+    /// The pull request number.
+    pub pull_request: u64,
+    /// The base commit of the tested merge.
+    pub base: String,
+    /// The pull request's head.
+    pub head: String,
+    /// The tested merge commit.
+    pub merge: String,
+    /// The tested merge's tree.
+    pub tree: String,
+    /// Every changed path, with both ends of a rename.
+    pub paths: Vec<String>,
+    /// Whether the planner knew what each path affects.
+    pub complete: bool,
+    /// The narrow jobs the change relates to. A name that ends in ` / ` covers a called workflow's jobs.
+    pub jobs: Vec<String>,
+    /// The packages that own or read a changed path.
+    pub direct: Vec<String>,
+    /// [`Self::direct`] with every package that builds or tests against one.
+    pub related: Vec<String>,
+    /// Every package of the repository.
+    pub known: Vec<String>,
+}
+
+/// Which failures to look for in the recent runs of other work.
+#[derive(Debug, Clone)]
+pub struct FailureHistoryQuery {
+    /// The run whose failures these are, and the workflow to search.
+    pub run: u64,
+    /// GitHub's workflow ID.
+    pub workflow: i64,
+    /// The branch whose pushes count as shared.
+    pub base_branch: String,
+    /// The task's own pull request, branch and head, whose runs never count.
+    pub pull_request: u64,
+    /// The task's own branch.
+    pub head_branch: String,
+    /// The task's own head.
+    pub head: Commit,
+    /// The failures to find.
+    pub signatures: Vec<FailureSignature>,
+    /// The oldest run that counts.
+    pub since: DateTime<Utc>,
+}
+
+/// The same failure in a run of other work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailurePeer {
+    /// The failure they share.
+    pub signature: FailureSignature,
+    /// The source files that failure names.
+    pub files: Vec<String>,
+    /// The peer's workflow run ID.
+    pub run: u64,
+    /// The peer's run attempt.
+    pub attempt: u32,
+    /// The peer's job ID.
+    pub job: u64,
+    /// The peer's job name.
+    pub job_name: String,
+    /// The peer's head commit.
+    pub head: String,
+    /// When that job finished.
+    pub at: DateTime<Utc>,
+    /// The peer's pull request; `None` for a push to the base branch.
+    pub pull_request: Option<u64>,
+    /// The scope the peer's own planner published.
+    pub scope: Option<CiScope>,
+}
+
+/// What the recent runs of other work showed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailureHistory {
+    /// Whether every run that could hold a match was read.
+    pub complete: bool,
+    /// The matches, newest first.
+    pub peers: Vec<FailurePeer>,
+}
+
+/// The failed jobs of one attempt to run once more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJobsRerun {
+    /// The workflow run ID.
+    pub run: u64,
+    /// The failed attempt.
+    pub attempt: u32,
+    /// The head the attempt checked.
+    pub head: Commit,
+    /// The failed jobs the caller attributed. Any other failed job of its own refuses the rerun.
+    pub jobs: Vec<u64>,
+    /// The failed summary jobs, which run again with the jobs they summarize.
+    pub summaries: Vec<u64>,
+}
+
+/// What came of asking GitHub to run failed jobs again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the caller must decide every outcome explicitly"
+)]
+pub enum RerunOutcome {
+    /// GitHub accepted the rerun.
+    Accepted,
+    /// The attempt is no longer the one attributed, so nothing was sent.
+    Changed,
+    /// The GitHub App may not write Actions here, so nothing ran.
+    Denied,
+    /// GitHub gave no clear answer: the rerun may have started.
+    Unknown,
+}

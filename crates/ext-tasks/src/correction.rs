@@ -501,7 +501,7 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
     // Only the open pull request's own head takes a round, as trusted GitHub feedback does, and only while no
     // publication, conflict round or attention holds the task. An approval whose publication has not finished waits.
     if !publish::started(task.id).await?
-        || task.attention.is_some()
+        || crate::pulls::blocked(task)
         || recorded.commit != approval.commit
         || !workflow::conflict_view(task.id)
             .await?

@@ -207,6 +207,30 @@ jobs:
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
+      # What this pull request can break, for the Hub to compare a red check with. It decides no check:
+      # without it the Hub asks a person instead of guessing.
+      - name: Write failure attribution scope
+        id: scope
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUSTUP_AUTO_INSTALL: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-scope"
+          python3 tools/ci-plan/plan.py --scope "$RUNNER_TEMP/ci-scope/scope.json"
+      - name: Publish failure attribution scope
+        if: steps.scope.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-scope-v1-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-scope/scope.json
+          if-no-files-found: error
+          retention-days: 3
       - name: Plan releases
         id: release_plan
         env:

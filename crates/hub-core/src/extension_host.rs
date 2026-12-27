@@ -387,6 +387,29 @@ pub trait Resources: Send + Sync + 'static {
         checks: Vec<orbit_extension::ActionCheck>,
     ) -> BoxFuture<'_, HostResult<String>>;
 
+    fn github_failed_attempt(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        run: u64,
+        checks: Vec<orbit_extension::ci::FailedCheckRun>,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailedAttempt>>;
+
+    fn github_failure_history(
+        &self,
+        project: i64,
+        repository_id: u64,
+        query: orbit_extension::ci::FailureHistoryQuery,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailureHistory>>;
+
+    fn github_rerun_failed_jobs(
+        &self,
+        project: i64,
+        repository_id: u64,
+        rerun: orbit_extension::ci::FailedJobsRerun,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::RerunOutcome>>;
+
     fn github_job_log_tail(
         &self,
         project: i64,
@@ -557,6 +580,38 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources
             .github_review_evidence(project, repository_id, head, checks)
     }
+    fn github_failed_attempt(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        run: u64,
+        checks: Vec<orbit_extension::ci::FailedCheckRun>,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailedAttempt>> {
+        self.resources
+            .github_failed_attempt(project, repository_id, head, run, checks)
+    }
+
+    fn github_failure_history(
+        &self,
+        project: i64,
+        repository_id: u64,
+        query: orbit_extension::ci::FailureHistoryQuery,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailureHistory>> {
+        self.resources
+            .github_failure_history(project, repository_id, query)
+    }
+
+    fn github_rerun_failed_jobs(
+        &self,
+        project: i64,
+        repository_id: u64,
+        rerun: orbit_extension::ci::FailedJobsRerun,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::RerunOutcome>> {
+        self.resources
+            .github_rerun_failed_jobs(project, repository_id, rerun)
+    }
+
     fn github_job_log_tail(
         &self,
         project: i64,
