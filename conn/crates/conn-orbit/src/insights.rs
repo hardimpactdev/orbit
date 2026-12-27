@@ -131,8 +131,8 @@ fn raw_value(summary: &InsightsSummary, id: InsightId) -> Option<f64> {
         InsightId::Spent => summary.tokens,
         InsightId::Tokens => summary.tokens_per_merged_pr,
         InsightId::Wasted => summary.wasted_share,
-        // Ready to deployed once Orbit stamps deploys (6041); ready to merged until then.
-        InsightId::Delivery => summary.delivery_time_ms.or(summary.lead_time_ms),
+        // Started to done (merged or completed).
+        InsightId::Delivery => summary.delivery_time_ms,
         InsightId::FirstPass => summary.pr_first_pass,
         // PR opened to merged (6042). Orbit's `merge_wait_ms` measures from settled subtasks.
         InsightId::MergeWait => summary.pr_merge_wait_ms,
@@ -712,17 +712,17 @@ mod tests {
     }
 
     #[test]
-    fn runs_delivery_time_to_deployed_once_reported_else_to_merged() {
+    fn uses_delivery_time_without_falling_back_to_lead_time() {
         let i = insights();
         assert_eq!(
             insight_result(Some(&i), InsightId::Delivery),
-            result(Some(100.0), Some(-50.0))
+            result(None, None)
         );
-        let mut deployed = insights();
-        deployed.current.delivery_time_ms = Some(300.0);
-        deployed.previous.delivery_time_ms = Some(400.0);
+        let mut delivered = insights();
+        delivered.current.delivery_time_ms = Some(300.0);
+        delivered.previous.delivery_time_ms = Some(400.0);
         assert_eq!(
-            insight_result(Some(&deployed), InsightId::Delivery),
+            insight_result(Some(&delivered), InsightId::Delivery),
             result(Some(300.0), Some(-25.0))
         );
     }
@@ -907,7 +907,7 @@ mod tests {
                 point("2026-11-16", 0.0),
                 point("2026-11-17", 0.0),
                 point("2026-11-18", 0.0),
-                point("2026-11-19", 300.0),
+                point("2026-11-19", 0.0),
             ])
         );
         assert_eq!(

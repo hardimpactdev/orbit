@@ -1007,8 +1007,11 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
     -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
-    -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
-mkdir "$tmp/running"
+    -e "s|/proc/\$pid/exe|$tmp/exe/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
+# As /proc/<pid>/exe, a unit's executable is a link: to its own running binary, or to systemd-executor mid-restart.
+mkdir -p "$tmp/running/bin" "$tmp/exe" "$tmp/lib/systemd"
+echo systemd >"$tmp/lib/systemd/systemd-executor"
+for unit in nats-server orbit-hub; do ln -s "$tmp/running/bin/$unit" "$tmp/exe/$unit"; done
 : >"$tmp/orbit-hub.service"
 cat >"$tmp/chown" <<'SH'
 #!/bin/sh
@@ -1030,12 +1033,18 @@ case "$1" in
   restart)
     echo "$2" >>"$RT_TEST/restarts"
     echo "restart $2" >>"$RT_TEST/events"
-    cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/$2"
+    cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/bin/$2"
     ;;
   *) exit 1 ;;
 esac
 SH
-chmod +x "$tmp"/{chown,incus,systemctl}
+# The refresh waits for a unit that is mid-restart: the wait is when $executor leaves systemd-executor for its binary.
+cat >"$tmp/sleep" <<'SH'
+#!/bin/sh
+[ -n "${executor:-}" ] || exec /bin/sleep "$@"
+ln -sfn "$RT_TEST/../running/bin/$executor" "$RT_TEST/../exe/$executor"
+SH
+chmod +x "$tmp"/{chown,incus,systemctl,sleep}
 refresh() {
     : >"$RT_TEST/restarts"
     : >"$RT_TEST/events"
@@ -1069,8 +1078,12 @@ echo newer >"$tmp/release/orbit-hub"
 for unit in nats-server orbit-hub; do
     refresh "$unit"$'\n' "$unit"
     refresh '' "$unit" "$unit"
-    echo stale >"$tmp/running/$unit"
+    echo stale >"$tmp/running/bin/$unit"
     refresh "$unit"$'\n'
+    # A unit read between fork and exec runs systemd-executor, not a stale binary: no second restart.
+    ln -sfn "$tmp/lib/systemd/systemd-executor" "$tmp/exe/$unit"
+    executor=$unit refresh ''
+    [ "$tmp/exe/$unit" -ef "$tmp/running/bin/$unit" ]
 done
 
 # Broker config rendering, validation, atomic replacement, and restart ordering in orbit-runtime-refresh.

@@ -86,7 +86,7 @@
   "fleets": {
     "reason": "The nested proof fleets and their seeds: the guest and node called gateway, its orbit-gateway unit, files and binaries.",
     "files": {
-      "crates/agent/src/executor/instance/fleet.rs": {"gateway": 43, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 17, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
+      "crates/agent/src/executor/instance/fleet.rs": {"gateway": 43, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 14, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
       "crates/agent/src/executor/instance/fleet/published.rs": {"orbit-gateway": 3, "orbit-gateway-x": 6},
       "crates/agent/src/executor/instance/fleet/runtime.rs": {"gateway": 16, "gateway_sha256": 2, "orbit-gateway": 21},
       "crates/hub-core/src/db/nested_fleets.rs": {"gateway": 2},
@@ -483,7 +483,7 @@
       "crates/hub/src/api/tasks_extension_tests.rs": {"Gateway": 1},
       "crates/hub/src/api/tests.rs": {"gateway": 30},
       "crates/hub/src/api/tests/route_inventory_tests.rs": {"gateway": 1},
-      "crates/hub/src/app.rs": {"factory_": 1, "factory_ci_places": 4, "factory_dependency_merges": 2, "factory_first_ci": 4, "factory_main_repairs": 4, "factory_maintenance_rounds": 2, "factory_project_observations": 2, "factory_project_settings": 5, "factory_pull_state": 4, "gateway": 13, "gateway_": 1, "gateway_fleet_rollout": 2, "gateway_release": 1, "gateway_release_automation": 3, "gateway_releases": 2, "gateway_url": 2, "last_rolled_out_gateway_sha": 1, "technician_cleanup": 1},
+      "crates/hub/src/app.rs": {"factory_": 1, "factory_ci_places": 3, "factory_dependency_merges": 1, "factory_first_ci": 3, "factory_main_repairs": 3, "factory_maintenance_rounds": 1, "factory_project_observations": 1, "factory_project_settings": 4, "factory_pull_state": 3, "gateway": 13, "gateway_": 1, "gateway_fleet_rollout": 1, "gateway_release": 1, "gateway_release_automation": 3, "gateway_releases": 2, "gateway_url": 2, "last_rolled_out_gateway_sha": 1, "technician_cleanup": 1},
       "crates/hub/src/core_tests/core_nats_websockets.rs": {"gateway": 1, "gateway-key": 1, "gateway-secret": 1},
       "crates/hub/src/core_tests/core_pki.rs": {"gateway": 1},
       "crates/hub/src/core_tests/core_realtime.rs": {"station": 1},

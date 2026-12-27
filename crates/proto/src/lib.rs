@@ -1350,12 +1350,34 @@ impl ScheduleRunStatus {
     }
 }
 
+/// What started a run of a Schedule's service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleRunTrigger {
+    /// Its timer.
+    Timer,
+    /// `schedule.run`, or an operator on the machine.
+    Manual,
+}
+
+impl ScheduleRunTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// One ended run of a Schedule's service, on a Node or in an Instance. It replaces the old agent's
 /// `POST /schedules/{id}/complete`. Values never hold the command or its output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleRun {
     pub instance_id: Option<u64>,
     pub schedule_id: String,
+    /// When the service started and what started it. `None` from an agent or a service installed before runs recorded it.
+    pub started_at: Option<DateTime<Utc>>,
+    pub trigger: Option<ScheduleRunTrigger>,
     /// When the service stopped, by the container's clock.
     pub finished_at: DateTime<Utc>,
     pub status: ScheduleRunStatus,
@@ -1618,6 +1640,7 @@ mod tests {
             "status": "success", "result": "success", "exit_code": 0, "timer_state": null
         }));
         assert_eq!(run.schedule_id, "nightly");
+        assert_eq!((run.started_at, run.trigger), (None, None));
         let idle: IdleSleepRequest = read(json!({"idle_instance_id": 3}));
         assert_eq!(idle.idle_instance_id, 3);
         let default_idle: DefaultIdleSleepRequest = read(json!({"idle_default_instance_id": 7}));
