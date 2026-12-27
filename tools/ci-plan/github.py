@@ -129,7 +129,7 @@ UPLOAD_ATTEMPTS = 3
 UPLOAD_RETRY_SECONDS = 3
 PUBLISH_WORKERS = 4
 DELETE_SECONDS = 30
-# No old build's deletion starts after this. The next publish prunes what is left.
+# No old build's deletion starts after this. The next pass prunes what is left.
 PRUNE_SECONDS = 120
 TRANSIENT = re.compile(
     r"HTTP (?:408|429|5[0-9]{2})\b|connection re(?:set|fused)|broken pipe|time(?:d )?out|\bEOF\b"
@@ -749,8 +749,8 @@ def upload(repo, file, old, channel=MAIN):
 
 
 def prune(repo, groups):
-    """Delete each group of old assets, several at a time. Slow or failing deletions never fail or hold up the
-    publication: what is left waits for the next one."""
+    """Delete each group of old assets, several at a time and within PRUNE_SECONDS. What a slow or passing failure
+    leaves waits for the next pass."""
     deadline = time.monotonic() + PRUNE_SECONDS
 
     def remove(group):
@@ -876,14 +876,15 @@ def publish(directory, sha, packages, *, channel=MAIN):
         for pair in pairs:  # Every pair has ended; the first failure in name order is raised.
             pair.result()
 
-    try:
-        rows = assets(release_id)
-    except subprocess.SubprocessError as error:
-        if not transient(error):
-            raise
-        print(f"::warning::old builds were not pruned: {describe(error)}", file=sys.stderr)
-        return
-    prune(repo, prunable_builds(rows, sha))
+
+def prune_builds(sha, *, channel=MAIN):
+    """Retention, apart from publish(): prune-main-builds.yml runs it once the run that published `sha` has completed.
+
+    `sha` is kept whatever its age, so anything but a full commit ID is refused before the first deletion."""
+    require_channel(channel)
+    if not COMMIT.fullmatch(sha or ""):
+        raise ValueError(f"retention needs the full ID of the published commit it keeps, not {sha!r}")
+    prune(os.environ["GITHUB_REPOSITORY"], prunable_builds(assets(_release_id(channel)), sha))
 
 
 # ---------------------------------------------------------------- the Linux Conn Server
@@ -1346,13 +1347,15 @@ def main():
     delivery.add_argument("directory", type=Path)
     delivery.add_argument("sha")
     delivery.add_argument("packages", type=json.loads)
+    builds = commands.add_parser("prune")
+    builds.add_argument("sha")
     conn_server = commands.add_parser("conn-server-publish")
     conn_server.add_argument("directory", type=Path)
     conn_server.add_argument("sha")
     conn_server.add_argument("--sha256")
     retention = commands.add_parser("conn-server-prune")
     retention.add_argument("sha")
-    for writer in (delivery, conn_server, retention):
+    for writer in (delivery, builds, conn_server, retention):
         # Off by default: production keeps builds-main. A rehearsal writes only builds-rehearsal,
         # behind its own builds-rehearsal switch.
         writer.add_argument("--rehearsal", action="store_true")
@@ -1394,7 +1397,10 @@ def main():
         print(f"proved={json.dumps(result)}")
     else:
         try:
-            publish(args.directory.resolve(), args.sha, args.packages, channel=channel_for(args.rehearsal))
+            if args.command == "prune":
+                prune_builds(args.sha, channel=channel_for(args.rehearsal))
+            else:
+                publish(args.directory.resolve(), args.sha, args.packages, channel=channel_for(args.rehearsal))
         except publishing.PublishingError as error:
             print(f"::error::{error}", file=sys.stderr)
             sys.exit(1)

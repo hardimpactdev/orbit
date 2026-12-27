@@ -485,7 +485,7 @@ class PlannerTests(unittest.TestCase):
             [*(f"hub-{idx}" for idx in range(1, planner.HUB_SHARDS + 1)), "agent", "ext", "crates"],
         )
         by_id = {s["id"]: s for s in shards}
-        self.assertEqual(planner.HUB_SHARDS, 6)
+        self.assertEqual(planner.HUB_SHARDS, 4)
         for idx in range(1, planner.HUB_SHARDS + 1):
             shard = by_id[f"hub-{idx}"]
             self.assertEqual(shard["partition"], f"slice:{idx}/{planner.HUB_SHARDS}")

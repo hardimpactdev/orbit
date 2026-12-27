@@ -154,29 +154,17 @@ jobs:
             ~/.cargo/git/db
           key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-hub-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
           restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
-      # The planner only reads the Cargo graphs (`cargo metadata --locked`), so the image's own Cargo serves every
-      # workspace. Without this rustup downloads each workspace's pinned toolchain first, on every run. An image
-      # without a stable Cargo that reads every manifest keeps the pins.
-      - name: Read Cargo graphs with the image's Cargo
-        run: |
-          for dir in . conn conn/apps/server conn/apps/server/crates/conn-hub-api \
-            conn/apps/server/fixtures/decode-check conn/apps/gpui apps/remote-control; do
-            if ! (cd "$dir" && RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=stable cargo metadata --locked --no-deps --format-version 1 >/dev/null); then
-              echo "::notice::The image's stable Cargo cannot read $dir; planning with the pinned toolchains"
-              exit 0
-            fi
-          done
-          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
       - name: Plan affected surfaces
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          # Only when the image's Cargo cannot serve: each workspace's own pinned toolchain.
-          RUSTUP_AUTO_INSTALL: "1"
+        # image-cargo.sh reads the Cargo graphs with the image's Cargo, or with each workspace's pinned toolchain
+        # when a planner fails with it.
         run: |
           set -euo pipefail
+          planner=tools/ci-plan/image-cargo.sh
           base=
           case "$GITHUB_EVENT_NAME" in
             pull_request) base=$(git rev-parse HEAD^1) ;;
@@ -187,7 +175,7 @@ jobs:
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             echo "proved=false" >> "$GITHUB_OUTPUT"
-            python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
+            "$planner" python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
             exit
           fi
           if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
@@ -198,7 +186,7 @@ jobs:
           fi
           base_tree=$(git rev-parse "$base^{tree}")
           echo "base_tree=$base_tree" >> "$GITHUB_OUTPUT"
-          python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
+          "$planner" python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
           tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
           clean=$(sed -n 's/^clean=//p' "$RUNNER_TEMP/plan")
           digest=$(sed -n 's/^plan_digest=//p' "$RUNNER_TEMP/plan")
@@ -212,7 +200,7 @@ jobs:
               GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=10 origin "$GITHUB_SHA" || true
             fi
-            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" --head "$GITHUB_SHA" --base "$base" >> "$GITHUB_OUTPUT"
+            "$planner" python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" --head "$GITHUB_SHA" --base "$base" >> "$GITHUB_OUTPUT"
           elif [[ "$GITHUB_EVENT_NAME" == merge_group && "$clean" != true ]]; then
             # Reuse a passing canonical PR/merge_group proof when the exact tree, base tree, and
             # plan digest match.
@@ -230,11 +218,10 @@ jobs:
         env:
           PULL_REQUEST: ${{ github.event.pull_request.number }}
           PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
-          RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ci-scope"
-          python3 tools/ci-plan/plan.py --scope "$RUNNER_TEMP/ci-scope/scope.json"
+          tools/ci-plan/image-cargo.sh python3 tools/ci-plan/plan.py --scope "$RUNNER_TEMP/ci-scope/scope.json"
       - name: Publish failure attribution scope
         if: steps.scope.outcome == 'success'
         continue-on-error: true
@@ -254,7 +241,6 @@ jobs:
           PLAN_HUB_CHANGED: ${{ steps.plan.outputs.hub_changed }}
           PLAN_AGENT_CHANGED: ${{ steps.plan.outputs.agent_changed }}
           PLAN_DNS_CHANGED: ${{ steps.plan.outputs.dns_changed }}
-          RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
           # On canonical main pushes, supplement the push plan with any builds-main binary that is
@@ -264,7 +250,7 @@ jobs:
             echo "::add-mask::$auth"
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=200 origin "$GITHUB_SHA"
-            python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
+            tools/ci-plan/image-cargo.sh python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
             exit
           fi
           printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
@@ -274,12 +260,11 @@ jobs:
         env:
           PUSH_BEFORE: ${{ github.event.before }}
           SUPPLEMENT_AGENT_BASE: ${{ steps.release_plan.outputs.supplement_agent_base }}
-          RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
-            python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
+            tools/ci-plan/image-cargo.sh python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
           else
             printf 'apple_sign_conn_server=false\napple_sign_agent=false\napple_sign_conn=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
@@ -1550,6 +1535,7 @@ jobs:
         with:
           pattern: release-*-attempt-${{ github.run_attempt }}
           path: assets/
+      # Old builds are pruned after this run, by prune-main-builds.yml.
       - name: Upload the commit assets to builds-main
         env:
           GH_TOKEN: ${{ github.token }}

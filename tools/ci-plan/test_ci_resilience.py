@@ -141,6 +141,46 @@ class CiResilienceTests(unittest.TestCase):
         self.assertIn("test_release_selection.py", run)
         self.assertIn("test_apple_signing_plan.py", run)
 
+    def test_a_failed_or_slow_retention_pass_is_no_red_check(self):
+        workflow = load("prune-main-builds.yml")
+        self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(workflow["concurrency"], {"group": "prune-main-builds", "cancel-in-progress": False})
+        (job,) = workflow["jobs"].values()
+        self.assertEqual((job["permissions"], job["continue-on-error"]), ({"contents": "write"}, True))
+        checkout, prune = job["steps"]
+        for step in (checkout, prune):
+            # On the job alone GitHub still shows a failed check on main's commit.
+            self.assertIs(step["continue-on-error"], True)
+        self.assertLess(prune["timeout-minutes"], job["timeout-minutes"])
+        # A write token runs main's code only, and event text reaches the script as data.
+        self.assertEqual(checkout["with"], {"persist-credentials": False})
+        self.assertEqual(prune["env"]["PUBLISHED"], "${{ github.event.workflow_run.head_sha }}")
+        self.assertEqual(prune["run"], 'python3 tools/ci-plan/github.py prune "$PUBLISHED"')
+
+    def image_cargo(self, folder, *command):
+        return subprocess.run([str(ROOT / "tools/ci-plan/image-cargo.sh"), *command], capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"], "RUNNER_TEMP": folder, "LOG": f"{folder}/log"})
+
+    def test_a_planner_that_fails_with_the_image_cargo_runs_again_with_the_pins(self):
+        planner = 'echo "${RUSTUP_TOOLCHAIN:-pins} $RUSTUP_AUTO_INSTALL" >> "$LOG"; echo "by=${RUSTUP_TOOLCHAIN:-pins}"; '
+        only_pins = planner + '[ -z "${RUSTUP_TOOLCHAIN:-}" ]'
+        for label, script, code, output, attempts in (
+            ("the image's Cargo serves", planner, 0, "by=stable\n", ["stable 0"]),
+            ("only the pins serve", only_pins, 0, "by=pins\n", ["stable 0", "pins 1"]),
+            ("neither serves", planner + "exit 7", 7, "", ["stable 0", "pins 1"]),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as folder:
+                done = self.image_cargo(folder, "sh", "-c", script)
+                # Nothing of a failed attempt reaches GITHUB_OUTPUT.
+                self.assertEqual((done.returncode, done.stdout), (code, output), done.stderr)
+                self.assertEqual(Path(folder, "log").read_text().splitlines(), attempts)
+                self.assertEqual("::notice::" in done.stderr, len(attempts) == 2)
+                self.assertEqual(list(Path(folder).glob("image-cargo.*")), [])
+                # The job's next planner starts with whichever one served.
+                Path(folder, "log").unlink()
+                self.assertEqual(self.image_cargo(folder, "sh", "-c", planner).returncode, 0)
+                self.assertEqual(Path(folder, "log").read_text().splitlines(), [attempts[-1]])
+
     def lanes(self, script, parallel):
         with tempfile.TemporaryDirectory() as folder:
             return subprocess.run(

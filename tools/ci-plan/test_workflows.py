@@ -3012,28 +3012,21 @@ class WorkflowTests(unittest.TestCase):
                          ["python3 -m unittest contracts/test_check_naming_audit.py",
                           "python3 -I contracts/check_naming_audit.py"])
 
-    def test_the_plan_job_reads_cargo_graphs_without_a_toolchain_download(self):
-        steps = self.ci["jobs"]["plan"]["steps"]
-        names = [step.get("name") for step in steps]
-        probe = steps[names.index("Read Cargo graphs with the image's Cargo")]["run"]
-        # Before the first planner run, and over every workspace the job's planners read.
-        self.assertLess(names.index("Read Cargo graphs with the image's Cargo"), names.index("Plan affected surfaces"))
-        folders = re.search(r"for dir in (.*?); do", probe, re.S)[1].replace("\\\n", " ").split()
-        self.assertEqual(set(folders), {".", surfaces.REMOTE_CONTROL.rstrip("/"),
-                                        *(ws.dir for ws in surfaces.CONN_WORKSPACES)})
-        # The pinned toolchains stay the fallback.
-        self.assertEqual(steps[names.index("Plan affected surfaces")]["env"]["RUSTUP_AUTO_INSTALL"], "1")
-        for unreadable, expected in (("", "RUSTUP_TOOLCHAIN=stable\n"), ("conn/apps/gpui", "")):
-            with self.subTest(unreadable=unreadable), tempfile.TemporaryDirectory() as tmp:
-                cargo, output = Path(tmp) / "cargo", Path(tmp) / "env"
-                output.touch()
-                cargo.write_text('#!/bin/sh\n[ "$RUSTUP_TOOLCHAIN $RUSTUP_AUTO_INSTALL" = "stable 0" ] || exit 3\n'
-                                 f'case "$PWD" in */"{unreadable or "none"}") exit 101 ;; esac\n')
-                cargo.chmod(0o755)
-                done = subprocess.run(["bash", "-e", "-c", probe], cwd=ROOT, capture_output=True, text=True,
-                                      env={"PATH": f"{tmp}:/usr/bin:/bin", "GITHUB_ENV": str(output)})
-                self.assertEqual((done.returncode, output.read_text()), (0, expected), done.stderr)
-                self.assertEqual("::notice::" in done.stdout, bool(unreadable))
+    def test_only_the_plan_jobs_planners_use_the_images_cargo(self):
+        """Each planner run can fall back to the pinned toolchains (test_ci_resilience.py); no other job may skip them."""
+        planners = re.compile(r"python3 tools/(?:ci-plan/(?:plan|apple_signing_plan)\.py|main_deploy_ready\.py)")
+        plan = "\n".join(step.get("run", "") for step in self.ci["jobs"]["plan"]["steps"])
+        found = [line for line in plan.splitlines() if planners.search(line)]
+        self.assertEqual(len(found), 5)
+        for line in found:
+            self.assertRegex(line.strip(), r'^("\$planner"|tools/ci-plan/image-cargo\.sh) python3 ')
+        self.assertIn("planner=tools/ci-plan/image-cargo.sh\n", plan)
+        self.assertTrue(os.access(ROOT / "tools/ci-plan/image-cargo.sh", os.X_OK))
+        self.assertNotIn("RUSTUP_TOOLCHAIN", (WORKFLOWS / "ci.yml").read_text())
+        for path in WORKFLOWS.glob("*.yml"):
+            for name, job in (load(path.name).get("jobs") or {}).items():
+                if (path.name, name) != ("ci.yml", "plan"):
+                    self.assertNotIn("image-cargo.sh", str(job), (path.name, name))
 
     def test_the_typescript_contract_runs_in_the_panels_lane(self):
         document = load("conn-checks.yml")
@@ -5336,7 +5329,10 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             'git() { return 0; }\n'
             'python3() { [ "$1" = "tools/main_deploy_ready.py" ] && [ "$2" = "--supplement-plan" ] && printf "%s" "$SUPP"; }\n'
         )
-        status, outputs, _, log = run_step(stubs + script, env | {"SUPP": expected})
+        # image-cargo.sh is a process of its own, so it needs the stub exported.
+        with tempfile.TemporaryDirectory() as folder:
+            status, outputs, _, log = run_step(stubs + "export -f python3\n" + script,
+                                               env | {"SUPP": expected, "RUNNER_TEMP": folder}, cwd=ROOT)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, expected)
 

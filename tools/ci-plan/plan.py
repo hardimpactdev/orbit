@@ -59,7 +59,7 @@ NATS_CORE_PACKAGES = frozenset({
 })
 # orbit-hub's tests alone are over half of the workspace's test time. `slice` deals them out in turn, so slow
 # neighbours in one module land on different runners; `hash` left one shard with twice another's test time.
-HUB_SHARDS = 6
+HUB_SHARDS = 4
 CONFIG = surfaces.RUST_BUILD_CONFIG
 # The feature-gated Core YAML binary does not ship. Its sources select its offline
 # checks. Library and catalog changes also select downstream consumers.

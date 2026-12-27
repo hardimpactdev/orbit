@@ -6,7 +6,7 @@
 `publishing.json` holds one switch per publisher:
 
 - `builds-main`: the rolling `builds-main` release: ci.yml's Hub and Agent builds (github.py
-  publish) and conn-server-linux.yml's Linux Conn Server archives (github.py conn-server-publish and
+  publish), their retention in prune-main-builds.yml (github.py prune) and conn-server-linux.yml's Linux Conn Server archives (github.py conn-server-publish and
   conn-server-prune);
 - `builds-rehearsal`: the isolated rolling `builds-rehearsal` release, the same publishers run with
   `--rehearsal` (github.py REHEARSAL). It is its own switch: turning it on never turns on, or stands
