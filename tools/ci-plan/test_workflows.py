@@ -494,27 +494,35 @@ class WorkflowTests(unittest.TestCase):
 
     def test_the_release_plan_is_recorded_as_one_annotation(self):
         record = self.jobs["linux-deploy-ready"]["steps"][0]
-        base = "b" * 40
+        base, first, head = "b" * 40, "1" * 40, "2" * 40
 
-        def run(base, releases, other="[]"):
-            env = {"BASE": base, "RELEASES": releases, "OTHER_RUNTIMES": other, "PATH": os.environ["PATH"]}
+        def run(base, commits):
+            env = {"BASE": base, "COMMITS": commits, "GITHUB_SHA": head, "PATH": os.environ["PATH"]}
             return subprocess.run([linux_bash(), "-c", record["run"]], env=env, capture_output=True, text=True)
 
-        for releases, other in (([], []), (["orbit-hub", "orbit-agent", "orbit-dns"], ["conn-server-linux-x86_64"])):
-            done = run(base, json.dumps(releases), json.dumps(other))
+        def commit(sha, releases=(), other=()):
+            return {"sha": sha, "releases": list(releases), "other_runtimes": list(other)}
+
+        for commits in ([commit(head)],
+                        [commit(first), commit(head, ["orbit-hub", "orbit-agent"], ["conn-server-linux-x86_64"])]):
+            done = run(base, json.dumps(commits))
             self.assertEqual(done.returncode, 0, done.stderr)
             title, message = "::notice title=Linux release plan::", done.stdout.strip()
             self.assertTrue(message.startswith(title), message)
-            self.assertEqual(json.loads(message.removeprefix(title)),
-                             {"base": base, "releases": releases, "other_runtimes": other})
-        # Nothing that could pass for a plan without a base or a list.
-        for base, releases, other, code in [("0" * 40, "[]", "[]", True), ("", "[]", "[]", True),
-                                            (base, "", "[]", False), (base, "{}", "[]", False),
-                                            (base, "[1]", "[]", False), (base, "[]", "", False),
-                                            (base, "[]", '"uncertain"', False)]:
-            done = run(base, releases, other)
-            self.assertEqual(done.returncode == 0, code, done.stderr)
-            self.assertNotIn("::notice", done.stdout)
+            self.assertEqual(json.loads(message.removeprefix(title)), {"base": base, "commits": commits})
+        # Nothing that could pass for a plan without a base, this commit or a whole entry.
+        whole = json.dumps([commit(head)])
+        for base, commits, code in [
+                ("0" * 40, whole, True), ("", whole, True), (base, "", False), (base, "[]", False),
+                (base, json.dumps([commit(first)]), False),
+                (base, json.dumps([commit(head), commit(first)]), False),
+                (base, json.dumps([{"sha": head, "releases": []}]), False),
+                (base, json.dumps([commit(head) | {"releases": "orbit-hub"}]), False),
+                (base, json.dumps([commit(head) | {"other_runtimes": [1]}]), False)]:
+            with self.subTest(base=base, commits=commits):
+                done = run(base, commits)
+                self.assertEqual(done.returncode == 0, code, done.stderr)
+                self.assertNotIn("::notice", done.stdout)
 
     def test_linux_deploy_ready_waits_for_checks_and_publication_but_never_for_apple_signing(self):
         job = self.jobs["linux-deploy-ready"]
@@ -535,17 +543,17 @@ class WorkflowTests(unittest.TestCase):
         # Nothing before it can fail, so a red push records its plan as well.
         self.assertEqual(record["if"], "needs.plan.result == 'success'")
         self.assertEqual(record["env"], {"BASE": "${{ github.event.before }}",
-                                         "RELEASES": "${{ needs.plan.outputs.changed_releases }}",
-                                         "OTHER_RUNTIMES": "${{ needs.plan.outputs.other_runtimes }}"})
-        other = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "other_runtimes")
-        # From the commit main was at before, never from an older base that an unpublished build is supplemented from.
+                                         "COMMITS": "${{ needs.plan.outputs.push_commits }}"})
+        self.assertEqual(self.jobs["plan"]["outputs"]["push_commits"], "${{ steps.push_commits.outputs.push_commits }}")
+        other = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "push_commits")
+        # From the commit main was at before, never from an older base that an unpublished build is supplemented from,
+        # and with what the push changed, not what the release plan adds for earlier pushes.
         self.assertEqual(other["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+        self.assertEqual(other["env"]["CHANGED_RELEASES"], "${{ steps.plan.outputs.releases }}")
         self.assertIn('other_runtimes.py "$PUSH_BEFORE"', other["run"])
         for event, ref in product(("push", "pull_request", "merge_group"), ("refs/heads/main", "refs/heads/topic")):
             self.assertEqual(eval_github_expression(other["if"], {"github.event_name": event, "github.ref": ref}),
                              (event, ref) == ("push", "refs/heads/main"))
-        # What the push changed, not what the release plan adds for earlier pushes.
-        self.assertEqual(self.jobs["plan"]["outputs"]["changed_releases"], "${{ steps.plan.outputs.releases }}")
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
         self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
         results = ("success", "failure", "cancelled", "skipped")

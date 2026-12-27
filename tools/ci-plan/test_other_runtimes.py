@@ -2,8 +2,11 @@
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -38,13 +41,86 @@ class OtherRuntimeTests(unittest.TestCase):
         self.assertEqual(self.found([], chromium=True), [other.CHROMIUM])
         self.assertEqual(self.found([rs.HUB], ["foo: unknown path"]), [other.UNCERTAIN])
 
-    def test_a_selection_that_fails_is_uncertain_and_never_fails_the_plan(self):
-        for error in (ValueError("not a commit"), OSError("no cargo"), KeyError("x")):
-            out = io.StringIO()
-            with (patch.object(other.plan, "changed_paths", side_effect=error), contextlib.redirect_stdout(out),
-                  contextlib.redirect_stderr(io.StringIO())):
-                self.assertEqual(other.main(["a" * 40]), 0)
-            self.assertEqual(out.getvalue(), 'other_runtimes=["uncertain"]\n')
+    def repository(self, commits):
+        """A repository with one commit per dict of files, each on the last. Returns its folder and the SHAs."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args], cwd=root,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        shas = []
+        for files in commits:
+            for name, text in files.items():
+                (root / name).write_text(text)
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "c")
+            shas.append(git("rev-parse", "HEAD"))
+        self.git = git
+        return root, shas
+
+    def entries(self, root, base, releases=(), broken=()):
+        """Each file stands for the runtime it is named after. The planners must see a commit's own tree."""
+        def planned(checkout, paths, parent):
+            tree = {path.name: path.read_text() for path in checkout.iterdir()
+                    if path.is_file() and path.name != ".git"}
+            self.seen.append((sorted(paths), parent, tree))
+            if set(paths) & set(broken):
+                raise ValueError("no plan")
+            return [path for path in sorted(paths) if path.startswith("orbit-")]
+
+        def other_than_orbit(checkout, paths, *, base):
+            return [path for path in paths if not path.startswith(("orbit-", "docs"))]
+        self.seen = []
+        with (patch.object(other.plan, "releases_only", side_effect=planned),
+              patch.object(other, "other_runtimes", side_effect=other_than_orbit),
+              contextlib.redirect_stderr(io.StringIO())):
+            return other.push_commits(root, base, list(releases))
+
+    def test_every_commit_of_a_batch_answers_for_itself_alone(self):
+        root, [base, docs, conn, hub] = self.repository([
+            {"docs": "0"}, {"docs": "1"}, {"conn-server": "1"}, {"orbit-hub": "1", "docs": "2"}])
+
+        def commit(sha, releases=(), others=()):
+            return {"sha": sha, "releases": list(releases), "other_runtimes": list(others)}
+        self.assertEqual(self.entries(root, base, ["orbit-hub"]),
+                         [commit(docs), commit(conn, (), ["conn-server"]), commit(hub, ["orbit-hub"])])
+        self.assertEqual(self.seen, [
+            (["docs"], base, {"docs": "1"}),
+            (["conn-server"], docs, {"docs": "1", "conn-server": "1"}),
+            (["docs", "orbit-hub"], conn, {"docs": "2", "conn-server": "1", "orbit-hub": "1"}),
+        ])
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, "a checkout was left behind")
+        # A push of one commit is planned in the run's own checkout.
+        self.assertEqual(self.entries(root, conn), [commit(hub, ["orbit-hub"])])
+        # A build only the whole push selects is still needed by someone.
+        self.assertEqual(self.entries(root, base, ["orbit-agent"])[-1]["releases"], ["orbit-hub", "orbit-agent"])
+        # A commit whose plan fails needs everything, and only it does.
+        self.assertEqual(self.entries(root, base, broken=["conn-server"]),
+                         [commit(docs), other.needs_everything(conn), commit(hub, ["orbit-hub"])])
+
+    def test_a_push_without_a_readable_history_needs_everything(self):
+        root, shas = self.repository([{"docs": str(n)} for n in range(11)])
+        everything = {"releases": list(other.plan.BINARIES), "other_runtimes": [other.UNCERTAIN]}
+        for base in ("0" * 40, "f" * 40, shas[-1]):
+            self.assertEqual(self.entries(root, base), [{"sha": shas[-1], **everything}])
+        self.assertEqual(self.entries(root, shas[0]), [{"sha": sha, **everything} for sha in shas[1:]])
+        self.assertEqual(self.seen, [])
+
+    def test_a_failed_selection_is_uncertain_and_the_output_is_one_line(self):
+        root, [base, head] = self.repository([{"docs": "0"}, {"docs": "1"}])
+        out = io.StringIO()
+        with (patch.object(other.plan, "releases_only", return_value=["orbit-hub"]),
+              patch.object(rs, "select", side_effect=KeyError("x")), patch.dict(os.environ, CHANGED_RELEASES="[]"),
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()),
+              contextlib.chdir(root)):
+            self.assertEqual(other.main([base]), 0)
+        name, _, value = out.getvalue().strip().partition("=")
+        self.assertEqual(name, "push_commits")
+        self.assertEqual(json.loads(value), [
+            {"sha": head, "releases": ["orbit-hub"], "other_runtimes": [other.UNCERTAIN]}])
 
     @unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
                          "reads the real Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1")

@@ -92,10 +92,9 @@ jobs:
       core_yaml_nightly: ${{ steps.plan.outputs.core_yaml_nightly }}
       docs: ${{ steps.plan.outputs.docs }}
       proof: ${{ steps.plan.outputs.proof }}
-      # What this push itself changed, before the release outputs below add what earlier pushes left unpublished.
-      changed_releases: ${{ steps.plan.outputs.releases }}
-      # The shipped runtimes it changed that the Hub does not deploy, such as the Conn Server.
-      other_runtimes: ${{ steps.other_runtimes.outputs.other_runtimes }}
+      # What each commit of this push changed itself, before the release outputs below add what earlier pushes left
+      # unpublished.
+      push_commits: ${{ steps.push_commits.outputs.push_commits }}
       # Release outputs: supplemented against builds-main on canonical main pushes (steps.release_plan).
       releases: ${{ steps.release_plan.outputs.releases }}
       release_packages: ${{ steps.release_plan.outputs.release_packages }}
@@ -274,12 +273,13 @@ jobs:
           else
             printf 'apple_sign_conn_server=false\napple_sign_agent=false\napple_sign_conn=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
-      # This push alone, like changed_releases. Not knowing is an answer of its own, never a failure.
-      - name: Plan other runtimes
-        id: other_runtimes
+      # This push alone, one entry per pull request of a merge queue batch. Not knowing is an answer of its own.
+      - name: Plan each commit of the push
+        id: push_commits
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           PUSH_BEFORE: ${{ github.event.before }}
+          CHANGED_RELEASES: ${{ steps.plan.outputs.releases }}
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
@@ -1712,24 +1712,25 @@ jobs:
     steps:
       # The Hub reads what this push needs deployed from this annotation, also when the checks below fail, and never
       # from builds-main, which drops old builds (crates/hub-projects/src/github/release/plan.rs). A push without it
-      # counts as not deployed. It names only what this push changed: every push records its own, and a Hub merge that
-      # also builds an earlier merge's missing Agent does not itself wait for that Agent.
+      # counts as not deployed. Each commit names only what it changed itself: not what the push also builds because an
+      # earlier one left it unpublished, and not what another pull request of the same batch changed.
       - name: Record the release plan
         if: needs.plan.result == 'success'
         env:
           BASE: ${{ github.event.before }}
-          RELEASES: ${{ needs.plan.outputs.changed_releases }}
-          OTHER_RUNTIMES: ${{ needs.plan.outputs.other_runtimes }}
+          COMMITS: ${{ needs.plan.outputs.push_commits }}
         run: |
           set -euo pipefail
           [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || { echo "No previous main commit"; exit 0; }
           plan=$(python3 -c '
           import json, os
-          plan = {"base": os.environ["BASE"]}
-          for key in ("releases", "other_runtimes"):
-              plan[key] = json.loads(os.environ[key.upper()])
-              assert isinstance(plan[key], list) and all(isinstance(name, str) for name in plan[key]), key
-          print(json.dumps(plan))
+          commits = json.loads(os.environ["COMMITS"])
+          assert commits and commits[-1]["sha"] == os.environ["GITHUB_SHA"], "no entry for this commit"
+          for commit in commits:
+              assert set(commit) == {"sha", "releases", "other_runtimes"}, commit
+              for names in (commit["releases"], commit["other_runtimes"]):
+                  assert isinstance(names, list) and all(isinstance(name, str) for name in names), commit
+          print(json.dumps({"base": os.environ["BASE"], "commits": commits}, separators=(",", ":")))
           ')
           echo "::notice title=Linux release plan::$plan"
       - name: Require successful main checks and publication

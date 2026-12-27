@@ -14,17 +14,34 @@ fn sha(n: u64) -> String {
 /// A commit of the fake main: commit `n`'s first parent is `n - 1`.
 struct Pushed {
     commit: u64,
-    /// The recorded plan: the commit main was at before, and the releases and other runtimes.
-    plan: Option<(u64, &'static [&'static str])>,
+    /// The recorded plan: the commit main was at before, and what each commit since needs, releases and other runtimes
+    /// in one list.
+    plan: Option<(u64, Vec<(u64, Names)>)>,
     green: bool,
 }
 
-fn pushed(commit: u64, plan: Option<(u64, &'static [&'static str])>) -> Pushed {
+type Names = &'static [&'static str];
+
+/// Commit `commit`, with a plan that gives every commit after its base the same needs.
+fn pushed(commit: u64, plan: Option<(u64, Names)>) -> Pushed {
     Pushed {
         commit,
-        plan,
+        plan: plan.map(|(base, names)| (base, (base + 1..=commit).map(|n| (n, names)).collect())),
         green: true,
     }
+}
+
+/// A merge queue batch on `base`: one commit after another, and the last one carries the plan of them all.
+fn batch(base: u64, needs: &[Names]) -> Vec<Pushed> {
+    let commits: Vec<_> = (base + 1..).zip(needs.iter().copied()).collect();
+    let tip = base + needs.len() as u64;
+    let mut pushed: Vec<_> = (base + 1..tip).map(|n| pushed(n, None)).collect();
+    pushed.push(Pushed {
+        commit: tip,
+        plan: Some((base, commits)),
+        green: true,
+    });
+    pushed
 }
 
 /// GitHub with main at the last of `main`, over commit 1. builds-main is not faked: reading it fails the test.
@@ -52,15 +69,19 @@ fn github(main: &[Pushed]) -> client::HttpFake {
                    "status": "completed", "conclusion": if green { "success" } else { "failure" }})
         };
         let mut runs = vec![run(c.commit + 500, DEFAULT_CHECK, true)];
-        if let Some((base, releases)) = c.plan {
+        if let Some((base, commits)) = &c.plan {
             runs.push(run(c.commit, LINUX_CHECK, c.green));
-            // The test names every binary in one list, as [`Pushed::plan`].
-            let (releases, other): (Vec<&str>, Vec<&str>) = releases
+            let commits: Vec<_> = commits
                 .iter()
-                .copied()
-                .partition(|name| name.starts_with("orbit-") && !name.contains("darwin"));
-            let plan = json!({"base": sha(base), "releases": releases, "other_runtimes": other})
-                .to_string();
+                .map(|(commit, names)| {
+                    let (releases, other): (Vec<&str>, Vec<&str>) = names
+                        .iter()
+                        .copied()
+                        .partition(|name| name.starts_with("orbit-") && !name.contains("darwin"));
+                    json!({"sha": sha(*commit), "releases": releases, "other_runtimes": other})
+                })
+                .collect();
+            let plan = json!({"base": sha(*base), "commits": commits}).to_string();
             http = http.with(
                 &format!("*/check-runs/{}/annotations?*", c.commit),
                 json!([
@@ -219,6 +240,124 @@ async fn another_runtime_marks_its_own_push_and_no_later_one() {
     }
 }
 
+/// One batch of three pull requests. Each is credited, or not, for what it changed itself.
+#[laravel::test(app = crate::app::testing)]
+async fn a_batch_answers_for_each_of_its_merges_alone() {
+    store_app(TEST_KEY).await;
+    let conn: Names = &["conn-server-linux-x86_64"];
+    let none = Needs::default();
+    let other = Needs {
+        other: true,
+        ..none
+    };
+    let hub = Needs { hub: true, ..none };
+
+    // Docs, Conn Server, docs: nothing needs a Hub, so main is deployed up to the end of the batch.
+    let mut main = batch(1, &[&[], conn, &[]]);
+    main.push(pushed(5, Some((4, &[]))));
+    assert_eq!(deployed(&main).await, sha(5));
+    let http = github(&main);
+    let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+    let needs = async |n| settings.needs(API, &sha(n)).await.unwrap();
+    assert_eq!(needs(2).await, Some(none), "docs beside a Conn Server");
+    let sent = http.recorded().len();
+    for (commit, expected) in [(2, none), (3, other), (4, none)] {
+        assert_eq!(needs(commit).await, Some(expected), "commit {commit}");
+    }
+    assert_eq!(http.recorded().len(), sent, "one read tells of them all");
+
+    // A Hub anywhere in the batch holds the whole push back, but not the credit of the others.
+    for needed in [&["orbit-hub"][..], &["orbit-dns"][..]] {
+        for main in [batch(1, &[needed, conn]), batch(1, &[conn, needed])] {
+            assert_eq!(deployed(&main).await, sha(1), "{needed:?}");
+        }
+    }
+    let _http = github(&batch(1, &[&["orbit-hub"], conn, &["orbit-hub"]]));
+    let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+    let needs = async |n| settings.needs(API, &sha(n)).await.unwrap();
+    for (commit, expected) in [(2, hub), (3, other), (4, hub)] {
+        assert_eq!(needs(commit).await, Some(expected), "commit {commit}");
+    }
+}
+
+/// A plan that leaves out a commit of its push, or names another one, explains nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn a_plan_must_name_exactly_the_commits_of_its_push() {
+    store_app(TEST_KEY).await;
+    let none: Names = &[];
+    for commits in [
+        vec![(3, none)],
+        vec![(9, none), (3, none)],
+        vec![(2, none), (2, none), (3, none)],
+    ] {
+        let mut main = batch(1, &[none, none]);
+        main[1].plan = Some((1, commits.clone()));
+        assert_eq!(deployed(&main).await, sha(1), "{commits:?}");
+    }
+    assert_eq!(deployed(&batch(1, &[none, none])).await, sha(3));
+}
+
+/// Later wakes read nothing of a batch again: neither its plan, nor its commits that have none of their own.
+#[laravel::test(app = crate::app::testing)]
+async fn a_batch_is_looked_up_once_for_every_wake() {
+    store_app(TEST_KEY).await;
+    let main = batch(1, &[&[], &["conn-server-linux-x86_64"], &[]]);
+    let http = github(&main);
+    let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+    let lookups = || settings.memory().window().1;
+    for _ in 0..5 {
+        let head = settings.deployed_through(API, &sha(1)).await.unwrap();
+        assert_eq!(head, sha(4));
+        assert_eq!(lookups(), 3, "one for each commit, once");
+    }
+    let sent = http.recorded().len();
+    for commit in 2..=4 {
+        assert!(settings.needs(API, &sha(commit)).await.unwrap().is_some());
+    }
+    assert_eq!(http.recorded().len(), sent);
+}
+
+/// Both ways to a plan spend one budget, and both stop where it ends with what they know.
+#[laravel::test(app = crate::app::testing)]
+async fn every_lookup_counts_against_one_budget() {
+    store_app(TEST_KEY).await;
+    let main: Vec<_> = (2..=9).map(|n| pushed(n, Some((n - 1, &[])))).collect();
+    let http = github(&main);
+    let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+    let lookups = || settings.memory().window().1;
+    let spent = |count| settings.memory().lookups = Some((Instant::now(), count));
+
+    assert!(settings.needs(API, &sha(9)).await.unwrap().is_some());
+    assert_eq!(lookups(), 1);
+    // Three are left: the walk gets three commits further and no more.
+    spent(LOOKUPS - 3);
+    let walk = async || settings.deployed_through(API, &sha(1)).await.unwrap();
+    assert_eq!(walk().await, sha(4));
+    assert_eq!(lookups(), LOOKUPS);
+    let annotations = || {
+        let sent = http.recorded();
+        let read = sent
+            .iter()
+            .filter(|(request, _)| request.url().contains("/annotations"));
+        read.count()
+    };
+    assert_eq!(annotations(), 4);
+    // Nothing is left for either. What is known still answers.
+    assert_eq!(walk().await, sha(4));
+    let sent = http.recorded().len();
+    assert_eq!(settings.needs(API, &sha(5)).await.unwrap(), None);
+    assert_eq!(
+        settings.needs(API, &sha(3)).await.unwrap(),
+        Some(Needs::default())
+    );
+    assert_eq!(http.recorded().len(), sent);
+    assert_eq!((annotations(), lookups()), (4, LOOKUPS));
+    // The next window takes the walk to the end.
+    settings.memory().lookups = Some((Instant::now() - LOOKUP_WINDOW, LOOKUPS));
+    assert_eq!(walk().await, sha(9));
+    assert_eq!(lookups(), 4, "commit 9 was known");
+}
+
 /// Undeployed merges are asked about in every report. Known ones cost nothing, unknown ones are left alone for a while,
 /// and the rest are learnt a few at a time.
 #[laravel::test(app = crate::app::testing)]
@@ -251,30 +390,40 @@ async fn asking_again_never_spends_the_rate_limit() {
 
 #[test]
 fn only_a_whole_plan_of_known_binaries_counts() {
-    let base = sha(1);
-    let plan = |message: Value| Plan::parse(&message.to_string());
+    let (base, tip) = (sha(1), sha(3));
+    let plan = |message: Value| Plan::parse(&message.to_string(), &tip);
+    let with = |commits: Value| plan(json!({"base": base, "commits": commits}));
+    let entry = |n, releases: Value, other: Value| json!({"sha": sha(n), "releases": releases, "other_runtimes": other});
+    let last = entry(3, json!([]), json!([]));
+    let agent = Needs {
+        agent: true,
+        ..Needs::default()
+    };
     assert_eq!(
-        plan(json!({"base": base, "releases": ["orbit-agent"], "other_runtimes": []}))
+        with(json!([entry(2, json!(["orbit-agent"]), json!([])), last]))
             .unwrap()
-            .needs,
-        Needs {
-            agent: true,
-            ..Needs::default()
-        }
+            .commits,
+        [(sha(2), agent), (sha(3), Needs::default())]
     );
     for broken in [
-        json!({"base": base, "other_runtimes": []}),
-        json!({"releases": [], "other_runtimes": []}),
-        json!({"base": "main", "releases": [], "other_runtimes": []}),
-        json!({"base": base, "releases": ["orbit-new"], "other_runtimes": []}),
-        json!({"base": base, "releases": "orbit-hub", "other_runtimes": []}),
-        // Without the list nobody said that no other runtime changed.
-        json!({"base": base, "releases": []}),
-        json!({"base": base, "releases": [], "other_runtimes": null}),
         json!([]),
+        json!({}),
+        json!([entry(2, json!([]), json!([]))]),
+        json!([last, entry(2, json!([]), json!([]))]),
+        json!([entry(3, json!(["orbit-new"]), json!([]))]),
+        json!([entry(3, json!("orbit-hub"), json!([]))]),
+        json!([{"sha": "main", "releases": [], "other_runtimes": []}, last]),
+        // Without the list nobody said that no other runtime changed.
+        json!([{"sha": sha(3), "releases": []}]),
+        json!([entry(3, json!([]), json!(null))]),
     ] {
-        assert_eq!(plan(broken.clone()), None, "{broken}");
+        assert_eq!(with(broken.clone()), None, "{broken}");
     }
+    assert_eq!(plan(json!({"base": "main", "commits": [last]})), None);
+    assert_eq!(plan(json!({"commits": [last]})), None);
+    // The form without commits, which never reached main.
+    let old = json!({"base": base, "releases": [], "other_runtimes": []});
+    assert_eq!(plan(old), None);
 }
 
 /// The workflow writes what [`Plan::parse`] reads, under the title it looks for.
