@@ -365,6 +365,14 @@ impl Presence {
         self.seen(node).and_then(|s| s.agent)
     }
 
+    /// Whether the node is online and its agent last reported that it sends model requests straight to the AI router. What
+    /// an offline node last said is no evidence of what it does now.
+    #[must_use]
+    pub fn ai_router_direct_ready(&self, node: &str) -> bool {
+        self.online_agent(node)
+            .is_some_and(|agent| agent.ai_router_direct_ready)
+    }
+
     /// The agent facts of a node that is currently online.
     #[must_use]
     pub fn online_agent(&self, node: &str) -> Option<AgentState> {
@@ -485,6 +493,7 @@ impl Presence {
             sha256: heartbeat.sha256,
             install: heartbeat.install,
             seal_key: heartbeat.seal_key,
+            ai_router_direct_ready: heartbeat.ai_router_direct_ready,
         };
         self.test_put_agent(&node, agent, at);
     }
@@ -560,6 +569,7 @@ pub fn test_beat(node: &str) -> orbit_proto::Heartbeat {
         sha256: None,
         install: None,
         seal_key: seal::SealKey::generate().public(),
+        ai_router_direct_ready: false,
     }
 }
 
@@ -573,6 +583,7 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
         sha256: None,
         install: None,
         seal_key,
+        ai_router_direct_ready: false,
     }
 }
 
@@ -2433,17 +2444,31 @@ mod tests {
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
 
+        // The node starts to send model requests straight to the AI router, and stops again.
+        assert!(!state.presence.ai_router_direct_ready("n1"));
+        for (seq, ready) in [(6, true), (7, false), (8, true)] {
+            s.agent.as_mut().unwrap().ai_router_direct_ready = ready;
+            s.seq = seq;
+            assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+            assert_eq!(drain_node_updates(&state).await, 1);
+            assert_eq!(state.presence.ai_router_direct_ready("n1"), ready);
+        }
+
         // vm_templates change emits node.updated.
         s.vm_templates = vec!["orbit-macos-base".into()];
-        s.seq = 6;
+        s.seq = 9;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
 
         // instance_power change emits node.updated.
         s.instance_power.insert(7, orbit_proto::PowerState::Asleep);
-        s.seq = 7;
+        s.seq = 10;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
+
+        // What an offline node last reported is no evidence of what it does now.
+        test_go_offline(&state, "n1", now).await;
+        assert!(!state.presence.ai_router_direct_ready("n1"));
     }
 
     /// The live tests: a real `nats-server` with the Hub's auth callout and two nodes, `a` and `b`.

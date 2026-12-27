@@ -34,7 +34,7 @@ Containers reach loopback, the bridge address and private routing names directly
 
 The Orbit-services door is how an Instance reaches Orbit itself. It takes origin-form requests, and matches them against a fixed route table:
 
-- **Models:** the [AI Router](/concepts/ai-router#container-model-forwarder) model routes. The door checks the Instance's placeholder key, applies its task model guard and budget, and relays to the Hub, which alone adds the real provider credential.
+- **Models:** the [AI Router](/concepts/ai-router#container-model-forwarder) model routes. The door checks the Instance's placeholder key, applies its task model guard and budget, and sends the request to the AI Router with the node's own router key. While the node has no router key, the Hub relays the request.
 - **Annotations:** the annotation routes listed in [Routes the door forwards](/concepts/annotations#routes-the-door-forwards). The door forwards each request as the host, with its node proof and the calling Instance's ID, and the Hub narrows the caller to that Instance. Annotation routes are planned.
 - **Devices** (Linux hosts): two routes that let agents use [the devices of granted Macs](/concepts/instance-devices). The door asks the Hub before every operation and connects to the Mac itself. The guest never receives a token or an address.
 

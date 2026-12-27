@@ -3,25 +3,39 @@
 //! # Identity
 //!
 //! A container holds a random AI Router credential the Hub issued for its Instance and records; the node's NATS seed
-//! never admits a request. The forwarder asks the Hub on every request, so a revoked credential is refused at once and
-//! stays refused after a restart, a wake or a seed rotation. A credential names its container, but it is a bearer
+//! never admits a request. Every request is checked: against the node's own copy of the active credentials once the node
+//! holds a router key ([`orbit_ai_forwarder::Access`]), by the Hub before that. So a revoked credential is refused at once
+//! and stays refused after a restart, a wake or a seed rotation. A credential names its container, but it is a bearer
 //! secret, so each request must also match the agent-published bridge owner used by the internet proxy.
+//!
+//! # Upstream
+//!
+//! A node with a router key sends model requests straight to the AI router. The agent holds the key in memory and gives it
+//! to the services door for an admitted request only. A node without one sends them through the Hub's relay. The Hub's
+//! guards apply to both.
 
 use std::{
     net::IpAddr,
     os::unix::fs::{PermissionsExt as _, chown},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
     BridgeState, CredentialClient, Forwarder, PeerIdentity, Snapshot, TaskGuardClient, follow,
-    node_proof,
+    follow_access, node_proof,
 };
+use orbit_proto::seal::SealKey;
 use orbit_proxy::identity::{self, Identity};
-use tokio::{net::UnixListener, sync::watch};
+use tokio::{
+    net::UnixListener,
+    sync::{Notify, watch},
+};
 
 use crate::{
     Config, credentials,
@@ -76,6 +90,7 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
             })
         })
     })?
+    .with_direct(Agent(socket_path(&config.owner_dir)))?
     .with_peer_identity(peer_resolver(config.owner_dir.clone()))
     .with_devices())
 }
@@ -84,6 +99,8 @@ pub(crate) async fn run(
     client: async_nats::Client,
     ctx: Arc<crate::executor::Context>,
     connected: orbit_ai_forwarder::Connection,
+    seal: Arc<SealKey>,
+    direct: DirectReady,
 ) -> anyhow::Result<()> {
     let user = roles::egress::user(&ctx.roles);
     let path = socket_path(&roles::egress::owners::directory(&user));
@@ -102,15 +119,62 @@ pub(crate) async fn run(
     let checks = Checks {
         credentials: CredentialClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
         tasks: TaskGuardClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
+        upstreams: Arc::clone(&ctx.model_access),
         guards,
         active: move || std::future::ready(roles::ai_forwarder::enabled(&settings)),
     };
+    let open = |sealed: &str| credentials::open_text(&seal, sealed);
     tokio::select! {
         result = checks.serve(listener) => result,
+        result = follow_access(&client, &ctx.subject_prefix, &ctx.node, connected.clone(), &ctx.model_access, &open) => result,
+        result = direct.follow(ctx.model_access.ready(), ctx.model_forwarding.subscribe()) => result,
         result = watch_activation(&client, &ctx, connected.clone()) => result,
         result = follow_guards(ctx.model_forwarding.subscribe(), &current, || {
             follow(&client, &ctx.subject_prefix, &ctx.node, connected.clone(), current.clone())
         }) => result,
+    }
+}
+
+/// Whether this node sends model requests straight to the AI router now, for its reports to the Hub.
+#[derive(Clone)]
+pub(crate) struct DirectReady {
+    now: Arc<AtomicBool>,
+    /// Wakes the state report, so the Hub hears of a change at once.
+    changed: Arc<Notify>,
+}
+
+impl DirectReady {
+    pub(crate) fn new(changed: Arc<Notify>) -> Self {
+        Self {
+            now: Arc::default(),
+            changed,
+        }
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        self.now.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, ready: bool) {
+        if self.now.swap(ready, Ordering::AcqRel) != ready {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Ready while a router with the node's key is loaded and the node forwards models at all.
+    async fn follow(
+        &self,
+        mut router: watch::Receiver<bool>,
+        mut forwarding: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        loop {
+            let ready = *router.borrow_and_update() && *forwarding.borrow_and_update();
+            self.set(ready);
+            tokio::select! {
+                changed = router.changed() => changed?,
+                changed = forwarding.changed() => changed?,
+            }
+        }
     }
 }
 
@@ -335,6 +399,33 @@ mod tests {
             !snapshot_rx.has_changed().unwrap(),
             "reconcile restarted the follower"
         );
+    }
+
+    /// The Hub ends its relay once every node reports ready, so the report follows both facts and wakes the observer.
+    #[tokio::test]
+    async fn direct_readiness_needs_a_loaded_router_and_active_forwarding() {
+        let changed = Arc::new(Notify::new());
+        let direct = DirectReady::new(Arc::clone(&changed));
+        let (router, loaded) = watch::channel(false);
+        let (forwarding, active) = watch::channel(false);
+        let following = direct.follow(loaded, active);
+        tokio::pin!(following);
+        for (router_loaded, forwards, ready) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let before = direct.get();
+            router.send_replace(router_loaded);
+            forwarding.send_replace(forwards);
+            assert!(futures::poll!(&mut following).is_pending());
+            assert_eq!(direct.get(), ready);
+            let woken = futures::poll!(std::pin::pin!(changed.notified())).is_ready();
+            assert_eq!(woken, before != ready);
+        }
     }
 
     #[tokio::test]

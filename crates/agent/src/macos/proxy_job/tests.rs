@@ -5,8 +5,8 @@ use std::{
 };
 
 use orbit_ai_forwarder::{
-    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Snapshot,
-    TaskGuardDecision, TaskGuards,
+    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Router, RouterKey,
+    Snapshot, TaskGuardDecision, TaskGuards, Upstream, Upstreams,
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -20,6 +20,7 @@ use crate::proxy_checks::Checks;
 const GUEST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 9));
 const KEY: &str = "instance-7.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PROOF_VALUE: &str = "fake-node-proof";
+const ROUTER_KEY: &str = "fake-router-key";
 
 fn prepare(state: &Path, clones: &Clones, proof: &str) -> anyhow::Result<UnixListener> {
     ProxyState::prepare(state, clones)?.checks(proof)
@@ -51,13 +52,34 @@ impl TaskGuards for Hub {
     }
 }
 
+/// The node's own access: the router it holds a key for, if any.
+struct Node(Option<SocketAddr>);
+impl Upstreams for Node {
+    fn upstream<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, Upstream> {
+        let upstream = match self.0 {
+            None => Upstream::Relay,
+            Some(_) if key.expose() != KEY => Upstream::Refused(CredentialDecision::Unknown),
+            Some(router) => Upstream::Direct {
+                router: Router {
+                    url: format!("http://{router}/router"),
+                    key: RouterKey::new(ROUTER_KEY.into()),
+                },
+                guarded: false,
+            },
+        };
+        Box::pin(std::future::ready(upstream))
+    }
+}
+
 fn checks(
     listener: UnixListener,
     origin: SocketAddr,
+    router: Option<SocketAddr>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let checks = Checks {
         credentials: Hub,
         tasks: Hub,
+        upstreams: Node(router),
         guards: watch::channel(Some(Snapshot {
             hub_credentials: true,
             origin: Some(origin),
@@ -82,7 +104,8 @@ async fn proxy_job_child() {
         clones.register(7, Some(GUEST));
         let listener = prepare(Path::new("."), &clones, PROOF_VALUE).unwrap();
         let hub = fs::read_to_string("hub").unwrap().parse().unwrap();
-        let task = checks(listener, hub);
+        let router = Path::new("direct").exists().then_some(hub);
+        let task = checks(listener, hub, router);
         println!("READY agent");
         task.await.unwrap().unwrap();
     } else if role == "bridge" {
@@ -159,7 +182,7 @@ async fn status(proxy: SocketAddr) -> u16 {
 
 async fn annotation_hub(listener: UnixListener) {
     let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let _checks = checks(listener, hub.local_addr().unwrap());
+    let _checks = checks(listener, hub.local_addr().unwrap(), None);
     let app = axum::Router::new().route(
         "/api/v1/annotations",
         axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }),
@@ -221,8 +244,17 @@ async fn read_through(stream: &mut TcpStream, end: &str) -> String {
 
 #[tokio::test]
 async fn proxy_job_stream_survives_agent_restart() {
+    // Through the Hub's relay, and straight to the AI router.
+    stream_survives_agent_restart(false).await;
+    stream_survives_agent_restart(true).await;
+}
+
+async fn stream_survives_agent_restart(direct: bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir().unwrap();
+        if direct {
+            fs::write(dir.path().join("direct"), "").unwrap();
+        }
         let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
         fs::write(
             dir.path().join("hub"),
@@ -236,13 +268,23 @@ async fn proxy_job_stream_survives_agent_restart() {
         let mut guest = send(addr, "POST /v1/responses", body, body.len()).await;
         let (mut model, _) = hub.accept().await.unwrap();
         let request = read_through(&mut model, body).await;
-        assert!(request.starts_with("POST /__orbit/ai-router/v1/responses "));
-        assert!(request.contains(PROOF_VALUE) && !request.contains(KEY));
+        assert!(!request.contains(KEY));
+        if direct {
+            assert!(request.starts_with("POST /router/v1/responses "));
+            assert!(request.contains(&format!("Bearer {ROUTER_KEY}")));
+            assert!(!request.contains(PROOF_VALUE));
+        } else {
+            assert!(request.starts_with("POST /__orbit/ai-router/v1/responses "));
+            assert!(request.contains(PROOF_VALUE) && !request.contains(ROUTER_KEY));
+        }
         model
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst")
             .await
             .unwrap();
-        read_through(&mut guest, "first").await;
+        // The reply keeps its length. In chunks, the guest would read the framing with the rest.
+        let head = read_through(&mut guest, "first").await.to_ascii_lowercase();
+        assert!(head.contains("content-length: 9\r\n"), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
 
         let mut upload = send(addr, "PUT /api/v1/annotations/5/screenshot", "abc", 6).await;
         let (mut asset, _) = hub.accept().await.unwrap();
@@ -476,6 +518,23 @@ async fn proxy_job_not_ready_restores_in_process_listener() {
         response(TcpStream::connect(addr).await.unwrap()).await,
         "old"
     );
+}
+
+/// `checks.sock` can answer with the router key, and every `nobody` process shares its group.
+#[test]
+fn proxy_job_state_folder_keeps_other_nobody_processes_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("agent");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    let storage = ProxyState::prepare(&state, &Clones::new()).unwrap();
+    assert!(matches!(storage, ProxyState::Shared(..)));
+    assert_eq!(state.metadata().unwrap().mode() & 0o777, 0o700);
+    // A state folder that is not the agent's own exposes no socket.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let storage = ProxyState::prepare(&link, &Clones::new()).unwrap();
+    assert!(storage.checks(PROOF_VALUE).is_err());
 }
 
 #[tokio::test]

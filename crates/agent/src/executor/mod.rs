@@ -70,6 +70,8 @@ pub struct Context {
     pub subject_prefix: String,
     /// Host forwarding is enabled and app-dev is installed.
     pub model_forwarding: tokio::sync::watch::Sender<bool>,
+    /// The AI router with this node's key, and the Instance credentials it admits for it.
+    pub model_access: std::sync::Arc<orbit_ai_forwarder::Access>,
     /// Enables the registry subscription after the websocket listener comes up.
     pub websocket_enabled: tokio::sync::watch::Sender<bool>,
     /// Whether the registry observer has installed a fresh snapshot for Reverb.
@@ -333,6 +335,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 .with_code("action.unknown"))
         }
     };
+    readmit(ctx, req, &result);
     // A failed order may still have started or removed a container.
     if matches!(
         req.kind.as_str(),
@@ -363,11 +366,63 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     finalize(req.id, &req.kind, result)
 }
 
+/// A destroy here ends the Instance's model access ([`instance::destroy`]), also when it fails. Only an order that made
+/// the Instance here again gives it back, such as the import of one that moved away before.
+fn readmit(ctx: &Context, req: &ActionRequest, result: &Result<serde_json::Value, ActionError>) {
+    if result.is_ok()
+        && matches!(
+            req.kind.as_str(),
+            action::INSTANCE_CREATE | action::INSTANCE_TRANSFER_IMPORT
+        )
+        && let Some(id) = req.params["instance_id"].as_i64()
+    {
+        ctx.model_access.readmit(id);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use uuid::Uuid;
+
+    /// The failed destroy left a container that the Hub still knows, so everything short of making the Instance here
+    /// again keeps it out.
+    #[test]
+    fn only_a_successful_create_or_import_ends_a_local_eviction() {
+        use orbit_ai_forwarder::{CredentialDecision, InstanceCredential, Upstream};
+        let ctx = ctx();
+        let key = InstanceCredential::new(format!("instance-7.{}", "A".repeat(43)));
+        let evicted = || {
+            ctx.model_access.upstream(&key, |_| false)
+                == Upstream::Refused(CredentialDecision::Revoked)
+        };
+        // Refused before it removes anything, since this host has no container of the Instance.
+        let _ = instance::destroy(&ctx, &json!({"instance_id": 7}));
+        assert!(evicted());
+        let settled = |kind: &str, result: Result<serde_json::Value, ActionError>| {
+            ctx.model_access.evict(7);
+            let req = ActionRequest {
+                id: Uuid::nil(),
+                kind: kind.into(),
+                params: json!({"instance_id": 7}),
+            };
+            readmit(&ctx, &req, &result);
+            !evicted()
+        };
+        for kind in [
+            action::INSTANCE_DESTROY,
+            action::INSTANCE_WAKE,
+            action::INSTANCE_TRANSFER_RESTORE,
+            action::NODE_CONVERGE,
+        ] {
+            assert!(!settled(kind, Ok(json!({}))), "{kind}");
+        }
+        for kind in [action::INSTANCE_CREATE, action::INSTANCE_TRANSFER_IMPORT] {
+            assert!(!settled(kind, Err("no".into())), "{kind}");
+            assert!(settled(kind, Ok(json!({}))), "{kind}");
+        }
+    }
 
     pub(crate) fn ctx() -> Context {
         let state = std::env::temp_dir()
@@ -417,6 +472,7 @@ pub(crate) mod tests {
             },
             nats: None,
             model_forwarding: tokio::sync::watch::Sender::new(false),
+            model_access: std::sync::Arc::default(),
             websocket_enabled: tokio::sync::watch::Sender::new(false),
             websocket_ready: tokio::sync::watch::channel(false).1,
             subject_prefix: "orbit".into(),

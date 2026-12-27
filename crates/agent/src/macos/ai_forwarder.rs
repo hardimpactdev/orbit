@@ -1,9 +1,14 @@
 //! The `:8319` model forwarder for macOS VMPal clones.
 //!
-//! Model and annotation requests share one identity. The Hub verifies the Instance
-//! credential after the bridge peer resolves to that same live clone. A first-start
-//! placeholder also needs an explicit unissued decision on every request. The snapshot
-//! contains no credentials and can only shrink.
+//! Model and annotation requests share one identity. The Instance credential is checked
+//! after the bridge peer resolves to that same live clone: a model request against the
+//! node's own copy of the active credentials once the node holds a router key
+//! ([`orbit_ai_forwarder::Access`]), everything else by the Hub. A first-start placeholder
+//! also needs an explicit unissued decision on every request. The snapshot contains no
+//! credentials and can only shrink.
+//!
+//! With a router key, model requests go straight to the AI router. The agent keeps the key
+//! in memory and follows its access state also without a clone, so the first clone finds it.
 //!
 //! Create registers the address before installing model.env. A restart lists
 //! VMPal clones and reads each status. Missing addresses are retried on demand.
@@ -34,11 +39,16 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use anyhow::Context as _;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
-    CredentialClient, CredentialDecision, CredentialVerifier, Forwarder, InstanceCredential, PORT,
-    PeerIdentity, Pending, TaskGuardClient, container_environment, is_placeholder_for, placeholder,
+    Access, CredentialClient, CredentialDecision, CredentialVerifier, Forwarder,
+    InstanceCredential, PORT, PeerIdentity, Pending, TaskGuardClient, Upstream, Upstreams,
+    container_environment, is_placeholder_for, placeholder,
 };
 #[cfg(target_os = "macos")]
-use orbit_ai_forwarder::{PermissionRefresh, connection_options, follow, node_proof};
+use orbit_ai_forwarder::{
+    PermissionRefresh, connection_options, follow, follow_access, node_proof,
+};
+#[cfg(target_os = "macos")]
+use orbit_proto::seal::SealKey;
 #[cfg(target_os = "macos")]
 use orbit_proto::subject;
 use orbit_proto::{ActionError, action};
@@ -377,6 +387,14 @@ impl WarnOnce {
 
 static CLONES: LazyLock<Arc<Clones>> = LazyLock::new(|| Arc::new(Clones::new()));
 
+/// The AI router with this node's key, and the Instance credentials it admits for it.
+static ACCESS: LazyLock<Arc<Access>> = LazyLock::new(Arc::default);
+
+/// Whether this node sends model requests straight to the AI router now.
+pub(crate) fn direct_ready() -> bool {
+    *ACCESS.ready().borrow()
+}
+
 /// Recheck the services listener after a network or agent state change.
 pub(crate) fn wake() {
     CLONES.wake();
@@ -484,13 +502,39 @@ pub(crate) fn settle(
     }
 }
 
-/// [`settle`] on the node's registry.
-pub(crate) fn settle_order(
+/// Runs a clone lifecycle order and settles its outcome on the node's registry ([`settle`]).
+pub(crate) fn run_order(
     kind: &str,
     params: &Value,
-    outcome: Result<Value, ActionError>,
+    run: impl FnOnce() -> Result<Value, ActionError>,
 ) -> Result<Value, ActionError> {
-    settle(&CLONES, kind, params, outcome)
+    run_order_in(&ACCESS, &CLONES, kind, params, run)
+}
+
+/// A destroy ends the clone's credential and its bridge address before anything that can wait for the VM or fail. Only
+/// a create that succeeded gives a clone access again.
+fn run_order_in(
+    access: &Access,
+    clones: &Clones,
+    kind: &str,
+    params: &Value,
+    run: impl FnOnce() -> Result<Value, ActionError>,
+) -> Result<Value, ActionError> {
+    let clone = instance_id(params).and_then(|id| Some((id, i64::try_from(id).ok()?)));
+    if kind == action::INSTANCE_DESTROY
+        && let Some((clone, id)) = clone
+    {
+        access.evict(id);
+        clones.revoke(clone);
+    }
+    let outcome = settle(clones, kind, params, run());
+    if kind == action::INSTANCE_CREATE
+        && outcome.is_ok()
+        && let Some((_, id)) = clone
+    {
+        access.readmit(id);
+    }
+    outcome
 }
 
 pub(crate) fn restore(
@@ -536,6 +580,21 @@ impl<H: CredentialVerifier> CredentialVerifier for MacCredentials<H> {
     }
 }
 
+/// The node's own answer, with the first-start placeholders as in [`MacCredentials`].
+struct MacUpstreams {
+    access: Arc<Access>,
+    clones: Arc<Clones>,
+}
+
+impl Upstreams for MacUpstreams {
+    fn upstream<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, Upstream> {
+        let upstream = Access::upstream(&self.access, credential, |id| {
+            u64::try_from(id).is_ok_and(|id| self.clones.matches_candidate(id, credential))
+        });
+        Box::pin(std::future::ready(upstream))
+    }
+}
+
 type ReadAddress = Arc<dyn Fn(u64) -> Option<IpAddr> + Send + Sync>;
 
 fn peer_resolver(
@@ -555,6 +614,11 @@ pub(crate) struct Settings {
     pub(crate) state: PathBuf,
     pub(crate) address: ReadAddress,
     pub(crate) seed: Zeroizing<String>,
+    #[cfg(target_os = "macos")]
+    pub(crate) seal: Arc<SealKey>,
+    /// Wakes the state report when [`direct_ready`] changed.
+    #[cfg(target_os = "macos")]
+    pub(crate) changed: Arc<tokio::sync::Notify>,
     pub(crate) node: String,
     pub(crate) nats_url: String,
     pub(crate) subject_prefix: String,
@@ -648,6 +712,25 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
             current.clone(),
         )
     });
+    let open = |sealed: &str| crate::credentials::open_text(&settings.seal, sealed);
+    let access = follow_access(
+        &client,
+        &settings.subject_prefix,
+        &settings.node,
+        connection.clone(),
+        &ACCESS,
+        &open,
+    );
+    let ready = async {
+        let mut ready = ACCESS.ready();
+        while ready.changed().await.is_ok() {
+            settings.changed.notify_one();
+        }
+    };
+    let upstreams = || MacUpstreams {
+        access: Arc::clone(&ACCESS),
+        clones: Arc::clone(clones),
+    };
     let credentials = || MacCredentials {
         hub: CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node),
         clones: Arc::clone(clones),
@@ -656,6 +739,7 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
     let fallback = || {
         Ok(
             Forwarder::issued(credentials(), &proof, snapshot.clone(), tasks())?
+                .with_direct(upstreams())?
                 .with_peer_identity(peer_resolver(
                     Arc::clone(clones),
                     Arc::clone(&settings.address),
@@ -666,6 +750,7 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
     let checks = crate::proxy_checks::Checks {
         credentials: credentials(),
         tasks: tasks(),
+        upstreams: upstreams(),
         guards: snapshot.clone(),
         active: move || {
             let address = Arc::clone(&read);
@@ -674,6 +759,8 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
     };
     tokio::select! {
         () = guards => anyhow::bail!("the model guard follower ended"),
+        result = access => result.context("the model access follower ended"),
+        () = ready => anyhow::bail!("the model access state ended"),
         result = super::proxy_job::manage(&settings.state, clones, &proof, |listener| checks.serve(listener), policy, fallback) => result,
     }
 }
@@ -954,6 +1041,94 @@ mod tests {
         request(&clones, KEY, verified, 403, "model_peer_unknown").await;
         clones.register(8, Some(IP));
         request(&clones, KEY, verified, 403, "model_key_mismatch").await;
+    }
+
+    /// A state of clone 7 as the Hub sends it to a node with a router key.
+    fn access_state(revision: u64) -> orbit_ai_forwarder::AccessState {
+        orbit_ai_forwarder::AccessState {
+            version: orbit_ai_forwarder::AccessVersion {
+                hub: uuid::Uuid::nil(),
+                revision,
+            },
+            router: Some(orbit_ai_forwarder::SealedRouter {
+                url: "https://router.test".into(),
+                sealed_key: "synthetic".into(),
+            }),
+            router_pending: false,
+            credentials: [(
+                7,
+                orbit_ai_forwarder::HeldCredential {
+                    digest: InstanceCredential::new(KEY.into()).digest(),
+                    guarded: true,
+                },
+            )]
+            .into(),
+            unissued: BTreeMap::new(),
+            instances: [7].into(),
+        }
+    }
+
+    fn open(sealed: &str) -> Option<String> {
+        Some(sealed.to_owned())
+    }
+
+    /// VMPal can wait for the VM's lock or a slow deletion. The clone is out before that starts, and stays out when the
+    /// deletion fails.
+    #[test]
+    fn mac_credential_ends_before_the_destroy_runs_and_stays_ended_when_it_fails() {
+        let (access, clones) = (Access::default(), Clones::new());
+        let key = InstanceCredential::new(KEY.into());
+        let admitted = || matches!(access.upstream(&key, |_| false), Upstream::Direct { .. });
+        let refused =
+            || access.upstream(&key, |_| false) == Upstream::Refused(CredentialDecision::Revoked);
+        assert!(access.replace(access_state(1), &open));
+        clones.register(7, Some(IP));
+        assert!(admitted());
+        let params = json!({"instance_id": 7});
+        let run = |kind, outcome: fn() -> Result<Value, ActionError>| {
+            run_order_in(&access, &clones, kind, &params, outcome)
+        };
+        run_order_in(&access, &clones, action::INSTANCE_DESTROY, &params, || {
+            assert!(refused());
+            assert!(!clones.admits("instance-7"));
+            failed()
+        })
+        .unwrap_err();
+        // The Hub still records the clone. Neither its state nor a wake lets it in again.
+        access.replace(access_state(2), &open);
+        run(action::INSTANCE_WAKE, || Ok(json!({"address": IP}))).unwrap();
+        assert!(refused());
+        run(action::INSTANCE_CREATE, failed).unwrap_err();
+        assert!(refused());
+        run(action::INSTANCE_CREATE, created).unwrap();
+        assert!(admitted());
+    }
+
+    #[tokio::test]
+    async fn mac_credential_direct_way_takes_a_placeholder_only_while_the_hub_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let clones = Arc::new(Clones::new());
+        clones
+            .restore(dir.path(), &inventory(), seed, |_| unissued())
+            .unwrap();
+        let node = MacUpstreams {
+            access: Arc::default(),
+            clones: Arc::clone(&clones),
+        };
+        let legacy = InstanceCredential::new(placeholder(SEED, "instance-7"));
+        let forged = InstanceCredential::new(placeholder("other seed", "instance-7"));
+        assert_eq!(node.upstream(&legacy).await, Upstream::Relay);
+        let mut state = access_state(1);
+        state.credentials.clear();
+        state.unissued.insert(7, true);
+        node.access.replace(state, &open);
+        let answer = node.upstream(&legacy).await;
+        assert!(matches!(answer, Upstream::Direct { guarded: true, .. }));
+        let unknown = Upstream::Refused(CredentialDecision::Unknown);
+        assert_eq!(node.upstream(&forged).await, unknown);
+        // The Hub issued a credential since.
+        node.access.replace(access_state(2), &open);
+        assert_eq!(node.upstream(&legacy).await, unknown);
     }
 
     #[tokio::test]

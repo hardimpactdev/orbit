@@ -18,7 +18,7 @@ use orbit_proto::{HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallOutcome, InstallRec
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::executor::Context;
+use crate::{ai_forwarder::DirectReady, executor::Context};
 
 /// Refuses params on a read that takes none.
 fn no_params(kind: &str, params: &Value) -> Result<(), String> {
@@ -54,6 +54,7 @@ pub struct Facts {
     sha256: Option<String>,
     /// The public half of the node's seal key.
     seal_key: String,
+    direct: DirectReady,
 }
 
 impl Facts {
@@ -62,6 +63,7 @@ impl Facts {
         started_at: DateTime<Utc>,
         settings: &roles::Settings,
         seal_key: String,
+        direct: DirectReady,
     ) -> Self {
         let exe = Path::new(&settings.agent.path);
         let root = PathBuf::from(settings.agent_folder());
@@ -72,17 +74,24 @@ impl Facts {
             runtime_version: runtime::version_of(&root, exe),
             sha256: runtime::sha256_file(exe).ok(),
             seal_key,
+            direct,
         }
     }
 
     pub fn agent_state(&self) -> orbit_proto::state::AgentState {
+        let install = install_record(&self.state);
+        // Until the swap has settled, the services door can still be the previous version's, which knows only the relay.
+        let settled = install
+            .as_ref()
+            .is_none_or(|record| record.outcome != InstallOutcome::Swapping);
         orbit_proto::state::AgentState {
             version: crate::VERSION.into(),
             started_at: self.started_at,
             runtime_version: self.runtime_version.clone(),
             sha256: self.sha256.clone(),
-            install: install_record(&self.state),
+            install,
             seal_key: self.seal_key.clone(),
+            ai_router_direct_ready: settled && self.direct.get(),
         }
     }
 
@@ -112,6 +121,7 @@ impl Facts {
             sha256: agent.sha256,
             install: agent.install,
             seal_key: agent.seal_key,
+            ai_router_direct_ready: agent.ai_router_direct_ready,
         }
     }
 }
@@ -199,6 +209,7 @@ mod tests {
             runtime_version: Some("v2".into()),
             sha256: Some("b".repeat(64)),
             seal_key: "seal-pub".into(),
+            direct: DirectReady::new(std::sync::Arc::default()),
         };
         (facts, record)
     }
@@ -266,5 +277,24 @@ mod tests {
         assert_eq!(state.install, hb.install);
         assert_eq!(state.install, Some(record));
         assert_eq!(state.seal_key, hb.seal_key);
+        assert!(!state.ai_router_direct_ready && !hb.ai_router_direct_ready);
+    }
+
+    #[test]
+    fn direct_readiness_is_reported_live_and_not_during_a_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        for (outcome, reported) in [
+            (InstallOutcome::Installed, true),
+            (InstallOutcome::Swapping, false),
+            (InstallOutcome::RolledBack, true),
+        ] {
+            let (facts, _) = fixture(dir.path(), outcome);
+            assert!(!facts.agent_state().ai_router_direct_ready);
+            facts.direct.set(true);
+            assert_eq!(facts.agent_state().ai_router_direct_ready, reported);
+            assert_eq!(facts.heartbeat().ai_router_direct_ready, reported);
+            facts.direct.set(false);
+            assert!(!facts.agent_state().ai_router_direct_ready);
+        }
     }
 }

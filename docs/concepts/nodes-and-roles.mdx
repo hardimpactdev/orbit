@@ -26,6 +26,7 @@ A **node** is a machine registered in your fleet. Managed nodes run the Orbit ag
 | `health` | Operator nodes report `agentless`. Agent nodes report `healthy`, `drifted`, `unverified`, or `offline`. |
 | `kernel` | Optional [kernel status](/concepts/node-maintenance#kernel-status) from a managed Linux node, or `null` when none has been reported yet. Kept while offline with `possibly_outdated: true` and `agent.since`. |
 | `reboot_required` | Whether the OS requests a [manual reboot](/concepts/node-maintenance#reboot-detection), or `null` when no state report exists yet. Kept while offline with `possibly_outdated: true` and `agent.since`. |
+| `ai_router_direct_ready` | Whether the online node sends model requests straight to the AI router with [its own router key](/concepts/ai-router#one-router-key-per-node). |
 | `last_seen` | When the Hub last saw a main NATS connection or state report for the node, or `null` when it saw none since it started. |
 | `version` | Version reported by `orbit-agent`, recorded when it changes, or `null` before first check-in. |
 | `created_at` | When the node was registered. |

@@ -3509,9 +3509,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nkeys",
+ "orbit-http",
  "orbit-http1-server",
  "orbit-hub-operations",
  "orbit-hub-shared-operations",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3709,11 +3711,11 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

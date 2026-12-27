@@ -37,8 +37,8 @@ use futures::StreamExt as _;
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
 use orbit_proto::state::{AgentState, STATE_INTERVAL_SECS};
 use orbit_proto::{
-    DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallRecord, kv, managed, rpc,
-    subject,
+    DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallOutcome, InstallRecord, kv,
+    managed, rpc, subject,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, mpsc, watch};
@@ -184,13 +184,19 @@ impl AgentFacts {
     }
 
     fn agent_state(&self, state: &Path, started_at: DateTime<Utc>, seal_key: &str) -> AgentState {
+        let install = install_record(state);
+        // Until the swap has settled, the services door can still be the previous version's, which knows only the relay.
+        let settled = install
+            .as_ref()
+            .is_none_or(|record| record.outcome != InstallOutcome::Swapping);
         AgentState {
             version: crate::VERSION.into(),
             started_at,
             runtime_version: self.runtime_version.clone(),
             sha256: self.sha256.clone(),
-            install: install_record(state),
+            install,
             seal_key: seal_key.to_owned(),
+            ai_router_direct_ready: settled && ai_forwarder::direct_ready(),
         }
     }
 
@@ -211,6 +217,7 @@ impl AgentFacts {
             sha256: agent.sha256,
             install: agent.install,
             seal_key: agent.seal_key,
+            ai_router_direct_ready: agent.ai_router_direct_ready,
         }
     }
 }
@@ -988,6 +995,8 @@ async fn serve(
         state: PathBuf::from(&state_dir),
         address: Arc::new(move |id| nats::clone_address(user.as_deref(), id)),
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
+        seal: Arc::clone(&seal),
+        changed: Arc::clone(&changed),
         node: node.clone(),
         nats_url: nats_url.clone(),
         subject_prefix: subject_prefix.clone(),

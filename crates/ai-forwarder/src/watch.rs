@@ -7,7 +7,10 @@ use futures::StreamExt as _;
 use hyper::body::Bytes;
 use tokio::sync::watch;
 
-use crate::{Guards, Snapshot, guard_subject, snapshot_subject};
+use crate::{
+    Access, AccessState, AccessUpdate, Guards, OpenKey, Snapshot, access_changed, access_subject,
+    access_updates, guard_subject, snapshot_subject,
+};
 
 /// The state of the NATS connection. Generations preserve reconnects even when notifications coalesce.
 pub type Connection = watch::Receiver<(u64, bool)>;
@@ -168,6 +171,99 @@ fn replace_guards(current: &watch::Sender<Option<Snapshot>>, payload: &[u8]) -> 
         snapshot.guards = guards;
         true
     }))
+}
+
+/// How long a node waits for a router key the Hub still has to create before it asks again.
+const PENDING_KEY: Duration = Duration::from_secs(15);
+/// The pause after a sync that failed while the node was connected, such as during a Hub restart.
+const ACCESS_RETRY: Duration = Duration::from_secs(2);
+
+/// Keeps `access` equal to the Hub's record over the node's NATS connection. It subscribes before it asks for the complete
+/// state, so no change falls between them. A Hub that restarts leaves the node what it holds, and has it ask again. A lost
+/// connection drops it: the node cannot hear of a revocation then, and starts from the complete state once it is back.
+///
+/// # Errors
+///
+/// Returns an error when the connection's state can no longer be read.
+pub async fn follow_access(
+    client: &Client,
+    prefix: &str,
+    node: &str,
+    mut connection: Connection,
+    access: &Access,
+    open: &OpenKey<'_>,
+) -> Result<()> {
+    let mut warned = false;
+    loop {
+        connection.wait_for(|(_, connected)| *connected).await?;
+        let failed = tokio::select! {
+            biased;
+            change = connection.changed() => {
+                access.forget();
+                change?;
+                continue;
+            }
+            result = access_session(client, prefix, node, access, open, &mut warned) => result.err(),
+        };
+        if let Some(error) = failed {
+            // A Hub that restarts fails every attempt until it is back.
+            if std::mem::replace(&mut warned, true) {
+                tracing::debug!(%error, "model access sync failed again, keeping the last state");
+            } else {
+                tracing::warn!(%error, "model access sync failed, keeping the last state");
+            }
+        }
+        tokio::select! {
+            biased;
+            change = connection.changed() => {
+                access.forget();
+                change?;
+            }
+            () = tokio::time::sleep(ACCESS_RETRY) => {}
+        }
+    }
+}
+
+async fn access_session(
+    client: &Client,
+    prefix: &str,
+    node: &str,
+    access: &Access,
+    open: &OpenKey<'_>,
+    warned: &mut bool,
+) -> Result<()> {
+    let mut changed = client.subscribe(access_changed(prefix)).await?;
+    let mut updates = client.subscribe(access_updates(prefix, node)).await?;
+    client.flush().await?;
+    loop {
+        let reply = client
+            .request(access_subject(prefix, node), Bytes::new())
+            .await?;
+        // The parser's message can quote the document.
+        let state: AccessState = serde_json::from_slice(&reply.payload)
+            .map_err(|_| anyhow::anyhow!("invalid model access state"))?;
+        let complete = access.replace(state, open);
+        *warned = false;
+        let retry = tokio::time::sleep(PENDING_KEY);
+        tokio::pin!(retry);
+        loop {
+            tokio::select! {
+                message = changed.next() => {
+                    message.context("the model access notifications ended")?;
+                    break;
+                }
+                message = updates.next() => {
+                    let message = message.context("the model access updates ended")?;
+                    let current = serde_json::from_slice::<AccessUpdate>(&message.payload)
+                        .is_ok_and(|update| access.apply(update, open));
+                    if !current {
+                        break;
+                    }
+                }
+                () = &mut retry, if !complete && !*access.ready().borrow() => break,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

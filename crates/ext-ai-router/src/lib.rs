@@ -11,7 +11,9 @@ mod discovery;
 mod forwarding;
 mod grpc;
 mod lifecycle;
+mod node_access;
 mod quota;
+mod router_keys;
 mod runtime;
 mod snapshot;
 mod task_guard;
@@ -21,16 +23,33 @@ pub use credentials::InstanceCredentials;
 pub use orbit_hub_core::testing::SnapshotFixture;
 pub use task_guard::TaskPolicy;
 
+use std::time::Duration;
+
 use futures::future::BoxFuture;
-use laravel::{container::Registrar, db::Migrations};
+use laravel::{
+    container::{Inject, Registrar},
+    db::Migrations,
+};
 use orbit_extension::{
     Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
-    HostResult, NewModel, Registry,
+    HostResult, NewModel, Registry, ScheduledWork,
 };
 
 const SLUG: &str = "ai-router";
 
 laravel::db::migrations!(fn ai_router_migrations = "database/migrations");
+
+async fn host() -> HostResult<Inject<dyn Host>> {
+    laravel::resolve::<dyn Host>()
+        .await
+        .map_err(lifecycle::database_error)
+}
+
+async fn node_access() -> HostResult<Inject<node_access::NodeAccess>> {
+    laravel::resolve::<node_access::NodeAccess>()
+        .await
+        .map_err(lifecycle::database_error)
+}
 
 #[derive(Debug)]
 struct AiRouter;
@@ -105,10 +124,47 @@ impl Extension for AiRouter {
         Box::pin(task_guard::teardown(instance_id))
     }
 
+    fn node_removed<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        // Deleting the node's record already took its key from it. The router deletes the key next.
+        Box::pin(async {
+            node_access::refresh_keys(node_access().await?, host().await?);
+            Ok(())
+        })
+    }
+
+    fn node_converged<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            node_access::converged(&*node_access().await?, &*host().await?, node).await
+        })
+    }
+
+    fn scheduled_work(&self) -> &'static [ScheduledWork] {
+        // A key the router could not take or delete when it changed, or that someone changed there.
+        static WORK: [ScheduledWork; 1] = [ScheduledWork {
+            period: Duration::from_mins(5),
+            tick: || {
+                Box::pin(async {
+                    node_access::reconcile_keys(&*node_access().await?, &*host().await?).await
+                })
+            },
+            // A node can leave while the switch is off and the router is away. Its key still has to end.
+            while_disabled: true,
+        }];
+        &WORK
+    }
+
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
+        services.instance(node_access::NodeAccess::default());
         services.instance(forwarding::Relay::default());
         services.instance(forwarding::GuardResponder::default());
+        #[cfg(feature = "test-fixtures")]
+        services.instance(orbit_hub_core::testing::NodeAccessFixture {
+            state: |host, node| Box::pin(node_access::current_state(host, node)),
+            ensure_key: |host, node| {
+                Box::pin(async move { router_keys::ensure(host, node).await.map(drop) })
+            },
+        });
         #[cfg(feature = "test-fixtures")]
         services.instance(orbit_hub_core::testing::CredentialFixture {
             answer: |host, node, payload| {
@@ -144,9 +200,7 @@ impl Extension for AiRouter {
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async {
-            let host = laravel::resolve::<dyn Host>()
-                .await
-                .map_err(lifecycle::database_error)?;
+            let host = host().await?;
             let collector = laravel::resolve::<runtime::Collector>()
                 .await
                 .map_err(lifecycle::database_error)?;
@@ -154,7 +208,8 @@ impl Extension for AiRouter {
                 .await
                 .map_err(lifecycle::database_error)?;
             let forwarding = responder.reconcile(host.clone()).await;
-            forwarding.and(collector.reconcile(&*host).await)
+            let nodes = node_access::reconcile(&node_access().await?, &host).await;
+            forwarding.and(nodes).and(collector.reconcile(&*host).await)
         })
     }
 
@@ -175,6 +230,10 @@ impl Extension for AiRouter {
                 EncryptedTable::new(
                     "ai_router_instance_credentials",
                     &[EncryptedColumn::Text("credential")],
+                ),
+                EncryptedTable::new(
+                    "ai_router_node_keys",
+                    &[EncryptedColumn::Text("router_key")],
                 ),
             ]
         }

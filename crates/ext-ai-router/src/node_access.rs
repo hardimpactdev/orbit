@@ -1,0 +1,380 @@
+//! What each node needs to send model requests straight to the AI router, kept equal to the Hub's record: the router with
+//! the node's own key, and the digests of its Instances' active credentials ([`orbit_ai_forwarder::Access`]).
+//!
+//! A node asks for its complete state when it connects and when the Hub announces a change for every node. Between those,
+//! each change goes to the one node it concerns, and only when it is one. States and updates of all nodes share one
+//! sequence: a state is read and sent inside it, and a change is recorded before its update takes a place, so a node that
+//! applies them in order ends with the record.
+//!
+//! The Hub's relay and the guards of [`crate::forwarding`] stay beside it: a node without a router key still uses them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_nats::Client;
+use axum::body::Bytes;
+use laravel::container::Inject;
+use orbit_ai_forwarder::{
+    AccessChange, AccessState, AccessUpdate, AccessVersion, HeldCredential, SealedRouter,
+    access_changed, access_subject, access_updates,
+};
+use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
+use tokio::sync::{Mutex, OnceCell};
+use uuid::Uuid;
+
+use crate::{
+    credentials::InstanceCredentials,
+    forwarding::{configured, linux_app_dev},
+    router_keys::{self, Settled},
+};
+
+/// This Hub application's one sequence of states and updates for its nodes.
+#[derive(Debug)]
+pub(crate) struct NodeAccess {
+    hub: Uuid,
+    sent: Mutex<Sent>,
+    responder: OnceCell<()>,
+}
+
+/// The place of the last message, and which node holds what. Its lock orders the messages.
+#[derive(Debug, Default)]
+struct Sent {
+    revision: u64,
+    /// The node that last heard of each Instance's credential, or that the Instance never got one.
+    told: BTreeMap<i64, String>,
+}
+
+impl Default for NodeAccess {
+    fn default() -> Self {
+        Self {
+            hub: Uuid::new_v4(),
+            sent: Mutex::default(),
+            responder: OnceCell::new(),
+        }
+    }
+}
+
+impl NodeAccess {
+    /// The application's sequence. None where the extension's services are not registered: such an application has no nodes
+    /// to tell.
+    async fn current() -> Option<Inject<Self>> {
+        laravel::resolve::<Self>().await.ok()
+    }
+
+    fn advance(&self, sent: &mut Sent) -> AccessVersion {
+        sent.revision += 1;
+        AccessVersion {
+            hub: self.hub,
+            revision: sent.revision,
+        }
+    }
+
+    /// Sends the next update of the sequence, which the caller holds. A node that misses it lost its connection, and starts
+    /// from the complete state again.
+    async fn send(&self, host: &dyn Host, sent: &mut Sent, node: &str, change: AccessChange) {
+        let update = AccessUpdate {
+            version: self.advance(sent),
+            change,
+        };
+        let published = async {
+            let payload = serde_json::to_vec(&update).map_err(|_| unavailable())?;
+            host.nats()?
+                .publish(access_updates(host.subject_prefix(), node), payload.into())
+                .await
+                .map_err(|_| unavailable())
+        };
+        if let Err(error) = published.await {
+            tracing::warn!(node, code = error.code, "model access update not sent");
+        }
+    }
+
+    /// Serves the nodes from now on, whatever the extension's switch says: a node then hears that it is off.
+    pub(crate) async fn start(this: &Inject<Self>, host: &Inject<dyn Host>) -> HostResult<()> {
+        this.responder
+            .get_or_try_init(|| async {
+                let nats = host.nats()?;
+                serve(this.clone(), host.clone(), &nats).await
+            })
+            .await
+            .copied()
+    }
+
+    /// The complete state of `node` as recorded now, handed to `deliver` inside the sequence.
+    async fn state<T>(
+        &self,
+        host: &dyn Host,
+        node: &str,
+        deliver: impl AsyncFnOnce(AccessState) -> HostResult<T>,
+    ) -> HostResult<T> {
+        let mut sent = self.sent.lock().await;
+        let mut state = AccessState {
+            version: self.advance(&mut sent),
+            router: None,
+            router_pending: false,
+            credentials: BTreeMap::new(),
+            unissued: BTreeMap::new(),
+            instances: BTreeSet::new(),
+        };
+        if let Some(facts) = host.node(node).await? {
+            InstanceCredentials::on_node(&facts, &mut state).await?;
+            if holds_key(&facts) && serves_models(host).await? {
+                state.router = router(host, node).await?;
+                state.router_pending = state.router.is_none();
+            }
+        }
+        sent.told.retain(|_, told| told != node);
+        for id in state.credentials.keys().chain(state.unissued.keys()) {
+            sent.told.insert(*id, node.to_owned());
+        }
+        deliver(state).await
+    }
+
+    /// Sends `node` its router and key as recorded now. It reads them and the switch inside the sequence, so a router the
+    /// Hub gives up meanwhile never arrives after its successor, and none arrives after the state of a disabled extension.
+    async fn push_router(&self, host: &dyn Host, node: &str) -> HostResult<()> {
+        let mut sent = self.sent.lock().await;
+        if serves_models(host).await?
+            && let Some(router) = router(host, node).await?
+        {
+            self.send(host, &mut sent, node, AccessChange::Router { router })
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Tells the nodes whose keys changed. One can have stopped asking for its key.
+    async fn deliver(&self, host: &dyn Host, settled: Settled) -> HostResult<()> {
+        for node in settled.retired {
+            self.resync(host, &node).await;
+        }
+        for node in settled.accepted {
+            self.push_router(host, &node).await?;
+        }
+        Ok(())
+    }
+
+    /// Has `node` ask for its complete state again.
+    async fn resync(&self, host: &dyn Host, node: &str) {
+        let mut sent = self.sent.lock().await;
+        self.send(host, &mut sent, node, AccessChange::Resync).await;
+    }
+}
+
+/// Whether the Hub just made a credential, or had it on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Issue {
+    New,
+    Recorded,
+}
+
+/// Tells `node` the Instance's credential, when it is new or the node has not heard of it: an Instance can have moved
+/// there. The node it moved from no longer serves it.
+pub(crate) async fn issued(
+    host: &dyn Host,
+    node: &str,
+    instance_id: i64,
+    credential: HeldCredential,
+    issue: Issue,
+) {
+    let Some(access) = NodeAccess::current().await else {
+        return;
+    };
+    let mut sent = access.sent.lock().await;
+    let before = sent.told.insert(instance_id, node.to_owned());
+    if issue == Issue::Recorded && before.as_deref() == Some(node) {
+        return;
+    }
+    if let Some(before) = before.filter(|before| before != node) {
+        let gone = AccessChange::Revoked { instance_id };
+        access.send(host, &mut sent, &before, gone).await;
+    }
+    let change = AccessChange::Issued {
+        instance_id,
+        credential,
+    };
+    access.send(host, &mut sent, node, change).await;
+}
+
+/// Tells the node that holds the Instance's credential that its guard tag changed or that it ended. Any other node learns
+/// nothing new: what it asks for next has the record as it is then.
+pub(crate) async fn changed(host: &dyn Host, instance_id: i64, change: AccessChange) {
+    let Some(access) = NodeAccess::current().await else {
+        return;
+    };
+    let mut sent = access.sent.lock().await;
+    let node = if matches!(change, AccessChange::Revoked { .. }) {
+        sent.told.remove(&instance_id)
+    } else {
+        sent.told.get(&instance_id).cloned()
+    };
+    if let Some(node) = node {
+        access.send(host, &mut sent, &node, change).await;
+    }
+}
+
+/// Asks every node to fetch its complete state again.
+pub(crate) async fn announce(host: &dyn Host) -> HostResult<()> {
+    host.nats()?
+        .publish(access_changed(host.subject_prefix()), Bytes::new())
+        .await
+        .map_err(|_| unavailable())
+}
+
+/// Serves the nodes and has each fetch its state, then brings the router's node keys up to date in the background: the
+/// router can take seconds to answer, or be away, and nothing waits for it.
+pub(crate) async fn reconcile(
+    access: &Inject<NodeAccess>,
+    host: &Inject<dyn Host>,
+) -> HostResult<()> {
+    NodeAccess::start(access, host).await?;
+    announce(&**host).await?;
+    refresh_keys(access.clone(), host.clone());
+    Ok(())
+}
+
+/// [`reconcile_keys`] in the background.
+pub(crate) fn refresh_keys(access: Inject<NodeAccess>, host: Inject<dyn Host>) {
+    laravel::task::spawn(async move {
+        if let Err(error) = reconcile_keys(&access, &*host).await {
+            tracing::warn!(code = error.code, "AI Router node keys not up to date");
+        }
+    });
+}
+
+/// Brings the router's node keys up to date ([`router_keys::reconcile`]) and tells the nodes whose key changed.
+pub(crate) async fn reconcile_keys(access: &NodeAccess, host: &dyn Host) -> HostResult<()> {
+    let settled = router_keys::reconcile(host).await?;
+    access.deliver(host, settled).await
+}
+
+/// Has `node` ask again when it started or stopped running Instances: its last state is from before that.
+pub(crate) async fn converged(access: &NodeAccess, host: &dyn Host, node: &str) -> HostResult<()> {
+    if !serves_models(host).await? {
+        return Ok(());
+    }
+    let holds = host.node(node).await?.as_ref().is_some_and(holds_key);
+    if holds != router_keys::registered(host, node).await?.is_some() {
+        access.resync(host, node).await;
+    }
+    Ok(())
+}
+
+async fn serve(
+    access: Inject<NodeAccess>,
+    host: Inject<dyn Host>,
+    nats: &Client,
+) -> HostResult<()> {
+    use laravel::context::Context;
+    use laravel_core::context::Internals as _;
+
+    let mut states = NodeRequests::subscribe(nats, access_subject(host.subject_prefix(), "*"))
+        .await
+        .map_err(|_| unavailable())?;
+    // SUB is queued before the announcement on the same client. Waiting for a flush here would block the extension
+    // switch indefinitely while the broker is offline.
+    let shutting_down = Context::current().ok_or_else(unavailable)?.shutdown();
+    laravel::task::background(async move {
+        tokio::select! {
+            biased;
+            () = shutting_down => (),
+            () = states.serve(64, |request| answer(&access, &*host, request)) =>
+                orbit_hub_core::ready::fail("AI Router node access subscription", "the subscription ended"),
+        }
+        Ok(())
+    })
+    .map_err(|_| unavailable())
+}
+
+async fn answer(access: &NodeAccess, host: &dyn Host, request: NodeRequest) -> HostResult<()> {
+    let NodeRequest { node, reply, .. } = request;
+    let pending = access
+        .state(host, &node, async |state| {
+            reply.json(&state).await.map_err(|_| unavailable())?;
+            Ok(state.router_pending)
+        })
+        .await?;
+    // The router can take seconds to answer, or be away. The node has everything else by now, and asks again.
+    if pending {
+        let settled = router_keys::ensure(host, &node).await?;
+        access.deliver(host, settled).await?;
+    }
+    Ok(())
+}
+
+/// The complete state of `node`, as one that asks now receives it.
+#[cfg(feature = "test-fixtures")]
+pub(crate) async fn current_state(host: &dyn Host, node: &str) -> HostResult<AccessState> {
+    let access = NodeAccess::current().await.ok_or_else(unavailable)?;
+    access.state(host, node, async |state| Ok(state)).await
+}
+
+/// The node's router, with its key sealed to the node as every secret the Hub sends to one.
+async fn router(host: &dyn Host, node: &str) -> HostResult<Option<SealedRouter>> {
+    let Some(router) = router_keys::registered(host, node).await? else {
+        return Ok(None);
+    };
+    let sealed_key = orbit_proto::seal::seal(&router.recipient, router.key.expose().as_bytes())
+        .map_err(|_| unavailable())?;
+    Ok(Some(SealedRouter {
+        url: router.url,
+        sealed_key,
+    }))
+}
+
+/// Whether the fleet serves models: the extension is on and set up.
+async fn serves_models(host: &dyn Host) -> HostResult<bool> {
+    Ok(host.extension_enabled(crate::SLUG).await? && configured(host).await?)
+}
+
+/// Whether `node` gets a router key: a Linux `app-dev` node, or a Mac. A Mac has its key before its first task clone, so it
+/// reports whether it is ready without one.
+pub(crate) fn holds_key(node: &NodeFacts) -> bool {
+    linux_app_dev(node) || node.platform == "macos"
+}
+
+fn unavailable() -> Refusal {
+    Refusal::new(
+        503,
+        "ai_router.node_access_unavailable",
+        "The nodes' AI Router access could not be read or sent.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(platform: &str, roles: &[&str]) -> NodeFacts {
+        NodeFacts {
+            name: "node".into(),
+            platform: platform.into(),
+            online: true,
+            private_address: None,
+            wireguard_peer: true,
+            wireguard_address: None,
+            serves_routes: false,
+            roles: roles.iter().map(|role| (*role).into()).collect(),
+            vm_templates: Vec::new(),
+            ready_templates: None,
+            task_priority: 0,
+            task_vm_count: 0,
+            max_concurrent_vms: 2,
+            task_instances: None,
+            task_slots: None,
+        }
+    }
+
+    #[test]
+    fn only_nodes_that_forward_models_get_a_router_key() {
+        assert!(holds_key(&node("linux", &["app-dev"])));
+        assert!(holds_key(&node("macos", &[])));
+        for other in [
+            node("linux", &["app-prod"]),
+            node("linux", &["database"]),
+            node("linux", &[]),
+            node("ipados", &[]),
+        ] {
+            assert!(!holds_key(&other), "{other:?}");
+        }
+    }
+}

@@ -101,6 +101,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "broker": broker,
         "dns_resolution": dns_resolution,
         "private_route": private_route,
+        "ai_router_direct_ready": state.presence.ai_router_direct_ready(&n.name),
         "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,
@@ -1826,6 +1827,41 @@ mod tests {
             super::co_locate_dns(&mut roles);
             assert_eq!(roles, enrolled, "{requested:?}");
         }
+    }
+
+    /// The Hub's model relay may only go once every node that forwards models shows `true` here, so nothing but a live
+    /// report counts.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_shows_whether_it_reaches_the_ai_router_itself(app: Application) {
+        let state = state(&app).await;
+        let now = chrono::Utc::now();
+        crate::db::insert_node("dev", "10.0.0.5", &[], now)
+            .await
+            .unwrap();
+        assert!(
+            crate::presence::test_seen("dev", "0.1.0", now)
+                .await
+                .unwrap()
+        );
+        let shown = async || {
+            let (status, node) = call(&state, Method::GET, "/api/v1/nodes/dev", None).await;
+            assert_eq!(status, StatusCode::OK, "{node}");
+            let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
+            let listed = list["data"].as_array().unwrap();
+            let listed = listed.iter().find(|n| n["name"] == "dev").unwrap();
+            let ready = &node["data"]["ai_router_direct_ready"];
+            assert_eq!(&listed["ai_router_direct_ready"], ready);
+            ready.as_bool().unwrap()
+        };
+        assert!(!shown().await, "an agent that uses the relay");
+        let mut beat = crate::presence::test_beat("dev");
+        beat.ai_router_direct_ready = true;
+        state.presence.test_put(beat.clone(), now);
+        assert!(shown().await);
+        state
+            .presence
+            .test_put(beat, now - chrono::TimeDelta::minutes(5));
+        assert!(!shown().await, "an offline node proves nothing");
     }
 
     #[laravel::test(app = crate::app::testing)]

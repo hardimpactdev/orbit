@@ -41,6 +41,8 @@ pub use orbit_hub_websockets::api::websockets;
 #[cfg(test)]
 mod ai_router_credentials_tests;
 #[cfg(test)]
+mod ai_router_nodes_tests;
+#[cfg(test)]
 mod annotation_screenshot_tests;
 #[cfg(test)]
 mod annotations_tests;

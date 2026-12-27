@@ -354,10 +354,12 @@ impl Extension for Tasks {
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
+                while_disabled: false,
             },
             ScheduledWork {
                 period: retries::PERIOD,
                 tick: || Box::pin(retries::scheduled()),
+                while_disabled: false,
             },
             ScheduledWork {
                 // Read every open task pull request, and with `auto_merge` every open pull request, again. Webhooks
@@ -366,15 +368,18 @@ impl Extension for Tasks {
                 // hourly GitHub rate limit.
                 period: pulls::RECONCILE_PERIOD,
                 tick: || Box::pin(PullRequestReactions.reconcile_tick()),
+                while_disabled: false,
             },
             ScheduledWork {
                 period: std::time::Duration::from_hours(1),
                 tick: || Box::pin(maintenance::observe::tick()),
+                while_disabled: false,
             },
             ScheduledWork {
                 // Check the durable week slot on the same cadence as observation.
                 period: std::time::Duration::from_hours(1),
                 tick: || Box::pin(maintenance::routine::tick()),
+                while_disabled: false,
             },
         ];
         &WORK

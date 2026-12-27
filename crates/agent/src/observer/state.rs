@@ -1576,6 +1576,7 @@ mod tests {
             sha256: Some("a".repeat(64)),
             install: None,
             seal_key: "seal-pub".into(),
+            ai_router_direct_ready: false,
         });
         let baseline = content(&state);
 
