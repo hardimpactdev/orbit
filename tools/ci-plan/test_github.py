@@ -1,5 +1,6 @@
 import hashlib
 import inspect
+import io
 import json
 import os
 import shlex
@@ -7,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -41,9 +43,11 @@ class GitHubTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         switches = Path(directory.name) / "publishing.json"
         switches.write_text('{"builds-main": true, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
-        patcher = patch.object(github.publishing, "FILE", switches)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (patch.object(github.publishing, "FILE", switches),
+                        patch.object(github.time, "sleep", side_effect=lambda seconds: self.slept.append(seconds))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.slept = []
 
     def test_publish_refuses_before_any_write_while_builds_main_is_off(self):
         sha = "a" * 40
@@ -506,11 +510,88 @@ class GitHubTests(unittest.TestCase):
 
     def test_a_run_that_changed_any_trusted_input_does_not_prove_the_tree(self):
         for name in github.TRUSTED:
-            with self.subTest(head=name):
-                self.assertFalse(self.proved(head_changes={name: "forged"}))
             with self.subTest(merge=name):
-                # The merge it ran (refs/pull/N/merge) took another base's CI.
+                # The merge it ran (refs/pull/N/merge) took another base's CI, or the pull request's.
                 self.assertFalse(self.proved(merge_changes={name: "forged"}))
+                self.assertFalse(self.proved(head_changes={name: "forged"}, merge_changes={name: "forged"}))
+            with self.subTest(merge_group=name):
+                self.assertFalse(self.proved(event="merge_group", head_is_tree=True, pulls=[],
+                                             head_branch="gh-readonly-queue/main/pr-132-x",
+                                             head_changes={name: "forged"}))
+
+    def test_a_branch_tip_behind_mains_ci_still_proves_the_merge_it_ran(self):
+        # GitHub ran refs/pull/N/merge, which carries main's CI; #1300's branch tip did not.
+        for name in github.TRUSTED:
+            with self.subTest(head=name):
+                self.assertTrue(self.proved(head_changes={name: "older"}))
+
+    def refusals(self, **state):
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertFalse(self.proved(**state))
+        return [json.loads(line.removeprefix("proof refused: ")) for line in err.getvalue().splitlines()
+                if line.startswith("proof refused: ")]
+
+    def test_every_refusal_names_its_reason(self):
+        where = {"run": 42, "event": "pull_request", "branch": BRANCH}
+        for reason, state in [
+            ("head-in-another-repository", {"head": "fork/orbit"}),
+            ("no-single-recorded-merge", {"calls": []}),
+            ("branch-has-other-pull-requests", {"branch_pulls": ((132, 140),)}),
+            ("pull-request-head-moved", {"pr_head": "e" * 40}),
+            ("pull-request-merges-to-another-tree", {"landed_tree": "3" * 40}),
+            ("pull-request-was-retargeted", {"events": ("base_ref_changed",)}),
+            ("recorded-merge-has-another-tree", {"merge_tree": "3" * 40}),
+            ("recorded-merge-has-other-parents", {"parent_tree": "3" * 40}),
+        ]:
+            with self.subTest(reason):
+                self.assertEqual(self.refusals(**state), [{"reason": reason, **where}])
+        self.assertEqual(self.refusals(merge_changes={"monorepo": "forged"}),
+                         [{"reason": "tested-tree-changes-trusted-inputs", **where, "paths": ["monorepo"]}])
+        self.assertEqual(self.refusals(base_missing=("monorepo",)),
+                         [{"reason": "base-lacks-trusted-inputs", "run": 42, "paths": ["monorepo"]}])
+        self.assertEqual(self.refusals(conclusion="failure"),
+                         [{"reason": "required-checks-not-passed", "run": 42, "attempt": 2, "conclusions": ["failure"]}])
+        self.assertEqual(self.refusals(expired=True), [{"reason": "artifact-expired-or-misnamed", "run": 42}])
+        self.assertEqual(self.slept, [])  # A judged proof is final.
+
+    def test_the_lookup_looks_once_more_when_github_was_not_ready(self):
+        tree, base_tree, api, pages = self.fake_github()
+        _, _, _, running = self.fake_github(conclusion=None)
+
+        def fail(stderr):
+            def answer(route):
+                raise subprocess.CalledProcessError(1, "gh", stderr=stderr)
+            return answer
+
+        def hang(route):
+            raise subprocess.TimeoutExpired("gh", github.API_SECONDS)
+
+        def lookup(first, second):
+            looks = []
+
+            def answer(route):
+                if route.startswith("actions/artifacts?"):
+                    looks.append(route)
+                return (first if len(looks) == 1 else second)(route)
+            self.slept.clear()
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "api", side_effect=api), patch.object(github, "pages", side_effect=answer)):
+                try:
+                    return github.proved(tree, base_tree, self.DIGEST), len(looks)
+                finally:
+                    self.assertEqual(self.slept, [github.PROOF_RETRY_SECONDS] * (len(looks) - 1))
+
+        nothing = lambda route: [{"artifacts": []}]  # noqa: E731
+        for label, first in (("not listed yet", nothing), ("server error", fail("gh: Server Error (HTTP 502)")),
+                             ("timeout", hang), ("not concluded", running)):
+            with self.subTest(label):
+                self.assertEqual(lookup(first, pages), (True, 2))
+        self.assertEqual(lookup(nothing, nothing), (False, 2))
+        self.assertEqual(lookup(running, running), (False, 2))
+        for label, stderr in (("no permission", "gh: Forbidden (HTTP 403)"), ("not found", "gh: Not Found (HTTP 404)")):
+            with self.subTest(label), self.assertRaises(subprocess.CalledProcessError):
+                lookup(fail(stderr), pages)
+            self.assertEqual(self.slept, [])
 
     def test_an_error_reading_the_evidence_is_never_a_proof(self):
         for route in ("actions/artifacts?", "actions/runs/42", "actions/runs/42/attempts/2", "pulls?",
@@ -885,6 +966,95 @@ class GitHubTests(unittest.TestCase):
                 github.publish(directory, sha, [package])
                 upload.assert_called_once_with("example/orbit", checksum, None, channel=github.MAIN)
                 self.assertEqual(checksum.read_text(), f"{digest}  {name}\n")
+
+    def test_an_upload_that_hangs_or_drops_is_finished_from_what_it_left(self):
+        repo, name, data = "hardimpactdev/orbit", f"orbit-hub-{'a' * 40}-linux-x86_64", b"hub build"
+        timeout = subprocess.TimeoutExpired("gh", github.UPLOAD_SECONDS)
+        dropped = subprocess.CalledProcessError(1, "gh", stderr="read: connection reset by peer")
+        refused = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+        # (what each failing attempt raises, what it leaves, expected error, expected upload attempts)
+        for label, errors, left, raises, attempts in [
+            ("hangs once, leaves a starter", [timeout], ("starter", b""), None, 2),
+            ("drops twice, leaves nothing", [dropped, dropped], None, None, 3),
+            ("GitHub finished it", [timeout], ("uploaded", data), None, 1),
+            ("GitHub holds other bytes", [timeout], ("uploaded", b"other"), ValueError, 1),
+            ("hangs every time", [timeout] * 3, ("starter", b""), subprocess.TimeoutExpired, 3),
+            ("refused", [refused], None, subprocess.CalledProcessError, 1),
+        ]:
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / name
+                file.write_bytes(data)
+                fake, failures, calls = TwoReleases(repo), list(errors), []
+                fake.release(github.TAG)
+
+                def gh(*args, timeout=None, **kwargs):
+                    if args[:2] == ("release", "upload"):
+                        calls.append(timeout)
+                        if failures:
+                            if left:
+                                fake.add(github.TAG, name, left[1], left[0])
+                            raise failures.pop(0)
+                    return fake.gh(*args, timeout=timeout, **kwargs)
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", gh),
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    if raises:
+                        with self.assertRaises(raises):
+                            github.upload(repo, file, None)
+                    else:
+                        github.upload(repo, file, None)
+                        self.assertEqual([(row["state"], row["data"]) for row in fake.snapshot(github.TAG)],
+                                         [("uploaded", data)])
+                self.assertEqual(calls, [github.UPLOAD_SECONDS] * attempts)
+
+    def test_the_current_names_upload_side_by_side_before_the_former_one(self):
+        sha, together, events = "a" * 40, threading.Barrier(3, timeout=10), []
+
+        def upload(repo, file, old, channel):
+            events.append(file.name)
+            if not file.name.endswith(".sha256") and not file.name.startswith(github.FORMER_HUB_NAME):
+                together.wait()  # Passes only while all three binaries are in flight.
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            hub, former = self.hub_directory(directory, sha)
+            agent, dns = f"orbit-agent-{sha}-linux-x86_64.tar.gz", f"orbit-dns-{sha}-linux-x86_64"
+            self.publish_directory(directory, sha, [agent, f"orbit-agent-{sha}-darwin-arm64.zip", dns])
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release", return_value=1),
+                  patch.object(github, "assets", return_value=[]), patch.object(github, "upload", upload)):
+                github.publish(directory, sha, ["orbit-hub", "orbit-agent", "orbit-dns"])
+        self.assertEqual(set(events[:3]), {hub, agent, dns})
+        self.assertEqual(set(events[3:6]), {f"{name}.sha256" for name in (hub, agent, dns)})
+        self.assertEqual(events[6:], [former, f"{former}.sha256"])
+
+    def test_pruning_never_fails_or_stalls_a_publication(self):
+        group = [{"id": 1, "name": "orbit-dns-x"}, {"id": 2, "name": "orbit-dns-x.sha256"}]
+        timeout = subprocess.TimeoutExpired("gh", github.DELETE_SECONDS)
+        gone = subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+        denied = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+
+        def run(answers, clock=None):
+            with (patch.object(github, "gh", side_effect=answers) as gh,
+                  patch("sys.stderr", new_callable=io.StringIO) as err):
+                if clock:
+                    with patch.object(github.time, "monotonic", side_effect=clock):
+                        github.prune("example/orbit", [group])
+                else:
+                    github.prune("example/orbit", [group])
+            for call in gh.call_args_list:
+                self.assertEqual(call.kwargs, {"timeout": github.DELETE_SECONDS})
+            return [int(call.args[3].rsplit("/", 1)[1]) for call in gh.call_args_list], err.getvalue()
+
+        self.assertEqual(run(["", ""]), ([2, 1], ""))  # The checksum goes first.
+        self.assertEqual(run([gone, ""]), ([2, 1], ""))
+        self.assertEqual(run([timeout, "", ""]), ([2, 2, 1], ""))
+        deleted, err = run([timeout, timeout])
+        self.assertEqual(deleted, [2, 2])  # The binary stays while its checksum does.
+        self.assertIn("::warning::2 old build assets were not pruned: orbit-dns-x.sha256, orbit-dns-x", err)
+        deleted, err = run([], clock=[0, github.PRUNE_SECONDS])
+        self.assertEqual(deleted, [])
+        self.assertIn("2 old build assets were not pruned", err)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run([denied])
 
     def test_asset_names_accept_agent_darwin_and_reject_hub_and_dns_darwin(self):
         sha = "a" * 40
@@ -1360,7 +1530,7 @@ class FakeRelease:
         self.rows.append({"id": self.next_id, "name": name, "state": state, "digest": digest, "label": label,
                           "created_at": created_at, "data": data})
 
-    def gh(self, *args, input_text=None):
+    def gh(self, *args, input_text=None, timeout=None):
         args = list(args)
         if args[:2] == ["release", "upload"]:
             path = Path(args[-1])
@@ -2527,7 +2697,7 @@ class TwoReleases:
     def snapshot(self, tag):
         return [dict(row) for row in self.releases.get(tag, {"rows": []})["rows"]]
 
-    def gh(self, *args, input_text=None):
+    def gh(self, *args, input_text=None, timeout=None):
         args = list(args)
         prefix = f"repos/{self.repo}/"
         if args[:2] == ["release", "create"]:

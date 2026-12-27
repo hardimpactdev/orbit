@@ -21,7 +21,7 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 ## Retired names
 
-`check_naming_audit.py` checks every tracked path, symbolic links included, and the text of every tracked file. It refuses a retired product name (Gateway, Station, Commander, Technician, Factory, T3 and the identifiers made from them), and it fails when the product stops defining or writing a current Orbit Agent or Conn identifier. CI's `lint` job runs it on every pull request, whatever the change selects.
+`check_naming_audit.py` checks every tracked path, symbolic links included, and the text of every tracked file. It refuses a retired product name (Gateway, Station, Commander, Technician, Factory, T3 and the identifiers made from them), and it fails when the product stops defining or writing a current Orbit Agent or Conn identifier. CI's `lint` job runs it first on every pull request, and `monorepo/check.py run` and `monorepo/task-check.sh` run it on every change, whatever the change selects.
 
 - **A refused name:** use the current one from [AGENTS.md](../AGENTS.md#names).
 - **`ALLOWED`** in the script holds what is true wherever it appears, such as HTTP 502, as whole identifiers, and files that are a record as a whole, such as the migrations that ran before the names changed. That list of migrations does not grow.

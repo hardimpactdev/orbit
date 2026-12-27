@@ -3006,6 +3006,34 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(steps[command], {"run": command})
             self.assertTrue((ROOT / command.split()[-1]).exists(), command)
         self.assertNotIn("continue-on-error", lint)
+        # Right after the checkout, so a refused name fails in seconds.
+        self.assertTrue(lint["steps"][0]["uses"].startswith("actions/checkout@"))
+        self.assertEqual([step.get("run") for step in lint["steps"][1:3]],
+                         ["python3 -m unittest contracts/test_check_naming_audit.py",
+                          "python3 -I contracts/check_naming_audit.py"])
+
+    def test_the_plan_job_reads_cargo_graphs_without_a_toolchain_download(self):
+        steps = self.ci["jobs"]["plan"]["steps"]
+        names = [step.get("name") for step in steps]
+        probe = steps[names.index("Read Cargo graphs with the image's Cargo")]["run"]
+        # Before the first planner run, and over every workspace the job's planners read.
+        self.assertLess(names.index("Read Cargo graphs with the image's Cargo"), names.index("Plan affected surfaces"))
+        folders = re.search(r"for dir in (.*?); do", probe, re.S)[1].replace("\\\n", " ").split()
+        self.assertEqual(set(folders), {".", surfaces.REMOTE_CONTROL.rstrip("/"),
+                                        *(ws.dir for ws in surfaces.CONN_WORKSPACES)})
+        # The pinned toolchains stay the fallback.
+        self.assertEqual(steps[names.index("Plan affected surfaces")]["env"]["RUSTUP_AUTO_INSTALL"], "1")
+        for unreadable, expected in (("", "RUSTUP_TOOLCHAIN=stable\n"), ("conn/apps/gpui", "")):
+            with self.subTest(unreadable=unreadable), tempfile.TemporaryDirectory() as tmp:
+                cargo, output = Path(tmp) / "cargo", Path(tmp) / "env"
+                output.touch()
+                cargo.write_text('#!/bin/sh\n[ "$RUSTUP_TOOLCHAIN $RUSTUP_AUTO_INSTALL" = "stable 0" ] || exit 3\n'
+                                 f'case "$PWD" in */"{unreadable or "none"}") exit 101 ;; esac\n')
+                cargo.chmod(0o755)
+                done = subprocess.run(["bash", "-e", "-c", probe], cwd=ROOT, capture_output=True, text=True,
+                                      env={"PATH": f"{tmp}:/usr/bin:/bin", "GITHUB_ENV": str(output)})
+                self.assertEqual((done.returncode, output.read_text()), (0, expected), done.stderr)
+                self.assertEqual("::notice::" in done.stdout, bool(unreadable))
 
     def test_the_typescript_contract_runs_in_the_panels_lane(self):
         document = load("conn-checks.yml")

@@ -57,6 +57,9 @@ NATS_CORE_PACKAGES = frozenset({
     "orbit-hub-core", "orbit-hub-projects", "orbit-hub-schedules",
     "orbit-hub-websockets", "orbit-proto",
 })
+# orbit-hub's tests alone are over half of the workspace's test time. `slice` deals them out in turn, so slow
+# neighbours in one module land on different runners; `hash` left one shard with twice another's test time.
+HUB_SHARDS = 6
 CONFIG = surfaces.RUST_BUILD_CONFIG
 # The feature-gated Core YAML binary does not ship. Its sources select its offline
 # checks. Library and catalog changes also select downstream consumers.
@@ -296,10 +299,10 @@ def closure(seeds, graph):
 
 
 def rust_shards(packages, doctests, nightly):
-    """Partition affected Orbit Rust tests into 1-7 balanced hosted shards.
+    """Partition affected Orbit Rust tests into balanced hosted shards.
 
-    - `hub-1`..`hub-4`: `orbit-hub` alone is >53% of test CPU-s, split 4-way by
-      nextest hash partition while sharing one `ci-dev-hub` cache (only `hub-1` saves).
+    - `hub-1`..`hub-<HUB_SHARDS>`: `orbit-hub` alone, split by nextest's slice partition
+      while sharing one `ci-dev-hub` cache (only `hub-1` saves).
     - `agent`: agent/node/firewall/power/incus crates, compiles no Hub.
     - `ext`: extension crates (`orbit-ext-tasks`, etc.), compiles no `orbit-hub-core` tests.
     - `crates`: every remaining workspace crate plus `core_yaml_nightly`.
@@ -309,12 +312,12 @@ def rust_shards(packages, doctests, nightly):
     shards = []
     if "orbit-hub" in pkg_set:
         gw_docs = "orbit-hub" if "orbit-hub" in doc_set else ""
-        for idx in range(1, 5):
+        for idx in range(1, HUB_SHARDS + 1):
             shards.append({
                 "id": f"hub-{idx}",
                 "packages": "orbit-hub",
                 "doctests": gw_docs if idx == 1 else "",
-                "partition": f"hash:{idx}/4",
+                "partition": f"slice:{idx}/{HUB_SHARDS}",
                 "nightly": False,
                 "cache_key": "hub",
                 "save_cache": idx == 1,

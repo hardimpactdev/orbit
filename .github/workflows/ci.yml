@@ -154,13 +154,26 @@ jobs:
             ~/.cargo/git/db
           key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-hub-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
           restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
+      # The planner only reads the Cargo graphs (`cargo metadata --locked`), so the image's own Cargo serves every
+      # workspace. Without this rustup downloads each workspace's pinned toolchain first, on every run. An image
+      # without a stable Cargo that reads every manifest keeps the pins.
+      - name: Read Cargo graphs with the image's Cargo
+        run: |
+          for dir in . conn conn/apps/server conn/apps/server/crates/conn-hub-api \
+            conn/apps/server/fixtures/decode-check conn/apps/gpui apps/remote-control; do
+            if ! (cd "$dir" && RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=stable cargo metadata --locked --no-deps --format-version 1 >/dev/null); then
+              echo "::notice::The image's stable Cargo cannot read $dir; planning with the pinned toolchains"
+              exit 0
+            fi
+          done
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
       - name: Plan affected surfaces
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          # Conn's Cargo graphs are read with each workspace's own pinned toolchain.
+          # Only when the image's Cargo cannot serve: each workspace's own pinned toolchain.
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
@@ -290,13 +303,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Every pull request: a retired product name, or a lost current one, in any file (contracts/README.md).
+      # First: it takes seconds and fails most often.
+      - run: python3 -m unittest contracts/test_check_naming_audit.py
+      - run: python3 -I contracts/check_naming_audit.py
       - run: cargo fmt --all -- --check
       - run: python3 -m unittest discover -s tools/ci-plan
       - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
       - run: python3 -m unittest discover -s scripts -p test_migrate_hub_host.py
-      # Every pull request: a retired product name, or a lost current one, in any file (contracts/README.md).
-      - run: python3 -m unittest contracts/test_check_naming_audit.py
-      - run: python3 -I contracts/check_naming_audit.py
 
   rust-clippy:
     name: Rust clippy and audit

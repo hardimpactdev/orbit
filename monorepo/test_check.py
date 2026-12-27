@@ -48,6 +48,16 @@ def heavy(result):
     return result.jobs() - (set() if result.tooling_checks() else {"tooling"})
 
 
+always_steps = check.always_steps
+
+
+def setUpModule():
+    # These tests are about what a change selects. AlwaysSteps covers what every change runs.
+    patcher = patch.object(check, "always_steps", return_value=[])
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def selected(*paths):
     steps, info = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
     return {(s.group, s.label) for s in steps}, info
@@ -57,6 +67,65 @@ def selected(*paths):
 def tracked():
     return set(subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], check=True,
                               capture_output=True, text=True).stdout.split("\0")) - {""}
+
+
+class AlwaysSteps(unittest.TestCase):
+    """The naming audit runs on every change, as in CI's lint job, and is no evidence that a selected check ran."""
+
+    LABELS = ["naming audit unit tests", "naming audit"]
+
+    def main(self, *argv, audit=("true",), mac=False):
+        steps = [check.Step(s.group, s.label, s.cwd, list(audit)) for s in always_steps()]
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(check, "always_steps", return_value=steps), \
+                patch.object(check, "IS_MAC", mac), patch.object(check, "IS_LINUX", not mac), \
+                patch.object(check, "plan", side_effect=lambda paths, **_: ([check.Step("t", "own", ".", ["true"])], {})), \
+                patch.object(check, "linux_task_check_steps", side_effect=lambda paths, steps, info: steps):
+            report = Path(folder) / "report.json"
+            with patch.object(sys, "argv", ["check.py", "run", "--report", str(report), *argv]):
+                code = check.main()
+            results = [(s["step"], s["result"]) for s in json.loads(report.read_text())["steps"] if s["step"] != "plan"]
+        return code, out.getvalue(), results
+
+    def test_the_steps_are_those_of_the_lint_job(self):
+        import yaml
+        lint = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["lint"]
+        runs = [step.get("run") for step in lint["steps"]]
+        for step in always_steps():
+            self.assertEqual((step.cwd, step.needs, step.deferred), (".", "", ""))
+            self.assertTrue(check.static_step(step), step.label)
+            self.assertIn(" ".join(["python3", *step.argv[1:]]), runs)
+
+    def test_no_selection_runs_them_a_second_time(self):
+        for path in ("contracts/check_naming_audit.py", "contracts/Cargo.lock"):
+            self.assertFalse([label for _, label in selected(path)[0] if "naming" in label], path)
+
+    def test_every_run_has_them_first_whatever_it_selects(self):
+        for path in ("crates/hub/src/app.rs", "README.md", "conn/apps/ios/README.md"):
+            for mode in ((), ("--strict",), ("--strict", "--task-check")):
+                with self.subTest(path=path, mode=mode):
+                    code, out, results = self.main(*mode, "--paths", path)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(results, [*((label, "passed") for label in self.LABELS), ("own", "passed")])
+
+    def test_a_refused_name_fails_the_run_before_a_slow_step(self):
+        code, out, results = self.main("--strict", "--task-check", "--paths", "README.md", audit=("false",))
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(("own", "passed"), results)
+
+    def test_a_mac_runs_them_too(self):
+        code, out, results = self.main("--strict", "--task-check", "--paths", "README.md", mac=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(results, [*((label, "passed") for label in self.LABELS), ("own", "skipped")])
+        self.assertIn("0 selected steps ran locally", out)
+
+    def test_they_never_stand_in_for_a_selected_check(self):
+        always = [check.Step(check.ALWAYS, "naming audit", ".", ["true"])]
+        mac = check.Step("t", "mac", ".", ["true"], needs="macos", kind="platform")
+        for steps, message in ((always, "the selection has no check step"), ([*always, mac], "no check step ran")):
+            with self.subTest(message), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(check.run_steps(steps, None, strict=True), 2)
+            self.assertIn(message, out.getvalue())
 
 
 class StrictRun(unittest.TestCase):
@@ -2976,7 +3045,7 @@ exit "$STATUS"
         self.assertFalse(any(r["result"] == "passed" for r in document["steps"]), document["steps"])
         for key in deferred:
             self.assertEqual(self.results(document)[key]["reason"], check.MAC_DEFERRED_REASON, key)
-        self.assertIn(f"0 steps ran locally: no macOS-only check applies; {len(deferred)} deferred to hosted Linux CI",
+        self.assertIn(f"0 selected steps ran locally: no macOS-only check applies; {len(deferred)} deferred to hosted Linux CI",
                       out)
         self.assertNotIn("no check step ran", out)
 
