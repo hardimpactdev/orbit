@@ -234,7 +234,7 @@ sequenceDiagram
   %%> - both live in the task's stored workflow record, so a Hub restart keeps them; the restart's recovery never sends a turn held by `review_limit`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at review 1; an approval ends the loop. An automatic repair, retry, resume or conflict round never starts a new one. A green rerun of an earlier approved head changes nothing while a loop is open
-  %%> - a workflow saved before the review history was kept gets it from the review handoffs since the last approval, whatever its saved count says. A review whose findings are missing stays unknown and stops the loop, and one with four reviews starts no fifth
+  %%> - a workflow saved before the review history was kept gets it from the review handoffs since the last approval. Reviews before that approval are never charged to it. Only without an approval does the saved count show that handoffs are missing. A review whose findings are missing stays unknown and stops the loop, and one with four reviews starts no fifth
   %%> - `task:start` after a loop that did not converge sends the held repair for one more review in the same loop. After the fourth review it needs `guidance`: that explicit correction starts the next loop at review 1, which covers the whole change and still decides the unresolved findings (see `task/start`)
   G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
   opt no recorded merge

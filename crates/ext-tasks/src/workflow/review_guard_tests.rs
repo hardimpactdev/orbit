@@ -930,6 +930,14 @@ async fn an_upgrade_counts_every_review_of_the_open_loop(_app: Application) {
     tasks::transaction(join(task, &head, Some("lint")))
         .await
         .unwrap();
+    // An earlier version kept the first review of the fix-up on a subtask.
+    let child = insert_task(Some((task, 1))).await.id;
+    change(
+        "UPDATE task_handoffs SET work_id = ?2 WHERE task_id = ?1 AND run_id = 'review-3'",
+        task,
+        child.to_string(),
+    )
+    .await;
     as_legacy(task, 1).await;
     change(
         "UPDATE task_handoffs SET receipt = ?2 WHERE id = (SELECT max(id) FROM task_handoffs WHERE task_id = ?1 AND kind = 'review')",
@@ -978,6 +986,75 @@ async fn an_upgrade_counts_every_review_of_the_open_loop(_app: Application) {
             .contains("[regression] Other.")
     );
     assert_eq!(tasks::find(task).await.unwrap().status, "running");
+}
+
+/// An earlier version kept its count when red CI sent an approved head back. The rejection of the fix is the first review
+/// of the next loop: the reviews before the approval are not charged to it, so it may still take three more.
+#[laravel::test(app = super::wake_tests::app)]
+async fn an_upgrade_charges_no_review_from_before_an_approval(_app: Application) {
+    let task = group_task().await.id;
+    let first = publish_checked(task, 1).await;
+    let verdict = unnumbered(&first, &["Before the approval."]);
+    review(task, "review-1", &verdict).await;
+    assert!(
+        tasks::transaction(return_findings(task, &first, None))
+            .await
+            .unwrap()
+    );
+    let approved = publish_checked(task, 2).await;
+    let verdict = approve_open(task, &approved).await;
+    review(task, "review-2", &verdict).await;
+    observe_ci(task, &approved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &approved, Some("lint")))
+            .await
+            .unwrap()
+    );
+
+    // The same version's state between the two: the approved head went back, and its count of one is over.
+    let sent_back = json!(store::workflow(task).await.unwrap().unwrap());
+    as_legacy(task, 1).await;
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(workflow.review.history.is_empty());
+    assert_eq!(json!(workflow), sent_back);
+    store::save(task, &workflow).await.unwrap();
+
+    let fix = publish_checked(task, 3).await;
+    observe_ci(task, &fix, CiOutcome::Green, None)
+        .await
+        .unwrap();
+    review(task, "review-3", &unnumbered(&fix, &["One.", "Two."])).await;
+    assert!(
+        tasks::transaction(return_findings(task, &fix, None))
+            .await
+            .unwrap()
+    );
+    as_legacy(task, 2).await;
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let history = &workflow.review.history;
+    assert_eq!((history.completed(), history.endpoint()), (1, Some(&fix)));
+    let open: Vec<_> = history
+        .unresolved()
+        .unwrap()
+        .iter()
+        .map(|finding| (finding.id.unwrap().0, finding.description.as_str()))
+        .collect();
+    assert_eq!(open, [(1, "One."), (2, "Two.")]);
+    assert_eq!(history.stop(), None);
+    store::save(task, &workflow).await.unwrap();
+
+    // The next review is the second, compared with the first of this loop.
+    let next = publish_checked(task, 4).await;
+    let verdict = leaving(task, &next, 1).await;
+    review(task, "review-4", &verdict).await;
+    assert!(
+        tasks::transaction(return_findings(task, &next, None))
+            .await
+            .unwrap()
+    );
+    assert!(flagged(task).await.is_none());
 }
 
 /// CI turns green again on the approved head that is still published, while the loop repairing it is held. That says

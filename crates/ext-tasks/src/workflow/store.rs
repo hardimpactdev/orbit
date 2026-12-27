@@ -51,8 +51,9 @@ pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
 }
 
 /// Builds the review history of a workflow saved before it was kept, from the review handoffs since the task's last
-/// approval: the saved count left out reviews that red CI or a conflict took along. Every round stays spent, and a
-/// receipt that is gone or unreadable leaves its findings unknown, never empty.
+/// approval. The saved count proves nothing about the open loop once an approval bounds it: it left out reviews that red
+/// CI or a conflict took along, and it went on past an approval that red CI sent back. Without an approval it still says
+/// how many handoffs are gone. A receipt that is gone or unreadable leaves its findings unknown, never empty.
 async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
     if std::mem::replace(&mut workflow.keeps_history, true) {
         return Ok(());
@@ -61,19 +62,19 @@ async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
     if matches!(workflow.step, Step::Approved(_)) {
         return Ok(());
     }
-    let migrated = workflow.review.migrated.and_then(|(_, handoff)| handoff);
     let rows = sql(
         "SELECT h.id, h.commit_sha, h.receipt FROM task_handoffs h
-         WHERE h.task_id = ?1 AND h.kind = 'review' AND (h.work_id = h.task_id OR h.id = ?2)
+         WHERE h.task_id = ?1 AND h.kind = 'review'
            AND CASE WHEN json_valid(h.receipt) THEN coalesce(json_extract(h.receipt, '$.verdict'), '') ELSE '' END <> 'blocked'
          ORDER BY h.id",
     )?
     .bind(task)
-    .bind(migrated)
     .select()
     .await
     .map_err(crate::database_error)?;
+    // One review runs at a time, also when an earlier version kept a fix-up on a subtask, so the order is the loop's.
     let mut open = Vec::new();
+    let mut bounded = false;
     for row in &rows {
         let handoff: i64 = row.try_get(0).map_err(crate::database_error)?;
         let commit: String = row.try_get(1).map_err(crate::database_error)?;
@@ -81,12 +82,12 @@ async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
         let review = serde_json::from_str::<Review>(&text).ok();
         if matches!(review, Some(Review::Approved { .. })) {
             open.clear();
+            bounded = true;
         } else {
             open.push((handoff, Commit::parse(&commit), review));
         }
     }
     // The last rejected commit has a review of its own, unless an approval of it went back for red CI.
-    let mut spent = counted;
     if let Some(rejected) = &workflow.review.rejected
         && !open
             .iter()
@@ -98,13 +99,15 @@ async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
         }
         .is_some_and(|review| matches!(review, Review::Approved { .. }));
         if approved {
-            spent = 0;
+            bounded = true;
         } else {
             open.push((0, Some(rejected.clone()), None));
         }
     }
     let history = &mut workflow.review.history;
-    history.spend(spent.saturating_sub(open.len()));
+    if !bounded {
+        history.spend(counted.saturating_sub(open.len()));
+    }
     for (handoff, commit, review) in open {
         match review {
             Some(review) => history.reconcile(handoff, &review),
