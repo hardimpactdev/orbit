@@ -212,10 +212,17 @@ enum DictationFallback {
 
 // MARK: Stream
 
+/// What a dictation needs of its stream; tests replace it.
+protocol DictationStreaming: AnyObject, Sendable {
+    func append(_ samples: [Int16])
+    func finish(samples: Int) async throws -> String
+    func cancel()
+}
+
 /// One dictation streamed to the Operator server while it is recorded. A failure (no connection, a
 /// lost message, no answer in time, a server error) throws from `finish`; the caller uploads the
 /// recording it kept.
-final class DictationStream: @unchecked Sendable {
+final class DictationStream: DictationStreaming, @unchecked Sendable {
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10

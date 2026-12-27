@@ -19,8 +19,8 @@ cargo build --release
 
 The command line follows the upstream server's (`t3 serve`, `t3 pair`, `t3 auth …`,
 `t3 thread list|start|send|show`). `project add` and `--project` are gone (7D-8d): a thread
-binds its folder with no project row, and clients add projects over `projects.mutate`; [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) lists what
-Orbit and Conn desktop run and what the Conn Server does with it. `conn-server --help` prints
+binds its folder with no project row, and clients add projects over `projects.mutate`; [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) records what
+Orbit and Conn desktop ran against the upstream server and what the Conn Server does in its place. `conn-server --help` prints
 every command.
 
 | Flag or variable                            | Default                                                | Meaning                                                            |
