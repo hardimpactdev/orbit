@@ -405,12 +405,12 @@ fn unavailable() -> Refusal {
 /// # Errors
 /// The records could not be read.
 pub async fn chat_observed(node: &str, chat: &conn::Chat) -> anyhow::Result<bool> {
+    let mut taken = true;
     for observation in chat.observations() {
-        if !deliver(node, observation).await? {
-            return Ok(false);
-        }
+        // One that is refused holds up none of the others: a question counts, whatever becomes of the end before it.
+        taken &= deliver(node, observation).await?;
     }
-    Ok(true)
+    Ok(taken)
 }
 
 /// Hands an observation from `node` to the enabled extensions. An extension's refusal is logged

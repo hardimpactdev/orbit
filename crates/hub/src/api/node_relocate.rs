@@ -186,6 +186,7 @@ async fn relocate(
             input["continued"] = serde_json::json!(true);
         }
         let op = operations::record(&node, relocate::KIND, input).await?;
+        orbit_hub_core::egress::ensure_fits().await?;
         if op.status == db::Status::Running {
             if continuing {
                 relocate::record_continued(&op).await?;

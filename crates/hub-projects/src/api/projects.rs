@@ -1023,6 +1023,7 @@ async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project
     targets.write(p.id).await?;
     if let Some(domains) = egress {
         db::egress::replace(db::egress::Scope::Project(p.id), &domains).await?;
+        orbit_hub_core::egress::ensure_fits().await?;
     }
     Ok(pdb::update_project(p.id, &f, Utc::now()).await?)
 }

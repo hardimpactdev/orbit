@@ -120,6 +120,8 @@ struct NodePresence {
 pub struct Presence {
     nodes: Arc<RwLock<HashMap<String, NodePresence>>>,
     grace: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    /// The Hub's connection to the bus that brought every live connection in `nodes`; none until one brought them all.
+    brought: Arc<RwLock<Option<ConnId>>>,
     changed: Arc<watch::Sender<u64>>,
 }
 
@@ -128,6 +130,7 @@ impl Default for Presence {
         Self {
             nodes: Arc::default(),
             grace: Arc::default(),
+            brought: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
         }
     }
@@ -382,6 +385,18 @@ impl Presence {
     #[must_use]
     pub fn is_online(&self, node: &str) -> bool {
         self.seen(node).is_some_and(|s| s.online)
+    }
+
+    /// Whether the bus that the Hub reaches over its `connection` has a live connection of `node`. Unlike
+    /// [`Self::is_online`], no grace time counts, nor what another bus said.
+    #[must_use]
+    pub fn is_connected(&self, node: &str, connection: ConnId) -> bool {
+        *self.brought.read().expect("presence lock poisoned") == Some(connection)
+            && self.seen(node).is_some_and(|s| s.connection.is_some())
+    }
+
+    fn brought_by(&self, connection: Option<ConnId>) {
+        *self.brought.write().expect("presence lock poisoned") = connection;
     }
 
     /// The nodes that are online now.
@@ -1118,6 +1133,7 @@ pub async fn follow(
     bus: &Client,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(), Error> {
+    state.presence.brought_by(None);
     let mut feed = bus.watch_presence().await?;
     let mut ready = Some(ready);
     // Everybody who is there, while the bus still tells it.
@@ -1133,15 +1149,29 @@ pub async fn follow(
             },
             Event::Current => {
                 if let Some(all) = all.take() {
-                    // What comes online now wakes work only once the Hub is up.
-                    apply_all(state, all, ready.is_none(), DISCONNECT_GRACE).await;
+                    // What comes online now wakes work, and is told to the apps, only once the Hub is up: it waits for this no
+                    // more.
+                    let up = ready
+                        .as_ref()
+                        .is_none_or(tokio::sync::oneshot::Sender::is_closed);
+                    apply_all(state, all, up, DISCONNECT_GRACE).await;
                 }
+                let connection = bus
+                    .status()
+                    .borrow()
+                    .connected
+                    .as_ref()
+                    .map(|c| c.connection_id);
+                state.presence.brought_by(connection);
                 match ready.take() {
                     Some(ready) => drop(ready.send(())),
                     None => reconcile_vpn_peers(state),
                 }
             }
-            Event::Interrupted => all = Some(HashMap::new()),
+            Event::Interrupted => {
+                state.presence.brought_by(None);
+                all = Some(HashMap::new());
+            }
         }
     }
 }
@@ -1225,6 +1255,25 @@ mod tests {
             Liveness::Offline { since: Some(now) }
         );
         assert_eq!(p.leave("beast"), None, "it is offline already");
+    }
+
+    /// A bus role that moves waits for nodes on the new bus. One that is online only because it was on the former one, or has
+    /// time left to come back, is not there.
+    #[test]
+    fn a_node_from_the_former_bus_is_not_connected_to_the_new_one() {
+        let (p, now) = (Presence::default(), Utc::now());
+        let [former, new] = [Id([8; 16]), Id([9; 16])];
+        p.reconcile(HashMap::from([("a".to_owned(), Id([1; 16]))]), now);
+        p.brought_by(Some(former));
+        assert!(p.is_connected("a", former) && !p.is_connected("a", new));
+
+        p.brought_by(None);
+        assert!(p.is_online("a") && !p.is_connected("a", new));
+        p.reconcile(HashMap::new(), now);
+        p.brought_by(Some(new));
+        assert!(p.is_online("a") && !p.is_connected("a", new));
+        p.connect("a", Id([2; 16]), now);
+        assert!(p.is_connected("a", new));
     }
 
     #[tokio::test(start_paused = true)]

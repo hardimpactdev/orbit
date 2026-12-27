@@ -6,7 +6,7 @@
 //! 1. [`node_remove`] checks preconditions without touching the agent's state folder (`seal.key`,
 //!    `journal/`, config, credentials, or unit), so the agent can journal the result
 //!    and answer the Hub.
-//! 2. After the Hub was given the answer, [`stop_self`] writes a removal [`Plan`] and starts the
+//! 2. After the Hub said that it recorded the answer, [`stop_self`] writes a removal [`Plan`] and starts the
 //!    transient unit `<prefix>-agent-remove.service` outside the agent's cgroup
 //!    (`orbit-agent node-remove-finish <plan>`), as `agent_install` does for self-updates.
 //! 3. Inside that transient unit, [`finish`] stops the agent unit first and verifies it is no

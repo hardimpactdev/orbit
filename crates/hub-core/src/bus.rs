@@ -870,6 +870,16 @@ pub mod fake {
                 let outcome = serde_json::to_value(self.outcome(&id)).expect("an outcome is JSON");
                 return serde_json::from_value(outcome).map_err(|error| error.to_string());
             }
+            if request.kind == <rpc::ConfirmRemoval as rpc::Call>::KIND {
+                let journal = self.journal.lock().expect("fake agent lock poisoned");
+                let known = params["order"]
+                    .as_str()
+                    .is_some_and(|id| journal.contains_key(id));
+                let answer = known
+                    .then_some(Value::Null)
+                    .ok_or("node.not_removed: no such removal")?;
+                return serde_json::from_value(answer).map_err(|error| error.to_string());
+            }
             let outcome = (self.answer)(node, &request.kind, &params).into_result();
             self.runs
                 .lock()

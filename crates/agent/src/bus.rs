@@ -2,12 +2,14 @@
 //!
 //! The node proves itself to the Hub with its own key and gets a certificate for a day, the Fleet Root CA and the address
 //! of the bus ([`orbit_proto::node_key`]). It asks again well before the certificate ends, and when it cannot reach the bus
-//! or the Hub is away from it: the bus may have moved. A changed answer starts a new connection, everything that serves or
-//! asks here moves to it, and the old one closes. The agent does not restart for that.
+//! or the Hub is away from it: the bus may have moved. The answer counts only with the signature of the Hub key this node
+//! pinned, since whoever answers in the Hub's place could name a root and a bus of its own. A changed answer starts a new
+//! connection, everything that serves or asks here moves to it, and the old one closes. The agent does not restart for that.
 //!
 //! What the Hub answered last stays in a private file, so an agent that starts while the Hub is away still connects.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
+
+use crate::lane::HubKey;
 
 /// The Hub does not answer this yet, such as while it starts. The node asks again.
 const NOT_READY: &str = "hub.not_ready";
@@ -69,10 +73,25 @@ pub struct Settings {
     pub node: String,
     /// This node's own key.
     pub key: Arc<NodeKey>,
+    /// The Hub's key this node pinned.
+    pub hub_key: HubKey,
     /// Where the last answer is kept.
     pub file: PathBuf,
     /// The Fleet Root CA certificate file. When it exists, an `https` Hub is trusted under it alone.
     pub fleet_root: Option<PathBuf>,
+}
+
+/// The Hub's HTTP address on a node that was set up for the message broker before this bus and has none: the Hub served at
+/// the broker's host, on its default port. It is only where to ask. Nobody but the Hub this node pinned can answer there,
+/// and the node keeps the address once it did ([`Bus::connected`]).
+#[must_use]
+pub fn former_hub_url(broker: &str) -> Option<String> {
+    let first = broker.split(',').next()?.trim();
+    let host = first.split_once("://").map_or(first, |(_, rest)| rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    let host: IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
+    Some(format!("http://{}", SocketAddr::new(host, 8080)))
 }
 
 /// The last answer in the agent's state folder.
@@ -155,6 +174,7 @@ struct Certifier {
     url: String,
     node: String,
     key: Arc<NodeKey>,
+    hub_key: HubKey,
 }
 
 impl Certifier {
@@ -173,6 +193,7 @@ impl Certifier {
             url: format!("{}{CERTIFY_PATH}", settings.hub_url.trim_end_matches('/')),
             node: settings.node.clone(),
             key: Arc::clone(&settings.key),
+            hub_key: settings.hub_key.clone(),
         })
     }
 
@@ -181,6 +202,8 @@ impl Certifier {
         struct Data {
             data: Certified,
         }
+        let hub = self.hub_key.get();
+        let hub = hub.ok_or("this node has pinned no key of the Hub, so it can trust no answer")?;
         let key = TlsKey::generate()?;
         let asked_at = now();
         let request = Certify::sign(&self.key, &self.node, &key.public_pem(), asked_at);
@@ -191,8 +214,12 @@ impl Certifier {
             return Err(format!("the Hub gave no certificate: HTTP {status}"));
         }
         let read = orbit_http::read_bounded_json::<Data>(response, HTTP_ANSWER).await;
+        let certified = read.map_err(|e| format!("read the certificate: {e}"))?.data;
+        if !certified.verify(&hub, &request, now()) {
+            return Err("the answer is not signed by the Hub this node pinned".into());
+        }
         Ok(Held {
-            certified: read.map_err(|e| format!("read the certificate: {e}"))?.data,
+            certified,
             key: key.private_pem(),
             asked_at,
         })
@@ -953,6 +980,46 @@ mod tests {
         timeout(SOON, other.wait()).await.unwrap();
     }
 
+    /// Whoever answers in the Hub's place names its own root and its own bus. The node goes to neither, and keeps nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_the_pinned_hub_did_not_sign_is_worth_nothing() {
+        let fleet = Fleet::new("mini").await;
+        for pinned in [None, Some([7; 32])] {
+            let settings = Settings {
+                hub_key: HubKey::new(pinned),
+                ..fleet.settings()
+            };
+            let file = settings.file.clone();
+            let bus = Bus::start(settings).unwrap();
+            sleep(Duration::from_millis(500)).await;
+            assert!(!*bus.connected().borrow() && bus.endpoints().is_empty());
+            assert!(!file.exists());
+        }
+        assert_eq!(
+            fleet.certificates(),
+            1,
+            "without a pinned key it does not even ask"
+        );
+        let bus = fleet.agent();
+        fleet.reached(&bus).await;
+    }
+
+    #[test]
+    fn a_node_from_before_the_bus_finds_the_hub_at_its_brokers_host() {
+        for (broker, hub) in [
+            ("nats://10.6.0.1:4222", Some("http://10.6.0.1:8080")),
+            ("tls://10.8.0.1:4323", Some("http://10.8.0.1:8080")),
+            (
+                "nats://[fd00::1]:4222,nats://10.6.0.9:4222",
+                Some("http://[fd00::1]:8080"),
+            ),
+            ("nats://broker.example:4222", None),
+            ("", None),
+        ] {
+            assert_eq!(former_hub_url(broker).as_deref(), hub, "{broker}");
+        }
+    }
+
     #[test]
     fn a_certificate_gets_old_and_a_clock_that_went_back_makes_it_old() {
         let held = |asked_at| Held {
@@ -960,6 +1027,8 @@ mod tests {
                 certificate: String::new(),
                 root: String::new(),
                 endpoints: vec!["quic://10.6.0.1:4470".into()],
+                expires_at: 0,
+                signature: String::new(),
             },
             key: String::new(),
             asked_at,

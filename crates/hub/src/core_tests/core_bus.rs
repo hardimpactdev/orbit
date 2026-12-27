@@ -25,11 +25,12 @@ fn with_access_hook() -> Application {
 }
 
 /// The credentials of the app of `user`, as `realtime:auth` signs them.
-async fn ticket(user: &str) -> Credentials {
+async fn ticket(s: &AppState, user: &str) -> Credentials {
     let now = Utc::now().timestamp();
     let claims = Claims {
         id: Id(*uuid::Uuid::new_v4().as_bytes()),
         user: user.into(),
+        generation: s.access.user(user).await.unwrap().unwrap_or_default(),
         issued_at: now,
         expires_at: now + 900,
     };
@@ -136,6 +137,121 @@ async fn a_new_key_ends_the_nodes_connection_and_its_certificate(app: Applicatio
         .unwrap();
 }
 
+/// What the bus did not confirm counts there soon anyway, though nobody asks again. Until then the caller is told that it
+/// does not, and gets no new key.
+#[laravel::test(app = with_access_hook)]
+async fn a_revocation_the_bus_did_not_confirm_is_reported_and_made_up_for(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    db::insert_node("beast", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    let agent = live
+        .enroll(&s, "beast", &NodeKey::generate().unwrap())
+        .await;
+    // Callers that gave up at any point, or never heard the bus's answer.
+    let client = s.bus.client().unwrap();
+    for n in 0..40 {
+        let node = format!("n{n}");
+        db::insert_node(&node, "10.44.0.6", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_node_key(&node, &format!("key-{n}")).await.unwrap();
+        let limit = Duration::from_micros(n * 100);
+        let _ = tokio::time::timeout(limit, s.access.sync(&client)).await;
+    }
+    orbit_hub_core::bus_link::sync(&s).await.unwrap();
+    assert!(!refused(&agent).await);
+
+    // The records change, and nobody tells the bus but the Hub itself.
+    let key = NodeKey::generate().unwrap();
+    db::set_node_key("beast", &key.public()).await.unwrap();
+    s.access.unconfirmed();
+    let mut status = agent.status();
+    let cut = status.wait_for(|status| status.connected.is_none());
+    tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
+
+    client.close().await;
+    let key = NodeKey::generate().unwrap();
+    db::set_node_key("beast", &key.public()).await.unwrap();
+    let error = orbit_hub_core::bus_link::revoked(&s, "beast")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "node_access.revoke_failed");
+}
+
+/// The Hub starts without the bus when that does not answer in time. Who turns out to be online later is news to the apps,
+/// which read the Hub already.
+#[laravel::test(app = crate::app::testing)]
+async fn a_bus_that_comes_after_the_start_tells_the_apps_who_is_online(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    db::insert_node("beast", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    let _agent = live
+        .enroll(&s, "beast", &NodeKey::generate().unwrap())
+        .await;
+    // Until the node is there, with all that its coming brings.
+    let online = async || {
+        let online = async {
+            while !s.presence.is_online("beast") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        tokio::time::timeout(LIMIT, online).await.unwrap();
+    };
+    online().await;
+    for (waits, told) in [(true, false), (false, true)] {
+        s.presence.forget("beast");
+        crate::realtime::drain(&s);
+        let (ready, start) = tokio::sync::oneshot::channel();
+        let start = waits.then_some(start);
+        let (hub, client) = (s.clone(), s.bus.client().unwrap());
+        let follow =
+            laravel::task::spawn(
+                async move { crate::presence::follow(&hub, &client, ready).await },
+            );
+        online().await;
+        let events = crate::realtime::drain(&s);
+        let news = |event: &Value| event["type"] == "node.updated" && event["id"] == "beast";
+        assert_eq!(events.iter().any(news), told, "{events:?}");
+        follow.abort();
+        drop(start);
+    }
+}
+
+/// Another machine takes the place of a person's: the app of the former one is cut off, and its ticket opens nothing.
+#[laravel::test(app = with_access_hook)]
+async fn a_new_identity_ends_the_former_apps_connection_and_ticket(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    orbit_hub_core::bus_link::sync(&s).await.unwrap();
+    let former = ticket(&s, "laptop").await;
+    let laptop = live.dial(former.clone());
+    tokio::time::timeout(LIMIT, laptop.connected())
+        .await
+        .unwrap();
+
+    let response = app
+        .patch("/api/v1/nodes/laptop")
+        .with_ip(SERVING_IP)
+        .json(json!({"wireguard_ip": "10.44.0.14"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+    assert!(refused(&laptop).await);
+    assert!(refused(&live.dial(former)).await);
+    let new = live.dial(ticket(&s, "laptop").await);
+    tokio::time::timeout(LIMIT, new.connected()).await.unwrap();
+}
+
 /// A person's app hears what was committed, and what a rollback undid never. An end of its grant or its node cuts it off,
 /// and its ticket opens nothing more.
 #[laravel::test(app = with_access_hook)]
@@ -145,19 +261,19 @@ async fn an_app_hears_commits_until_its_grant_or_its_node_goes(app: Application)
     db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
         .await
         .unwrap();
-    let stranger = live.dial(ticket("laptop").await);
+    let stranger = live.dial(ticket(&s, "laptop").await);
     assert!(refused(&stranger).await, "it has no grant yet");
     crate::realtime::drain(&s);
     laravel::task::spawn(crate::realtime::run(s.clone()));
 
     for delete_node in [false, true] {
-        assert!(
-            db::access::add_grant("laptop", SERVING_NODE, Utc::now())
-                .await
-                .unwrap()
-        );
-        orbit_hub_core::bus_link::sync(&s).await.unwrap();
-        let credentials = ticket("laptop").await;
+        // Once the route answers, the bus lets the app in.
+        let response = app
+            .put(format!("/api/v1/nodes/{SERVING_NODE}/access/laptop"))
+            .with_ip(SERVING_IP)
+            .await;
+        assert!(response.status().is_success(), "{}", response.text());
+        let credentials = ticket(&s, "laptop").await;
         let laptop = live.dial(credentials.clone());
         tokio::time::timeout(LIMIT, laptop.connected())
             .await

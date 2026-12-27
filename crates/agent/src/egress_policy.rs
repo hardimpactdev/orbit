@@ -66,13 +66,16 @@ fn install(path: &Path, policy: &Policy) -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     };
     let count = held.as_ref().map(|held| held.revision + 1);
-    if held.is_some_and(|held| held.policy() == *policy) {
-        return Ok(());
-    }
     // A running proxy takes only a higher revision than the one it has. Without a readable file the clock is past every
     // count.
     let clock = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(1);
-    let snapshot = Snapshot::new(count.unwrap_or(clock), policy.clone());
+    let snapshot = Snapshot::new(count.unwrap_or(clock), policy);
+    let same = |held: Snapshot| {
+        (held.origin, held.instances) == (snapshot.origin, snapshot.instances.clone())
+    };
+    if held.is_some_and(same) {
+        return Ok(());
+    }
     // Owner convergence grants the proxy group access to this root-owned directory.
     orbit_atomic_file::Publish::new(0o644)
         .create_parent(0o750)
@@ -87,8 +90,14 @@ mod tests {
     use super::*;
     use crate::test_bus::{Fleet, within};
 
-    fn policy(instances: serde_json::Value) -> Policy {
-        serde_json::from_value(json!({"origin": null, "instances": instances})).unwrap()
+    /// The Hub's answer when Instance 7 may reach one host, or is not here.
+    fn answer(here: bool) -> serde_json::Value {
+        let instances = if here { json!({"7": 1}) } else { json!({}) };
+        json!({"origin": null, "global": [], "projects": {"1": ["example.org"]}, "instances": instances})
+    }
+
+    fn policy(here: bool) -> Policy {
+        serde_json::from_value(answer(here)).unwrap()
     }
 
     fn held(path: &Path) -> Snapshot {
@@ -97,8 +106,8 @@ mod tests {
 
     #[test]
     fn egress_enforce_import_requires_current_destination_membership() {
-        let incoming = policy(json!({"7": {"allow": ["example.org"]}}));
-        assert!(require_member(&policy(json!({})), 7).is_err());
+        let incoming = policy(true);
+        assert!(require_member(&policy(false), 7).is_err());
         require_member(&incoming, 7).unwrap();
         assert!(require_member(&incoming, 8).is_err());
     }
@@ -107,38 +116,34 @@ mod tests {
     fn egress_enforce_counts_every_new_policy_and_only_those() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("egress.json");
-        let restricted = policy(json!({"7": {"allow": ["example.org"]}}));
+        let restricted = policy(true);
         install(&path, &restricted).unwrap();
         let first = held(&path).revision;
         install(&path, &restricted).unwrap();
         assert_eq!(held(&path).revision, first);
-        install(&path, &policy(json!({}))).unwrap();
+        install(&path, &policy(false)).unwrap();
         assert_eq!(held(&path).revision, first + 1);
         // One that cannot be read is replaced, and still counts as newer.
         std::fs::write(&path, [0x1f, 0x8b, 0]).unwrap();
         install(&path, &restricted).unwrap();
-        assert_eq!(held(&path).policy(), restricted);
+        assert_eq!(held(&path).instances[&7].allow, ["example.org"]);
         assert!(held(&path).revision >= first);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn egress_enforce_keeps_last_policy_while_the_hub_is_away() {
         let fleet = Fleet::new("mini").await;
-        let restricted = json!({"origin": null, "instances": {"7": {"allow": ["example.org"]}}});
-        let answer = restricted.clone();
-        fleet.on(ask::EGRESS, move |_| Ok(answer.clone()));
+        fleet.on(ask::EGRESS, |_| Ok(answer(true)));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("egress.json");
         let following = tokio::spawn(follow(fleet.agent(), dir.path().to_owned()));
         within(|| path.exists()).await;
-        let expected: Policy = serde_json::from_value(restricted).unwrap();
-        assert_eq!(held(&path).policy(), expected);
+        let expected = held(&path);
+        assert_eq!(expected.instances[&7].allow, ["example.org"]);
         fleet.stop_hub().await;
-        fleet.on(ask::EGRESS, |_| {
-            Ok(json!({"origin": null, "instances": {}}))
-        });
+        fleet.on(ask::EGRESS, |_| Ok(answer(false)));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(held(&path).policy(), expected);
+        assert_eq!(held(&path), expected);
         fleet.restart_hub().await;
         within(|| held(&path).instances.is_empty()).await;
         following.abort();

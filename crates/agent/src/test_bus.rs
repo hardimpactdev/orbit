@@ -18,7 +18,7 @@ use ed25519_dalek::SigningKey;
 use orbit_bus_client::client::{LogReader, Serving};
 use orbit_bus_client::link::Tuning;
 use orbit_bus_client::{Client, Config, Credentials, Error};
-use orbit_bus_proto::directory::{Acl, Directory, Update};
+use orbit_bus_proto::directory::{Directory, Update};
 use orbit_bus_proto::fleet::{self, Notice};
 use orbit_bus_proto::{Principal, Refusal};
 use orbit_proto::node_key::{CERTIFY_PATH, Certified, Certify, NodeKey};
@@ -26,6 +26,7 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKe
 use serde_json::{Value, json};
 
 use crate::bus::{Bus, Settings};
+use crate::lane::HubKey;
 
 pub const SOON: Duration = Duration::from_secs(15);
 
@@ -48,6 +49,7 @@ struct Authority {
     issuer: Issuer<'static, KeyPair>,
     node: String,
     node_key: String,
+    hub_key: SigningKey,
     endpoints: Mutex<Vec<String>>,
     certified: AtomicUsize,
 }
@@ -83,10 +85,13 @@ async fn certify(
     authority.certified.fetch_add(1, Ordering::SeqCst);
     let key = rcgen::SubjectPublicKeyInfo::from_pem(&request.public_key).unwrap();
     let certified = Certified {
-        certificate: authority.certify(&Principal::Node(request.node), &key),
+        certificate: authority.certify(&Principal::Node(request.node.clone()), &key),
         root: authority.root.clone(),
         endpoints: authority.endpoints.lock().unwrap().clone(),
-    };
+        expires_at: now + 600,
+        signature: String::new(),
+    }
+    .sign(&authority.hub_key, &request);
     Ok(Json(json!({"data": certified})))
 }
 
@@ -124,6 +129,7 @@ impl Fleet {
             issuer: Issuer::new(params, root_key),
             node: node.to_owned(),
             node_key: key.public(),
+            hub_key: SigningKey::from_bytes(&[3; 32]),
             endpoints: Mutex::default(),
             certified: AtomicUsize::new(0),
         });
@@ -219,12 +225,8 @@ impl Fleet {
             version: 1,
             principals: BTreeMap::from([(
                 Principal::Node(node.clone()),
-                fleet::node_acl(node).unwrap_or(Acl {
-                    publish: Vec::new(),
-                    subscribe: Vec::new(),
-                }),
+                fleet::node_acl(node).unwrap_or_default(),
             )]),
-            revoked_certificates: BTreeSet::new(),
             hub_keys: BTreeSet::from([self.hub_key.verifying_key().to_bytes()]),
         };
         let update = Update::Snapshot(directory.clone());
@@ -285,6 +287,7 @@ impl Fleet {
             hub_url: self.url.clone(),
             node: self.authority.node.clone(),
             key: Arc::clone(&self.key),
+            hub_key: HubKey::new(Some(self.hub_key.verifying_key().to_bytes())),
             file: self.dir.path().join("state/bus.json"),
             fleet_root: None,
         }

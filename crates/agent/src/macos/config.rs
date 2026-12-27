@@ -35,6 +35,9 @@ pub struct SavedConfig {
     /// The Hub's private HTTP address, such as `http://10.6.0.1:8080`.
     #[serde(default)]
     pub hub_url: Option<String>,
+    /// Where the message broker was, on a Mac that was set up before the message bus and did not reach the Hub since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_url: Option<String>,
     #[serde(default)]
     pub subject_prefix: Option<String>,
     #[serde(default)]
@@ -53,12 +56,21 @@ impl Default for SavedConfig {
         Self {
             node: None,
             hub_url: None,
+            nats_url: None,
             subject_prefix: None,
             primary_user: None,
             hub_public_key: None,
             auto_maintain: true,
             ci_scaleset: None,
         }
+    }
+}
+
+impl SavedConfig {
+    /// Whether the agent can reach its Hub with it. A Mac whose settings are from before the message bus, and that lacks a
+    /// part, keeps its tunnel and takes an enrollment instead of failing.
+    pub fn is_enrolled(&self) -> bool {
+        self.node.is_some() && self.hub_url.is_some() && self.hub_public_key.is_some()
     }
 }
 
@@ -106,7 +118,8 @@ pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {
 }
 
 /// Where the Hub is: the address this Mac stored, else the one in the daemon's environment, which is stored then. launchd
-/// keeps the environment of the day the daemon was installed, so it never replaces what was learned later.
+/// keeps the environment of the day the daemon was installed, so it never replaces what was learned later. A Mac from before
+/// the message bus looks at its broker's host, and stores that only once the Hub answered there ([`keep_hub_url`]).
 pub fn hub_url(
     state_dir: &str,
     saved: &SavedConfig,
@@ -115,7 +128,10 @@ pub fn hub_url(
     if saved.hub_url.is_some() {
         return saved.hub_url.clone();
     }
-    let url = env("ORBIT_HUB_URL").filter(|url| !url.is_empty())?;
+    let Some(url) = env("ORBIT_HUB_URL").filter(|url| !url.is_empty()) else {
+        let broker = saved.nats_url.clone().or_else(|| env("ORBIT_NATS_URL"))?;
+        return orbit_agent::bus::former_hub_url(&broker);
+    };
     if saved.node.is_some() {
         let cfg = SavedConfig {
             hub_url: Some(url.clone()),
@@ -126,6 +142,17 @@ pub fn hub_url(
         }
     }
     Some(url)
+}
+
+/// Stores the Hub's address after the Hub this Mac pinned answered there, unless one is stored.
+pub fn keep_hub_url(state_dir: &str, url: &str) -> Result<(), String> {
+    let mut cfg = load(state_dir).map_err(|e| format!("{e:#}"))?;
+    if cfg.hub_url.is_some() {
+        return Ok(());
+    }
+    cfg.hub_url = Some(url.to_owned());
+    cfg.nats_url = None;
+    save(state_dir, &cfg)
 }
 
 pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
@@ -208,6 +235,34 @@ mod tests {
         cfg.hub_url = Some("http://10.6.0.1:8080".into());
         assert_eq!(hub_url(state_dir, &cfg, stale), cfg.hub_url);
         assert_eq!(hub_url(state_dir, &SavedConfig::default(), |_| None), None);
+    }
+
+    /// The config an agent from before the message bus wrote is enough to start with. The address is stored only once the
+    /// Hub answered there, and nothing else is lost on the way.
+    #[test]
+    fn a_mac_from_before_the_bus_starts_with_the_config_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let former = br#"{"node":"mac","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit","hub_public_key":"KEY"}"#;
+        fs::write(config_path(state_dir), former).unwrap();
+        let mut cfg = load(state_dir).unwrap();
+        assert!(!cfg.is_enrolled());
+        cfg.hub_url = hub_url(state_dir, &cfg, |_| None);
+        assert_eq!(cfg.hub_url.as_deref(), Some("http://10.6.0.1:8080"));
+        assert!(cfg.is_enrolled());
+        save_hub_key(state_dir, "KEY").unwrap();
+        assert_eq!(
+            load(state_dir).unwrap().hub_url,
+            None,
+            "nobody proved it yet"
+        );
+        keep_hub_url(state_dir, "http://10.6.0.1:8080").unwrap();
+        let kept = load(state_dir).unwrap();
+        assert_eq!((kept.hub_url, kept.nats_url), (cfg.hub_url.clone(), None));
+        keep_hub_url(state_dir, "http://10.6.0.9:8080").unwrap();
+        assert_eq!(load(state_dir).unwrap().hub_url, cfg.hub_url);
+        cfg.hub_public_key = None;
+        assert!(!cfg.is_enrolled());
     }
 
     #[test]

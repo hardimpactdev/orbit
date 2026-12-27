@@ -93,6 +93,7 @@ pub fn node_of(subject: &str) -> Option<&str> {
 pub fn node_acl(node: &str) -> Option<Acl> {
     let single = is_subject(node) && !node.contains('.');
     single.then(|| Acl {
+        generation: Default::default(),
         publish: vec![format!("hub.*.{node}")],
         subscribe: vec![format!("node.{node}.>")],
     })
@@ -102,6 +103,7 @@ pub fn node_acl(node: &str) -> Option<Acl> {
 #[must_use]
 pub fn user_acl() -> Acl {
     Acl {
+        generation: Default::default(),
         publish: Vec::new(),
         subscribe: vec![CONN_EVENTS.to_owned()],
     }

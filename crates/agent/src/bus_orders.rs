@@ -88,8 +88,8 @@ pub trait Handler: Send + Sync + 'static {
         after: Option<Self::After>,
     ) -> impl Future<Output = ()> + Send;
 
-    /// Called each time the Hub was given a result, once the answer had time to leave.
-    fn answered(&self, _kind: &str, _result: &ActionResult) -> impl Future<Output = ()> + Send {
+    /// The Hub recorded `result`, with which this node leaves the fleet: the agent stops and deletes what it holds.
+    fn leave(&self, _result: &ActionResult) -> impl Future<Output = ()> + Send {
         async {}
     }
 }
@@ -237,22 +237,35 @@ impl<H: Handler> BusOrders<H> {
         if !is_order_id(&order.order_id) {
             return Err(invalid("the order's id is malformed"));
         }
-        let kind = order.kind.clone();
         let (mut running, mut cancel) = self.join(order, leaving)?;
         let outcome = running.outcome.wait_for(Option::is_some).await;
         cancel.armed = false;
         // The action ended without a result when the sender is gone.
         let outcome = outcome.ok().and_then(|outcome| outcome.clone());
-        let outcome =
-            outcome.unwrap_or_else(|| Err(unavailable(&"the action ended without a result")));
-        if let Ok(result) = &outcome {
-            let (orders, result) = (Arc::clone(self), result.clone());
-            tokio::spawn(async move {
-                tokio::time::sleep(ANSWER).await;
-                orders.handler.answered(&kind, &result).await;
-            });
-        }
-        outcome
+        outcome.unwrap_or_else(|| Err(unavailable(&"the action ended without a result")))
+    }
+
+    /// The Hub recorded the result of the removal `id`, so nobody will ask this node for it again. Until now the journal
+    /// and the node's key had to stay. Call it within the agent's runtime.
+    ///
+    /// # Errors
+    /// The order is no removal that succeeded here.
+    pub fn confirm_removal(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let entry = self.journal.get(id).map_err(|err| {
+            tracing::error!(%err, %id, "journal read failed");
+            "order.outcome_unreadable: could not read the journal".to_owned()
+        })?;
+        let result = entry
+            .filter(|entry| entry.kind == orbit_proto::action::NODE_REMOVE)
+            .and_then(|entry| entry.result)
+            .filter(|result| result.ok)
+            .ok_or("node.not_removed: this node has no such removal")?;
+        let orders = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(ANSWER).await;
+            orders.handler.leave(&result).await;
+        });
+        Ok(())
     }
 
     /// The run of `order`, the one that goes on already or a new one, and this delivery's hold on it.
@@ -475,8 +488,8 @@ mod tests {
             }
         }
 
-        async fn answered(&self, _: &str, _: &ActionResult) {
-            self.after.lock().unwrap().push("answered");
+        async fn leave(&self, _: &ActionResult) {
+            self.after.lock().unwrap().push("leave");
         }
     }
 
@@ -822,9 +835,27 @@ mod tests {
         let late = node.send(&order("op.swap.1", action::TOOL_UPDATE)).await;
         assert_eq!(late.unwrap_err().code, UNAVAILABLE);
         tokio::time::sleep(ANSWER * 2).await;
-        let mut after = node.orders.handler.after.lock().unwrap().clone();
-        after.sort_unstable();
-        assert_eq!(after, ["answered", "swap"]);
+        assert_eq!(*node.orders.handler.after.lock().unwrap(), ["swap"]);
+    }
+
+    /// The Hub can go before it recorded that the node left. The node keeps the answer, also for the agent's next run, until
+    /// the Hub says that it has it.
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_node_leaves_only_once_the_hub_recorded_it() {
+        let node = Node::new();
+        let removal = order("op.remove.agent", action::NODE_REMOVE);
+        assert!(node.send(&removal).await.unwrap().ok);
+        assert!(node.send(&order("op.write.0", WRITE)).await.unwrap().ok);
+        tokio::time::sleep(ANSWER * 60).await;
+        assert!(node.orders.handler.after.lock().unwrap().is_empty());
+        let told = node.orders.outcome("op.remove.agent", Duration::ZERO).await;
+        assert!(matches!(told, Ok(OrderOutcomeReply::Ended(result)) if result.ok));
+        for other in ["op.write.0", "op.remove.unknown", "../x"] {
+            assert!(node.orders.confirm_removal(other).is_err(), "{other}");
+        }
+        node.orders.confirm_removal("op.remove.agent").unwrap();
+        tokio::time::sleep(ANSWER * 2).await;
+        assert_eq!(*node.orders.handler.after.lock().unwrap(), ["leave"]);
     }
 
     /// The bus goes away while an order runs. The run goes on, and the Hub gets its result when it calls again.

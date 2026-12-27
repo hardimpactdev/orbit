@@ -399,6 +399,24 @@ fn failing_bootstrap() -> Application {
     })
 }
 
+fn bus_beside_the_hub() -> Application {
+    crate::app::testing_with(|s| {
+        s.node_http_address = Some((orbit_hub_core::testing::SERVING_IP, 8080).into());
+    })
+}
+
+/// The bus runs beside the Hub until a node has the role. Another node cannot just take it: the nodes would be on two buses.
+#[laravel::test(app = bus_beside_the_hub)]
+async fn only_the_hubs_own_node_may_enroll_with_the_first_bus_role(app: Application) {
+    let state = state(&app).await;
+    let node = json!({"name": "far", "host": "10.0.0.5", "wireguard_ip": "10.44.0.5", "ssh_host_fingerprint": FP, "roles": ["bus"]});
+    let (status, body) = call(&state, Method::POST, "/api/v1/nodes", Some(node)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"]["details"]["roles"].is_array(), "{body}");
+    assert!(db::get_node("far").await.unwrap().is_none());
+    assert!(db::get_role("far", "bus").await.unwrap().is_none());
+}
+
 #[laravel::test(app = failing_bootstrap)]
 async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
     let state = state(&app).await;
@@ -877,7 +895,7 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
           VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
     )
     .await;
-    let guards: [(&str, &'static str, &'static str); 8] = [
+    let guards: [(&str, &'static str, &'static str); 9] = [
         (
             "node.has_instances",
             "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
@@ -903,6 +921,11 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
         (
             "node.vpn_removal_forbidden",
             "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'dns', 'active', '2026-12-07 00:00:00+00:00')",
+            "DELETE FROM node_roles",
+        ),
+        (
+            "node.bus_removal_forbidden",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'bus', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
         (

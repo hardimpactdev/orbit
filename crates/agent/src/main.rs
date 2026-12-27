@@ -50,10 +50,10 @@ mod site_metrics;
 #[cfg(all(test, unix))]
 mod test_bus;
 // Only the test fixture names it by this path.
-#[cfg(all(test, unix))]
-use orbit_agent::bus;
 #[cfg(unix)]
 use orbit_agent::journal;
+#[cfg(all(test, unix))]
+use orbit_agent::{bus, lane};
 // The macOS model forwarder's registry and wiring are plain logic too.
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/ai_forwarder.rs"]
@@ -117,6 +117,8 @@ const HUB_SWITCH_REACH: Duration = Duration::from_secs(30);
 pub struct Config {
     /// `ORBIT_HUB_URL`: the Hub's private HTTP address, which says where the message bus is.
     pub hub_url: String,
+    /// The address is derived from the message broker this node was set up for, and nobody proved it yet.
+    pub hub_url_derived: bool,
     /// `ORBIT_NATS_CREDENTIALS`: the file with the node's own key.
     pub node_key: std::path::PathBuf,
     pub node: String,
@@ -124,7 +126,7 @@ pub struct Config {
     pub agent_unit: String,
     pub roles: executor::roles::Settings,
     pub hibernation: wake::idle::Settings,
-    /// `ORBIT_HUB_PUBLIC_KEY`: the Hub's ed25519 public key. A node from before the key pins it at its next converge.
+    /// `ORBIT_HUB_PUBLIC_KEY`: the Hub's ed25519 public key, required.
     pub hub_public_key: Option<[u8; 32]>,
 }
 
@@ -137,11 +139,15 @@ impl Config {
     pub(crate) fn from_env_with(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let var = |name: &str, default: &str| get(name).unwrap_or_else(|| default.into());
         let roles = executor::roles::Settings::from_env(&get)?;
+        let stored = get("ORBIT_HUB_URL").filter(|url| !url.is_empty());
+        let hub_url_derived = stored.is_none();
+        let former = || orbit_agent::bus::former_hub_url(&get("ORBIT_NATS_URL")?);
         Ok(Self {
             roles,
-            hub_url: get("ORBIT_HUB_URL").context(
+            hub_url: stored.or_else(former).context(
                 "ORBIT_HUB_URL is required: the Hub's private address, such as http://10.6.0.1:8080",
             )?,
+            hub_url_derived,
             node_key: get("ORBIT_NATS_CREDENTIALS")
                 .context("ORBIT_NATS_CREDENTIALS is required: the file with the node's own key")?
                 .into(),
@@ -171,6 +177,12 @@ impl Config {
         anyhow::ensure!(
             self.hub_url.starts_with("http://") || self.hub_url.starts_with("https://"),
             "ORBIT_HUB_URL must be an http or https address"
+        );
+        // Before anything on the node changes, so that an update of a node that never got the key goes back to the agent
+        // it had.
+        anyhow::ensure!(
+            self.hub_public_key.is_some(),
+            "ORBIT_HUB_PUBLIC_KEY is required: the key of the Hub this node belongs to"
         );
         anyhow::ensure!(
             is_name_prefix(&self.roles.prefix),
@@ -318,17 +330,31 @@ fn boot<T>(
 }
 
 #[cfg(target_os = "linux")]
-fn start_bus(config: &Config) -> anyhow::Result<Bus> {
+fn start_bus(config: &Config, hub_key: orbit_agent::lane::HubKey) -> anyhow::Result<Bus> {
     Bus::start(orbit_agent::bus::Settings {
         hub_url: config.hub_url.clone(),
         node: config.node.clone(),
         key: Arc::new(credentials::node_key(&config.node_key)?),
+        hub_key,
         file: orbit_agent::bus::state_file(Path::new(&config.roles.state)),
         fleet_root: Some(orbit_agent::conn_guest::register::linux_fleet_root_ca(
             &config.roles.prefix,
         )),
     })
     .map_err(anyhow::Error::msg)
+}
+
+/// Stores the Hub's address of a node from before the message bus, once the Hub this node pinned answered there.
+#[cfg(target_os = "linux")]
+async fn keep_hub_url(bus: Bus, agent_env: std::path::PathBuf, hub_url: String) {
+    let _ = bus.connected().wait_for(|connected| *connected).await;
+    match hub_switch::persist_bootstrap_var(&agent_env, "ORBIT_HUB_URL", &hub_url) {
+        Ok(()) => tracing::info!(%hub_url, "stored the Hub's address"),
+        Err(err) => tracing::warn!(
+            err = format!("{err:#}"),
+            "could not store the Hub's address"
+        ),
+    }
 }
 
 /// Rolls an unconfirmed hub switch back when the message bus cannot be reached over the destination tunnel.
@@ -374,10 +400,13 @@ async fn serve() -> anyhow::Result<()> {
     ) {
         Ok(active) => active.is_some(),
         Err(err) => {
-            tracing::error!(
-                err = format!("{err:#}"),
-                "ignore the unreadable hub switch state"
-            );
+            tracing::error!(err = format!("{err:#}"), "settle the hub switch");
+            // One nobody can read, such as from before the message bus, would refuse every later switch.
+            if switch_store.load().is_err() {
+                let aside = switch_store.path().with_extension("unreadable");
+                let moved = std::fs::rename(switch_store.path(), &aside);
+                tracing::warn!(?moved, aside = %aside.display(), "put the hub switch state aside");
+            }
             false
         }
     };
@@ -407,9 +436,13 @@ async fn serve() -> anyhow::Result<()> {
         }
     };
     tokio::pin!(shutdown);
+    let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let bus = boot(&config.roles, executor::firewall::restore, || {
-        start_bus(&config)
+        start_bus(&config, hub_key.clone())
     })?;
+    if config.hub_url_derived {
+        tokio::spawn(keep_hub_url(bus.clone(), agent_env, config.hub_url.clone()));
+    }
     if hub_switch_active {
         tokio::spawn(confirm_reach(
             bus.clone(),
@@ -499,7 +532,6 @@ async fn serve() -> anyhow::Result<()> {
         facts,
     ));
     // The bulk lane: the offers a former run stored go on, and peers with a ticket may dial in. No order runs yet.
-    let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let lane = orbit_agent::lane::Lane::new(
         bus.clone(),
         hub_key.clone(),
@@ -712,6 +744,7 @@ mod tests {
         let env = |url: Option<&'static str>| {
             move |name: &str| match name {
                 "ORBIT_HUB_URL" => url.map(str::to_owned),
+                "ORBIT_HUB_PUBLIC_KEY" => Some(HUB_KEY.into()),
                 "ORBIT_NATS_CREDENTIALS" => Some("/etc/orbit/nats.nkey".into()),
                 "ORBIT_NODE" => Some("n1".into()),
                 _ => None,
@@ -725,6 +758,34 @@ mod tests {
         let config = |url| Config::from_env_with(env(Some(url))).unwrap();
         assert!(config("http://10.6.0.1:8080").validate().is_ok());
         assert!(config("quic://10.6.0.1:4470").validate().is_err());
+        assert!(!config("http://10.6.0.1:8080").hub_url_derived);
+    }
+
+    const HUB_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    /// The settings of a node that was set up for the message broker are enough to start, once it pinned the Hub's key. One
+    /// that did not fails before it changes anything, so its update goes back.
+    #[test]
+    fn a_node_from_before_the_bus_starts_with_the_settings_it_has() {
+        let env = |key: Option<&'static str>| {
+            move |name: &str| match name {
+                "ORBIT_NATS_URL" => Some("nats://10.6.0.1:4222".into()),
+                "ORBIT_NATS_CREDENTIALS" => Some("/etc/orbit/nats.nkey".into()),
+                "ORBIT_HUB_PUBLIC_KEY" => key.map(str::to_owned),
+                "ORBIT_NODE" => Some("n1".into()),
+                _ => None,
+            }
+        };
+        let config = Config::from_env_with(env(Some(HUB_KEY))).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.hub_url, "http://10.6.0.1:8080");
+        assert!(config.hub_url_derived);
+        let unpinned = Config::from_env_with(env(None)).unwrap().validate();
+        let unpinned = unpinned.unwrap_err().to_string();
+        assert!(
+            unpinned.starts_with("ORBIT_HUB_PUBLIC_KEY is required"),
+            "{unpinned}"
+        );
     }
 
     #[tokio::test]
@@ -744,6 +805,7 @@ mod tests {
             hibernation: wake::idle::Settings::default(),
             hub_public_key: None,
             hub_url: format!("http://127.0.0.1:{closed_port}"),
+            hub_url_derived: false,
             node_key: nkey_path,
             node: "n1".into(),
             subject_prefix: DEFAULT_SUBJECT_PREFIX.into(),
@@ -791,7 +853,7 @@ mod tests {
             |roles| kernel.restore(roles, || Err(std::io::Error::other("ufw status failed"))),
             || {
                 kernel.assert_deny();
-                start_bus(&config)
+                start_bus(&config, Default::default())
             },
         )
         .unwrap();

@@ -145,12 +145,6 @@ pub fn certificate_sha256(pem: &str) -> Result<String, Error> {
     der_of(pem).map(|der| sha256_der(&der))
 }
 
-/// [`certificate_sha256`] as bytes.
-pub fn certificate_digest(pem: &str) -> Result<[u8; 32], Error> {
-    use sha2::{Digest as _, Sha256};
-    der_of(pem).map(|der| Sha256::digest(&der).into())
-}
-
 /// The key in `pem`: PKCS #8 (`PRIVATE KEY`) as it is, PKCS #1 (`RSA PRIVATE KEY`) wrapped in PKCS #8, as OpenSSL
 /// writes RSA keys either way.
 fn key_pair(pem: &str) -> Result<KeyPair, Error> {
@@ -352,12 +346,12 @@ pub fn issue_bulk(
     issue_principal(root, &common, names, public_key, lifetime, now)
 }
 
-/// A leaf certificate for a principal of the message bus under the Fleet Root CA. A bus server's also holds `hosts`, every
-/// DNS name and IP address clients dial it at.
+/// A leaf certificate for a principal of the message bus under the Fleet Root CA. `others` are
+/// the names it holds besides: a bus server's every DNS name and IP address clients dial it at, a node's its generation.
 pub fn issue_bus(
     root: &Authority,
     principal: &orbit_bus_proto::Principal,
-    hosts: &[&str],
+    others: &[&str],
     public_key: &str,
     lifetime: TimeDelta,
     now: DateTime<Utc>,
@@ -366,7 +360,7 @@ pub fn issue_bus(
         .certificate_name()
         .ok_or_else(|| failed(format_args!("{principal} has no certificate")))?;
     let names = std::iter::once(own)
-        .chain(hosts.iter().map(|host| bare(host).to_owned()))
+        .chain(others.iter().map(|other| bare(other).to_owned()))
         .collect();
     let common = format!("bus {principal}");
     // A common name holds at most 64 characters, and nothing reads it.

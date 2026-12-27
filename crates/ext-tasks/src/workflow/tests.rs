@@ -312,6 +312,35 @@ fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
     ));
 }
 
+/// The node tells only a chat's last end. When a later run ended before the Hub heard of the accepted one, that end counts
+/// for it, and the settle after it hands off. Another thread's run, or an earlier one, ends nothing.
+#[test]
+fn the_end_of_a_later_run_ends_the_accepted_one() {
+    let mut implementer = active(None);
+    dispatch(&mut implementer, "run:t:2");
+    for other in ["run:t:1", "run:other:9"] {
+        assert!(matches!(
+            implementer.observe(&finished(other), ObserveMode::Automated, &[], &[]),
+            Transition::Ignore
+        ));
+    }
+    assert!(matches!(
+        implementer.observe(&finished("run:t:4"), ObserveMode::Automated, &[], &[]),
+        Transition::Ended
+    ));
+    let done = settled(
+        "run:t:4",
+        &[
+            ("run:t:2", present(&delivery())),
+            ("run:t:4", ReceiptFile::Missing),
+        ],
+    );
+    assert!(matches!(
+        implementer.observe(&done.0, ObserveMode::Automated, &done.1, &[]),
+        Transition::Deliver(..)
+    ));
+}
+
 /// A settle Orbit sees before the accepted run's `turn_finished` (the previous turn's, or one
 /// replayed out of order) changes nothing.
 #[test]

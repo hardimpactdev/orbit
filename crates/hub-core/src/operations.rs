@@ -16,6 +16,7 @@ pub mod progress;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::Utc;
+use orbit_bus_proto::stream::LONGEST_CALL;
 use orbit_proto::{Order, action, rpc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -1479,6 +1480,17 @@ pub async fn send_order_receipt_outcome(
         Some(None) => return Err(never_checked_in(node).into()),
         Some(Some(_)) => {}
     }
+    // One call stays open for the whole order. A shorter one would cancel the work, so an order that no call can hold is
+    // refused instead.
+    if timeout >= LONGEST_CALL {
+        return Err(JobError::coded(
+            "operation.too_long",
+            format_args!(
+                "the order may take {}s, longer than a call to a node",
+                timeout.as_secs()
+            ),
+        ));
+    }
     let order = Order {
         id,
         kind: kind.into(),
@@ -1562,6 +1574,26 @@ mod tests {
             ]
         );
         assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
+
+    /// Every kind with the params that let it take longest. The bus cancels a call after [`LONGEST_CALL`], and the Hub needs
+    /// a moment to hear the end.
+    #[test]
+    fn no_order_takes_longer_than_a_call() {
+        let longest = json!({
+            "nested": {}, "seed_archive": {}, "runtime": "docker", "phase": "deliver",
+            "timeout_seconds": u64::MAX, "cleanup_timeout_seconds": u64::MAX,
+            "restart": vec!["unit"; 32], "databases": vec!["db"; 32], "users": vec!["login"; 32],
+        });
+        let budgets = action::ALL
+            .iter()
+            .map(|kind| (order_timeout(kind, &longest), *kind));
+        let (budget, kind) = budgets.max().unwrap();
+        assert_eq!(kind, action::INSTANCE_CREATE);
+        assert!(
+            budget + Duration::from_mins(15) < LONGEST_CALL,
+            "{budget:?}"
+        );
     }
 
     #[test]

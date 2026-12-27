@@ -60,7 +60,7 @@ pub(crate) async fn answer_nodes(host: &Inject<dyn Host>) -> HostResult<()> {
         let host = credentials.clone();
         async move {
             let request: CredentialRequest = asks::read(&payload)?;
-            Ok::<_, Failure>(answer_credential(&*host, &node, request).await)
+            Ok::<_, Failure>(credential_decision(&*host, &node, request).await)
         }
     });
     Ok(())
@@ -132,19 +132,6 @@ pub(crate) async fn reconcile_routers(host: &dyn Host) -> HostResult<()> {
     let accepted = router_keys::reconcile(host).await?;
     tell(host, accepted).await;
     Ok(())
-}
-
-async fn answer_credential(
-    host: &dyn Host,
-    node: &str,
-    request: CredentialRequest,
-) -> CredentialDecision {
-    let decision = credential_decision(host, node, request).await;
-    // The first clone of a Mac makes it a node that runs Instances, after its last answer: it has a router key to ask for.
-    if matches!(decision, CredentialDecision::Issued { .. }) {
-        changed(host, node).await;
-    }
-    decision
 }
 
 /// Answers `node`'s request for the credential of one of its Instances.

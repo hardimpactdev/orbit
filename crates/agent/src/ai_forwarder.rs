@@ -102,7 +102,7 @@ pub(crate) async fn run(bus: Bus, ctx: Arc<crate::executor::Context>) -> anyhow:
     };
     tokio::select! {
         result = checks.serve(listener) => result,
-        result = apply_activation(&ctx) => result,
+        result = apply_activation(&bus, &ctx) => result,
         () = crate::model_access::follow(&bus, &ctx.model_access) => anyhow::bail!("the model access follower ended"),
     }
 }
@@ -122,10 +122,11 @@ fn peer_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder::P
     }
 }
 
-/// Converge the node and its containers after every snapshot, while a single blocking worker takes the latest one. The
-/// door itself reads the access state, so a disable takes effect even if a previous Instance sync is stuck.
-async fn apply_activation(ctx: &Arc<crate::executor::Context>) -> anyhow::Result<()> {
-    let mut models = ctx.model_access.models();
+/// Converge the node and its containers after every snapshot that says something new, and when the Hub can be reached again:
+/// what the last round asked it may have got no answer. A single blocking worker takes the latest one. The door itself reads
+/// the access state, so a disable takes effect even if a previous Instance sync is stuck.
+async fn apply_activation(bus: &Bus, ctx: &Arc<crate::executor::Context>) -> anyhow::Result<()> {
+    let (mut models, mut again) = (ctx.model_access.models(), bus.again());
     // A snapshot can precede this subscription.
     models.mark_changed();
     let (desired, mut requests) = watch::channel(Activation::Disabled);
@@ -144,7 +145,10 @@ async fn apply_activation(ctx: &Arc<crate::executor::Context>) -> anyhow::Result
     };
     let read = async {
         loop {
-            models.changed().await?;
+            tokio::select! {
+                changed = models.changed() => changed?,
+                () = again.wait() => {}
+            }
             if let Some(serves) = *models.borrow_and_update() {
                 desired.send_replace(if serves {
                     Activation::Enabled

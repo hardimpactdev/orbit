@@ -10,12 +10,11 @@ use bytes::Bytes;
 use orbit_bus_client::link::{Left, Link, Receiver, Sender};
 use orbit_bus_client::{Error, new_id, tls};
 use orbit_bus_proto::control::{Auth, FromBus, FromClient, Hello, HubPresence, Welcome};
-use orbit_bus_proto::directory::{CertificateDigest, PRESENCE, from_bytes, to_bytes};
+use orbit_bus_proto::directory::{Generation, PRESENCE, from_bytes, to_bytes};
 use orbit_bus_proto::stream::{Answer, Incoming, Open, ServiceKind};
 use orbit_bus_proto::ticket::Claims;
 use orbit_bus_proto::{Frame, FrameError, Principal, Refusal, VERSION, code};
 use rustls_pki_types::CertificateDer;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -56,12 +55,13 @@ fn check_ticket(broker: &Broker, ticket: &[u8]) -> Result<(Principal, TicketTerm
     let term = TicketTerm {
         expires_at: claims.expires_at,
         signer,
+        generation: claims.generation,
     };
     Ok((user, term))
 }
 
-/// Whom a certificate names, and its digest.
-type Proof = (Principal, CertificateDigest);
+/// Whom a certificate names, and which of its credentials it is.
+type Proof = (Principal, Generation);
 
 /// Serves `link`, whose client presented `certificate`, until it ends.
 pub(crate) async fn serve(
@@ -74,7 +74,7 @@ pub(crate) async fn serve(
     let enter = async {
         let slot = broker.connections.try_acquire().map_err(full)?;
         let proof: Option<Proof> = certificate.and_then(|own| {
-            tls::principal_of(&own).map(|principal| (principal, Sha256::digest(&own).into()))
+            tls::principal_of(&own).map(|principal| (principal, tls::generation_of(&own)))
         });
         // Until its hello a known client counts against its own limit, and everybody else against one they share. So
         // clients that connect and say nothing never keep a known one out.
@@ -170,17 +170,17 @@ fn admit(
             hello.version
         )));
     }
-    let (principal, certificate, ticket, counted) = match hello.auth {
+    let (principal, generation, ticket, counted) = match hello.auth {
         Auth::Certificate => {
             let (principal, own) = proof.ok_or_else(|| {
                 let none = "no certificate names a principal of the bus";
                 Refusal::new(code::UNAUTHENTICATED, none)
             })?;
-            (principal, Some(own), None, counted)
+            (principal, own, None, counted)
         }
         Auth::Ticket(ticket) => {
             let (user, term) = check_ticket(broker, &ticket)?;
-            (user, None, Some(term), None)
+            (user, term.generation, Some(term), None)
         }
     };
     let usage = broker.usage(&principal);
@@ -190,7 +190,7 @@ fn admit(
         id: new_id().map_err(|error| Refusal::new(code::INTERNAL, error))?,
         client: hello.session_id,
         principal,
-        certificate,
+        generation,
         ticket: watch::Sender::new(ticket),
         link: link.clone(),
         remote,
@@ -662,7 +662,7 @@ mod tests {
             session_id: new_id().unwrap(),
             auth: Auth::Certificate,
         };
-        let (proof, remote) = ((node, [1; 32]), ([127, 0, 0, 1], 1).into());
+        let (proof, remote) = ((node, [0; 16]), ([127, 0, 0, 1], 1).into());
         let counted = broker.usage(&proof.0).take(Kind::Connections, 1).unwrap();
         let admitted = admit(
             &broker,

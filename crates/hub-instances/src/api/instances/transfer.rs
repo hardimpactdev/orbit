@@ -87,6 +87,7 @@ async fn start(
         if i.is_production() {
             let plan = production(&state, &id, &body.node).await?;
             let op = operations::record(&plan.source, transfer::TRANSFER, plan.input()).await?;
+            orbit_hub_core::egress::ensure_fits().await?;
             return Ok((plan, op));
         }
         let i = settled(&id, "instance.lifecycle_conflict").await?;
@@ -108,6 +109,7 @@ async fn start(
         check_development(&state, &i, &body.node).await?;
         let plan = development_plan(&state, &i, &destination).await?;
         let op = operations::record(&i.node, transfer::TRANSFER, plan.input()).await?;
+        orbit_hub_core::egress::ensure_fits().await?;
         Ok((plan, op))
     })
     .await?;

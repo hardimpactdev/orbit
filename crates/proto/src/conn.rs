@@ -88,6 +88,18 @@ pub enum Event {
     },
 }
 
+/// Whether the run `later` came after `run` on the same thread, by Conn's `run:<thread>:<n>`. `run` has ended then.
+#[must_use]
+pub fn is_later_run(later: &str, run: &str) -> bool {
+    let place = |run: &str| {
+        let (thread, n) = run.strip_prefix("run:")?.rsplit_once(':')?;
+        Some((thread.to_owned(), n.parse::<u64>().ok()?))
+    };
+    place(later)
+        .zip(place(run))
+        .is_some_and(|((a, later), (b, run))| a == b && later > run)
+}
+
 /// Everything the Hub needs to know of one chat now ([`crate::ask::CHAT`]): how its last turn ended, and every question and
 /// approval that is open. The newest report replaces the one before, so one that is lost costs nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

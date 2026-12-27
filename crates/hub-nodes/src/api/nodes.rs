@@ -758,6 +758,16 @@ async fn check_enrollment(
     }
     check_address_available(name, wireguard_ip).await?;
     check_requested_roles_singleton(name, roles).await?;
+    // Nobody holds the role, so the bus runs beside the Hub. A second one elsewhere would split the fleet between the two.
+    if roles.iter().any(|role| role == orbit_proto::BUS_ROLE)
+        && !is_serving
+        && bus_link::endpoint(state).await?.is_some()
+    {
+        return Err(ApiError::validation(
+            "roles",
+            "The message bus runs beside the Hub. Give the bus role to the Hub's own Node, then move it here.",
+        ));
+    }
     if db::node_removal::claimed(name).await? {
         return Err(ApiError::conflict(
             "node.removing",
@@ -906,8 +916,9 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     // The node's seal key is gone; its next state put records the one its agent holds now.
     state.presence.forget(&node);
     state.node_states.forget(&node);
-    // A connection the old key opened ends now, and its certificates are worth nothing.
-    bus_link::changed(&state, "a node's new key").await;
+    // A connection the old key opened ends now, and its certificates are worth nothing. Until that is certain the caller
+    // gets no key: another request makes the next one.
+    bus_link::revoked(&state, &node).await?;
     let tools = db::tools::list(&updated.name).await?;
     let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
@@ -1030,7 +1041,7 @@ async fn self_enroll(
     state.presence.forget(&node_name);
     state.node_states.forget(&node_name);
     // The node may connect from now on, and nobody with the key it had before.
-    bus_link::changed(&state, "a node that enrolled").await;
+    bus_link::revoked(&state, &node_name).await?;
     let ip = updated
         .wireguard_ip
         .clone()

@@ -125,6 +125,18 @@ impl Call for RunningOrders {
     type Reply = usize;
 }
 
+/// Tells the node that the Hub recorded the result of its removal, the order `order`. Only then the agent stops and deletes
+/// its key, its journal and the rest of itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmRemoval {
+    pub order: String,
+}
+
+impl Call for ConfirmRemoval {
+    const KIND: &'static str = "node.remove_confirmed";
+    type Reply = ();
+}
+
 pub const CANCELLED: &str = "operation.cancelled";
 
 /// Reads the root lockfiles in an Instance's workspace (the live release for production).
@@ -847,6 +859,9 @@ pub trait Handler: Send + Sync + 'static {
         std::future::ready(Err("rpc.unknown: no order.outcome handler".into()))
     }
 
+    fn confirm_removal(&self, _: ConfirmRemoval) -> Result<(), String> {
+        Err("rpc.unknown: no node.remove_confirmed handler".into())
+    }
     fn running_orders(&self, _: RunningOrders) -> Result<usize, String> {
         Err("rpc.unknown: no order.running handler".into())
     }
@@ -951,6 +966,7 @@ pub async fn answer<H: Handler>(handler: Arc<H>, payload: &[u8]) -> Vec<u8> {
             let call = decode!(OrderOutcome);
             encode(&Answer::from(handler.order_outcome(call).await))
         }
+        ConfirmRemoval::KIND => run!(ConfirmRemoval, confirm_removal),
         RunningOrders::KIND => run!(RunningOrders, running_orders),
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::DOCKER_PROCESS_STATE => run!(DockerProcessState, docker_process_state),

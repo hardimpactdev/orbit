@@ -22,6 +22,7 @@ pub const FRESH: i64 = 120;
 /// The path of the Hub's route that answers a [`Certify`] with a [`Certified`].
 pub const CERTIFY_PATH: &str = "/api/v1/nodes/bus-certificate";
 const CERTIFY_CONTEXT: &[u8] = b"orbit-node-certify:v1\0";
+const CERTIFIED_CONTEXT: &[u8] = b"orbit-node-certified:v1\0";
 
 /// CRC-16/XMODEM.
 fn checksum(bytes: &[u8]) -> [u8; 2] {
@@ -137,7 +138,8 @@ pub struct Certify {
     pub signature: String,
 }
 
-/// What the Hub answers.
+/// What the Hub answers. The node trusts the root and goes to the endpoints in it, so it counts only with the signature of
+/// the Hub key that the node pinned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Certified {
     /// The node's certificate, PEM.
@@ -146,6 +148,53 @@ pub struct Certified {
     pub root: String,
     /// Where the message bus is now, such as `quic://10.6.0.1:4470`.
     pub endpoints: Vec<String>,
+    /// When it stops counting, with the certificate, in Unix seconds.
+    pub expires_at: i64,
+    /// The Hub key's signature over all of it and the request it answers, in hexadecimal.
+    pub signature: String,
+}
+
+/// Every part with its length before it, so no two answers have one message.
+fn certified_message(request: &Certify, answer: &Certified) -> Vec<u8> {
+    let mut message = CERTIFIED_CONTEXT.to_vec();
+    message.extend(answer.expires_at.to_be_bytes());
+    let fixed = [
+        &request.node,
+        &request.public_key,
+        &answer.certificate,
+        &answer.root,
+    ];
+    for part in fixed.into_iter().chain(&answer.endpoints) {
+        message.extend((part.len() as u64).to_be_bytes());
+        message.extend(part.as_bytes());
+    }
+    message
+}
+
+impl Certified {
+    /// The answer with the signature of the Hub's `key` for `request`.
+    #[must_use]
+    pub fn sign(mut self, key: &SigningKey, request: &Certify) -> Self {
+        let signature = key.sign(&certified_message(request, &self));
+        self.signature = data_encoding::HEXLOWER.encode(&signature.to_bytes());
+        self
+    }
+
+    /// Whether the Hub with the public key `hub` answered `request` with it, and it counts at Unix time `now`.
+    #[must_use]
+    pub fn verify(&self, hub: &[u8; 32], request: &Certify, now: i64) -> bool {
+        let signature = data_encoding::HEXLOWER.decode(self.signature.as_bytes());
+        let signature = signature
+            .ok()
+            .and_then(|raw| Signature::from_slice(&raw).ok());
+        let (Some(signature), Ok(key)) = (signature, VerifyingKey::from_bytes(hub)) else {
+            return false;
+        };
+        now < self.expires_at
+            && key
+                .verify_strict(&certified_message(request, self), &signature)
+                .is_ok()
+    }
 }
 
 fn certify_message(node: &str, public_key: &str, issued_at: i64) -> Vec<u8> {
@@ -237,6 +286,41 @@ mod tests {
         assert!(!changed(|r| r.public_key = "OTHER".into()));
         assert!(!changed(|r| r.issued_at += 1));
         assert!(!changed(|r| r.signature.clear()));
+    }
+
+    #[test]
+    fn an_answer_counts_only_as_the_hub_signed_it_for_this_request() {
+        let hub = SigningKey::from_bytes(&[7; 32]);
+        let public = hub.verifying_key().to_bytes();
+        let request = Certify::sign(&NodeKey::generate().unwrap(), "mini", "PEM", 1000);
+        let answer = Certified {
+            certificate: "leaf".into(),
+            root: "root".into(),
+            endpoints: vec!["quic://10.6.0.1:4470".into()],
+            expires_at: 2000,
+            signature: String::new(),
+        };
+        assert!(!answer.verify(&public, &request, 1000), "it is not signed");
+        let answer = answer.sign(&hub, &request);
+        assert!(answer.verify(&public, &request, 1999));
+        assert!(!answer.verify(&public, &request, 2000));
+        let stranger = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        assert!(!answer.verify(&stranger, &request, 1000));
+        let changed = |change: fn(&mut Certified)| {
+            let mut other = answer.clone();
+            change(&mut other);
+            other.verify(&public, &request, 1000)
+        };
+        assert!(!changed(|a| a.root = "another".into()));
+        assert!(!changed(|a| a.certificate = "another".into()));
+        assert!(!changed(|a| a
+            .endpoints
+            .push("quic://10.6.0.9:4470".into())));
+        assert!(!changed(|a| a.expires_at += 1));
+        for (node, key) in [("beast", "PEM"), ("mini", "OTHER")] {
+            let other = Certify::sign(&NodeKey::generate().unwrap(), node, key, 1000);
+            assert!(!answer.verify(&public, &other, 1000));
+        }
     }
 
     #[test]

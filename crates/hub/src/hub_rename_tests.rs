@@ -70,12 +70,10 @@ impl Host for Fake {
         conn.execute("DELETE FROM operations WHERE id = 'probe'", [])?;
         self.certificates += 1;
         conn.execute(
-            "INSERT INTO node_certificates (sha256, node, node_key, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                format!("digest-{}", self.certificates),
-                node,
-                AGENT_KEY,
-                format!("2026-12-18 00:00:{:02}+00:00", self.certificates)
+            "UPDATE nodes SET bus_certified_at = ?2 WHERE name = ?1",
+            [
+                &node,
+                &format!("2026-12-18T00:00:{:02}Z", self.certificates),
             ],
         )?;
         Ok(())
@@ -186,13 +184,14 @@ impl Fixture {
         (hub.unwrap(), agent.unwrap())
     }
 
-    /// Every row of every table but the certificates, as text.
+    /// Every row of every table, as text, without when a node was last certified.
     fn records(&self) -> BTreeMap<String, Vec<String>> {
-        let conn = rusqlite::Connection::open(&self.rename.database).unwrap();
+        let mut conn = rusqlite::Connection::open(&self.rename.database).unwrap();
+        let conn = conn.transaction().unwrap();
+        conn.execute("UPDATE nodes SET bus_certified_at = NULL", [])
+            .unwrap();
         let mut tables = conn
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'node_certificates'",
-            )
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap();
         let tables: Vec<String> = tables
             .query_map([], |row| row.get(0))

@@ -8,8 +8,8 @@ use crate::{Id, Principal, Refusal, directory::Stamp};
 
 /// The code a caller, and the bus for it, resets its half of a call's stream with to cancel the call.
 pub const CANCELLED: u32 = 1;
-/// The longest a call may take, such as a build.
-pub const LONGEST_CALL: Duration = Duration::from_hours(2);
+/// The longest a call may take. No order of the Hub takes longer, however much it has to build or copy; a test there says so.
+pub const LONGEST_CALL: Duration = Duration::from_hours(6);
 
 /// What a client serves on a subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

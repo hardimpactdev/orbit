@@ -154,6 +154,46 @@ async fn proxy_merge_disabled_models_keep_linux_credentials(app: Application) {
     assert_eq!(admission(NODE, &key).await, Admission::Admitted(id));
 }
 
+/// The node asks for its state again on every notice, and for the credentials of its Instances after that. Asking for one
+/// that is known must not bring the next notice.
+#[laravel::test(app = crate::app::testing)]
+async fn a_credential_the_node_knows_already_brings_no_notice(app: Application) {
+    let state = (*app.resolve::<AppState>().await).clone();
+    let live = LiveBus::start(&state).await;
+    let ([node, _], (source, ..)) = fleet(&live, &state).await;
+    // The Hub remembers by ID whom it told, and other tests of this process have the low ones.
+    let [default, first] = [900_001, 900_002];
+    for id in [default, first] {
+        db::sql(
+            "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             SELECT ?2, project_id, node, 'copy-' || ?2, 'active', created_at, updated_at FROM instances WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(source)
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    }
+    crate::extensions::reconcile_runtime("ai-router").await;
+    let subject = format!("node.{NODE}.notice.*");
+    let mut notices = node.client.subscribe(&subject).await.unwrap();
+    let mut heard = async || {
+        let limit = std::time::Duration::from_millis(500);
+        tokio::time::timeout(limit, notices.next()).await.is_ok()
+    };
+    while heard().await {}
+    let key = issued(&node, default).await;
+    assert!(heard().await, "a new credential is news");
+    while heard().await {}
+    for _ in 0..5 {
+        assert_eq!(issued(&node, default).await, key);
+    }
+    assert!(!heard().await);
+    issued(&node, first).await;
+    assert!(heard().await);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn ai_router_credentials_are_random_per_instance_and_revocation_is_durable(app: Application) {
     let state = (*app.resolve::<AppState>().await).clone();

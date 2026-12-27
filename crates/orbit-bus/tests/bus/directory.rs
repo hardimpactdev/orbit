@@ -7,7 +7,6 @@ use orbit_bus_client::client::{Delivery, Event, Synced};
 use orbit_bus_proto::control::HubPresence;
 use orbit_bus_proto::directory::{Acl, Changes, Update};
 use orbit_bus_proto::{Principal, code};
-use sha2::{Digest as _, Sha256};
 
 use crate::fleet::*;
 
@@ -110,7 +109,6 @@ async fn only_the_next_version_of_the_directory_counts() {
         base,
         set: BTreeMap::from([(node(name), Acl::default())]),
         remove: BTreeSet::new(),
-        revoke_certificates: BTreeSet::new(),
         hub_keys: None,
     };
     let first = fleet.directory(1, &[node("a")]);
@@ -277,14 +275,13 @@ impl Drop for SetOnDrop {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lost_right_ends_what_needed_it_and_a_revoked_certificate_its_connection() {
+async fn a_lost_right_ends_what_needed_it_and_a_new_generation_the_connection() {
     let fleet = Fleet::new();
     let bus = fleet.bus(limits());
     let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     let mut directory = fleet.directory(1, &[node("a")]);
     sync(&hub, &directory).await;
-    let old = fleet.leaf(&node("a"));
-    let a = fleet.client(credentials(old.clone()), all(&bus));
+    let a = fleet.start(&node("a"), all(&bus));
     let first = connected(&a).await;
     let mut kept = a.subscribe("a.>").await.unwrap();
     let mut lost = a.subscribe("b.>").await.unwrap();
@@ -296,6 +293,7 @@ async fn a_lost_right_ends_what_needed_it_and_a_revoked_certificate_its_connecti
     let own = Acl {
         publish: vec!["a.>".into()],
         subscribe: vec!["a.>".into()],
+        ..Acl::default()
     };
     directory.principals.insert(node("a"), own);
     sync(&hub, &directory).await;
@@ -321,12 +319,14 @@ async fn a_lost_right_ends_what_needed_it_and_a_revoked_certificate_its_connecti
     assert_eq!(connected(&a).await.connection_id, first.connection_id);
 
     directory.version = 3;
-    directory.revoked_certificates = BTreeSet::from([Sha256::digest(old.der()).into()]);
+    let own = directory.principals.get_mut(&node("a")).unwrap();
+    own.generation = [2; 16];
     sync(&hub, &directory).await;
     assert_eq!(hub.inspect().await.unwrap().connections.len(), 1);
     refused(&a, code::UNKNOWN_PRINCIPAL).await;
-    // The node itself is still known: a new certificate lets it in.
-    fleet.connect(&node("a"), all(&bus)).await;
+    // The node itself is still known: a certificate of its new generation lets it in.
+    let new = fleet.leaf_of(&node("a"), &[2; 16]);
+    connected(&fleet.client(credentials(new), all(&bus))).await;
 }
 
 /// A revoked node may not go on asking: the calls it made are cancelled where they run. The Hub hears that the directory

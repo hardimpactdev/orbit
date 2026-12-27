@@ -17,7 +17,7 @@ use serde_json::json;
 
 use super::{ApiError, ApiResult, data, optional_json};
 use crate::AppState;
-use crate::access::{self, Caller};
+use crate::access::Caller;
 use crate::{extensions, pki, realtime};
 use orbit_hub_core::bus_link;
 
@@ -76,18 +76,19 @@ async fn authenticate(
     };
     let _: serde_json::Map<String, serde_json::Value> = optional_json(&body)
         .map_err(|_| ApiError::validation("body", "Expected no body or a JSON object."))?;
-    if !access::has_hub_authority(&state, &caller.node).await? {
+    let Some(generation) = state.access.user(&caller.node).await? else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "node_access.required",
             "The caller needs a grant to the Hub.",
         ));
-    }
+    };
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + TICKET;
     let claims = Claims {
         id: Id(*uuid::Uuid::new_v4().as_bytes()),
         user: caller.node,
+        generation,
         issued_at: now,
         expires_at,
     };

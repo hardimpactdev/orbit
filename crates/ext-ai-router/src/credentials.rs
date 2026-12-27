@@ -7,14 +7,20 @@
 //! [`InstanceCredentials::reissue`] does. Every Instance has its own credential, so a clone never inherits its
 //! source's.
 
+use std::{collections::HashMap, sync::LazyLock};
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::crypt::Encrypted;
 use orbit_ai_forwarder::{CredentialDecision, InstanceCredential, Snapshot};
 use orbit_extension::{Host, HostResult, InstanceFacts, NodeFacts, Refusal};
+use tokio::sync::Mutex;
 
 use crate::node_access::{announce, changed, linux_app_dev, runs_instances, serves_models};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
+/// The node that was last told of each Instance's credential, by this Hub process.
+static TOLD: LazyLock<Mutex<HashMap<i64, String>>> = LazyLock::new(Mutex::default);
 
 /// The Hub's record of per-Instance AI Router credentials.
 #[derive(Debug)]
@@ -34,17 +40,27 @@ impl InstanceCredentials {
         if !serves(&instance, node) {
             return Ok(CredentialDecision::InstanceDenied);
         }
+        let mut told = TOLD.lock().await;
+        let mut news = told.get(&id) != Some(&instance.node);
         let credential = match read(host, id).await? {
             Some(Record { revoked: true, .. }) => return Ok(CredentialDecision::Revoked),
             Some(Record {
                 credential: Some(credential),
                 ..
             }) => InstanceCredential::new(credential),
-            _ => issue(host, &instance).await?,
+            _ => {
+                news = true;
+                issue(host, &instance).await?
+            }
         };
-        // Before the answer, so the node admits the credential by the time the container has it. A repeated fetch can
-        // come from a node the Instance moved to.
-        changed(host, &instance.node).await;
+        // Before the answer, so the node admits the credential by the time the container has it. The first clone of a Mac also
+        // makes it a node that runs Instances: it has a router key to ask for. A repeated fetch says
+        // nothing new, unless it comes from a node the Instance moved to: telling the node each time would make it ask
+        // for ever.
+        if news {
+            told.insert(id, instance.node.clone());
+            changed(host, &instance.node).await;
+        }
         Ok(CredentialDecision::Issued {
             instance_id: id,
             credential,

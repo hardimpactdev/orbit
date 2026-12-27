@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use orbit_bus_client::link::Link;
 use orbit_bus_proto::control::{FromBus, HubPresence};
-use orbit_bus_proto::directory::{CertificateDigest, PublicKey, Update};
+use orbit_bus_proto::directory::{Generation, PublicKey, Update};
 use orbit_bus_proto::stream::{Answer, ServiceKind};
 use orbit_bus_proto::{Frame, Id, Principal, Refusal, Stamp, code, inspect, subject};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
@@ -36,6 +36,7 @@ pub(crate) enum Right {
 pub(crate) struct TicketTerm {
     pub(crate) expires_at: i64,
     pub(crate) signer: PublicKey,
+    pub(crate) generation: Generation,
 }
 
 /// One connection that was let in.
@@ -45,7 +46,8 @@ pub(crate) struct Session {
     /// The client's session, which outlives the connection.
     pub(crate) client: Id,
     pub(crate) principal: Principal,
-    pub(crate) certificate: Option<CertificateDigest>,
+    /// Which of the principal's credentials it came in with. Every newer ticket has the same.
+    pub(crate) generation: Generation,
     /// None for a client with a certificate.
     pub(crate) ticket: watch::Sender<Option<TicketTerm>>,
     pub(crate) link: Link,
@@ -223,19 +225,15 @@ impl State {
     fn admits(
         &self,
         principal: &Principal,
-        certificate: Option<&CertificateDigest>,
+        generation: &Generation,
         ticket: Option<&TicketTerm>,
     ) -> bool {
         let directory = self.directory.as_ref().map(|held| &held.content);
-        if certificate.is_some_and(|own| {
-            directory.is_some_and(|directory| directory.revoked_certificates.contains(own))
-        }) {
-            return false;
-        }
         match principal {
             Principal::Hub | Principal::Bus(_) => true,
             Principal::Node(_) | Principal::ConnUser(_) => directory.is_some_and(|directory| {
-                directory.principals.contains_key(principal)
+                let own = directory.principals.get(principal);
+                own.is_some_and(|own| own.generation == *generation)
                     && ticket.is_none_or(|ticket| directory.hub_keys.contains(&ticket.signer))
             }),
         }
@@ -319,8 +317,8 @@ impl Broker {
     }
 
     /// Whether the directory admits whom a certificate names.
-    pub(crate) fn admits(&self, principal: &Principal, certificate: &CertificateDigest) -> bool {
-        self.state().admits(principal, Some(certificate), None)
+    pub(crate) fn admits(&self, principal: &Principal, generation: &Generation) -> bool {
+        self.state().admits(principal, generation, None)
     }
 
     /// What `principal` uses, over all its connections.
@@ -359,11 +357,7 @@ impl Broker {
         if state.directory.is_none() && !vouched {
             return Err(no_directory());
         }
-        if !state.admits(
-            &session.principal,
-            session.certificate.as_ref(),
-            ticket.as_ref(),
-        ) {
+        if !state.admits(&session.principal, &session.generation, ticket.as_ref()) {
             return Err(Refusal::new(
                 code::UNKNOWN_PRINCIPAL,
                 format_args!("the directory does not admit {}", session.principal),
@@ -415,8 +409,10 @@ impl Broker {
     /// Continues a connection with a newer ticket of the same user.
     pub(crate) fn renew(&self, session: &Session, ticket: TicketTerm) -> Result<(), Refusal> {
         let state = self.state();
-        if !state.admits(&session.principal, None, Some(&ticket)) {
-            let gone = "the Hub's key or the user is not in the directory";
+        if ticket.generation != session.generation
+            || !state.admits(&session.principal, &session.generation, Some(&ticket))
+        {
+            let gone = "the Hub's key or this identity of the user is not in the directory";
             return Err(Refusal::new(code::TICKET_INVALID, gone));
         }
         session.ticket.send_replace(Some(ticket));
@@ -753,11 +749,7 @@ impl Broker {
             .values()
             .filter(|session| {
                 let ticket = *session.ticket.borrow();
-                !state.admits(
-                    &session.principal,
-                    session.certificate.as_ref(),
-                    ticket.as_ref(),
-                )
+                !state.admits(&session.principal, &session.generation, ticket.as_ref())
             })
             .cloned()
             .collect();
@@ -771,7 +763,11 @@ impl Broker {
         let gone: Vec<_> = state
             .nodes
             .keys()
-            .filter(|name| !state.admits(&Principal::Node((*name).clone()), None, None))
+            .filter(|name| {
+                let node = Principal::Node((*name).clone());
+                let held = state.directory.as_ref();
+                held.is_none_or(|held| !held.content.principals.contains_key(&node))
+            })
             .cloned()
             .collect();
         for name in gone {
@@ -902,7 +898,7 @@ pub(crate) mod tests {
             id: orbit_bus_client::new_id().unwrap(),
             client: orbit_bus_client::new_id().unwrap(),
             principal: principal.clone(),
-            certificate: None,
+            generation: [0; 16],
             ticket: watch::Sender::new(None),
             link: link().await,
             remote: ([127, 0, 0, 1], 1).into(),

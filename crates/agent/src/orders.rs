@@ -1,6 +1,6 @@
 //! What the Linux and the macOS agent both do with an order's result.
 
-use orbit_proto::{ActionError, ActionResult, action};
+use orbit_proto::{ActionError, ActionResult};
 
 /// Redacts `Err` output and the named command-output fields in `Ok` results
 /// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) with [`orbit_redact::redact_credentials`] before they
@@ -24,12 +24,6 @@ pub(crate) fn finalize(
     }
 }
 
-/// Whether `order` succeeded at `node.remove` and the agent should stop itself once the Hub
-/// has the answer.
-pub fn should_stop_self(kind: &str, result: &ActionResult) -> bool {
-    kind == action::NODE_REMOVE && result.ok
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -41,7 +35,7 @@ mod tests {
         use orbit_proto::instance_check::Checked;
         let result = finalize(
             uuid::Uuid::new_v4(),
-            action::INSTANCE_CHECK,
+            orbit_proto::action::INSTANCE_CHECK,
             Ok(json!({
                 "exit_code": 1, "project_exit_code": 0, "output": "project TOKEN=synthetic",
                 "objective_results": [
@@ -62,15 +56,5 @@ mod tests {
         assert_eq!(checked.objective_results[0].output, "lint TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[0].output, "tests TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[1].output, "format TOKEN=[REDACTED]");
-    }
-
-    #[test]
-    fn stop_self_runs_only_for_a_succeeded_node_remove() {
-        let ok = ActionResult::success(uuid::Uuid::nil(), json!({"stopping": true}));
-        let failed = ActionResult::failure(uuid::Uuid::nil(), "node.busy");
-        assert!(should_stop_self(action::NODE_REMOVE, &ok));
-        assert!(!should_stop_self(action::NODE_REMOVE, &failed));
-        assert!(!should_stop_self(action::NODE_SETUP, &ok));
-        assert!(!should_stop_self(action::PING, &ok));
     }
 }

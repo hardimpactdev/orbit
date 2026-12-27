@@ -395,6 +395,8 @@ async fn certifier(state: &crate::AppState, endpoint: String) -> String {
                         .await
                         .unwrap();
                 certified.endpoints = vec![endpoint];
+                let key = db::hub_key::signing_key().await.unwrap();
+                let certified = certified.sign(&key, &request);
                 Json(json!({"data": certified}))
             };
             context.scope(work).await
@@ -444,8 +446,10 @@ async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconn
         let key = Arc::new(NodeKey::generate().unwrap());
         db::set_node_key(NODE, &key.public()).await.unwrap();
         orbit_hub_core::bus_link::sync(&state).await.unwrap();
+        let hub_key = db::hub_key::signing_key().await.unwrap();
         let folder = tempfile::tempdir().unwrap();
         let agent = orbit_agent::bus::Bus::start(orbit_agent::bus::Settings {
+            hub_key: orbit_agent::lane::HubKey::new(Some(hub_key.verifying_key().to_bytes())),
             hub_url: certifier(&live.serving(&state), live.endpoint().to_string()).await,
             node: NODE.into(),
             key,

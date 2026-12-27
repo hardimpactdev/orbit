@@ -366,7 +366,7 @@ impl<I: Instances> Relay<I> {
         let mut waits = Waits::default();
         let mut data = None;
         let mut snapshot = Some(Vec::new());
-        // The chats Conn only says are running, until everything it says at first is known.
+        // The chats Conn only says are running or were stopped, until everything it says at first is known.
         let mut running = Vec::new();
         let end = loop {
             // A settle held for its run's end event goes out now that the end has.
@@ -405,23 +405,27 @@ impl<I: Instances> Relay<I> {
                                 }
                             }
                         }
-                        // An interrupted run is not relayed, but it ended: a settle held for it
-                        // goes out.
-                        Notification::Thread(WireThread {
-                            thread_id,
-                            event: WireKind::TurnInterrupted { run_id },
-                            ..
-                        }) => sink.state.end_seen(&thread_id, &run_id),
                         Notification::Thread(thread) => {
-                            let started = matches!(thread.event, WireKind::TurnStarted { .. });
+                            // An interrupted run is not relayed, but it ended: a settle held for it
+                            // goes out.
+                            if let WireKind::TurnInterrupted { run_id } = &thread.event {
+                                sink.state.end_seen(&thread.thread_id, run_id);
+                            }
+                            let shown = matches!(
+                                thread.event,
+                                WireKind::TurnStarted { .. } | WireKind::TurnInterrupted { .. }
+                            );
                             let Some(observation) =
                                 thread.observation(sink.id, event.event_id, event.occurred_at)
                             else {
                                 continue;
                             };
-                            if started {
-                                // Not told as an event. The chat exists, and what is open in it is known.
-                                if snapshot.is_some() && running.len() < MAX_SNAPSHOT_EVENTS {
+                            if shown {
+                                // Not told as an event. The chat exists, and what is open in it is known: nothing, when it
+                                // was stopped. The Hub may still have its questions from before this agent started.
+                                if snapshot.is_none() {
+                                    sink.publisher.exists(&observation);
+                                } else if running.len() < MAX_SNAPSHOT_EVENTS {
                                     running.push(observation);
                                 }
                                 continue;
@@ -626,14 +630,9 @@ impl State {
     /// Whether the relay has seen `run`'s end on `thread`, or the end of a later run of the
     /// thread (Conn's `run:<thread>:<n>`), so `run` has ended too.
     fn ended(&self, thread: &str, run: &str) -> bool {
-        let prefix = format!("run:{thread}:");
-        let ordinal = |run: &str| {
-            run.strip_prefix(&prefix)
-                .and_then(|n| n.parse::<u64>().ok())
-        };
         self.ends.get(thread).is_some_and(|ends| {
             ends.iter()
-                .any(|end| end == run || ordinal(end).zip(ordinal(run)).is_some_and(|(e, r)| e > r))
+                .any(|end| end == run || orbit_proto::conn::is_later_run(end, run))
         })
     }
 
@@ -953,10 +952,10 @@ impl WireThread {
             return None;
         }
         let event = match self.event {
-            // Only the stream reads this, for the chat it names.
-            WireKind::TurnStarted { run_id } | WireKind::TurnFinished { run_id } => {
-                Event::TurnFinished { run_id }
-            }
+            // Of a turn that started or was stopped only the stream reads this, for the chat it names.
+            WireKind::TurnStarted { run_id }
+            | WireKind::TurnInterrupted { run_id }
+            | WireKind::TurnFinished { run_id } => Event::TurnFinished { run_id },
             WireKind::TurnFailed {
                 run_id,
                 error_class,
@@ -980,8 +979,6 @@ impl WireThread {
                 }
             }
             WireKind::InputResolved { request_id } => Event::Cleared { request_id },
-            // Noted by the stream, never relayed.
-            WireKind::TurnInterrupted { .. } => return None,
         };
         let request_id = match &event {
             Event::Input { request_id, .. }
@@ -1596,6 +1593,65 @@ mod tests {
         );
         assert_eq!(next(&mut seen).await.event_id, "t1:input_resolved:a1");
         assert!(seen.try_recv().is_err());
+        task.abort();
+    }
+
+    /// The agent restarted, and somebody stopped a chat meanwhile. The Hub may still have its question, so it learns that the
+    /// chat exists and has none, from the snapshot as from the event.
+    #[tokio::test]
+    async fn a_stopped_chat_is_told_with_nothing_open() {
+        let mut conn = fake_conn::start().await;
+        let guest = Guest {
+            origin: conn.origin.clone(),
+            ..Guest::default()
+        };
+        let chats = Arc::new(Chats::default());
+        let known = Arc::clone(&chats);
+        let relay = Relay::new(guest, "/srv/workspace").unwrap();
+        let task = tokio::spawn(async move { relay.relay_instance(7, &*known).await });
+        let stream = next(&mut conn.streams).await;
+        let stopped = |thread: &str| {
+            let id = format!("{thread}:turn_interrupted:r1");
+            let run = json!({"runId": "r1"});
+            frame(&stream, &id, "turn_interrupted", thread, run);
+        };
+        let told = async |thread: &str| {
+            let report = async {
+                loop {
+                    if let Some(report) = chats.newest(7, thread) {
+                        return report;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(STEP, report).await.expect("in time")
+        };
+        stopped("t1");
+        synchronized(&stream);
+        let report = told("t1").await;
+        assert!(report.open.is_empty() && report.ended.is_empty());
+
+        waits(&stream, "t2", "input", "q1");
+        let asked = async {
+            while told("t2").await.open.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(STEP, asked).await.expect("in time");
+        frame(
+            &stream,
+            "t2:input_resolved:q1",
+            "input_resolved",
+            "t2",
+            json!({"requestId": "q1"}),
+        );
+        stopped("t2");
+        let closed = async {
+            while !told("t2").await.open.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(STEP, closed).await.expect("in time");
         task.abort();
     }
 

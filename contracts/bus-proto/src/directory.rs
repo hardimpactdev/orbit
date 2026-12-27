@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::principal::Principal;
 use crate::subject;
 
-/// SHA-256 of a certificate's DER.
-pub type CertificateDigest = [u8; 32];
+/// Which credentials of a principal count: the certificates and tickets that carry the same one. The Hub derives it from
+/// what makes the principal who it is, such as a node's key, so another identity ends all that the one before got.
+pub type Generation = [u8; 16];
 /// An Ed25519 public key.
 pub type PublicKey = [u8; 32];
 
@@ -30,6 +31,8 @@ pub struct Stamp {
 /// What a principal may do, as patterns of subjects.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acl {
+    /// Which of its credentials count. A connection with another one ends.
+    pub generation: Generation,
     /// The subjects it may publish to, call and open logs on.
     pub publish: Vec<String>,
     /// The subjects it may subscribe to and serve. [`PRESENCE`] lets it watch the nodes.
@@ -62,8 +65,6 @@ pub struct Directory {
     pub version: u64,
     /// Who may connect. Who is not here is revoked.
     pub principals: BTreeMap<Principal, Acl>,
-    /// Certificates that prove nothing any more, also the Hub's own.
-    pub revoked_certificates: BTreeSet<CertificateDigest>,
     /// The Hub's public keys that sign tickets.
     pub hub_keys: BTreeSet<PublicKey>,
 }
@@ -73,12 +74,10 @@ pub struct Directory {
 pub struct Changes {
     /// The version the changes apply to.
     pub base: Stamp,
-    /// New principals, and those with new rights.
+    /// New principals, and those with new rights or another generation.
     pub set: BTreeMap<Principal, Acl>,
     /// Principals that are revoked.
     pub remove: BTreeSet<Principal>,
-    /// Certificates that are revoked as well.
-    pub revoke_certificates: BTreeSet<CertificateDigest>,
     /// The Hub's keys, when they changed.
     pub hub_keys: Option<BTreeSet<PublicKey>>,
 }
@@ -101,8 +100,6 @@ impl Directory {
         next.principals.extend(changes.set);
         next.principals
             .retain(|principal, _| !changes.remove.contains(principal));
-        next.revoked_certificates
-            .extend(changes.revoke_certificates);
         next.hub_keys = changes.hub_keys.unwrap_or(next.hub_keys);
         next
     }
@@ -152,13 +149,11 @@ mod tests {
             version: 4,
             principals: BTreeMap::from([(node("a"), Acl::default()), (node("b"), Acl::default())]),
             hub_keys: BTreeSet::from([[1; 32]]),
-            ..Directory::default()
         };
         let changes = Changes {
             base: first.stamp(),
             set: BTreeMap::from([(node("c"), Acl::default())]),
             remove: BTreeSet::from([node("a")]),
-            revoke_certificates: BTreeSet::from([[9; 32]]),
             hub_keys: None,
         };
         let next = first.with(changes);

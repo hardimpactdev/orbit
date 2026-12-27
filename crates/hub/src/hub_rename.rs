@@ -455,10 +455,10 @@ impl<H: Host> Rename<H> {
             })?
     }
 
-    /// The end of the newest certificate the Agent of `node` got with the key the Hub records for it.
+    /// When the Agent of `node` last got a certificate.
     async fn certified(&self, node: &str) -> Result<Option<String>> {
         let name = node.to_owned();
-        self.db(async move || db::bus_access::newest(&name).await)
+        self.db(async move || db::bus_access::certified_at(&name).await)
             .await
     }
 

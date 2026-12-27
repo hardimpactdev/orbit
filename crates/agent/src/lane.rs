@@ -460,6 +460,7 @@ mod tests {
                 hub_url: "http://127.0.0.1:1".into(),
                 node: "b".into(),
                 key: Arc::new(orbit_proto::node_key::NodeKey::generate().unwrap()),
+                hub_key: HubKey::default(),
                 file: crate::bus::state_file(dir),
                 fleet_root: None,
             })

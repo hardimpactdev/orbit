@@ -1211,7 +1211,7 @@ mod tests {
             "DROP TABLE hub_rename".to_owned(),
             "DROP TABLE hub_rename_history".to_owned(),
             "DROP TABLE hub_signing_key".to_owned(),
-            "DROP TABLE node_certificates".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN bus_certified_at".to_owned(),
             "DROP INDEX node_roles_single_bus".to_owned(),
             "ALTER TABLE nodes RENAME COLUMN node_key TO nats_key".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),

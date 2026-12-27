@@ -497,6 +497,7 @@ async fn clone(
             input["worker_node"] = json!(worker);
         }
         let op = operations::record(&i.node, ops::CLONE, input).await?;
+        orbit_hub_core::egress::ensure_fits().await?;
         Ok((i, op))
     })
     .await?;

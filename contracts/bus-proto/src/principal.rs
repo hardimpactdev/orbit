@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::directory::Generation;
+
 /// The domain of every name that proves a principal. `.invalid` never resolves (RFC 2606).
 const DOMAIN: &str = "bus.orbit.invalid";
 /// The longest id of a node, bus or user. Its hexadecimal still fits a DNS name.
@@ -18,6 +20,23 @@ pub enum Principal {
     Bus(String),
     /// A person's app, by the user's id. It proves itself with a ticket the Hub signed.
     ConnUser(String),
+}
+
+/// The DNS name that carries `generation` in a certificate, next to its principal's.
+#[must_use]
+pub fn generation_name(generation: &Generation) -> String {
+    format!(
+        "{:032x}.generation.{DOMAIN}",
+        u128::from_be_bytes(*generation)
+    )
+}
+
+/// The generation the DNS name `name` carries.
+#[must_use]
+pub fn generation_of_name(name: &str) -> Option<Generation> {
+    let digits = name.strip_suffix(DOMAIN)?.strip_suffix(".generation.")?;
+    let generation = u128::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    (generation_name(&generation) == name).then_some(generation)
 }
 
 impl std::fmt::Display for Principal {
@@ -112,6 +131,10 @@ mod tests {
         ] {
             assert_eq!(unnamed.certificate_name(), None);
         }
+        let name = generation_name(&[0xab; 16]);
+        assert_eq!(generation_of_name(&name), Some([0xab; 16]));
+        assert_eq!(Principal::from_certificate_name(&name), None);
+        assert_eq!(generation_of_name(&name.to_uppercase()), None);
         for name in [
             "hub.bulk.orbit.invalid",
             "6D.node.bus.orbit.invalid",

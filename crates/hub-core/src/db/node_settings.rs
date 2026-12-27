@@ -134,9 +134,8 @@ const HISTORY: [&str; 2] = ["operations", "upcloud_changes"];
 
 /// Every column outside `nodes` that names a node, as `(table, column)`: each one whose foreign key leads to
 /// `nodes.name`, also through another table's key, and each one called `node` or `*_node`, because placements such as
-/// the metrics stack's declare no key. `private_dns_records.requester` is the node an imported answer is for. The activity log is history and keeps the names it recorded. A
-/// certificate for the message bus stays with the name in it, so that it never counts for another node that gets the name
-/// (`node_certificates`). The columns come from the schema, so a table added later follows without a change here.
+/// the metrics stack's declare no key. `private_dns_records.requester` is the node an imported answer is for. The activity log is history and keeps the names it recorded.
+/// The columns come from the schema, so a table added later follows without a change here.
 async fn naming_columns() -> Result<Vec<(String, String)>> {
     sql("WITH RECURSIVE
            keys (tbl, col, parent, target) AS (
@@ -149,7 +148,7 @@ async fn naming_columns() -> Result<Vec<(String, String)>> {
          SELECT tbl, col FROM named WHERE tbl <> 'nodes'
          UNION
          SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
-         WHERE m.type = 'table' AND m.name NOT IN ('activities', 'node_certificates') AND (c.name = 'node' OR c.name LIKE '%\\_node' ESCAPE '\\'
+         WHERE m.type = 'table' AND m.name <> 'activities' AND (c.name = 'node' OR c.name LIKE '%\\_node' ESCAPE '\\'
                 OR (m.name = 'private_dns_records' AND c.name = 'requester'))
          ORDER BY 1, 2")?
     .select()

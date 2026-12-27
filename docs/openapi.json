@@ -1651,7 +1651,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal, or `node.has_cluster` for Cluster membership or a Router assignment), has the `hub` or `vpn` role (`node.hub_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
+            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal, or `node.has_cluster` for Cluster membership or a Router assignment), runs the message bus (`node.bus_removal_forbidden`), has the `hub` or `vpn` role (`node.hub_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1818,7 +1818,7 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish. Or the node could not resolve private names at its new `lan_ip` resolver, which was undone (`node.dns_server_override_unreachable`). Or the active Cluster Router could not reach the member's private Routes at its candidate `lan_ip`, so the old `lan_ip` stays (`route.probe_failed`). Or the `lan_ip` or `wireguard_ip` is saved but its Cluster did not converge on it (`cluster.member_refresh_failed`), for example because the VPN hub did not accept the new WireGuard address; sending the same request again retries the refresh without revoking the node's identity again.",
+            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish. Or the node could not resolve private names at its new `lan_ip` resolver, which was undone (`node.dns_server_override_unreachable`). Or the active Cluster Router could not reach the member's private Routes at its candidate `lan_ip`, so the old `lan_ip` stays (`route.probe_failed`). Or the `lan_ip` or `wireguard_ip` is saved but its Cluster did not converge on it (`cluster.member_refresh_failed`), for example because the VPN hub did not accept the new WireGuard address; sending the same request again retries the refresh without revoking the node's identity again. Or a changed `name`, `wireguard_public_key` or `wireguard_ip` is saved, and the message bus did not confirm that it cut off the former identity (`node_access.revoke_failed`); the Hub goes on telling it, and the same request again waits for it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2294,6 +2294,16 @@
                 }
               }
             }
+          },
+          "502": {
+            "description": "The message bus did not confirm that it cut off the node's former key (`node_access.revoke_failed`). The answer holds no seed. The Hub goes on telling the bus. Repeat the request for a new key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2697,6 +2707,16 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "The grant is recorded, and the message bus did not confirm it (`bus.unavailable`). The Hub goes on telling the bus. Repeat the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -28361,6 +28381,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The message bus did not confirm that it cut off the node's former key (`node_access.revoke_failed`). The answer holds no seed. The Hub goes on telling the bus. Repeat the request for a new key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -28432,7 +28462,9 @@
                       "required": [
                         "certificate",
                         "root",
-                        "endpoints"
+                        "endpoints",
+                        "expires_at",
+                        "signature"
                       ],
                       "properties": {
                         "certificate": {
@@ -28449,6 +28481,14 @@
                             "type": "string"
                           },
                           "description": "Where the message bus is, such as `quic://10.6.0.1:4470`."
+                        },
+                        "expires_at": {
+                          "type": "integer",
+                          "description": "When the certificate ends, in Unix seconds."
+                        },
+                        "signature": {
+                          "type": "string",
+                          "description": "The Hub key's Ed25519 signature over the other fields and over the node and public key of the request, hexadecimal. The agent checks it with the Hub key it pinned at enrollment before it uses anything of the answer."
                         }
                       }
                     }

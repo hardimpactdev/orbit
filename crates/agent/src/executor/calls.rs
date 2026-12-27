@@ -97,6 +97,10 @@ impl Handler for Calls {
         self.1.outcome(&call.id, wait).await
     }
 
+    fn confirm_removal(&self, call: orbit_proto::rpc::ConfirmRemoval) -> Result<(), String> {
+        self.1.confirm_removal(&call.order)
+    }
+
     fn running_orders(&self, _: RunningOrders) -> Result<usize, String> {
         Ok(self.1.count())
     }

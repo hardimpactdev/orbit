@@ -10,7 +10,8 @@ use orbit_bus::{Bus, Config, Limits, Quota};
 use orbit_bus_client::client::{Connected, Synced};
 use orbit_bus_client::link::Tuning;
 use orbit_bus_client::{Client, Credentials, Error};
-use orbit_bus_proto::directory::{Acl, Directory, Update};
+use orbit_bus_proto::directory::{Acl, Directory, Generation, Update};
+use orbit_bus_proto::principal::generation_name;
 use orbit_bus_proto::ticket::Claims;
 use orbit_bus_proto::{Endpoint, Id, Principal};
 use rcgen::{
@@ -89,10 +90,14 @@ impl Fleet {
     }
 
     pub fn leaf(&self, principal: &Principal) -> Leaf {
+        self.leaf_of(principal, &Generation::default())
+    }
+
+    pub fn leaf_of(&self, principal: &Principal, generation: &Generation) -> Leaf {
         let key = KeyPair::generate().unwrap();
-        let certificate = params(names(principal))
-            .signed_by(&key, &self.issuer)
-            .unwrap();
+        let mut names = names(principal);
+        names.push(generation_name(generation));
+        let certificate = params(names).signed_by(&key, &self.issuer).unwrap();
         Leaf {
             certificate: certificate.pem(),
             key: key.serialize_pem(),
@@ -129,6 +134,7 @@ impl Fleet {
         let all = Acl {
             publish: vec![">".into()],
             subscribe: vec![">".into()],
+            ..Acl::default()
         };
         Directory {
             version,
@@ -136,7 +142,6 @@ impl Fleet {
                 .iter()
                 .map(|principal| (principal.clone(), all.clone()))
                 .collect::<BTreeMap<_, _>>(),
-            revoked_certificates: BTreeSet::new(),
             hub_keys: BTreeSet::from([self.hub_key.verifying_key().to_bytes()]),
         }
     }
@@ -197,6 +202,7 @@ pub fn ticket_by(key: &SigningKey, user: &str, seconds: i64) -> Vec<u8> {
     let claims = Claims {
         id: Id([1; 16]),
         user: user.into(),
+        generation: [0; 16],
         issued_at: now() - 30,
         expires_at: now() + seconds,
     };

@@ -386,6 +386,19 @@ async fn a_silent_node_is_offline_at_once(app: Application) {
         "{err}"
     );
     db::delete_role("lone", "vpn").await.unwrap();
+    // It got the bus after the request was admitted: every order goes over it, also the ones that would remove this node.
+    db::set_role("lone", "bus", "active", Utc::now())
+        .await
+        .unwrap();
+    let err = operations::node_remove(live.clone(), "lone".into(), true)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().starts_with("node.bus_removal_forbidden"),
+        "{err}"
+    );
+    assert!(!db::node_removal::claimed("lone").await.unwrap());
+    db::delete_role("lone", "bus").await.unwrap();
     let err = operations::node_remove(live.clone(), "lone".into(), false)
         .await
         .unwrap_err();
@@ -1328,13 +1341,48 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
                 ),
                 (
                     action::NODE_REMOVE,
-                    format!("{id}.node.remove.0").as_str(),
+                    format!("{id}.node.remove.agent").as_str(),
                     json!({}),
                 ),
             ],
             "expected all non-protected role removals in Orbit's order before node.remove: {runs:?}"
         );
     }));
+}
+
+/// The Hub stops before the agent's answer to its removal reaches it. The agent leaves only once the Hub confirmed that it
+/// recorded the answer, so it is still there when the removal is asked for again.
+#[test]
+fn a_removal_whose_answer_was_lost_can_be_repeated() {
+    interrupted_during(
+        async |agent| {
+            seed_online_node_with_roles(agent, &[]).await;
+            let force = Some(json!({"force": true}));
+            (Method::DELETE, "/api/v1/nodes/n".into(), force)
+        },
+        async |done, _| {
+            assert_eq!(done["error_code"], "operation.interrupted", "{done}");
+            let state = laravel::resolve::<crate::AppState>().await.unwrap();
+            let job = |state| operations::node_remove(state, "n".into(), false);
+            let input = json!({"offline": false, "force": true});
+            let again = operations::start(&state, "n", "node.remove", input, job)
+                .await
+                .unwrap();
+            let ended = async {
+                loop {
+                    let op = db::get_operation(again.id).await.unwrap().unwrap();
+                    if op.finished_at.is_some() {
+                        return op;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(10);
+            let op = tokio::time::timeout(limit, ended).await.unwrap();
+            assert_eq!(op.result.unwrap()["agent"]["leaves"], true);
+            assert!(db::get_node("n").await.unwrap().is_none());
+        },
+    );
 }
 
 /// When a role removal refuses (for example `instance.host_busy` from an Incus container still on
@@ -1987,7 +2035,7 @@ fn online_node_remove_removes_all_failed_roles_after_partial_node_add() {
             [
                 format!("{id}.role.remove.app-dev"),
                 format!("{id}.role.remove.websocket"),
-                format!("{id}.node.remove.0"),
+                format!("{id}.node.remove.agent"),
             ]
         );
     }));

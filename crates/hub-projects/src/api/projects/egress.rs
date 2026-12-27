@@ -18,6 +18,7 @@ pub(super) async fn update(body: Result<Json<StrictValue>, JsonRejection>) -> Ap
     let domains = rules::egress_allow_domains(value)?;
     crate::api::transaction(async move || {
         db::egress::replace(db::egress::Scope::Hub, &domains).await?;
+        orbit_hub_core::egress::ensure_fits().await?;
         Ok(data(json!({"egress_allow_domains": domains})))
     })
     .await

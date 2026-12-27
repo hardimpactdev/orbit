@@ -404,7 +404,7 @@ fn status_json(state: &IpcState) -> Value {
         .and_then(|n| n.ip.clone());
     let activity = state.activity.lock().map(|g| g.clone()).unwrap_or_default();
     json!({
-        "enrolled": saved.node.is_some() && config::node_key_path(&state.state_dir).exists(),
+        "enrolled": saved.is_enrolled() && config::node_key_path(&state.state_dir).exists(),
         "online": state.online(),
         "node": saved.node.unwrap_or_else(host::local_hostname),
         "ip": ip,
@@ -685,17 +685,15 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let user = req.params["primary_user"]
                 .as_str()
                 .ok_or("params.primary_user is required")?;
-            let hub_public_key = req.params["hub_public_key"].as_str().map(str::to_owned);
-            if hub_public_key
-                .as_deref()
-                .is_some_and(|key| orbit_proto::bulk::parse_hub_key(key).is_none())
-            {
-                return Err("params.hub_public_key is malformed".into());
-            }
+            let hub_public_key = req.params["hub_public_key"]
+                .as_str()
+                .filter(|key| orbit_proto::bulk::parse_hub_key(key).is_some())
+                .ok_or("params.hub_public_key must be the Hub's public key")?
+                .to_owned();
             let account = host::resolve_unprivileged_user(user)?;
             let updated = {
                 let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
-                if saved.node.is_some() {
+                if saved.is_enrolled() {
                     return Err("daemon is already enrolled".into());
                 }
                 let updated = SavedConfig {
@@ -703,7 +701,8 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                     hub_url: Some(hub_url),
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
-                    hub_public_key,
+                    nats_url: None,
+                    hub_public_key: Some(hub_public_key),
                     auto_maintain: saved.auto_maintain,
                     ci_scaleset: saved.ci_scaleset.clone(),
                 };
@@ -953,7 +952,8 @@ mod tests {
         let seed = new_seed();
         let mut req = IpcRequest {
             method: "enroll".into(),
-            params: json!({"node": "mac", "hub_url": "http://10.6.0.1:8080", "node_seed": seed}),
+            params: json!({"node": "mac", "hub_url": "http://10.6.0.1:8080", "node_seed": seed,
+                "hub_public_key": "A".repeat(43)}),
         };
         let key = config::node_key_path(&state.state_dir);
         for user in [

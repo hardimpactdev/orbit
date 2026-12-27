@@ -1,9 +1,9 @@
 //! What the Hub should know of each chat now ([`orbit_proto::conn::Chat`]), and telling it.
 //!
-//! A chat's newest report takes the place of the one before. All of them go again when the Hub comes back. A report the Hub
-//! refuses is told again a few times and then waits for the chat's next change.
+//! A report says all that is true of its chat now, so the newest takes the place of the one before: there is one per chat and
+//! no list of what happened. It is told until the Hub takes it, or a newer one is there. All go again when the Hub comes back.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -19,20 +19,17 @@ use crate::bus::Bus;
 
 /// How long the Hub may take for one report: its extensions act on it first.
 const ANSWER: Duration = Duration::from_secs(30);
-/// The first pause after a refused report. It doubles each time.
+/// The first and the longest pause after a refused report. It doubles each time.
 const RETRY: Duration = Duration::from_secs(1);
-/// How often a report is told before it waits for the chat's next change.
-const TRIES: u32 = 5;
+const RETRY_MAX: Duration = Duration::from_secs(60);
 /// The reports on their way at once.
 const SENDING: usize = 8;
-/// The ends the Hub has not taken yet that one chat keeps, at most.
-const ENDS: usize = 16;
 
 /// The Instance and the thread.
 type Key = (u64, String);
 
 struct Known {
-    /// How turns ended: the last end with what followed it, and the ends before it that the Hub has not taken yet.
+    /// How the last turn ended, and then that the work after it settled or why nobody can tell.
     ended: Vec<Observation>,
     open: Vec<Observation>,
     /// Any event of the chat: it says which chat this is.
@@ -43,7 +40,7 @@ struct Known {
     /// The report is still to be told.
     due: bool,
     sending: bool,
-    tries: u32,
+    pause: Duration,
     at: Instant,
 }
 
@@ -52,14 +49,12 @@ impl Known {
         self.any = observation.clone();
         self.changed = true;
         match &observation.event {
-            Event::TurnFinished { .. }
-            | Event::TurnFailed { .. }
-            | Event::WorkSettled { .. }
-            | Event::WaitRefused { .. } => {
+            Event::TurnFinished { .. } | Event::TurnFailed { .. } => {
+                self.ended = vec![observation.clone()];
+            }
+            Event::WorkSettled { .. } | Event::WaitRefused { .. } => {
+                self.ended.truncate(1);
                 self.ended.push(observation.clone());
-                if self.ended.len() > ENDS {
-                    self.ended.remove(0);
-                }
             }
             Event::Input { .. } | Event::Approval { .. } => {
                 let id = pending(&observation.event);
@@ -100,25 +95,8 @@ impl Known {
 
     fn renew(&mut self) {
         self.due = self.report.is_some();
-        self.tries = 0;
+        self.pause = RETRY;
         self.at = Instant::now();
-    }
-
-    /// The Hub took `told`: only the last end, with what followed it, is needed from it.
-    fn taken(&mut self, told: &Chat) {
-        let taken: HashSet<_> = told.ended.iter().map(|end| &end.event_id).collect();
-        let ends = |end: &Observation| {
-            matches!(
-                end.event,
-                Event::TurnFinished { .. } | Event::TurnFailed { .. }
-            )
-        };
-        let last = self.ended.iter().rposition(ends).unwrap_or(0);
-        let mut index = 0;
-        self.ended.retain(|end| {
-            index += 1;
-            index > last || !taken.contains(&end.event_id)
-        });
     }
 }
 
@@ -148,7 +126,7 @@ impl Chats {
             report: None,
             due: false,
             sending: false,
-            tries: 0,
+            pause: RETRY,
             at: Instant::now(),
         }));
     }
@@ -180,6 +158,14 @@ impl Chats {
     }
 
     /// The node follows `instance` no more.
+    #[cfg(test)]
+    pub(super) fn newest(&self, instance: u64, thread: &str) -> Option<Arc<Chat>> {
+        self.known()
+            .get(&(instance, thread.to_owned()))?
+            .report
+            .clone()
+    }
+
     pub(super) fn forget(&self, instance: u64) {
         self.known().retain(|(id, _), _| *id != instance);
     }
@@ -250,9 +236,6 @@ impl Chats {
             return;
         };
         known.sending = false;
-        if taken {
-            known.taken(chat);
-        }
         // A newer report goes at once.
         let newest = known
             .report
@@ -261,17 +244,11 @@ impl Chats {
         if !newest {
             return;
         }
-        known.tries += 1;
-        if taken || known.tries >= TRIES {
+        if taken {
             known.due = false;
-            if !taken {
-                tracing::warn!(
-                    instance = key.0,
-                    "the Hub refused a chat's report; it waits for the chat's next change"
-                );
-            }
         } else {
-            known.at = Instant::now() + RETRY * 2u32.pow(known.tries - 1);
+            known.at = Instant::now() + known.pause;
+            known.pause = (known.pause * 2).min(RETRY_MAX);
         }
     }
 }
@@ -351,23 +328,41 @@ mod tests {
         assert!(chats.known().is_empty());
     }
 
-    /// Two turns can end before the Hub takes a report. It learns of both, and afterwards only of the last.
+    /// However many turns ended while the Hub refused, the report has the last one, and what is open now.
     #[test]
-    fn an_end_the_hub_has_not_taken_is_not_lost_to_the_next() {
+    fn a_report_has_only_the_last_end_and_what_followed_it() {
         let chats = Chats::default();
-        let settled = Event::WorkSettled {
-            run_id: "r2".into(),
-        };
-        for part in [end("r1"), end("r2"), part("s2", settled)] {
-            chats.observe(&part);
+        let settled = |run: &str| Event::WorkSettled { run_id: run.into() };
+        for n in 0..40 {
+            chats.observe(&end(&format!("r{n}")));
         }
-        chats.commit(7);
-        let told = report(&chats);
-        assert_eq!(ids(&told.ended), ["r1", "r2", "s2"]);
-        chats.told(&(7, "t".into()), &told, true);
+        chats.observe(&part("s39", settled("r39")));
+        chats.observe(&part("s39-again", settled("r39")));
         chats.observe(&question("a"));
         chats.commit(7);
-        assert_eq!(ids(&report(&chats).ended), ["r2", "s2"]);
+        let told = report(&chats);
+        assert_eq!(ids(&told.ended), ["r39", "s39-again"]);
+        assert_eq!(ids(&told.open), ["a"]);
+        chats.observe(&end("r40"));
+        chats.commit(7);
+        assert_eq!(ids(&report(&chats).ended), ["r40"]);
+    }
+
+    /// A question stays at the node until the Hub took it, however often that fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_report_stays_due_until_it_is_taken() {
+        let chats = Chats::default();
+        chats.observe(&question("a"));
+        chats.commit(7);
+        let (key, chat) = ((7, "t".to_owned()), report(&chats));
+        for _ in 0..50 {
+            chats.told(&key, &chat, false);
+            let known = chats.known();
+            let known = &known[&key];
+            assert!(known.due && known.at <= Instant::now() + RETRY_MAX);
+        }
+        chats.told(&key, &chat, true);
+        assert!(!chats.known()[&key].due);
     }
 
     /// A running chat without questions is told too: what the Hub took for open was answered while the agent was away.

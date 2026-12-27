@@ -1602,6 +1602,7 @@ async fn create_instance(
         }
         hold_seed(&mut input, default.as_ref());
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
+        orbit_hub_core::egress::ensure_fits().await?;
         Ok(CreateOutcome::Start(instance.id, op))
     }))
     .await?;

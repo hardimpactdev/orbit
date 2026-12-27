@@ -127,6 +127,9 @@ pub struct Identity {
     pub system: String,
     pub state_hub: String,
     pub state_bus: String,
+    /// The node that holds the `bus` role in the Hub's records. Its agent runs the bus there, and the Hub's guest none of
+    /// its own. Empty while the bus runs beside the Hub.
+    pub bus_holder: String,
     /// Two installations are ambiguous even when they have identical bytes.
     conflicting_hubs: bool,
 }
@@ -135,6 +138,13 @@ pub struct Identity {
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
+echo "bus_holder $(python3 - /var/lib/orbit/hub.db <<'PY' 2>/dev/null
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
+for row in db.execute("SELECT node FROM node_roles WHERE role = 'bus' AND status = 'active'"):
+    print(row[0])
+PY
+)"
 for u in orbit-gateway orbit-hub orbit-bus; do
   disk=$rt/bin/$u
   state=$(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)
@@ -201,6 +211,7 @@ impl Identity {
                 "running_orbit-bus" => id.running_bus = value,
                 "agent" => id.agent = value,
                 "system" => id.system = value,
+                "bus_holder" => id.bus_holder = value,
                 "state_orbit-bus" => id.state_bus = value,
                 _ => {}
             }
@@ -215,16 +226,17 @@ impl Identity {
     #[must_use]
     pub fn starting(&self) -> bool {
         // Units that run are judged as they are, however the rest of the guest's boot goes.
-        if self.conflicting_hubs || (!self.running_hub.is_empty() && !self.running_bus.is_empty()) {
+        let bus = !self.bus_holder.is_empty() || !self.running_bus.is_empty();
+        if self.conflicting_hubs || (!self.running_hub.is_empty() && bus) {
             return false;
         }
         let unit = |state: &str| matches!(state, "activating" | "reloading" | "active");
         matches!(self.system.as_str(), "" | "initializing" | "starting")
             || unit(&self.state_hub)
-            || unit(&self.state_bus)
+            || (self.bus_holder.is_empty() && unit(&self.state_bus))
     }
 
-    /// Both units run `current`'s binaries, and the Hub has an agent.
+    /// The Hub runs `current`'s binary, and so does the bus where it runs beside the Hub, and the Hub has an agent.
     #[must_use]
     pub fn consistent(&self) -> bool {
         let hex = |d: &str| published::is_hex(d, 64);
@@ -234,7 +246,7 @@ impl Identity {
             && hex(&self.bus)
             && hex(&self.agent)
             && self.running_hub == self.hub
-            && self.running_bus == self.bus
+            && (!self.bus_holder.is_empty() || self.running_bus == self.bus)
     }
 }
 

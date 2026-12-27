@@ -31,7 +31,6 @@ use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
 use crate::credentials;
 use crate::journal::Journal;
-use crate::orders::should_stop_self;
 use orbit_agent::bus::Bus;
 use orbit_agent::bus_orders::{BusOrders, ClaimBusy, Handler, Job};
 use orbit_agent::conn_guest::host::{ConnServerCli, HostSystem, LiveHost};
@@ -591,6 +590,10 @@ impl rpc::Handler for MacRpcHandler {
     ) -> Result<rpc::OrderOutcomeReply, String> {
         let wait = Duration::from_secs(call.wait_seconds);
         self.orders.outcome(&call.id, wait).await
+    }
+
+    fn confirm_removal(&self, call: rpc::ConfirmRemoval) -> Result<(), String> {
+        self.orders.confirm_removal(&call.order)
     }
 
     fn running_orders(&self, _: rpc::RunningOrders) -> Result<usize, String> {
@@ -2189,10 +2192,8 @@ impl Handler for MacOrderHandler {
         self.changed.notify_one();
     }
 
-    /// Also for an answer from the journal: the call that ran `node.remove` may have been lost, and the agent stays until
-    /// the Hub has the answer.
-    async fn answered(&self, kind: &str, result: &ActionResult) {
-        if should_stop_self(kind, result) && !self.stopping.swap(true, Ordering::SeqCst) {
+    async fn leave(&self, _: &ActionResult) {
+        if !self.stopping.swap(true, Ordering::SeqCst) {
             self.bus.close().await;
             cleanup_and_stop(&self.ctx.state_dir);
             self.shutdown.notify_one();

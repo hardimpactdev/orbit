@@ -1018,10 +1018,15 @@ pub async fn revoke_identity(
         return Ok(());
     }
     tracing::warn!(%node, ?change, ?failures, "node identity revocation failed");
-    Err(crate::api::ApiError::new(
+    Err(revoke_failed(&failures))
+}
+
+/// The answer to a request whose revocation is not finished at the targets in `failures`.
+pub fn revoke_failed(failures: &[RevokeFailure]) -> crate::api::ApiError {
+    crate::api::ApiError::new(
         axum::http::StatusCode::BAD_GATEWAY,
         "node_access.revoke_failed",
         "Revoking the node's credentials failed. Repeat the request to finish revocation.",
     )
-    .with_details(serde_json::json!({ "failures": failures })))
+    .with_details(serde_json::json!({ "failures": failures }))
 }

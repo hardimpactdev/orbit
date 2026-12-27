@@ -78,6 +78,14 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "The vpn Node cannot be removed.",
         )));
     }
+    // Every node gets its orders over the bus, the ones that would remove this node too.
+    if owns("SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role = 'bus' AND status = 'active')").await?
+    {
+        return Ok(Some(refusal(
+            "node.bus_removal_forbidden",
+            "The Node runs the message bus. Move the bus role to another Node first.",
+        )));
+    }
     if owns("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)").await? {
         return Ok(Some(refusal(
             "node.has_routes",
@@ -268,6 +276,15 @@ pub async fn claimed(node: &str) -> Result<bool> {
             .unwrap_or(0)
             > 0,
     )
+}
+
+/// Takes the key of a node claimed by a removal away, so the message bus lets it in no more.
+pub async fn end_identity(node: &str) -> Result<()> {
+    sql("UPDATE nodes SET node_key = NULL WHERE name = ?1")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// Deletes `node` with its own configuration (including its Mailpit Route), and for an

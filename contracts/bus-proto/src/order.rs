@@ -165,6 +165,7 @@ mod tests {
         let ticket = ticket::Claims {
             id: crate::Id([1; 16]),
             user: "42".into(),
+            generation: [0; 16],
             issued_at: 1000,
             expires_at: 1600,
         }

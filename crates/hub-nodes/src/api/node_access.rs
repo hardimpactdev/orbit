@@ -2,13 +2,13 @@
 //! (`DELETE` on the same path). A grant lets the consumer act on the serving node through the Hub; it changes no
 //! network reachability. Both record only and contact no node, except what a removal hook revokes after the commit.
 
-use axum::{Extension, extract::Path};
+use axum::{Extension, extract::Path, http::StatusCode};
 use chrono::Utc;
 use laravel::{container::Inject, http::middleware::Timeout};
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data, nodes::find_node};
-use crate::{AppState, access, db::access as adb};
+use crate::{AppState, access, bus_link, db::access as adb};
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.put("node:access:add", "/nodes/{node}/access/{consumer}", add);
@@ -41,6 +41,15 @@ async fn add(
         Ok(adb::add_grant(&consumer, &serving, Utc::now()).await?)
     })
     .await?;
+    // The consumer's person hears the Hub over the bus from now on. Also for a grant that exists: an earlier request may
+    // have failed here.
+    if state.is_serving_node(&serving) && bus_link::sync(&state).await.is_err() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "bus.unavailable",
+            "The grant is recorded, and the message bus did not confirm it. Repeat the request.",
+        ));
+    }
     Ok(data(json!({
         "consumer_node": {"name": consumer},
         "serving_node": {"name": serving},

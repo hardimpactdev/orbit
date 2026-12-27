@@ -111,6 +111,7 @@ struct State {
     router: Option<Router>,
     credentials: BTreeMap<i64, String>,
     unissued: BTreeSet<i64>,
+    instances: BTreeSet<i64>,
     /// Instances whose destroy started on this node, until the Hub confirms that they are gone. Nothing else the Hub
     /// sends admits one again: a destroy that fails leaves a container the Hub still knows.
     evicted: BTreeSet<i64>,
@@ -146,13 +147,22 @@ impl Access {
     /// Answers whether the node now has everything it should: a router key can still be on its way.
     pub fn replace(&self, snapshot: Snapshot) -> bool {
         let complete = !snapshot.router_pending;
-        {
+        let news = {
             let mut state = self.state();
             if state.version.is_some_and(|held| {
                 held.hub == snapshot.version.hub && snapshot.version.revision < held.revision
             }) {
                 return true;
             }
+            // The number of an answer is no news. Only another Hub process may not know what this node did for the last one.
+            let news = state
+                .version
+                .is_none_or(|held| held.hub != snapshot.version.hub)
+                || state.origin != snapshot.origin
+                || state.router != snapshot.router
+                || state.credentials != snapshot.credentials
+                || state.unissued != snapshot.unissued
+                || state.instances != snapshot.instances;
             state.version = Some(snapshot.version);
             state.origin = snapshot.origin;
             state.router = snapshot.router;
@@ -160,8 +170,13 @@ impl Access {
             state.unissued = snapshot.unissued;
             // The Hub no longer records these here, so nothing it sends can admit them again.
             state.evicted.retain(|id| snapshot.instances.contains(id));
-        }
-        self.models.send_replace(Some(snapshot.models));
+            state.instances = snapshot.instances;
+            news
+        };
+        self.models.send_if_modified(|models| {
+            let switched = models.replace(snapshot.models) != Some(snapshot.models);
+            news || switched
+        });
         complete
     }
 
@@ -202,7 +217,8 @@ impl Access {
         (state.origin, state.router.clone())
     }
 
-    /// Whether the fleet serves models: None until the first snapshot. Every snapshot notifies, also an equal one.
+    /// Whether the fleet serves models: None until the first snapshot. Every snapshot that says something else than the one
+    /// before notifies, and the first one of each Hub process.
     pub fn models(&self) -> watch::Receiver<Option<bool>> {
         self.models.subscribe()
     }
@@ -310,6 +326,33 @@ pub(crate) mod tests {
         access.replace(snapshot(4, &[]));
         assert!(access.state().evicted.is_empty());
         assert_eq!(access.admit(&failed), Admission::Refused);
+    }
+
+    /// What the node does after a change asks the Hub again. An answer that says the same must not start it anew.
+    #[test]
+    fn only_a_snapshot_that_says_something_new_notifies() {
+        let access = Access::default();
+        let mut models = access.models();
+        let mut notified = |snapshot: Snapshot| {
+            access.replace(snapshot);
+            let notified = models.has_changed().unwrap();
+            models.mark_unchanged();
+            notified
+        };
+        let first = key(7, 'A');
+        assert!(notified(snapshot(1, &[&first])));
+        assert!(!notified(snapshot(2, &[&first])));
+        assert!(notified(snapshot(3, &[&key(7, 'B')])), "a rotation");
+        let mut clone = snapshot(4, &[&key(7, 'B')]);
+        clone.instances.insert(8);
+        assert!(notified(clone.clone()), "the first sight of a clone");
+        clone.version.revision = 5;
+        clone.models = false;
+        assert!(notified(clone.clone()));
+        clone.version.revision = 6;
+        assert!(!notified(clone.clone()));
+        clone.version.hub = Uuid::from_u128(2);
+        assert!(notified(clone), "another Hub process");
     }
 
     #[test]

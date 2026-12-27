@@ -1025,9 +1025,14 @@ async fn update_node(
     {
         reconcile(state.clone(), renamed.clone());
     }
-    if name.is_some() {
-        crate::bus_link::changed(state, "a renamed node").await;
-    }
+    // Each of them is part of who the node and its person's app are on the bus. A repeated request finishes what an earlier
+    // one could not confirm.
+    let identity = ["name", "wireguard_public_key", "wireguard_ip"];
+    let revoked = if identity.iter().any(|field| body.contains_key(*field)) {
+        crate::bus_link::revoked(state, &renamed).await
+    } else {
+        Ok(())
+    };
     // The `dns` holder's `lan_ip` is a listen address of the private DNS: a change or a clear republishes it.
     let dns_lan_changed = lan_ip.is_some()
         && current
@@ -1086,6 +1091,7 @@ async fn update_node(
         ),
         _ => None,
     };
+    revoked?;
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let runtimes = orbit_hub_core::converge::runtimes_digest(&n).await?;

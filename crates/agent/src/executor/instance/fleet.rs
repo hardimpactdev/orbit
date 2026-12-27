@@ -3169,6 +3169,24 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
     }
 
+    /// The bus of the inner fleet moved to a node, and the one beside the Hub is gone. The Hub's guest is judged without it.
+    #[test]
+    fn a_bus_that_moved_to_a_node_is_not_looked_for_beside_the_hub() {
+        let hub = format!(
+            "system running\nruntime_id {LIVE}\ncurrent_orbit-hub {G0}\nstate_orbit-hub active\nrunning_orbit-hub {G0}\ncurrent_orbit-bus {BUS}\nagent {NEW}\n"
+        );
+        for (holder, state, consistent) in [
+            ("", "inactive", false),
+            ("app-dev", "inactive", true),
+            ("app-dev", "failed", true),
+        ] {
+            let text = format!("bus_holder {holder}\n{hub}state_orbit-bus {state}\n");
+            let id = runtime::Identity::parse(&text);
+            assert_eq!(id.consistent(), consistent, "{holder} {state}");
+            assert_eq!(id.starting(), !consistent, "{holder} {state}");
+        }
+    }
+
     /// A destroy of a partly provisioned Instance: a guest the inner Incus does not hold and a stopped one are skipped,
     /// the running ones stop, nodes before the Hub. The strict paths still refuse the missing guest.
     #[test]

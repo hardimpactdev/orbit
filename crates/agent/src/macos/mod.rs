@@ -493,7 +493,7 @@ async fn serve(
     // Wait for enrollment over local IPC (or immediate if already enrolled on disk).
     let enrolled = loop {
         if let Some(cfg) = enroll_rx.borrow().clone()
-            && cfg.node.is_some()
+            && cfg.is_enrolled()
             && config::node_key_path(&state_dir).exists()
         {
             break cfg;
@@ -522,10 +522,9 @@ async fn serve(
     let primary_user = enrolled.primary_user;
     let hub_key = enrolled
         .hub_public_key
-        .map(|key| {
-            orbit_proto::bulk::parse_hub_key(&key).context("the pinned Hub public key is malformed")
-        })
-        .transpose()?;
+        .and_then(|key| orbit_proto::bulk::parse_hub_key(&key))
+        .context("the pinned Hub public key is malformed")?;
+    let hub_key = orbit_agent::lane::HubKey::new(Some(hub_key));
     let remote_control = ipc_state
         .remote_control
         .get_or_init(|| {
@@ -569,12 +568,22 @@ async fn serve(
         hub_url: hub_url.clone(),
         node: node.clone(),
         key: Arc::clone(&node_key),
+        hub_key: hub_key.clone(),
         file: orbit_agent::bus::state_file(Path::new(&state_dir)),
         // The Fleet Root CA is in the system trust store.
         fleet_root: None,
     })
     .map_err(anyhow::Error::msg)?;
     let _ = bus_slot.set(bus.clone());
+    let _keep_hub_url = AbortOnDrop(tokio::spawn({
+        let (bus, dir, url) = (bus.clone(), state_dir.clone(), hub_url.clone());
+        async move {
+            let _ = bus.connected().wait_for(|connected| *connected).await;
+            if let Err(err) = config::keep_hub_url(&dir, &url) {
+                tracing::warn!(%err, "could not store the Hub's address");
+            }
+        }
+    }));
     // Where the tunnel must lead: the message bus, and the Hub until it said where that is.
     let control_url = {
         let bus = bus.clone();
@@ -706,11 +715,7 @@ async fn serve(
     .with_udp(Arc::clone(&links), move |id| {
         bus::clone_ownership(user.as_deref(), id)
     });
-    let lane = orbit_agent::lane::Lane::new(
-        bus.clone(),
-        orbit_agent::lane::HubKey::new(hub_key),
-        Path::new(&state_dir),
-    );
+    let lane = orbit_agent::lane::Lane::new(bus.clone(), hub_key, Path::new(&state_dir));
     lane.keep_swept();
     let ctx = Arc::new(bus::MacContext {
         hub_key: lane.hub_key().clone(),
@@ -1185,6 +1190,7 @@ mod tests {
         let cfg = config::SavedConfig {
             node: Some("nick".into()),
             hub_url: Some("http://10.44.0.2:8080".into()),
+            nats_url: None,
             subject_prefix: Some("orbit".into()),
             hub_public_key: None,
             primary_user: Some("nckrtl".into()),
@@ -1574,8 +1580,9 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         let saved = config::SavedConfig {
             node: Some("mac-test".into()),
             hub_url: Some(format!("http://127.0.0.1:{port}")),
+            nats_url: None,
             subject_prefix: Some("orbit".into()),
-            hub_public_key: None,
+            hub_public_key: Some("A".repeat(43)),
             primary_user: Some("daemon".into()),
             auto_maintain: false,
             ci_scaleset: None,

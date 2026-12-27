@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::directory::Generation;
+
 /// What the signature covers before the claims.
 pub const CONTEXT: &[u8] = b"orbit-bus-conn-ticket:v1\0";
 /// The longest ticket.
@@ -20,6 +22,8 @@ pub struct Claims {
     pub id: crate::Id,
     /// The user it is for ([`Principal::ConnUser`](crate::Principal::ConnUser)).
     pub user: String,
+    /// Which identity of the user it is for ([`Acl::generation`](crate::directory::Acl::generation)).
+    pub generation: Generation,
     /// When the Hub signed it.
     pub issued_at: i64,
     /// When it stops counting. A connection ends then, unless a newer ticket came.
@@ -96,6 +100,7 @@ mod tests {
         let claims = Claims {
             id: crate::Id([1; 16]),
             user: "42".into(),
+            generation: [2; 16],
             issued_at: 1000,
             expires_at: 1060,
         };

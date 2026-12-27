@@ -31,7 +31,6 @@ use uuid::Uuid;
 use super::{
     Context, cancellation, dispatch, dispatch_owned, journal::Journal, node_remove, progress,
 };
-use crate::orders::should_stop_self;
 
 /// How long a started swap may take to restart this agent. Must be at least as long as the swap's
 /// `systemctl` [`agent_install::swap::COMMAND_LIMIT`] so a slow restart never causes the old agent
@@ -428,13 +427,10 @@ impl Handler for LinuxOrders {
         self.changed.notify_one();
     }
 
-    /// Also for an answer from the journal: the call that ran `node.remove` may have been lost, and the agent stays until
-    /// the Hub has the answer.
-    async fn answered(&self, kind: &str, result: &ActionResult) {
-        if !should_stop_self(kind, result)
-            || self
-                .stopping
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
+    async fn leave(&self, result: &ActionResult) {
+        if self
+            .stopping
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             return;
         }
@@ -843,16 +839,6 @@ mod tests {
         std::fs::write(dir.path().join("op.corrupt.json"), b"{bad").unwrap();
         let err = running.cancel(&journal, cancel("op.corrupt")).unwrap_err();
         assert!(err.starts_with("operation.cancel_failed:"), "{err}");
-    }
-
-    #[test]
-    fn stop_self_runs_only_for_a_succeeded_node_remove() {
-        let ok = ActionResult::success(Uuid::nil(), serde_json::json!({"stopping": true}));
-        let failed = ActionResult::failure(Uuid::nil(), "node.busy");
-        assert!(should_stop_self(action::NODE_REMOVE, &ok));
-        assert!(!should_stop_self(action::NODE_REMOVE, &failed));
-        assert!(!should_stop_self(action::NODE_SETUP, &ok));
-        assert!(!should_stop_self(action::PING, &ok));
     }
 
     /// A loopback Incus socket that answers each migration websocket upgrade and hands the test

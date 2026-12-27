@@ -168,9 +168,9 @@ async fn follow(m: &Movement) -> Result<(), JobError> {
     let joined = async {
         loop {
             changes.borrow_and_update();
-            if nodes.iter().all(|node| m.state.presence.is_online(node))
-                && bus_link::is_current(&m.state).await
-            {
+            // The source may stop only once these nodes are on the target's bus. That they still count as online from
+            // the source's says nothing.
+            if bus_link::met(&m.state, &nodes).await {
                 return;
             }
             // A new connection need not change who is online.

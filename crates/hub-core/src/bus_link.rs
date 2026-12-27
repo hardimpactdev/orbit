@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_bus_client::{Client, Config, Credentials, Error, link::Tuning};
-use orbit_bus_proto::{Endpoint, PORT, Principal};
+use orbit_bus_proto::{Endpoint, PORT, Principal, principal::generation_name};
 use orbit_proto::node_key::{Certified, Certify};
 use tokio::sync::oneshot;
 
@@ -87,8 +87,8 @@ async fn run(state: &AppState, client: &Client, ready: oneshot::Sender<()>) -> a
                 .connected
                 .as_ref()
                 .map(|c| c.connection_id);
-            if connection.is_some() && connection != given {
-                match state.access.connected(client).await {
+            if let Some(new) = connection.filter(|_| connection != given) {
+                match state.access.connected(client, new).await {
                     Ok(()) => given = connection,
                     Err(error) => {
                         tracing::warn!(%error, "the bus did not take the list of who may connect");
@@ -97,8 +97,15 @@ async fn run(state: &AppState, client: &Client, ready: oneshot::Sender<()>) -> a
                     }
                 }
             }
-            if status.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = status.changed() => if changed.is_err() {
+                    return;
+                },
+                // A change that the bus did not confirm counts there only once it does.
+                () = state.access.retry() => {
+                    tokio::time::sleep(RETRY).await;
+                    changed(state, "a change it did not confirm").await;
+                }
             }
         }
     };
@@ -166,17 +173,30 @@ pub async fn test_connect(state: &AppState, endpoint: Endpoint) {
     online.await.expect("the test bus takes the Hub");
 }
 
-/// Whether the Hub is connected to the bus at the address the records name now.
-pub async fn is_current(state: &AppState) -> bool {
+/// Whether the Hub and each of `nodes` meet on the bus the records name now: it took the list of who may connect from this
+/// connection of the Hub, and has a live one of every node. What the Hub knew from another bus does not count.
+pub async fn met(state: &AppState, nodes: &[&str]) -> bool {
     #[cfg(any(test, feature = "test-fixtures"))]
     if state.bus.agent().is_some() {
-        return true;
+        return nodes.iter().all(|node| state.presence.is_online(node));
     }
     let Some((client, at)) = state.bus.connection() else {
         return false;
     };
-    let connected = client.status().borrow().connected.is_some();
-    connected && endpoint(state).await.is_ok_and(|now| now == Some(at))
+    let connected = client
+        .status()
+        .borrow()
+        .connected
+        .as_ref()
+        .map(|c| c.connection_id);
+    let Some(connection) = connected else {
+        return false;
+    };
+    endpoint(state).await.is_ok_and(|now| now == Some(at))
+        && state.access.holds(connection).await
+        && nodes
+            .iter()
+            .all(|node| state.presence.is_connected(node, connection))
 }
 
 /// Why a node got no certificate.
@@ -226,10 +246,11 @@ pub async fn certify(
     let failed = |error: &dyn std::fmt::Display| CertifyError::Failed(error.to_string());
     let root = pki::root().await.map_err(|error| failed(&error))?;
     let principal = Principal::Node(node.name.clone());
+    let generation = generation_name(&db::bus_access::node_generation(&node_key));
     let certificate = pki::issue_bus(
         &root,
         &principal,
-        &[],
+        &[&generation],
         &request.public_key,
         NODE_CERTIFICATE,
         now,
@@ -238,17 +259,24 @@ pub async fn certify(
         pki::Error::Key(why) => CertifyError::KeyInvalid(why),
         other => failed(&other),
     })?;
-    let digest = pki::certificate_digest(&certificate).map_err(|error| failed(&error))?;
-    // Recorded before it is handed out, so that one the node's next key ends is always known.
-    db::bus_access::issued(&digest, &node.name, &node_key, now + NODE_CERTIFICATE, now).await?;
     let endpoint = endpoint(state)
         .await?
         .ok_or_else(|| CertifyError::Failed("nobody runs the message bus".into()))?;
-    Ok(Certified {
+    let key = db::hub_key::signing_key().await?;
+    let certified = Certified {
         certificate,
         root: root.certificate,
         endpoints: vec![endpoint.to_string()],
-    })
+        expires_at: (now + NODE_CERTIFICATE).timestamp(),
+        signature: String::new(),
+    }
+    .sign(&key, request);
+    // Last, so that a node whose key or address changed meanwhile gets nothing.
+    let address = node.wireguard_ip.as_deref();
+    if !db::bus_access::certified(&node.name, &node_key, address, now).await? {
+        return Err(CertifyError::Refused);
+    }
+    Ok(certified)
 }
 
 /// How long the bus may take to cut off whoever a change of the records revokes.
@@ -258,32 +286,40 @@ const REVOKE: Duration = Duration::from_secs(60);
 /// its streams and calls.
 ///
 /// # Errors
-/// The bus did not confirm it. It still may let in whom the records revoked, until the Hub reaches it.
+/// The bus did not confirm it, and may still let in whom the records revoked. The Hub sends it again until the bus does.
 pub async fn sync(state: &AppState) -> Result<(), access::RevokeFailureCode> {
     #[cfg(any(test, feature = "test-fixtures"))]
-    if state.bus.agent().is_some() && state.bus.client().is_none() {
+    if state.bus.client().is_none() {
+        // A test without a bus: nobody is on one.
         return Ok(());
     }
-    let client = state
-        .bus
-        .client()
-        .ok_or(access::RevokeFailureCode::Unreachable)?;
-    match tokio::time::timeout(REVOKE, state.access.sync(&client)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "the bus did not take a change of who may connect");
-            Err(match error {
-                SyncError::Records(_) => access::RevokeFailureCode::Internal,
-                SyncError::Bus(Error::Refused(_)) => access::RevokeFailureCode::Rejected,
-                SyncError::Bus(_) => access::RevokeFailureCode::Unreachable,
-            })
+    let synced = async {
+        let client = state
+            .bus
+            .client()
+            .ok_or(access::RevokeFailureCode::Unreachable)?;
+        match tokio::time::timeout(REVOKE, state.access.sync(&client)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the bus did not take a change of who may connect");
+                Err(match error {
+                    SyncError::Records(_) => access::RevokeFailureCode::Internal,
+                    SyncError::Bus(Error::Refused(_)) => access::RevokeFailureCode::Rejected,
+                    SyncError::Bus(_) => access::RevokeFailureCode::Unreachable,
+                })
+            }
+            Err(_) => Err(access::RevokeFailureCode::Timeout),
         }
-        Err(_) => Err(access::RevokeFailureCode::Timeout),
     }
+    .await;
+    if synced.is_err() {
+        state.access.unconfirmed();
+    }
+    synced
 }
 
-/// [`sync`] after `what` was committed, for a change that stays as it is whether or not the bus heard of it. A bus it cannot
-/// reach gets the whole list when the Hub connects.
+/// [`sync`] after `what` was committed, for a change that adds access or ends what nobody uses. The Hub sends it again by
+/// itself when the bus does not confirm it.
 pub async fn changed(state: &AppState, what: &'static str) {
     if let Err(code) = sync(state).await {
         tracing::warn!(
@@ -292,6 +328,18 @@ pub async fn changed(state: &AppState, what: &'static str) {
             "the bus does not know a change of who may connect yet"
         );
     }
+}
+
+/// [`sync`] after the identity of `node` changed or ended. Its caller may not report success before the bus cut the former
+/// one off.
+///
+/// # Errors
+/// `502 node_access.revoke_failed`, as every revocation that is not finished.
+pub async fn revoked(state: &AppState, node: &str) -> Result<(), crate::api::ApiError> {
+    sync(state).await.map_err(|code| {
+        let kind = access::RevokeTargetKind::Bus;
+        access::revoke_failed(&[access::RevokeFailure::new(kind, node, None, code)])
+    })
 }
 
 /// Ends the bus connections a change of a node or a grant revokes.

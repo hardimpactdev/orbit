@@ -101,7 +101,7 @@ pub(crate) async fn start(
 /// Whether the database holds `table`.
 async fn has_table(table: &'static str) -> Result<bool> {
     let found = async {
-        db::sql("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)")?
+        db::sql("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)")?
             .bind(table)
             .scalar::<bool>()
             .await
@@ -340,9 +340,9 @@ async fn rehearse(database: &Path, serving: Option<&orbit_hub_core::Serving>) ->
     undo_upgrade(&copy, &upgraded.map_err(laravel_error)?)
 }
 
-/// The migrations after which an earlier Hub cannot use the database, newest first, each with a table it adds.
+/// The migrations after which an earlier Hub cannot use the database, newest first, each with a table or an index it adds.
 const ONE_WAY: [(&str, &str); 2] = [
-    (bus_access::MIGRATION, "node_certificates"),
+    (bus_access::MIGRATION, "node_roles_single_bus"),
     (hub_names::MIGRATION, "hub_releases"),
 ];
 
@@ -356,10 +356,10 @@ pub(super) fn reads_database(binary: &Path, restore_from: Option<&Path>) -> Resu
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         needed = None;
-        for (migration, table) in ONE_WAY {
+        for (migration, added) in ONE_WAY {
             if saved.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
-                [table],
+                [added],
                 |row| row.get(0),
             )? {
                 needed = Some(migration);
@@ -1023,7 +1023,7 @@ mod tests {
             source
         };
         let (former, renamed) = (backup("gateway_releases"), backup("hub_releases"));
-        let bus = backup("node_certificates");
+        let bus = backup("node_roles_single_bus");
         for (binary, restore_from, reads) in [
             (&earlier, None, false),
             (&earlier, Some(&renamed), false),

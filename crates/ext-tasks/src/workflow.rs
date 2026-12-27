@@ -15,7 +15,7 @@ use orbit_extension::{
 };
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::{
-    conn::{Event, LineDiff, Observation, ReceiptFile, ThreadActivity, Usage},
+    conn::{Event, LineDiff, Observation, ReceiptFile, ThreadActivity, Usage, is_later_run},
     instance_check::{Checked, Commit, MergeRound},
     rpc::{self, TaskReceipt},
 };
@@ -841,6 +841,15 @@ impl ActiveAgent {
                     return Transition::Ignore;
                 }
                 *ended = true;
+                Transition::Ended
+            }
+            // A report names only the last turn that ended. When that is a later one, the accepted run is over too.
+            Event::TurnFinished { run_id: observed }
+            | Event::TurnFailed {
+                run_id: observed, ..
+            } if !*ended && is_later_run(observed, run_id) => {
+                *ended = true;
+                remember(later, observed);
                 Transition::Ended
             }
             // A wake of the accepted run ended: a refused wait after it belongs to this turn.

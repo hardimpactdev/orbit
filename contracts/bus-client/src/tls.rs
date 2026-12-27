@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use orbit_bus_proto::directory::Generation;
+use orbit_bus_proto::principal::generation_of_name;
 use orbit_bus_proto::{ALPN, Principal};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -71,6 +73,15 @@ pub fn principal_of(certificate: &CertificateDer<'_>) -> Option<Principal> {
         .valid_dns_names()
         .filter_map(Principal::from_certificate_name);
     names.next().filter(|_| names.next().is_none())
+}
+
+/// Which of its principal's credentials `certificate` is; zeros when it does not say.
+#[must_use]
+pub fn generation_of(certificate: &CertificateDer<'_>) -> Generation {
+    webpki::EndEntityCert::try_from(certificate)
+        .ok()
+        .and_then(|certificate| certificate.valid_dns_names().find_map(generation_of_name))
+        .unwrap_or_default()
 }
 
 #[allow(
