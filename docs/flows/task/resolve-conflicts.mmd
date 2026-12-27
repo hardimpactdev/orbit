@@ -92,7 +92,10 @@ sequenceDiagram
       %%> What it does:
       %%> - Retry publication alone and keep the task instance. A published automated draft still needs its fresh reviewer and required CI.
       alt the branch already has the checked commit
-        G->>D: Record the publication<br/>no push · resume review gates · publish_failed cleared
+        G->>GH: Update the text of the same pull request<br/>tasks.pr_ready · no push
+        %%> - The push can land while the edit that follows it fails. The text names the checked commit and the assumptions of exactly its delivery, and drops those of the revision before. This changes only GitHub, so a sleeping task Instance need not wake for it.
+        %%> - A failed edit keeps `publish_failed` and records nothing. Call Resolve conflicts again.
+        G->>D: Record the publication<br/>resume review gates · publish_failed cleared
         G-->>C: 202 Accepted<br/>outcome already_published
       else the branch still has the round's pinned head
         G->>GH: Push the checked commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready

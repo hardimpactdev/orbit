@@ -30,19 +30,30 @@ struct Target {
     checkout: TaskCheckout,
 }
 
+fn unavailable() -> Refusal {
+    Refusal::conflict(
+        "tasks.instance_unavailable",
+        "Publication needs an active restricted Instance and its task branch.",
+    )
+}
+
+/// The publication target of an Instance the node can read now.
 async fn target(id: i64, commit: Commit) -> HostResult<Target> {
-    let unavailable = || {
-        Refusal::conflict(
-            "tasks.instance_unavailable",
-            "Publication needs an active restricted Instance and its task branch.",
-        )
-    };
+    let (awake, target) = located(id, commit).await?;
+    if awake {
+        Ok(target)
+    } else {
+        Err(unavailable())
+    }
+}
+
+/// The publication target, and whether its Instance is awake.
+async fn located(id: i64, commit: Commit) -> HostResult<(bool, Target)> {
     let (instance, project) = operations_instances::load(id)
         .await
         .map_err(|_| unavailable())?;
     if instance.is_production()
         || instance.status != instances::status::ACTIVE
-        || instance.power != instances::power::AWAKE
         || !instances::restricted_guest(id)
             .await
             .map_err(ApiError::from)?
@@ -75,7 +86,8 @@ async fn target(id: i64, commit: Commit) -> HostResult<Target> {
     if branch != instance.name || branch == base_branch {
         return Err(unavailable());
     }
-    Ok(Target {
+    let awake = instance.power == instances::power::AWAKE;
+    let target = Target {
         node: instance.node,
         base_commit: instance
             .starting_commit
@@ -89,7 +101,8 @@ async fn target(id: i64, commit: Commit) -> HostResult<Target> {
             branch,
             commit,
         },
-    })
+    };
+    Ok((awake, target))
 }
 
 fn node_failure(error: operations::JobError) -> Refusal {
@@ -283,7 +296,8 @@ pub(crate) async fn ready(
     id: i64,
     review: ReviewedPullRequest,
 ) -> HostResult<PublishedPullRequest> {
-    let target = target(id, review.commit.clone()).await?;
+    // Only GitHub changes: a parked Instance need not wake for its pull request's text.
+    let (_, target) = located(id, review.commit.clone()).await?;
     let app = gdb::app().await.map_err(ApiError::from)?.ok_or_else(|| {
         Refusal::conflict("tasks.github_app_required", "The Hub has no GitHub App.")
     })?;

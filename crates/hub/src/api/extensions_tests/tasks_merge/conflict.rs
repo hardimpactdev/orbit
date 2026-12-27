@@ -620,7 +620,8 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(sleeps(), 0);
         agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main"
+            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main",
+            "assumptions": ["Kept the order of main."]
         })).await;
         let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
@@ -672,14 +673,32 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["body"] = json!("Reversible assumptions of this delivery:\n\n    Sorted by name.");
+        github.lock().unwrap().text_fails = true;
         // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
         // nothing, so the next request is not refused `tasks.repair_held`.
         db::sql("UPDATE task_workflows SET state = json_set(state, '$.publish_operation', ?2) WHERE task_id = ?1")
             .unwrap().bind(task).bind(uuid::Uuid::now_v7().to_string()).statement().await.unwrap();
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        // The branch has the commit, but GitHub fails the edit of the text: the task stays flagged and unreviewed.
+        let failed = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(failed.status, db::Status::Failed);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"]["reason"], "publish_failed", "{shown}");
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
+        github.lock().unwrap().text_fails = false;
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
         assert_eq!(done.result.unwrap()["outcome"], "already_published");
+        {
+            let gh = github.lock().unwrap();
+            let text = gh.pulls[&61]["body"].as_str().unwrap();
+            assert!(text.contains(MOVED) && text.ends_with("\n    Kept the order of main."), "{text}");
+            assert!(!text.contains("Sorted by name."), "{text}");
+        }
+        assert_eq!((exports(), webhook::runs(&s, action::INSTANCE_CHECK).len()), (3, 1), "no push, no check");
         assert_eq!(webhook::runs(&s,rpc::kind::TASK_TURN).len(),turns+1);
         crate::extensions::settle_background().await;
         observe(&s, instance, "mcp:review:reviewer", json!({

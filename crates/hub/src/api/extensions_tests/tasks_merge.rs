@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, header::AUTHORIZATION},
     routing::{get, post},
 };
@@ -113,6 +113,8 @@ struct GitHub {
     revoked: Vec<&'static str>,
     /// GitHub answers each pull request read with `500` while set, as during an outage.
     pull_fails: bool,
+    /// GitHub fails each edit of a pull request's text while set.
+    text_fails: bool,
     /// Pull requests GitHub answers with `404`.
     gone: Vec<u64>,
     /// Every pull request GitHub closed, in order.
@@ -347,6 +349,7 @@ fn pull_json(number: u64, branch: &str) -> Value {
     let repo = json!({"id": 1, "full_name": "acme/probe-project"});
     json!({
         "number": number, "node_id": format!("PR_{number}"), "user": app_bot(),
+        "html_url": format!("https://github.com/acme/probe-project/pull/{number}"),
         "head": {"sha": HEAD, "ref": branch, "repo": repo},
         "base": {"sha": BASE, "ref": "main", "repo": repo},
         "state": "open", "draft": false, "merged": false, "mergeable": null
@@ -386,7 +389,7 @@ async fn pull(
 }
 
 /// Every open pull request the fixture serves from [`GitHub::pulls`].
-/// `PATCH /pulls/{number}` with `{"state": "closed"}`: closes an open pull request; one that merged is refused with
+/// `PATCH /pulls/{number}` with a `title` and `body` changes the text. With `{"state": "closed"}` it closes an open pull request; one that merged is refused with
 /// `422`, as GitHub refuses it.
 async fn close_pull(
     State(github): State<MockGitHub>,
@@ -398,8 +401,14 @@ async fn close_pull(
     use axum::response::IntoResponse as _;
     token_auth(&headers);
     if body.get("title").is_some() {
-        assert_eq!(body, json!({"title": "Ready", "body": "Reviewed"}));
-        return Json(github.lock().unwrap().pulls[&number].clone()).into_response();
+        let mut github = github.lock().unwrap();
+        if github.text_fails {
+            return Status::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let pull = github.pulls.get_mut(&number).unwrap();
+        pull["title"] = body["title"].clone();
+        pull["body"] = body["body"].clone();
+        return Json(pull.clone()).into_response();
     }
     assert_eq!(body, json!({"state": "closed"}));
     let mut github = github.lock().unwrap();
@@ -429,13 +438,24 @@ async fn close_pull(
     Json(pull).into_response()
 }
 
-async fn open_pulls(State(github): State<MockGitHub>, headers: HeaderMap) -> Json<Value> {
+async fn open_pulls(
+    State(github): State<MockGitHub>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Json<Value> {
     token_auth(&headers);
     let github = github.lock().unwrap();
     let mut open: Vec<_> = github
         .pulls
         .values()
         .filter(|pull| pull["state"] == "open")
+        .filter(|pull| {
+            let (_, branch) = query
+                .get("head")
+                .and_then(|head| head.split_once(':'))
+                .unzip();
+            branch.is_none_or(|branch| pull["head"]["ref"] == branch)
+        })
         .cloned()
         .collect();
     open.sort_by_key(|pull| pull["number"].as_u64());
