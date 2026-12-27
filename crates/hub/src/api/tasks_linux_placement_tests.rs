@@ -1242,6 +1242,85 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
 }
 
+/// A retry of a failed pinned copy waits for its node's approved provider CLIs, not only for a slot: a create there
+/// would fail for good. Once the node reports them active, the same copy is created again, once.
+#[laravel::test(app = linux_failing_first_app)]
+async fn linux_task_pinned_retry_waits_until_its_nodes_provider_clis_recover(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    let task = todo_task(&s, project).await;
+    begin_start(&app, &s, &task).await;
+    let failed = task_copy(project, &task).await.unwrap();
+    assert_eq!(failed.status, idb::status::FAILED);
+
+    let holder = add_active_task_copy(project, default_id, "beast", "held-beast").await;
+    begin_start(&app, &s, &task).await;
+    let approved = db::provider_approval::of("beast").await.unwrap().unwrap();
+    let report = async |failed: Option<&str>| {
+        let now = Utc::now();
+        // The node was asked to activate the approved set; without a failure it runs it.
+        let active = failed.is_none().then(|| approved.versions());
+        let clis = json!({
+            "approved": approved.digest(), "failed": failed, "active": active.unwrap_or_default(),
+        });
+        let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
+            "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
+            "provider_clis": clis,
+        }))
+        .unwrap();
+        assert!(orbit_hub_core::presence::test_node_state_put(&s, observed, now, false).await);
+        settle_linux_wakeups(&app).await;
+    };
+    let counts = async || {
+        let runs = s.bus.agent().unwrap().runs();
+        let creates = runs
+            .iter()
+            .filter(|run| run.kind == action::INSTANCE_CREATE);
+        let provisions = db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.provision'")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        (creates.count(), provisions)
+    };
+    report(Some("provider_cli.install_failed")).await;
+    let before = counts().await;
+
+    // The slot gets free under the failed report, and another signal comes.
+    idb::set_power(holder, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    settle_linux_wakeups(&app).await;
+    orbit_hub_core::extensions::linux_task_capacity_changed()
+        .await
+        .unwrap();
+    settle_linux_wakeups(&app).await;
+    assert_eq!(
+        counts().await,
+        before,
+        "no attempt while the CLIs are missing"
+    );
+    let shown = show(&s, &task).await;
+    assert_eq!(shown["start_waiting"]["position"], 1, "{shown}");
+    assert_eq!(shown["needs_attention"], false, "{shown}");
+
+    report(None).await;
+    let mut copy = task_copy(project, &task).await.unwrap();
+    for _ in 0..500 {
+        if copy.status == idb::status::ACTIVE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        copy = task_copy(project, &task).await.unwrap();
+    }
+    assert_eq!(copy.status, idb::status::ACTIVE);
+    assert_eq!((copy.id, copy.node.as_str()), (failed.id, "beast"));
+    settle_linux_wakeups(&app).await;
+    assert_eq!(counts().await.0, before.0 + 1, "created again once");
+}
+
 /// Strict FIFO without queue jumping or cross-project HOL blocking: while an older Project A task
 /// waits in the Linux FIFO queue, a fresh Project B start still admits onto an idle eligible node
 /// in the same drain pass, whereas a fresh Project A start cannot jump ahead of the older Project A

@@ -806,27 +806,7 @@ async fn linux_task_node(
         if nodes.nested {
             nested_ready(state, &node)?;
         }
-        // A node an app-dev relocation empties takes no task copy; the start waits until the move ends.
-        if db::role_relocation_running("app-dev", Some(&node.name)).await? {
-            return Err(ApiError::new(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-                format!(
-                    "An app-dev relocation moves the Instances of node {}; the start will wait until it ends.",
-                    node.name
-                ),
-            ));
-        }
-        if state.node_states.provider_clis_failed(&node.name) {
-            return Err(ApiError::new(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-                format!(
-                    "Node {} could not activate the approved provider CLIs; the start will wait until it does.",
-                    node.name
-                ),
-            ));
-        }
+        refuse_held_up_task_node(state, &node).await?;
         if let Some(cap) = node.settings.task_slots {
             let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
@@ -921,6 +901,31 @@ async fn linux_task_node(
     Ok((selected, nodes.seed, nodes.nested))
 }
 
+/// Makes a Linux task start wait while `node` takes no new work: an app-dev relocation empties it, or it could not
+/// activate its approved provider CLIs, so a create there would fail. The end of either wakes the start.
+async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResult<()> {
+    let waits = |message: String| {
+        ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+            message,
+        )
+    };
+    if db::role_relocation_running("app-dev", Some(&node.name)).await? {
+        return Err(waits(format!(
+            "An app-dev relocation moves the Instances of node {}; the start will wait until it ends.",
+            node.name
+        )));
+    }
+    if state.node_states.provider_clis_failed(&node.name) {
+        return Err(waits(format!(
+            "Node {} could not activate the approved provider CLIs; the start will wait until it does.",
+            node.name
+        )));
+    }
+    Ok(())
+}
+
 /// Enforces live readiness and `task_slots` capacity (awake task Instances) on the pinned node before retrying a
 /// `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
 /// `creating` or `active` already holds its slot and replays without calling this.
@@ -949,6 +954,7 @@ async fn enforce_pinned_linux_task_capacity(
             ),
         ));
     }
+    refuse_held_up_task_node(state, node).await?;
     if let Some(cap) = node.settings.task_slots {
         let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
         if occupied >= usize::from(cap) {

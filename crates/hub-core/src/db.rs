@@ -1360,10 +1360,18 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     // node only checks again.
     let lost_replica =
         op.kind == orbit_proto::action::INSTANCE_REPLICA && op.status != Status::Succeeded;
-    // A wake holds its node's slot from its record on, so one that failed gives a slot back.
-    let failed_wake = op.kind == crate::operations::kinds::INSTANCE_WAKE
-        && matches!(op.status, Status::Failed | Status::Cancelled);
-    if released_incoming_task_slot || lost_replica || failed_wake {
+    // The wake of a sleeping task Instance holds a slot of its node from its record on, so one that failed gives it back.
+    // A feature Instance's wake holds none.
+    let failed_task_wake = op.kind == crate::operations::kinds::INSTANCE_WAKE
+        && matches!(op.status, Status::Failed | Status::Cancelled)
+        && match op.input["instance_id"].as_i64() {
+            Some(instance) => instances::is_sleeping_linux_task_copy(instance).await?,
+            None => false,
+        };
+    // A task start waits while an app-dev relocation empties its node, however the relocation ends.
+    let relocated =
+        op.kind == crate::operations::kinds::ROLE_RELOCATE && op.input["role"] == "app-dev";
+    if released_incoming_task_slot || lost_replica || failed_task_wake || relocated {
         crate::extensions::linux_task_capacity_changed().await?;
     }
     realtime::updated(Record::Operation(op.id)).await?;
