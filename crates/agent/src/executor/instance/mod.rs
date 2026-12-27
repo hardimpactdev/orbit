@@ -491,10 +491,11 @@ pub(crate) fn owner_refresh(
     succeeded: bool,
 ) -> OwnerRefresh {
     let nested = match kind {
-        // These change several containers.
+        // A rollback, transfer, split or converge always refreshes every owner.
         action::INSTANCE_ROLLBACK
         | action::INSTANCE_TRANSFER_EXPORT
         | action::INSTANCE_TRANSFER_IMPORT
+        | action::INSTANCE_TRANSFER_PUBLISH_CONN
         | action::INSTANCE_TRANSFER_RESTORE
         | action::INSTANCE_SPLIT_WORKER_PREPARE
         | action::INSTANCE_SPLIT_WEB_DEPLOY
@@ -1894,6 +1895,7 @@ mod tests {
             (action::INSTANCE_ROLLBACK, &development),
             (action::INSTANCE_TRANSFER_EXPORT, &development),
             (action::INSTANCE_TRANSFER_IMPORT, &development),
+            (action::INSTANCE_TRANSFER_PUBLISH_CONN, &development),
             (action::INSTANCE_TRANSFER_RESTORE, &development),
             (action::INSTANCE_SPLIT_WORKER_PREPARE, &development),
             (action::INSTANCE_SPLIT_WEB_DEPLOY, &development),
