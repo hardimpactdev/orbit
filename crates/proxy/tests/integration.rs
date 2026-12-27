@@ -21,6 +21,7 @@ use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use orbit_proxy::identity::Owner;
 use orbit_proxy::{
     Config, Dialer, DomainMode, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy, serve_listener,
 };
@@ -758,8 +759,11 @@ async fn direct_and_chained_connect_tunnels_hold_their_concurrency_slot_until_cl
 
 impl RunningProxy {
     fn publish(&self, revision: u64, id: Option<u64>) {
-        let list =
-            orbit_proxy::identity::OwnerList::from_claims(revision, [(Ipv4Addr::LOCALHOST, id)]);
+        self.publish_owner(revision, Ipv4Addr::LOCALHOST, id.map(Owner::Instance));
+    }
+
+    fn publish_owner(&self, revision: u64, address: Ipv4Addr, owner: Option<Owner>) {
+        let list = orbit_proxy::identity::OwnerList::from_claims(revision, [(address, owner)]);
         std::fs::write(
             self.dir.path().join("owners.json"),
             serde_json::to_vec(&list).expect("serialize owners"),
@@ -792,10 +796,14 @@ async fn identity_proxy() -> RunningProxy {
         HashMap::from([("public.example".into(), vec![public])]),
         HashMap::from([(public, start_http_origin().await)]),
     );
+    identity_proxy_with(Arc::new(dialer)).await
+}
+
+async fn identity_proxy_with(dialer: Arc<TestDialer>) -> RunningProxy {
     start_with_policy(
         "127.0.0.1/32".parse().expect("client CIDR"),
         None,
-        Arc::new(dialer),
+        dialer,
         orbit_proxy::DEFAULT_MAX_CONNECTIONS,
         tempfile::tempdir().expect("policy directory"),
         DomainMode::Enforce,
@@ -972,9 +980,13 @@ async fn proxy_identity_strips_orbit_headers_via_upstream_parent() {
 
 impl RunningProxy {
     fn snapshot(&self, revision: u64, allow: &[&str]) {
+        self.snapshot_of(revision, &serde_json::json!({"7": {"allow": allow}}));
+    }
+
+    fn snapshot_of(&self, revision: u64, instances: &serde_json::Value) {
         let path = self.policy_dir.path().join("egress.json");
         let data = serde_json::json!({
-            "revision":revision, "origin":"10.0.0.1:8080", "instances":{"7":{"allow":allow}}
+            "revision":revision, "origin":"10.0.0.1:8080", "instances":instances
         });
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, data.to_string()).expect("write policy");
@@ -1244,4 +1256,127 @@ async fn proxy_identity_unavailable_waits_then_refuses() {
     let start = Instant::now();
     assert_eq!(lookup().await, Identity::Unknown);
     assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+const INDEX: &str = "http://archive.example/ubuntu/dists/resolute/InRelease";
+
+fn two_restricted_peers() -> serde_json::Value {
+    serde_json::json!({"7": {"allow": ["only.example"]}, "8": {"allow": ["other.example"]}})
+}
+
+#[tokio::test]
+async fn builder_fetch_with_restricted_peers() {
+    let public = SocketAddr::from((PUBLIC_IP, 80));
+    let dialer = Arc::new(TestDialer::new(
+        HashMap::from([("archive.example".into(), vec![public])]),
+        HashMap::from([
+            (public, start_http_origin().await),
+            ((PUBLIC_IP, 443).into(), start_tcp_echo().await),
+        ]),
+    ));
+    let proxy = identity_proxy_with(Arc::clone(&dialer)).await;
+    proxy.snapshot_of(1, &two_restricted_peers());
+    let index = || send_http_via_proxy(proxy.addr, Method::GET, INDEX, "");
+
+    proxy.publish_owner(1, Ipv4Addr::LOCALHOST, Some(Owner::Builder));
+    assert_eq!(
+        index().await,
+        (
+            StatusCode::OK,
+            "GET /ubuntu/dists/resolute/InRelease host=archive.example proxy_conn=false body="
+                .into()
+        )
+    );
+    assert_eq!(
+        connect_via_proxy(proxy.addr, "archive.example:443", b"hello").await,
+        (StatusCode::OK, b"echo:hello".to_vec())
+    );
+    assert_eq!(dialer.connect_count(), 2);
+
+    // The peers keep their own lists, and the address loses the access with its owner.
+    for (revision, id, refusal) in [
+        (2, Some(7), "egress.domain_not_allowed"),
+        (3, Some(8), "egress.domain_not_allowed"),
+        (4, None, "egress.identity_unavailable"),
+    ] {
+        proxy.publish(revision, id);
+        assert_eq!(index().await, (StatusCode::FORBIDDEN, refusal.into()));
+    }
+    assert_eq!(dialer.connect_count(), 2);
+}
+
+#[tokio::test]
+async fn builder_access_is_source_bound() {
+    let private = |ip: [u8; 4]| SocketAddr::from((ip, 80));
+    let dialer = Arc::new(TestDialer::new(
+        HashMap::from([
+            ("archive.example".into(), vec![private(PUBLIC_IP.octets())]),
+            ("private.example".into(), vec![private([10, 253, 0, 1])]),
+            (
+                "mixed.example".into(),
+                vec![private(PUBLIC_IP.octets()), private([192, 168, 1, 2])],
+            ),
+        ]),
+        HashMap::new(),
+    ));
+    let proxy = identity_proxy_with(Arc::clone(&dialer)).await;
+    proxy.snapshot(1, &["only.example"]);
+
+    // Another address is the builder's, and what this guest says about itself changes nothing.
+    proxy.publish_owner(1, Ipv4Addr::new(127, 0, 0, 2), Some(Owner::Builder));
+    let mut guest = TcpStream::connect(proxy.addr).await.expect("connect guest");
+    let request = format!(
+        "GET {INDEX} HTTP/1.1\r\nHost: archive.example\r\nConnection: close\r\n\
+         X-Orbit-Image-Build: orbit-instance-0123456789ab\r\nX-Orbit-Instance: 7\r\n\
+         X-Forwarded-For: 127.0.0.2\r\nForwarded: for=127.0.0.2\r\n\r\n"
+    );
+    guest
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = String::new();
+    guest
+        .read_to_string(&mut response)
+        .await
+        .expect("read response");
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(
+        response.contains("egress.identity_unavailable"),
+        "{response}"
+    );
+    assert_eq!(dialer.resolved_hosts(), Vec::<String>::new());
+
+    // The builder itself reaches no private address and no Orbit service, the snapshot's services origin included.
+    proxy.publish_owner(2, Ipv4Addr::LOCALHOST, Some(Owner::Builder));
+    for host in [
+        "hub.orbit",
+        "localhost",
+        "10.0.0.1:8080",
+        "10.253.0.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "[::1]",
+        "private.example",
+        "mixed.example",
+    ] {
+        let uri = format!("http://{host}/api/v1/annotations");
+        assert_eq!(
+            send_http_via_proxy(proxy.addr, Method::GET, &uri, "")
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+        let authority = if host.ends_with(":8080") {
+            host.to_owned()
+        } else {
+            format!("{host}:443")
+        };
+        assert_eq!(
+            connect_via_proxy(proxy.addr, &authority, b"").await.0,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+    }
+    assert_eq!(dialer.connect_count(), 0);
 }
