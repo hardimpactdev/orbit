@@ -672,8 +672,6 @@ pub struct RightPanel {
     browsers: Vec<(BrowserTabId, Entity<BrowserPanel>)>,
     /// Opt-in out-of-process declarative browser panel (enabled via `CONN_DECLARATIVE_BROWSER`).
     declarative_browser: Option<Entity<declarative_browser::DeclarativeBrowserPanel>>,
-    /// URL queued for the declarative browser before it mounts.
-    pending_declarative_url: Option<String>,
     /// The browser tab that shows while `tab` is Browser.
     active_browser: Option<BrowserTabId>,
     /// Addresses asked for before a tab's browser exists; it loads them when made, as the
@@ -966,7 +964,6 @@ impl RightPanel {
             terminal,
             browsers: Vec::new(),
             declarative_browser: None,
-            pending_declarative_url: None,
             active_browser: None,
             pending_browser_urls: Vec::new(),
             browsers_by_use: Vec::new(),
@@ -1036,52 +1033,49 @@ impl RightPanel {
     /// Loads `url` in browser tab `id`, retrying Chromium startup if needed. A tab whose
     /// browser is not made yet loads it when it is.
     pub fn navigate_browser(&mut self, id: BrowserTabId, url: String, cx: &mut Context<'_, Self>) {
-        self.load_browser(id, url, Navigation::User, cx);
+        if declarative_browser::is_enabled() {
+            if let Some(panel) = &self.declarative_browser {
+                let owner_key = self.declarative_owner_key();
+                self.pending_browser_urls.retain(|(tab, ..)| *tab != id);
+                panel.update(cx, |p, cx| p.navigate_tab(id, &owner_key, url, None, cx));
+                return;
+            }
+        } else if let Some(browser) = self.browser(id) {
+            browser.update(cx, |b, cx| b.navigate(url, cx));
+            return;
+        }
+        self.queue_browser_load(id, url, Navigation::User);
     }
 
     /// Gives new tab `id` of a thread that is not shown the address it loads once its page is
     /// made, for the agent or when the thread shows. Loading now would file it under the shown
     /// thread.
     pub fn queue_browser_url(&mut self, id: BrowserTabId, url: String) {
+        self.queue_browser_load(id, url, Navigation::User);
+    }
+
+    /// Gives saved tab `id` the address it loads once its page is made. The tab can be any
+    /// thread's, so nothing loads now. Nothing is recorded in the history: the address is where
+    /// the page ended up, not something the user opened.
+    pub fn restore_browser(&mut self, id: BrowserTabId, url: String) {
+        self.queue_browser_load(id, url, Navigation::Restore);
+    }
+
+    /// The one place an address waits for its tab's page. Only tab `id` ever loads it.
+    fn queue_browser_load(&mut self, id: BrowserTabId, url: String, source: Navigation) {
         self.pending_browser_urls.retain(|(tab, ..)| *tab != id);
-        self.pending_browser_urls.push((id, url, Navigation::User));
+        self.pending_browser_urls.push((id, url, source));
     }
 
-    /// Loads the saved address of browser tab `id` at startup. Nothing is recorded in the history:
-    /// the address is where the page ended up, not something the user opened.
-    pub fn restore_browser(&mut self, id: BrowserTabId, url: String, cx: &mut Context<'_, Self>) {
-        self.load_browser(id, url, Navigation::Restore, cx);
-    }
-
-    fn load_browser(
+    /// Hands the waiting addresses to the declarative browser, which loads each when its tab's
+    /// page is made.
+    fn hand_over_queued_urls(
         &mut self,
-        id: BrowserTabId,
-        url: String,
-        source: Navigation,
+        panel: &Entity<declarative_browser::DeclarativeBrowserPanel>,
         cx: &mut Context<'_, Self>,
     ) {
-        if declarative_browser::is_enabled() {
-            let owner_key = self.declarative_owner_key();
-            if let Some(panel) = &self.declarative_browser {
-                panel.update(cx, |p, cx| {
-                    p.navigate_tab_with_source(Some(id), &owner_key, url, source, None, cx)
-                });
-            } else {
-                self.pending_browser_urls.retain(|(tab, ..)| *tab != id);
-                self.pending_browser_urls.push((id, url.clone(), source));
-                self.pending_declarative_url = Some(url);
-            }
-            return;
-        }
-        match self.browser(id) {
-            Some(browser) => browser.update(cx, |b, cx| match source {
-                Navigation::User => b.navigate(url, cx),
-                Navigation::Restore => b.restore(url, cx),
-            }),
-            None => {
-                self.pending_browser_urls.retain(|(tab, ..)| *tab != id);
-                self.pending_browser_urls.push((id, url, source));
-            }
+        for (tab, url, source) in std::mem::take(&mut self.pending_browser_urls) {
+            panel.update(cx, |p, cx| p.queue_tab_url(tab, url, source, cx));
         }
     }
 
@@ -1108,8 +1102,9 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Entity<declarative_browser::DeclarativeBrowserPanel> {
-        if let Some(panel) = &self.declarative_browser {
-            return panel.clone();
+        if let Some(panel) = self.declarative_browser.clone() {
+            self.hand_over_queued_urls(&panel, cx);
+            return panel;
         }
         let tokens = self.tokens.clone();
         let panel = cx.new(|cx| {
@@ -1173,21 +1168,6 @@ impl RightPanel {
         let active_tab = (self.tab == RightPanelTab::Browser)
             .then_some(self.active_browser)
             .flatten();
-        let pending_all: Vec<_> = std::mem::take(&mut self.pending_browser_urls);
-        let mut pending_for_active = None;
-        let mut pending_others = Vec::new();
-        for (tab, url, source) in pending_all {
-            if Some(tab) == active_tab {
-                pending_for_active = Some((url, source));
-            } else {
-                pending_others.push((tab, url, source));
-            }
-        }
-        let pending_url = pending_for_active.or_else(|| {
-            self.pending_declarative_url
-                .take()
-                .map(|url| (url, Navigation::User))
-        });
         panel.update(cx, |p, cx| {
             if let Some(handles) = preview_handles {
                 p.set_preview_handles(handles, cx);
@@ -1201,16 +1181,14 @@ impl RightPanel {
             }
             p.set_annotator_environment(self.browser_owner_environment(), cx);
             p.set_context(owner_key.clone(), thread_id, project_id, workspace_root, cx);
-            for (tab, url, source) in pending_others {
-                p.queue_tab_url(tab, url, source, cx);
-            }
+        });
+        // Before the shown tab's page is made, which loads the address waiting for that tab.
+        self.hand_over_queued_urls(&panel, cx);
+        panel.update(cx, |p, cx| {
             if let Some(id) = active_tab {
                 p.select_tab(id, &owner_key, Some(window), cx);
             }
             p.set_visible(visible, cx);
-            if let Some((url, source)) = pending_url {
-                p.navigate_tab_with_source(active_tab, &owner_key, url, source, Some(window), cx);
-            }
         });
         self.declarative_browser = Some(panel.clone());
         panel
@@ -1457,19 +1435,8 @@ impl RightPanel {
     ) {
         if declarative_browser::is_enabled() {
             let owner_key = owner_key.unwrap_or_else(|| self.declarative_owner_key());
-            let pending = self
-                .pending_browser_urls
-                .iter()
-                .position(|(tab, ..)| *tab == id)
-                .map(|idx| {
-                    let (_, url, source) = self.pending_browser_urls.remove(idx);
-                    (url, source)
-                });
             let panel = self.ensure_declarative_browser(window, cx);
             panel.update(cx, |p, cx| {
-                if let Some((url, source)) = pending {
-                    p.queue_tab_url(id, url, source, cx);
-                }
                 let _ = p.materialize_tab(id, &owner_key, None, window, cx);
             });
             return;
@@ -1489,9 +1456,11 @@ impl RightPanel {
     ) {
         if declarative_browser::is_enabled() {
             let owner_key = owner_key.unwrap_or_else(|| self.declarative_owner_key());
+            // `url` replaces an address that still waits for this tab.
+            self.pending_browser_urls.retain(|(tab, ..)| *tab != id);
             let panel = self.ensure_declarative_browser(window, cx);
             panel.update(cx, |p, cx| {
-                p.navigate_tab(Some(id), &owner_key, url, Some(window), cx);
+                p.navigate_tab(id, &owner_key, url, Some(window), cx);
                 let _ = p.materialize_tab(id, &owner_key, None, window, cx);
             });
             return;
@@ -1539,19 +1508,8 @@ impl RightPanel {
     ) -> Entity<BrowserPanel> {
         if declarative_browser::is_enabled() {
             let owner_key = self.declarative_owner_key();
-            let pending = self
-                .pending_browser_urls
-                .iter()
-                .position(|(tab, ..)| *tab == id)
-                .map(|idx| {
-                    let (_, url, source) = self.pending_browser_urls.remove(idx);
-                    (url, source)
-                });
             let panel = self.ensure_declarative_browser(window, cx);
             if let Some(browser) = panel.update(cx, |p, cx| {
-                if let Some((url, source)) = pending {
-                    p.queue_tab_url(id, url, source, cx);
-                }
                 p.materialize_tab(id, &owner_key, None, window, cx)
             }) {
                 return browser;
@@ -3861,23 +3819,11 @@ impl RightPanel {
         self.tab = RightPanelTab::Browser;
         self.active_browser = Some(id);
         if declarative_browser::is_enabled()
-            && let Some(panel) = &self.declarative_browser
+            && let Some(panel) = self.declarative_browser.clone()
         {
             let owner_key = self.declarative_owner_key();
-            let pending = self
-                .pending_browser_urls
-                .iter()
-                .position(|(tab, ..)| *tab == id)
-                .map(|idx| {
-                    let (_, url, source) = self.pending_browser_urls.remove(idx);
-                    (url, source)
-                });
-            panel.update(cx, |p, cx| {
-                if let Some((url, source)) = pending {
-                    p.queue_tab_url(id, url, source, cx);
-                }
-                p.select_tab(id, &owner_key, None, cx);
-            });
+            self.hand_over_queued_urls(&panel, cx);
+            panel.update(cx, |p, cx| p.select_tab(id, &owner_key, None, cx));
         }
         self.sync_surface_visibility(cx);
         cx.notify();
