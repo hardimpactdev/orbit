@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { api, get, observe, operationFact, ruleFact, subscribe, uuid } from "../lib/api";
+import { api, get, observe, operationFact, ruleFact, uuid } from "../lib/api";
 import { withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
 import { exec, script } from "../lib/incus";
@@ -30,7 +30,6 @@ test(
       const { ok, refuse, wait, online } = lifecycle(w, observations);
       const allowed = w.ips.allowed;
       const denied = w.ips.denied;
-      const channel = await subscribe(w);
       const owned = new Set<number>();
       const stored = () => get(w, list)[0].rules;
       const facet = () => stored().map(ruleFact);
@@ -51,12 +50,10 @@ test(
         if (!remove) owned.add(rule);
         expect(admission).toEqual({ id, node, kind, status: "running", rule_id: remove ? request : rule });
 
-        const { op, transport, update } = await observe(id, channel.events, () => get(w, "/operations/" + id));
+        const { op } = await observe(id, () => get(w, "/operations/" + id));
         const terminal = { id, node, kind, status: "succeeded" };
         const operation = { ...operationFact(op), rule_id: op.input.rule_id };
-        facts.push({ operation, transport, update });
-        expect(transport).toBe("operation.updated");
-        expect(update).toEqual({ ...terminal, subject: "orbit.events.operation.updated", operation: id });
+        facts.push({ operation });
         expect(operation).toMatchObject({ ...terminal, rule_id: rule });
         expect(op.result.outcome).toBe(outcome);
         expect(op.result.rule_id).toBe(rule);
@@ -461,7 +458,6 @@ test(
       const stopHealth = startHealth(w);
       await withCleanup(
         async () => {
-          expect(channel.pong).toBe(true);
           for (const section of [creates, destroys, protocols, addresses, scopes, protections, lists, offline]) {
             const start = performance.now();
             await section();
@@ -476,14 +472,10 @@ test(
           expect(idle()).toEqual(quiet.state);
         },
         async () => {
-          try {
-            const failures: unknown[] = [];
-            for (const id of [...owned].reverse()) await mutate(id, "removed").catch((error) => failures.push(error));
-            if (failures.length) throw new AggregateError(failures, "rule cleanup failed");
-            expect(stored()).toHaveLength(0);
-          } finally {
-            channel.close();
-          }
+          const failures: unknown[] = [];
+          for (const id of [...owned].reverse()) await mutate(id, "removed").catch((error) => failures.push(error));
+          if (failures.length) throw new AggregateError(failures, "rule cleanup failed");
+          expect(stored()).toHaveLength(0);
         },
       );
     }),

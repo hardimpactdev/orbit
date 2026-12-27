@@ -1,4 +1,4 @@
-import { api, Events, get, observe } from "./api";
+import { api, get, observe } from "./api";
 import { script, settle, type World } from "./incus";
 import { appNodes, rolesOf } from "./topology";
 
@@ -7,7 +7,7 @@ async function finish(w: World, path: string, method: string, body: object) {
   const reply = api(w, path, method, body);
   if (reply.status !== 202) throw Error(`${method} ${path}: ${reply.status} ${reply.code}`);
   const { id } = reply.data;
-  const { op } = await observe(id, new Events(), () => get(w, "/operations/" + id), 1_200_000);
+  const { op } = await observe(id, () => get(w, "/operations/" + id), 1_200_000);
   if (op.status !== "succeeded") throw Error(`${method} ${path}: ${op.error_code} ${op.error ?? ""}`);
 }
 

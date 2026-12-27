@@ -1,4 +1,4 @@
-import { api, Events, get, observe, uuid, operationFact } from "../lib/api";
+import { api, get, observe, uuid, operationFact } from "../lib/api";
 
 import { exec, execAsync, script, settle, type World } from "../lib/incus";
 import { appNodes } from "../lib/topology";
@@ -146,7 +146,7 @@ export async function setup(w: World, facts: unknown[], path: string, body?: obj
   const { status, code, data } = api(w, path, method, body);
   facts.push({ path, method, status, code, id: data?.id });
   if (status !== 202 || !uuid.test(data?.id)) throw Error(`${path}: ${status} ${code}`);
-  const { op } = await observe(data.id, new Events(), () => get(w, "/operations/" + data.id), 1200000, 0, 250);
+  const { op } = await observe(data.id, () => get(w, "/operations/" + data.id), 1200000);
   facts.push(operationFact(op));
   if (op.status !== "succeeded") throw Error(`${path}: ${op.status} ${op.error_code}`);
   return op;

@@ -6,7 +6,6 @@ import { resolve } from "node:path";
 import { parseConnServerSidecar, resolveConnServer, selectLatestConnServer, validateConnServerPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
 import { sources, verifiedConnServer } from "../lib/conn-server";
-import { verifiedLive } from "../lib/live";
 import { everyProof, parse } from "../run";
 
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
@@ -15,24 +14,23 @@ const { jobs } = workflow;
 const position = (job: string, name: string) => jobs[job].steps.findIndex((s: any) => s.name === name);
 const source = (name: string) => jobs.proof.steps[position("proof", name)].run as string;
 
-test("the shards together run every proof and the Rust tests once, against one build", () => {
+test("the shards together run every proof once, against one build", () => {
   const { proof } = jobs;
   expect(proof.needs).toBe("build");
-  expect(proof.steps.some((s: any) => /proofs\/build\.ts|lib\/(live|conn-server)\.ts/.test(s.run ?? ""))).toBe(false);
+  expect(proof.steps.some((s: any) => /proofs\/build\.ts|lib\/conn-server\.ts/.test(s.run ?? ""))).toBe(false);
   const { env } = proof.steps[position("proof", "Run the live proofs")];
-  expect(env).toMatchObject({ SHARD: "${{ matrix.shard }}", RUST_LIVE: "${{ matrix.shard == 1 && '--rust-live' || '' }}" });
+  expect(env).toMatchObject({ SHARD: "${{ matrix.shard }}" });
   // Take the arguments as the step's own shell passes them.
   const dir = mkdtempSync(tmpdir() + "/shards-");
   try {
     writeFileSync(dir + "/bun", '#!/bin/sh\nshift\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
     const runs = proof.strategy.matrix.shard.map((shard: number) => {
-      const RUST_LIVE = shard === 1 ? "--rust-live" : "";
       const run = Bun.spawnSync(["bash", "-e", "-c", source("Run the live proofs")], {
-        env: { PATH: dir + ":" + process.env.PATH, SHARD: String(shard), RUST_LIVE, PROOF_OUT: dir + "/out" },
+        env: { PATH: dir + ":" + process.env.PATH, SHARD: String(shard), PROOF_OUT: dir + "/out" },
       });
       return parse(run.stdout.toString().trim().split("\n"));
     });
-    expect(runs.map((run: any) => [run.rustLive, run.slots, run.out])).toEqual([[true, 3, dir + "/out"], [false, 3, dir + "/out"]]);
+    expect(runs.map((run: any) => [run.slots, run.out])).toEqual([[3, dir + "/out"], [3, dir + "/out"]]);
     const names = runs.flatMap(({ selected }: any) => Object.values<any>(selected).flat().map((proof) => proof.test));
     expect(names.toSorted()).toEqual(everyProof().map(({ proof }) => proof.test).toSorted());
   } finally {
@@ -133,11 +131,10 @@ test("every checkout and the candidate build use the workflow commit", () => {
 });
 
 // WORLD_BIN stands for a finished build, which nobody may add to. The build job makes one, so its
-// steps must see none. This imports each module as its step would, and asks where it builds.
-test("the Conn Server and the Rust tests are built where the next step packs them", () => {
+// steps must see none. This imports the module as its step would, and asks where it builds.
+test("the Conn Server is built where the next step packs it", () => {
   for (const [name, module, made] of [
     ["Build the Conn Server", "conn-server", "proof-conn-server"],
-    ["Build the Rust live tests", "live", "live"],
   ]) {
     const build = jobs.build.steps[position("build", name)];
     expect(build.run).toContain(`bun proofs/lib/${module}.ts`);
@@ -214,6 +211,7 @@ test("candidate transport preserves only the locked executable set and original 
       "orbit-hub": stage("orbit-hub", build_sha),
       "orbit-agent": stage("orbit-agent", "agent"),
       "orbit-dns": stage("orbit-dns", "resolver"),
+      "orbit-bus": stage("orbit-bus", "bus"),
     };
     const release = { commit, sha256: stage("orbit-hub-b", commit) };
     const locked = JSON.stringify({ build_sha, candidates, release });
@@ -224,11 +222,10 @@ test("candidate transport preserves only the locked executable set and original 
     writeFileSync(archive, "conn");
     const conn = { sources: sources(), archive: "conn-server.tar.gz", sha256: hash(archive), binary: "b" };
     writeFileSync(env.CARGO_TARGET_DIR + "/proof-conn-server/build.json", JSON.stringify(conn));
-    mkdirSync(env.CARGO_TARGET_DIR + "/live");
-    const live = env.CARGO_TARGET_DIR + "/live/orbit_hub.lib";
-    writeFileSync(live, "tests", { mode: 0o755 });
-    const rust = { build_sha, binaries: { "orbit_hub.lib": { sha256: hash(live), tests: 3 } } };
-    writeFileSync(env.CARGO_TARGET_DIR + "/live/build.json", JSON.stringify(rust));
+    // Whatever else the step packs from beside the candidates has to be there.
+    const { run } = jobs.build.steps[position("build", "Pack locked candidates")];
+    const beside = /-C \.\. (.+)/.exec(run)![1].split(" ");
+    for (const folder of beside) mkdirSync(`${env.CARGO_TARGET_DIR}/${folder}`, { recursive: true });
     expect(step("build", "Pack locked candidates", dir, env)).toBe(0);
     rmSync(env.CARGO_TARGET_DIR, { recursive: true });
     const digest = readFileSync(dir + "/output", "utf8").trim().split("=")[1];
@@ -236,8 +233,7 @@ test("candidate transport preserves only the locked executable set and original 
     expect(restore()).toBe(0);
     const dest = dir + "/proof-bin";
     expect(readFileSync(dir + "/env", "utf8")).toBe(`WORLD_BIN=${dest}\n`);
-    expect(verifiedLive(dest + "/live")).toEqual(rust);
-    expect(readdirSync(dest).sort()).toEqual(["live", "orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest, "proof-conn-server"]);
+    expect(readdirSync(dest).sort()).toEqual([...beside, "orbit-agent", "orbit-bus", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest].sort());
     expect(verifiedConnServer(dest + "/proof-conn-server/build.json")).toEqual({ ...conn, archive: dest + "/proof-conn-server/conn-server.tar.gz" });
     for (const name of [...Object.keys(candidates), "orbit-hub-b"])
       expect(statSync(dest + "/" + name).mode & 0o777).toBe(0o755);

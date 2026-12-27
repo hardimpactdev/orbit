@@ -16,10 +16,6 @@ export function serve(w: World, guest: Guest, unit: string, command: string, pro
   script(w, guest, `systemd-run --quiet --collect --unit=${unit} -p Type=notify -p TimeoutStartSec=15${more} ${command}`, 20);
 }
 
-// Read, or change, the JetStream store of the world's own broker.
-export const broker = (w: World, ...args: string[]) =>
-  JSON.parse(exec(w, "gateway", ["python3", "-I", fixture(w, "gateway", "nats_observations.py"), ...args], "", 60));
-
 // A service that answers what a proof tells it to and lists what it was asked.
 export type Routes = Record<string, { status?: number; body?: unknown; headers?: Record<string, string> }>;
 export function stub(w: World, guest: Guest, name: string, port: number, routes: Routes) {

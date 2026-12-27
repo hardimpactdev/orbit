@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { api, request } from "../lib/api";
-import { connSession, expectEvents, managedSettings, relayCut, relayIsCut, type Wanted } from "../lib/conn";
+import { connSession, managedSettings, relayCut, relayIsCut } from "../lib/conn";
 import { candidateConnServer } from "../lib/conn-server";
 import { protect } from "../lib/diagnostics";
 import { matches, record, section } from "../lib/evidence";
@@ -14,7 +14,7 @@ import { annotations, archived, completeAndRelease, cursors, files, intakeAndCla
 const node = "dev", guest = "app-a";
 
 test(
-  "Conn sessions, filings and annotations follow the grant, and the Hub receives every request of a turn once and in order",
+  "Conn sessions, filings and annotations follow the grant, and the Hub holds exactly the requests of a turn that are open",
   () =>
     record("app", "decisions/conn-server-task-events", async (w, observations) => {
       const { facts, outcomes } = observations;
@@ -224,18 +224,24 @@ g update-ref refs/heads/main "$(g commit-tree -p main -m 'one more' 'main^{tree}
         const first = await conn.thread(thread);
         const { pending_question: question, pending_approval: approval } = first;
         expect([question, approval]).toEqual([expect.any(String), expect.any(String)]);
-        const event = (kind: string, request: string | null, type: string): Wanted => ({ id: `${thread}:${kind}:${request}`, type });
-        const [asked, approve] = [event("waiting_for_input", question, "input"), event("waiting_for_input", approval, "approval")];
-        // What the Hub still holds open for the accepted turn, oldest first.
-        const holds = (requests: [string | null, string][], reason: string | null) => {
+        // What the Hub still holds open for the accepted turn, oldest first. The Agent tells it the whole chat
+        // each time, so this is right however often and in whatever pieces the news came. It has to become so, and
+        // stay so a while later.
+        type Open = [string | null, string][];
+        const open = (): Open => {
           const [row] = records(w, `SELECT json_extract(state, '$.step.Agent.turn.Accepted.requests') AS open FROM task_workflows WHERE task_id = ${task}`);
-          expect(JSON.parse(row.open).map((r: any) => [r.id, r.reason])).toEqual(requests);
+          return JSON.parse(row.open).map((r: any) => [r.id, r.reason]);
+        };
+        const holds = async (requests: Open, reason: string | null, settle = 3) => {
+          await until("the requests the Hub holds", 60, () => JSON.stringify(open()) === JSON.stringify(requests)).catch(() => {});
+          await Bun.sleep(settle * 1000);
+          expect(open()).toEqual(requests);
+          facts.push({ open: requests });
           const { needs_attention, attention: shownAttention } = shown();
           expect({ needs_attention, attention: shownAttention }).toEqual(attention(reason));
         };
-        const both: [string | null, string][] = [[question, "agent_question"], [approval, "approval"]];
-        facts.push({ events: await expectEvents(w, copy.id, [asked, approve]) });
-        holds(both, "approval");
+        const both: Open = [[question, "agent_question"], [approval, "approval"]];
+        await holds(both, "approval");
 
         // A new name and a filing are the server's own business.
         const renamed = await conn.call("conn_thread_update", { threadId: thread, action: "rename", title: "Proof renamed" });
@@ -246,8 +252,7 @@ g update-ref refs/heads/main "$(g commit-tree -p main -m 'one more' 'main^{tree}
         quiet(() => ok("PUT", `${own}/${encodeURIComponent(thread)}`, { project_id: shop.id }, { as: guest }));
         expect(ok("GET", own, undefined, { as: guest }).data).toEqual([expect.objectContaining({ thread_id: thread, project: expect.objectContaining({ slug: shop.slug }) })]);
         expect(await conn.thread(thread)).toMatchObject({ title: "Proof renamed", pending_question: question, pending_approval: approval });
-        await expectEvents(w, copy.id, [asked, approve]);
-        holds(both, "approval");
+        await holds(both, "approval");
 
         // The question sits hidden behind the approval. It is answered while the Agent cannot hear of it.
         const restore = relayCut(w, node, copy.container);
@@ -256,28 +261,23 @@ g update-ref refs/heads/main "$(g commit-tree -p main -m 'one more' 'main^{tree}
           expect(answered.error).toBeNull();
           await until("the answer", 60, async () => (await conn.thread(thread)).pending_question === null);
           expect((await conn.thread(thread)).pending_approval).toBe(approval);
-          await expectEvents(w, copy.id, [asked, approve], { settle: 8 });
-          holds(both, "approval");
+          await holds(both, "approval", 8);
         } finally {
           restore();
         }
         expect(relayIsCut(w, node)).toBe(false);
-        // Back again, the Agent finds the question gone and says so once. The approval stays open.
-        const cleared = event("input_resolved", question, "cleared");
-        await expectEvents(w, copy.id, [asked, approve, cleared], { settle: 6 });
-        holds([both[1]], "approval");
+        // Back again, the Agent finds the question gone and says so. The approval stays open.
+        await holds([both[1]], "approval", 6);
 
         expect((await conn.call("conn_thread_interrupt", { threadId: thread })).error).toBeNull();
-        const all = [asked, approve, cleared, event("input_resolved", approval, "cleared")];
-        await expectEvents(w, copy.id, all);
-        holds([], null);
+        await holds([], null);
         await run("POST", `/tasks/${task}/cancel`, undefined, { kind: "tasks.cancel", seconds: 120 });
         expect(shown()).toMatchObject({ status: "cancelled", interactive: { phase: "ended" } });
         expect(api(w, "/instances/" + copy.id).status).toBe(404);
-        facts.push({ events: await expectEvents(w, copy.id, all), model: model.hits() });
+        facts.push({ model: model.hits() });
         expect(model.hits()).toEqual({ ask: 1 });
         for (const key of Object.values(routerKeys)) expect(JSON.stringify(dotenv(w, node, home.container))).not.toContain(key);
-        outcomes.push({ id: "event-path", lane: "LIVE", status: "4", code: "each once, in order" });
+        outcomes.push({ id: "event-path", lane: "LIVE", status: "4", code: "exactly what is open" });
       });
     }),
   900_000,

@@ -4,6 +4,7 @@ import { protect, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
 import { exec, script, until } from "../lib/incus";
 import { agentPid, enrollment, lifecycle, restartHub } from "../lib/lifecycle";
+import { inspectBus } from "../lib/probes";
 
 const peer = { as: "node-b" } as const;
 const stranger = { as: "allowed" } as const;
@@ -33,7 +34,7 @@ test(
           expect(data.map((n: any) => n.name).sort()).toEqual(["gateway", "node-a", "node-b"]);
           expect(meta).toHaveProperty("next_cursor");
           for (const row of data)
-            for (const key of ["name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "platform", "kernel", "reboot_required"])
+            for (const key of ["name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "node_key", "seal_key", "platform", "kernel", "reboot_required"])
               expect(row).toHaveProperty(key);
           expect(ok("GET", "/nodes").data.map((n: any) => n.name)).toEqual(data.map((n: any) => n.name));
 
@@ -58,17 +59,16 @@ test(
           expect(shown.kernel.running_release).toBe(release);
           expect(Date.parse(shown.kernel.observed_at)).toBeFinite();
           expect(shown.reboot_required).toBeBoolean();
-          for (const key of ["health", "last_seen", "nats_key", "seal_key", "drift"]) expect(shown).toHaveProperty(key);
+          for (const key of ["health", "last_seen", "node_key", "seal_key", "drift"]) expect(shown).toHaveProperty(key);
 
           const doctor = ok("GET", "/nodes/node-a/doctor").data;
           expect(doctor).toMatchObject({ name: "node-a", online: true, kernel: { running_release: release } });
           expect(doctor.health).toBeString();
           expect(doctor.drift.items.length).toBeGreaterThan(0);
           expect(doctor.time).toHaveProperty("synchronized");
-          for (const probe of [doctor.wireguard, doctor.broker, doctor.dns_resolution.private, doctor.dns_resolution.public, doctor.private_route])
+          for (const probe of [doctor.wireguard, doctor.dns_resolution.private, doctor.dns_resolution.public, doctor.private_route])
             expect(["ok", "failing", "unknown"]).toContain(probe.status);
-          expect(doctor.broker.status).toBe("ok");
-          facts.push({ health: doctor.health, broker: doctor.broker, time: doctor.time });
+          facts.push({ health: doctor.health, time: doctor.time });
 
           // MCP answers from the same record.
           expect(tool("node-list").data.find((n: any) => n.name === "node-a").kernel.running_release).toBe(release);
@@ -248,24 +248,31 @@ test(
         const seedFile = "/etc/orbit/nats.nkey";
         refuse([[404, "not_found", "POST", "/nodes/no-such-node/credentials"]]);
         const before = node("node-b");
+        const joined = inspectBus(w);
+        expect(joined.connections.map((c) => c.principal)).toContain("node:node-b");
         const rotated = quiet(() => ok("POST", path));
-        const seed = rotated.credentials.nats_seed as string;
+        const seed = rotated.credentials.node_seed as string;
         protect(seed);
         expect(seed.length).toBeGreaterThan(10);
         expect(rotated.data.name).toBe("node-b");
-        expect(rotated.data.nats_key).not.toBe(before.nats_key);
+        expect(rotated.data.node_key).not.toBe(before.node_key);
         expect(rotated.data.seal_key).toBeNull();
 
-        // The Agent still holds the old seed. The broker ends its session and takes no
-        // new one, neither from the running process nor from a fresh start.
+        // The Agent still holds the old key and a certificate for it. The bus ended its connection
+        // before the Hub answered, and lets it in again neither as it runs nor after a fresh start.
+        const cut = inspectBus(w);
+        facts.push({ cut });
+        expect(cut.connections.map((c) => c.principal)).not.toContain("node:node-b");
+        expect(cut.nodes_online).not.toContain("node-b");
+        expect(cut.counters.revoked_connections).toBe(joined.counters.revoked_connections + 1);
         await online("node-b", false, 40);
         const since = exec(w, "node-b", ["date", "+%s"]);
         script(w, "node-b", "systemctl restart orbit-agent");
         const refused = () =>
-          script(w, "node-b", `journalctl -u orbit-agent --since=@${since} -o cat --no-pager | grep -ciE 'authorization|authentication' || true`);
+          script(w, "node-b", `journalctl -u orbit-agent --since=@${since} -o cat --no-pager | grep -cF "the Hub gave no certificate: HTTP 403" || true`);
         await until("the old credentials' refusal", 40, () => Number(refused()) > 0);
         expect(node("node-b").online).toBe(false);
-        expect(node("node-b").nats_key).toBe(rotated.data.nats_key);
+        expect(node("node-b").node_key).toBe(rotated.data.node_key);
 
         const shape = "stat -c '%U:%G:%a' " + seedFile;
         const mode = script(w, "node-b", shape);
@@ -275,7 +282,7 @@ test(
         await online("node-b");
         await until("the Node's seal key", 30, () => !!node("node-b").seal_key);
         await run("POST", "/nodes/node-b/actions", { kind: "ping" }, { kind: "node.action", node: "node-b" });
-        facts.push({ rotated: { from: before.nats_key, to: node("node-b").nats_key } });
+        facts.push({ rotated: { from: before.node_key, to: node("node-b").node_key } });
         outcomes.push({ id: "credentials", lane: "GW", status: "200", code: "rotated" });
       }
 
@@ -317,12 +324,12 @@ test(
       async function serving() {
         const removal = "/nodes/gateway/agent";
         const agentless = () => {
-          const { online, agent, nats_key, seal_key, wireguard_ip } = node("gateway");
-          return { online, state: agent.state, nats_key, seal_key, wireguard_ip };
+          const { online, agent, node_key, seal_key, wireguard_ip } = node("gateway");
+          return { online, state: agent.state, node_key, seal_key, wireguard_ip };
         };
-        const bare = { online: false, state: "agentless", nats_key: null, seal_key: null, wireguard_ip: w.ips.gateway };
+        const bare = { online: false, state: "agentless", node_key: null, seal_key: null, wireguard_ip: w.ips.gateway };
         const kept = () =>
-          script(w, "gateway", "sha256sum /etc/orbit/hub.env; systemctl show orbit-hub nats-server -p MainPID --value; stat -c '%i %U:%G:%a' /var/lib/orbit/hub.db");
+          script(w, "gateway", "sha256sum /etc/orbit/hub.env; systemctl show orbit-hub orbit-bus -p MainPID --value; stat -c '%i %U:%G:%a' /var/lib/orbit/hub.db");
         const traces = () =>
           script(
             w,
@@ -355,7 +362,7 @@ ip -br link show type wireguard`,
         const op = await run("POST", "/nodes", enrollment(w, "gateway"), { kind: "node.add", node: "gateway", seconds: 180 });
         expect(op.input.harden_ssh).toBe(false);
         expect(op.result.vpn.skipped).toBe("vpn.peer_unmanaged");
-        expect(agentless()).toEqual({ online: true, state: "online", nats_key: expect.any(String), seal_key: expect.any(String), wireguard_ip: w.ips.gateway });
+        expect(agentless()).toEqual({ online: true, state: "online", node_key: expect.any(String), seal_key: expect.any(String), wireguard_ip: w.ips.gateway });
         expect(kept()).toBe(before);
         const adopted = traces().split("\n");
         facts.push({ adopted });
@@ -372,10 +379,10 @@ ip -br link show type wireguard`,
 
         // Or the host asks for itself: a key of its own, for an Agent yet to come.
         const enrolled = quiet(() => ok("POST", "/nodes/whoami/enroll"));
-        protect(enrolled.credentials.nats_seed);
+        protect(enrolled.credentials.node_seed);
         expect(enrolled.data).toMatchObject({ node: "gateway", platform: "linux", agent: true });
-        expect(enrolled.credentials.nats_seed.length).toBeGreaterThan(10);
-        expect(agentless()).toEqual({ ...bare, state: "not_seen", nats_key: expect.any(String) });
+        expect(enrolled.credentials.node_seed.length).toBeGreaterThan(10);
+        expect(agentless()).toEqual({ ...bare, state: "not_seen", node_key: expect.any(String) });
         outcomes.push({ id: "self-enroll", lane: "GW", status: "200", code: "enrolled" });
         refuse([[409, "node.exists", "POST", "/nodes", enrollment(w, "gateway")]], agentless);
       }
@@ -422,7 +429,7 @@ systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
 
         const joined = await run("POST", "/nodes", body, { kind: "node.add", node: "node-b", seconds: 180 });
         expect(joined.result.bootstrap.agent_version).toBeString();
-        expect(node("node-b")).toMatchObject({ online: true, nats_key: expect.any(String), seal_key: expect.any(String), agent: { state: "online" } });
+        expect(node("node-b")).toMatchObject({ online: true, node_key: expect.any(String), seal_key: expect.any(String), agent: { state: "online" } });
         expect(
           script(
             w,

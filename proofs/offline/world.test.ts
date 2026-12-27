@@ -9,7 +9,6 @@ import { members, readWorld, command, volumePool, type World } from "../lib/incu
 import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding, warm } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
-import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
 import { allVolumes, createPool, nestedSetting, volumeConfig } from "../lib/apps";
 import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, connServers, superseded, templateName, type Inventory } from "../lib/golden";
@@ -274,19 +273,19 @@ function stageCandidates(dir: string) {
   writeFileSync(dir + "/orbit-hub", hub, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
   writeFileSync(dir + "/orbit-dns", "candidate resolver", { mode: 0o755 });
+  writeFileSync(dir + "/orbit-bus", "candidate bus", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
   const commit = testStamp(build_sha);
   writeFileSync(dir + "/orbit-hub-b", hub.replace(build_sha, commit), { mode: 0o755 });
   const release = { commit, sha256: hash(dir + "/orbit-hub-b") };
-  const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns"].map(output).join("\n"));
+  const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus"].map(output).join("\n"));
   writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates, release }));
   return { build_sha, candidates, release, hubOnly: output("orbit-hub") };
 }
 
 function up(dir: string, incus: string, settings: Record<string, string> = {}, topology = "control") {
   writeFileSync(dir + "/incus", "#!/bin/sh\n" + incus, { mode: 0o755 });
-  writeFileSync(dir + "/nats-server", `#!/bin/sh\necho "nats-server: v${pinnedNats()}"\n`, { mode: 0o755 });
   return Bun.spawnSync(
     [process.execPath, "proofs/world.ts", "up", "--topology", topology, "--state", dir + "/state"],
     {
@@ -297,7 +296,6 @@ function up(dir: string, incus: string, settings: Record<string, string> = {}, t
         WORLD_MACHINE_FINGERPRINT: "f".repeat(64),
         WORLD_RUNNER_FORWARDING: "0",
         WORLD_RECEIPT: dir + "/receipt",
-        ORBIT_TEST_NATS_SERVER: dir + "/nats-server",
         ...settings,
       },
       timeout: 4000,
@@ -321,38 +319,6 @@ test("up rejects an Agent replaced before provisioning even when Hub reports HEA
     expect(existsSync(dir + "/state")).toBe(false);
     expect(existsSync(dir + "/contacted")).toBe(false);
     expect(result.stderr.toString()).toContain("orbit-agent does not match");
-  } finally {
-    rmSync(dir, { recursive: true });
-  }
-});
-
-test("a world takes the pinned nats-server only: the named one, the runtime's, then PATH's", () => {
-  const pinned = pinnedNats();
-  expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
-  expect(() => pinnedNats("pub const OTHER: u8 = 1;")).toThrow("pins no nats-server");
-  const asked: string[][] = [];
-  const pick = (named: string | undefined, runtime: boolean, path: string | null, version = "nats-server: v" + pinned) =>
-    natsServer({ ORBIT_TEST_NATS_SERVER: named }, (file) => runtime && file === runtimeNats, () => path, (args) => (asked.push(args), version));
-  expect(pick("/named", true, "/path")).toBe("/named");
-  expect(pick(undefined, true, "/path")).toBe(runtimeNats);
-  expect(pick("", false, "/path")).toBe("/path");
-  expect(asked).toEqual([["/named", "-v"], [runtimeNats, "-v"], ["/path", "-v"]]);
-  expect(() => pick(undefined, false, null)).toThrow("no nats-server found");
-  // An older one is refused by name and version, wherever it was found, and never replaced by the next.
-  for (const [named, runtime] of [["/named", true], [undefined, true], [undefined, false]] as const)
-    for (const version of ["nats-server: v2.14.10", `nats-server: v${pinned}-beta.1`, ""])
-      expect(() => pick(named, runtime, "/path", version)).toThrow(`Orbit pins nats-server ${pinned}`);
-});
-
-test("up refuses another nats-server before it makes anything", () => {
-  const dir = mkdtempSync(tmpdir() + "/proof-");
-  try {
-    stageCandidates(dir);
-    writeFileSync(dir + "/old-nats", "#!/bin/sh\necho 'nats-server: v2.14.10'\n", { mode: 0o755 });
-    const result = up(dir, 'touch "$WORLD_BIN/contacted"\nexit 1\n', { ORBIT_TEST_NATS_SERVER: dir + "/old-nats" });
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain('old-nats is "nats-server: v2.14.10"');
-    expect([existsSync(dir + "/state"), existsSync(dir + "/contacted")]).toEqual([false, false]);
   } finally {
     rmSync(dir, { recursive: true });
   }
@@ -721,7 +687,6 @@ test("a run selects proofs by topology, world and name", () => {
     selected: { app: catalog.app },
     base: 2,
     slots: undefined,
-    rustLive: false,
     out: "/x",
   });
   for (const name of ["a", "control"]) expect(picked("--world", name)).toEqual(control);

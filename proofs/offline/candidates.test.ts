@@ -12,10 +12,10 @@ const binary = (commit: string) => "#!/bin/sh\necho orbit-hub " + commit + "\n";
 const stamp = testStamp(build_sha);
 const a = { commit: build_sha, sha256: digest(binary(build_sha)) };
 const b = { commit: stamp, sha256: digest(binary(stamp)) };
-const candidates = { "orbit-hub": a.sha256, "orbit-agent": digest("Agent"), "orbit-dns": digest("Resolver") };
+const candidates = { "orbit-hub": a.sha256, "orbit-agent": digest("Agent"), "orbit-dns": digest("Resolver"), "orbit-bus": digest("Bus") };
 
 test("proof builds select Cargo packages independently of emitted binaries", () => {
-  const packages = { "orbit-hub": "orbit-hub", "orbit-agent": "orbit-agent", "orbit-dns": "orbit-dns" };
+  const packages = { "orbit-hub": "orbit-hub", "orbit-agent": "orbit-agent", "orbit-dns": "orbit-dns", "orbit-bus": "orbit-bus" };
   expect(cargoArgs(["orbit-hub", "orbit-agent"], packages)).toEqual([
     "-p",
     "orbit-hub",
@@ -33,6 +33,7 @@ test("candidate package selectors match every Cargo manifest", () => {
     ["hub", "orbit-hub"],
     ["agent", "orbit-agent"],
     ["dns", "orbit-dns"],
+    ["orbit-bus", "orbit-bus"],
   ] as const) {
     const manifest = readFileSync(`crates/${crate}/Cargo.toml`, "utf8");
     const { package: pkg } = Bun.TOML.parse(manifest) as { package: { name: string } };
@@ -48,6 +49,7 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
     writeFileSync(hub + "-b", binary(b.commit), { mode: 0o755 });
     writeFileSync(dir + "/orbit-agent", "Agent");
     writeFileSync(dir + "/orbit-dns", "Resolver");
+    writeFileSync(dir + "/orbit-bus", "Bus");
     const release = { commit: b.commit, sha256: hash(hub + "-b") };
     const locked = { ...candidates, "orbit-hub": hash(hub) };
     const build = { build_sha, candidates: locked, release };

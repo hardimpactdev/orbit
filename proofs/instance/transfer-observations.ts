@@ -105,12 +105,12 @@ ${prod ? "" : `git -c safe.directory=/srv/workspace ls-files --others --exclude-
 }
 
 // The nested pools always share one outer Btrfs filesystem. In a disposable world
-// JetStream and both archive staging directories are on it too. Otherwise those are
+// both archive staging directories are on it too. Otherwise those are
 // on the shared pool, and the tightest filesystem sets the limit.
 export function freeDisk(w: World) {
   const read = (guest: Guest, path: string) =>
     exec(w, guest, ["df", "-B1", "--output=used,avail", path]).split("\n").at(-1)!.trim().split(/\s+/).map(Number);
-  const samples = [read("gateway", "/var/lib/nats")];
+  const samples = [read("gateway", "/var/lib/orbit")];
   if (w.pool) samples.push(read("app-a", "/var/lib/orbit/" + spec(w).pools!["app-a"]![0]));
   return {
     used: samples.reduce((sum, [used]) => sum + used, 0),

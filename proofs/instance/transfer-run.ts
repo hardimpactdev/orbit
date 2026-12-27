@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { isIPv4 } from "node:net";
-import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
+import { api, get, observe, uuid, operationFact } from "../lib/api";
 import { sampleInventory } from "../lib/containers";
 import { withCleanup } from "../lib/diagnostics";
 import type { Observations } from "../lib/evidence";
@@ -141,7 +141,7 @@ function counter(w: World) {
   const disk = freeDisk(w);
   const peak = { ...disk };
   facts.push({ run, payload, disk, peak });
-  // Export, two JetStream copies, import staging and expanded destination.
+  // Export, the staged copy on each Node, import staging and expanded destination.
   expect(payload).toBeGreaterThan(0);
   expect(Math.min(disk.free, disk.backing)).toBeGreaterThanOrEqual(
     5 * Math.max(payload, 256 * 2 ** 20) + 2 ** 30,
@@ -154,112 +154,102 @@ function counter(w: World) {
   const terminal = await withCleanup(
     async () => {
       await until("baseline HTTPS", 15, () => peer.samples().length >= width);
-      const channel = await subscribe(w);
-      try {
-        expect(channel.pong).toBe(true);
-        if (abort) {
-          // Only backend probes originating on the destination cross this hook.
-          exec(
-            w,
-            destination,
-            ["nft", "-f", "-"],
-            `
+      if (abort) {
+        // Only backend probes originating on the destination cross this hook.
+        exec(
+          w,
+          destination,
+          ["nft", "-f", "-"],
+          `
 create table inet ${w.id}
 add chain inet ${w.id} output { type filter hook output priority -10; policy accept; }
 add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject with tcp reset
 `,
-          );
-          armed = true;
-          const initial = counter(w);
-          facts.push({ initial });
-          expect(initial).toBe(0);
-        }
-        const start = Date.now();
-        const { status, data, code } = api(
-          w,
-          base + "/transfer",
-          "POST",
-          { node: destination },
-          crypto.randomUUID(),
         );
-        const admitted = Date.now();
-        facts.push({ start, admitted, status, code, id: data?.id });
-        expect(status).toBe(202);
-        expect(data.id).toMatch(uuid);
-        const read = () => get(w, "/operations/" + data.id);
-        const first = read();
-        facts.push(operationFact(first));
-        expect(first.id).toBe(data.id);
-        expect(["queued", "running"]).toContain(first.status);
-        expect(first.input.transfer).toBe(data.input.transfer);
-        const result = await observe(
-          data.id,
-          channel.events,
-          () => {
-            const op = read();
-            if (op.status !== "running") return op;
-            const d = freeDisk(w);
-            peak.used = Math.max(peak.used, d.used);
-            peak.free = Math.min(peak.free, d.free);
-            peak.backing = Math.min(peak.backing, d.backing);
-            if (abort && !drainedAt) {
-              const stopped = sampleInventory(w, source, true)?.find((c) => c.name === container);
-              if (
-                stopped?.status === "Stopped" &&
-                stopped.autostart === "false" &&
-                peer
-                  .samples()
-                  .some((p) => p.target === w.ips[source] && p.start >= admitted && p.status === 503)
-              ) {
-                drainedAt = Date.now();
-                const hits = counter(w);
-                facts.push({ drainedAt, stopped, hits });
-                expect(hits).toBe(0);
-                expect(stopped.address).toBeNull();
-                expect(stopped.artifact).toBe(deploys[1].artifact);
-              }
-            } else if (abort && !hitAt) {
-              const imported = sampleInventory(w, destination, true)?.find((c) => c.name === container);
-              if (imported?.status === "Running" && imported.address) {
-                const hits = counter(w);
-                if (hits > 0) {
-                  hitAt = Date.now();
-                  facts.push({ hitAt, hits, imported });
-                  expect(imported.autostart).toBe("false");
-                  expect(imported.commit).toBe(live);
-                  expect(imported.artifact).toBe(deploys[1].artifact);
-                  expect(imported.deployment).toBe(deploys[1].id);
-                  const { node, address } = get(w, base);
-                  const routes = get(w, "/routes?instance=" + id);
-                  facts.push({ node, address, routes });
-                  expect(node).toBe(source);
-                  expect(address).toBe(before.address);
-                  expect(routes[0].id).toBe(before.route);
-                  expect(routes[0].node).toBe(source);
-                  const local = readiness(w, container);
-                  facts.push({ local });
-                  expect(local.status).toBe(200);
-                  expect(local.body_sha256).toBe(marker(w, "B"));
-                }
+        armed = true;
+        const initial = counter(w);
+        facts.push({ initial });
+        expect(initial).toBe(0);
+      }
+      const start = Date.now();
+      const { status, data, code } = api(
+        w,
+        base + "/transfer",
+        "POST",
+        { node: destination },
+        crypto.randomUUID(),
+      );
+      const admitted = Date.now();
+      facts.push({ start, admitted, status, code, id: data?.id });
+      expect(status).toBe(202);
+      expect(data.id).toMatch(uuid);
+      const read = () => get(w, "/operations/" + data.id);
+      const first = read();
+      facts.push(operationFact(first));
+      expect(first.id).toBe(data.id);
+      expect(["queued", "running"]).toContain(first.status);
+      expect(first.input.transfer).toBe(data.input.transfer);
+      const result = await observe(
+        data.id,
+        () => {
+          const op = read();
+          if (op.status !== "running") return op;
+          const d = freeDisk(w);
+          peak.used = Math.max(peak.used, d.used);
+          peak.free = Math.min(peak.free, d.free);
+          peak.backing = Math.min(peak.backing, d.backing);
+          if (abort && !drainedAt) {
+            const stopped = sampleInventory(w, source, true)?.find((c) => c.name === container);
+            if (
+              stopped?.status === "Stopped" &&
+              stopped.autostart === "false" &&
+              peer
+                .samples()
+                .some((p) => p.target === w.ips[source] && p.start >= admitted && p.status === 503)
+            ) {
+              drainedAt = Date.now();
+              const hits = counter(w);
+              facts.push({ drainedAt, stopped, hits });
+              expect(hits).toBe(0);
+              expect(stopped.address).toBeNull();
+              expect(stopped.artifact).toBe(deploys[1].artifact);
+            }
+          } else if (abort && !hitAt) {
+            const imported = sampleInventory(w, destination, true)?.find((c) => c.name === container);
+            if (imported?.status === "Running" && imported.address) {
+              const hits = counter(w);
+              if (hits > 0) {
+                hitAt = Date.now();
+                facts.push({ hitAt, hits, imported });
+                expect(imported.autostart).toBe("false");
+                expect(imported.commit).toBe(live);
+                expect(imported.artifact).toBe(deploys[1].artifact);
+                expect(imported.deployment).toBe(deploys[1].id);
+                const { node, address } = get(w, base);
+                const routes = get(w, "/routes?instance=" + id);
+                facts.push({ node, address, routes });
+                expect(node).toBe(source);
+                expect(address).toBe(before.address);
+                expect(routes[0].id).toBe(before.route);
+                expect(routes[0].node).toBe(source);
+                const local = readiness(w, container);
+                facts.push({ local });
+                expect(local.status).toBe(200);
+                expect(local.body_sha256).toBe(marker(w, "B"));
               }
             }
-            return op;
-          },
-          900000,
-          250,
-        );
-        facts.push({
-          op: operationFact(result.op),
-          update: result.update,
-          transport: result.transport,
-          terminal: result.readAt,
-        });
-        if (abort) facts.push({ hits: counter(w) });
-        await until("post-transfer HTTPS", 15, () => peer.samples().at(-width)!.start >= result.readAt);
-        return { ...result, start, admitted, first };
-      } finally {
-        channel.close();
-      }
+          }
+          return op;
+        },
+        900000,
+      );
+      facts.push({
+        op: operationFact(result.op),
+        terminal: result.readAt,
+      });
+      if (abort) facts.push({ hits: counter(w) });
+      await until("post-transfer HTTPS", 15, () => peer.samples().at(-width)!.start >= result.readAt);
+      return { ...result, start, admitted, first };
     },
     () =>
       withCleanup(
@@ -277,7 +267,7 @@ add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject 
       ),
   );
 
-  const { first, op, update, transport, start, admitted, readAt } = terminal;
+  const { first, op, start, admitted, readAt } = terminal;
   expect(op.kind).toBe("instance.transfer");
   expect(op.node).toBe(source);
   expect(op.status).toBe(abort ? "failed" : "succeeded");
@@ -286,13 +276,6 @@ add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject 
   expect(op.input.transfer).toBe(first.input.transfer);
   expect(op.input.address).toBe(before.address);
   expect(op.input.commit ?? null).toBe(prod ? live : null);
-  expect(transport).toBe("operation.updated");
-  expect(update?.subject).toBe("orbit.events.operation.updated");
-  expect(update?.id).toBe(op.id);
-  expect(update?.operation).toBe(op.id);
-  expect(update?.status).toBe(op.status);
-  expect(update?.node).toBe(source);
-  expect(update?.kind).toBe(op.kind);
   const after = placement(abort ? source : destination);
   expect(after.route).toBe(before.route);
   if (abort) {

@@ -160,7 +160,7 @@ test("diff requires exactly one --chart family/command before reading proof stat
 test("binding checks the expected chart independently of the world, build and process identities", () => {
   const build = {
     build_sha: "b".repeat(40),
-    candidates: { "orbit-hub": "c".repeat(64), "orbit-agent": "d".repeat(64), "orbit-dns": "f".repeat(64) },
+    candidates: { "orbit-hub": "c".repeat(64), "orbit-agent": "d".repeat(64), "orbit-dns": "f".repeat(64), "orbit-bus": "9".repeat(64) },
   };
   const w = {
     id: "op123456789abc",

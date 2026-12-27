@@ -39,10 +39,9 @@ import {
   resolveConnServer,
   stageConnServer,
 } from "./apps";
-import { api, get, observe, Events, uuid } from "./api";
+import { api, get, observe, uuid } from "./api";
 import { phpPackages } from "./fixture";
 import * as golden from "./golden";
-import { natsServer } from "./nats";
 import { originRepository, originServer } from "../instance/fixtures";
 import { warmNodes } from "./warm";
 import { appNodes, databaseNodes, devNodes, hosts, rolesOf, spec, subnet, type Node, type Topology } from "./topology";
@@ -50,6 +49,8 @@ import { appNodes, databaseNodes, devNodes, hosts, rolesOf, spec, subnet, type N
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
 export const root = "/opt/orbit-hub";
+// The message bus runs beside the Hub until a proof gives a Node the `bus` role, which uses the same file and unit.
+export const busConfig = "/etc/orbit/bus.json";
 const hubDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
 const services = (w: World) =>
   [
@@ -149,11 +150,10 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
   await settle(
     guests.map(async (guest) => {
       if (guest !== "gateway") return void (await push(guest, bin + "/orbit-agent", agent + "/orbit-agent"));
-      const nats = natsServer();
       const managed = w.release && layout(w);
       await push(guest, bin + "/orbit-hub", managed ? managed.initial : runtime + "/orbit-hub");
       await push(guest, bin + "/orbit-agent", "/opt/orbit-agent/candidate/bin/orbit-agent");
-      await push(guest, nats, runtime + "/nats-server");
+      await push(guest, bin + "/orbit-bus", runtime + "/orbit-bus");
       if (!managed) return;
       await push(guest, bin + "/orbit-hub-b", managed.upload + "/orbit-hub");
       const name = w.id + "-gateway";
@@ -185,7 +185,7 @@ ORBIT_BW_SHA256=${hash("proofs/fixtures/vault.py")}`;
 
 async function configure(w: World, cidr: string) {
   const hub = hubDir(w);
-  const unit = readFileSync("crates/agent/assets/systemd/nats-server.service", "utf8");
+  const unit = readFileSync("crates/agent/assets/systemd/orbit-bus.service", "utf8");
   const managed = !!w.release;
   const ip = w.ips.gateway;
   script(
@@ -193,9 +193,6 @@ async function configure(w: World, cidr: string) {
     "gateway",
     `
 install -d ${runtime} /opt/orbit-agent/candidate/bin /etc/orbit/ssh /var/lib/orbit
-useradd --system --user-group --home-dir /var/lib/nats --shell /usr/sbin/nologin nats
-install -d -o nats -g nats -m0700 /var/lib/nats
-install -d -o root -g nats -m0750 /etc/nats
 ln -s candidate /opt/orbit-agent/current
 ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/hub
 `,
@@ -221,34 +218,23 @@ ORBIT_DOMAIN_SUFFIX=test
 ORBIT_LISTEN=0.0.0.0:8080
 ${github}
 ${managed ? external(ip) : vault()}
-ORBIT_NATS_URL=nats://127.0.0.1:4222
-ORBIT_AGENT_NATS_URL=nats://${ip}:4222
 ORBIT_SUBJECT_PREFIX=orbit
 ORBIT_SERVING_NODE=gateway
 ORBIT_SERVING_ADDRESS=${ip}
 ORBIT_WIREGUARD_CIDR=${cidr}
-ORBIT_REALTIME_URL=wss://${ip}:8443
-ORBIT_NATS_WS_PEM=/etc/nats/ws.pem
 ENV
 set -a
 source /etc/orbit/hub.env
 set +a
-echo '${managed ? "server_name: proof-hub\n" : ""}listen: 0.0.0.0:4222
-jetstream { store_dir: "/var/lib/nats" }
-${managed ? "http: 127.0.0.1:8222" : ""}
-include "nats-auth.conf"' >/etc/nats/nats.conf
-${hub}/orbit-hub nats-config >/etc/nats/nats-auth.conf
-${managed ? `echo 'max_connections: 43210' >>/etc/nats/nats-auth.conf` : ""}
-chown root:nats /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
-chmod 0640 /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
+${hub}/orbit-hub bus-config >${busConfig}
 umask 022
-sed -e 's|{{binary}}|${runtime}/nats-server|' -e 's|{{config}}|/etc/nats/nats.conf|' >/etc/systemd/system/nats-server.service <<'UNIT'
+sed -e 's|{{prefix}}|orbit|' -e 's|{{binary}}|${runtime}/orbit-bus|' -e 's|{{config}}|${busConfig}|' >/etc/systemd/system/orbit-bus.service <<'UNIT'
 ${unit}
 UNIT
 cat >/etc/systemd/system/orbit-hub.service <<UNIT
 [Unit]
-After=nats-server.service
-Wants=nats-server.service
+After=orbit-bus.service
+Wants=orbit-bus.service
 [Service]
 EnvironmentFile=/etc/orbit/hub.env
 ${managed ? "EnvironmentFile=-/opt/orbit-hub/current/proof.env" : ""}
@@ -258,15 +244,7 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 UNIT
-cat >/etc/systemd/system/events.service <<UNIT
-[Unit]
-After=nats-server.service
-[Service]
-ExecStart=/usr/bin/socat TCP4-LISTEN:8444,reuseaddr,fork TCP4:${ip}:8443
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl enable --now nats-server orbit-hub events
+systemctl enable --now orbit-bus orbit-hub
 `,
     120,
   );
@@ -372,7 +350,7 @@ function admitNode(w: World, name: Node): string {
 }
 
 async function waitForNode(w: World, id: string, remaining: number) {
-  const { op } = await observe(id, new Events(), () => get(w, "/operations/" + id), remaining);
+  const { op } = await observe(id, () => get(w, "/operations/" + id), remaining);
   return op;
 }
 
@@ -555,7 +533,7 @@ async function enrolledWorld(w: World) {
     await originServer(w);
     for (const node of devNodes(w)) stageConnServer(w, node);
   }
-  console.error("Configuring Hub and NATS");
+  console.error("Configuring Hub and message bus");
   // A managed world keeps its bridge a small part of the WireGuard network, so that a
   // Node's address on the tunnel can differ from the one on the bridge.
   const [a, b, c] = w.ips.gateway.split(".");
@@ -754,7 +732,6 @@ export async function manage(action: string, path: string, topology?: Topology, 
     if (!image_fingerprint || !/^[0-9a-f]{64}$/.test(image_fingerprint))
       throw Error("missing or invalid proof image fingerprint");
     golden.checkHost();
-    natsServer();
     const machine_fingerprint = process.env.WORLD_MACHINE_FINGERPRINT;
     if (spec({ topology }).machines && !/^[0-9a-f]{64}$/.test(machine_fingerprint ?? ""))
       throw Error("missing or invalid proof machine fingerprint");

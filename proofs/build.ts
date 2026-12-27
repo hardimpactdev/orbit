@@ -17,6 +17,7 @@ const RELEASE_PACKAGES = {
   "orbit-hub": "orbit-hub",
   "orbit-agent": "orbit-agent",
   "orbit-dns": "orbit-dns",
+  "orbit-bus": "orbit-bus",
 };
 type Binary = keyof typeof RELEASE_PACKAGES;
 
@@ -83,7 +84,7 @@ if (import.meta.main) {
   }
   rmSync(path, { force: true });
 
-  const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent", "orbit-dns"]));
+  const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus"]));
   // Cargo uses the same output name for both builds. Keep A and Agent at the
   // paths used by the firewall proof. Only B has a synthetic version stamp.
   const hub = dir + "/orbit-hub";

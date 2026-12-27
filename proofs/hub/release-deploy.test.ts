@@ -4,11 +4,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { root } from "../lib/world";
 import { command, exec, script, until } from "../lib/incus";
-import { api, get, request, subscribe, observe, uuid, operationFact, ruleFact } from "../lib/api";
+import { api, get, request, observe, uuid, operationFact, ruleFact } from "../lib/api";
 import { lifecycle } from "../lib/lifecycle";
 import { adoptApp, dir, front, outside, requests, storage } from "../lib/outside";
 import { listen, probe } from "../lib/traffic";
-import { brokerSample, hubSample, health, processSample } from "../lib/probes";
+import { busSample, hubSample, health, processSample } from "../lib/probes";
 import { record } from "../lib/evidence";
 import { withCleanup } from "../lib/diagnostics";
 import { bin, type Release } from "../lib/candidates";
@@ -32,12 +32,11 @@ test(
       const rules = new Map<number, { id: string; label: string; port: string }>();
       const releases = new Map<number, { operationId: string; outcome: string; sha: string }>();
       const pids = new Set<number>();
-      const baseline = brokerSample(w);
+      const baseline = busSample(w);
       facts.push({ baseline });
       expect(baseline.pid).toBeGreaterThan(0);
       expect(baseline.after).toBe(baseline.pid);
-      expect(baseline.max_connections).toBe(43210);
-      expect(baseline.sha256).not.toBe(baseline.clean);
+      expect(baseline).toMatchObject({ exe: w.candidates["orbit-bus"], mode: "root:root:600" });
 
       function serving(expected: Release, unhealthy = false) {
         const sample = hubSample(w);
@@ -76,41 +75,29 @@ test(
         }
         expect(connect("node-a")).toBe("connect=0");
         expect(connect("allowed")).toBe("connect=124");
-        const channel = await subscribe(w);
-        try {
-          expect(channel.pong).toBe(true);
-          const body = {
-            action: "allow",
-            protocol: "tcp",
-            port: String(port),
-            source: w.ips.allowed + "/32",
-            label: i === 1 ? "sentinel-on-b" : "release-" + i,
-          };
-          const { status, data, code } = api(w, firewall, "POST", body);
-          facts.push({ body, status, code, id: data?.id });
-          expect(status).toBe(202);
-          expect(data.id).toMatch(uuid);
-          const { op, update, transport } = await observe(data.id, channel.events, () => operation(data.id));
-          facts.push({ op: operationFact(op), update, transport });
-          expect(transport).toBe("operation.updated");
-          expect(update?.subject).toBe("orbit.events.operation.updated");
-          expect(update?.id).toBe(data.id);
-          expect(update?.operation).toBe(data.id);
-          expect(update?.kind).toBe("firewall.allow");
-          expect(update?.node).toBe("node-a");
-          expect(update?.status).toBe("succeeded");
-          expect(op.kind).toBe("firewall.allow");
-          expect(op.status).toBe("succeeded");
-          expect(op.result.outcome).toBe("applied");
-          expect(op.result.rule_id).toBe(data.input.rule_id);
-          expect(op.result.rule_id).toBeGreaterThan(0);
-          expect(rules.has(op.result.rule_id)).toBe(false);
-          rules.set(op.result.rule_id, { id: data.id, label: body.label, port: body.port });
-          expect(connect("allowed")).toBe("connect=0");
-          expect(connect("denied")).toBe("connect=124");
-        } finally {
-          channel.close();
-        }
+        const body = {
+          action: "allow",
+          protocol: "tcp",
+          port: String(port),
+          source: w.ips.allowed + "/32",
+          label: i === 1 ? "sentinel-on-b" : "release-" + i,
+        };
+        const { status, data, code } = api(w, firewall, "POST", body);
+        facts.push({ body, status, code, id: data?.id });
+        expect(status).toBe(202);
+        expect(data.id).toMatch(uuid);
+        const { op } = await observe(data.id, () => operation(data.id));
+        facts.push({ op: operationFact(op) });
+        expect(op.node).toBe("node-a");
+        expect(op.kind).toBe("firewall.allow");
+        expect(op.status).toBe("succeeded");
+        expect(op.result.outcome).toBe("applied");
+        expect(op.result.rule_id).toBe(data.input.rule_id);
+        expect(op.result.rule_id).toBeGreaterThan(0);
+        expect(rules.has(op.result.rule_id)).toBe(false);
+        rules.set(op.result.rule_id, { id: data.id, label: body.label, port: body.port });
+        expect(connect("allowed")).toBe("connect=0");
+        expect(connect("denied")).toBe("connect=124");
         const stored = get(w, "/firewall-rules?node=node-a")[0].rules.map(ruleFact);
         facts.push({ stored });
         for (const [rule, { id, label, port }] of rules) {
@@ -247,7 +234,7 @@ echo killed`,
           expect(JSON.parse(plain.slice(plain.indexOf("{")))).toMatchObject({ status: "ok", version: a.commit });
 
           const first = ok("GET", "/hub/status").data;
-          expect(first).toMatchObject({ version: a.commit, nats_connected: true, database_ok: true, nodes: { total: 3, online: 2 } });
+          expect(first).toMatchObject({ version: a.commit, bus_connected: true, database_ok: true, nodes: { total: 3, online: 2 } });
           expect(Date.parse(first.started_at)).toBeFinite();
           const again = ok("GET", "/hub/status").data;
           expect(again.uptime_secs).toBeGreaterThanOrEqual(first.uptime_secs);
@@ -529,34 +516,21 @@ mkdir -p hub-backups/proof; echo kept >hub-backups/proof/hub.db.age; touch -d '9
       await section("surface", surface);
       await section("automation", () => automation(false));
 
-      const control = await subscribe(w);
-      try {
-        expect(control.pong).toBe(true);
-        const deny = api(w, firewall, "POST", {
-          action: "deny",
-          port: firstPort + ":" + (firstPort + 4),
-          protocol: "tcp",
-          source: "any",
-        });
-        facts.push({ deny: deny.status, code: deny.code, id: deny.data?.id });
-        expect(deny.status).toBe(202);
-        expect(deny.data.id).toMatch(uuid);
-        const { op, update, transport } = await observe(deny.data.id, control.events, () =>
-          operation(deny.data.id),
-        );
-        facts.push({ op: operationFact(op), transport, update });
-        expect(transport).toBe("operation.updated");
-        expect(update?.subject).toBe("orbit.events.operation.updated");
-        expect(update?.kind).toBe("firewall.deny");
-        expect(update?.node).toBe("node-a");
-        expect(update?.operation).toBe(deny.data.id);
-        expect(update?.id).toBe(deny.data.id);
-        expect(update?.status).toBe("succeeded");
-        expect(op.status).toBe("succeeded");
-        expect(op.result.outcome).toBe("applied");
-      } finally {
-        control.close();
-      }
+      const deny = api(w, firewall, "POST", {
+        action: "deny",
+        port: firstPort + ":" + (firstPort + 4),
+        protocol: "tcp",
+        source: "any",
+      });
+      facts.push({ deny: deny.status, code: deny.code, id: deny.data?.id });
+      expect(deny.status).toBe(202);
+      expect(deny.data.id).toMatch(uuid);
+      const { op } = await observe(deny.data.id, () => operation(deny.data.id));
+      facts.push({ op: operationFact(op) });
+      expect(op.kind).toBe("firewall.deny");
+      expect(op.node).toBe("node-a");
+      expect(op.status).toBe("succeeded");
+      expect(op.result.outcome).toBe("applied");
 
       for (const [i, id] of [
         "baseline",
@@ -577,14 +551,14 @@ mkdir -p hub-backups/proof; echo kept >hub-backups/proof/hub.db.age; touch -d '9
         const expected = i === 1 ? b : a;
         const pid = serving(expected);
         if (!i) expect(pid).toBe(hub.pid);
-        const { version, database_ok, nats_connected } = get(w, "/hub/status");
+        const { version, database_ok, bus_connected } = get(w, "/hub/status");
         const { current_sha, current_release, pause } = get(w, "/hub/release-automation");
-        facts.push({ id, version, database_ok, nats_connected, current_sha, pause });
+        facts.push({ id, version, database_ok, bus_connected, current_sha, pause });
         expect(version).toBe(expected.commit);
         expect(current_sha).toBe(expected.commit);
         expect(current_release).toBe(expected.commit.slice(0, 12));
         expect(database_ok).toBe(true);
-        expect(nats_connected).toBe(true);
+        expect(bus_connected).toBe(true);
         if (i >= 2) {
           expect(pause.reason).toBe(i === 2 ? "rollback" : "release_failed");
           expect(pause.record).toBe(release);
@@ -601,23 +575,10 @@ mkdir -p hub-backups/proof; echo kept >hub-backups/proof/hub.db.age; touch -d '9
           expect(stored.result.outcome).toBe(prior.outcome);
           expect(stored.status).toBe(prior.phases.run.status);
         }
-        await until("broker effective configuration", 15, () => {
-          const broker = brokerSample(w);
-          facts.push({ broker });
-          expect(broker.pid).toBe(baseline.pid);
-          expect(broker.after).toBe(baseline.pid);
-          expect(broker.gid).toMatch(/^[1-9]\d*$/);
-          expect(broker.dir).toBe(`0:${broker.gid}:750`);
-          expect(broker.store).toBe(`${broker.uid}:${broker.gid}:700`);
-          for (const file of [broker.config, broker.auth, broker.pem_mode])
-            expect(file).toBe(`0:${broker.gid}:640`);
-          expect(broker.sha256).toBe(i ? baseline.clean : baseline.sha256);
-          return (
-            !i ||
-            (broker.max_connections === 65536 &&
-              Date.parse(broker.config_load_time) > Date.parse(baseline.config_load_time))
-          );
-        });
+        // No release touches the bus: it is the same process with the same config, so every Node stays connected.
+        const bus = busSample(w);
+        facts.push({ bus });
+        expect(bus).toEqual(baseline);
         await traffic(i);
       }
 

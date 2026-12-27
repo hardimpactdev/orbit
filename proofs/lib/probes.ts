@@ -1,5 +1,8 @@
-import { exec, script, type World } from "./incus";
-import { root } from "./world";
+import { exec, script, type Guest, type World } from "./incus";
+import { busConfig, root } from "./world";
+
+// The guest that runs the Hub, whose Node has the same name.
+export const hubGuest = "gateway";
 
 // Keep both PID samples. A restart during hashing invalidates the observation.
 export function processSample(w: World, service: "orbit-agent" | "orbit-hub") {
@@ -46,38 +49,42 @@ export function hubSample(w: World) {
   return { process, current, staged, bridge, loopback, pid: Number(pid) };
 }
 
-export function brokerSample(w: World) {
-  // Project inside the guest. Neither the authorization file nor /varz
-  // (which includes connection details) belongs in command output.
-  const [pid, uid, gid, dir, store, config, auth, pem_mode, sha256, clean, limits, after] = script(
+// The message bus as it runs on `guest`. The digest stands for its config, which holds its key.
+export function busSample(w: World, guest: Guest = hubGuest) {
+  const [pid, exe, mode, config, after] = script(
     w,
-    "gateway",
+    guest,
     `
-systemctl show nats-server -p MainPID --value
-id -u nats
-getent group nats | cut -d: -f3
-stat -c '%u:%g:%a' /etc/nats /var/lib/nats /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
-sha256sum /etc/nats/nats-auth.conf | cut -d' ' -f1
-sed '/^max_connections: 43210$/d' /etc/nats/nats-auth.conf | sha256sum | cut -d' ' -f1
-curl -qfsS --noproxy '*' --max-time 2 http://127.0.0.1:8222/varz |
-  jq -er '[.max_connections, .config_load_time] | @tsv'
-systemctl show nats-server -p MainPID --value
+pid=$(systemctl show orbit-bus -p MainPID --value)
+echo "$pid"
+sha256sum "/proc/$pid/exe" | cut -d' ' -f1
+stat -c '%U:%G:%a' ${busConfig}
+sha256sum ${busConfig} | cut -d' ' -f1
+systemctl show orbit-bus -p MainPID --value
 `,
   ).split("\n");
-  const [max, config_load_time] = limits.split("\t");
+  return { pid: +pid, after: +after, exe, mode, config };
+}
+
+// What a running bus says about itself: who is connected, and how many the Hub's list names.
+export type BusReport = {
+  directory: { version: number; principals: number } | null;
+  connections: { principal: string; remote: string }[];
+  nodes_online: string[];
+  counters: Record<"delivered" | "missed" | "quota_refused" | "forbidden" | "refused_connections" | "revoked_connections", number>;
+};
+export function inspectBus(w: World, guest: Guest = hubGuest): BusReport {
+  const { directory, connections, nodes_online, counters } = JSON.parse(
+    script(
+      w,
+      guest,
+      `ORBIT_BUS_CONFIG=${busConfig} "$(readlink "/proc/$(systemctl show orbit-bus -p MainPID --value)/exe")" inspect quic://${w.ips[guest]}:4470`,
+    ),
+  );
   return {
-    pid: +pid,
-    after: +after,
-    uid,
-    gid,
-    dir,
-    store,
-    config,
-    auth,
-    pem_mode,
-    sha256,
-    clean,
-    max_connections: +max,
-    config_load_time,
+    directory: directory && { version: directory.version, principals: directory.principals },
+    connections: connections.map(({ principal, remote }: any) => ({ principal, remote })),
+    nodes_online,
+    counters,
   };
 }

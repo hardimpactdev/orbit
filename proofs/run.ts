@@ -6,9 +6,7 @@ import { checkHost, enabled as golden } from "./lib/golden";
 import { bin, sha, verifiedBuild } from "./lib/candidates";
 import { buildConnServer } from "./lib/conn-server";
 import { diagnostic, serialize } from "./lib/diagnostics";
-import { buildLive, runLive, type Live } from "./lib/live";
 import { command, incus, project, scoped, sharedPool, type World } from "./lib/incus";
-import { natsServer } from "./lib/nats";
 import { hosts, spec, worlds, type Topology } from "./lib/topology";
 
 // A lifecycle proof covers several operations. It names their charts in `covers`. `conn` marks one
@@ -117,10 +115,10 @@ export const catalog: Record<Topology, Proof[]> = {
       seconds: 60,
     },
     {
-      test: "realtime/broker",
+      test: "realtime/bus",
       chart: "realtime/auth",
-      covers: ["realtime/show", "node/role-relocate", "operation/show"],
-      seconds: 40,
+      covers: ["realtime/show", "node/bus-certificate", "node/role-relocate", "architecture/operation"],
+      seconds: 150,
     },
   ],
   "transfer-prod": [{ test: "instance/transfer-prod", chart: "instance/transfer", seconds: 220 }],
@@ -403,20 +401,15 @@ export type Result = Pick<Lane, "name"> & Partial<Lane> & { ok: boolean; ms: num
 export type Selection = Partial<Record<Topology, Proof[]>>;
 
 const usage =
-  "usage: bun proofs/run.ts [TOPOLOGY ...] [--world a|b|c|all] [--only NAME[,NAME...]] [--shard INDEX/TOTAL] [--slot 0-9] [--world-slots 1-10] [--rust-live] [--out DIR]";
+  "usage: bun proofs/run.ts [TOPOLOGY ...] [--world a|b|c|all] [--only NAME[,NAME...]] [--shard INDEX/TOTAL] [--slot 0-9] [--world-slots 1-10] [--out DIR]";
 export function parse(args: string[]) {
   const topologies = new Set<Topology>();
   const flags: Record<string, string> = {};
-  let rustLive = false;
   const isTopology = (name: string): name is Topology => Object.hasOwn(catalog, name);
   for (args = [...args]; args.length; ) {
     const arg = args.shift()!;
     if (isTopology(arg) && !topologies.has(arg)) {
       topologies.add(arg);
-      continue;
-    }
-    if (arg === "--rust-live" && !rustLive) {
-      rustLive = true;
       continue;
     }
     const value = args.shift();
@@ -434,8 +427,6 @@ export function parse(args: string[]) {
     if (!named.length && world !== "all") throw Error(usage);
     for (const name of named) topologies.add(name);
   }
-  // Without a filter it means only those tests, not also every world.
-  if (rustLive && !world && !only && !part && !topologies.size) return { selected: {}, base: +base, slots: undefined, rustLive, out };
   let picks = everyProof().filter(({ topology }) => !topologies.size || topologies.has(topology));
   if (only) {
     const wanted = only.split(",");
@@ -450,7 +441,7 @@ export function parse(args: string[]) {
   }
   const selected: Selection = {};
   for (const { topology, proof } of picks) (selected[topology] ??= []).push(proof);
-  return { selected, base: +base, slots: slots ? +slots : undefined, rustLive, out };
+  return { selected, base: +base, slots: slots ? +slots : undefined, out };
 }
 
 // `up` already attests, and each proof attests before and after itself, so a
@@ -537,11 +528,10 @@ function ensureImage(alias: string, ...kind: string[]) {
 }
 
 if (import.meta.main) {
-  const { selected, base, slots, rustLive, out: requested } = parse(Bun.argv.slice(2));
+  const { selected, base, slots, out: requested } = parse(Bun.argv.slice(2));
   // Without templates every world enrolls from scratch, which costs more than it saves.
   const plan = spread(selected, base, slots ?? (golden ? undefined : 1));
   checkHost();
-  if (rustLive) natsServer();
   const out = requested ?? mkdtempSync(tmpdir() + "/orbit-proofs-");
   mkdirSync(out, { recursive: true });
   const began = performance.now();
@@ -558,7 +548,6 @@ if (import.meta.main) {
   }
 
   if (plan.some((lane) => lane.proofs.some((proof) => proof.conn))) buildConnServer();
-  const live = rustLive ? buildLive() : undefined;
 
   const env: Record<string, string | undefined> = {
     ...process.env,
@@ -601,21 +590,7 @@ if (import.meta.main) {
     return code;
   }
 
-  async function rust(build: Live): Promise<Result> {
-    const start = performance.now();
-    const phases = await runLive(build, async (name, args, extra) => {
-      if (stopping) return { ok: false, output: "" };
-      const file = `${out}/rust-live-${name}.log`;
-      const ok = (await step(args, { ...env, ...extra }, openSync(file, "w"))) === 0;
-      return { ok, output: readFileSync(file, "utf8") };
-    });
-    const ok = phases.every((p) => p.ok);
-    console.error("rust-live      " + (ok ? "ok" : `FAILED, see ${out}/rust-live-*.log`));
-    return { name: "rust-live", ok, ms: Math.round(performance.now() - start), phases };
-  }
-
   const results = await Promise.all([
-    ...(live ? [rust(live)] : []),
     ...plan.map((lane) => {
       const { name } = lane;
       return runLane(

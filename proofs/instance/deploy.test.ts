@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
+import { api, get, observe, uuid, operationFact } from "../lib/api";
 import { installedConnServer } from "../lib/apps";
 import { backend, capacity, inventory, sampleInventory, snapshots, type Container } from "../lib/containers";
 import { withCleanup } from "../lib/diagnostics";
@@ -56,158 +56,143 @@ test(
         }
         if (rev !== "A") publish(w, commit);
         facts.push({ rev, capacity: capacity(w, node) });
-        const channel = await subscribe(w);
         let candidate: ReturnType<typeof backend> | undefined;
-        try {
-          expect(channel.pong).toBe(true);
-          const start = Date.now();
-          const { status, data, code } = api(w, base + "/deploy", "POST", { commit });
-          const admitted = Date.now();
-          facts.push({ rev, start, admitted, status, code, id: data?.id });
-          expect(status).toBe(202);
-          expect(data.id).toMatch(uuid);
-          expect(data.input.commit).toBe(commit);
-          expect(data.input.instance_id).toBe(id);
-          const read = () => get(w, "/operations/" + data.id);
-          const first = read();
-          facts.push(operationFact(first));
-          expect(first.id).toBe(data.id);
-          expect(["queued", "running"]).toContain(first.status);
-          const {
-            op,
-            update,
-            transport,
-            readAt: terminal,
-          } = await observe(
-            data.id,
-            channel.events,
-            () => {
-              const current = read();
-              if (refused && !candidate && current.status === "running") {
-                const c = sampleInventory(w, node, true)?.find((c) => c.name === name(id, commit));
-                if (c?.status === "Running" && c.address) {
-                  // FrankenPHP may still be starting. Retain the actual /up response.
-                  try {
-                    const response = backend(w, node, c, domain, "/up");
-                    facts.push({ response });
-                    if (response.status_code === 500) candidate = response;
-                  } catch (error) {
-                    facts.push({ retry: error });
-                  }
+        const start = Date.now();
+        const { status, data, code } = api(w, base + "/deploy", "POST", { commit });
+        const admitted = Date.now();
+        facts.push({ rev, start, admitted, status, code, id: data?.id });
+        expect(status).toBe(202);
+        expect(data.id).toMatch(uuid);
+        expect(data.input.commit).toBe(commit);
+        expect(data.input.instance_id).toBe(id);
+        const read = () => get(w, "/operations/" + data.id);
+        const first = read();
+        facts.push(operationFact(first));
+        expect(first.id).toBe(data.id);
+        expect(["queued", "running"]).toContain(first.status);
+        const {
+          op,
+          readAt: terminal,
+        } = await observe(
+          data.id,
+          () => {
+            const current = read();
+            if (refused && !candidate && current.status === "running") {
+              const c = sampleInventory(w, node, true)?.find((c) => c.name === name(id, commit));
+              if (c?.status === "Running" && c.address) {
+                // FrankenPHP may still be starting. Retain the actual /up response.
+                try {
+                  const response = backend(w, node, c, domain, "/up");
+                  facts.push({ response });
+                  if (response.status_code === 500) candidate = response;
+                } catch (error) {
+                  facts.push({ retry: error });
                 }
               }
-              return current;
-            },
-            420000,
-          );
-          facts.push({ terminal, op: operationFact(op), update, transport });
-          windows.push({ rev, start, admitted, terminal });
-          expect(op.kind).toBe("instance.deploy");
-          expect(op.node).toBe(node);
-          expect(op.input.instance_id).toBe(id);
-          expect(op.input.commit).toBe(commit);
-          expect(op.status).toBe(error ? "failed" : "succeeded");
-          expect(op.error_code).toBe(error);
-          expect(transport).toBe("operation.updated");
-          expect(update?.subject).toBe("orbit.events.operation.updated");
-          expect(update?.id).toBe(data.id);
-          expect(update?.operation).toBe(data.id);
-          expect(update?.node).toBe(node);
-          expect(update?.kind).toBe(op.kind);
-          expect(update?.status).toBe(op.status);
+            }
+            return current;
+          },
+          420000,
+          1000,
+        );
+        facts.push({ terminal, op: operationFact(op) });
+        windows.push({ rev, start, admitted, terminal });
+        expect(op.kind).toBe("instance.deploy");
+        expect(op.node).toBe(node);
+        expect(op.input.instance_id).toBe(id);
+        expect(op.input.commit).toBe(commit);
+        expect(op.status).toBe(error ? "failed" : "succeeded");
+        expect(op.error_code).toBe(error);
 
-          const { address, container, release, node: owner, status: state } = get(w, base);
-          const selection = get(w, base + "/releases");
-          const history = get(w, base + "/deployments")[0];
-          const routes = get(w, "/routes?instance=" + id);
-          facts.push({ address, container, release, owner, state, selection, history, routes });
-          expect(owner).toBe(node);
-          expect(state).toBe("active");
-          expect(container).toBe(name(id, live));
-          expect(release.live).toBe(live);
-          expect(release.old).toBe(old);
-          expect(release.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
-          expect(selection.selected_release).toBe(live.slice(0, 12));
-          expect(selection.releases.map((r: any) => r.commit)).toEqual(old ? [live, old] : [live]);
-          for (const r of selection.releases) expect(r.selected).toBe(r.commit === live);
-          expect(routes).toHaveLength(1);
-          expect(routes[0].domain).toBe(domain);
-          expect(routes[0].node).toBe(node);
-          expect(routes[0].status).toBe("active");
-          expect(routes[0].instance_id).toBe(id);
-          expect(routes[0].targets).toEqual([id]);
-          expect(history.operation).toBe(op.id);
-          expect(history.instance_id).toBe(id);
-          expect(history.kind).toBe("deploy");
-          expect(history.commit).toBe(commit);
-          expect(history.from_commit).toBe(previous?.commit ?? null);
-          expect(history.status).toBe(op.status);
-          expect(history.error_code).toBe(error);
-          expect(history.failed_step).toBe(refused ? "ready" : rev === "C" ? "after" : null);
-          expect(history.selected_release).toBe(error ? null : selection.selected_release);
-          if (!error) {
-            expect(op.result.commit).toBe(commit);
-            expect(op.result.live).toBe(live);
-            expect(op.result.old).toBe(old);
-            expect(op.result.address).toBe(address);
-            expect(op.result.artifact).toBe(release.artifact);
-            expect(op.result.best_effort_failed).toEqual(rev === "D" ? ["post-check"] : []);
-            expect(history.best_effort_steps.map((s: any) => s.name)).toEqual(op.result.best_effort_failed);
-          }
-          const list = inventory(w, node, true);
-          facts.push({ list });
-          const active = list.find((c) => c.name === container)!;
-          expect(active?.status).toBe("Running");
-          expect(active.address).toBe(address);
-          expect(active.artifact).toBe(release.artifact);
-          expect(active.commit).toBe(live);
-          expect(active.deployment).toBe(refused ? previous?.deployment : op.id);
-          const response = backend(w, node, active, domain, "/");
-          facts.push({ response });
-          expect(response.head).toBe(live);
-          expect(response.status_code).toBe(200);
-          expect(response.body_sha256).toBe(marker(w, refused ? "A" : rev));
-          const prep = list.find((c) => c.name === "prepare-instance-" + id);
-          expect(prep).toBeDefined();
-          expect(list).toHaveLength(old ? 3 : 2);
-          const seals = snapshots(w, node, id);
-          facts.push({ seals });
-          expect(seals).toHaveLength(0);
-          if (old) {
-            const retained = list.find((c) => c.name === previous?.name);
-            expect(retained?.status).toBe("Stopped");
-            expect(retained?.commit).toBe(old);
-            expect(retained?.artifact).toBe(previous?.artifact);
-            expect(retained?.deployment).toBe(previous?.deployment);
-          }
-          if (refused) {
-            expect(candidate?.status_code).toBe(500);
-            expect(candidate?.head).toBe(commit);
-            expect(candidate?.commit).toBe(commit);
-            expect(candidate?.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
-            expect(candidate?.deployment).toBe(op.id);
-            expect(candidate?.address).not.toBe(address);
-            expect(candidate?.body_sha256).toBe(marker(w, "F"));
-            expect(list.some((c) => c.name === candidate?.name)).toBe(false);
-            expect(["Stopped", "Frozen"]).toContain(prep!.status);
-            expect(active.artifact).toBe(previous?.artifact);
-            expect(address).toBe(previous?.address);
-          }
-          previous = active;
-          await timed("release Process " + rev, around.work);
-          // A successful deploy reports live/old and named step failures, no outcome code.
-          outcomes.push({
-            id: paths[rev],
-            lane: "A",
-            operation: op.id,
-            status: op.status,
-            derived: !error,
-            code:
-              op.error_code ?? (op.result.best_effort_failed.length ? "verified_with_warning" : "verified"),
-          });
-        } finally {
-          channel.close();
+        const { address, container, release, node: owner, status: state } = get(w, base);
+        const selection = get(w, base + "/releases");
+        const history = get(w, base + "/deployments")[0];
+        const routes = get(w, "/routes?instance=" + id);
+        facts.push({ address, container, release, owner, state, selection, history, routes });
+        expect(owner).toBe(node);
+        expect(state).toBe("active");
+        expect(container).toBe(name(id, live));
+        expect(release.live).toBe(live);
+        expect(release.old).toBe(old);
+        expect(release.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
+        expect(selection.selected_release).toBe(live.slice(0, 12));
+        expect(selection.releases.map((r: any) => r.commit)).toEqual(old ? [live, old] : [live]);
+        for (const r of selection.releases) expect(r.selected).toBe(r.commit === live);
+        expect(routes).toHaveLength(1);
+        expect(routes[0].domain).toBe(domain);
+        expect(routes[0].node).toBe(node);
+        expect(routes[0].status).toBe("active");
+        expect(routes[0].instance_id).toBe(id);
+        expect(routes[0].targets).toEqual([id]);
+        expect(history.operation).toBe(op.id);
+        expect(history.instance_id).toBe(id);
+        expect(history.kind).toBe("deploy");
+        expect(history.commit).toBe(commit);
+        expect(history.from_commit).toBe(previous?.commit ?? null);
+        expect(history.status).toBe(op.status);
+        expect(history.error_code).toBe(error);
+        expect(history.failed_step).toBe(refused ? "ready" : rev === "C" ? "after" : null);
+        expect(history.selected_release).toBe(error ? null : selection.selected_release);
+        if (!error) {
+          expect(op.result.commit).toBe(commit);
+          expect(op.result.live).toBe(live);
+          expect(op.result.old).toBe(old);
+          expect(op.result.address).toBe(address);
+          expect(op.result.artifact).toBe(release.artifact);
+          expect(op.result.best_effort_failed).toEqual(rev === "D" ? ["post-check"] : []);
+          expect(history.best_effort_steps.map((s: any) => s.name)).toEqual(op.result.best_effort_failed);
         }
+        const list = inventory(w, node, true);
+        facts.push({ list });
+        const active = list.find((c) => c.name === container)!;
+        expect(active?.status).toBe("Running");
+        expect(active.address).toBe(address);
+        expect(active.artifact).toBe(release.artifact);
+        expect(active.commit).toBe(live);
+        expect(active.deployment).toBe(refused ? previous?.deployment : op.id);
+        const response = backend(w, node, active, domain, "/");
+        facts.push({ response });
+        expect(response.head).toBe(live);
+        expect(response.status_code).toBe(200);
+        expect(response.body_sha256).toBe(marker(w, refused ? "A" : rev));
+        const prep = list.find((c) => c.name === "prepare-instance-" + id);
+        expect(prep).toBeDefined();
+        expect(list).toHaveLength(old ? 3 : 2);
+        const seals = snapshots(w, node, id);
+        facts.push({ seals });
+        expect(seals).toHaveLength(0);
+        if (old) {
+          const retained = list.find((c) => c.name === previous?.name);
+          expect(retained?.status).toBe("Stopped");
+          expect(retained?.commit).toBe(old);
+          expect(retained?.artifact).toBe(previous?.artifact);
+          expect(retained?.deployment).toBe(previous?.deployment);
+        }
+        if (refused) {
+          expect(candidate?.status_code).toBe(500);
+          expect(candidate?.head).toBe(commit);
+          expect(candidate?.commit).toBe(commit);
+          expect(candidate?.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
+          expect(candidate?.deployment).toBe(op.id);
+          expect(candidate?.address).not.toBe(address);
+          expect(candidate?.body_sha256).toBe(marker(w, "F"));
+          expect(list.some((c) => c.name === candidate?.name)).toBe(false);
+          expect(["Stopped", "Frozen"]).toContain(prep!.status);
+          expect(active.artifact).toBe(previous?.artifact);
+          expect(address).toBe(previous?.address);
+        }
+        previous = active;
+        await timed("release Process " + rev, around.work);
+        // A successful deploy reports live/old and named step failures, no outcome code.
+        outcomes.push({
+          id: paths[rev],
+          lane: "A",
+          operation: op.id,
+          status: op.status,
+          derived: !error,
+          code:
+            op.error_code ?? (op.result.best_effort_failed.length ? "verified_with_warning" : "verified"),
+        });
       }
 
       await timed("deploy steps", around.deploySteps);

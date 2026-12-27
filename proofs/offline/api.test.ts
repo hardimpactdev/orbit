@@ -3,76 +3,21 @@ import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { admitted, Events, observe, operationFact, automaticTimings, operationTimings, relayUrl, resetTimings, ruleFact, stepCount } from "../lib/api";
+import { admitted, observe, operationFact, automaticTimings, operationTimings, resetTimings, ruleFact, stepCount } from "../lib/api";
 
-test("discovery accepts the Hub's serialized WSS URL and only its address", () => {
-  for (const suffix of ["", "/"])
-    expect(relayUrl("wss://192.0.2.1:8443" + suffix, "192.0.2.1")).toBe("wss://192.0.2.1:8444/");
-  expect(() => relayUrl("wss://192.0.2.2:8443/", "192.0.2.1")).toThrow();
+test("an Operation is followed to its own end, and never past its deadline", async () => {
+  const states = ["queued", "running", "failed"];
+  const { op, readAt } = await observe("a", () => ({ id: "a", status: states.shift() }), 1000, 1);
+  expect([op, states]).toEqual([{ id: "a", status: "failed" }, []]);
+  expect(readAt).toBeLessThanOrEqual(Date.now());
+  await expect(observe("a", () => ({ id: "b", status: "succeeded" }), 100, 1)).rejects.toThrow("wrong");
+  await expect(observe("a", () => ({ id: "a", status: "running" }), 5, 1)).rejects.toThrow("deadline");
 });
 
-test("fragmented NATS messages wake only the matching terminal Operation and fetch its result", async () => {
-  const events = new Events();
-  const msg = (id: string, status: string) => {
-    const body = JSON.stringify({ id, type: "operation.updated", data: { status } });
-    return `MSG orbit.events.operation.updated 1 ${Buffer.byteLength(body)}\r\n${body}\r\n`;
-  };
-  const bytes = Buffer.from("PING\r\n" + msg("a", "running") + msg("b", "failed") + msg("a", "succeeded"));
-  const sent: string[] = [];
-  const feed = (b: Buffer) =>
-    events.feed(
-      b,
-      (line) => sent.push(line),
-      () => {},
-    );
-  feed(bytes.subarray(0, -8));
-  expect(events.finished.has("a")).toBe(false);
-  feed(bytes.subarray(-8));
-  expect(sent).toEqual(["PONG\r\n"]);
-  const op = { id: "a", status: "succeeded", result: { outcome: "applied" } };
-  const result = await observe("a", events, () => op);
-  expect(result.transport).toBe("operation.updated");
-  expect(result.op).toEqual(op);
-});
-
-test("bounded HTTP fallback records transport and rejects unrelated Operations", async () => {
-  const events = new Events();
-  const result = await observe("a", events, () => ({ id: "a", status: "failed" }), 100, 0);
-  expect(result.transport).toBe("http");
-  await expect(observe("a", events, () => ({ id: "b" }), 100, 0)).rejects.toThrow("wrong");
-  await expect(observe("a", events, () => ({ id: "a", status: "running" }), 1, 0)).rejects.toThrow(
-    "deadline",
-  );
-});
-
-test("only a PONG and terminal MSG carry realtime evidence, without raw sensitive fields", () => {
+test("the facts of an Operation and of a rule hold no raw sensitive fields", () => {
   const secret = "synthetic-confidential";
-  const events = new Events();
-  const id = randomUUID();
-  const raw = {
-    id,
-    kind: "firewall.allow",
-    status: "succeeded",
-    node: "node-a",
-    error: secret,
-    result: { token: secret },
-    input: { key: secret },
-    message: secret,
-    phases: { run: {} },
-  };
-  const msg = JSON.stringify({ type: "operation.updated", id, data: raw });
-  const feed = (s: string) =>
-    events.feed(
-      Buffer.from(s),
-      () => {},
-      () => {},
-    );
-  feed("PING\r\n");
-  expect(events.pong).toBe(false);
-  feed("PONG\r\nMSG orbit.events.operation.updated 1 " + Buffer.byteLength(msg) + "\r\n" + msg + "\r\n");
-  expect(events.pong).toBe(true);
-  expect(events.updates.get(id)?.operation).toBe(id);
-  expect(JSON.stringify([events.updates.get(id), operationFact(raw), ruleFact(raw)])).not.toContain(secret);
+  const raw = { id: randomUUID(), kind: "firewall.allow", status: "succeeded", node: "node-a", error: secret, result: { token: secret }, input: { key: secret }, message: secret, phases: { run: {} } };
+  expect(JSON.stringify([operationFact(raw), ruleFact(raw)])).not.toContain(secret);
 });
 
 test("every Operation of a proof carries its times and the steps it reports, whoever records it", async () => {
@@ -91,7 +36,7 @@ test("every Operation of a proof carries its times and the steps it reports, who
   admitted(running(asked, "instance.deploy"), start + 900, start + 905);
   admitted(undefined, start);
   // A helper that only follows, one that only records and one that does both count the same.
-  await observe(asked, new Events(), () => ended(asked, "instance.deploy", 5000, { progress }), 100, 0);
+  await observe(asked, () => ended(asked, "instance.deploy", 5000, { progress }), 100);
   expect(operationFact(ended(quiet, "instance.wake", 700, { progress: [] }))).toMatchObject({ admission_ms: 30, terminal_ms: 700, steps: null });
   operationFact(ended(asked, "instance.deploy", 5000, { progress }));
   operationFact(ended(automatic, "node.converge", 120, { result: { phases: { a: 1, b: 2 } } }));

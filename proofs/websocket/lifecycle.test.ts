@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { protect } from "../lib/diagnostics";
 import { matches, record, section } from "../lib/evidence";
-import { broker, fixture } from "../lib/fixture";
+import { fixture } from "../lib/fixture";
 import { exec, script, until } from "../lib/incus";
 import { environment, inside, instances, records } from "../lib/instances";
 import { agentAway } from "../lib/lifecycle";
@@ -168,7 +168,6 @@ test(
           // The Node still counts as online, so the change is admitted. Its Agent hears nothing of it.
           await add("proof-late");
           expect(projection().apps).not.toHaveProperty(show("proof-late").app_id);
-          away.cut();
           await online(node, false, 60);
           refuse([
             [409, "websocket.runtime_unavailable", "POST", apps, { name: "proof-offline" }],
@@ -188,25 +187,30 @@ test(
         expect(talk(instance.container, credentials(instance.container), said)).toEqual(heard(said));
       });
 
-      await section(observations, "repair the bucket", async () => {
-        const held = () => broker(w, "keys", "websocket_apps") as string[];
+      // The Hub's records are the only registry. A sync has the Agent ask for all of it again, whatever its file holds.
+      await section(observations, "repair the file", async () => {
         const late = show("proof-late");
-        const good = held();
-        expect(good).toEqual(expect.arrayContaining([first.app_id, late.app_id]));
+        const good = projection();
         const orphan = "proof0orphan0proof00";
-        const drifted = broker(w, "drift", "websocket_apps", late.app_id, orphan) as string[];
-        expect(drifted).toContain(orphan);
-        expect(drifted).not.toContain(late.app_id);
+        exec(w, node, ["python3", "-c", `import json, os
+path = "/var/lib/orbit/reverb/apps.json"
+held = json.load(open(path))
+app = next(app for app in held["apps"] if app["app_id"] == "${late.app_id}")
+app["app_id"] = "${orphan}"
+with open(os.open(path + ".proof", os.O_WRONLY | os.O_CREAT, 0o600), "w") as file:
+    json.dump(held, file)
+os.replace(path + ".proof", path)`]);
+        const drifted = projection();
+        expect(drifted.apps).toHaveProperty(orphan);
+        expect(drifted.apps).not.toHaveProperty(late.app_id);
         const before = registry();
         const op = await change("POST", "/websocket-sync", "websocket.sync");
         expect(op.input).toMatchObject({ epoch: before.epoch, revision: before.revision });
         const { applied_at: _, ...after } = registry();
         expect(after).toMatchObject({ epoch: before.epoch, revision: before.revision, pending: [] });
-        // The sync also leaves the marker that tells every Agent to read the registry again.
-        expect(held().filter((key) => key !== "_refresh")).toEqual(good.filter((key) => key !== "_refresh"));
         await serves(late);
-        expect(projection().apps).not.toHaveProperty(orphan);
-        facts.push({ bucket: { good, drifted, repaired: held() } });
+        expect(projection()).toEqual(good);
+        facts.push({ file: { good, drifted } });
       });
 
       await section(observations, "detach, destroy and use the name again", async () => {
@@ -219,7 +223,6 @@ test(
         await remove("proof-chat");
         await serves(old, false);
         refuse([[404, "not_found", "GET", apps + "/proof-chat"]]);
-        expect(broker(w, "keys", "websocket_apps")).not.toContain(old.app_id);
         await add("proof-chat");
         const again = show("proof-chat");
         expect(again).toMatchObject({ credential_generation: 1, instance_ids: [] });

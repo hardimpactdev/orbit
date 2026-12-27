@@ -3,44 +3,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { eventProblems, kindOf, type Received } from "../lib/conn";
 import { addProviders, sources, verifiedConnServer } from "../lib/conn-server";
 import { catalog, everyProof } from "../run";
-
-const thread = "thread:7f2c";
-const [question, approval] = ["request:claudeAgent:q1", "request:claudeAgent:a1"];
-const wanted = [
-  { id: `${thread}:waiting_for_input:${question}`, type: "input" },
-  { id: `${thread}:waiting_for_input:${approval}`, type: "approval" },
-  { id: `${thread}:input_resolved:${question}`, type: "cleared" },
-  { id: `${thread}:input_resolved:${approval}`, type: "cleared" },
-];
-const received = (): Received[] => wanted.map(({ id, type }) => ({ event_id: id, type, thread_id: thread }));
-
-test("the event checker passes the exact sequence, and each part of it at its own time", () => {
-  for (let size = 0; size <= wanted.length; size++) expect(eventProblems(received().slice(0, size), wanted.slice(0, size))).toEqual([]);
-  expect(kindOf(wanted[0].id, thread)).toBe("waiting_for_input");
-  expect(kindOf(wanted[2].id)).toBe("input_resolved");
-});
-
-test("one dropped and one duplicated event each fail on their own", () => {
-  // The question's resolution, which a relay with one request per thread loses.
-  const dropped = received().toSpliced(2, 1);
-  expect(eventProblems(dropped, wanted)).toEqual([`dropped event ${wanted[2].id}`]);
-  const twice = received().toSpliced(3, 0, received()[2]);
-  expect(eventProblems(twice, wanted)).toEqual([`duplicated event ${wanted[2].id}: received 2 times`]);
-});
-
-test("an unexpected, mistyped or reordered event fails, and so does one whose ID names another kind", () => {
-  const extra = { event_id: `${thread}:turn_finished:run-1`, type: "turn_finished", thread_id: thread };
-  expect(eventProblems([...received(), extra], wanted)).toEqual([`unexpected event ${extra.event_id}`]);
-  expect(eventProblems(received().with(1, { ...received()[1], type: "input" }), wanted)).toEqual([`event ${wanted[1].id}: type input, expected approval`]);
-  const [first, second, ...rest] = received();
-  expect(eventProblems([second, first, ...rest], wanted)).toEqual([expect.stringContaining("out of order")]);
-  const odd = { id: wanted[2].id, type: "input" };
-  expect(eventProblems([{ event_id: odd.id, type: "input" }], [odd])).toEqual([`event ${odd.id}: its ID names input_resolved, not a input event`]);
-  expect(eventProblems([], [wanted[0], wanted[0]])).toEqual(["the wanted list names an event twice"]);
-});
 
 test("a provider instance joins what the Agent set, and never replaces one", () => {
   const dir = mkdtempSync(tmpdir() + "/providers-");

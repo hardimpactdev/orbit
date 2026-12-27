@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { api, Events, get, observe, operationFact, uuid, type Body, type Request } from "./api";
+import { api, get, observe, operationFact, uuid, type Body, type Request } from "./api";
 import type { Observations } from "./evidence";
 import { exec, script, until, type Guest, type World } from "./incus";
 
@@ -41,7 +41,7 @@ export function lifecycle(w: World, { facts, outcomes }: Observations, automatic
   }
 
   async function wait(id: string, seconds = 60) {
-    const { op } = await observe(id, new Events(), () => get(w, "/operations/" + id), seconds * 1000, 150, 250);
+    const { op } = await observe(id, () => get(w, "/operations/" + id), seconds * 1000);
     facts.push(operationFact(op));
     return op;
   }
@@ -123,22 +123,21 @@ export async function restartHub(w: World) {
   const pid = () => exec(w, "gateway", ["systemctl", "show", "orbit-hub", "-p", "MainPID", "--value"]);
   const before = pid();
   script(w, "gateway", "systemctl restart orbit-hub", 60);
-  await until("Hub restart", 60, () => api(w, "/hub/status").data?.nats_connected === true, true);
+  await until("Hub restart", 60, () => api(w, "/hub/status").data?.bus_connected === true, true);
   const after = pid();
   if (before === after || !/^[1-9]\d*$/.test(after)) throw Error("the Hub did not restart");
   return { before: Number(before), after: Number(after) };
 }
 
-// Hold the Agent's process still and cut it off from the broker, so that its Node goes offline in
-// seconds and its PID stays the one a receipt names. Returns what lets it go on.
+// Hold the Agent's process still, so that its Node goes offline and its PID stays the one a receipt
+// names. The bus counts the Node out after 15 s of silence and 10 s of grace. Returns what lets it go on.
 export function agentAway(w: World, guest: Guest) {
   const pid = agentPid(w, guest);
   script(w, guest, `kill -STOP ${pid}`);
-  const cut = () => script(w, "gateway", `ss -K state established src ${w.ips.gateway}:4222 dst ${w.ips[guest]} >/dev/null`);
   let held = true;
   const resume = () => {
     if (held) script(w, guest, `kill -CONT ${pid}`);
     held = false;
   };
-  return { pid, cut, resume };
+  return { pid, resume };
 }

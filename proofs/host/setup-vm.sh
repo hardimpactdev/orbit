@@ -14,7 +14,6 @@ BRIDGE=orbitproof0
 CPUS=${CPUS:-12} MEMORY=${MEMORY:-24GiB} DISK=${DISK:-384GiB} POOL=${POOL:-400GiB} SUBNET=${SUBNET:-10.246.1}
 INCUS=7.0.2
 BUN=1.4.3 BUN_SHA256=3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18
-NATS=2.15.2 NATS_SHA256=67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff
 ZABBLY=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
 HOME_DIR=/var/lib/orbit-proof RUNNER=/var/lib/orbit-proof/actions-runner
 here=$(cd "$(dirname "$0")" && pwd)
@@ -111,9 +110,7 @@ make_guest() {
   [[ $(incus query /1.0 </dev/null | jq -r .environment.server_version) == "$INCUS" ]] || die "Incus is not $INCUS"
 
   fetch "https://github.com/oven-sh/bun/releases/download/bun-v$BUN/bun-linux-x64.zip" bun.zip "$BUN_SHA256"
-  fetch "https://github.com/nats-io/nats-server/releases/download/v$NATS/nats-server-v$NATS-linux-amd64.tar.gz" nats.tar.gz "$NATS_SHA256"
   unzip -qoj bun.zip '*/bun' -d /usr/local/bin
-  tar -xzf nats.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner --wildcards '*/nats-server'
 
   # The runner's user drives Incus and has no other right, sudo included.
   useradd --system --create-home --home-dir "$HOME_DIR" --shell /bin/bash --groups incus-admin,kvm orbit-proof
@@ -130,7 +127,6 @@ ORBIT_RUNNER_WORK=/var/lib/orbit-proof/actions-runner/_work
 ORBIT_PROOF_PROJECT=orbit-proofs
 ORBIT_PROOF_POOL=orbit-proofs
 ORBIT_PROOF_GOLDEN=1
-ORBIT_TEST_NATS_SERVER=/usr/local/bin/nats-server
 ENV
   rm -rf /root/setup
 }
