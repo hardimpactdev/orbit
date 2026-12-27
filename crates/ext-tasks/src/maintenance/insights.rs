@@ -13,8 +13,9 @@
 //!   since [`REVISION_HISTORY_SINCE`]) that went from creation to merge with exactly one published revision and no
 //!   review round that requested changes (`task_handoffs` verdict `changes_requested`, GitHub `review:*` feedback
 //!   fixups, or `task_corrections`). Older rows whose revision history is incomplete are excluded from the denominator.
-//! - Checks reruns: mean per merged row with recorded Hub checks (`task_checks`, excluding `refused` rows that ran
-//!   nothing) of `runs - 1` (never below 0), counting both same-commit reruns and runs triggered by a new revision.
+//! - Checks reruns: mean per merged row of Hub check reruns after the first executed run (`task_checks` with status
+//!   `passed` or `failed`, `runs - 1`, never below 0), counting both same-commit reruns and runs triggered by a new
+//!   revision. Null only when there are no merged rows.
 //! - Stuck PRs: live count of open task pull requests (`pull_requests.state = 'open'`) created more than
 //!   [`STUCK_PR_AGE`] ago, reported in `current` regardless of the requested period (`null` in `previous` and trends).
 //! - Waste: every known token of a failed or cancelled row that did not merge, and of a merged row the tokens of the
@@ -63,10 +64,9 @@ const NOT_READY: &str = "tasks.pr_merge.not_ready";
 /// An open task pull request created more than this long ago counts as stuck in `current.stuck_prs`.
 const STUCK_PR_AGE: TimeDelta = TimeDelta::hours(2);
 
-/// When `task_published_revisions` began recording every revision live (PR #808 / migration
-/// `2026_12_20_996000_create_task_published_revisions`). Earlier publications were backfilled with a single
-/// overwritten row, so their revision history is incomplete and excluded from `pr_first_pass`.
-const REVISION_HISTORY_SINCE: &str = "2026-12-21T14:39:09Z";
+/// Revision history before this point may be backfilled as a single revision; the constant can be deleted once
+/// those rows age out of the 30-day window.
+const REVISION_HISTORY_SINCE: &str = "2026-12-23T00:00:00Z";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Period {
@@ -260,7 +260,7 @@ struct Summary {
     /// Every known token of the rows; null when no row's tokens are known.
     tokens: Option<u64>,
     tokens_per_merged_pr: Option<u64>,
-    /// Ready (`ready_at`) to started (`started_at`), over merged rows.
+    /// Ready (`ready_at`) to started (`started_at`), over rows with both times.
     wait_time_ms: Option<i64>,
     /// Ready to merged, over merged rows.
     lead_time_ms: Option<i64>,
@@ -282,7 +282,7 @@ struct Summary {
     wasted_share: Option<f64>,
     /// Review verdicts per reviewed subtask.
     review_rounds: Option<f64>,
-    /// Mean per merged row with recorded Hub checks of reruns after the first run (`runs - 1`, min 0).
+    /// Mean per merged row of executed Hub check reruns after the first run (`runs - 1`, min 0); null without merges.
     checks_reruns: Option<f64>,
     /// Live count of open task PRs created more than [`STUCK_PR_AGE`] ago; present in `current`, null in `previous` and trends.
     stuck_prs: Option<u64>,
@@ -505,7 +505,7 @@ struct Row {
     deploy_wait: Option<i64>,
     /// Whether a merged row with complete revision history had 1 published revision and no changes-requested review round.
     first_pass: Option<bool>,
-    /// Hub check reruns after the first run (`runs - 1`, min 0) on a merged row with recorded checks.
+    /// Executed Hub check reruns after the first run (`runs - 1`, min 0) on a merged row.
     check_reruns: Option<u64>,
     verdicts: u64,
     reviewed_subtasks: u64,
@@ -593,7 +593,7 @@ struct Facts {
     published_revisions: Option<u64>,
     /// Whether any review round requested changes.
     changes_requested: bool,
-    /// Recorded Hub check runs (`task_checks`, excluding `refused` rows that ran nothing).
+    /// Executed Hub check settlements (`task_checks` with status `passed` or `failed`).
     check_runs: u64,
     verdicts: u64,
     reviewed_subtasks: u64,
@@ -646,8 +646,7 @@ impl Facts {
         let done = self
             .merged
             .or_else(|| (self.end == End::Completed).then_some(self.ended).flatten());
-        let check_reruns =
-            (merged && self.check_runs > 0).then(|| self.check_runs.saturating_sub(1));
+        let check_reruns = merged.then(|| self.check_runs.saturating_sub(1));
         let touchless = if self.operator == Operator::Untracked || self.ready.is_none() {
             None
         } else if !merged {
@@ -781,7 +780,7 @@ async fn rows(
                     pr_enqueued,
                     started,
                     ended,
-                    (SELECT count(*) FROM task_checks c WHERE c.task_id = groups.id AND c.status <> 'refused')
+                    (SELECT count(*) FROM task_checks c WHERE c.task_id = groups.id AND c.status IN ('passed', 'failed'))
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
@@ -892,7 +891,7 @@ fn summary(rows: &[&Row]) -> Summary {
         merged: count(&merged, |_| true),
         tokens,
         tokens_per_merged_pr: tokens_per_merged_pr(rows),
-        wait_time_ms: median(merged.iter().filter_map(|row| row.wait)),
+        wait_time_ms: median(rows.iter().filter_map(|row| row.wait)),
         lead_time_ms: median(merged.iter().filter_map(|row| row.lead)),
         delivery_time_ms: median(rows.iter().filter_map(|row| row.delivery)),
         deploy_wait_ms: median(merged.iter().filter_map(|row| row.deploy_wait)),
@@ -915,7 +914,7 @@ fn summary(rows: &[&Row]) -> Summary {
     }
 }
 
-/// Mean Hub check reruns (`runs - 1`, min 0) over merged rows with recorded checks; null when none has any.
+/// Mean executed Hub check reruns (`runs - 1`, min 0) over merged rows; null when there are no merged rows.
 fn checks_reruns(merged: &[&Row]) -> Option<f64> {
     share(
         merged.iter().filter_map(|row| row.check_reruns).sum(),
@@ -962,7 +961,7 @@ fn by_model(rows: &[&Row]) -> Vec<BreakdownRow> {
                 completed: count(&rows, |row| row.completed),
                 merged,
                 tokens_per_merged_pr: tokens_per_merged_pr(&rows),
-                wait_time_ms: median(merged_rows.iter().filter_map(|row| row.wait)),
+                wait_time_ms: median(rows.iter().filter_map(|row| row.wait)),
                 lead_time_ms: median(merged_rows.iter().filter_map(|row| row.lead)),
                 delivery_time_ms: median(rows.iter().filter_map(|row| row.delivery)),
                 checks_reruns: checks_reruns(&merged_rows),
@@ -1679,7 +1678,7 @@ mod tests {
 
         let rows = [&task, &completed_no_pr, &never_started, &reversed];
         let s = summary(&rows);
-        assert_eq!(s.wait_time_ms, Some(3000));
+        assert_eq!(s.wait_time_ms, Some(1000)); // nearest-rank median of [1000, 3000] (includes completed_no_pr)
         assert_eq!(s.delivery_time_ms, Some(3000)); // nearest-rank median of [3000, 5000]
         assert_eq!(s.lead_time_ms, Some(8000));
         assert_eq!(s.deploy_wait_ms, Some(6000));
@@ -1694,6 +1693,26 @@ mod tests {
             ),
             (Some(3000), Some(5000), Some(8000))
         );
+    }
+
+    #[test]
+    fn wait_time_includes_unmerged_tasks_in_window() {
+        // Sat 10 minutes in Todo, started, and completed without a PR: contributes 600_000 ms to wait_time_ms.
+        let completed_no_pr = Facts {
+            end: End::Completed,
+            ready: Some(0),
+            started: Some(600_000),
+            ended: Some(900_000),
+            merged: None,
+            agents: vec![agent(100)],
+            ..Facts::default()
+        }
+        .row();
+        assert_eq!(completed_no_pr.wait, Some(600_000));
+        assert_eq!(summary(&[&completed_no_pr]).wait_time_ms, Some(600_000));
+        let models = by_model(&[&completed_no_pr]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].wait_time_ms, Some(600_000));
     }
 
     #[test]
@@ -1815,7 +1834,7 @@ mod tests {
             ..merged()
         }
         .row();
-        let none_recorded = merged().row();
+        let zero_runs = merged().row();
         let unmerged = Facts {
             merged: None,
             check_runs: 4,
@@ -1824,19 +1843,176 @@ mod tests {
         .row();
         assert_eq!(one_run.check_reruns, Some(0));
         assert_eq!(three_runs.check_reruns, Some(2));
-        assert_eq!(none_recorded.check_reruns, None);
+        assert_eq!(zero_runs.check_reruns, Some(0));
         assert_eq!(unmerged.check_reruns, None);
 
         assert_eq!(summary(&[&one_run]).checks_reruns, Some(0.0));
         assert_eq!(summary(&[&three_runs]).checks_reruns, Some(2.0));
+        // Two merged tasks with 3 runs (2 reruns) and 0 runs (0 reruns) give mean (2 + 0) / 2 = 1.0.
         assert_eq!(
-            summary(&[&one_run, &three_runs, &none_recorded, &unmerged]).checks_reruns,
+            summary(&[&three_runs, &zero_runs, &unmerged]).checks_reruns,
             Some(1.0)
         );
-        assert_eq!(summary(&[&none_recorded, &unmerged]).checks_reruns, None);
+        // Null only when there are no merged tasks.
+        assert_eq!(summary(&[&unmerged]).checks_reruns, None);
+        assert_eq!(summary(&[]).checks_reruns, None);
 
-        let models = by_model(&[&one_run, &three_runs]);
+        let models = by_model(&[&three_runs, &zero_runs]);
         assert_eq!(models[0].checks_reruns, Some(1.0));
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn first_pass_excludes_publications_before_revision_history_cutoff(
+        _app: laravel::Application,
+    ) {
+        let db = laravel::db::default_connection().unwrap();
+        let window = at("2026-12-24T00:00:00Z")..at("2026-12-25T00:00:00Z");
+        let merged_at = "2026-12-24T12:00:00Z";
+
+        db.query(
+            "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+             VALUES (1, 'Alpha', 'alpha', 'ALP', 'github_app', 'github.com/acme/alpha')",
+        )
+        .statement()
+        .await
+        .unwrap();
+
+        let seed = async |task_id: i64, pr_number: i64, published_at: &str, revisions: usize| {
+            let url = format!("https://github.com/acme/alpha/pull/{pr_number}");
+            db.query(
+                "INSERT INTO tasks (id, project_id, number, title, brief, status, merged_at, created_at, updated_at)
+                 VALUES (?1, 1, ?2, 't', 'b', 'completed', ?3, ?4, ?3)",
+            )
+            .bind(task_id)
+            .bind(pr_number)
+            .bind(merged_at)
+            .bind(published_at)
+            .statement()
+            .await
+            .unwrap();
+            db.query(
+                "INSERT INTO task_publications (task_id, pull_request, published_at)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .bind(task_id)
+            .bind(
+                serde_json::json!({"number": pr_number, "url": url, "commit": "a".repeat(40)})
+                    .to_string(),
+            )
+            .bind(published_at)
+            .statement()
+            .await
+            .unwrap();
+            for rev in 0..revisions {
+                let sha = format!("{rev:040x}");
+                db.query(
+                    "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .bind(task_id)
+                .bind(sha)
+                .bind(pr_number)
+                .bind(&url)
+                .bind(published_at)
+                .statement()
+                .await
+                .unwrap();
+            }
+        };
+
+        // Published before 2026-12-23T00:00:00Z with 1 backfilled revision: excluded from denominator.
+        seed(1, 10, "2026-12-22T23:59:59Z", 1).await;
+        // Published at/after 2026-12-23T00:00:00Z with 1 revision: counted as pass.
+        seed(2, 11, REVISION_HISTORY_SINCE, 1).await;
+        // Published after cutoff with 2 revisions: counted as fail.
+        seed(3, 12, "2026-12-23T01:00:00Z", 2).await;
+
+        let loaded = rows(
+            &db,
+            Scope {
+                project_id: Some(1),
+                deployed_by_release: &[],
+            },
+            window,
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].first_pass, None);
+        assert_eq!(loaded[1].first_pass, Some(true));
+        assert_eq!(loaded[2].first_pass, Some(false));
+        let refs: Vec<&Row> = loaded.iter().collect();
+        assert_eq!(summary(&refs).pr_first_pass, Some(0.5));
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Application) {
+        let db = laravel::db::default_connection().unwrap();
+        let window = at("2026-12-24T00:00:00Z")..at("2026-12-25T00:00:00Z");
+        let merged_at = "2026-12-24T12:00:00Z";
+
+        db.query(
+            "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+             VALUES (1, 'Alpha', 'alpha', 'ALP', 'github_app', 'github.com/acme/alpha')",
+        )
+        .statement()
+        .await
+        .unwrap();
+
+        let seed_task = async |task_id: i64| {
+            db.query(
+                "INSERT INTO tasks (id, project_id, number, title, brief, status, merged_at, created_at, updated_at)
+                 VALUES (?1, 1, ?1, 't', 'b', 'completed', ?2, ?2, ?2)",
+            )
+            .bind(task_id)
+            .bind(merged_at)
+            .statement()
+            .await
+            .unwrap();
+        };
+        let seed_check = async |task_id: i64, op_id: &str, status: &str| {
+            db.query(
+                "INSERT INTO task_checks (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, safe_summary, created_at)
+                 VALUES (?1, ?1, 1, ?2, 'command', ?3, ?4, 's', ?5)",
+            )
+            .bind(task_id)
+            .bind(op_id)
+            .bind("a".repeat(40))
+            .bind(status)
+            .bind(merged_at)
+            .statement()
+            .await
+            .unwrap();
+        };
+
+        // Task 1: error, refused, unverified settlements never executed; followed by 1 passed run -> 0 reruns.
+        seed_task(1).await;
+        seed_check(1, "op-1", "error").await;
+        seed_check(1, "op-2", "refused").await;
+        seed_check(1, "op-3", "unverified").await;
+        seed_check(1, "op-4", "passed").await;
+
+        // Task 2: error followed by failed then passed -> 2 executed runs -> 1 rerun.
+        seed_task(2).await;
+        seed_check(2, "op-5", "error").await;
+        seed_check(2, "op-6", "failed").await;
+        seed_check(2, "op-7", "passed").await;
+
+        let loaded = rows(
+            &db,
+            Scope {
+                project_id: Some(1),
+                deployed_by_release: &[],
+            },
+            window,
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].check_reruns, Some(0));
+        assert_eq!(loaded[1].check_reruns, Some(1));
+        let refs: Vec<&Row> = loaded.iter().collect();
+        assert_eq!(summary(&refs).checks_reruns, Some(0.5));
     }
 
     #[laravel::test(app = crate::tests::app)]

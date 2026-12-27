@@ -1051,7 +1051,7 @@ pub struct TaskInsightsBreakdowns {
 ///`TaskInsightsBreakdownsModelItem`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsBreakdownsModelItem {
-    ///Mean Hub check reruns after the first run over the model's merged rows with recorded checks. Absent from older Hubs.
+    ///Mean executed Hub check reruns after the first run over the model's merged rows. Absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1070,7 +1070,7 @@ pub struct TaskInsightsBreakdownsModelItem {
     ///As the summary's touchless_share, over the model's rows. Absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
-    ///Median from ready to started, over the model's merged rows. Absent from older Hubs.
+    ///Median from ready to started, over the model's rows with both times. Absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,
     ///Share of the rows that merged.
@@ -1080,7 +1080,7 @@ pub struct TaskInsightsBreakdownsModelItem {
 ///The rows of one day.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsDailyItem {
-    ///Mean per merged row with recorded Hub checks (task_checks, excluding refused rows) of how many times checks ran again after the first run (runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when none has recorded checks.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1145,7 +1145,7 @@ pub struct TaskInsightsDailyItem {
     ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
-    ///Median from first entering todo (ready_at) to first starting (started_at), over merged rows.
+    ///Median from first entering todo (ready_at) to first starting (started_at), over rows with both times.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
@@ -1155,7 +1155,7 @@ pub struct TaskInsightsDailyItem {
 ///The rows of one interval.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsHourlyItem {
-    ///Mean per merged row with recorded Hub checks (task_checks, excluding refused rows) of how many times checks ran again after the first run (runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when none has recorded checks.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1220,7 +1220,7 @@ pub struct TaskInsightsHourlyItem {
     ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
-    ///Median from first entering todo (ready_at) to first starting (started_at), over merged rows.
+    ///Median from first entering todo (ready_at) to first starting (started_at), over rows with both times.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
@@ -1338,7 +1338,7 @@ pub struct TaskInsightsResponse {
 ///The numbers of the rows in one window. Medians use the nearest rank. Older Hubs may omit the deploy counts, maintenance count and their shares.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsSummary {
-    ///Mean per merged row with recorded Hub checks (task_checks, excluding refused rows) of how many times checks ran again after the first run (runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when none has recorded checks.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1401,7 +1401,7 @@ pub struct TaskInsightsSummary {
     ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
-    ///Median from first entering todo (ready_at) to first starting (started_at), over merged rows.
+    ///Median from first entering todo (ready_at) to first starting (started_at), over rows with both times.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.

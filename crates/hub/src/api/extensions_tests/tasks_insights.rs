@@ -563,7 +563,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
             "pr_first_pass": 0.5,
             "wasted_share": 1000.0 / 4500.0,
             "review_rounds": 4.0 / 3.0,
-            "checks_reruns": null,
+            "checks_reruns": 0.0,
             "stuck_prs": 0,
             "touchless_share": 0.5,
             "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
@@ -577,7 +577,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
             "wait_time_ms": 50_000, "lead_time_ms": 200_000, "delivery_time_ms": 150_000, "deploy_wait_ms": null,
             "pr_merge_wait_ms": null, "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
             "pr_first_pass": null, "wasted_share": 0.0, "review_rounds": null,
-            "checks_reruns": null, "stuck_prs": null,
+            "checks_reruns": 0.0, "stuck_prs": null,
             "touchless_share": 1.0,
             "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
             "maintenance_tasks": 0, "maintenance_share": 0.0
@@ -591,10 +591,10 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
              "yield": 0.0, "touchless_share": null},
             {"key": "claude-opus-5-5", "label": "claude-opus-5-5", "tasks": 1, "completed": 1, "merged": 1,
              "tokens_per_merged_pr": 2400, "wait_time_ms": 50_000, "lead_time_ms": 300_000,
-             "delivery_time_ms": 250_000, "checks_reruns": null, "yield": 1.0, "touchless_share": 0.0},
+             "delivery_time_ms": 250_000, "checks_reruns": 0.0, "yield": 1.0, "touchless_share": 0.0},
             {"key": "gpt-6.2-sol", "label": "gpt-6.2-sol", "tasks": 3, "completed": 1, "merged": 2,
              "tokens_per_merged_pr": 2100, "wait_time_ms": 20_000, "lead_time_ms": 110_000,
-             "delivery_time_ms": 60_000, "checks_reruns": null, "yield": 2.0 / 3.0, "touchless_share": 1.0}
+             "delivery_time_ms": 60_000, "checks_reruns": 0.0, "yield": 2.0 / 3.0, "touchless_share": 1.0}
         ])
     );
     // Open now: the merged task still waiting and the red one; the backlog and ended tasks are not.
