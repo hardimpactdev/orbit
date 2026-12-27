@@ -14,7 +14,7 @@ All sync networking, optimistic merge rules, and realtime invalidation live in o
 
 ## Synced profile sections (`PROFILE_SCHEMA_VERSION = 1`)
 
-Each Orbit Conn profile stores four independently versioned sections under `GET / PUT / PATCH /api/v1/conn/profiles/{id}/settings`:
+Each Orbit Conn profile stores five independently versioned sections under `GET / PUT / PATCH /api/v1/conn/profiles/{id}/settings`:
 
 | Section | Contents | Limits & notes |
 | --- | --- | --- |
@@ -22,6 +22,7 @@ Each Orbit Conn profile stores four independently versioned sections under `GET 
 | `appearance` | System/light/dark mode, active light & dark theme slots, contrast, custom themes. | Up to **50** custom themes per profile (`merge_appearance`). |
 | `devices.desktop` | Per-platform desktop UI preferences and layout state. | Up to **128** keys (`merge_device_section`). |
 | `panels` | Orbit-hosted web-panel add-on descriptors and active preview routes. | Up to **64** panels (`profile_panels_to_wire`). |
+| `threadTabs` | Each thread's right-panel tabs: order, selection, safe titles and destinations. | Up to **256 KB** (`ThreadTabsSync`). See [Shared thread tabs](#shared-thread-tabs). |
 
 ## Optimistic locking and 3-way conflict retry
 
@@ -30,6 +31,17 @@ Every section carries a monotonically increasing version number inside `SectionM
 1. When a user edits a theme, panel route, or workspace locally, the client applies the pure merge helper from `conn-orbit::profile` and sends an all-or-nothing `PATCH /api/v1/conn/profiles/{id}/settings` with expected base versions.
 2. If another device saved first, Orbit Hub rejects the write with **`409 conn.settings_version_conflict`** (`ProfileError::VersionConflict`).
 3. `conn-orbit` automatically re-fetches the latest settings document, replays the pure merge onto the newer server state, and retries up to **`MAX_CONFLICT_ATTEMPTS = 3`** times — no lost edits and no manual conflict dialogs.
+
+## Shared thread tabs
+
+The core that lets Macs share a thread's right-panel tabs is `crates/conn-state` (`RightPanelTabs::share` and `adopt`, `merge_thread_tabs`) and `crates/conn-orbit` (`ThreadTabsSync`, `push_thread_tabs`).
+
+- **Identity:** a tab keeps one id on every device and through restarts. An add-on, a file and every other tab that opens once has the same id everywhere. Each browser tab gets a random one.
+- **What is shared:** order, selection, and titles and destinations that pass the contract's safety rules. A tab whose address could carry a credential is shared by identity alone. The active thread, focus, sessions, commands, queries and unsaved text are never shared.
+- **First join:** without a state shared earlier, a thread's tabs become the union by id. Nothing counts as closed.
+- **Later merges:** each side keeps its own changes since the last shared state. A close beats an edit of the same tab. When both changed the same title or destination, the later writer wins. The profile's order stands unless only this device reordered.
+- **Missing is not closed:** only the thread's `closed` list closes a tab elsewhere.
+- **Full section:** a push evicts the threads that changed longest ago, then by id. Every device keeps the evicted tabs and shares them again only after another change to that thread. A thread that is too large waits the same way and does not hold up the others.
 
 ## Realtime invalidation via Orbit NATS WSS
 

@@ -1,0 +1,617 @@
+//! Shared thread tabs: the profile's `threadTabs` section, over the same section versions, notices
+//! and conflict retries as every other section.
+//!
+//! A device keeps a [`ThreadTabsSync`] beside its own tabs, for the profile it is bound to:
+//!
+//! 1. At launch, [`ThreadTabsSync::restored`] with the tabs it still has.
+//! 2. After reading the settings (a `conn.profile.updated` notice, a reconnect),
+//!    [`ThreadTabsSync::merge`]. After a change here, [`OrbitProfileClient::push_thread_tabs`].
+//! 3. Adopt every thread of the answer (`conn_state::ThreadPanels::adopt`), then keep its `sync`.
+//!
+//! A failed push answers no new state, so the changes stay pending against the old one.
+//!
+//! The section has room for so much. A push puts what changed first and evicts the threads that
+//! changed longest ago. An evicted thread is not closed anywhere: each device keeps its tabs and
+//! what it last shared, and shares the thread again only after another change to it. A thread too
+//! large to share is held back the same way, without holding up the others.
+
+use std::collections::BTreeSet;
+
+use conn_state::thread_tabs::{
+    EnvironmentId, SCHEMA, SECTION, ThreadId, ThreadTabs, ThreadTabsSection, merge_thread_tabs,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::{
+    OrbitProfileClient, OrbitProfileSettings, ProfileError, ProfileResult, invalid, section_version,
+};
+
+/// What this device knows about the threads it shares, saved with its own tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadTabsSync {
+    /// Each thread as last shared: the base of the next merge. It outlives an eviction.
+    shared: Vec<ThreadTabs>,
+    /// Threads the section had no room for, as they were then. They wait for another change.
+    withheld: Vec<ThreadTabs>,
+}
+
+/// The tabs every device should show, and what this one still has to share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadTabsMerge {
+    /// Each thread this device or the profile has, merged. The caller adopts all of them.
+    pub threads: Vec<ThreadTabs>,
+    /// What to keep once `threads` are adopted.
+    pub sync: ThreadTabsSync,
+    /// The threads with changes the profile does not have, ordered by thread.
+    pending: Vec<ThreadTabs>,
+}
+
+type Key<'a> = (&'a EnvironmentId, &'a ThreadId);
+
+fn find<'a>(threads: &'a [ThreadTabs], key: Key<'_>) -> Option<&'a ThreadTabs> {
+    threads.iter().find(|thread| thread.key() == key)
+}
+
+impl ThreadTabsSync {
+    /// This state for a device that starts with only the threads of `local`. A thread it no longer
+    /// has was dropped, not emptied, so it takes the shared tabs again as on a first join.
+    #[must_use]
+    pub fn restored(mut self, local: &[ThreadTabs]) -> Self {
+        for threads in [&mut self.shared, &mut self.withheld] {
+            threads.retain(|thread| find(local, thread.key()).is_some());
+        }
+        self
+    }
+
+    /// Merges this device's tabs with the profile's. A thread missing from either side changes
+    /// nothing on the other.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::Unsupported`] for a section of a newer schema and
+    /// [`ProfileError::InvalidResponse`] for a malformed one. Neither may be merged or replaced.
+    pub fn merge(
+        &self,
+        local: &[ThreadTabs],
+        settings: &OrbitProfileSettings,
+    ) -> ProfileResult<ThreadTabsMerge> {
+        let remote = read_section(settings)?;
+        let keys: BTreeSet<Key<'_>> = local.iter().chain(&remote).map(ThreadTabs::key).collect();
+        let mut merge = ThreadTabsMerge {
+            threads: Vec::with_capacity(keys.len()),
+            sync: Self::default(),
+            pending: Vec::new(),
+        };
+        for key in keys {
+            let theirs = find(&remote, key);
+            let Some(mine) = find(local, key) else {
+                merge.threads.extend(theirs.cloned());
+                merge.sync.shared.extend(theirs.cloned());
+                continue;
+            };
+            let base = find(&self.shared, key);
+            let merged = merge_thread_tabs(base, mine, theirs);
+            let changed = match theirs.or(base) {
+                Some(known) => merged != *known,
+                None => !merged.tabs.is_empty(),
+            };
+            if changed {
+                let waits = find(&self.withheld, key) == Some(&merged);
+                let list = if waits {
+                    &mut merge.sync.withheld
+                } else {
+                    &mut merge.pending
+                };
+                list.push(merged.clone());
+            }
+            merge.sync.shared.extend(next_base(base, mine, theirs));
+            merge.threads.push(merged);
+        }
+        Ok(merge)
+    }
+}
+
+/// The base after a merge: what the profile has now, or had before it evicted the thread. A close
+/// made here that the profile has not recorded stays visible as one: its tab remains in the base.
+fn next_base(
+    base: Option<&ThreadTabs>,
+    mine: &ThreadTabs,
+    theirs: Option<&ThreadTabs>,
+) -> Option<ThreadTabs> {
+    let (Some(base), Some(theirs)) = (base, theirs) else {
+        return theirs.or(base).cloned();
+    };
+    let mut next = theirs.clone();
+    let unrecorded = base.tabs.iter().filter(|tab| {
+        mine.tab(&tab.id).is_none()
+            && theirs.tab(&tab.id).is_none()
+            && !theirs.closed.contains(&tab.id)
+    });
+    next.tabs.extend(unrecorded.cloned());
+    Some(next)
+}
+
+impl ThreadTabsMerge {
+    /// Whether this device has changes to push.
+    #[must_use]
+    pub fn needs_push(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The section to write over the one in `settings`, or `None` when nothing can be shared.
+    fn section(
+        &self,
+        settings: &OrbitProfileSettings,
+    ) -> ProfileResult<Option<Map<String, Value>>> {
+        let mut threads: Vec<ThreadTabs> = self
+            .pending
+            .iter()
+            .filter(|thread| thread.check().is_ok())
+            .cloned()
+            .collect();
+        if threads.is_empty() {
+            return Ok(None);
+        }
+        let unchanged = read_section(settings)?
+            .into_iter()
+            .filter(|thread| find(&threads, thread.key()).is_none())
+            .collect::<Vec<_>>();
+        threads.extend(unchanged);
+        let mut section = ThreadTabsSection::new(threads);
+        section.evict_to_fit();
+        match serde_json::to_value(section) {
+            Ok(Value::Object(section)) => Ok(Some(section)),
+            _ => Err(invalid(SECTION)),
+        }
+    }
+
+    /// After a push: what is still not in the profile found no room there.
+    fn pushed(mut self) -> Self {
+        self.sync.withheld.append(&mut self.pending);
+        self
+    }
+}
+
+fn read_section(settings: &OrbitProfileSettings) -> ProfileResult<Vec<ThreadTabs>> {
+    let Some(value) = settings.document.get(SECTION).filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let schema = value.get("schema").and_then(Value::as_i64);
+    if schema.is_some_and(|schema| schema > SCHEMA) {
+        return Err(ProfileError::Unsupported);
+    }
+    ThreadTabsSection::decode(value)
+        .map(|section| section.threads)
+        .map_err(|_| invalid(SECTION))
+}
+
+impl OrbitProfileClient {
+    /// Shares this device's tab changes. Answers the settings the profile then holds, for the next
+    /// push to start from, and the merge with them.
+    /// `latest` is the settings document as last read. A stale one is read again and merged again,
+    /// and nothing is sent when the profile already has every change it has room for.
+    ///
+    /// # Errors
+    ///
+    /// As [`ThreadTabsSync::merge`], and what the write answered, a version conflict after the last
+    /// retry included. `sync` and `local` still hold every change then.
+    pub async fn push_thread_tabs(
+        &self,
+        profile_id: i64,
+        sync: &ThreadTabsSync,
+        local: &[ThreadTabs],
+        latest: &OrbitProfileSettings,
+    ) -> ProfileResult<(OrbitProfileSettings, ThreadTabsMerge)> {
+        let candidate = |latest: &OrbitProfileSettings| sync.merge(local, latest)?.section(latest);
+        let saved = match candidate(latest)? {
+            Some(first) => {
+                let version = section_version(latest, SECTION);
+                self.push_section(profile_id, SECTION, version, first, candidate)
+                    .await?
+            }
+            None => latest.clone(),
+        };
+        let merge = sync.merge(local, &saved)?.pushed();
+        Ok((saved, merge))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use conn_state::thread_tabs::{Destination, MAX_TABS, Tab, TabId, TabKind, Title};
+    use serde_json::json;
+
+    use super::*;
+    use crate::hub::{BoxFuture, HubError, HubMethod, HubRequest, HubResponse, HubTransport};
+    use crate::profile::SETTINGS_VERSION_CONFLICT;
+
+    #[derive(Deserialize)]
+    struct Patch {
+        sections: BTreeMap<String, PatchedSection>,
+    }
+
+    #[derive(Deserialize)]
+    struct PatchedSection {
+        version: i64,
+        value: Value,
+    }
+
+    /// A Hub that stores one profile, with the section's own checks and versions.
+    #[derive(Default)]
+    struct Hub {
+        section: Option<Value>,
+        version: i64,
+        patches: usize,
+        /// How many more patches to refuse as stale.
+        busy: usize,
+    }
+
+    impl Hub {
+        fn document(&self) -> Value {
+            let mut settings = json!({"workspaces": [], "appearance": {"schema": 1}});
+            if let Some(section) = &self.section {
+                settings[SECTION] = section.clone();
+            }
+            json!({"data": {
+                "profile_id": 7, "version": self.version + 1, "updated_at": "now",
+                "settings": settings,
+                "sections": {
+                    "appearance": {"version": 1},
+                    SECTION: {"version": self.version},
+                },
+            }})
+        }
+
+        fn answer(&mut self, request: &HubRequest) -> (u16, Value) {
+            if request.method == HubMethod::Get {
+                return (200, self.document());
+            }
+            let body = request.body.as_deref().unwrap_or_default();
+            let mut patch: Patch = serde_json::from_str(body).expect("a patch");
+            let sent = patch.sections.remove(SECTION).expect("the section");
+            assert!(patch.sections.is_empty(), "no other section changes");
+            self.patches += 1;
+            if self.busy > 0 || sent.version != self.version {
+                self.busy = self.busy.saturating_sub(1);
+                let error = json!({"code": SETTINGS_VERSION_CONFLICT, "message": "stale"});
+                return (409, json!({"error": error}));
+            }
+            ThreadTabsSection::decode(&sent.value).expect("the Hub would refuse this");
+            self.section = Some(sent.value);
+            self.version += 1;
+            (200, self.document())
+        }
+    }
+
+    struct Wire(Mutex<Hub>);
+
+    impl HubTransport for Wire {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            let (status, body) = self.0.lock().expect("hub").answer(&request);
+            let body = body.to_string();
+            Box::pin(async move { Ok(HubResponse { status, body }) })
+        }
+    }
+
+    /// One Mac: its tabs, its sync state and the settings it read last.
+    struct Mac {
+        client: OrbitProfileClient,
+        local: Vec<ThreadTabs>,
+        sync: ThreadTabsSync,
+        read: OrbitProfileSettings,
+    }
+
+    impl Mac {
+        async fn new(wire: &Arc<Wire>, local: Vec<ThreadTabs>) -> Self {
+            let client = OrbitProfileClient::new(wire.clone());
+            let read = client.settings(7).await.expect("settings");
+            Self {
+                client,
+                local,
+                sync: ThreadTabsSync::default(),
+                read,
+            }
+        }
+
+        fn adopt(&mut self, merge: ThreadTabsMerge) {
+            self.sync = merge.sync;
+            self.local = merge.threads;
+            for thread in &mut self.local {
+                thread.closed.clear(); // as `RightPanelTabs::share` answers it
+            }
+        }
+
+        async fn pull(&mut self) -> bool {
+            self.read = self.client.settings(7).await.expect("settings");
+            let merge = self.sync.merge(&self.local, &self.read).expect("merges");
+            let needs_push = merge.needs_push();
+            self.adopt(merge);
+            needs_push
+        }
+
+        /// Pushes from the settings read last, stale or not.
+        async fn push(&mut self) -> ProfileResult<()> {
+            let push = self
+                .client
+                .push_thread_tabs(7, &self.sync, &self.local, &self.read);
+            let (read, merge) = push.await?;
+            self.read = read;
+            self.adopt(merge);
+            Ok(())
+        }
+
+        fn thread(&mut self, id: &str) -> &mut ThreadTabs {
+            let found = self.local.iter_mut().find(|t| t.thread_id.as_str() == id);
+            found.expect("the thread")
+        }
+
+        fn close(&mut self, thread: &str, tab: &str) {
+            let thread = self.thread(thread);
+            thread.tabs.retain(|t| t.id.as_str() != tab);
+            if thread.selected.as_ref().is_some_and(|s| s.as_str() == tab) {
+                thread.selected = thread.tabs.first().map(|t| t.id.clone());
+            }
+        }
+
+        fn rename(&mut self, thread: &str, tab: &str, title: &str) {
+            let mut tabs = self.thread(thread).tabs.iter_mut();
+            let tab = tabs.find(|t| t.id.as_str() == tab).expect("the tab");
+            tab.title = Title::new(title);
+        }
+
+        fn ids(&mut self, thread: &str) -> Vec<String> {
+            let tabs = &self.thread(thread).tabs;
+            tabs.iter().map(|t| t.id.clone().into()).collect()
+        }
+    }
+
+    fn tab(id: &str) -> Tab {
+        Tab {
+            id: TabId::new(id).expect("an id"),
+            kind: TabKind::Browser,
+            title: Title::new(id),
+            destination: Destination::url("https://example.test/?page=1"),
+        }
+    }
+
+    fn thread(id: &str, tabs: &[&str]) -> ThreadTabs {
+        ThreadTabs {
+            environment_id: EnvironmentId::new("env").expect("an id"),
+            thread_id: ThreadId::new(id).expect("an id"),
+            tabs: tabs.iter().map(|id| tab(id)).collect(),
+            selected: tabs.first().and_then(|id| TabId::new(id)),
+            closed: Vec::new(),
+        }
+    }
+
+    fn wire() -> Arc<Wire> {
+        Arc::new(Wire(Mutex::new(Hub::default())))
+    }
+
+    fn patches(wire: &Wire) -> usize {
+        wire.0.lock().expect("hub").patches
+    }
+
+    #[tokio::test]
+    async fn thread_tabs_merge_after_conflict() {
+        let wire = wire();
+        let start = vec![thread("t1", &["a", "b", "c", "d"]), thread("t2", &["x"])];
+        let mut nick = Mac::new(&wire, start).await;
+        nick.push().await.expect("shares");
+        let mut studio = Mac::new(&wire, Vec::new()).await;
+        assert!(!studio.pull().await);
+        assert_eq!(studio.ids("t1"), ["a", "b", "c", "d"]);
+
+        // From one base: a close, an edit of another thread and of `c` on one Mac ...
+        nick.close("t1", "a");
+        nick.rename("t2", "x", "Renamed there");
+        nick.rename("t1", "c", "First writer");
+        nick.push().await.expect("shares");
+        // ... and on the other a reorder, a new tab, and edits of the closed tab and of `c`.
+        let tabs = &mut studio.thread("t1").tabs;
+        tabs.swap(1, 3);
+        tabs.push(tab("e"));
+        studio.rename("t1", "a", "Edited while closed there");
+        studio.rename("t1", "b", "Renamed here");
+        studio.rename("t1", "c", "Later writer");
+        let (sync, local) = (studio.sync.clone(), studio.local.clone());
+        studio.push().await.expect("merges and retries");
+        assert_eq!(patches(&wire), 4, "one stale patch and its retry");
+        assert!(!nick.pull().await);
+        assert_eq!(nick.local, studio.local);
+        assert_eq!(nick.ids("t1"), ["d", "c", "b", "e"]);
+        let titles = |mac: &mut Mac| -> Vec<Option<String>> {
+            let tabs = mac.thread("t1").tabs.clone();
+            tabs.into_iter().map(|t| t.title.map(Into::into)).collect()
+        };
+        let expected = ["d", "Later writer", "Renamed here", "e"].map(|t| Some(t.to_owned()));
+        assert_eq!(titles(&mut nick), expected);
+        let renamed = nick.thread("t2").tabs[0].title.clone();
+        assert_eq!(renamed, Title::new("Renamed there"));
+
+        // The answer was lost: the same push from the same old state sends nothing new.
+        let mut replayed = Mac::new(&wire, local).await;
+        replayed.sync = sync;
+        replayed.push().await.expect("already shared");
+        assert_eq!(patches(&wire), 4);
+        assert_eq!(replayed.local, studio.local);
+
+        // Every attempt is stale: the change stays pending and the next push shares it.
+        nick.close("t1", "d");
+        let before = (nick.sync.clone(), nick.local.clone());
+        wire.0.lock().expect("hub").busy = 3;
+        assert_eq!(nick.push().await, Err(ProfileError::VersionConflict));
+        assert_eq!(before, (nick.sync.clone(), nick.local.clone()));
+        nick.push().await.expect("shares");
+        assert!(!studio.pull().await);
+        assert_eq!(studio.ids("t1"), ["c", "b", "e"]);
+
+        // Closing every tab is shared too, and a deleted section closes nothing.
+        for id in ["c", "b", "e"] {
+            studio.close("t1", id);
+        }
+        studio.push().await.expect("shares");
+        assert!(!nick.pull().await);
+        assert!(nick.ids("t1").is_empty());
+        wire.0.lock().expect("hub").section = None;
+        assert!(!nick.pull().await);
+        assert_eq!(nick.ids("t2"), ["x"]);
+    }
+
+    #[tokio::test]
+    async fn thread_tabs_first_join_is_a_union() {
+        let wire = wire();
+        let mut nick = Mac::new(&wire, vec![thread("t1", &["files", "n1", "n2"])]).await;
+        let mut studio = Mac::new(&wire, vec![thread("t1", &["s1", "files", "s2"])]).await;
+        studio.rename("t1", "files", "Studio's title");
+        nick.push().await.expect("shares");
+        // Studio read the profile before nick wrote it, so its first patch is stale.
+        studio.push().await.expect("merges and retries");
+        assert_eq!(patches(&wire), 3);
+        assert_eq!(studio.ids("t1"), ["s1", "files", "s2", "n1", "n2"]);
+        assert!(!nick.pull().await);
+        assert_eq!(nick.local, studio.local);
+        let files = &nick.thread("t1").tabs[1];
+        assert_eq!(files.title, Title::new("files"), "the shared one stands");
+        assert!(!studio.pull().await && nick.push().await.is_ok());
+        assert_eq!(patches(&wire), 3);
+
+        // A Mac that dropped a thread, and one whose thread was closed before it joined.
+        let kept = std::mem::take(&mut nick.sync).restored(&[]);
+        assert_eq!(kept, ThreadTabsSync::default());
+        nick.local = vec![thread("t1", &["n3"])];
+        assert!(nick.pull().await);
+        assert_eq!(nick.ids("t1").len(), 6);
+    }
+
+    #[tokio::test]
+    async fn thread_tabs_at_capacity_keeps_syncing() {
+        let wire = wire();
+        let ids: Vec<String> = (0..60).map(|n| format!("tab-{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let many: Vec<ThreadTabs> = (100..170).map(|n| thread(&n.to_string(), &ids)).collect();
+        let mut nick = Mac::new(&wire, many.clone()).await;
+        nick.push().await.expect("shares what fits");
+        let shared = |wire: &Wire| -> Vec<String> {
+            let section = wire.0.lock().expect("hub").section.clone();
+            let section = ThreadTabsSection::decode(&section.expect("a section")).expect("valid");
+            let threads = section.threads.into_iter();
+            threads.map(|t| t.thread_id.into()).collect()
+        };
+        let full = shared(&wire);
+        assert!(full.len() < many.len());
+        // Threads that changed together are ordered by id, so the last ones were left out.
+        assert!(full.iter().zip(100..).all(|(id, n)| *id == n.to_string()));
+        let mut studio = Mac::new(&wire, Vec::new()).await;
+        studio.pull().await;
+        assert_eq!(studio.local.len(), full.len());
+
+        // Another thread changes: it goes first and the least recently changed one leaves.
+        studio.local.push(thread("new", &ids));
+        studio.push().await.expect("shares");
+        let mut expected = vec!["new".to_owned()];
+        expected.extend_from_slice(&full[..full.len() - 1]);
+        assert_eq!(shared(&wire), expected);
+        let evicted = full.last().expect("one was evicted").clone();
+
+        // Every Mac keeps the evicted tabs, and no one shares them again on their own.
+        let sent = patches(&wire);
+        for _ in 0..2 {
+            assert!(!nick.pull().await && !studio.pull().await);
+            nick.push().await.expect("nothing to share");
+            studio.push().await.expect("nothing to share");
+        }
+        assert_eq!(patches(&wire), sent);
+        assert_eq!(nick.local.len(), many.len() + 1);
+        assert_eq!(studio.ids(&evicted).len(), 60);
+
+        // A thread too large to share waits, while the others go on.
+        let extra: Vec<String> = (0..=MAX_TABS).map(|n| format!("big-{n}")).collect();
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        studio.local.push(thread("big", &extra));
+        studio.rename("new", "tab-0", "Still syncing");
+        studio.push().await.expect("shares the other thread");
+        studio.push().await.expect("nothing to share");
+        assert_eq!(patches(&wire), sent + 1);
+        assert_eq!(studio.ids("big").len(), MAX_TABS + 1);
+        assert!(!nick.pull().await);
+        assert_eq!(
+            nick.thread("new").tabs[0].title,
+            Title::new("Still syncing")
+        );
+
+        // A change to an evicted thread shares it again, its closes included.
+        studio.close(&evicted, "tab-1");
+        studio.push().await.expect("shares");
+        assert_eq!(shared(&wire)[0], evicted);
+        assert!(!nick.pull().await);
+        assert_eq!(nick.ids(&evicted).len(), 59);
+
+        // A Mac that never saw an evicted thread shares its own tabs of it: nothing closes.
+        let last = shared(&wire).last().expect("a thread").clone();
+        studio.rename(&evicted, "tab-2", "Newer");
+        studio.local.push(thread("another", &ids));
+        studio.push().await.expect("shares");
+        assert!(!shared(&wire).contains(&last));
+        let mut third = Mac::new(&wire, vec![thread(&last, &["third"])]).await;
+        third.push().await.expect("shares");
+        assert!(nick.pull().await, "the union is news to the profile");
+        assert_eq!(nick.ids(&last).len(), 61);
+        // A close made before that union is shared still counts.
+        nick.close(&last, "tab-5");
+        nick.pull().await;
+        nick.push().await.expect("shares");
+        assert!(!third.pull().await);
+        assert_eq!(third.ids(&last).len(), 60);
+        assert!(!third.ids(&last).contains(&"tab-5".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_section_this_build_cannot_read_is_left_alone() {
+        let wire = wire();
+        let mut nick = Mac::new(&wire, vec![thread("t1", &["a"])]).await;
+        for (section, error) in [
+            (
+                json!({"schema": 2, "later": true}),
+                ProfileError::Unsupported,
+            ),
+            (
+                json!({"schema": 1, "threads": [{"token": "synthetic-marker"}]}),
+                invalid(SECTION),
+            ),
+        ] {
+            wire.0.lock().expect("hub").section = Some(section.clone());
+            nick.read = nick.client.settings(7).await.expect("settings");
+            let refused = nick.push().await.expect_err("not merged");
+            assert!(!refused.to_string().contains("synthetic-marker"));
+            assert_eq!(refused, error);
+            assert_eq!(wire.0.lock().expect("hub").section, Some(section));
+        }
+        assert_eq!((patches(&wire), nick.ids("t1").len()), (0, 1));
+    }
+
+    /// Orbit answers exactly this fixture (`conn_profile_answers_match_the_shared_contract_fixture`).
+    #[test]
+    fn thread_tabs_decode_and_encode_the_shared_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../../contracts/conn-profiles.json"))
+                .expect("the fixture");
+        let case = &contract["thread_tabs_patch"];
+        let answer = serde_json::value::to_raw_value(&case["answer"]["data"]).expect("json");
+        let settings = crate::profile::decode_settings(&answer, "settings").expect("settings");
+        let sync = ThreadTabsSync::default();
+        let merge = sync.merge(&[], &settings).expect("the section");
+        assert!(!merge.needs_push());
+
+        let mut empty = settings;
+        empty.document.remove(SECTION);
+        let merge = sync.merge(&merge.threads, &empty).expect("a first join");
+        let section = merge.section(&empty).expect("valid").expect("changes");
+        let sent = &case["request"]["sections"][SECTION]["value"];
+        assert_eq!(&Value::Object(section), sent);
+    }
+}

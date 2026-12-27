@@ -140,7 +140,7 @@ pub struct ConnProfileSettingsPatchResponseData {
         ::std::string::String,
         ConnProfileSettingsPatchResponseDataSectionsValue,
     >,
-    /**The settings document: workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels and devices.<type>.
+    /**The settings document: workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels, threadTabs and devices.<type>.
 
 TODO(6200): an untyped object in the Hub document; typed once Orbit group 6200 documents it.*/
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -175,7 +175,7 @@ pub struct ConnProfileSettingsShowResponseData {
         ::std::string::String,
         ConnProfileSettingsShowResponseDataSectionsValue,
     >,
-    /**The settings document: workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels and devices.<type>.
+    /**The settings document: workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels, threadTabs and devices.<type>.
 
 TODO(6200): an untyped object in the Hub document; typed once Orbit group 6200 documents it.*/
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]

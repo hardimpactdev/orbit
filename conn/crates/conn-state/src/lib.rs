@@ -52,6 +52,7 @@ pub mod thread_details;
 pub mod thread_feed;
 pub mod thread_models;
 pub mod thread_search;
+pub mod thread_tabs;
 mod timeline;
 mod turn_window;
 pub mod visits;
@@ -119,8 +120,8 @@ pub use crate::order_keys::{
     spread_order_keys, top_of_pinned_run_key,
 };
 pub use crate::panel_tabs::{
-    ClosedTab, MAX_SAVED_THREAD_PANELS, PanelOwner, RightPanelTabs, SavedSurface, SavedThreadPanel,
-    SavedThreadPanels, ThreadPanel, ThreadPanels, browser_tab_title,
+    AdoptedTabs, ClosedTab, MAX_SAVED_THREAD_PANELS, PanelOwner, RightPanelTabs, SavedSurface,
+    SavedThreadPanel, SavedThreadPanels, ThreadPanel, ThreadPanels, browser_tab_title,
 };
 pub use crate::question::{
     clamp_context, markdown_preview_text, seed_user_input_drafts, split_recommended_label,

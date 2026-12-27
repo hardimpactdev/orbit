@@ -477,6 +477,7 @@ mod tests {
                 width: None,
                 tabs,
                 active,
+                shared: None,
             }],
         }
     }

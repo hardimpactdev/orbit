@@ -40,6 +40,7 @@ fn section_names_are_the_named_sections_and_device_types() {
         "attachedThreads",
         "sidebarHiddenThreads",
         "panels",
+        "threadTabs",
         "devices.iphone",
         "devices.mac-mini2",
     ] {
@@ -205,6 +206,109 @@ fn sections_have_size_limits() {
         ["v"],
         "a device section over 64 KB"
     );
+}
+
+/// One thread's tabs of every destination, as a device shares them.
+fn thread_tabs_value() -> Value {
+    json!({"schema": 1, "threads": [{
+        "environmentId": "env-1", "threadId": "t1", "selected": "page",
+        "tabs": [
+            {"id": "page", "kind": "browser", "title": "Board",
+                "destination": {"type": "url", "url": "https://app.example.test/board?tab=open"}},
+            {"id": "file", "kind": "file", "destination": {"type": "file", "path": "src/a.rs", "line": 3}},
+            {"id": "document", "kind": "file", "destination": {"type": "document", "project": "orbit", "entry": 9}},
+            {"id": "pull", "kind": "pull-requests",
+                "destination": {"type": "pullRequest", "repository": "acme/app", "number": 7}},
+            {"id": "terminal", "kind": "terminal", "destination": {"type": "terminal", "terminalId": "term-1"}},
+            {"id": "addon", "kind": "addon:not-installed", "destination": {"type": "route", "route": "/a?view=b"}}
+        ],
+        "closed": ["earlier"]
+    }]})
+}
+
+#[test]
+fn thread_tabs_reject_unsafe_values() {
+    const MARKER: &str = "synthetic-marker";
+    assert!(passes(THREAD_TABS, &thread_tabs_value()));
+    assert!(passes(THREAD_TABS, &json!({"schema": 1, "threads": []})));
+    assert!(passes(THREAD_TABS, &Value::Null), "the section is optional");
+
+    let refused = |pointer: &str, value: Value| {
+        let mut section = thread_tabs_value();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let parent = section.pointer_mut(parent).unwrap();
+        match key.parse::<usize>() {
+            Ok(index) => parent[index] = value,
+            Err(_) => parent[key] = value,
+        }
+        let mut v = Validator::default();
+        check(&mut v, THREAD_TABS, "v", &section);
+        let refusal = v.finish().expect_err(pointer);
+        let details = refusal.details.unwrap().to_string();
+        assert!(!details.contains(MARKER), "{details}");
+        assert!(!refusal.message.contains(MARKER));
+        failures(THREAD_TABS, &section)
+    };
+    let page = "/threads/0/tabs/0/destination/url";
+    for url in [
+        "https://app.example.test/?access_token=synthetic-marker",
+        "https://sam:synthetic-marker@app.example.test/",
+        "https://app.example.test/#id_token=synthetic-marker",
+        "file:///home/synthetic-marker",
+    ] {
+        assert_eq!(refused(page, json!(url)), ["v.threads.0"], "{url}");
+    }
+    for (pointer, value) in [
+        (
+            "/threads/0/tabs/0/title",
+            json!("password: synthetic-marker"),
+        ),
+        (
+            "/threads/0/tabs/1/destination/path",
+            json!("/home/synthetic-marker/a.rs"),
+        ),
+        ("/threads/0/tabs/1/destination/contents", json!(MARKER)),
+        ("/threads/0/tabs/4/destination/command", json!(MARKER)),
+        (
+            "/threads/0/tabs/5/destination/route",
+            json!("/a?session=synthetic-marker"),
+        ),
+        (
+            "/threads/0/tabs/5/destination/data",
+            json!({"query": MARKER}),
+        ),
+        ("/threads/0/synthetic-marker", json!(true)),
+        ("/threads/0/focused", json!(true)),
+    ] {
+        assert_eq!(refused(pointer, value), ["v.threads.0"], "{pointer}");
+    }
+    assert_eq!(
+        refused("/threads/0/selected", json!("none")),
+        ["v.threads.0.selected"]
+    );
+    assert_eq!(
+        refused("/threads/0/tabs/1/id", json!("page")),
+        ["v.threads.0.tabs.1.id"]
+    );
+    assert_eq!(refused("/activeThread", json!(MARKER)), ["v"]);
+    assert_eq!(refused("/schema", json!(2)), ["v.schema"]);
+
+    let thread = |id: usize, tabs: usize| {
+        let tabs: Vec<Value> = (0..tabs)
+            .map(|n| json!({"id": format!("tab-{n}"), "kind": "browser", "title": "x".repeat(200)}))
+            .collect();
+        json!({"environmentId": "env-1", "threadId": id.to_string(), "tabs": tabs})
+    };
+    let section = |threads: Vec<Value>| json!({"schema": 1, "threads": threads});
+    let large = |count: usize| section((0..count).map(|id| thread(id, 100)).collect());
+    assert!(passes(THREAD_TABS, &large(9)));
+    assert_eq!(failures(THREAD_TABS, &large(12)), ["v"], "over 256 KB");
+    let tabs = section(vec![thread(0, 101)]);
+    assert_eq!(failures(THREAD_TABS, &tabs), ["v.threads.0.tabs"]);
+    let threads = section((0..501).map(|id| thread(id, 0)).collect());
+    assert_eq!(failures(THREAD_TABS, &threads), ["v.threads"]);
+    let twice = section(vec![thread(0, 1), thread(0, 1)]);
+    assert_eq!(failures(THREAD_TABS, &twice), ["v.threads.1"]);
 }
 
 fn orbit_panel() -> Value {

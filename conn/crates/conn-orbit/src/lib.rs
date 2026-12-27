@@ -94,9 +94,10 @@ pub use profile::{
     ProfileAppearance, ProfileAppearanceMode, ProfileCustomTheme, ProfileDeviceSection,
     ProfileError, ProfilePanelEdit, ProfilePanelRow, ProfilePanelsSection, ProfileResult,
     ProfileThemeAppearance, ProfileThemeSlot, ProfileThemeSlots, SectionMeta, SectionPatch,
-    ThemeSlotSource, extract_section, merge_appearance, merge_device_section, merge_workspaces,
-    parse_profile_appearance, parse_profile_device_section, parse_profile_panels,
-    profile_panels_to_wire, same_workspaces, to_hub_form, workspace_matches_project,
+    ThemeSlotSource, ThreadTabsMerge, ThreadTabsSync, extract_section, merge_appearance,
+    merge_device_section, merge_workspaces, parse_profile_appearance, parse_profile_device_section,
+    parse_profile_panels, profile_panels_to_wire, same_workspaces, to_hub_form,
+    workspace_matches_project,
 };
 pub use projects::cache::{
     CacheScope, CacheTicket, CachedIconWriteError, CachedOrigin, CachedProjectIdentity,

@@ -4,19 +4,76 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::OrbitDocumentRef;
 use crate::layout::{BrowserTabId, PanelSurface, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab};
+use crate::thread_tabs::{
+    Destination, EnvironmentId, Tab, TabId, TabKind, ThreadId, ThreadTabs, Title, merge_thread_tabs,
+};
 
 /// The right panel's open tabs and the active one.
+///
+/// Every tab has a [`TabId`] that stays its own through moves, restarts and other devices, and a
+/// title and destination that are safe to share. An add-on, a file and any other tab that opens
+/// once has the same id on every device; each browser tab gets a random one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RightPanelTabs {
     tabs: Vec<PanelSurface>,
-    active: Option<PanelSurface>,
+    /// What each of `tabs` shares, at the same index.
+    views: Vec<TabView>,
+    active: Option<TabId>,
     /// Browser tabs by when they last showed, oldest first. The newest still open is the one
     /// the Browser toggle and automation come back to (`activeTabId`, `latestSnapshot`).
     browser_recency: Vec<BrowserTabId>,
     next_browser: BrowserTabId,
+    /// The last tab was closed, which other devices still have to hear. A panel that never had a
+    /// tab has nothing to say.
+    emptied: bool,
+}
+
+/// The part of a tab other devices may see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabView {
+    id: TabId,
+    title: Option<Title>,
+    destination: Option<Destination>,
+}
+
+impl TabView {
+    fn new(surface: &PanelSurface) -> Self {
+        let random = || TabId::from_random(uuid::Uuid::new_v4().as_u128());
+        let named = |name: &str| TabId::new(name).unwrap_or_else(random);
+        let (id, destination) = match surface {
+            PanelSurface::Browser(_) | PanelSurface::Kind(RightPanelTab::File) => (random(), None),
+            PanelSurface::Kind(tab) => (named(&tab.as_serialized_str()), None),
+            // The path itself may not be safe to share.
+            PanelSurface::File(path) => (
+                named(&format!("file:{:016x}", stable_hash(path))),
+                Destination::file(path, None),
+            ),
+            PanelSurface::OrbitDocument(document) => (
+                named(&format!(
+                    "document:{}:{}",
+                    document.project(),
+                    document.entry()
+                )),
+                Destination::document(document.project(), document.entry()),
+            ),
+        };
+        Self {
+            id,
+            title: None,
+            destination,
+        }
+    }
+}
+
+/// FNV-1a: a tab's identity must not change with the build that computes it.
+fn stable_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// What [`RightPanelTabs::close`] did.
@@ -26,6 +83,15 @@ pub struct ClosedTab {
     pub activated: Option<PanelSurface>,
     /// No tab is left, so the panel closes (`isOpen: surfaces.length > 0`).
     pub was_last: bool,
+}
+
+/// What [`RightPanelTabs::adopt`] changed that the caller must act on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdoptedTabs {
+    /// Tabs that now point somewhere else ([`RightPanelTabs::destination`]), new ones included.
+    pub navigated: Vec<TabId>,
+    /// Tabs another device closed. The caller closes their browsers.
+    pub closed: Vec<PanelSurface>,
 }
 
 impl RightPanelTabs {
@@ -38,7 +104,50 @@ impl RightPanelTabs {
     /// The tab that shows, if any is open.
     #[must_use]
     pub fn active(&self) -> Option<&PanelSurface> {
+        self.surface(self.active.as_ref()?)
+    }
+
+    /// The open tabs' identities, in strip order.
+    pub fn ids(&self) -> impl Iterator<Item = &TabId> {
+        self.views.iter().map(|view| &view.id)
+    }
+
+    /// The identity of the tab that shows.
+    #[must_use]
+    pub fn active_id(&self) -> Option<&TabId> {
         self.active.as_ref()
+    }
+
+    /// The surface of tab `id`.
+    #[must_use]
+    pub fn surface(&self, id: &TabId) -> Option<&PanelSurface> {
+        self.tabs.get(self.index_of_id(id)?)
+    }
+
+    /// Where tab `id` points, when that is safe to share.
+    #[must_use]
+    pub fn destination(&self, id: &TabId) -> Option<&Destination> {
+        self.views.get(self.index_of_id(id)?)?.destination.as_ref()
+    }
+
+    /// The title a user, an agent or another device gave tab `id`.
+    #[must_use]
+    pub fn title(&self, id: &TabId) -> Option<&str> {
+        let view = self.views.get(self.index_of_id(id)?)?;
+        view.title.as_ref().map(Title::as_str)
+    }
+
+    fn index_of_id(&self, id: &TabId) -> Option<usize> {
+        self.views.iter().position(|view| view.id == *id)
+    }
+
+    /// The tab that shows `surface`: the active one if several do.
+    fn index_of(&self, surface: &PanelSurface) -> Option<usize> {
+        self.active
+            .as_ref()
+            .and_then(|id| self.index_of_id(id))
+            .filter(|index| self.tabs.get(*index) == Some(surface))
+            .or_else(|| self.tabs.iter().position(|tab| tab == surface))
     }
 
     /// The browser tab the panel shows now or showed most recently, of those still open; a
@@ -63,14 +172,79 @@ impl RightPanelTabs {
 
     /// Shows `surface`, appending it when it is not open yet (`upsertSurface`).
     pub fn activate(&mut self, surface: PanelSurface) {
-        if let PanelSurface::Browser(id) = surface {
+        let index = self
+            .index_of(&surface)
+            .unwrap_or_else(|| self.append(surface));
+        self.show(index);
+    }
+
+    /// Shows tab `id`. `false` when it is not open.
+    pub fn select(&mut self, id: &TabId) -> bool {
+        let index = self.index_of_id(id);
+        if let Some(index) = index {
+            self.show(index);
+        }
+        index.is_some()
+    }
+
+    fn append(&mut self, surface: PanelSurface) -> usize {
+        self.views.push(TabView::new(&surface));
+        self.tabs.push(surface);
+        self.emptied = false;
+        self.tabs.len() - 1
+    }
+
+    fn show(&mut self, index: usize) {
+        if let Some(PanelSurface::Browser(id)) = self.tabs.get(index) {
+            let id = *id;
             self.browser_recency.retain(|shown| *shown != id);
             self.browser_recency.push(id);
         }
-        if !self.tabs.contains(&surface) {
-            self.tabs.push(surface.clone());
+        self.active = self.views.get(index).map(|view| view.id.clone());
+    }
+
+    /// Moves tab `id` to `index` in the strip, or to its end when `index` is past it. The same tab
+    /// stays selected. `false` when `id` is not open.
+    pub fn move_tab(&mut self, id: &TabId, index: usize) -> bool {
+        let Some(from) = self.index_of_id(id) else {
+            return false;
+        };
+        let to = index.min(self.tabs.len() - 1);
+        let (tab, view) = (self.tabs.remove(from), self.views.remove(from));
+        self.tabs.insert(to, tab);
+        self.views.insert(to, view);
+        true
+    }
+
+    /// Gives tab `id` a title of its own; an empty one, or one that is not safe to share, leaves
+    /// it without. `false` when `id` is not open.
+    pub fn rename(&mut self, id: &TabId, title: &str) -> bool {
+        let Some(index) = self.index_of_id(id) else {
+            return false;
+        };
+        self.views[index].title = Title::from_text(title);
+        true
+    }
+
+    /// Records that tab `id` went to `destination`; `None` for one that is not safe to share, so
+    /// other devices keep the tab without it. `false`, changing nothing, when `id` is not open or
+    /// its kind cannot show that. A file's tab stays on its file and only changes line.
+    pub fn navigate(&mut self, id: &TabId, destination: Option<Destination>) -> bool {
+        let Some(index) = self.index_of_id(id) else {
+            return false;
+        };
+        let surface = &self.tabs[index];
+        let fits = if surface.kind() == RightPanelTab::File {
+            destination.as_ref().and_then(file_surface).as_ref() == Some(surface)
+        } else {
+            destination.as_ref().is_none_or(|destination| {
+                tab_kind(surface).is_some_and(|kind| destination.suits(&kind))
+            })
+        };
+        if fits {
+            self.views[index].destination = destination;
         }
-        self.active = Some(surface);
+        fits
     }
 
     /// Appends a new, empty browser tab and shows it (`addBrowserSurface`).
@@ -84,9 +258,9 @@ impl RightPanelTabs {
     /// (`openUrlInPreview` with `background`).
     pub fn new_background_browser(&mut self) -> BrowserTabId {
         let id = self.allocate_browser();
-        self.tabs.push(PanelSurface::Browser(id));
+        let index = self.append(PanelSurface::Browser(id));
         if self.active.is_none() {
-            self.activate(PanelSurface::Browser(id));
+            self.show(index);
         }
         id
     }
@@ -119,21 +293,27 @@ impl RightPanelTabs {
     /// Closes `surface` (`closeSurface`): the tab now at its place shows, else the last one.
     /// `None` when it was not open.
     pub fn close(&mut self, surface: &PanelSurface) -> Option<ClosedTab> {
-        let index = self.tabs.iter().position(|tab| tab == surface)?;
-        self.tabs.remove(index);
+        self.close_at(self.index_of(surface)?)
+    }
+
+    /// Closes tab `id`, as [`Self::close`] does.
+    pub fn close_id(&mut self, id: &TabId) -> Option<ClosedTab> {
+        self.close_at(self.index_of_id(id)?)
+    }
+
+    fn close_at(&mut self, index: usize) -> Option<ClosedTab> {
+        let surface = self.tabs.remove(index);
+        let view = self.views.remove(index);
         if let PanelSurface::Browser(id) = surface {
-            self.browser_recency.retain(|shown| shown != id);
+            self.browser_recency.retain(|shown| *shown != id);
         }
+        self.emptied = self.tabs.is_empty();
         let mut activated = None;
-        if self.active.as_ref() == Some(surface) {
-            let fallback = self
-                .tabs
-                .get(index.min(self.tabs.len().saturating_sub(1)))
-                .cloned();
+        if self.active.as_ref() == Some(&view.id) {
             self.active = None;
-            if let Some(next) = fallback {
-                self.activate(next.clone());
-                activated = Some(next);
+            if let Some(last) = self.tabs.len().checked_sub(1) {
+                self.show(index.min(last));
+                activated = self.active().cloned();
             }
         }
         Some(ClosedTab {
@@ -147,16 +327,129 @@ impl RightPanelTabs {
         self.next_browser
     }
 
-    /// Tabs read back from disk; the active one counts as shown.
-    fn restored(tabs: Vec<PanelSurface>, active: Option<usize>) -> Self {
-        let mut restored = Self {
-            tabs,
-            ..Self::default()
-        };
-        if let Some(surface) = active.and_then(|index| restored.tabs.get(index)).cloned() {
-            restored.activate(surface);
+    /// These tabs as thread `owner` shares them: identities, order, selection, and the titles and
+    /// destinations that are safe. Local ids, addresses and paths that are not safe, and every
+    /// other part of the panel stay here. `None` for a panel that never had a tab, or an owner no
+    /// other device could name.
+    #[must_use]
+    pub fn share(&self, owner: &PanelOwner) -> Option<ThreadTabs> {
+        if self.tabs.is_empty() && !self.emptied {
+            return None;
         }
-        restored
+        Some(self.shared_as(
+            EnvironmentId::new(&owner.environment)?,
+            ThreadId::new(&owner.thread)?,
+        ))
+    }
+
+    fn shared_as(&self, environment_id: EnvironmentId, thread_id: ThreadId) -> ThreadTabs {
+        let tabs: Vec<Tab> = self
+            .tabs
+            .iter()
+            .zip(&self.views)
+            .filter_map(|(surface, view)| {
+                Some(Tab {
+                    id: view.id.clone(),
+                    kind: tab_kind(surface)?,
+                    title: view.title.clone(),
+                    destination: view.destination.clone(),
+                })
+            })
+            .collect();
+        let selected = self.active.clone();
+        ThreadTabs {
+            environment_id,
+            thread_id,
+            selected: selected.filter(|id| tabs.iter().any(|tab| tab.id == *id)),
+            tabs,
+            closed: Vec::new(),
+        }
+    }
+
+    /// Takes over `result`, the merge of `sent` with what other devices shared. `sent` is what
+    /// [`Self::share`] answered for that merge. Changes made here since then are kept.
+    ///
+    /// A tab that only lost its destination stays where it is: another device went somewhere it
+    /// cannot share.
+    pub fn adopt(&mut self, sent: Option<&ThreadTabs>, result: &ThreadTabs) -> AdoptedTabs {
+        let now = self.shared_as(result.environment_id.clone(), result.thread_id.clone());
+        let merged = merge_thread_tabs(sent, &now, Some(result));
+        let mut adopted = AdoptedTabs::default();
+        let mut old: Vec<(PanelSurface, TabView)> = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .zip(std::mem::take(&mut self.views))
+            .collect();
+        for tab in merged.tabs {
+            let known = old.iter().position(|(_, view)| view.id == tab.id);
+            let known = known.map(|index| old.remove(index));
+            let moved = known.as_ref().map(|(_, view)| &view.destination) != Some(&tab.destination);
+            if moved && tab.destination.is_some() {
+                adopted.navigated.push(tab.id.clone());
+            }
+            let file = tab.destination.as_ref().and_then(file_surface);
+            let surface = file.or(known.map(|(surface, _)| surface));
+            let surface = surface.unwrap_or_else(|| match &tab.kind {
+                TabKind::Browser => PanelSurface::Browser(self.allocate_browser()),
+                kind => PanelSurface::Kind(panel_tab(kind)),
+            });
+            self.tabs.push(surface);
+            self.views.push(TabView {
+                id: tab.id,
+                title: tab.title,
+                destination: tab.destination,
+            });
+        }
+        for (surface, view) in old {
+            if tab_kind(&surface).is_none() {
+                // It was never shared, so no one else can have closed it.
+                self.tabs.push(surface);
+                self.views.push(view);
+            } else {
+                if let PanelSurface::Browser(id) = surface {
+                    self.browser_recency.retain(|shown| *shown != id);
+                }
+                adopted.closed.push(surface);
+            }
+        }
+        self.emptied = self.tabs.is_empty();
+        if merged.selected != self.active {
+            let selected = merged.selected.or(self.active.take());
+            match selected.and_then(|id| self.index_of_id(&id)) {
+                Some(index) => self.show(index),
+                None => self.active = None,
+            }
+        }
+        adopted
+    }
+}
+
+/// The shared kind of `surface`; `None` for an add-on whose id no configuration allows.
+fn tab_kind(surface: &PanelSurface) -> Option<TabKind> {
+    TabKind::parse(&surface.kind().as_serialized_str())
+}
+
+fn panel_tab(kind: &TabKind) -> RightPanelTab {
+    match kind {
+        TabKind::Files => RightPanelTab::Files,
+        TabKind::Diff => RightPanelTab::Diff,
+        TabKind::Terminal => RightPanelTab::Terminal,
+        TabKind::Browser => RightPanelTab::Browser,
+        TabKind::Database => RightPanelTab::Database,
+        TabKind::PullRequests => RightPanelTab::PullRequests,
+        TabKind::Device => RightPanelTab::Device,
+        TabKind::File => RightPanelTab::File,
+        TabKind::Addon(id) => RightPanelTab::Addon(id.clone()),
+    }
+}
+
+/// The file or document tab `destination` names.
+fn file_surface(destination: &Destination) -> Option<PanelSurface> {
+    match destination {
+        Destination::File { path, .. } => Some(PanelSurface::File(path.as_str().to_owned())),
+        Destination::Document { project, entry } => {
+            OrbitDocumentRef::new(project.as_str(), entry.get()).map(PanelSurface::OrbitDocument)
+        }
+        _ => None,
     }
 }
 
@@ -181,6 +474,7 @@ impl ThreadPanel {
             || self.maximized
             || self.terminal_open
             || !self.tabs.tabs().is_empty()
+            || self.tabs.emptied
             || self
                 .width
                 .is_some_and(|width| width != RIGHT_PANEL_DEFAULT_WIDTH)
@@ -391,6 +685,62 @@ impl ThreadPanels {
             .collect()
     }
 
+    /// Changes the tabs of thread `owner`, shown or not, as an agent working in any thread does.
+    pub fn change_tabs<R>(
+        &mut self,
+        owner: &PanelOwner,
+        shown: &mut RightPanelTabs,
+        change: impl FnOnce(&mut RightPanelTabs) -> R,
+    ) -> R {
+        if self.owner.as_ref() == Some(owner) {
+            return change(shown);
+        }
+        let out = self.update_parked(owner, shown, change);
+        if let Some(panel) = self.parked.get_mut(owner) {
+            panel.open &= !panel.tabs.tabs().is_empty();
+        }
+        out
+    }
+
+    /// Every thread's shared tabs ([`RightPanelTabs::share`]), the shown thread's included.
+    #[must_use]
+    pub fn share(&self, shown: &RightPanelTabs) -> Vec<ThreadTabs> {
+        self.every_panel(shown)
+            .filter_map(|(owner, tabs)| tabs.share(owner))
+            .collect()
+    }
+
+    /// Takes over one thread's merged tabs ([`RightPanelTabs::adopt`]), shown or not. It never
+    /// shows a thread, opens a panel or counts as showing one.
+    pub fn adopt(
+        &mut self,
+        sent: Option<&ThreadTabs>,
+        result: &ThreadTabs,
+        shown: &mut RightPanelTabs,
+    ) -> AdoptedTabs {
+        let owner = PanelOwner::new(result.environment_id.as_str(), result.thread_id.as_str());
+        self.next_browser = self.next_browser.max(shown.next_browser);
+        shown.next_browser = self.next_browser;
+        if self.owner.as_ref() == Some(&owner) {
+            let adopted = shown.adopt(sent, result);
+            self.next_browser = shown.next_browser;
+            return adopted;
+        }
+        if !self.parked.contains_key(&owner) && result.tabs.is_empty() {
+            return AdoptedTabs::default();
+        }
+        if !self.recency.contains(&owner) {
+            self.recency.insert(0, owner.clone());
+        }
+        let panel = self.parked.entry(owner).or_default();
+        panel.tabs.next_browser = self.next_browser;
+        let adopted = panel.tabs.adopt(sent, result);
+        panel.open &= !panel.tabs.tabs().is_empty();
+        self.next_browser = panel.tabs.next_browser;
+        shown.next_browser = self.next_browser;
+        adopted
+    }
+
     /// Finds the [`PanelOwner`] that owns browser tab `tab_id`, searching the shown thread first
     /// and then parked threads.
     #[must_use]
@@ -459,13 +809,27 @@ impl ThreadPanels {
             if self.owner.as_ref() == Some(&thread.owner) || self.recency.contains(&thread.owner) {
                 continue;
             }
-            let mut tabs = Vec::with_capacity(thread.tabs.len());
+            let mut tabs = RightPanelTabs::default();
             let mut active = None;
-            for (index, surface) in thread.tabs.into_iter().enumerate() {
-                let surface = match surface {
+            // Each kind's shared tabs in order, as the saved surfaces of that kind are.
+            let shared = thread.shared.map(|shared| shared.tabs);
+            tabs.emptied = shared.as_ref().is_some_and(Vec::is_empty) && thread.tabs.is_empty();
+            let mut shared = shared.unwrap_or_default();
+            for (index, saved) in thread.tabs.into_iter().enumerate() {
+                let kind = TabKind::parse(&saved.kind().as_serialized_str());
+                let view = shared
+                    .iter()
+                    .position(|tab| Some(&tab.kind) == kind.as_ref());
+                let view = view.map(|index| shared.remove(index));
+                let surface = match saved {
+                    // A document, or a file no other device could name: known by its shared tab.
                     SavedSurface::Panel {
                         tab: RightPanelTab::File,
-                    } => continue,
+                    } => {
+                        let Some(view) = &view else { continue };
+                        let file = view.destination.as_ref().and_then(file_surface);
+                        file.unwrap_or(PanelSurface::Kind(RightPanelTab::File))
+                    }
                     SavedSurface::Panel { tab } => PanelSurface::Kind(tab),
                     SavedSurface::File { path } => PanelSurface::File(path),
                     SavedSurface::Browser { url } => {
@@ -476,13 +840,23 @@ impl ThreadPanels {
                         PanelSurface::Browser(self.next_browser)
                     }
                 };
-                if thread.active == Some(index) {
-                    active = Some(tabs.len());
+                let at = tabs.append(surface);
+                if let Some(view) = view {
+                    tabs.views[at] = TabView {
+                        id: view.id,
+                        title: view.title,
+                        destination: view.destination,
+                    };
                 }
-                tabs.push(surface);
+                if thread.active == Some(index) {
+                    active = Some(at);
+                }
+            }
+            if let Some(active) = active {
+                tabs.show(active);
             }
             let panel = ThreadPanel {
-                tabs: RightPanelTabs::restored(tabs, active),
+                tabs,
                 open: thread.open,
                 maximized: thread.maximized,
                 terminal_open: thread.terminal_open,
@@ -568,6 +942,21 @@ pub struct SavedThreadPanel {
     /// Index of the active tab in `tabs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<usize>,
+    /// The tabs as other devices know them: `tabs` holds what only this machine may see, and this
+    /// their identities, titles and destinations. A file from before it, or one an older build
+    /// wrote, has none: its browser tabs then get new identities.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_shared"
+    )]
+    pub shared: Option<ThreadTabs>,
+}
+
+/// Unusable shared tabs drop only themselves, never the saved layout.
+fn deserialize_shared<'de, D: Deserializer<'de>>(de: D) -> Result<Option<ThreadTabs>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl SavedThreadPanel {
@@ -585,8 +974,10 @@ impl SavedThreadPanel {
             width: panel.width,
             active: panel
                 .tabs
-                .active()
-                .and_then(|active| tabs.iter().position(|tab| tab == active)),
+                .active
+                .as_ref()
+                .and_then(|id| panel.tabs.index_of_id(id)),
+            shared: panel.tabs.share(owner),
             tabs: tabs
                 .iter()
                 .map(|surface| match surface {
@@ -594,7 +985,7 @@ impl SavedThreadPanel {
                     PanelSurface::File(path) => SavedSurface::File { path: path.clone() },
                     PanelSurface::Browser(id) => SavedSurface::Browser { url: url(*id) },
                     // An Orbit document is read fresh from Hub each time: it is saved as a bare
-                    // file panel, which restore drops, so older builds read the save unchanged.
+                    // file panel, which an older build drops, and its shared tab names it.
                     PanelSurface::OrbitDocument(_) => SavedSurface::Panel {
                         tab: RightPanelTab::File,
                     },
@@ -604,7 +995,7 @@ impl SavedThreadPanel {
     }
 }
 
-/// A saved tab. Browser tabs keep their address; their ids are made again on restore.
+/// A saved tab. Browser tabs keep their address; their local ids are made again on restore.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SavedSurface {
@@ -618,6 +1009,16 @@ pub enum SavedSurface {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
+}
+
+impl SavedSurface {
+    fn kind(&self) -> RightPanelTab {
+        match self {
+            Self::Panel { tab } => tab.clone(),
+            Self::File { .. } => RightPanelTab::File,
+            Self::Browser { .. } => RightPanelTab::Browser,
+        }
+    }
 }
 
 /// A browser tab's title (`surfaceTitle`): the page title, else the page's host, else Browser.
@@ -955,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn an_orbit_document_tab_is_read_fresh_and_never_restored() {
+    fn an_orbit_document_tab_is_restored_by_reference_only() {
         let mut panels = ThreadPanels::default();
         let mut shown = ThreadPanel::default();
         panels.switch(Some("a".into()), &mut shown);
@@ -976,15 +1377,21 @@ mod tests {
         shown.open = true;
         let json = panels.save(&shown, |_| None).to_json();
         let saved = SavedThreadPanels::from_json(&json).expect("this format");
-        let mut fresh = ThreadPanels::default();
-        fresh.restore(saved, &mut RightPanelTabs::default());
-        let mut restored = ThreadPanel::default();
-        fresh.switch(Some("a".into()), &mut restored);
-        assert_eq!(
-            restored.tabs.tabs(),
-            [PanelSurface::File("src/lib.rs".into())]
-        );
-        assert_eq!(restored.tabs.active(), None);
+        let restore = |saved| {
+            let mut fresh = ThreadPanels::default();
+            fresh.restore(saved, &mut RightPanelTabs::default());
+            let mut restored = ThreadPanel::default();
+            fresh.switch(Some("a".into()), &mut restored);
+            restored.tabs
+        };
+        // Dropping it would tell every other device that the user closed it.
+        assert_eq!(restore(saved.clone()), shown.tabs);
+        // A file an older build wrote names no document.
+        let mut older = saved;
+        older.threads[0].shared = None;
+        let older = restore(older);
+        assert_eq!(older.tabs(), [PanelSurface::File("src/lib.rs".into())]);
+        assert_eq!(older.active(), None);
     }
 
     #[test]
@@ -1244,5 +1651,194 @@ mod tests {
                 PanelSurface::Kind(RightPanelTab::Addon("api-addon".to_owned())),
             ]
         );
+    }
+
+    /// Every kind of tab is shared with a stable identity and safe fields only, and moves without
+    /// losing the selection.
+    #[test]
+    fn thread_tabs_safe_projection_and_reorder() {
+        const MARKER: &str = "synthetic-marker";
+        let owner = PanelOwner::new("env", "t1");
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some(owner.clone()), &mut shown);
+        let tabs = &mut shown.tabs;
+        assert_eq!(tabs.share(&owner), None, "an untouched panel says nothing");
+
+        // Two browser tabs on one page stay two tabs.
+        let page = Destination::url("https://example.test/list?page=2");
+        let browser = |tabs: &mut RightPanelTabs| {
+            tabs.new_browser();
+            tabs.active_id().cloned().expect("a new tab shows")
+        };
+        let (first, second) = (browser(tabs), browser(tabs));
+        for id in [&first, &second] {
+            assert!(tabs.navigate(id, page.clone()));
+        }
+        assert_ne!(first, second);
+        assert!(tabs.move_tab(&second, 0));
+        assert_eq!(tabs.ids().collect::<Vec<_>>(), [&second, &first]);
+        assert_eq!(
+            tabs.active_id(),
+            Some(&second),
+            "the moved tab stays selected"
+        );
+        assert!(tabs.move_tab(&second, 99));
+        assert_eq!(tabs.ids().collect::<Vec<_>>(), [&first, &second]);
+        assert!(tabs.rename(&first, "Release list"));
+        let gone = TabId::new("gone").expect("an id");
+        assert!(!tabs.move_tab(&gone, 0) && !tabs.rename(&gone, "x") && !tabs.select(&gone));
+
+        // Unsafe values leave the identity alone.
+        for url in [
+            "https://example.test/?access_token=synthetic-marker",
+            "https://sam:synthetic-marker@example.test/",
+        ] {
+            let id = browser(tabs);
+            assert!(tabs.navigate(&id, Destination::url(url)));
+            assert!(tabs.rename(&id, &format!("Sign in: {url}")));
+            assert_eq!((tabs.title(&id), tabs.destination(&id)), (None, None));
+        }
+        let document = OrbitDocumentRef::new("orbit", 341).expect("a document");
+        for surface in RightPanelTab::MENU_ORDER
+            .into_iter()
+            .filter(|tab| *tab != RightPanelTab::Browser)
+            .chain([RightPanelTab::Addon("configured-later".into())])
+            .map(PanelSurface::Kind)
+            .chain([
+                PanelSurface::File("src/main.rs".into()),
+                PanelSurface::File("/home/synthetic-marker/notes.md".into()),
+                PanelSurface::OrbitDocument(document),
+            ])
+        {
+            tabs.activate(surface);
+        }
+        let id = |name: &str| TabId::new(name).expect("an id");
+        let file = tabs
+            .shared_as(
+                EnvironmentId::new("env").expect("an id"),
+                ThreadId::new("t1").expect("an id"),
+            )
+            .tabs
+            .into_iter()
+            .find(|tab| tab.destination == Destination::file("src/main.rs", None))
+            .expect("the file is shared")
+            .id;
+        assert!(tabs.navigate(&file, Destination::file("src/main.rs", Some(42))));
+        assert!(!tabs.navigate(&file, Destination::file("src/lib.rs", None)));
+        assert!(tabs.navigate(
+            &id("pull-requests"),
+            Destination::pull_request("acme/app", 7)
+        ));
+        assert!(tabs.navigate(&id("terminal"), Destination::terminal("term-1")));
+        let addon = id("addon:configured-later");
+        assert!(!tabs.navigate(&addon, page), "an add-on shows no web page");
+        assert!(tabs.navigate(&addon, Destination::route("/runs?view=failed")));
+        assert!(tabs.navigate(&addon, Destination::route("/runs?token=synthetic-marker")));
+        assert_eq!(tabs.destination(&addon), None);
+        assert!(tabs.navigate(&addon, Destination::route("/runs?view=failed")));
+        assert!(tabs.select(&first));
+
+        let shared = shown.tabs.share(&owner).expect("the thread is shared");
+        shared.check().expect("what is shared is valid");
+        assert_eq!(shared.selected.as_ref(), Some(&first));
+        let json = serde_json::to_string(&shared).expect("json");
+        assert!(!json.contains(MARKER), "{json}");
+        let kinds: Vec<_> = shared.tabs.iter().map(|tab| tab.kind.name()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "browser",
+                "browser",
+                "browser",
+                "browser",
+                "database",
+                "terminal",
+                "files",
+                "diff",
+                "pull-requests",
+                "device",
+                "addon:configured-later",
+                "file",
+                "file",
+                "file",
+            ]
+        );
+        assert!(
+            shared
+                .tabs
+                .iter()
+                .any(|tab| { tab.destination == Destination::file("src/main.rs", Some(42)) })
+        );
+
+        // Another device opens the same tabs, and a restart of this one keeps them.
+        let mut other = ThreadPanels::default();
+        let mut elsewhere = ThreadPanel::default();
+        let adopted = other.adopt(None, &shared, &mut elsewhere.tabs);
+        assert_eq!(adopted.navigated.len(), 7);
+        assert!(elsewhere.tabs.tabs().is_empty(), "it is not shown");
+        assert_eq!(other.share(&elsewhere.tabs), std::slice::from_ref(&shared));
+        let saved = panels.save(&shown, |_| Some("https://example.test/raw".into()));
+        let saved = SavedThreadPanels::from_json(&saved.to_json()).expect("this format");
+        let mut restarted = ThreadPanels::default();
+        restarted.restore(saved, &mut RightPanelTabs::default());
+        assert_eq!(restarted.share(&RightPanelTabs::default()), [shared]);
+    }
+
+    /// Adopting a merge keeps what the user did meanwhile, and closing the last tab is remembered
+    /// until other devices have heard of it.
+    #[test]
+    fn thread_tabs_adopt_keeps_later_changes_and_remembers_an_emptied_panel() {
+        let owner = PanelOwner::new("env", "t1");
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some(owner.clone()), &mut shown);
+        shown.tabs.open(RightPanelTab::Files);
+        shown.tabs.open(RightPanelTab::Diff);
+        let sent = shown.tabs.share(&owner).expect("shared");
+        // Another device closed Diff and opened Device; here the user opens Terminal meanwhile.
+        let mut other = shown.tabs.clone();
+        other.close(&PanelSurface::Kind(RightPanelTab::Diff));
+        other.open(RightPanelTab::Device);
+        let theirs = other.share(&owner).expect("shared");
+        let result = merge_thread_tabs(Some(&sent), &theirs, Some(&sent));
+        shown.tabs.open(RightPanelTab::Terminal);
+        let adopted = panels.adopt(Some(&sent), &result, &mut shown.tabs);
+        assert_eq!(adopted.closed, [PanelSurface::Kind(RightPanelTab::Diff)]);
+        assert_eq!(
+            shown.tabs.tabs(),
+            [
+                RightPanelTab::Files,
+                RightPanelTab::Terminal,
+                RightPanelTab::Device
+            ]
+            .map(PanelSurface::Kind)
+        );
+        assert_eq!(
+            shown.tabs.active(),
+            Some(&PanelSurface::Kind(RightPanelTab::Terminal)),
+            "the user's own selection stays"
+        );
+
+        // An agent changes a thread the same way whether it shows or not.
+        let files = TabId::new("files").expect("an id");
+        let to_end = |tabs: &mut RightPanelTabs| tabs.move_tab(&files, 9);
+        assert!(panels.change_tabs(&owner, &mut shown.tabs, to_end));
+        panels.switch(None, &mut shown);
+        assert!(panels.change_tabs(&owner, &mut shown.tabs, |tabs| {
+            tabs.rename(&files, "Project")
+        }));
+        let parked = panels.share(&shown.tabs).remove(0);
+        let last = parked.tabs.last().expect("a tab");
+        assert_eq!((&last.id, &last.title), (&files, &Title::new("Project")));
+        for tab in &parked.tabs {
+            panels.change_tabs(&owner, &mut shown.tabs, |tabs| tabs.close_id(&tab.id));
+        }
+        let saved = panels.save(&shown, |_| None);
+        let mut restarted = ThreadPanels::default();
+        restarted.restore(saved, &mut RightPanelTabs::default());
+        let shared = restarted.share(&RightPanelTabs::default());
+        assert_eq!(shared.len(), 1);
+        assert!(shared[0].tabs.is_empty());
     }
 }
