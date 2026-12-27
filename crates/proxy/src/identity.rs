@@ -18,6 +18,20 @@ pub struct OwnerList {
     pub revision: u64,
     /// Only addresses with a single owner.
     pub owners: HashMap<Ipv4Addr, u64>,
+    /// The only address of the container the agent is building an image in, for that build only. The proxy and the
+    /// agent restart separately, so either can read a list from before this field: it then names no builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder: Option<Ipv4Addr>,
+}
+
+/// The container that owns a bridge address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Owner {
+    /// The container of this Instance ID.
+    Instance(u64),
+    /// The container of the running image build.
+    Builder,
 }
 
 /// The source of a request, independent of any guest-supplied headers.
@@ -26,6 +40,8 @@ pub struct OwnerList {
 pub enum Identity {
     /// The current Instance ID.
     Instance(u64),
+    /// The host's running image build. It has no Instance, so it reaches public destinations and no Orbit service.
+    Builder,
     /// No unique owner.
     Unknown,
     /// No current, readable inventory.
@@ -77,32 +93,52 @@ fn validate(directory: &Path, address: Ipv4Addr, list: &OwnerList) -> Option<Ide
     {
         return None;
     }
-    Some(
-        list.owners
-            .get(&address)
-            .copied()
-            .map_or(Identity::Unknown, Identity::Instance),
-    )
+    Some(match list.owners.get(&address) {
+        Some(&id) => Identity::Instance(id),
+        None if list.builder == Some(address) => Identity::Builder,
+        None => Identity::Unknown,
+    })
 }
 
 impl OwnerList {
-    /// An address claimed by multiple containers or by a non-Instance is unknown.
+    /// An address claimed by multiple containers or by one without an owner is unknown. So is every address of a
+    /// builder that claims more than one.
     pub fn from_claims(
         revision: u64,
-        claims: impl IntoIterator<Item = (Ipv4Addr, Option<u64>)>,
+        claims: impl IntoIterator<Item = (Ipv4Addr, Option<Owner>)>,
     ) -> Self {
+        let mut builders = 0;
         let mut unique = HashMap::new();
-        for (address, id) in claims {
+        for (address, owner) in claims {
+            builders += usize::from(owner == Some(Owner::Builder));
             unique
                 .entry(address)
-                .and_modify(|owner| *owner = None)
-                .or_insert(id);
+                .and_modify(|held| *held = None)
+                .or_insert(owner);
         }
-        let owners = unique
-            .into_iter()
-            .filter_map(|(address, id)| Some((address, id?)))
-            .collect();
-        Self { revision, owners }
+        let mut list = Self {
+            revision,
+            owners: HashMap::new(),
+            builder: None,
+        };
+        for (address, owner) in unique {
+            match owner {
+                Some(Owner::Instance(id)) => {
+                    list.owners.insert(address, id);
+                }
+                Some(Owner::Builder) if builders == 1 => list.builder = Some(address),
+                Some(Owner::Builder) | None => {}
+            }
+        }
+        list
+    }
+
+    /// Drops every address of `owner`.
+    pub fn remove(&mut self, owner: Owner) {
+        match owner {
+            Owner::Instance(id) => self.owners.retain(|_, held| *held != id),
+            Owner::Builder => self.builder = None,
+        }
     }
 }
 
@@ -117,8 +153,8 @@ mod tests {
         let path = dir.path().join("owners.json");
         let marker = dir.path().join("owners.revision");
         let address = Ipv4Addr::LOCALHOST;
-        let publish = |revision: u64, id| {
-            let list = OwnerList::from_claims(revision, [(address, id)]);
+        let publish = |revision: u64, owner| {
+            let list = OwnerList::from_claims(revision, [(address, owner)]);
             fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
             let next = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
             fs::write(next.path(), revision.to_string()).unwrap();
@@ -126,7 +162,7 @@ mod tests {
             file.try_lock().unwrap();
             file
         };
-        let old = publish(1, Some(7));
+        let old = publish(1, Some(Owner::Instance(7)));
         let sampled = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             validate(dir.path(), address, &sampled),
