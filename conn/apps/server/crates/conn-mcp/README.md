@@ -19,7 +19,7 @@ the reference; this crate is our own implementation on the `Engine` trait.
 | `src/linked-targets.txt`, `src/links-hidden.txt`, `src/preference-defaults.json` | Tools that run in a linked environment, tools hidden without peer links, upstream's preference defaults |
 | `src/subagent-hidden.txt`         | Tools hidden from delegated children (the PR watch tools)         |
 | `fixtures/ts-tools-list.json`     | A live upstream server's `tools/list` (42 tools, outside caller)        |
-| `fixtures/t3-tool-names.txt`      | Every tool `apps/server` registers                                |
+| `fixtures/tool-names.txt`         | Every tool `apps/server` registers                                |
 
 The route is `crates/conn-server/src/routes/mcp.rs`; `serve.rs` builds the service.
 
@@ -57,7 +57,7 @@ Measured on a live upstream server at the pinned commit.
 | ----------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
 | Agent in a thread | `Authorization: Bearer <token>` from `McpService::issue_thread_credential`                       | Acts as its thread: default target, modes capped at the thread's |
 | MCP OAuth client  | A session from `/oauth/mcp/*` of an outside agent. A stored peer link's session is refused (plan 227) | Its approved access, narrowed by `Conn-Mode-Limit` |
-| Outside client    | An environment bearer session (the desktop's bootstrap session, `t3 auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `Conn-Mode-Limit`; else read-only |
+| Outside client    | An environment bearer session (the desktop's bootstrap session, `conn-server auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `Conn-Mode-Limit`; else read-only |
 | Orbit held session | An environment bearer session the Orbit Hub holds: a host's, issued by the Orbit Agent through the CLI (subject `orbit-held-session`; a stored historical `orbitHeld` code grants the same), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
 
 - Agent tokens: 32 random bytes, hex, stored as SHA-256 per provider session; valid while used

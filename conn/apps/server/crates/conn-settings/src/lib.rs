@@ -987,7 +987,7 @@ pub fn response_streaming_mode(
 }
 
 /// `worktreeSubmodules` as `resolveProjectSettings` gives it: the project's override, else the
-/// environment's; `None` (or `null`) leaves it to `t3.json`.
+/// environment's; `None` (or `null`) leaves it to the project file.
 pub fn worktree_submodules(
     settings: &Map<String, Value>,
     project_id: Option<&str>,
@@ -2369,10 +2369,10 @@ mod tests {
         let dir = temp_state();
         let managed = dir.join("managed");
         fs::create_dir_all(&managed).unwrap();
-        let target = managed.join("t3-settings.json");
+        let target = managed.join("conn-settings.json");
         fs::write(&target, "{}").unwrap();
         let path = dir.join("settings.json");
-        let link = PathBuf::from("managed/t3-settings.json");
+        let link = PathBuf::from("managed/conn-settings.json");
         std::os::unix::fs::symlink(&link, &path).unwrap();
 
         let store = SettingsStore::open(path.clone());
@@ -2466,7 +2466,7 @@ mod tests {
             .collect();
         assert_eq!(
             managed_entries,
-            vec![std::ffi::OsString::from("t3-settings.json")],
+            vec![std::ffi::OsString::from("conn-settings.json")],
             "no leftover temp files in managed folder"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -2511,11 +2511,11 @@ mod tests {
             let dir = temp_state();
             let dotfiles = dir.join("dotfiles");
             fs::create_dir_all(&dotfiles).unwrap();
-            let target = dotfiles.join("t3-settings.json");
+            let target = dotfiles.join("conn-settings.json");
             fs::write(&target, "{}").unwrap();
             let path = dir.join("settings.json");
             let link = if relative {
-                PathBuf::from("dotfiles/t3-settings.json")
+                PathBuf::from("dotfiles/conn-settings.json")
             } else {
                 target.clone()
             };
@@ -2546,7 +2546,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 target_entries,
-                vec![std::ffi::OsString::from("t3-settings.json")],
+                vec![std::ffi::OsString::from("conn-settings.json")],
                 "no leftover temp files beside managed settings target"
             );
             fs::remove_dir_all(dir).unwrap();
@@ -2601,7 +2601,7 @@ mod tests {
         let path = dir.join("settings.json");
         fs::write(
             &path,
-            "{\n  // written by T3\n  \"responseStreamingMode\": \"token\",\n  \"defaultAutoPull\": true, /* kept */\n  \"worktreeCleanup\": null,\n  \"projectSettingsOverrides\": { \"p\": { \"responseStreamingMode\": \"token\", }, },\n}\n",
+            "{\n  // written by Conn\n  \"responseStreamingMode\": \"token\",\n  \"defaultAutoPull\": true, /* kept */\n  \"worktreeCleanup\": null,\n  \"projectSettingsOverrides\": { \"p\": { \"responseStreamingMode\": \"token\", }, },\n}\n",
         )
         .unwrap();
         let store = SettingsStore::open(path.clone());

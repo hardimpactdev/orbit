@@ -1,4 +1,5 @@
 use super::*;
+use orbit_proto::create_failure::confirmed_cause;
 use uuid::Uuid;
 
 #[test]
@@ -60,10 +61,11 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
     let pool = 70 * GIB;
     let admit = |ram, free| check_capacity(&settings, Some(&fleet), ram, free);
     apply(None);
-    assert_eq!(
-        admit(host, pool).unwrap_err().code(),
-        "instance.replica_capacity"
-    );
+    let too_small = admit(host, pool).unwrap_err();
+    assert_eq!(too_small.code(), "instance.replica_capacity");
+    // Known memory below the limit proves the node cannot hold the copy.
+    let too_small = too_small.in_phase("container");
+    assert_eq!(confirmed_cause(&too_small), Some(too_small.code()));
     admit(Some(64 * GIB), pool).unwrap();
     assert_eq!(
         FeatureMemory::resolve(&settings, &fleet).unwrap().limit,
@@ -72,12 +74,19 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
 
     apply(Some(10));
     admit(host, pool).unwrap();
-    for (ram, free) in [(None, pool), (Some(10 * GIB), pool), (host, pool - 1)] {
-        assert_eq!(
-            admit(ram, free).unwrap_err().code(),
-            "instance.replica_capacity"
-        );
+    for (ram, free, confirmed) in [
+        (None, pool, false),
+        (Some(10 * GIB), pool, true),
+        (host, pool - 1, false),
+    ] {
+        let error = admit(ram, free).unwrap_err().in_phase("container");
+        assert_eq!(error.code(), "instance.replica_capacity");
+        assert_eq!(confirmed_cause(&error).is_some(), confirmed, "{ram:?}");
     }
+    let mut invalid = fleet.clone();
+    invalid.memory = Some("plenty".into());
+    let error = check_capacity(&settings, Some(&invalid), host, pool).unwrap_err();
+    assert_eq!(confirmed_cause(&error), None, "{error}");
     let seed = CopyFrom {
         project: "orbit-nested",
         instance: "replica",

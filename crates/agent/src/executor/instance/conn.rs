@@ -24,10 +24,11 @@
 //! The node reaches the server through the proxy device, over plain HTTP on its own address. No token goes into a command
 //! line, a file or an error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
@@ -62,19 +63,6 @@ pub(crate) const SOCKET_UNIT: &str = "conn-server.socket";
 pub(super) const SOCKET_UNIT_PATH: &str = "/etc/systemd/system/conn-server.socket";
 pub(super) const SOCKET_WANTS_PATH: &str =
     "/etc/systemd/system/sockets.target.wants/conn-server.socket";
-/// What an upstream server from before Conn Server left in a container. Nothing Orbit runs uses it.
-const UPSTREAM_UNIT: &str = "t3.service";
-pub(super) const UPSTREAM_UNIT_PATH: &str = "/etc/systemd/system/t3.service";
-pub(super) const UPSTREAM_WANTS_PATH: &str =
-    "/etc/systemd/system/multi-user.target.wants/t3.service";
-pub(super) const UPSTREAM_STATE: &str = "/home/agent/.t3";
-pub(super) const UPSTREAM_CONFIG: &str = "/home/agent/.config/t3";
-const UPSTREAM_LEFTOVERS: [&str; 4] = [
-    UPSTREAM_UNIT_PATH,
-    UPSTREAM_WANTS_PATH,
-    UPSTREAM_STATE,
-    UPSTREAM_CONFIG,
-];
 const SOCKETS_WANTS_DIR: &str = "/etc/systemd/system/sockets.target.wants";
 /// Marker printed in `conn-server serve --help` by Conn Server binaries that support systemd
 /// `LISTEN_FDS` socket activation.
@@ -821,7 +809,9 @@ pub fn start(
     }
     // Best-effort one-time cleanup of legacy per-container `/opt/conn-server` only after the
     // service is confirmed running from `<runtime_root>/conn-server/...`.
-    cleanup_legacy_guest_install(&client, project, name, &roles::runtime::root(&s));
+    if let Ok(Some(exe)) = running_service_exe(project, name) {
+        cleanup_legacy_guest_install(&client, project, name, &roles::runtime::root(&s), &exe);
+    }
     publish(project, name, conn)?;
     conn_guest::answers(conn.address())?;
     let environment = state_environment(&client, project, name, id)?;
@@ -1241,6 +1231,132 @@ pub(super) fn requires_environment_adoption(
         && !service_environment(project, name, &roles::runtime::root(s))?.1)
 }
 
+const SERVICE_CHANGED: &str = "conn.station_changed";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RunningConnIdentity {
+    boot_id: String,
+    pid: u32,
+    starttime: String,
+    exe: String,
+}
+
+#[derive(Debug)]
+struct RunningConnProbe {
+    active_exe: Option<String>,
+    pid: Option<u32>,
+    boot_id: Option<String>,
+    starttime: Option<String>,
+    socket_active: bool,
+    environment_current: bool,
+    has_legacy_dir: bool,
+}
+
+impl RunningConnProbe {
+    fn identity(&self) -> Option<RunningConnIdentity> {
+        Some(RunningConnIdentity {
+            boot_id: self.boot_id.clone()?,
+            pid: self.pid?,
+            starttime: self.starttime.clone()?,
+            exe: self.active_exe.clone()?,
+        })
+    }
+
+    fn parse(output: &str) -> Result<Self, String> {
+        let invalid = SERVICE_CHANGED;
+        let fields: Vec<_> = output.trim_end_matches('\n').split('\t').collect();
+        let [pid, boot, start, status, socket, legacy, exe] = fields.as_slice() else {
+            return Err(invalid.into());
+        };
+        let flag = |value: &str| match value {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            _ => Err(invalid),
+        };
+        let mut probe = Self {
+            active_exe: None,
+            pid: None,
+            boot_id: None,
+            starttime: None,
+            socket_active: flag(socket)?,
+            environment_current: false,
+            has_legacy_dir: flag(legacy)?,
+        };
+        if (*pid, *boot, *start, *status, *exe) == ("0", "-", "-", "inactive", "-") {
+            return Ok(probe);
+        }
+        let pid = pid.parse::<u32>().map_err(|_| invalid)?;
+        if pid == 0 || !exe.starts_with('/') || exe.contains('\n') {
+            return Err(invalid.into());
+        }
+        probe.active_exe = Some((*exe).into());
+        probe.pid = Some(pid);
+        probe.environment_current = match *status {
+            "current" => true,
+            "old" => false,
+            _ => return Err(invalid.into()),
+        };
+        // Missing optional process metadata prevents memoization, never service reconciliation.
+        probe.boot_id = uuid::Uuid::parse_str(boot).ok().map(|_| (*boot).into());
+        probe.starttime = start.parse::<u64>().ok().map(|_| (*start).into());
+        Ok(probe)
+    }
+}
+
+/// One guest exec. Only the environment verdict leaves the guest. The process name in
+/// /proc/PID/stat can itself contain spaces and parentheses. After the last ") " the
+/// first word is field 3 (state), so word 20 is field 22 (starttime).
+const RUNNING_CONN_SCRIPT: &str = r#"
+set -efu
+unit=$1 root=$2 socket_unit=$3 legacy_root=$4 proc=$5
+legacy=0 socket=0
+if [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ]; then legacy=1; fi
+if state=$(systemctl show --property=ActiveState --value -- "$socket_unit") && [ "$state" = active ]; then socket=1; fi
+props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
+active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
+case "$active" in
+    inactive|failed) pid=0 boot=- start=- status=inactive exe=- ;;
+    active)
+        test "$pid" -gt 0
+        exe=$(readlink "$proc/$pid/exe")
+        env=$proc/$pid/environ
+        test -r "$env"
+        status=current
+        grep -zq "^PATH=$root/bin:" "$env" || { test "$?" -eq 1; status=old; }
+        grep -zFxq "SHELL=$root/conn-login" "$env" || { test "$?" -eq 1; status=old; }
+        if grep -zFxq "CONN_QUIC=0" "$env"; then status=old; else test "$?" -eq 1; fi
+        boot=$(cat "$proc/sys/kernel/random/boot_id") || boot=-
+        start=-
+        if stat=$(cat "$proc/$pid/stat"); then
+            case "$stat" in
+                *") "*) set -- ${stat##*) }; start=${20:--} ;;
+            esac
+        fi ;;
+    *) exit 1 ;;
+esac
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$boot" "$start" "$status" "$socket" "$legacy" "$exe"
+"#;
+
+fn probe_running_conn_server(
+    project: &str,
+    name: &str,
+    root: &str,
+) -> Result<RunningConnProbe, String> {
+    let argv = [
+        "sh",
+        "-c",
+        RUNNING_CONN_SCRIPT,
+        "sh",
+        UNIT,
+        root,
+        SOCKET_UNIT,
+        LEGACY_ROOT,
+        "/proc",
+    ];
+    RunningConnProbe::parse(&exec(project, name, 15, &argv)?)
+}
+
 fn is_socket_unit_active(project: &str, name: &str) -> bool {
     exec(
         project,
@@ -1300,11 +1416,14 @@ pub(crate) fn running_from_runtime(exe: &str, runtime_root: &str) -> bool {
 /// Best-effort one-time removal of legacy `/opt/conn-server` inside a running container, ONLY after
 /// confirming `conn-server.service` is running from `<runtime_root>/conn-server/...` and
 /// `/opt/conn-server` is a real directory (never following a symlink).
-fn cleanup_legacy_guest_install(client: &Local, project: &str, name: &str, runtime_root: &str) {
-    let Ok(Some(exe)) = running_service_exe(project, name) else {
-        return;
-    };
-    if !running_from_runtime(&exe, runtime_root) {
+fn cleanup_legacy_guest_install(
+    client: &Local,
+    project: &str,
+    name: &str,
+    runtime_root: &str,
+    exe: &str,
+) {
+    if !running_from_runtime(exe, runtime_root) {
         return;
     }
     let Ok(legacy) = FilePath::new(project, name, LEGACY_ROOT) else {
@@ -1334,93 +1453,6 @@ fn cleanup_legacy_guest_install(client: &Local, project: &str, name: &str, runti
             );
         }
     }
-}
-
-/// Prints `stale` when any of its arguments exists, a dangling link included.
-const FIND_LEFTOVERS_SCRIPT: &str = r#"
-set -eu
-for path do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        echo stale
-        exit 0
-    fi
-done
-"#;
-
-/// Stops, disables and removes the upstream unit and deletes the upstream leftovers, only while the active `$unit` serves the
-/// Instance's own state folder `$state`. Prints `removed` when it did. An upstream server that does not stop keeps its files.
-const REMOVE_UPSTREAM_SCRIPT: &str = r#"
-set -eu
-unit=$1 state=$2 t3=$3 proc=$4
-shift 4
-props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
-active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
-pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
-[ "$active" = active ] && [ "$pid" -gt 0 ] || exit 0
-tr '\0' '\n' <"$proc/$pid/cmdline" | grep -Fxq -- "$state" || exit 0
-systemctl stop -- "$t3" 2>/dev/null || true
-case "$(systemctl show --property=ActiveState --value -- "$t3")" in
-    inactive|failed) ;;
-    *) echo "$t3 did not stop" >&2; exit 1 ;;
-esac
-systemctl disable --no-reload --quiet -- "$t3" 2>/dev/null || true
-rm -rf -- "$@"
-systemctl daemon-reload
-echo removed
-"#;
-
-/// Removes what an upstream server left in a running container whose Conn Server is up to date, once no turn runs. Best
-/// effort: a busy or unprobed container keeps the leftovers until a later converge.
-fn cleanup_upstream(s: &roles::Settings, project: &str, name: &str, id: u64, running_exe: &str) {
-    let removed = cleanup_upstream_with(
-        id,
-        "/proc",
-        &UPSTREAM_LEFTOVERS,
-        |secs, argv| exec(project, name, secs, argv),
-        || probe_active_turns(s, project, name, id, Some(running_exe)),
-    );
-    match removed {
-        Ok(true) => tracing::info!(
-            instance = id,
-            "removed the upstream unit and state of an idle container"
-        ),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(instance = id, %error, "could not remove a container's upstream leftovers; continuing");
-        }
-    }
-}
-
-/// [`cleanup_upstream`] over `leftovers`, with the container's commands and active-turn probe. The probe runs only when
-/// there is something to remove. Answers whether it removed anything.
-fn cleanup_upstream_with(
-    id: u64,
-    proc: &str,
-    leftovers: &[&str],
-    run: impl Fn(u64, &[&str]) -> Result<String, String>,
-    probe: impl FnOnce() -> Result<TurnActivity, String>,
-) -> Result<bool, String> {
-    let mut find = vec!["sh", "-c", FIND_LEFTOVERS_SCRIPT, "sh"];
-    find.extend(leftovers);
-    if run(15, &find)?.trim() != "stale" {
-        return Ok(false);
-    }
-    if probe()? != TurnActivity::Idle {
-        return Ok(false);
-    }
-    let state = state_dir(id);
-    let mut remove = vec![
-        "sh",
-        "-c",
-        REMOVE_UPSTREAM_SCRIPT,
-        "sh",
-        UNIT,
-        &state,
-        UPSTREAM_UNIT,
-        proc,
-    ];
-    remove.extend(leftovers);
-    Ok(run(120, &remove)?.trim() == "removed")
 }
 
 /// Decision for active-turn-safe Conn Server reconciliation on a running container.
@@ -1507,11 +1539,21 @@ pub(crate) enum ConnServerReconcileOutcome {
     /// `conn-server.service` is not running.
     NotRunning,
     /// Already running the host's active Conn Server `target` with converged socket activation.
-    UpToDate { target: String },
+    UpToDate {
+        target: String,
+        identity: Option<RunningConnIdentity>,
+    },
     /// Confirmed idle and restarted onto the host's active Conn Server `target`.
-    Restarted { target: String },
+    Restarted {
+        target: String,
+        identity: Option<RunningConnIdentity>,
+    },
     /// Runs an older Conn Server than `target`; the restart waits (never forced on a busy Conn Server).
-    Deferred { target: String, reason: DeferReason },
+    Deferred {
+        target: String,
+        reason: DeferReason,
+        identity: Option<RunningConnIdentity>,
+    },
 }
 
 /// Why a Conn Server's restart onto the host's active Conn Server waits.
@@ -1524,21 +1566,33 @@ pub(crate) enum DeferReason {
 }
 
 impl ConnServerReconcileOutcome {
+    // Process identity stays local. Only the reconciliation state and target go to the Hub.
+    pub(super) fn into_identity(self) -> Option<RunningConnIdentity> {
+        match self {
+            Self::NoHostConnServer | Self::NotRunning => None,
+            Self::UpToDate { identity, .. }
+            | Self::Restarted { identity, .. }
+            | Self::Deferred { identity, .. } => identity,
+        }
+    }
+
     /// What the Orbit Agent reports for the Instance: `None` when there is nothing to compare
     /// (no host Conn Server, or the Conn Server is not running).
     pub(crate) fn observation(&self) -> Option<InstanceConnServer> {
         let (state, target) = match self {
             Self::NoHostConnServer | Self::NotRunning => return None,
-            Self::UpToDate { target } | Self::Restarted { target } => {
+            Self::UpToDate { target, .. } | Self::Restarted { target, .. } => {
                 (InstanceConnServerState::Current, target)
             }
             Self::Deferred {
                 target,
                 reason: DeferReason::Busy,
+                ..
             } => (InstanceConnServerState::DeferredBusy, target),
             Self::Deferred {
                 target,
                 reason: DeferReason::ProbeFailed,
+                ..
             } => (InstanceConnServerState::DeferredProbeFailed, target),
         };
         Some(InstanceConnServer {
@@ -1587,17 +1641,7 @@ pub(crate) fn container_run(project: &str, name: &str) -> Option<String> {
     incus::running_since(project, name).ok().flatten()
 }
 
-/// Reconciles a running container's `conn-server.service` against the host's active Conn Server:
-/// 1. Adds the `conn-udp` device if it is missing or differs ([`backfill_udp`]), rewrites an outdated unit in
-///    place ([`migrate_unit_for_mode`]) and runs non-disruptive `systemctl daemon-reload`.
-/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Conn Server binary, checks
-///    whether systemd socket activation (`conn-server.socket`) matches the binary's capability, and checks the
-///    process environment ([`SERVICE_ENVIRONMENT_SCRIPT`]).
-/// 3. If older, its environment is old or socket activation needs cutover/rollback, probes for active turns (fail-closed):
-///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
-///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
-///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
-/// 4. On an up-to-date, idle Conn Server, removes what an upstream server left behind ([`cleanup_upstream`]).
+/// Return the live process identity with the outcome so wake can reuse the probe.
 pub(super) fn reconcile_running_conn_server(
     s: &roles::Settings,
     project: &str,
@@ -1605,10 +1649,30 @@ pub(super) fn reconcile_running_conn_server(
     id: u64,
     needs_daemon_reload: bool,
 ) -> Result<ConnServerReconcileOutcome, String> {
+    let active = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)));
+    reconcile_against_install(s, project, name, id, needs_daemon_reload, active)
+}
+
+/// Reconciles a running container's `conn-server.service` against the host's active Conn Server:
+/// 1. Adds the `conn-udp` device if it is missing or differs ([`backfill_udp`]), rewrites an outdated unit in
+///    place ([`migrate_unit_for_mode`]) and runs non-disruptive `systemctl daemon-reload`.
+/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Conn Server binary, checks
+///    whether systemd socket activation (`conn-server.socket`) matches the binary's capability, and checks the
+///    process environment ([`RUNNING_CONN_SCRIPT`]).
+/// 3. If older, its environment is old or socket activation needs cutover/rollback, probes for active turns (fail-closed):
+///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
+///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
+///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
+fn reconcile_against_install(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    needs_daemon_reload: bool,
+    active: Option<(String, PathBuf)>,
+) -> Result<ConnServerReconcileOutcome, String> {
     let runtime_root = roles::runtime::root(s);
-    let Some((active_id, expected_path)) =
-        roles::runtime::active_conn_server(Path::new(&runtime_root))
-    else {
+    let Some((active_id, expected_path)) = active else {
         return Ok(ConnServerReconcileOutcome::NoHostConnServer);
     };
     let expected_exe = expected_path.to_string_lossy();
@@ -1618,8 +1682,8 @@ pub(super) fn reconcile_running_conn_server(
     if migrate_unit_if_needed(&client, s, project, name)? || needs_daemon_reload {
         exec(project, name, 30, &["systemctl", "daemon-reload"])?;
     }
-    let active_exe = running_service_exe(project, name)?;
-    let socket_active = is_socket_unit_active(project, name);
+    let mut probe = probe_running_conn_server(project, name, &runtime_root)?;
+    let socket_active = probe.socket_active;
     let service_has_socket = read_unit_file(&client, project, name, UNIT_PATH)
         .is_some_and(|text| unit_has_socket_activation(&text));
     let socket_file_text = read_unit_file(&client, project, name, SOCKET_UNIT_PATH);
@@ -1630,31 +1694,30 @@ pub(super) fn reconcile_running_conn_server(
     } else {
         !socket_active && !service_has_socket && socket_file_text.is_none()
     };
-    let process = active_exe
-        .as_ref()
-        .map(|_| service_environment(project, name, &runtime_root))
-        .transpose()?;
-    let environment_current = process.is_none_or(|(_, current)| current);
     let (decision, probe_error) = decide_conn_server_reconcile_with_socket(
-        active_exe.as_deref(),
+        probe.active_exe.as_deref(),
         &expected_exe,
-        socket_converged && environment_current,
-        || probe_active_turns(s, project, name, id, active_exe.as_deref()),
+        socket_converged && probe.environment_current,
+        || probe_active_turns(s, project, name, id, probe.active_exe.as_deref()),
     );
-    match decision {
-        ReconcileDecision::NotRunning => Ok(ConnServerReconcileOutcome::NotRunning),
-        ReconcileDecision::UpToDate => {
-            cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            cleanup_upstream(s, project, name, id, &expected_exe);
-            Ok(ConnServerReconcileOutcome::UpToDate { target: active_id })
-        }
+    let outcome = match decision {
+        ReconcileDecision::NotRunning => ConnServerReconcileOutcome::NotRunning,
+        ReconcileDecision::UpToDate => ConnServerReconcileOutcome::UpToDate {
+            target: active_id,
+            identity: probe.identity(),
+        },
         ReconcileDecision::RestartNow => {
-            if running_service_exe(project, name)? != active_exe
-                || Some(service_environment(project, name, &runtime_root)?) != process
+            // The idle check applies only to the same process, with the same environment.
+            let check = probe_running_conn_server(project, name, &runtime_root)?;
+            if check.active_exe != probe.active_exe
+                || check.pid != probe.pid
+                || check.environment_current != probe.environment_current
+                || check.boot_id != probe.boot_id
+                || check.starttime != probe.starttime
             {
-                return Err("conn.station_changed".into());
+                return Err(SERVICE_CHANGED.into());
             }
-            if !environment_current && socket_converged {
+            if !probe.environment_current && socket_converged {
                 // An earlier pass may have rewritten the unit and ended before systemd read it.
                 exec(project, name, 30, &["systemctl", "daemon-reload"])?;
                 exec(project, name, 65, &["systemctl", "try-restart", "--", UNIT])?;
@@ -1719,19 +1782,21 @@ pub(super) fn reconcile_running_conn_server(
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
             conn_guest::answers(published(project, name)?)?;
-            let (pid, current) = service_environment(project, name, &runtime_root)?;
-            if !current || process.is_some_and(|(old, _)| old == pid) {
+            let restarted = probe_running_conn_server(project, name, &runtime_root)?;
+            if !restarted.environment_current || restarted.pid == probe.pid {
                 return Err("conn.provider_path_pending".into());
             }
-            cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            cleanup_upstream(s, project, name, id, &expected_exe);
+            probe = restarted;
             tracing::info!(
                 instance = id,
                 conn_server = %active_id,
                 socket_activation = socket_supported,
                 "restarted idle Conn Server onto host runtime Conn Server"
             );
-            Ok(ConnServerReconcileOutcome::Restarted { target: active_id })
+            ConnServerReconcileOutcome::Restarted {
+                target: active_id,
+                identity: probe.identity(),
+            }
         }
         ReconcileDecision::DeferBusy(count) => {
             tracing::info!(
@@ -1740,10 +1805,11 @@ pub(super) fn reconcile_running_conn_server(
                 target = %active_id,
                 "deferring Conn Server restart: active turns in progress"
             );
-            Ok(ConnServerReconcileOutcome::Deferred {
+            ConnServerReconcileOutcome::Deferred {
                 target: active_id,
+                identity: probe.identity(),
                 reason: DeferReason::Busy,
-            })
+            }
         }
         ReconcileDecision::DeferProbeFailed => {
             tracing::warn!(
@@ -1752,12 +1818,22 @@ pub(super) fn reconcile_running_conn_server(
                 target = %active_id,
                 "deferring Conn Server restart: active-turn probe failed (fail-closed)"
             );
-            Ok(ConnServerReconcileOutcome::Deferred {
+            ConnServerReconcileOutcome::Deferred {
                 target: active_id,
+                identity: probe.identity(),
                 reason: DeferReason::ProbeFailed,
-            })
+            }
         }
+    };
+    if matches!(
+        outcome,
+        ConnServerReconcileOutcome::UpToDate { .. } | ConnServerReconcileOutcome::Restarted { .. }
+    ) && probe.has_legacy_dir
+        && let Some(exe) = probe.active_exe.as_deref()
+    {
+        cleanup_legacy_guest_install(&client, project, name, &runtime_root, exe);
     }
+    Ok(outcome)
 }
 
 /// Acquires `instance_lock::try_hold` (preserving hibernation idle activity) for `id` and runs
@@ -2108,6 +2184,67 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
     )
 }
 
+#[derive(PartialEq, Eq)]
+struct ProviderReadyStamp {
+    identity: RunningConnIdentity,
+    drivers: Vec<conn_guest::Driver>,
+}
+
+// Instance orders serialize mutations for a guest. Never hold the map across guest or HTTP I/O.
+type ProviderCache = HashMap<(String, String), ProviderReadyStamp>;
+static PROVIDER_READY: LazyLock<Mutex<ProviderCache>> = LazyLock::new(Mutex::default);
+
+fn provider_cache() -> std::sync::MutexGuard<'static, ProviderCache> {
+    PROVIDER_READY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn invalidate_providers(project: &str, name: &str) {
+    provider_cache().remove(&(project.to_owned(), name.to_owned()));
+}
+
+fn refresh_with_cache(
+    project: &str,
+    name: &str,
+    available: &[conn_guest::Driver],
+    force: bool,
+    identity: Option<RunningConnIdentity>,
+    probe: impl FnOnce() -> Result<RunningConnProbe, String>,
+    refresh: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<bool, String> {
+    if available.is_empty() {
+        invalidate_providers(project, name);
+        return Ok(false);
+    }
+    let identity = match identity {
+        Some(identity) => identity,
+        None => {
+            let probe = probe().inspect_err(|_| invalidate_providers(project, name))?;
+            let Some(identity) = probe.identity() else {
+                invalidate_providers(project, name);
+                return probe.active_exe.as_deref().map_or(Ok(false), refresh);
+            };
+            identity
+        }
+    };
+    let mut drivers = available.to_vec();
+    drivers.sort_unstable();
+    let stamp = ProviderReadyStamp { identity, drivers };
+    let key = (project.to_owned(), name.to_owned());
+    {
+        let mut cache = provider_cache();
+        if !force && cache.get(&key) == Some(&stamp) {
+            return Ok(false);
+        }
+        // A failed refresh (including a forced one) must leave no earlier success behind.
+        cache.remove(&key);
+    }
+    let refreshed = refresh(&stamp.identity.exe)?;
+    provider_cache().insert(key, stamp);
+    Ok(refreshed)
+}
+
 /// Issues a short-lived `orchestration:read` session on a running Instance's Conn Server, checks whether any enabled
 /// host-installed agent CLI still reports `installed != true` (or `force` after runtime CLI publication), triggers a
 /// non-disruptive provider refresh only when needed, and immediately logs out the temporary session.
@@ -2119,18 +2256,37 @@ pub(super) fn refresh_providers_if_needed(
     available_drivers: &[conn_guest::Driver],
     force: bool,
 ) -> Result<bool, String> {
-    if available_drivers.is_empty() {
-        return Ok(false);
-    }
-    let Some(exe) = running_service_exe(project, name)? else {
-        return Ok(false);
-    };
-    let at = published(project, name)?;
-    conn_guest::answers(at)?;
-    conn_guest::with_provider_session(
-        at,
-        &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
-        |token| conn_guest::refresh_providers_if_needed(at, token, available_drivers, force),
+    refresh_providers_with_identity(s, project, name, id, available_drivers, force, None)
+}
+
+/// Reuse the process observed by reconciliation, including a replacement after an idle restart.
+pub(super) fn refresh_providers_with_identity(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    available_drivers: &[conn_guest::Driver],
+    force: bool,
+    identity: Option<RunningConnIdentity>,
+) -> Result<bool, String> {
+    refresh_with_cache(
+        project,
+        name,
+        available_drivers,
+        force,
+        identity,
+        || probe_running_conn_server(project, name, &roles::runtime::root(s)),
+        |exe| {
+            let at = published(project, name)?;
+            conn_guest::answers(at)?;
+            conn_guest::with_provider_session(
+                at,
+                &|a| cli_with_exe(s, project, name, id, Some(exe), a, None),
+                |token| {
+                    conn_guest::refresh_providers_if_needed(at, token, available_drivers, force)
+                },
+            )
+        },
     )
 }
 
@@ -2309,20 +2465,32 @@ pub(super) fn ensure_ready(
     name: &str,
     id: u64,
     conn_servers: &conn_guest::DeferredConnServerSet,
-) -> Result<(), String> {
-    backfill_udp(project, name).map_err(|error| format!("conn.unready: {error}"))?;
+) -> Result<Option<RunningConnIdentity>, String> {
+    let active = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)));
+    let reconcile = should_reconcile(active.is_some(), || {
+        backfill_udp(project, name)?;
+        running_service_exe(project, name)
+    });
     ensure_ready_with(
         conn_servers,
         (project, name),
-        running_service_exe(project, name),
+        reconcile,
         || {
-            let outcome = reconcile_running_conn_server(s, project, name, id, false);
+            let outcome = reconcile_against_install(s, project, name, id, false, active);
             (outcome, container_run(project, name))
         },
         || converge_inactive_conn_server(s, project, name),
         |argv| exec(project, name, 75, argv),
         || conn_guest::answers(published(project, name)?),
     )
+}
+
+// With a host install, reconciliation itself backfills UDP and discovers a stopped service.
+fn should_reconcile(
+    host_active: bool,
+    fallback: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<bool, String> {
+    Ok(host_active || fallback()?.is_some())
 }
 
 /// Reconciles the Conn Server of a container that a wake resumed: `node.converge` skips a frozen one, so it still runs
@@ -2333,12 +2501,12 @@ pub(super) fn reconcile_resumed(
     name: &str,
     id: u64,
     conn_servers: &conn_guest::DeferredConnServerSet,
-) -> Result<(), String> {
+) -> Result<Option<RunningConnIdentity>, String> {
     reconcile_recorded(conn_servers, (project, name), || {
         let outcome = reconcile_running_conn_server(s, project, name, id, false);
         (outcome, container_run(project, name))
     })
-    .map(drop)
+    .map(ConnServerReconcileOutcome::into_identity)
 }
 
 /// Runs `reconcile` and records its outcome for the background sweep and the node's report.
@@ -2367,12 +2535,12 @@ pub(super) fn prepare_boot(s: &roles::Settings, project: &str, name: &str) -> Re
 fn ensure_ready_with(
     conn_servers: &conn_guest::DeferredConnServerSet,
     (project, name): (&str, &str),
-    running: Result<Option<String>, String>,
+    reconcile_first: Result<bool, String>,
     reconcile: impl FnOnce() -> (Result<ConnServerReconcileOutcome, String>, Option<String>),
     converge_inactive: impl FnOnce(),
     start: impl FnOnce(&[&str]) -> Result<String, String>,
     environment: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<RunningConnIdentity>, String> {
     let unready = |error: String| {
         if error.starts_with("conn.unready:") {
             error
@@ -2380,27 +2548,23 @@ fn ensure_ready_with(
             format!("conn.unready: {error}")
         }
     };
-    let inactive = match running.map_err(unready)? {
-        None => true,
-        Some(_) => {
-            // A frozen process can outlive a change to the host's active Conn Server.
-            let outcome = reconcile_recorded(conn_servers, (project, name), reconcile);
-            match outcome.map_err(unready)? {
-                // The service stopped between the wake and reconciliation probes.
-                ConnServerReconcileOutcome::NotRunning => true,
-                ConnServerReconcileOutcome::Restarted { .. }
-                | ConnServerReconcileOutcome::UpToDate { .. }
-                | ConnServerReconcileOutcome::Deferred { .. }
-                | ConnServerReconcileOutcome::NoHostConnServer => false,
-            }
-        }
+    let (inactive, identity) = if reconcile_first.map_err(unready)? {
+        let outcome =
+            reconcile_recorded(conn_servers, (project, name), reconcile).map_err(unready)?;
+        (
+            matches!(outcome, ConnServerReconcileOutcome::NotRunning),
+            outcome.into_identity(),
+        )
+    } else {
+        (true, None)
     };
     if inactive {
         converge_inactive();
         start(&["systemctl", "start", "--", UNIT])
             .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
     }
-    environment().map_err(unready)
+    environment().map_err(unready)?;
+    Ok(identity)
 }
 
 /// Where the container's proxy device publishes the server on the node.
@@ -2767,6 +2931,40 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn wake_waits_before_signaling_a_changed_conn_url() {
+        use super::super::dev_env::{self, DevEnv};
+        let file = order(345, "feature-x", "test", Some("https://old.shop.orbit"))
+            .orbit_instance_file()
+            .unwrap();
+        let mut target = Container {
+            files: BTreeMap::from([(ORBIT_INSTANCE_PATH.to_owned(), file)]),
+            running: true,
+            reloads: 0,
+        };
+        let mut apply = |domain: &str| {
+            dev_env::apply_with_ready(
+                "orbit",
+                &mut target,
+                &DevEnv {
+                    domain: Some(domain.into()),
+                    ..DevEnv::default()
+                },
+                &mut || Err("waiting for systemd".into()),
+            )
+        };
+        apply("old.shop.orbit").unwrap();
+        assert_eq!(apply("new.shop.orbit").unwrap_err(), "waiting for systemd");
+        assert_eq!(target.reloads, 0);
+        assert!(target.files[ORBIT_INSTANCE_PATH].contains("ORBIT_URL=https://old.shop.orbit\n"));
+        let retry = DevEnv {
+            domain: Some("new.shop.orbit".into()),
+            ..DevEnv::default()
+        };
+        dev_env::apply("orbit", &mut target, &retry).unwrap();
+        assert_eq!(target.reloads, 1);
+    }
+
     /// A rename's (or a Route change's) `instance.dev_env` points `ORBIT_URL` at the new domain beside `instance.env`,
     /// and tells a running Conn Server to reload; the two files stay apart.
     #[test]
@@ -2816,7 +3014,7 @@ pub(super) mod tests {
     #[test]
     fn only_conn_servers_after_0_4_0_get_sighup() {
         for yes in [
-            "conn-server 0.4.1 (T3 server 1 contract, contract digest abc)",
+            "conn-server 0.4.1 (upstream server 1 contract, contract digest abc)",
             "conn-server 0.7.7",
             "conn-server 1.0.0-rc.1 (x)",
         ] {
@@ -2825,7 +3023,7 @@ pub(super) mod tests {
         for no in [
             "conn-server 0.4.0",
             "conn-server 0.3.9 (x)",
-            "t3 0.9.0",
+            "other 0.9.0",
             "",
             "conn-server x.y",
         ] {
@@ -3488,6 +3686,7 @@ pub(super) mod tests {
         record(
             "instance-1",
             Ok(ConnServerReconcileOutcome::Deferred {
+                identity: None,
                 target: target.clone(),
                 reason: DeferReason::Busy,
             }),
@@ -3495,6 +3694,7 @@ pub(super) mod tests {
         record(
             "instance-2",
             Ok(ConnServerReconcileOutcome::Deferred {
+                identity: None,
                 target: target.clone(),
                 reason: DeferReason::ProbeFailed,
             }),
@@ -3502,12 +3702,14 @@ pub(super) mod tests {
         record(
             "instance-3",
             Ok(ConnServerReconcileOutcome::Restarted {
+                identity: None,
                 target: target.clone(),
             }),
         );
         record(
             "instance-4",
             Ok(ConnServerReconcileOutcome::UpToDate {
+                identity: None,
                 target: target.clone(),
             }),
         );
@@ -3550,6 +3752,7 @@ pub(super) mod tests {
         record(
             "instance-1",
             Ok(ConnServerReconcileOutcome::Restarted {
+                identity: None,
                 target: target.clone(),
             }),
         );
@@ -3575,6 +3778,7 @@ pub(super) mod tests {
             "p",
             "instance-7",
             Ok(ConnServerReconcileOutcome::Deferred {
+                identity: None,
                 target: target.clone(),
                 reason: DeferReason::Busy,
             }),
@@ -3605,6 +3809,7 @@ pub(super) mod tests {
             "p",
             "instance-7",
             Ok(ConnServerReconcileOutcome::Restarted {
+                identity: None,
                 target: target.clone(),
             }),
             Some("run-1".to_owned()),
@@ -3629,101 +3834,6 @@ pub(super) mod tests {
                 .observations(|_, _| Ok(Some("run-1".to_owned())))
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn upstream_leftovers_go_only_from_an_idle_container_running_its_own_conn_server() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // `base` is the folder the running Conn Server serves; `upstream` the state `t3.service` is in after a stop.
-        let case =
-            |stale: bool, turns: Result<TurnActivity, String>, base: &str, upstream: &str| {
-                let dir = tempfile::tempdir().unwrap();
-                let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
-                let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
-                let kept = at(".conn");
-                std::fs::create_dir(&kept).unwrap();
-                if stale {
-                    std::fs::write(&paths[0], "[Service]\n").unwrap();
-                    std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
-                    std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
-                    // A link goes; what it points to stays.
-                    std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
-                }
-                std::fs::create_dir_all(at("proc/42")).unwrap();
-                let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
-                std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
-                std::fs::create_dir(at("bin")).unwrap();
-                let log = at("log");
-                let stub = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
-                 *MainPID*) printf 'ActiveState=active\\nMainPID=42\\n' ;;\n\
-                 show*) echo {upstream} ;;\n\
-                 stop*) exit 5 ;;\n\
-                 esac\n"
-                );
-                std::fs::write(at("bin/systemctl"), stub).unwrap();
-                let mode = std::fs::Permissions::from_mode(0o755);
-                std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
-                let run = |_: u64, argv: &[&str]| {
-                    let out = std::process::Command::new(argv[0])
-                        .args(&argv[1..])
-                        .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
-                        .output()
-                        .unwrap();
-                    if out.status.success() {
-                        Ok(String::from_utf8(out.stdout).unwrap())
-                    } else {
-                        Err(String::from_utf8(out.stderr).unwrap())
-                    }
-                };
-                let probed = std::cell::Cell::new(false);
-                let result = cleanup_upstream_with(
-                    7,
-                    &at("proc"),
-                    &paths.each_ref().map(String::as_str),
-                    run,
-                    || {
-                        probed.set(true);
-                        turns
-                    },
-                );
-                let left = paths
-                    .iter()
-                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                    .count();
-                assert!(std::path::Path::new(&kept).is_dir());
-                let calls = std::fs::read_to_string(&log).unwrap_or_default();
-                (result, left, probed.get(), calls)
-            };
-        let own = "/home/agent/.conn/instance-7";
-        let idle = || Ok(TurnActivity::Idle);
-
-        // A clean container is not even probed for turns.
-        let (result, _, probed, calls) = case(false, idle(), own, "inactive");
-        assert_eq!((result, probed, calls.as_str()), (Ok(false), false, ""));
-
-        let (result, left, _, calls) = case(true, idle(), own, "inactive");
-        assert_eq!((result, left), (Ok(true), 0));
-        let calls: Vec<&str> = calls.lines().skip(1).collect();
-        assert_eq!(
-            calls,
-            [
-                "stop -- t3.service",
-                "show --property=ActiveState --value -- t3.service",
-                "disable --no-reload --quiet -- t3.service",
-                "daemon-reload",
-            ]
-        );
-
-        // Busy, unprobed, serving another folder, or an upstream server that keeps running: nothing goes.
-        let (result, left, _, calls) = case(true, Ok(TurnActivity::Active(1)), own, "inactive");
-        assert_eq!((result, left, calls.as_str()), (Ok(false), 4, ""));
-        let (result, left, _, _) = case(true, Err("probe".into()), own, "inactive");
-        assert_eq!((result, left), (Err("probe".into()), 4));
-        let (result, left, _, _) = case(true, idle(), "/home/agent/.t3", "inactive");
-        assert_eq!((result, left), (Ok(false), 4));
-        let (result, left, _, _) = case(true, idle(), own, "active");
-        assert_eq!((result, left), (Err("t3.service did not stop\n".into()), 4));
     }
 
     #[test]
@@ -3763,7 +3873,7 @@ pub(super) mod tests {
         let s = roles::tests::settings("orbit");
         let current = unit(&s, 12, &conn());
         assert_eq!(rewrite_unit_ready(&current), None);
-        let former = current.replace(":3773/health", ":3773/.well-known/t3/environment");
+        let former = current.replace(":3773/health", ":3773/.well-known/conn/environment");
         assert_ne!(former, current);
         assert_eq!(rewrite_unit_ready(&former), Some(current));
         let other = "[Service]\nExecStartPost=/bin/true\n";
@@ -4044,12 +4154,12 @@ pub(super) mod tests {
 
         std::fs::write(
             &new_bin,
-            "#!/bin/sh\necho 'Environment: T3CODE_HOME, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.'\n",
+            "#!/bin/sh\necho 'Environment: CONN_HOME, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.'\n",
         )
         .unwrap();
         std::fs::write(
             &old_bin,
-            "#!/bin/sh\necho 'Environment: T3CODE_HOME, CONN_SERVER_INERT.'\n",
+            "#!/bin/sh\necho 'Environment: CONN_HOME, CONN_SERVER_INERT.'\n",
         )
         .unwrap();
         std::fs::write(&broken_bin, "#!/bin/sh\nexit 2\n").unwrap();
@@ -4082,6 +4192,260 @@ pub(super) mod tests {
     const OLD_EXE: &str = "/opt/orbit-runtime/conn-server/old/conn-server";
     const ACTIVE_EXE: &str = "/opt/orbit-runtime/conn-server/active/conn-server";
 
+    const BOOT: &str = "49faef3e-276d-4199-b432-ddbba2848d08";
+
+    fn identity() -> RunningConnIdentity {
+        RunningConnIdentity {
+            boot_id: BOOT.into(),
+            pid: 42,
+            starttime: "76543".into(),
+            exe: ACTIVE_EXE.into(),
+        }
+    }
+
+    #[test]
+    fn one_guest_probe_checks_service_environment_identity_and_cleanup_paths() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |p: &str| dir.path().join(p);
+        fs::create_dir_all(path("proc/sys/kernel/random")).unwrap();
+        fs::write(path("proc/sys/kernel/random/boot_id"), BOOT).unwrap();
+        fs::create_dir(path("proc/42")).unwrap();
+        symlink(ACTIVE_EXE, path("proc/42/exe")).unwrap();
+        fs::write(
+            path("proc/42/stat"),
+            "42 (conn ) server (io)) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 76543 23\n",
+        )
+        .unwrap();
+        let run = |state: &str, socket: &str| {
+            let stub = r#"systemctl() {
+                case "$*" in
+                    *MainPID*) printf 'MainPID=42\nActiveState=%s\n' "$STATE" ;;
+                    *conn-server.socket) echo "$SOCKET" ;;
+                    *) exit 1 ;;
+                esac
+            }"#;
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("{stub}\n{RUNNING_CONN_SCRIPT}"),
+                    "sh",
+                    UNIT,
+                    "/runtime",
+                    SOCKET_UNIT,
+                ])
+                .arg(path("legacy"))
+                .arg(path("proc"))
+                .env("STATE", state)
+                .env("SOCKET", socket)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(!stdout.contains("PRIVATE"));
+            if !out.status.success() {
+                return Err("guest probe failed".into());
+            }
+            RunningConnProbe::parse(&stdout)
+        };
+        let current = "PATH=/runtime/bin:/bin\0SHELL=/runtime/conn-login\0PRIVATE=fixture\0";
+        fs::write(path("proc/42/environ"), current).unwrap();
+        let probe = run("active", "active").unwrap();
+        assert_eq!(probe.identity(), Some(identity()));
+        assert!(probe.socket_active && probe.environment_current);
+        assert!(!probe.has_legacy_dir);
+        fs::create_dir(path("legacy")).unwrap();
+        for old in [
+            format!("{current}CONN_QUIC=0\0"),
+            current.replace("bin:", "bin-old:"),
+            current.replace("conn-login", "sh"),
+        ] {
+            fs::write(path("proc/42/environ"), old).unwrap();
+            let probe = run("active", "inactive").unwrap();
+            assert!(!probe.socket_active && !probe.environment_current);
+            assert!(probe.has_legacy_dir);
+        }
+        fs::remove_dir(path("legacy")).unwrap();
+        symlink(path("proc"), path("legacy")).unwrap();
+        fs::remove_file(path("proc/42/environ")).unwrap();
+        assert!(run("active", "active").is_err());
+        for state in ["inactive", "failed"] {
+            let probe = run(state, "inactive").unwrap();
+            assert!(probe.active_exe.is_none() && probe.identity().is_none());
+            assert!(!probe.has_legacy_dir);
+        }
+        for state in ["activating", "deactivating", "unknown", ""] {
+            assert!(run(state, "active").is_err());
+        }
+        for malformed in [
+            "",
+            "42\t-\t-\tcurrent\t1\t1",
+            "0\t-\t-\tcurrent\t1\t1\t/exe",
+            "42\t-\t-\told\t?\t1\t/exe",
+        ] {
+            assert!(RunningConnProbe::parse(malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_cache_requires_the_same_process_and_driver_set_and_a_successful_refresh() {
+        let project = "cache-test";
+        let name = "instance-1";
+        let drivers = [("a", "1".into()), ("b", "2".into())];
+        let run =
+            |identity: RunningConnIdentity, available: &[conn_guest::Driver], force, result| {
+                let exe = identity.exe.clone();
+                refresh_with_cache(
+                    project,
+                    name,
+                    available,
+                    force,
+                    Some(identity),
+                    || panic!("already probed"),
+                    |running| {
+                        assert_eq!(running, exe);
+                        result
+                    },
+                )
+            };
+        let hit = |id, drivers: &[conn_guest::Driver]| {
+            assert_eq!(
+                run(id, drivers, false, Err("unexpected session".into())),
+                Ok(false)
+            );
+        };
+        let miss = |id| assert_eq!(run(id, &drivers, false, Ok(true)), Ok(true));
+        miss(identity());
+        hit(identity(), &[drivers[1].clone(), drivers[0].clone()]);
+        for other in [
+            RunningConnIdentity {
+                pid: 43,
+                ..identity()
+            },
+            RunningConnIdentity {
+                starttime: "76544".into(),
+                ..identity()
+            },
+            RunningConnIdentity {
+                boot_id: "another boot".into(),
+                ..identity()
+            },
+            RunningConnIdentity {
+                exe: OLD_EXE.into(),
+                ..identity()
+            },
+        ] {
+            miss(other.clone());
+            hit(other, &drivers);
+            miss(identity());
+        }
+        for changed in [
+            vec![drivers[0].clone()],
+            vec![("a", "2".into()), drivers[1].clone()],
+        ] {
+            assert_eq!(run(identity(), &changed, false, Ok(true)), Ok(true));
+            hit(identity(), &changed);
+            miss(identity());
+        }
+        assert_eq!(run(identity(), &drivers, true, Ok(true)), Ok(true));
+        hit(identity(), &drivers);
+        for force in [true, false] {
+            assert!(run(identity(), &drivers, force, Err("failed".into())).is_err());
+        }
+        assert_eq!(run(identity(), &drivers, false, Ok(false)), Ok(false));
+        hit(identity(), &drivers);
+        invalidate_providers(project, name);
+        miss(identity());
+        invalidate_providers(project, name);
+    }
+
+    #[test]
+    fn unprobed_wake_reads_identity_once_and_never_memoizes_incomplete_metadata() {
+        let run = |boot: &str| {
+            refresh_with_cache(
+                "probe-test",
+                "instance-1",
+                &[("a", "1".into())],
+                false,
+                None,
+                || {
+                    RunningConnProbe::parse(&format!(
+                        "42\t{boot}\t76543\tcurrent\t1\t0\t{ACTIVE_EXE}"
+                    ))
+                },
+                |exe| {
+                    assert_eq!(exe, ACTIVE_EXE);
+                    Ok(true)
+                },
+            )
+        };
+        assert_eq!(run(BOOT), Ok(true));
+        assert_eq!(run(BOOT), Ok(false));
+        assert_eq!(run("-"), Ok(true));
+        assert_eq!(run("-"), Ok(true));
+        assert_eq!(run(BOOT), Ok(true));
+        invalidate_providers("probe-test", "instance-1");
+    }
+
+    pub(in super::super) fn provider_cache_miss(project: &str, name: &str) -> bool {
+        refresh_with_cache(
+            project,
+            name,
+            &[("a", "1".into())],
+            false,
+            Some(identity()),
+            || panic!("already probed"),
+            |_| Ok(true),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn host_install_skips_the_guest_preprobe_even_when_the_service_needs_starting() {
+        use std::cell::RefCell;
+        for running in [true, false] {
+            let calls = RefCell::new(Vec::new());
+            let found = ensure_ready_with(
+                &conn_guest::DeferredConnServerSet::default(),
+                ("p", "instance-1"),
+                should_reconcile(true, || {
+                    panic!("redundant UDP backfill or executable probe")
+                }),
+                || {
+                    calls.borrow_mut().push("reconcile");
+                    let outcome = if running {
+                        ConnServerReconcileOutcome::Restarted {
+                            target: "active".into(),
+                            identity: Some(identity()),
+                        }
+                    } else {
+                        ConnServerReconcileOutcome::NotRunning
+                    };
+                    (Ok(outcome), None)
+                },
+                || calls.borrow_mut().push("converge"),
+                |argv| {
+                    assert_eq!(argv, ["systemctl", "start", "--", UNIT]);
+                    calls.borrow_mut().push("start");
+                    Ok(String::new())
+                },
+                || {
+                    calls.borrow_mut().push("answers");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(found, running.then(identity));
+            if running {
+                assert_eq!(*calls.borrow(), ["reconcile", "answers"]);
+            } else {
+                assert_eq!(
+                    *calls.borrow(),
+                    ["reconcile", "converge", "start", "answers"]
+                );
+            }
+        }
+    }
+
     #[derive(Default)]
     struct ConnServerWake {
         conn_servers: conn_guest::DeferredConnServerSet,
@@ -4104,7 +4468,7 @@ pub(super) mod tests {
             ensure_ready_with(
                 &self.conn_servers,
                 ("p", "instance-1"),
-                exe.map(|path| path.map(str::to_owned)),
+                should_reconcile(false, || exe.map(|path| path.map(str::to_owned))),
                 || {
                     self.events.borrow_mut().push("reconcile");
                     (reconcile(), Some("run-1".into()))
@@ -4120,6 +4484,7 @@ pub(super) mod tests {
                     self.environment_error.clone().map_or(Ok(()), Err)
                 },
             )
+            .map(drop)
         }
 
         fn observation(&self) -> Option<InstanceConnServer> {
@@ -4139,6 +4504,7 @@ pub(super) mod tests {
                 });
             assert_eq!(decision, ReconcileDecision::RestartNow);
             Ok(ConnServerReconcileOutcome::Restarted {
+                identity: None,
                 target: "active".into(),
             })
         })
@@ -4167,6 +4533,7 @@ pub(super) mod tests {
             );
             assert_eq!(decision, ReconcileDecision::UpToDate);
             Ok(ConnServerReconcileOutcome::UpToDate {
+                identity: None,
                 target: "active".into(),
             })
         })
@@ -4191,6 +4558,7 @@ pub(super) mod tests {
             let wake = ConnServerWake::default();
             wake.run(Ok(Some(OLD_EXE)), || {
                 Ok(ConnServerReconcileOutcome::Deferred {
+                    identity: None,
                     target: "active".into(),
                     reason,
                 })

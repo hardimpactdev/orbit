@@ -1,10 +1,9 @@
-//! Conn's stock theme is `conn`, so stored profiles that name it `t3-code` say so. Each changed profile's `appearance`
-//! section and document version advance in this migration's transaction, so bound devices refresh. A profile without
-//! the former ID is not touched.
+//! Gave stored profiles the current ID of Conn's stock theme, `conn`. Every fleet has run it, so it changes nothing now;
+//! it stays because their databases record its name.
 
 use laravel::db::Transaction;
 
-pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    crate::legacy::rename_stored_stock_theme(tx).await?;
+#[expect(clippy::unused_async, reason = "the migrator awaits every migration")]
+pub(crate) async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }

@@ -62,6 +62,10 @@ pub fn proxy_host(proxy: &str) -> Option<&str> {
 pub struct Config {
     pub prefix: String,
     projects: Vec<String>,
+    /// The guarded bridge the proxy's clients are on.
+    bridge: String,
+    /// The stable image alias, which starts every image build container's reserved name.
+    image: String,
     pub user: String,
     pub unit: String,
     /// The agent folder's `current` link, which the unit runs through [`Config::binary`].
@@ -85,6 +89,8 @@ impl Config {
         Self {
             prefix: s.prefix.clone(),
             projects,
+            bridge: super::instances::bridge(s),
+            image: super::instances::image(s),
             user: user(s),
             unit: unit(s),
             current: current(s),

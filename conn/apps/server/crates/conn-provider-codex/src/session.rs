@@ -2021,7 +2021,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 let Some(inner) = inner.upgrade() else { return };
                 let outs = {
                     let mut state = inner.lock();
-                    state.mapper.limit_reset = inner.server.limit_reset();
+                    state.mapper.account_limit = inner.server.account_limit();
                     state.mapper.expire_retries(tokio::time::Instant::now())
                 };
                 inner.deliver(outs).await;
@@ -2090,7 +2090,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             && params["turn"]["status"] == "failed"
         {
             let native = params["turn"]["id"].as_str().unwrap_or_default();
-            if inner.server.limit_reset().is_none()
+            if inner.server.account_limit().reset.is_none()
                 && inner
                     .lock()
                     .mapper
@@ -2098,7 +2098,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             {
                 inner.server.read_usage_limits().await;
             }
-            inner.lock().mapper.limit_reset = inner.server.limit_reset();
+            inner.lock().mapper.account_limit = inner.server.account_limit();
         }
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && method == "turn/completed"
@@ -2148,7 +2148,9 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 SessionMsg::ListedTerminals { turn, live } => {
                     state.mapper.reconcile_terminals(&turn, &live)
                 }
-                SessionMsg::AccountLimits => state.mapper.update_reset(inner.server.limit_reset()),
+                SessionMsg::AccountLimits => {
+                    state.mapper.update_limit(inner.server.account_limit())
+                }
                 SessionMsg::PublishBackground => {
                     let mut out = Vec::new();
                     state.mapper.publish_background(&mut out);
@@ -3659,7 +3661,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$0.stdin"
   id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) emit "{\"id\":$id,\"result\":{\"userAgent\":\"t3code_desktop/0.167.0 (x)\"}}" ;;
+    *'"method":"initialize"'*) emit "{\"id\":$id,\"result\":{\"userAgent\":\"Conn/0.167.0 (x)\"}}" ;;
     *'"method":"model/list"'*) emit "{\"id\":$id,\"result\":{\"data\":[],\"nextCursor\":null}}" ;;
     *'"method":"thread/start"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
     *'"method":"mcpServerStatus/list"'*) emit "{\"id\":$id,\"result\":{\"data\":[{\"name\":\"apps-stub\",\"tools\":{\"refresh\":{\"name\":\"refresh\",\"annotations\":{\"readOnlyHint\":true}}}}]}}" ;;
@@ -5302,7 +5304,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$0.stdin"
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) emit "{{\"id\":$id,\"result\":{{\"userAgent\":\"t3code_desktop/0.167.0 (x)\"}}}}" ;;
+    *'"method":"initialize"'*) emit "{{\"id\":$id,\"result\":{{\"userAgent\":\"Conn/0.167.0 (x)\"}}}}" ;;
     *'"method":"model/list"'*) emit "{{\"id\":$id,\"result\":{{\"data\":[],\"nextCursor\":null}}}}" ;;
     *'"method":"config/read"'*)
       if [ -f "$marker" ]; then
@@ -5456,7 +5458,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$0.stdin"
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) emit "{{\"id\":$id,\"result\":{{\"userAgent\":\"t3code_desktop/0.167.0 (x)\"}}}}" ;;
+    *'"method":"initialize"'*) emit "{{\"id\":$id,\"result\":{{\"userAgent\":\"Conn/0.167.0 (x)\"}}}}" ;;
     *'"method":"model/list"'*) emit "{{\"id\":$id,\"result\":{{\"data\":[],\"nextCursor\":null}}}}" ;;
     *'"method":"config/read"'*) emit "{{\"id\":$id,\"result\":{{\"config\":{{}}}}}}" ;;
     *'"method":"thread/read"'*)

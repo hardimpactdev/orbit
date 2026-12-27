@@ -204,13 +204,16 @@ fn run(
     let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
     node()?
         .exec_as(project, name, &argv, session, after(secs))
-        .map_err(|f| {
-            if f.code == "incus.operation_timeout" {
-                format!("{label} did not finish within {secs}s")
-            } else {
-                format!("{label}: {}", incus_error(f))
-            }
-        })
+        .map_err(|f| run_error(label, secs, f))
+}
+
+/// What [`run`] says of command `label` when Incus did not run it to its end within `secs`.
+pub(super) fn run_error(label: &str, secs: u64, failure: orbit_incus::Failure) -> String {
+    if failure.code == "incus.operation_timeout" {
+        format!("{label} did not finish within {secs}s")
+    } else {
+        format!("{label}: {}", incus_error(failure))
+    }
 }
 
 /// [`exec`] in `session`'s folder with its environment.

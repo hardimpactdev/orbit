@@ -140,7 +140,7 @@ sequenceDiagram
       %%> What it does:
       %%> - refuses the delivery the same way a fix-up or a correction that names an unchanged commit is refused: a failed `tasks.check` with the reason "Nothing changed since the review. Deliver a new commit that addresses the findings."
       %%> - the refusal counts as a failed check: the implementer gets the reason and the reviewer's last findings again, and the next failed check after three repairs in a row flags `needs_attention` with reason `check_failed`
-      %%> - it is not a review round: the round count below does not change
+      %%> - it is not a review round: the review history below does not change
       G->>I: Back to the implementer<br/>reason · last findings · failed check counted
     else a new commit or no recorded starting commit
       G->>I: tasks.check · verify clean branch and candidate<br/>run Project task_check if configured
@@ -172,17 +172,23 @@ sequenceDiagram
         end
         G->>I: Fresh independent read-only review · reviewing<br/>checked commit · ordered objectives · verified results
         %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project output tail.
-        %%> Each fixup, correction or conflict round starts a fresh reviewer conversation. Retries within the round keep it. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
-        %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection or approval before a CI repair define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
+        %%> Each checked candidate is reviewed in a fresh reviewer conversation. Only a retry of the same review keeps it. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
+        %%> The reviewer pages through changed files and patches with `orbit_review_read`. It finds tracked files by name or text across the whole candidate and reads them there or at a bound base. The task base, current round and last rejection or approval before a CI repair define the available comparisons and bases. A first review traces callers and consumers before its verdict. A repair review consults them only to check the repair. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
+        %%> The first review of a delivery loop covers the whole change and numbers every blocker F1, F2 and so on, each with a condition a later reviewer can observe. Each later review gets exactly the findings still unresolved and the changes since the last reviewed commit. It decides every listed finding as resolved or still blocking, and adds only regressions the repair introduced or exposed, under fresh IDs.
+        %%> The repair diff starts at the commit the last completed review read, never at the task base or a red CI base. When the repair took in the base branch, the changes that came only from it are left out, also in a file both changed. Repairs stay. Each merge commit is also compared with Git's own merge of its parents, so a conflict resolution shows even where the base branch won, and every path a merge could not settle is listed. Only the pinned base or origin's base branch proves such a change. A missing commit, a rewritten history that took in the base branch or an unclear separation flags `turn_failed`, and a missing earlier receipt does too. Neither spends a review.
         %%> When the candidate repairs red CI on an approved head, the review covers only the changes since that head and how they interact with it. It blocks on a defect the repair introduces, an incomplete or weakened CI fix, or a severe issue such as data loss, a security hole or stopping live work outside the task. Weakened assertions, skipped tests and disabled checks always block. A first review, a review after a rejection, a requested change and a conflict round keep their own scope.
         I-->>G: Review receipt<br/>verdict on the checked commit
-        %%> - Approval requires independent evidence for every saved objective ID. A change request needs blocking findings.
-        alt blocking findings with CI pending or green
+        %%> - Approval requires independent evidence for every saved objective ID and every earlier finding resolved. A change request needs a blocking finding. A missing, repeated, contradictory or reused finding ID makes the receipt invalid.
+        %%> - Count the completed review once as its receipt is accepted, with the unresolved findings and the reviewed commit. A receipt without IDs comes from a task Instance provisioned before findings were numbered: the Hub numbers new findings, keeps every earlier one open and accepts no approval that leaves one undecided.
+        alt blockers remain and the loop stops
+          G->>D: Hold the repair · needs_attention review_limit<br/>blocker counts and last findings
+          %%> - From the second review the unresolved blockers must be fewer than after the review before. The first flat or rising count stops the loop as not converging, and so does a count that is not known. The fourth review with blockers stops it as the review limit. This applies on every path: findings returned at once, joined with red CI or taken into a conflict round.
+        else blocking findings with CI pending or green
           G->>I: Return findings immediately · keep the pull request in draft
-          %%> - Count this review round. Ignore later CI for the rejected head.
+          %%> - Ignore later CI for the rejected head.
         else CI already red or turns red after approval
           G->>I: Send one repair with CI failures and any findings · at most two automated CI repairs
-          %%> - On exhaustion keep the draft and findings with review_limit. No further automatic turn.
+          %%> - The two CI repairs and the review loop have separate budgets. Either one stops the repair with review_limit, keeping the draft and findings.
         else approved and checks passed
           %%> - Approval waits for settled CI on the same draft head.
           G->>D: Record approval of this commit
@@ -192,31 +198,58 @@ sequenceDiagram
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start` (a first watchdog stall also records one automatic `stalled_turn` retry before parking for `task:start`)
-  %%> - when Conn reports a failed turn, `turn_failed` includes the error class and code Conn supplied, each shortened to one printable line. With neither, the message is "The agent turn failed in Conn." Only `task:start` resends the turn
+  %%> - when a run fails, Conn Server names one typed reason from the provider's structured error, never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. The Hub adds `instance_unavailable`. A missing, unknown or conflicting reason is `unknown`, also from an older Conn Server or agent
+  %%> - `turn_failed` includes the error class and code Conn supplied when each is one plain word. With neither, the message is "The agent turn failed in Conn." `attention.failure` holds the run, reason, class, code, time and retries spent
+  %%> - the reason comes from the provider's error kind, HTTP status and reported usage windows. A reset time, limit or hint read from a message changes nothing
+  %%> - whatever the reason, an automated turn stays active until no run, request, subagent or awaited background work of its thread goes on. Then the receipts under the step's handoff IDs decide first: a valid one advances the task as usual, and one the node cannot read is read again for 15 minutes
+  %%> - only `rate_limited`, `server_error` and `transport_lost` can pass by themselves. A retry also needs Conn to confirm that exactly that run failed for that reason and is the thread's newest run. An answer without the run's state is asked for again for 15 minutes. A later run, contradicting reports or no confirmation flags `turn_failed`
+  %%> - the watchdog asks about the turn's own run, so a lost failure event is decided the same way and dated by Conn. A run Conn interrupted or cancelled, as a Conn Server restart does before it continues the work in another run, advances on its receipt or flags `turn_failed`. It is never sent again, also when its continuation stalls
+  opt Conn confirms a passing failure of the current run without a receipt
+    G->>D: Schedule its retry without a flag<br/>turn_failure · 15 s, 60 s, 180 s · at most 3 in a row
+    %%> What it does:
+    %%> - `task_retries` keeps the count of consecutive failures, the run it answers and the due time, so a repeated event, a race, a Hub restart or another passing reason adds none
+    %%> - the task keeps its status, Instance and slot, and does not need attention
+    G->>I: Once due, ask Conn and read the receipts again<br/>then continue the same conversation
+    %%> What it does:
+    %%> - the first tick at or after the due time claims the retry and saves the prompt in one transaction. A lost reply is repeated with the same request ID, so Conn starts no second run
+    %%> - the prompt asks the same agent to continue. The step keeps its candidate, its earlier handoff IDs and its one reminder: neither the work prompt nor the reminder is sent again
+    %%> - an answer that is no longer the same failure takes the retry back and makes the turn active again, so it waits, settles or stops as any other turn
+    alt a turn ends well
+      G->>D: End the streak<br/>the next failure has a fresh budget
+      %%> - only a valid delivery or review, or an interactive turn that ends, does this. An accepted prompt, `task:start` and `task:wake` do not
+    else the fourth failure in a row
+      G->>D: Flag turn_failed<br/>retries exhausted · parks as other idle attention
+      %%> - only `task:start` sends the turn again. Until a turn ends well its next passing failure stops at once, and the watchdog does not retry its stall
+    end
+  end
+  %%> Any other reason flags `turn_failed` once the work has settled without a receipt. An interactive edit flags its failure at once, also when the watchdog finds it, and a receipt it handed in before does not make it finishable. Only a person sends those turns again.
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
   %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Hub reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Hub missed the same way (see `task/park-and-wake`)
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
   %%> - the reminder gives the same conversation the ordered task objectives, evidence instructions for its role and a fresh handoff ID. A repair already in progress gets one such reminder if its earlier instructions lacked the task objectives
-  Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Hub restart
+  Note over G,D: Review history and rejected commit<br/>kept across a nudge · task:start · conflict · Hub restart
   %%> What it does:
-  %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
-  %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
+  %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the review history and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
+  %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the review history kept (see `task/start`)
   %%> - both live in the task's stored workflow record, so a Hub restart keeps them; the restart's recovery never sends a turn held by `review_limit`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
-  %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at zero with no rejected commit; an approval resets the count
+  %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at review 1; an approval ends the loop. An automatic repair, retry, resume or conflict round never starts a new one. A green rerun of an earlier approved head changes nothing while a loop is open
+  %%> - a workflow saved before the review history was kept gets it from the review handoffs since the last approval. Reviews before that approval are never charged to it. Only without an approval does the saved count show that handoffs are missing. A review whose findings are missing stays unknown and stops the loop, and one with four reviews starts no fifth
+  %%> - `task:start` after a loop that did not converge sends the held repair for one more review in the same loop. After the fourth review it needs `guidance`: that explicit correction starts the next loop at review 1, which covers the whole change and still decides the unresolved findings (see `task/start`)
   G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
   opt no recorded merge
     G->>GH: Mark the automated draft Ready after verifying approval, holds and live CI
     %%> - Interactive tasks publish after approval. Keep the task Instance alive.
     %%> - Publication failures flag publish_failed. Outside conflict rounds Orbit retries transient failures and task:start retries publication. Use task:resolve-conflicts for a conflict repair.
-    %%> - automatic retries (`task_retries`, one scheduler tick a minute): a transient `start_failed`, `wake_failed`, `publish_failed`, `cleanup_failed`, unacknowledged prompt, or first watchdog-stalled turn (`stalled_turn`, 1 attempt after 30 s through the `task:start` resend path) keeps its flag while a bounded retry waits; a spent budget says so in the message and leaves the manual verb (and parks a stalled automated task); `agent_question`, `approval`, `review_limit`, `missing_receipt`, `pull_request_merged`, `check_failed` and `node_offline` never retry; `task:start`, `task:complete`, `task:cancel`, `task:wake`, `task:resolve-conflicts` and the task's end clear the task's retries
+    %%> - automatic retries (`task_retries`, one scheduler tick a minute): a transient `start_failed`, `wake_failed`, `publish_failed`, `cleanup_failed`, unacknowledged prompt, or first watchdog-stalled turn (`stalled_turn`, 1 attempt after 30 s through the `task:start` resend path) keeps its flag while a bounded retry waits; a spent budget says so in the message and leaves the manual verb (and parks a stalled automated task); a failed run (`turn_failure`, above) waits without a flag and keeps its count; `agent_question`, `approval`, `review_limit`, `missing_receipt`, `pull_request_merged`, `check_failed` and `node_offline` never retry; `task:start`, `task:complete`, `task:cancel`, `task:wake`, `task:resolve-conflicts` and the task's end clear the task's retries, except the count of consecutive failed runs
+    %%> - a Linux start whose copy failed on a confirmed node or provisioning failure is no such retry: it moves to another healthy node once per start request, through the FIFO queue. When it cannot move, or fails there too, it needs attention with `start_failed` and is not retried (see `task/start`)
     %%> - an active turn whose node's Conn agent does not answer 4 probes in a row flags `node_offline` (it never parks); `task:start` resumes it once the node is back, and a later probe that finds the turn running clears it
     Note over G,GH: Pull request open · Instance kept<br/>see task/publish-and-merge
     %%> What it does:
     %%> - a task is never completed and its Instance is never destroyed because a pull request was opened: CI can still fail, a reviewer can request changes and the default branch can move
     opt idle automated task · see task/park-and-wake
       G->>I: Park while waiting on the published head or eligible attention
-      %%> - An idle check_failed, publish_failed, review_limit, turn_failed or missing_receipt can park. Interactive work, Conn questions and approvals, uncertain dispatches and pending stall retries stay awake.
+      %%> - An idle check_failed, publish_failed, review_limit, turn_failed or missing_receipt can park. Interactive work, Conn questions and approvals, uncertain dispatches and pending retries of a stalled or failed turn stay awake.
     end
     loop relevant signed events, publication and ten-minute reconciliation
       G->>GH: Refresh the recorded pull request

@@ -1,6 +1,8 @@
 //! Rows beside the conversation: todo lists, API retries, usage limits, compaction, and the
 //! failure a turn ends with. Each follows the TS function named on it.
 
+use conn_provider_support::turn_failure::{TurnFailureReason, of_status};
+
 use super::{DRIVER, HashSet, ResultMsg, SystemMsg, Turn, TurnStatus, Value, ids, json};
 
 /// `providerRetries` state for the running turn.
@@ -20,6 +22,15 @@ pub(crate) struct LimitState {
     pub announced: HashSet<String>,
     /// The last root assistant response was blocked by a limit: (type, reset).
     pub assistant: Option<(String, Option<String>)>,
+    /// That response named a rejected window. The SDK's bare `rate_limit` marker names none: any 429 has it.
+    pub assistant_window: bool,
+}
+
+impl LimitState {
+    /// Whether the SDK reported a usage window as spent.
+    pub(crate) fn window_spent(&self) -> bool {
+        !self.rejected.is_empty() || self.assistant_window
+    }
 }
 
 const CONTEXT_WINDOW_FULL: &str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread.";
@@ -328,6 +339,56 @@ pub(crate) fn result_failure(
     };
     let retryable = matches!(msg.api_error_status, Some(429 | 529)).then_some(true);
     Some(failure(class, &message, Some(&code), retryable))
+}
+
+/// Why the turn of a failed result failed, from the SDK's structured fields alone. `spent`: the limit that ended it
+/// named a spent usage window.
+pub(crate) fn result_reason(
+    msg: &ResultMsg,
+    auth_failed: bool,
+    spent: bool,
+    retry: Option<&RetryState>,
+) -> TurnFailureReason {
+    use TurnFailureReason as Reason;
+    if auth_failed {
+        return Reason::AuthFailed;
+    }
+    if spent {
+        return Reason::QuotaExhausted;
+    }
+    if let Some(status) = msg.api_error_status {
+        return of_status(status.into());
+    }
+    match msg.terminal_reason.as_deref() {
+        // The SDK reports `error_status: null` on a retry only for a connection error.
+        Some("api_error")
+            if retry.is_some_and(|state| {
+                state.failure["class"] == "transport_error"
+                    && matches!(
+                        state.failure["code"].as_str(),
+                        Some("unknown" | "server_error")
+                    )
+            }) =>
+        {
+            Reason::TransportLost
+        }
+        Some("prompt_too_long" | "rapid_refill_breaker" | "blocking_limit") => {
+            Reason::ContextExhausted
+        }
+        Some("budget_exhausted") => Reason::QuotaExhausted,
+        Some(
+            "image_error"
+            | "malformed_tool_use_exhausted"
+            | "structured_output_retry_exhausted"
+            | "tool_deferred_unavailable",
+        ) => Reason::Fatal,
+        _ => match msg.subtype.as_str() {
+            "error_max_turns" | "error_max_budget_usd" | "error_max_structured_output_retries" => {
+                Reason::Fatal
+            }
+            _ => Reason::Unknown,
+        },
+    }
 }
 
 /// `makeProviderFailure`.

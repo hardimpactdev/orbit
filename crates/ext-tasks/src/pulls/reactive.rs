@@ -632,6 +632,8 @@ async fn candidate(
             crate::workflow::dispatch_with_host(host, task).await?;
         }
     }
+    // A carried approval of an objective that needs hosted CI counts only with verified jobs of this very head.
+    let hosted = crate::workflow::carry::hosted_pending(task, head).await?;
     // GitHub may suppress all pull_request runs on a conflicted head.
     // Hand it to conflict_event for a second read under the task lock.
     if pull.mergeable == Some(false) {
@@ -667,7 +669,8 @@ async fn candidate(
         (None, early_red)
     } else {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        let no_checks = draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
+        let no_checks =
+            !hosted && draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
         if !ci.settled() && !no_checks {
             return Ok(None);
         }
@@ -689,6 +692,16 @@ async fn candidate(
     } else {
         None
     };
+    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
+    if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green)
+        && let Err(refusal) = super::verify_hosted(task, repository, repository_id, ci).await
+    {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(None);
+        }
+        return Err(refusal);
+    }
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
         .await?
@@ -696,6 +709,14 @@ async fn candidate(
     else {
         return Ok(None);
     };
+    // Carried since the check above, or still without results: the next refresh verifies them first. Red CI goes on to
+    // `red_ci::checks`, which verifies them after its holds.
+    if ci.as_ref().is_none_or(|ci| ci.failure().is_none())
+        && crate::workflow::carry::hosted_pending(task, head).await?
+        && !draft.return_findings()
+    {
+        return Ok(None);
+    }
     let group = crate::tasks::find(task).await?;
     if group.attention.is_some()
         || group.merged_at.is_some()
@@ -812,6 +833,63 @@ async fn candidate(
     Ok(Some(ready))
 }
 
+/// Carries the task's approval and publication to `head`, which someone pushed to the task's own pull request, once the
+/// Hub proved from Git objects that it only updates the published head from the target branch. The proof runs without the
+/// task lock; everything it rests on is checked again with it.
+async fn carry_approval(
+    host: &Arc<dyn Host>,
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<()> {
+    use crate::workflow::carry;
+    let Some(plan) = carry::pushed(&**host, task, pull.number, head).await? else {
+        return Ok(());
+    };
+    if !matches!(
+        ownership(host, reviews, repository, task, pull, head).await?,
+        Owned::Yes
+    ) {
+        return Ok(());
+    }
+    let Some(verdict) = carry::prove(&**host, task, &plan).await else {
+        return Ok(());
+    };
+    let lock = host.lock(TASKS, &task.to_string()).await?;
+    let live = repository.pull(pull.number).await?;
+    if live.state != "open"
+        || live.merged
+        || live.head != pull.head
+        || live.base.name != pull.base.name
+        || live.node_id != pull.node_id
+        || !matches!(
+            ownership(host, reviews, repository, task, &live, head).await?,
+            Owned::Yes
+        )
+    {
+        return Ok(());
+    }
+    let moved = carry::settle_pushed(&**host, task, &plan, &verdict).await?;
+    drop(lock);
+    if let Some(pull_request) = moved {
+        crate::publish::announce(
+            task,
+            &orbit_extension::PublishedPullRequest {
+                pull_request,
+                repository_id: live
+                    .base
+                    .repo
+                    .as_ref()
+                    .and_then(|repo| i64::try_from(repo.id).ok()),
+            },
+        )
+        .await;
+    }
+    Ok(())
+}
+
 async fn reconcile_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -862,6 +940,13 @@ async fn reconcile_task(
         state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
 
+    // GitHub shows another head than the published one. An approval that a clean update of its own pull request leaves
+    // standing moves with it; for anything else the checks below keep the head out.
+    Box::pin(carry_approval(
+        host, &**reviews, repository, task, &pull, &head,
+    ))
+    .await?;
+
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
     if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
@@ -872,7 +957,19 @@ async fn reconcile_task(
             && !recorded.evicted_for_ci(&head)
     }) {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        if ci.settled() && ci.green {
+        // A carried head that needs hosted CI has shown none to a reviewer, so its rerun must be verified first.
+        let verified = ci.settled()
+            && ci.green
+            && (!crate::workflow::carry::hosted_pending(task, &head).await?
+                || super::verify_hosted(
+                    task,
+                    repository,
+                    pull.base.repo.as_ref().map(|repo| repo.id),
+                    &ci,
+                )
+                .await
+                .is_ok());
+        if verified {
             let lock = host.lock(TASKS, &task.to_string()).await?;
             let live = repository.pull(pull.number).await?;
             if live.state == "open"

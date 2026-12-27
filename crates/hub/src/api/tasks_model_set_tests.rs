@@ -236,9 +236,23 @@ fn delivery(commit: &str) -> Value {
 }
 
 fn rejection(commit: &str) -> Value {
+    let blocker = |id: &str| {
+        json!({
+            "id": id, "category": "regression", "description": "The 404 body lost its message.",
+            "resolution_condition": "The 404 body has its message.",
+        })
+    };
+    json!({"verdict": "changes_requested", "commit": commit, "blocking_findings": [blocker("F1"), blocker("F2")]})
+}
+
+/// The review of a repair that resolved one of [`rejection`]'s two blockers, so another repair follows.
+fn progress(commit: &str) -> Value {
     json!({
-        "verdict": "changes_requested", "commit": commit,
-        "blocking_findings": [{"category": "regression", "description": "The 404 body lost its message."}],
+        "verdict": "changes_requested", "commit": commit, "blocking_findings": [],
+        "finding_outcomes": [
+            {"id": "F1", "outcome": "resolved", "evidence": "The message is back."},
+            {"id": "F2", "outcome": "still_blocking", "evidence": "The second route lacks it."},
+        ],
     })
 }
 
@@ -758,7 +772,7 @@ async fn a_change_after_turn_one_configures_the_thread_and_never_rewrites_histor
         let rereview = conn.last();
         assert_eq!(rereview["target"]["type"], "new", "{rereview}");
         assert_ne!(conn.thread(&rereview), conn.thread(&review));
-        conn.finish(instance, &rereview, rejection(C2)).await;
+        conn.finish(instance, &rereview, progress(C2)).await;
         let third = conn.last();
         assert_eq!(third["target"]["type"], "existing", "{third}");
         assert_eq!(third["target"]["thread_id"], json!(thread));
@@ -972,7 +986,7 @@ async fn a_refused_configure_is_sent_again_with_the_new_selection_never_as_exist
             deliver(&app, &conn, instance, C2).await.status,
             db::Status::Succeeded
         );
-        conn.finish(instance, &conn.last(), rejection(C2)).await;
+        conn.finish(instance, &conn.last(), progress(C2)).await;
         let next = conn.last();
         assert_eq!(next["target"]["type"], "existing", "{next}");
         assert_eq!(next["target"]["thread_id"], json!(thread));
@@ -1978,7 +1992,7 @@ async fn live_nats_a_project_change_reaches_a_default_guard_only_at_the_next_dis
             db::Status::Succeeded
         );
         assert_eq!(read_guard(&kv, instance).await, after);
-        conn.finish(instance, &conn.last(), rejection(C2)).await;
+        conn.finish(instance, &conn.last(), progress(C2)).await;
         assert_eq!(
             conn.last()["target"]["model"],
             sel("codex-alt", "gpt-6.2-sol", None)

@@ -1,0 +1,289 @@
+//! Why agent runs failed (`task_turn_failures`): the typed reason Conn gave, kept per run.
+//!
+//! The history outlives the attention flag's message, which any later `turn_failed` replaces, and it also holds the runs
+//! Orbit retried without a flag. Only the shared reason decides anything ([`TurnFailureReason::transient`]); the class
+//! and code are kept for people, and only when they read as plain words.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use orbit_extension::HostResult;
+use orbit_proto::conn::{RunState, TurnFailureReason};
+use serde::Serialize;
+
+use crate::store::{self, sql, ts};
+
+/// The longest class or code kept, in bytes.
+const MAX_WORD: usize = 64;
+
+/// One run's failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnFailure {
+    pub reason: TurnFailureReason,
+    pub class: Option<String>,
+    pub code: Option<String>,
+}
+
+/// `text` when it is one plain identifier or number that no redaction rule touches. A provider's code is untrusted.
+fn word(text: Option<&str>) -> Option<String> {
+    let text = text?.trim();
+    let name = text.starts_with(|c: char| c.is_ascii_alphabetic())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let number = text.parse::<i32>().is_ok();
+    ((name || number)
+        && text.len() <= MAX_WORD
+        && orbit_redact::redact_credentials(&orbit_redact::redact_text(text)) == text)
+        .then(|| text.to_owned())
+}
+
+impl TurnFailure {
+    /// What Conn said about a failed run. A missing reason is unknown.
+    pub(crate) fn from_conn(
+        reason: Option<TurnFailureReason>,
+        class: Option<&str>,
+        code: Option<&str>,
+    ) -> Self {
+        Self {
+            reason: reason.unwrap_or_default(),
+            class: word(class),
+            code: word(code),
+        }
+    }
+
+    pub(crate) fn of_run(run: &RunState) -> Self {
+        Self::from_conn(
+            run.error_reason,
+            run.error_class.as_deref(),
+            run.error_code.as_deref(),
+        )
+    }
+
+    /// A failure the Hub itself found.
+    pub(crate) fn only(reason: TurnFailureReason) -> Self {
+        Self {
+            reason,
+            class: None,
+            code: None,
+        }
+    }
+}
+
+/// Where a failed run belongs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FailedRun<'a> {
+    pub task: i64,
+    pub agent: i64,
+    pub run: &'a str,
+}
+
+/// Records a failure Orbit learned of and has not decided yet, after `retries` earlier automatic retries. A repeat
+/// changes nothing.
+pub(crate) async fn observe(
+    of: FailedRun<'_>,
+    failure: &TurnFailure,
+    retries: u32,
+    at: DateTime<Utc>,
+) -> HostResult<()> {
+    write(of, failure, retries, "observed", at).await
+}
+
+/// Records, in the caller's transaction, that a retry of the run waits. None ran yet, and a cancel can still keep it
+/// from running.
+pub(crate) async fn waiting(
+    of: FailedRun<'_>,
+    failure: &TurnFailure,
+    retries: u32,
+    at: DateTime<Utc>,
+) -> HostResult<()> {
+    write(of, failure, retries, "waiting", at).await
+}
+
+/// Records that the run's failure stopped the task, with the `turn_failed` flag raised for it in this transaction.
+pub(crate) async fn stopped(
+    of: FailedRun<'_>,
+    failure: &TurnFailure,
+    retries: u32,
+    at: DateTime<Utc>,
+) -> HostResult<()> {
+    write(of, failure, retries, "stopped", at).await?;
+    sql("UPDATE task_turn_failures SET attention_event_id =
+             (SELECT id FROM task_attention_events
+              WHERE task_id = ?1 AND cleared_at IS NULL AND reason = 'turn_failed')
+         WHERE task_id = ?1 AND run_id = ?2")?
+    .bind(of.task)
+    .bind(of.run)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Keeps one row per run. A decision keeps the time the run failed, and an observation never undoes a decision.
+async fn write(
+    of: FailedRun<'_>,
+    failure: &TurnFailure,
+    retries: u32,
+    outcome: &str,
+    at: DateTime<Utc>,
+) -> HostResult<()> {
+    sql("INSERT INTO task_turn_failures
+             (task_id, agent_id, run_id, reason, error_class, error_code, retries, outcome, failed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (task_id, run_id) DO UPDATE SET reason = excluded.reason, error_class = excluded.error_class,
+             error_code = excluded.error_code, retries = excluded.retries, outcome = excluded.outcome
+         WHERE excluded.outcome <> 'observed'")?
+    .bind(of.task)
+    .bind(of.agent)
+    .bind(of.run)
+    .bind(failure.reason.as_str())
+    .bind(failure.class.as_deref())
+    .bind(failure.code.as_deref())
+    .bind(i64::from(retries))
+    .bind(outcome)
+    .bind(ts(at))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// The run's retry was claimed and its prompt saved, in the caller's transaction.
+pub(crate) async fn retried(task: i64, run: &str) -> HostResult<()> {
+    sql("UPDATE task_turn_failures SET outcome = 'retried' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'")?
+        .bind(task)
+        .bind(run)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// A retry found the thread changed: the failure is undecided again.
+pub(crate) async fn reopen(task: i64, run: &str) -> HostResult<()> {
+    sql("UPDATE task_turn_failures SET outcome = 'observed' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'")?
+        .bind(task)
+        .bind(run)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// The failure recorded for run `run` of `task` and when it failed, while nothing was done about it yet.
+pub(crate) async fn undecided(
+    task: i64,
+    run: &str,
+) -> HostResult<Option<(TurnFailure, DateTime<Utc>)>> {
+    let Some(row) = sql(
+        "SELECT reason, error_class, error_code, failed_at FROM task_turn_failures
+         WHERE task_id = ?1 AND run_id = ?2 AND outcome IN ('observed', 'waiting')",
+    )?
+    .bind(task)
+    .bind(run)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    else {
+        return Ok(None);
+    };
+    let failure = || -> laravel::Result<(TurnFailure, String)> {
+        Ok((
+            TurnFailure {
+                reason: TurnFailureReason::parse(&row.try_get::<String>(0)?),
+                class: row.try_get(1)?,
+                code: row.try_get(2)?,
+            },
+            row.try_get(3)?,
+        ))
+    };
+    let (failure, at) = failure().map_err(crate::database_error)?;
+    Ok(Some((failure, store::parse_time(&at)?)))
+}
+
+/// A turn of `task` ended well: the failed runs before it recovered, and one still undecided did no harm. The runs that
+/// stopped the task keep their flag's own record.
+pub(crate) async fn recovered(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    sql("UPDATE task_turn_failures SET recovered_at = ?2,
+             outcome = CASE outcome WHEN 'observed' THEN 'settled' ELSE outcome END
+         WHERE task_id = ?1 AND recovered_at IS NULL AND outcome <> 'stopped'")?
+    .bind(task)
+    .bind(ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// The failed run behind a task's current `turn_failed` flag, as `attention.failure` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Shown {
+    pub run_id: String,
+    pub reason: String,
+    pub error_class: Option<String>,
+    pub error_code: Option<String>,
+    pub retries: i64,
+    pub failed_at: DateTime<Utc>,
+}
+
+/// [`Shown`] of each task in the JSON list `ids` that `turn_failed` flags now, from the flag's newest failed run.
+pub(crate) async fn shown(ids: &str) -> store::Result<HashMap<i64, Shown>> {
+    let rows = sql(
+        "SELECT f.task_id, f.run_id, f.reason, f.error_class, f.error_code, f.retries, f.failed_at
+         FROM task_turn_failures f JOIN tasks t ON t.id = f.task_id AND t.attention_reason = 'turn_failed'
+         WHERE f.task_id IN (SELECT value FROM json_each(?1))
+           AND f.attention_event_id = (SELECT max(e.id) FROM task_attention_events e
+                                       WHERE e.task_id = f.task_id AND e.reason = 'turn_failed')
+         ORDER BY f.id",
+    )?
+    .bind(ids)
+    .select()
+    .await?;
+    let mut shown = HashMap::new();
+    for row in rows {
+        shown.insert(
+            row.try_get(0)?,
+            Shown {
+                run_id: row.try_get(1)?,
+                reason: TurnFailureReason::parse(&row.try_get::<String>(2)?)
+                    .as_str()
+                    .to_owned(),
+                error_class: row.try_get(3)?,
+                error_code: row.try_get(4)?,
+                retries: row.try_get(5)?,
+                failed_at: store::parse_time(&row.try_get::<String>(6)?)?,
+            },
+        );
+    }
+    Ok(shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_failure_words_never_carry_a_secret_or_free_text() {
+        for kept in [
+            "provider_error",
+            "api_error_529",
+            "serverOverloaded",
+            "-32603",
+        ] {
+            assert_eq!(word(Some(kept)).as_deref(), Some(kept));
+        }
+        for dropped in [
+            "",
+            "  ",
+            "Bearer synthetic-secret",
+            "sk-ant-synthetic-secret-000000000000",
+            "TOKEN=synthetic-test-value",
+            "ghp_synthetic_test_value",
+            "/srv/private/path",
+            "retry later",
+            &"x".repeat(MAX_WORD + 1),
+        ] {
+            assert_eq!(word(Some(dropped)), None, "{dropped}");
+        }
+        assert_eq!(word(None), None);
+    }
+}

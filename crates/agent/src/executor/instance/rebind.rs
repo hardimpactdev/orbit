@@ -960,6 +960,7 @@ fn sync_model_files(
         Provision::Withdrawn | Provision::Unknown => (orbit_ai_forwarder::model_files(None), None),
     };
     let mut changed = false;
+    let mut config_changed = false;
     for (path, contents) in files {
         let file_changed = if let Some(contents) = contents {
             let mode = if path == orbit_ai_forwarder::MODEL_ENV {
@@ -984,7 +985,12 @@ fn sync_model_files(
                 .delete_file(path, Instant::now() + Duration::from_secs(30))
                 .map_err(incus::incus_error)?
         };
-        changed |= file_changed && path != orbit_ai_forwarder::CODEX_CONFIG;
+        // Codex reads its own config at launch, so this invalidates discovery without a restart.
+        if path == orbit_ai_forwarder::CODEX_CONFIG {
+            config_changed |= file_changed;
+        } else {
+            changed |= file_changed;
+        }
     }
     changed |= sync_conn_provider_config(
         client,
@@ -993,7 +999,7 @@ fn sync_model_files(
         model_token,
         Instant::now() + Duration::from_secs(30),
     )?;
-    remove_obsolete_codex_provider(
+    let migrated = remove_obsolete_codex_provider(
         client,
         project,
         name,
@@ -1005,6 +1011,9 @@ fn sync_model_files(
         name,
         Instant::now() + Duration::from_secs(30),
     )?;
+    if config_changed || migrated || changed {
+        super::conn::invalidate_providers(project, name);
+    }
     Ok(changed)
 }
 
@@ -1107,6 +1116,8 @@ pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result
         &provision(&Hub(ctx), name),
         super::super::roles::ai_forwarder::enabled(&s),
     )
+    // A partial write may precede the failure.
+    .inspect_err(|_| super::conn::invalidate_providers(project, name))
 }
 
 /// Whether the container's model environment holds a credential that is not its own, as a copy of another Instance
@@ -1143,20 +1154,25 @@ pub(super) fn sync_running_model_env(
             .strip_prefix("instance-")
             .and_then(|id| id.parse::<u64>().ok())
     {
-        let s = ctx.roles.effective();
-        let available = super::super::roles::runtime::installed_agent_drivers(&s);
-        if !available.is_empty()
-            && let Err(error) =
-                super::conn::refresh_providers_if_needed(&s, project, name, id, &available, false)
-        {
-            tracing::warn!(
-                instance = id,
-                %error,
-                "Conn provider discovery refresh failed during model sync"
-            );
-        }
+        refresh_providers(ctx, project, name, id, None);
     }
     Ok(())
+}
+
+pub(super) fn refresh_providers(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+    id: u64,
+    identity: Option<super::conn::RunningConnIdentity>,
+) {
+    let s = ctx.roles.effective();
+    let available = super::super::roles::runtime::installed_agent_drivers(&s);
+    if let Err(error) = super::conn::refresh_providers_with_identity(
+        &s, project, name, id, &available, false, identity,
+    ) {
+        tracing::warn!(instance = id, %error, "Conn provider discovery refresh failed during model sync");
+    }
 }
 
 /// Syncs model forwarding files on a running Instance and restarts `conn-server.service` only when its environment,
@@ -2333,6 +2349,54 @@ mod tests {
 
     fn guest_url(path: &str) -> String {
         format!("/1.0/instances/{INST_NAME}/files?project=orbit-dev&path={path}")
+    }
+
+    #[test]
+    fn model_file_changes_invalidate_discovery_before_any_restart() {
+        use super::super::conn::tests::provider_cache_miss;
+        let fake = orbit_incus::fake::Fake::new();
+        let project = "model-cache";
+        let name = "instance-726";
+        let url = |path: &str| format!("/1.0/instances/{name}/files?project={project}&path={path}");
+        fake.insert(
+            &format!("/1.0/instances/{name}?project={project}"),
+            serde_json::json!({"status": "Running"}),
+        );
+        let local = orbit_incus::Local::at(&fake.socket());
+        let unit = super::super::conn::UNIT_PATH.replace('/', "%2F");
+        fake.put_guest_file(&url(&unit), (0, 0, 0o644), b"[Service]\n");
+        assert!(provider_cache_miss(project, name));
+        for (path, restart) in [(CODEX_PATH, false), (ENV_PATH, true)] {
+            fake.put_guest_file(&url(path), (0, 0, 0o600), b"stale");
+            let changed = sync_model_files(
+                &local,
+                project,
+                name,
+                Ipv4Addr::LOCALHOST,
+                &Provision::Withdrawn,
+                false,
+            )
+            .unwrap();
+            assert_eq!(changed, restart);
+            assert!(provider_cache_miss(project, name));
+            assert_eq!(
+                restart_conn_if_changed(&local, project, name, changed, || Ok(())).unwrap(),
+                restart
+            );
+            assert!(
+                !sync_model_files(
+                    &local,
+                    project,
+                    name,
+                    Ipv4Addr::LOCALHOST,
+                    &Provision::Withdrawn,
+                    false
+                )
+                .unwrap()
+            );
+            assert!(!provider_cache_miss(project, name));
+        }
+        super::super::conn::invalidate_providers(project, name);
     }
 
     #[test]

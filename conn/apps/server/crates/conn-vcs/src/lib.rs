@@ -28,7 +28,6 @@ pub mod cleanup;
 pub mod commit;
 pub mod discovery;
 pub mod error;
-pub mod former_names;
 pub mod generated;
 pub mod hub;
 pub mod locks;

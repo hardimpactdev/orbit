@@ -10,6 +10,9 @@ rust-version.workspace = true
 [dependencies]
 conn-provider.workspace = true
 conn-support.workspace = true
+# The typed reason a mapper gives a failed turn (`src/turn_failure.rs`): one serde enum, already in the server
+# binary through conn-hub-api.
+orbit-hub-shared-operations.workspace = true
 serde_json.workspace = true
 # `signal`: SIGCHLD wakes `process::wait_exit_unreaped`; already in the server through
 # conn-server and conn-terminal.

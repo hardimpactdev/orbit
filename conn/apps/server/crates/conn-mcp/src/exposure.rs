@@ -7,7 +7,7 @@ use std::collections::{HashSet, VecDeque};
 mod generated;
 use generated::{DIRECT, MAX_RESULTS, MAX_SESSIONS};
 
-const SEARCH_ORDER: &str = include_str!("../fixtures/t3-tool-names.txt");
+const SEARCH_ORDER: &str = include_str!("../fixtures/tool-names.txt");
 
 #[derive(Default)]
 pub(crate) struct Exposure {

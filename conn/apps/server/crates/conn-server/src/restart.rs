@@ -134,7 +134,7 @@ mod tests {
     fn only_the_conn_server_unit_owns_the_process() {
         assert!(owned_by_unit("0::/system.slice/conn-server.service\n"));
         for other in [
-            "0::/system.slice/t3.service",
+            "0::/system.slice/other.service",
             "0::/system.slice/my-conn-server.service",
             "0::/system.slice/conn-server.service/child",
             "0::/user.slice/session-1.scope",

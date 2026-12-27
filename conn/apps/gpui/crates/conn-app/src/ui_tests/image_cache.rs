@@ -3,6 +3,7 @@
 //! the user sends never downloads at all: the bytes that went up fill both caches.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,8 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    kitchen_sink_shell, kitchen_sink_thread, labelled, linked_mini_shell, mount_app_with_server,
+    click_row, kitchen_sink_shell, kitchen_sink_thread, labelled, linked_mini_shell,
+    mount_app_with_server,
 };
 use crate::app::ConnMacApp;
 use crate::chat::image_store::ImageStore;
@@ -79,6 +81,10 @@ struct Served {
     downloads: Arc<Mutex<HashMap<String, usize>>>,
     /// Upload bodies, in arrival order.
     uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Names, without extension, of the uploads that arrived and wait for [`FakeServer::answer`].
+    held: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<&'static str>>>>,
+    /// Whether uploads wait for [`FakeServer::answer`] instead of succeeding at once.
+    hold_uploads: Arc<std::sync::atomic::AtomicBool>,
     dispatches: Arc<Mutex<Vec<serde_json::Value>>>,
     /// Thread HTTP reads, including outlines, pages and windows.
     thread_reads: Arc<Mutex<Vec<String>>>,
@@ -115,6 +121,19 @@ impl FakeServer {
             .expect("counts")
             .values()
             .sum::<usize>()
+    }
+
+    /// Keeps every upload from now on unanswered until [`Self::answer`].
+    fn hold_uploads(&self) {
+        self.state.hold_uploads.store(true, Ordering::SeqCst);
+    }
+
+    /// Answers the held upload of `photo` with an HTTP status line.
+    fn answer(&self, photo: &str, status: &'static str) {
+        let held = self.state.held.lock().expect("held").remove(photo);
+        held.unwrap_or_else(|| panic!("no upload of {photo} is held"))
+            .send(status)
+            .expect("the upload still waits");
     }
 
     fn thread_reads(&self) -> Vec<String> {
@@ -154,8 +173,8 @@ async fn serve(tcp: tokio::net::TcpStream, png: Arc<[u8]>, state: Served) {
     }
     let line = String::from_utf8_lossy(&request).into_owned();
     let path = line.split_whitespace().nth(1).unwrap_or_default();
-    if path.starts_with("/api/attachments/upload/") {
-        receive_upload(tcp, &line, request, &state).await;
+    if let Some(name) = path.strip_prefix("/api/attachments/upload/") {
+        receive_upload(tcp, name, &line, request, &state).await;
         return;
     }
     let Some(id) = path.strip_prefix("/attachments/").map(str::to_owned) else {
@@ -197,9 +216,11 @@ async fn serve(tcp: tokio::net::TcpStream, png: Arc<[u8]>, state: Served) {
     let _ = tcp.shutdown().await;
 }
 
-/// Reads a `POST` body to its `Content-Length`, keeps it, and answers `200`.
+/// Reads a `POST` body to its `Content-Length`, keeps it, and answers `200`, or as
+/// [`FakeServer::answer`] says while uploads are held.
 async fn receive_upload(
     mut tcp: tokio::net::TcpStream,
+    name: &str,
     head: &str,
     mut request: Vec<u8>,
     state: &Served,
@@ -226,9 +247,18 @@ async fn receive_upload(
         }
     }
     state.uploads.lock().expect("uploads").push(body);
-    let _ = tcp
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await;
+    let mut status = "200 OK";
+    if state.hold_uploads.load(Ordering::SeqCst) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stem = name.split('.').next().unwrap_or(name).to_owned();
+        state.held.lock().expect("held").insert(stem, tx);
+        let Ok(answer) = rx.await else {
+            return;
+        };
+        status = answer;
+    }
+    let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = tcp.write_all(answer.as_bytes()).await;
     let _ = tcp.shutdown().await;
 }
 
@@ -259,10 +289,10 @@ async fn serve_ws(tcp: tokio::net::TcpStream, state: Served) {
                     "expiresAt": 4_102_444_800_000_u64,
                 }))
             } else if req.tag == "attachments.createUploadUrl" {
-                let n = state.uploads.lock().expect("uploads").len();
+                let name = req.payload["name"].as_str().unwrap_or_default();
                 conn_ws::Exit::success(serde_json::json!({
-                    "attachmentId": format!("pending-{n}.png"),
-                    "relativeUrl": format!("/api/attachments/upload/{n}"),
+                    "attachmentId": format!("pending-{name}"),
+                    "relativeUrl": format!("/api/attachments/upload/{name}"),
                     "expiresAt": 4_102_444_800_000_u64,
                 }))
             } else if req.tag == "orchestration.dispatchCommand" {
@@ -684,6 +714,251 @@ fn send_picture(
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("the send never reached the server");
+}
+
+/// A small picture in a colour of its own, so no two photos share their bytes.
+fn photo_png(index: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([index * 30, 80, 200 - index * 20]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("the photo encodes as PNG");
+    bytes
+}
+
+/// A thread's composer with a text draft and photos `photo-1`, `photo-2`, … whose uploads the
+/// test answers one by one.
+struct PhotoDraft {
+    server: FakeServer,
+    window: AnyWindowHandle,
+    chat: Entity<crate::chat::ChatView>,
+}
+
+const PHOTO_TEXT: &str = "Seven photos from the walk";
+
+impl PhotoDraft {
+    fn attach(cx: &mut TestAppContext, photos: u8) -> Self {
+        let server = FakeServer::spawn(Arc::from([]));
+        server.hold_uploads();
+        let (window, app) = mount(cx, &server);
+        until_connected(cx, &app);
+        open_thread(cx, &app, "thread-selected", plain_thread());
+        frame(cx, window, &app);
+        let chat = cx.read(|cx| app.read(cx).chat_for_test());
+        cx.update_window(window, |_, window, cx| {
+            let composer = chat.read(cx).composer_for_test();
+            composer.update(cx, |composer, cx| {
+                composer.set_text_for_test(PHOTO_TEXT, window, cx);
+                for index in 1..=photos {
+                    let name = format!("photo-{index}.png");
+                    composer.upload_image_for_test(
+                        &name,
+                        "image/png",
+                        photo_png(index),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .expect("mounted window");
+        Self {
+            server,
+            window,
+            chat,
+        }
+    }
+
+    /// Every photo's name and upload state, in the draft's order.
+    fn states(&self, cx: &TestAppContext) -> Vec<(String, String)> {
+        cx.read(|cx| {
+            let composer = self.chat.read(cx).composer_for_test();
+            composer.read(cx).attachment_states_for_test()
+        })
+    }
+
+    fn text(&self, cx: &TestAppContext) -> String {
+        cx.read(|cx| {
+            let composer = self.chat.read(cx).composer_for_test();
+            composer.read(cx).draft_text_for_test(cx)
+        })
+    }
+
+    /// Submits as `Enter` does, whatever the Send button shows.
+    fn submit(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            let composer = self.chat.read(cx).composer_for_test();
+            composer.update(cx, |composer, cx| composer.submit(window, cx));
+        })
+        .expect("mounted window");
+        settle(cx);
+    }
+
+    fn state(&self, cx: &TestAppContext, photo: &str) -> String {
+        let states = self.states(cx);
+        let name = format!("{photo}.png");
+        let state = states.into_iter().find(|(n, _)| *n == name);
+        state.expect("the photo is attached").1
+    }
+
+    /// The photos whose uploads reached the server and wait for an answer.
+    fn held(&self) -> Vec<String> {
+        let held = self.server.state.held.lock().expect("held");
+        held.keys().cloned().collect()
+    }
+
+    /// Answers `photo`'s upload once the server has it, and waits for the state it leads to.
+    fn finish(&self, cx: &mut TestAppContext, photo: &str, status: &'static str, state: &str) {
+        self.until(cx, &format!("{photo} reaches the server"), |draft, _| {
+            draft.held().iter().any(|held| held == photo)
+        });
+        self.server.answer(photo, status);
+        self.until(cx, &format!("{photo} becomes {state}"), |draft, cx| {
+            draft.state(cx, photo).starts_with(state)
+        });
+    }
+
+    fn until(
+        &self,
+        cx: &mut TestAppContext,
+        what: &str,
+        done: impl Fn(&Self, &mut TestAppContext) -> bool,
+    ) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            cx.run_until_parked();
+            if done(self, cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "never happened: {what}; the photos are {:?}",
+            self.states(cx)
+        );
+    }
+
+    fn dispatches(&self) -> Vec<serde_json::Value> {
+        self.server
+            .state
+            .dispatches
+            .lock()
+            .expect("dispatches")
+            .clone()
+    }
+
+    fn shows(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
+        cx.update_window(self.window, |_, window, cx| {
+            window.refresh();
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .expect("mounted window")
+    }
+
+    /// Send shows disabled, and submitting anyway (`Enter`) sends nothing and keeps the draft.
+    fn assert_send_blocked(&self, cx: &mut TestAppContext, when: &str) {
+        assert!(
+            self.shows(cx, "chat-composer-send-disabled"),
+            "Send is disabled {when}"
+        );
+        let before = self.states(cx);
+        self.submit(cx);
+        assert_eq!(self.dispatches().len(), 0, "nothing is sent {when}");
+        assert_eq!(self.text(cx), PHOTO_TEXT, "the text stays {when}");
+        assert_eq!(self.states(cx), before, "the photos stay {when}");
+    }
+
+    /// Clicks Send and returns the one dispatch: its text and its attachment ids.
+    fn send(&self, cx: &mut TestAppContext) -> (String, Vec<String>) {
+        assert!(self.shows(cx, "chat-composer-send"), "Send is enabled");
+        cx.update_window(self.window, |_, window, cx| {
+            window.click("chat-composer-send", cx);
+        })
+        .expect("mounted window");
+        self.until(cx, "the message reaches the server", |draft, _| {
+            !draft.dispatches().is_empty()
+        });
+        // A second submit of the same draft has nothing left to send.
+        self.submit(cx);
+        let dispatches = self.dispatches();
+        assert_eq!(dispatches.len(), 1, "one message: {dispatches:?}");
+        let text = find_str(&dispatches[0], "text")
+            .expect("the text")
+            .to_owned();
+        let ids = find_value(&dispatches[0], "attachments")
+            .and_then(serde_json::Value::as_array)
+            .expect("the attachments")
+            .iter()
+            .map(|photo| photo["id"].as_str().expect("an id").to_owned())
+            .collect();
+        (text, ids)
+    }
+}
+
+#[gpui_kit::test]
+fn composer_sends_seven_photos_out_of_order_once(cx: &mut TestAppContext) {
+    let draft = PhotoDraft::attach(cx, 7);
+    draft.assert_send_blocked(cx, "before any photo is ready");
+
+    // Three upload at once, in no fixed order. Of those, the last in the draft finishes first,
+    // and photos 1 and 5 keep their slots until the other five are done.
+    for left in (3..=7).rev() {
+        draft.until(cx, "every slot is taken", |draft, _| {
+            draft.held().len() == left.min(3)
+        });
+        let photo = draft
+            .held()
+            .into_iter()
+            .filter(|photo| !["photo-1", "photo-5"].contains(&photo.as_str()))
+            .max()
+            .expect("a third photo uploads");
+        draft.finish(cx, &photo, "200 OK", "ready:");
+    }
+    for photo in ["photo-1", "photo-5"] {
+        assert_eq!(draft.state(cx, photo), "uploading");
+    }
+    draft.assert_send_blocked(cx, "while photos 1 and 5 upload");
+    draft.finish(cx, "photo-5", "200 OK", "ready:");
+    draft.assert_send_blocked(cx, "while photo 1 uploads");
+    draft.finish(cx, "photo-1", "200 OK", "ready:");
+
+    let ready: Vec<String> = (1..=7)
+        .map(|index| {
+            let state = draft.state(cx, &format!("photo-{index}"));
+            let id = state.strip_prefix("ready:").expect("no photo spins");
+            assert!(id.starts_with(&format!("pending-photo-{index}.")), "{id}");
+            id.to_owned()
+        })
+        .collect();
+    let (text, sent) = draft.send(cx);
+    assert_eq!(text, PHOTO_TEXT);
+    assert_eq!(sent, ready, "each photo once, in the draft's order");
+}
+
+#[gpui_kit::test]
+fn a_failed_photo_blocks_send_until_it_is_retried(cx: &mut TestAppContext) {
+    let draft = PhotoDraft::attach(cx, 2);
+    draft.finish(cx, "photo-2", "200 OK", "ready:");
+    draft.finish(cx, "photo-1", "503 Service Unavailable", "error:");
+    draft.assert_send_blocked(cx, "while photo 1 has failed");
+
+    // Only the photo whose chip says so uploads again.
+    click_row(
+        cx,
+        draft.window,
+        "Retry upload",
+        gpui_kit::MouseButton::Left,
+    );
+    assert_eq!(draft.state(cx, "photo-1"), "uploading");
+    draft.finish(cx, "photo-1", "200 OK", "ready:");
+    let uploads = draft.server.state.uploads.lock().expect("uploads").len();
+    assert_eq!(uploads, 3, "photo 2 uploads once, photo 1 twice");
+    let (text, sent) = draft.send(cx);
+    assert_eq!(text, PHOTO_TEXT);
+    assert_eq!(sent.len(), 2, "{sent:?}");
 }
 
 /// The server's id for the sent picture: a new one, as `AttachmentStore::claim` gives.

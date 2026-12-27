@@ -156,12 +156,18 @@ test(
         expect(reviewed).toMatchObject({ status: "waiting_for_review", instance_id: copy.id, interactive: { phase: "finishing", turns: 2, candidate_commit: candidate, ready_to_finish: false } });
         expect(reviewed.evidence.checks).toHaveLength(1);
         expect(reviewed.evidence.checks[0]).toMatchObject({ status: "passed", objective_results: [{ id: "tests", status: "passed" }] });
+        // One review of the exact candidate, with nothing left to resolve.
+        expect(reviewed.evidence.reviews).toMatchObject([{ verdict: "approved", commit: candidate, blocking_findings: [] }]);
+        expect(reviewed.evidence.findings).toEqual([]);
         expect(kinds("tasks.check").map((op) => op.id)).toEqual([check.id]);
         // Each prompt reached a model once: two edits and one review, whatever was asked again meanwhile.
         expect(model.hits()).toEqual({ review: 1, "edit-b": 1, "edit-a": 1 });
         expect(model.calls()).toEqual([["edit-a", "medium"], ["edit-b", "medium"], ["review", "high"]].map(([rule, effort]) => ({ rule, effort, model: claude.opus }) as any));
         const handoffs = records(w, `SELECT count(*) AS n, count(DISTINCT id) AS ids FROM task_handoffs WHERE task_id = ${web}`)[0];
         expect(handoffs.n).toBe(handoffs.ids);
+        // The one review says which objectives it assessed and against which base. Its approval was carried nowhere: no pull request exists.
+        expect(records(w, `SELECT length(objectives_sha256) AS assessed, length(assessed_base) AS base FROM task_handoffs WHERE task_id = ${web} AND kind = 'review'`)).toEqual([{ assessed: 64, base: 40 }]);
+        expect(records(w, `SELECT count(*) AS n FROM task_approval_carries WHERE task_id = ${web}`)).toEqual([{ n: 0 }]);
         facts.push({ handoffs, syncs: kinds("tasks.sync").length });
         expect(marks(copy.domain)).toBe("AB");
       });
@@ -227,6 +233,27 @@ test(
         expect(api(w, "/instances/" + own).status).toBe(404);
       });
 
+      await section(observations, "a failed turn keeps its typed reason", async () => {
+        // The provider refuses the request itself, so nothing passes by waiting and Orbit does not try again.
+        const refusing = scriptedModel(w, "refused", 8116);
+        ok("POST", "/ai-router", { cliproxy_url: refusing.url, ...routerKeys });
+        const failed = todo(shop.id, "Proof failed task", brief("The proof page lacks PROOF-EDIT-A."));
+        await until("the failed turn", 240, () => task(failed).attention?.reason === "turn_failed" && !!task(failed).attention.failure);
+        const { attention, interactive } = task(failed);
+        const thread = interactive.agent.thread_id;
+        expect(attention.failure).toMatchObject({ run_id: `run:${thread}:1`, reason: "fatal", error_class: "provider_error", error_code: "api_error_400", retries: 0 });
+        const insights = ok("GET", `/task-insights?period=1h&project_id=${shop.id}`).data;
+        const sum = (counts: Record<string, number>) => Object.values(counts).reduce((total, count) => total + count, 0);
+        for (const side of ["active", "cleared", "total"]) expect(sum(insights.turn_failures[side])).toBe(insights.attention_causes[side].turn_failed ?? 0);
+        const { run_id, reason, failed_at } = attention.failure;
+        const run = insights.turn_failures.runs.find((row: any) => row.run_id === run_id);
+        expect(run).toMatchObject({ task_id: failed, reason, outcome: "stopped", retries: 0, recovered_at: null });
+        expect(Date.parse(run.failed_at)).toBe(Math.floor(Date.parse(failed_at) / 1000) * 1000);
+        expect(records(w, `SELECT count(*) AS n FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${failed}`)[0].n).toBe(1);
+        facts.push({ failed_turn: { run_id, reason, hits: refusing.hits() } });
+        await cancel(failed);
+      });
+
       await section(observations, "a provider under its own name", async () => {
         // The Conn Server translates the effort for the driver behind the name, which is Codex.
         const codex = scriptedModel(w, "models", 8114);
@@ -239,6 +266,25 @@ test(
         const turns = records(w, `SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${last} ORDER BY t.id`);
         expect(turns[0]).toEqual({ provider: "codex-work", model: choice.model, effort: "high", state: "accepted" });
         await cancel(last);
+      });
+
+      await section(observations, "a node that cannot make the copy", async () => {
+        // The Node loses the seed's snapshot, so it proves itself unable. No other Node may take the task's one other copy.
+        const { container, seed } = show(copy.home.id);
+        const rename = (from: string, to: string) => exec(w, node, ["incus", "snapshot", "rename", "--project", "orbit-instances", container, from, to]);
+        rename(seed.snapshot, seed.snapshot + "-away");
+        const stuck = todo(shop.id, "Proof stuck task", brief("The proof page lacks PROOF-EDIT-A."));
+        await until("the failed start", 180, () => task(stuck).needs_attention);
+        expect(task(stuck)).toMatchObject({ status: "todo", instance_id: null, start_waiting: null, attention: { reason: "start_failed" } });
+        expect(task(stuck).attention.message).toMatch(/node dev \(instance\.default_seed_moved, .*No other healthy Linux task node/);
+        const copies = () => ok("GET", "/instances?project=" + slug).data.filter((row: any) => row.id !== copy.home.id);
+        const [failed, ...others] = copies();
+        expect([others, failed.status, failed.node]).toEqual([[], "failed", node]);
+        // Repaired, the Node makes the same copy for a new start.
+        rename(seed.snapshot + "-away", seed.snapshot);
+        expect((await start(stuck)).result.instance_id).toBe(failed.id);
+        expect(copies().map((row: any) => [row.id, row.status])).toEqual([[failed.id, "active"]]);
+        await cancel(stuck);
         expect(ok("GET", "/instances?project=" + slug).data.map((row: any) => row.id)).toEqual([copy.home.id]);
         outcomes.push({ id: "tasks", lane: "LIVE", status: "cancelled", code: "only the default is left" });
       });

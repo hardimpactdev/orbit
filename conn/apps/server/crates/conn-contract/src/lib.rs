@@ -28,7 +28,6 @@ mod generated;
 pub mod ids;
 pub mod outline;
 pub mod source;
-pub mod stored_names;
 pub mod support;
 pub mod tool_output;
 mod upstream;

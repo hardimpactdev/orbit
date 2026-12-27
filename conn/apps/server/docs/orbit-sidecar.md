@@ -13,7 +13,7 @@ Only the Agent prompt session with `orchestration:operate` can launch a task rev
 
 The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. An implementer keeps the ordinary writable task launch. A reviewer’s Conn credential exposes two tools for its running provider and checked HEAD.
 
-- `orbit_review_read` pages through changed paths (`files`), a binary-capable patch (`diff`), a committed blob or directory listing (`file`, omit `path` or pass `.` for the root tree), or a bounded committed-tree search (`search` with `pattern`, optional `fixed_strings: true` for `-F` instead of POSIX extended regex `-E`, and optional literal `path` filter; capped at 20 matches per file, 200 total, 400 chars per line, and 10 seconds, skipping lines with NUL bytes and ignoring uncommitted `.gitattributes`). The task, round and repair scopes compare the candidate with the task base, the previous approval or pre-fixup head, and the last rejected candidate or the approved head whose CI failed, respectively. Git reads symlinks as link text and never reads uncommitted working-tree files. Continue from each byte `next_offset` until null. Pages contain `text` or `base64` for non-UTF-8 data.
+- `orbit_review_read` pages through changed paths (`files`), a binary-capable patch (`diff`), a committed blob or directory listing (`file`, omit `path` or pass `.` for the root tree, optional `line` to start at a match), tracked paths by name (`paths`) or committed text (`search`). `paths` and `search` cover the whole tree. They take a `pattern`, an extended regex or literal text with `fixed_strings: true`, and an optional literal `path` filter. `search` shows 400 characters per line, skips lines with NUL bytes and ignores uncommitted `.gitattributes`. A page of either holds whole rows, up to 12,000 bytes. `truncated` is true and `next_offset` is set while more rows follow, so following it covers each match once. A search that passes 10 seconds returns `search_timeout`, never a partial or empty result, and a `path` filter that is not in the tree returns `path_unavailable`. `file`, `paths` and `search` read the candidate, or with `at` the bound `task`, `round` or `repair` base. They return the `commit` they read. An unbound base returns `base_unavailable`; a revision is never accepted. The task, round and repair scopes compare the candidate with the task base, the previous approval or pre-fixup head, and the last rejected candidate or the approved head whose CI failed, respectively. Git reads symlinks as link text and never reads uncommitted working-tree files. Continue from each byte `next_offset` until null. Pages contain `text` or `base64` for non-UTF-8 data.
 - `orbit_review_receipt` accepts a structured verdict for the active handoff and commit and runs the installed validator. The caller cannot select a path or command. The reviewer gets bounded field diagnostics for invalid verdicts. A stale handoff or HEAD receives a generic refusal.
 
 ## Read access
@@ -60,7 +60,7 @@ Fields on every thread event:
 
 | Field | Meaning |
 | --- | --- |
-| `version` | `1`. A change to an event's shape raises it. |
+| `version` | `1`. A change to an event's shape raises it. An optional field a reader may miss does not. |
 | `eventId` | Stable ID, as above. |
 | `type` | See below. |
 | `threadId`, `projectId` | The thread and its project. |
@@ -74,7 +74,7 @@ Fields on every thread event:
 | `waiting_for_input` | `kind` (`approval` or `input`), `requestId`, `runId` | The run waits on an approval, a question or a secret. `runId` is always set: a request that opens before its run is known is announced once the run is. |
 | `input_resolved` | `requestId` | That request was answered or dropped. |
 | `turn_finished` | `runId` | The run completed with nothing pending. A run whose completion a Monitor holds back is not finished yet. |
-| `turn_failed` | `runId`, `errorClass`, `errorCode` | The run failed. No error message is sent. |
+| `turn_failed` | `runId`, `errorClass`, `errorCode`, `errorReason` | The run failed. No error message is sent. `errorReason` is [why](#failure-reasons); a server from before it sends none. |
 | `turn_interrupted` | `runId` | A run that had started was interrupted or cancelled. |
 | `synchronized` | (only `version`, `eventId`, `type`, `occurredAt`) | The initial state is complete. |
 
@@ -82,6 +82,35 @@ Fields on every thread event:
 (`conn_engine::shell_need`), the same moments that raise an iOS push; snooze and "opened"
 do not apply. The stream reads the shell stream (`orchestration.subscribeShell`), so it adds
 no state to the engine. Each connection holds one small entry per followed thread.
+
+### Failure reasons
+
+`errorReason` is one word of the shared `TurnFailureReason` (`contracts/hub-shared-operations`).
+The provider's mapper decides it from the provider's structured error and leaves it in the stored
+failure's `reason` (`conn_provider_support::turn_failure`). The failure's message, and the class,
+code or reset time a mapper reads from text, never decide it.
+
+| `errorReason` | Evidence |
+| --- | --- |
+| `rate_limited` | A 429 or the provider's rate limit code, with no usage window reported as spent. |
+| `server_error` | A 5xx or overload code. |
+| `transport_lost` | A connection error without an HTTP answer. One with a status is named by it. |
+| `quota_exhausted` | A usage window or allowance the provider reported as spent. |
+| `process_exited`, `context_exhausted`, `auth_failed`, `fatal` | The provider's own code or status for that cause. |
+| `unknown` | Anything else, a passing cause the provider already retried until it gave up, and codes read from printed text. |
+
+A failure without `reason`, as from an ACP provider, can only name `quota_exhausted`, `auth_failed`
+or `fatal` by its class.
+
+## 2. One run: `GET /api/orbit/threads/{threadId}/runs/{runId}`
+
+```json
+{"threadId": "t1", "runId": "run:t1:4", "status": "failed", "completedAt": "…",
+ "errorClass": "provider_error", "errorCode": "api_error_529", "errorReason": "server_error"}
+```
+
+The stored state of exactly that run, also once later runs followed it. The error fields are there
+only when it failed. `404` with `"reason": "run_not_found"` for an unknown or deleted thread or run.
 
 ## 2a. Usage: `GET /api/orbit/threads/{threadId}/usage`
 

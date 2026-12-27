@@ -14,6 +14,7 @@ use crate::cdp::{CdpCore, CdpHandle, DialogChangeListener, FileChooserInfo, JsDi
 use crate::context_menu::{self, ContextCommand, Entry, LinkTarget, MenuParams};
 use crate::frame::FrameStore;
 use crate::load_error::{self, LoadError};
+use crate::load_trace;
 use crate::menu::{
     self, Answer, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, RawKind, RawMenuItem,
 };
@@ -750,7 +751,7 @@ impl MacBrowserView {
     }
 
     pub(crate) fn load_url(&self, url: &str) {
-        trace(&format!("load_url {url}"));
+        trace(&load_trace::load_url(url));
         if self.closed.get() {
             return;
         }
@@ -2799,7 +2800,7 @@ wrap_load_handler! {
                 return;
             };
             let url = CefString::from(&frame.url()).to_string();
-            trace(&format!("on_load_start {url} {}", self.shared.since_load()));
+            trace(&load_trace::load_start(&url, &self.shared.since_load()));
             // Called once per committed document (never for a same-document navigation): the
             // only place a new document generation begins.
             let committed = self.shared.address.commit(&url);
@@ -2859,12 +2860,12 @@ wrap_load_handler! {
             let code = error_code.get_raw();
             let text = error_text.map(ToString::to_string).unwrap_or_default();
             let url = failed_url.map(ToString::to_string).unwrap_or_default();
-            trace(&format!(
-                "on_load_error main={main} code={code} ({}) text={text:?} url={url} {}",
-                load_error::net_error_name(code),
-                self.shared.since_load()
-            ));
             let failure = LoadError { url, code, text };
+            trace(&load_trace::load_error(
+                &failure,
+                main,
+                &self.shared.since_load(),
+            ));
             let callback = self
                 .shared
                 .on_load_error

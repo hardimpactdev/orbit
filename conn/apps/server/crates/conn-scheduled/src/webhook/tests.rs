@@ -562,6 +562,7 @@ async fn keeps_credential_headers_and_query_values_out_of_the_delivery_log() {
         ("content-type".into(), "application/json".into()),
         ("authorization".into(), "Bearer sender-token".into()),
         ("x-webhook-key".into(), "k".into()),
+        ("x-acme-relay-delivery".into(), "relay-jwt".into()),
         ("x-github-event".into(), "push".into()),
     ];
     trigger(&service, delivery).await;
@@ -577,6 +578,7 @@ async fn keeps_credential_headers_and_query_values_out_of_the_delivery_log() {
     assert_eq!(logged.query, "page=2&api_key=[redacted]");
     assert_eq!(logged.headers["authorization"], "[redacted]");
     assert_eq!(logged.headers["x-webhook-key"], "[redacted]");
+    assert_eq!(logged.headers["x-acme-relay-delivery"], "[redacted]");
     assert_eq!(logged.headers["x-github-event"], "push");
 }
 

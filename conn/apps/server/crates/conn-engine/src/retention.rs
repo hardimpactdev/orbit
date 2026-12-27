@@ -630,7 +630,6 @@ pub fn compact_v2_storage(
         "shell_changes",
         "turn_item_positions",
         "legacy_cleanup",
-        "former_repositories",
     ] {
         copy_table(&src, &mut dst, table, None)?;
     }

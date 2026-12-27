@@ -48,6 +48,13 @@
       "run": "set -eu\ncd /srv/workspace\nmkdir -p public\necho '<p>orbit-proof-marker-{{mark}}</p>' >> public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker {{mark}}'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker {{mark}}\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker {{mark}} is on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
     }
   ],
+  "refused": [
+    {
+      "id": "refused",
+      "when": "PROOF-EDIT-A",
+      "fail": 400
+    }
+  ],
   "forward": [
     {
       "id": "forward",

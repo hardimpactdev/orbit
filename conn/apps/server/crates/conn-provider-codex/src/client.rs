@@ -576,17 +576,9 @@ impl AppServer {
         }
     }
 
-    pub fn limit_reset(&self) -> Option<String> {
-        let windows = crate::status::rate_limit_windows(&self.lock().limits);
-        let exhausted = windows
-            .iter()
-            .filter(|w| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0));
-        exhausted
-            .map(|w| w["resetsAt"].as_str())
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .max()
-            .map(str::to_owned)
+    /// What the account's last report says about its usage windows.
+    pub fn account_limit(&self) -> crate::status::AccountLimit {
+        crate::status::account_limit(&self.lock().limits)
     }
 
     pub fn version(&self) -> Option<String> {
@@ -1204,7 +1196,7 @@ mod tests {
 
     const FAKE: &str = r#"
 read init
-echo '{"id":1,"result":{"userAgent":"t3code_desktop/0.167.0 (x)"}}'
+echo '{"id":1,"result":{"userAgent":"Conn/0.167.0 (x)"}}'
 read initialized
 read start
 echo '{"method":"thread/started","params":{"threadId":"t1"}}'
@@ -1304,10 +1296,10 @@ read never
             .await;
         server.retire(generation);
         pending.await.unwrap();
-        assert!(server.limit_reset().is_none());
+        assert_eq!(server.account_limit(), Default::default());
         assert!(matches!(rx.recv().await, Some(SessionMsg::Exited(_))));
         assert!(server.ensure_started().await.unwrap() > generation);
-        assert!(server.limit_reset().is_none());
+        assert_eq!(server.account_limit(), Default::default());
         server.remove_session("live", &[]).await;
     }
 
@@ -1329,13 +1321,13 @@ read never
             match change {
                 "account/updated" => {
                     assert!(matches!(rx.recv().await, Some(SessionMsg::AccountChanged)));
-                    assert!(server.limit_reset().is_none());
+                    assert_eq!(server.account_limit(), Default::default());
                 }
                 _ => {
                     assert!(matches!(rx.recv().await, Some(SessionMsg::AccountLimits)));
                     let latest = crate::status::rate_limit_windows(&pushed);
                     assert_eq!(
-                        server.limit_reset().as_deref(),
+                        server.account_limit().reset.as_deref(),
                         latest[0]["resetsAt"].as_str()
                     );
                     assert_eq!(server.lock().limits, pushed);

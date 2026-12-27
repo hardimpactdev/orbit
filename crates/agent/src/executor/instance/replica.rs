@@ -14,7 +14,9 @@ use crate::executor::instance_lock::{self, Guard};
 use inner::{Side, Stage};
 use orbit_incus::{Local, State, VolumeRequest};
 use orbit_proto::{
-    ActionError, nested_fleet,
+    ActionError,
+    create_failure::{MEMORY_INSUFFICIENT, SNAPSHOT_MISSING},
+    nested_fleet,
     replica::{
         self, Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, StagedInner, Step, Verified,
     },
@@ -31,7 +33,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MARK: &str = "user.orbit.replica";
+pub(super) const MARK: &str = "user.orbit.replica";
 const BRIDGE: &str = "user.orbit.replica_bridge";
 const INVALID: &str = "instance.replica_invalid";
 fn invalid() -> ActionError {
@@ -154,6 +156,7 @@ impl Store {
                     "instance.default_seed_unpaired",
                     "The selected seed snapshot is missing.",
                 )
+                .with_step(SNAPSHOT_MISSING)
             })
     }
 
@@ -700,10 +703,12 @@ pub(super) fn check_memory(
     memory: &FeatureMemory,
     host_ram: Option<u64>,
 ) -> Result<(), ActionError> {
-    if host_ram.is_none_or(|ram| memory.bytes >= ram) {
-        return Err(capacity_error());
+    match host_ram {
+        Some(ram) if memory.bytes < ram => Ok(()),
+        Some(_) => Err(capacity_error().with_step(MEMORY_INSUFFICIENT)),
+        // Unknown memory proves nothing about the node.
+        None => Err(capacity_error()),
     }
-    Ok(())
 }
 
 fn capacity_error() -> ActionError {
@@ -882,10 +887,8 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
         super::conn::STATE_PARENT,
         super::conn::UNIT_PATH,
         super::conn::SOCKET_UNIT_PATH,
-        super::conn::UPSTREAM_STATE,
         "/home/agent/.config/conn",
         "/home/agent/.local/share/conn",
-        super::conn::UPSTREAM_CONFIG,
         "/var/lib/systemd/credential.secret",
         "/var/log/journal",
         "/etc/credstore",
@@ -896,9 +899,7 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
         "/etc/hostname",
         "/etc/systemd/system/multi-user.target.wants/conn-server.service",
         super::conn::SOCKET_WANTS_PATH,
-        super::conn::UPSTREAM_WANTS_PATH,
         "/etc/systemd/system/timers.target.wants/orbit-github-token.timer",
-        super::conn::UPSTREAM_UNIT_PATH,
         "/etc/systemd/system/orbit-github-token.timer",
         "/etc/systemd/system/orbit-github-token.service",
         orbit_ai_forwarder::MODEL_ENV,

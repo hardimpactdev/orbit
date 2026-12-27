@@ -295,7 +295,7 @@ pub async fn create_worktree_claiming(
     })
 }
 
-/// `t3.json` at `rev` as `parseT3ProjectFile` reads it: lenient JSON that decodes as a whole,
+/// `t3.json` at `rev` as upstream's project file parser reads it: lenient JSON that decodes as a whole,
 /// else `None` (upstream then checks out every file and initializes submodules recursively).
 async fn project_file(cwd: &Path, rev: &str) -> Option<ProjectFile> {
     let spec = format!("{rev}:t3.json");
@@ -307,7 +307,7 @@ async fn project_file(cwd: &Path, rev: &str) -> Option<ProjectFile> {
     ProjectFile::deserialize(value).ok()
 }
 
-/// `T3ProjectFile`. Fields Conn does not use are decoded only so an invalid one rejects the
+/// The project file. Fields Conn does not use are decoded only so an invalid one rejects the
 /// file, as in upstream; unknown keys are ignored.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -327,7 +327,7 @@ struct ProjectFile {
     scripts: Option<Vec<ProjectFileScript>>,
 }
 
-/// `T3ProjectFileScript`.
+/// One script of the project file.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[expect(dead_code, reason = "decoded only to validate the file")]
@@ -1313,10 +1313,10 @@ mod tests {
         let (prefix, hash) = name.rsplit_once('-').unwrap();
         assert_eq!(prefix, "feature-a-very-long-bra");
         assert_eq!(hash.len(), 16);
-        // node -e 'console.log(require("crypto").createHash("sha256").update("/repo/.git\0t3/abc").digest("hex").slice(0,16))'
+        // node -e 'console.log(require("crypto").createHash("sha256").update("/repo/.git\0conn/abc").digest("hex").slice(0,16))'
         assert_eq!(
-            worktree_folder_name("/repo/.git", "t3/abc"),
-            "t3-abc-23ec9f9fd335214f"
+            worktree_folder_name("/repo/.git", "conn/abc"),
+            "conn-abc-daff69eb5b87564b"
         );
         let multi = worktree_folder_name("/r", "ééééééééééééé");
         assert!(multi.split('-').next().unwrap().len() <= PREFIX_MAX_BYTES);

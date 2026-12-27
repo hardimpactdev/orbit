@@ -260,70 +260,55 @@ pub(crate) fn is_eligible_linux_task_node(nodes: &[LinuxTaskNode], node: &str) -
     })
 }
 
-/// Whether any eligible online Linux `app-dev` node currently has a free task slot, accounting for
-/// both SQLite-counted awake/waking task Instances (`occupied_slots`) and in-flight wake
-/// reservations not yet recorded in SQLite `operations`.
-pub(crate) async fn has_free_linux_task_slot(host: &dyn Host) -> HostResult<bool> {
-    let nodes = host.linux_task_nodes().await?;
-    let any_opted_in = nodes.iter().any(|n| n.task_instances == Some(true));
-    for node in nodes {
-        if !node.online {
-            continue;
-        }
-        let cap = if any_opted_in {
-            if node.task_instances != Some(true) {
-                continue;
-            }
-            let Some(cap) = node.task_slots.filter(|&slots| slots >= 1) else {
-                continue;
-            };
-            cap
-        } else {
-            if node.task_instances == Some(false) {
-                continue;
-            }
-            match node.task_slots {
-                None => return Ok(true),
-                Some(0) => continue,
-                Some(cap) => cap,
-            }
-        };
-        let unrecorded = crate::wake::unrecorded_in_flight_on(host, &node.name).await?;
-        if node.occupied_slots.saturating_add(unrecorded) < usize::from(cap) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Drains waiting Linux task starts in strict `(queued_at ASC, task_id ASC)` FIFO order without
 /// head-of-line blocking: each task's core admission completes before the next task is checked,
 /// while a task that still waits keeps its original `queued_at` and lets later tasks for other
 /// Projects or eligible nodes proceed in the same pass.
-async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
+///
+/// Core decides for each start in turn, with a read-only check that starts no Operation while the start must wait. No
+/// fleet-wide shortcut comes first: which nodes take a copy depends on the Project, so it could pass over an older start
+/// and let a younger one take its slot. A slot can also get free after an older start was passed over in this pass. So
+/// before a start goes, the older ones that waited are asked again, and one that need not wait any more goes first.
+pub(crate) async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
-    let queued = store::linux_queued_starts().await?;
-    if queued.is_empty() {
-        return Ok(());
-    }
-    // Avoid creating doomed `tasks.provision` Operations when every eligible Linux task node is
-    // already at or above `task_slots` (including in-flight wakes).
-    if !has_free_linux_task_slot(&**host).await? {
-        return Ok(());
-    }
-    for task in queued {
-        if !has_free_linux_task_slot(&**host).await? {
-            break;
+    let mut waited = Vec::new();
+    for task in store::linux_queued_starts().await? {
+        if waits(host, task).await {
+            waited.push(task);
+            continue;
         }
-        if let Err(error) = lifecycle::start_linux_queued(host, task).await {
+        for older in std::mem::take(&mut waited) {
+            if waits(host, older).await || start_linux(host, older).await {
+                waited.push(older);
+            }
+        }
+        // It checks again under its lock: an older start may have taken the slot.
+        if start_linux(host, task).await {
+            waited.push(task);
+        }
+    }
+    Ok(())
+}
+
+/// [`lifecycle::linux_start_waits`]; a check that fails leaves the decision to the start's own attempt.
+async fn waits(host: &Arc<dyn Host>, task: i64) -> bool {
+    lifecycle::linux_start_waits(host, task)
+        .await
+        .unwrap_or(false)
+}
+
+/// Starts queued `task`. Answers whether it still waits.
+async fn start_linux(host: &Arc<dyn Host>, task: i64) -> bool {
+    lifecycle::start_linux_queued(host, task)
+        .await
+        .unwrap_or_else(|error| {
             tracing::warn!(
                 task,
                 code = error.code,
                 "a queued Linux task start did not resume"
             );
-        }
-    }
-    Ok(())
+            false
+        })
 }

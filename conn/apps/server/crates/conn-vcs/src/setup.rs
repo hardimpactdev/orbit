@@ -393,7 +393,7 @@ pub struct ProvisionRequest {
     /// Runs the setup script; `None` skips the stage.
     pub setup: Option<Arc<dyn SetupRunner>>,
     pub worktrees_dir: PathBuf,
-    /// `worktreeSubmodules` for the project; `None` follows `t3.json`.
+    /// `worktreeSubmodules` for the project; `None` follows the project file.
     pub submodules: Option<String>,
     pub missing_base: MissingBase,
 }

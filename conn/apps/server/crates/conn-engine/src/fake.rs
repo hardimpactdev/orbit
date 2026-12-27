@@ -1438,6 +1438,12 @@ impl Session for FakeSession {
                         Some(json!({"class": "provider_error", "message": "Claude Code exited before it started.", "code": null, "retryable": false})),
                     ));
                 }
+                // An overloaded provider API, with a synthetic secret where a provider may echo one.
+                "fail-overloaded" => started.push(terminal(
+                    &turn,
+                    TurnStatus::Failed,
+                    Some(json!({"class": "provider_error", "message": "529 for token synthetic-secret-value", "code": "api_error_529", "retryable": true, "reason": "server_error"})),
+                )),
                 "fail" => started.push(terminal(
                     &turn,
                     TurnStatus::Failed,

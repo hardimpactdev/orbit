@@ -37,6 +37,8 @@ pub mod host_staging;
 #[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
+mod load_trace;
 #[cfg(all(target_os = "macos", feature = "cef"))]
 mod mac;
 mod menu;
