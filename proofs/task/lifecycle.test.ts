@@ -156,6 +156,9 @@ test(
         expect(reviewed).toMatchObject({ status: "waiting_for_review", instance_id: copy.id, interactive: { phase: "finishing", turns: 2, candidate_commit: candidate, ready_to_finish: false } });
         expect(reviewed.evidence.checks).toHaveLength(1);
         expect(reviewed.evidence.checks[0]).toMatchObject({ status: "passed", objective_results: [{ id: "tests", status: "passed" }] });
+        // One review of the exact candidate, with nothing left to resolve.
+        expect(reviewed.evidence.reviews).toMatchObject([{ verdict: "approved", commit: candidate, blocking_findings: [] }]);
+        expect(reviewed.evidence.findings).toEqual([]);
         expect(kinds("tasks.check").map((op) => op.id)).toEqual([check.id]);
         // Each prompt reached a model once: two edits and one review, whatever was asked again meanwhile.
         expect(model.hits()).toEqual({ review: 1, "edit-b": 1, "edit-a": 1 });

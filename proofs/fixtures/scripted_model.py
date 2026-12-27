@@ -15,6 +15,9 @@ short text and `end_turn`, so a turn without a matching rule ends without a rece
 
 A review rule names the required markers in `review`. Read the committed proof page with the reviewer tool,
 then approve through the receipt tool only if that read returned every marker. Count one hit per review prompt.
+An optional `finding` text turns missing markers into a change request instead: one numbered finding whose resolution
+condition is the markers on that page. A repair review gives each finding its prompt lists an outcome from the same
+read: `resolved` with an approval, else `still_blocking`. So a proof can drive a loop that converges or stops.
 
 A rule may instead be `{"id", "when", "ask"}`, `ask` being `{"question", "options", "approve"}`: the answer is one
 assistant message with two calls the agent runs side by side, the `AskUserQuestion` tool asking `question` with the
@@ -57,6 +60,9 @@ import uuid
 HANDOFF_LINE = re.compile(r'^Receipt handoff ID: (\S+)$', re.MULTILINE)
 TOOL_PREFIX = 'toolu_proof_'
 SHELL_TOOLS = ('Bash', 'bash', 'shell', 'shell_command')
+# The unresolved findings of a repair review, as Orbit lists them.
+UNRESOLVED = re.compile(r'^- Unresolved findings \((\d+)\)\. New ones start at F\d+:\n((?:  .*\n?)*)', re.MULTILINE)
+FINDING_LINE = re.compile(r'^  - (F[1-9][0-9]*) \[', re.MULTILINE)
 REVIEW_READ = 'mcp__conn__orbit_review_read'
 REVIEW_RECEIPT = 'mcp__conn__orbit_review_receipt'
 PAGE = {'view': 'file', 'path': 'public/orbit-proof.html'}
@@ -220,12 +226,28 @@ def decide(body, rules):
                 page = json.loads(''.join(_texts(results[0])))['text']
             except (ValueError, KeyError, TypeError):
                 return 'text', 'No proof page.', None
-            if not isinstance(page, str) or not all(marker in page for marker in rule['review']):
+            earlier = unresolved(prompt)
+            if not isinstance(page, str) or earlier is None:
+                return 'text', 'Unreadable page or finding list.', None
+            complete = all(marker in page for marker in rule['review'])
+            if not complete and 'finding' not in rule:
                 return 'text', 'Missing proof markers.', None
-            approval = {'handoff_id': ids[0], 'commit': commit, 'verdict': 'approved', 'blocking_findings': [],
-                        'objective_evidence': [{'id': 'tests', 'evidence': 'Verified both markers on the checked page.'}],
-                        'title': 'Add the proof markers', 'body': 'Synthetic proof edit.'}
-            return 'tool', REVIEW_RECEIPT, {'input': approval, 'rule': rule['id']}
+            receipt = {'handoff_id': ids[0], 'commit': commit, 'blocking_findings': []}
+            if earlier:
+                outcome = 'resolved' if complete else 'still_blocking'
+                receipt['finding_outcomes'] = [{'id': finding, 'outcome': outcome,
+                                                'evidence': 'Read the markers on the checked page.'} for finding in earlier]
+            if complete:
+                receipt.update(verdict='approved', title='Add the proof markers', body='Synthetic proof edit.',
+                               objective_evidence=[{'id': 'tests',
+                                                    'evidence': 'Verified both markers on the checked page.'}])
+            else:
+                receipt['verdict'] = 'changes_requested'
+                if not earlier:
+                    receipt['blocking_findings'] = [{
+                        'id': 'F1', 'category': 'outcome_missing', 'description': rule['finding'],
+                        'resolution_condition': f"{PAGE['path']} contains {', '.join(rule['review'])}."}]
+            return 'tool', REVIEW_RECEIPT, {'input': receipt, 'rule': rule['id']}
         tool = shell_tool(body)
         if results or tool is None:
             return 'text', 'OK.', None
@@ -239,6 +261,16 @@ def decide(body, rules):
             script = script.replace('{{' + name + '}}', value or '')
         return 'tool', tool, {'command': strict(script), 'rule': rule['id']}
     return 'text', 'OK.', None
+
+
+def unresolved(prompt):
+    """The finding IDs the prompt asks to decide, or None when the list does not hold as many as it says."""
+    lists = UNRESOLVED.findall(prompt)
+    if not lists:
+        return []
+    count, lines = lists[0]
+    ids = FINDING_LINE.findall(lines)
+    return ids if len(lists) == 1 and len(ids) == int(count) == len(set(ids)) else None
 
 
 def strict(script):
@@ -327,6 +359,7 @@ def rule_problems(rules):
     seen = set()
     for index, rule in enumerate(rules):
         if not isinstance(rule, dict) or set(rule) not in ({'id', 'when', 'run'}, {'id', 'when', 'ask'}, {'id', 'when', 'review'},
+                                                              {'id', 'when', 'review', 'finding'},
                                                               {'id', 'when', 'fail'}):
             problems.append(f'rule {index} must have id, when and exactly one of run, ask, review or fail')
             continue
@@ -343,6 +376,8 @@ def rule_problems(rules):
             markers = rule['review']
             if not isinstance(markers, list) or not markers or not all(isinstance(m, str) and m.strip() for m in markers):
                 problems.append(f"rule {rule['id']}: review must list nonblank markers")
+            if 'finding' in rule and (not isinstance(rule['finding'], str) or not rule['finding'].strip()):
+                problems.append(f"rule {rule['id']}: finding must be nonblank text")
         elif 'fail' in rule:
             if type(rule['fail']) is not int or not 400 <= rule['fail'] <= 599:
                 problems.append(f"rule {rule['id']}: fail must be an HTTP status from 400 to 599")

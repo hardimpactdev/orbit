@@ -1,5 +1,7 @@
 //! Typed receipts the agent writes under a handoff ID, as the node reads them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::conn::{MAX_RECEIPT_BYTES, ReceiptFile};
 use orbit_proto::instance_check::Commit;
@@ -107,6 +109,8 @@ pub(crate) enum Review {
             skip_serializing_if = "Vec::is_empty"
         )]
         objective_evidence: Vec<ObjectiveEvidence>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        finding_outcomes: Vec<FindingOutcome>,
         blocking_findings: [Finding; 0],
         #[serde(deserialize_with = "nonblank")]
         title: String,
@@ -121,7 +125,8 @@ pub(crate) enum Review {
             skip_serializing_if = "Vec::is_empty"
         )]
         objective_evidence: Vec<ObjectiveEvidence>,
-        #[serde(deserialize_with = "findings")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        finding_outcomes: Vec<FindingOutcome>,
         blocking_findings: Vec<Finding>,
     },
 }
@@ -155,16 +160,313 @@ impl Review {
             Self::Approved { .. } => &[],
         }
     }
+
+    fn outcomes(&self) -> &[FindingOutcome] {
+        match self {
+            Self::Approved {
+                finding_outcomes, ..
+            }
+            | Self::ChangesRequested {
+                finding_outcomes, ..
+            } => finding_outcomes,
+        }
+    }
+
+    /// Whether the reviewer used numbered findings or outcomes. A task Instance keeps the `orbit-receipt` it was
+    /// provisioned with, so an older one can only hand in findings without IDs.
+    fn numbered(&self) -> bool {
+        !self.outcomes().is_empty()
+            || self
+                .findings()
+                .iter()
+                .any(|finding| finding.id.is_some() || finding.resolution_condition.is_some())
+    }
+
+    /// The rules a receipt obeys on its own, whatever came before it. `orbit-receipt` applies the same ones.
+    fn check_shape(&self) -> Result<(), String> {
+        let mut resolved = BTreeSet::new();
+        let mut blocking = BTreeSet::new();
+        for outcome in self.outcomes() {
+            let set = match outcome.outcome {
+                Resolution::Resolved => &mut resolved,
+                Resolution::StillBlocking => &mut blocking,
+            };
+            if !set.insert(outcome.id)
+                || (resolved.contains(&outcome.id) && blocking.contains(&outcome.id))
+            {
+                return Err(format!("finding_outcomes repeats {}", outcome.id));
+            }
+        }
+        match self {
+            Self::Approved { .. } if !blocking.is_empty() => {
+                return Err("an approved receipt has no still_blocking finding".into());
+            }
+            Self::ChangesRequested {
+                blocking_findings, ..
+            } if blocking_findings.is_empty() && blocking.is_empty() => {
+                return Err("changes_requested requires a blocking finding".into());
+            }
+            _ => {}
+        }
+        if !self.numbered() {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        let mut new = BTreeSet::new();
+        for finding in self.findings() {
+            let Some(id) = finding.id else {
+                return Err("every blocking finding needs an id".into());
+            };
+            if !seen.insert(id) {
+                return Err(format!("blocking_findings repeats {id}"));
+            }
+            if resolved.contains(&id) {
+                return Err(format!("{id} is both resolved and blocking"));
+            }
+            if blocking.contains(&id) {
+                continue;
+            }
+            if finding.resolution_condition.is_none() {
+                return Err(format!("{id} needs a resolution_condition"));
+            }
+            new.insert(id);
+        }
+        if self.outcomes().is_empty() && new.first().is_some_and(|id| id.0 != 1) {
+            return Err("the first findings are numbered from F1".into());
+        }
+        if new
+            .iter()
+            .zip(new.iter().skip(1))
+            .any(|(id, next)| next.0 != id.0 + 1)
+        {
+            return Err("new findings need consecutive ids".into());
+        }
+        Ok(())
+    }
+
+    /// Checks the verdict against what this review had to decide and completes it: a finding that still blocks is kept
+    /// with the ID and criteria it was raised with, so `blocking_findings` names every unresolved blocker once.
+    pub(crate) fn settle(mut self, inventory: &Inventory<'_>) -> Result<Self, String> {
+        self.check_shape()?;
+        let Some(unresolved) = inventory.unresolved else {
+            return Err("the unresolved findings of the previous review are missing".into());
+        };
+        let next = inventory.used + 1;
+        if !self.numbered() {
+            // Findings without a condition came from a receipt without IDs. Its reviewer cannot report outcomes, so
+            // nothing counts as resolved. Everywhere else a missing outcome is a missing decision.
+            let legacy = unresolved
+                .iter()
+                .all(|finding| finding.resolution_condition.is_none());
+            if !legacy {
+                return Err(missing(unresolved.iter()));
+            }
+            if let Self::ChangesRequested {
+                blocking_findings, ..
+            } = &mut self
+            {
+                for (id, finding) in (next..).zip(blocking_findings.iter_mut()) {
+                    finding.id = Some(FindingId(id));
+                }
+                blocking_findings.splice(0..0, unresolved.iter().cloned());
+            }
+            return Ok(self);
+        }
+        let outcomes: BTreeMap<_, _> = self
+            .outcomes()
+            .iter()
+            .map(|outcome| (outcome.id, outcome.outcome))
+            .collect();
+        let mut known = BTreeMap::new();
+        for finding in unresolved {
+            if let Some(id) = finding.id {
+                known.insert(id, finding);
+            }
+        }
+        if let Some(id) = outcomes.keys().find(|id| !known.contains_key(id)) {
+            return Err(format!("{id} is not an unresolved finding of this review"));
+        }
+        if outcomes.len() < known.len() {
+            return Err(missing(known.values().copied().filter(|finding| {
+                finding.id.is_some_and(|id| !outcomes.contains_key(&id))
+            })));
+        }
+        let Self::ChangesRequested {
+            blocking_findings, ..
+        } = &mut self
+        else {
+            return Ok(self);
+        };
+        let mut raised = BTreeMap::new();
+        for finding in std::mem::take(blocking_findings) {
+            if let Some(id) = finding.id {
+                raised.insert(id, finding);
+            }
+        }
+        for (id, original) in known {
+            let repeated = raised.remove(&id);
+            if outcomes.get(&id) != Some(&Resolution::StillBlocking) {
+                continue;
+            }
+            let mut kept = original.clone();
+            if let Some(repeated) = repeated {
+                if !repeated.repeats(original) {
+                    return Err(format!(
+                        "{id} changed its category, description or resolution_condition: leave it out of blocking_findings or repeat it exactly"
+                    ));
+                }
+                kept.resolution_condition =
+                    kept.resolution_condition.or(repeated.resolution_condition);
+            }
+            blocking_findings.push(kept);
+        }
+        for (expected, (id, finding)) in (next..).zip(raised) {
+            if id.0 < next {
+                return Err(format!(
+                    "{id} was already used: number new findings from F{next}"
+                ));
+            }
+            if id.0 != expected {
+                return Err(format!("number new findings from F{next}"));
+            }
+            if inventory.repair && finding.repair_regression.is_none() {
+                return Err(format!(
+                    "{id} is new in a repair review: declare repair_regression as introduced or exposed"
+                ));
+            }
+            blocking_findings.push(finding);
+        }
+        Ok(self)
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn missing<'a>(findings: impl Iterator<Item = &'a Finding>) -> String {
+    let ids: Vec<_> = findings
+        .filter_map(|finding| finding.id)
+        .map(|id| id.to_string())
+        .collect();
+    format!(
+        "finding_outcomes needs one entry for each of {}",
+        ids.join(", ")
+    )
+}
+
+/// What a review must decide: the findings no review resolved yet, and how new ones are numbered.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Inventory<'a> {
+    /// `None` when the last review's findings are not known.
+    pub unresolved: Option<&'a [Finding]>,
+    /// The highest finding number ever used in this work.
+    pub used: u16,
+    /// A repair review: a new finding must be a regression the repair introduced or exposed.
+    pub repair: bool,
+}
+
+impl Default for Inventory<'_> {
+    fn default() -> Self {
+        Self {
+            unresolved: Some(&[]),
+            used: 0,
+            repair: false,
+        }
+    }
+}
+
+/// `F1`, `F2` and so on. An ID never names another finding later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct FindingId(pub u16);
+
+impl std::fmt::Display for FindingId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "F{}", self.0)
+    }
+}
+
+impl From<FindingId> for String {
+    fn from(id: FindingId) -> Self {
+        id.to_string()
+    }
+}
+
+impl TryFrom<String> for FindingId {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.strip_prefix('F')
+            .filter(|n| (1..=4).contains(&n.len()) && !n.starts_with('0'))
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok())
+            .map(Self)
+            .ok_or("expected a finding id such as F1")
+    }
+}
+
+/// A blocking finding. Records from before findings were numbered have no `id` and no `resolution_condition`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Finding {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub id: Option<FindingId>,
     pub category: Category,
     #[serde(deserialize_with = "nonblank")]
     pub description: String,
+    /// What a reviewer can observe once the finding is resolved.
+    #[serde(
+        default,
+        deserialize_with = "present_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolution_condition: Option<String>,
+    /// How a finding first raised in a repair review relates to that repair.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repair_regression: Option<RepairRegression>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+impl Finding {
+    /// Whether this names `original` with the same criteria. A condition may be added to a finding that had none.
+    fn repeats(&self, original: &Self) -> bool {
+        self.category == original.category
+            && self.description == original.description
+            && (original.resolution_condition.is_none()
+                || self.resolution_condition == original.resolution_condition)
+            && (self.repair_regression.is_none()
+                || self.repair_regression == original.repair_regression)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RepairRegression {
+    Introduced,
+    Exposed,
+}
+
+/// The reviewer's decision on one finding of an earlier review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FindingOutcome {
+    id: FindingId,
+    outcome: Resolution,
+    #[serde(deserialize_with = "nonblank")]
+    evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Resolution {
+    Resolved,
+    StillBlocking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Category {
     Regression,
@@ -202,14 +504,15 @@ fn nonblank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Err
     Ok(value)
 }
 
-fn findings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Finding>, D::Error> {
-    let findings = Vec::deserialize(deserializer)?;
-    if findings.is_empty() {
-        return Err(de::Error::custom(
-            "changes_requested requires a blocking finding",
-        ));
-    }
-    Ok(findings)
+/// An optional field that is given: `null` is not a value.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn present_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    nonblank(deserializer).map(Some)
 }
 
 /// The longest diagnosis of one receipt shown to an agent or on a task, in UTF-8 bytes.
@@ -305,8 +608,26 @@ mod tests {
         json!({
             "verdict": "changes_requested",
             "commit": SHA,
-            "blocking_findings": [{"category": "race", "description": "Racy."}],
+            "blocking_findings": [numbered("F1")],
         })
+    }
+
+    fn numbered(id: &str) -> Value {
+        json!({"id": id, "category": "race", "description": "Racy.", "resolution_condition": "One writer."})
+    }
+
+    fn outcome(id: &str, outcome: &str) -> Value {
+        json!({"id": id, "outcome": outcome, "evidence": "Read the lock."})
+    }
+
+    /// A repair review with `outcomes` for earlier findings and the `new` blockers.
+    fn repair(verdict: Value, outcomes: &[(&str, &str)], new: Value) -> Value {
+        let outcomes: Vec<_> = outcomes.iter().map(|(id, o)| outcome(id, o)).collect();
+        with(
+            with(verdict, "finding_outcomes", json!(outcomes)),
+            "blocking_findings",
+            new,
+        )
     }
 
     fn with(mut receipt: Value, field: &str, value: Value) -> Value {
@@ -320,7 +641,11 @@ mod tests {
     }
 
     fn read_text(receipt: &Value) -> Result<Review, String> {
-        read(&ReceiptFile::Present(receipt.to_string()))
+        let review: Review = read(&ReceiptFile::Present(receipt.to_string()))?;
+        review
+            .check_shape()
+            .map_err(|error| format!("invalid receipt: {error}"))?;
+        Ok(review)
     }
 
     /// Every review receipt case, and whether Orbit accepts it. `orbit-receipt` must agree on each.
@@ -400,6 +725,145 @@ mod tests {
                 false,
             ),
             (
+                "two findings",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([numbered("F2"), numbered("F1")]),
+                ),
+                true,
+            ),
+            (
+                "a repeated id",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([numbered("F1"), numbered("F1")]),
+                ),
+                false,
+            ),
+            (
+                "a gap",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([numbered("F1"), numbered("F3")]),
+                ),
+                false,
+            ),
+            (
+                "not from F1",
+                with(changes(), "blocking_findings", json!([numbered("F2")])),
+                false,
+            ),
+            (
+                "a malformed id",
+                with(changes(), "blocking_findings", json!([numbered("F01")])),
+                false,
+            ),
+            (
+                "a null id",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([with(numbered("F1"), "id", Value::Null)]),
+                ),
+                false,
+            ),
+            (
+                "one id missing",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([numbered("F1"), without(numbered("F2"), "id")]),
+                ),
+                false,
+            ),
+            (
+                "no condition",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([without(numbered("F1"), "resolution_condition")]),
+                ),
+                false,
+            ),
+            (
+                "a blank condition",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([with(numbered("F1"), "resolution_condition", json!(" "))]),
+                ),
+                false,
+            ),
+            (
+                "an unknown origin",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([with(numbered("F1"), "repair_regression", json!("old"))]),
+                ),
+                false,
+            ),
+            (
+                "resolved and approved",
+                repair(approved(), &[("F1", "resolved")], json!([])),
+                true,
+            ),
+            (
+                "approved, still blocking",
+                repair(approved(), &[("F1", "still_blocking")], json!([])),
+                false,
+            ),
+            (
+                "only still blocking",
+                repair(changes(), &[("F1", "still_blocking")], json!([])),
+                true,
+            ),
+            (
+                "still blocking, repeated",
+                repair(
+                    changes(),
+                    &[("F1", "still_blocking")],
+                    json!([numbered("F1")]),
+                ),
+                true,
+            ),
+            (
+                "all resolved, no blocker",
+                repair(changes(), &[("F1", "resolved")], json!([])),
+                false,
+            ),
+            (
+                "resolved and blocking",
+                repair(changes(), &[("F1", "resolved")], json!([numbered("F1")])),
+                false,
+            ),
+            (
+                "two outcomes",
+                repair(
+                    changes(),
+                    &[("F1", "resolved"), ("F1", "still_blocking")],
+                    json!([]),
+                ),
+                false,
+            ),
+            (
+                "an unknown outcome",
+                repair(changes(), &[("F1", "wontfix")], json!([numbered("F2")])),
+                false,
+            ),
+            (
+                "a blank outcome",
+                with(
+                    repair(changes(), &[], json!([numbered("F2")])),
+                    "finding_outcomes",
+                    json!([with(outcome("F1", "resolved"), "evidence", json!(" "))]),
+                ),
+                false,
+            ),
+            (
                 "an unknown verdict",
                 json!({"verdict": "skipped", "commit": SHA}),
                 false,
@@ -423,10 +887,172 @@ mod tests {
         }
     }
 
+    /// Findings keep their IDs and criteria from review to review: each earlier one needs a decision, and a new one a
+    /// fresh ID and, in a repair review, its origin.
+    #[test]
+    fn numbered_findings_round_trip() {
+        let settle = |receipt: &Value, unresolved: &[Finding], used: u16| {
+            read_text(receipt)?.settle(&Inventory {
+                unresolved: Some(unresolved),
+                used,
+                repair: !unresolved.is_empty(),
+            })
+        };
+        let first = settle(
+            &with(
+                changes(),
+                "blocking_findings",
+                json!([numbered("F1"), numbered("F2"), numbered("F3")]),
+            ),
+            &[],
+            0,
+        )
+        .unwrap();
+        // The second review resolves F2, keeps the others without repeating their text and raises F4.
+        let mut regression = numbered("F4");
+        regression["repair_regression"] = json!("exposed");
+        let outcomes = [
+            ("F1", "still_blocking"),
+            ("F2", "resolved"),
+            ("F3", "still_blocking"),
+        ];
+        let good = repair(changes(), &outcomes, json!([regression]));
+        let second = settle(&good, first.findings(), 3).unwrap();
+        let stored = serde_json::to_value(&second).unwrap();
+        assert_eq!(
+            stored["blocking_findings"],
+            json!([numbered("F1"), numbered("F3"), regression])
+        );
+        assert_eq!(stored["finding_outcomes"], good["finding_outcomes"]);
+        // What is stored reads back and is complete.
+        let again = settle(&stored, first.findings(), 3).unwrap();
+        assert_eq!(serde_json::to_value(again).unwrap(), stored);
+
+        let mut reworded = numbered("F1");
+        reworded["resolution_condition"] = json!("Two writers.");
+        let mut recycled = regression.clone();
+        recycled["id"] = json!("F2");
+        let all = [
+            ("F1", "still_blocking"),
+            ("F3", "resolved"),
+            ("F4", "resolved"),
+        ];
+        for (name, receipt, error) in [
+            (
+                "a missing outcome",
+                repair(changes(), &all[..2], json!([])),
+                "needs one entry for each of F4",
+            ),
+            (
+                "no outcomes",
+                with(changes(), "blocking_findings", json!([numbered("F1")])),
+                "F1, F3, F4",
+            ),
+            (
+                "no IDs",
+                with(
+                    changes(),
+                    "blocking_findings",
+                    json!([{"category": "race", "description": "Racy."}]),
+                ),
+                "F1, F3, F4",
+            ),
+            ("an approval without outcomes", approved(), "F1, F3, F4"),
+            (
+                "a resolved ID again",
+                repair(
+                    changes(),
+                    &[all[0], all[1], all[2], ("F2", "resolved")],
+                    json!([]),
+                ),
+                "F2 is not an unresolved finding",
+            ),
+            (
+                "a recycled ID",
+                repair(changes(), &all, json!([recycled])),
+                "F2 was already used",
+            ),
+            (
+                "other criteria",
+                repair(changes(), &all, json!([reworded])),
+                "F1 changed",
+            ),
+            (
+                "no origin",
+                repair(changes(), &all, json!([numbered("F5")])),
+                "declare repair_regression",
+            ),
+            (
+                "a skipped ID",
+                repair(
+                    changes(),
+                    &all,
+                    json!([with(
+                        numbered("F6"),
+                        "repair_regression",
+                        json!("introduced")
+                    )]),
+                ),
+                "from F5",
+            ),
+        ] {
+            let refused = settle(&receipt, second.findings(), 4).unwrap_err();
+            assert!(refused.contains(error), "{name}: {refused}");
+        }
+        let unknown = Inventory {
+            unresolved: None,
+            ..Inventory::default()
+        };
+        assert!(read_text(&approved()).unwrap().settle(&unknown).is_err());
+        let done = repair(
+            approved(),
+            &[("F1", "resolved"), ("F3", "resolved"), ("F4", "resolved")],
+            json!([]),
+        );
+        assert!(settle(&done, second.findings(), 4).is_ok());
+    }
+
+    /// A task Instance provisioned before findings were numbered hands in findings without IDs. They get IDs, and
+    /// nothing counts as resolved while its reviewers cannot say so.
+    #[test]
+    fn unnumbered_receipts_of_older_instances_resolve_nothing() {
+        let old = with(
+            changes(),
+            "blocking_findings",
+            json!([{"category": "race", "description": "Racy."}]),
+        );
+        let first = read_text(&old)
+            .unwrap()
+            .settle(&Inventory::default())
+            .unwrap();
+        assert_eq!(first.findings()[0].id, Some(FindingId(1)));
+        assert_eq!(first.findings()[0].resolution_condition, None);
+        let next = Inventory {
+            unresolved: Some(first.findings()),
+            used: 1,
+            repair: true,
+        };
+        let ids: Vec<_> = read_text(&old)
+            .unwrap()
+            .settle(&next)
+            .unwrap()
+            .findings()
+            .iter()
+            .map(|finding| finding.id)
+            .collect();
+        assert_eq!(ids, [Some(FindingId(1)), Some(FindingId(2))]);
+        assert!(read_text(&approved()).unwrap().settle(&next).is_ok());
+    }
+
     /// What Orbit stored for an approval or a change request, the typed receipt and nothing else, still reads.
     #[test]
     fn stored_approvals_and_change_requests_read_back() {
-        for receipt in [approved(), changes()] {
+        let old = with(
+            changes(),
+            "blocking_findings",
+            json!([{"category": "race", "description": "Racy."}]),
+        );
+        for receipt in [approved(), changes(), old] {
             let review: Review = serde_json::from_value(receipt.clone()).unwrap();
             assert_eq!(serde_json::to_value(&review).unwrap(), receipt);
         }
@@ -551,13 +1177,14 @@ mod tests {
                 }
                 let file = ReceiptFile::Present(written);
                 if receipt.get("verdict").is_some() {
-                    let review = read::<Review>(&file).unwrap();
-                    assert_eq!(
-                        serde_json::to_value(review)
-                            .unwrap()
-                            .get("objective_evidence"),
-                        receipt.get("objective_evidence")
-                    );
+                    let review = serde_json::to_value(read::<Review>(&file).unwrap()).unwrap();
+                    for field in [
+                        "objective_evidence",
+                        "finding_outcomes",
+                        "blocking_findings",
+                    ] {
+                        assert_eq!(review.get(field), receipt.get(field), "{name}");
+                    }
                 } else {
                     let parsed = read::<Delivery>(&file).unwrap();
                     assert_eq!(

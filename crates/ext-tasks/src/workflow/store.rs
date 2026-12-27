@@ -6,7 +6,7 @@ use orbit_proto::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Agent, AgentState, Role, Workflow};
+use super::{Agent, AgentState, Role, Workflow, history::History};
 use crate::{
     model::{AttentionReason, TaskStatus},
     receipt::{Delivery, Review},
@@ -35,13 +35,44 @@ pub(super) async fn active_workflows() -> HostResult<Vec<i64>> {
 }
 
 pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
-    sql("SELECT state FROM task_workflows WHERE task_id = ?1")?
+    let workflow = sql("SELECT state FROM task_workflows WHERE task_id = ?1")?
         .bind(task)
         .scalar::<String>()
         .await
         .map_err(crate::database_error)?
         .map(|text| Workflow::decode(&text).map_err(invalid_record))
-        .transpose()
+        .transpose()?;
+    let Some(mut workflow) = workflow else {
+        return Ok(None);
+    };
+    recover_history(task, &mut workflow).await?;
+    Ok(Some(workflow))
+}
+
+/// Builds the review history of a workflow saved before it was kept, from the stored receipt of its last review. Every
+/// counted round stays spent. A receipt that is gone leaves its findings unknown, never empty.
+async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
+    let review = &mut workflow.review;
+    let count = std::mem::take(&mut review.legacy_count);
+    let Some(commit) = review.rejected.clone() else {
+        return Ok(());
+    };
+    if !review.history.is_empty() {
+        return Ok(());
+    }
+    let last = match find_review(task, &commit, None).await? {
+        // An approved head sent back for its red CI: its loop ended.
+        Some((_, Review::Approved { .. })) => return Ok(()),
+        Some((
+            handoff,
+            Review::ChangesRequested {
+                blocking_findings, ..
+            },
+        )) => Some((handoff, blocking_findings)),
+        None => None,
+    };
+    review.history = History::recovered(usize::from(count.max(1)), commit, last);
+    Ok(())
 }
 
 /// The readable workflows of `tasks`, in one query, for read views only. A state that no longer decodes, such as
@@ -403,7 +434,18 @@ pub(super) async fn review_at(
     commit: &Commit,
     handoff: Option<i64>,
 ) -> HostResult<Review> {
-    let text = sql("SELECT h.receipt FROM task_handoffs h
+    find_review(task, commit, handoff)
+        .await?
+        .map(|(_, review)| review)
+        .ok_or_else(|| invalid_record("missing review receipt for the checked commit"))
+}
+
+async fn find_review(
+    task: i64,
+    commit: &Commit,
+    handoff: Option<i64>,
+) -> HostResult<Option<(i64, Review)>> {
+    sql("SELECT h.id, h.receipt FROM task_handoffs h
                     LEFT JOIN task_workflows w ON w.task_id=h.task_id
                     WHERE h.task_id=?1 AND h.kind='review' AND h.commit_sha=?2 AND (?3 IS NULL OR h.id=?3)
                       AND coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
@@ -412,11 +454,17 @@ pub(super) async fn review_at(
     .bind(task)
     .bind(commit.as_str())
     .bind(handoff)
-    .scalar::<String>()
+    .select_one()
     .await
     .map_err(crate::database_error)?
-    .ok_or_else(|| invalid_record("missing review receipt for the checked commit"))?;
-    serde_json::from_str(&text).map_err(invalid_record)
+    .map(|row| {
+        let text: String = row.try_get(1).map_err(crate::database_error)?;
+        Ok((
+            row.try_get(0).map_err(crate::database_error)?,
+            serde_json::from_str(&text).map_err(invalid_record)?,
+        ))
+    })
+    .transpose()
 }
 
 /// A bound task keeps its actual runner even if its Project changes placement.

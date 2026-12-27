@@ -653,9 +653,7 @@ pub(crate) async fn start(
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance).await?;
     // Refused before anything below clears a retry, drops a kept policy or starts the Operation.
-    if let Some(guidance) = &start.guidance {
-        workflow::check_guidance(&task, guidance).await?;
-    }
+    workflow::check_guidance(&task, start.guidance.as_deref()).await?;
     // A requested policy must allow the role models the task runs now, before any Operation starts.
     if start.requested() {
         if let Some(binding) = &binding {

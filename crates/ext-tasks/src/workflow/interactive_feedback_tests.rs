@@ -101,7 +101,7 @@ async fn reviewed(task: i64, verdict: &str, head: &str) {
     store::handoff(task, task, reviewer, &run, Receipt::Review(&receipt))
         .await
         .unwrap();
-    apply_review(task, &mut workflow, review(verdict, head))
+    apply_review(task, &mut workflow, review(verdict, head), None)
         .await
         .unwrap();
     store::save(task, &workflow).await.unwrap();
@@ -1588,6 +1588,7 @@ async fn task_objective_upgrade_preserves_custom_review_criteria_in_both_prompts
         &commit(NEW),
         None,
         context::ConflictScope::Draft,
+        None,
         None,
         workflow.feedback_source.as_deref(),
     )

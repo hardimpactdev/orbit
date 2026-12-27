@@ -6946,6 +6946,7 @@ async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
         assert_eq!(
             evidence["findings"],
             json!([{
+                "id": null, "resolution_condition": null, "repair_regression": null,
                 "handoff_id": rejected, "subtask_id": sub, "commit": commit, "category": "regression",
                 "description": "The total is wrong.", "created_at": "2026-01-01 00:00:00+00:00",
             }])

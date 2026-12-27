@@ -62,9 +62,10 @@ sequenceDiagram
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.
         alt changes requested and the refreshed head conflicts
           G->>I: Include blocking findings in the single conflict turn pinned to the live head and base tip
+          %%> - The conflict round keeps the review history. The turn is held if these findings stop the loop.
         else changes requested with CI pending or green
           G->>I: Return findings immediately · keep draft open
-          %%> - Ignore late checks for the rejected head. The third rejection holds the repair for task:start.
+          %%> - Ignore late checks for the rejected head. The repair is held for task:start when the reviews stop converging or reach four (see `task/lifecycle`).
         else CI already red or turns red after approval
           G->>D: Keep draft open · one repair with failures and any findings unless held or exhausted
         else approved for every objective
@@ -158,7 +159,7 @@ sequenceDiagram
       else two repairs already ran
         G->>D: Flag needs_attention<br/>review_limit · keep draft and findings
         %%> What it does:
-        %%> - Inspect the failing checks. An idle automated task can park while waiting for attention.
+        %%> - This budget is separate from the review loop. Inspect the failing checks. An idle automated task can park while waiting for attention.
       end
     end
     opt a fixup or conflict round started
