@@ -27,6 +27,9 @@ sha1 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 
+# `host_runtime::testing` (`test-support` feature).
+tempfile = { workspace = true, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
@@ -50,6 +53,8 @@ cef = [
     "dep:tar",
     "dep:ureq",
 ]
+# A scripted CEF host for other crates' tests.
+test-support = ["dep:tempfile"]
 
 [dev-dependencies]
 # `tests/sqlite_across_cef.rs` opens the same bundled SQLite that `conn-cache` gives `conn-app`.

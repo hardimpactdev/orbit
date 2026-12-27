@@ -5,12 +5,19 @@
 //! allow-forms"`, an opaque origin, `window.parent` for the app). The signed document URL is set
 //! by script after the host page loads, so it never appears in a trace or log.
 //!
+//! An HTML page is shown in one attempt: sign the URL, load the host page, hand it the URL, and
+//! hear from the document itself. Only its own size report makes the card ready, since a frame
+//! also reports a load for an error page. Whatever ends the attempt early, or [`LOAD_LIMIT`],
+//! fails it, and Retry starts another on a host page of its own, out of reach of the last one.
+//!
 //! The MCP side is a port of `apps/web/src/components/chat/McpAppFrame.tsx`: the host protocol
 //! lives in [`protocol`], and every app request goes to the server through the thread's own
 //! `mcpApps.*` RPCs, which restrict the app to the server that produced it.
 
 #[cfg(target_os = "macos")]
 mod av_player;
+#[cfg(test)]
+mod load_tests;
 #[cfg(target_os = "macos")]
 mod native_video;
 mod protocol;
@@ -57,6 +64,8 @@ const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const FRAME_SANDBOX: &str = "allow-scripts allow-forms";
 /// A link opens only within this long of the reader's last click or key in the document.
 const LINK_ACTIVATION: Duration = Duration::from_secs(5);
+/// How long an HTML page may take from signing its URL to showing, before the card offers Retry.
+const LOAD_LIMIT: Duration = Duration::from_secs(30);
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_CONFIRMATION_DETAIL_CHARS: usize = 600;
 const NO_ANSWER: &str = "Conn could not ask for approval here.";
@@ -107,7 +116,7 @@ impl Document {
 enum DocState {
     /// Waiting for a connection or for the server to sign a URL.
     Minting,
-    /// The host page has the URL and the document is loading.
+    /// The URL is signed; the host page or the document in it is loading.
     Loading,
     Ready,
     Failed(String),
@@ -146,7 +155,7 @@ pub(crate) struct EmbeddedDocumentCard {
     theme: DocumentTheme,
     connection: Option<Connection>,
     surface: Entity<IsolatedSurface>,
-    _surface_events: Subscription,
+    _surface_events: [Subscription; 2],
     page_loaded: bool,
     src: Option<SecretUrl>,
     applied: bool,
@@ -161,6 +170,10 @@ pub(crate) struct EmbeddedDocumentCard {
     epoch: u64,
     mint_generation: u64,
     mint_task: Option<Task<()>>,
+    /// Waits for the host page to take an HTML page's URL.
+    handoff: Option<Task<()>>,
+    /// Ends an HTML page's attempt after [`LOAD_LIMIT`].
+    deadline: Option<Task<()>>,
     tool_definition: Option<Value>,
     tool_info_requested: bool,
     hydration: Hydration,
@@ -538,21 +551,7 @@ impl EmbeddedDocumentCard {
     ) -> Self {
         let document = Document::read(&facts);
         let theme = DocumentTheme::from_tokens(&tokens);
-        let surface_tokens = tokens.clone();
-        let ax_id = format!("chat.embedded-document.{}.page", facts.item_id);
-        let surface = cx.new(|cx| {
-            IsolatedSurface::new(
-                document_page,
-                ax_id,
-                "Embedded document",
-                surface_tokens,
-                window,
-                cx,
-            )
-        });
-        let subscription = cx.subscribe(&surface, |this, _surface, event: &SurfaceEvent, cx| {
-            this.on_surface_event(event, cx);
-        });
+        let (surface, surface_events) = Self::open_surface(&facts, &tokens, window, cx);
         let host = document
             .as_ref()
             .and_then(Document::mcp)
@@ -565,7 +564,7 @@ impl EmbeddedDocumentCard {
             theme,
             connection,
             surface,
-            _surface_events: subscription,
+            _surface_events: surface_events,
             page_loaded: false,
             src: None,
             applied: false,
@@ -577,6 +576,8 @@ impl EmbeddedDocumentCard {
             epoch: 0,
             mint_generation: 0,
             mint_task: None,
+            handoff: None,
+            deadline: None,
             tool_definition: None,
             tool_info_requested: false,
             hydration: Hydration::Idle,
@@ -594,7 +595,50 @@ impl EmbeddedDocumentCard {
         card
     }
 
-    pub(crate) fn set_facts(&mut self, facts: EmbeddedDocumentFacts, cx: &mut Context<'_, Self>) {
+    fn open_surface(
+        facts: &EmbeddedDocumentFacts,
+        tokens: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> (Entity<IsolatedSurface>, [Subscription; 2]) {
+        let ax_id = format!("chat.embedded-document.{}.page", facts.item_id);
+        let surface = cx.new(|cx| {
+            let mut surface = IsolatedSurface::new(
+                document_page,
+                ax_id,
+                "Embedded document",
+                tokens.clone(),
+                window,
+                cx,
+            );
+            if !facts.is_mcp {
+                surface.report_load_failures();
+            }
+            surface
+        });
+        let events = cx.subscribe(&surface, |this, _surface, event: &SurfaceEvent, cx| {
+            this.on_surface_event(event, cx);
+        });
+        let changes = cx.observe(&surface, |this, _surface, cx| this.check_surface(cx));
+        (surface, [events, changes])
+    }
+
+    /// Gives an HTML page's next attempt a host page of its own. The last one goes with its
+    /// events, its scripts and whatever state it failed in.
+    fn replace_surface(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let visible = self.surface.read(cx).is_visible();
+        (self.surface, self._surface_events) =
+            Self::open_surface(&self.facts, &self.tokens, window, cx);
+        self.page_loaded = false;
+        self.set_visible(visible, cx);
+    }
+
+    pub(crate) fn set_facts(
+        &mut self,
+        facts: EmbeddedDocumentFacts,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.facts == facts {
             return;
         }
@@ -603,6 +647,7 @@ impl EmbeddedDocumentCard {
             && facts.item_id == self.facts.item_id
             && document.as_ref().map(Document::attachment_id)
                 == self.document.as_ref().map(Document::attachment_id);
+        let shows_html = !facts.is_mcp || !self.facts.is_mcp;
         self.facts = facts;
         if same_document {
             // A call that was still running, or whose fetch failed, may now be fetchable.
@@ -629,9 +674,11 @@ impl EmbeddedDocumentCard {
         self.applied = false;
         self.reset_host();
         self.deny_confirmations();
+        if shows_html {
+            self.replace_surface(window, cx);
+        }
         if self.document.is_none() {
-            self.mint_task = None;
-            self.state = DocState::Failed(format!("Unable to load {}", self.facts.title));
+            self.fail(cx);
         } else {
             self.start_mint(cx);
             self.fetch_tool_info(cx);
@@ -679,6 +726,12 @@ impl EmbeddedDocumentCard {
     fn start_mint(&mut self, cx: &mut Context<'_, Self>) {
         self.state = DocState::Minting;
         self.mint_task = None;
+        self.handoff = None;
+        self.deadline = (!self.facts.is_mcp).then(|| Self::start_deadline(cx));
+        self.check_surface(cx);
+        if self.state != DocState::Minting {
+            return;
+        }
         let (Some(connection), Some(document)) = (self.connection.clone(), &self.document) else {
             return;
         };
@@ -692,6 +745,47 @@ impl EmbeddedDocumentCard {
                 .await;
             let _ = this.update(cx, |card, cx| card.finish_mint(generation, minted, cx));
         }));
+    }
+
+    fn start_deadline(cx: &mut Context<'_, Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOAD_LIMIT).await;
+                let downloading = this.update(cx, |card, cx| {
+                    // The first use of Chromium downloads it, with its own progress and failure.
+                    let downloading = card.surface.read(cx).is_downloading();
+                    if !downloading {
+                        card.fail(cx);
+                    }
+                    downloading
+                });
+                if !matches!(downloading, Ok(true)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Ends the attempt: nothing of it can finish later, and the card offers Retry.
+    fn fail(&mut self, cx: &mut Context<'_, Self>) {
+        self.mint_generation += 1;
+        self.mint_task = None;
+        self.handoff = None;
+        self.deadline = None;
+        self.src = None;
+        self.state = DocState::Failed(self.unable_message());
+        cx.notify();
+    }
+
+    /// Fails an HTML page whose surface has nothing to show it in: Chromium did not start, or
+    /// the page closed or crashed, also after it was shown.
+    fn check_surface(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.facts.is_mcp
+            && !matches!(self.state, DocState::Failed(_))
+            && self.surface.read(cx).unavailable_reason().is_some()
+        {
+            self.fail(cx);
+        }
     }
 
     fn finish_mint(
@@ -716,9 +810,7 @@ impl EmbeddedDocumentCard {
                 self.state = DocState::Loading;
                 self.apply_src(cx);
             }
-            Err(_) => {
-                self.state = DocState::Failed(self.unable_message());
-            }
+            Err(_) => self.fail(cx),
         }
         cx.notify();
     }
@@ -752,7 +844,16 @@ impl EmbeddedDocumentCard {
             "allow": allow.unwrap_or_default(),
         });
         let code = format!("__connDoc.load({config})");
-        self.surface.update(cx, |surface, _| surface.run_js(&code));
+        if self.facts.is_mcp {
+            self.surface.update(cx, |surface, _| surface.run_js(&code));
+        } else {
+            let taken = self.surface.read(cx).run_in_host_page(&code);
+            self.handoff = Some(cx.spawn(async move |this, cx| {
+                if taken.await.is_err() {
+                    let _ = this.update(cx, |card, cx| card.fail(cx));
+                }
+            }));
+        }
         self.applied = true;
         self.reset_host();
         self.push_tool_call(cx);
@@ -767,11 +868,14 @@ impl EmbeddedDocumentCard {
             .map(|app| McpHost::new(app, HOST_VERSION));
     }
 
-    fn retry(&mut self, cx: &mut Context<'_, Self>) {
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.src = None;
         self.applied = false;
         self.content_height = None;
         self.reset_host();
+        if !self.facts.is_mcp {
+            self.replace_surface(window, cx);
+        }
         self.start_mint(cx);
         cx.notify();
     }
@@ -797,10 +901,11 @@ impl EmbeddedDocumentCard {
                 conn_ui::activity::note_user_input_at(now);
             }
             SurfaceEvent::Message(message) => self.on_page_message(message, cx),
+            // Sent only for an HTML page's surface, about its host page.
+            SurfaceEvent::LoadFailed(_) => self.fail(cx),
             // Only web panels hold their surface to an origin.
             SurfaceEvent::OpenTab(_)
             | SurfaceEvent::AddressChanged { .. }
-            | SurfaceEvent::LoadFailed(_)
             | SurfaceEvent::Reattached(_)
             | SurfaceEvent::ReattachFailed => {}
         }
@@ -830,9 +935,13 @@ impl EmbeddedDocumentCard {
     }
 
     /// Navigation retains the frame window, so a second load in an app's frame would let a
-    /// different page impersonate the app: stop it.
+    /// different page impersonate the app: stop it. An HTML page is ready once it reports its
+    /// size ([`Self::on_guest_data`]).
     fn on_document_load(&mut self, loads: u64, cx: &mut Context<'_, Self>) {
-        if loads > 1 && self.host.is_some() {
+        if self.host.is_none() {
+            return;
+        }
+        if loads > 1 {
             if let Some(host) = self.host.as_mut() {
                 host.dispose();
             }
@@ -861,8 +970,15 @@ impl EmbeddedDocumentCard {
             self.run_effects(effects, cx);
             return;
         }
+        if !matches!(self.state, DocState::Loading | DocState::Ready) {
+            return;
+        }
         match read_html_guest_message(data) {
             Some(HtmlGuestMessage::ContentHeight(height)) => {
+                // Only the document's own script reports this, after it laid the page out.
+                self.state = DocState::Ready;
+                self.handoff = None;
+                self.deadline = None;
                 self.content_height = Some(height);
                 cx.notify();
             }
@@ -1295,16 +1411,15 @@ impl Render for EmbeddedDocumentCard {
                             .child(message.clone()),
                     )
                     .when(self.document.is_some(), |el| {
-                        el.child(
-                            pill_button(
-                                format!("{ax}.retry"),
-                                "Retry",
-                                tile_bg,
-                                tile_border,
-                                foreground,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
+                        let retry = pill_button(
+                            format!("{ax}.retry"),
+                            "Retry",
+                            tile_bg,
+                            tile_border,
+                            foreground,
                         )
+                        .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx)));
+                        el.child(gpui_kit::TestSupportExt::test_support(retry))
                     })
                     .into_any_element(),
             ),
