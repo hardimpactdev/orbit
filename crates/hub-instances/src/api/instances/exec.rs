@@ -189,6 +189,12 @@ mod tests {
                         ActionError::coded(error_code::TIMEOUT, "ran too long"),
                         executed(None, true),
                     ),
+                    // It ended, and the node cannot confirm that nothing of it is left.
+                    Some(2) => ActionResult::failure_with_output(
+                        id,
+                        ActionError::coded(error_code::FAILED, "may still run"),
+                        executed(Some(0), false),
+                    ),
                     _ => ActionResult::success(id, executed(Some(7), false)),
                 }
             });
@@ -319,6 +325,18 @@ mod tests {
             "API_SECRET=[REDACTED]\n[KEY] => [REDACTED]"
         );
         assert_eq!(op["result"]["stderr"], "Basic [REDACTED]");
+    }
+
+    #[laravel::test(app = hub)]
+    async fn instance_exec_that_may_still_run_fails_and_keeps_its_result(app: Application) {
+        let s = state(&app).await;
+        let (_, task) = task(&s).await;
+        let (_, accepted) = exec(&s, task, json!({"command": "true", "timeout_seconds": 2})).await;
+        let op = finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(op["status"], "failed", "{op}");
+        assert_eq!(op["error_code"], error_code::FAILED);
+        assert!(op["error"].as_str().unwrap().contains("may still run"));
+        assert_eq!(op["result"]["exit_code"], 0, "{op}");
     }
 
     #[laravel::test(app = hub)]

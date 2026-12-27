@@ -316,13 +316,7 @@ impl Guest<'_> {
             Ok(ran) => {
                 let gone = self.stop(&run, None);
                 if let Some(end) = End::split(&ran.stderr, &run) {
-                    if !gone {
-                        tracing::warn!(
-                            instance = order.instance_id,
-                            "could not confirm that nothing of an instance.exec is left"
-                        );
-                    }
-                    return settle(&end, &ran.stdout, limit, elapsed);
+                    return settle(&end, &ran.stdout, limit, elapsed, gone);
                 }
                 if !gone {
                     return Err(failed(
@@ -377,12 +371,14 @@ impl<'a> End<'a> {
     }
 }
 
-/// The answer for a command that ended as `end`.
+/// The answer for a command that ended as `end`. Unless everything it started is `gone`, that is a failure whatever the
+/// command's own end, which stays in the failure's details: the next order could run beside what is left.
 fn settle(
     end: &End<'_>,
     stdout: &[u8],
     limit: Duration,
     elapsed: Duration,
+    gone: bool,
 ) -> Result<Executed, ActionError> {
     let (stdout, cut_out) = tail(stdout);
     let (stderr, cut_err) = tail(end.stderr);
@@ -394,6 +390,14 @@ fn settle(
         truncated: cut_out || cut_err,
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     };
+    if !gone {
+        let error = failed(if executed.timed_out {
+            "The command ran out of time, but it could not be confirmed stopped; processes it started may still run."
+        } else {
+            "The command ended, but processes it started could not be confirmed stopped and may still run."
+        });
+        return Err(error.with_details(json!(executed)));
+    }
     if executed.timed_out {
         return Err(ActionError::coded(
             error_code::TIMEOUT,
@@ -687,7 +691,7 @@ mod tests {
         let end = |report: &str| {
             let raw = format!("TOKEN=synthetic\nr1 {report}\n");
             let end = End::split(raw.as_bytes(), "r1").unwrap();
-            settle(&end, b"[KEY] => synthetic", limit, late)
+            settle(&end, b"[KEY] => synthetic", limit, late, true)
         };
         for code in [0, 7, 124, 137] {
             let done = end(&format!("exit {code}")).unwrap();
@@ -741,6 +745,57 @@ mod tests {
                 .iter()
                 .any(|(_, _, stdin)| stdin == b"synthetic-command")
         );
+    }
+
+    /// The container reports how the command ended, but its scope does not stop: a success or a timeout would free the
+    /// Instance for the next order as if nothing were left.
+    #[test]
+    fn instance_exec_with_a_report_fails_while_its_scope_may_still_run() {
+        for (report, exit_code) in [("exit 0", Some(0)), ("exit 7", Some(7)), ("timeout", None)] {
+            for stop in [1, 0, 5] {
+                let (incus, _) = restricted_guest();
+                incus.on_exec(move |_, argv| match argv[0].as_str() {
+                    "/usr/bin/systemctl" => ExecReply {
+                        code: stop,
+                        ..ExecReply::default()
+                    },
+                    "/usr/bin/systemd-run" => {
+                        let reply = ExecReply {
+                            stdout: b"API_SECRET=synthetic".to_vec(),
+                            ..ExecReply::default()
+                        };
+                        ended(argv, &reply, report)
+                    }
+                    _ => ExecReply {
+                        stdout: format!("{WORKSPACE}\n{WORKSPACE}\n").into(),
+                        ..ExecReply::default()
+                    },
+                });
+                let done = run_in(&incus, &order(910_010, "true"));
+                let at = format!("{report}, stop {stop}: {done:?}");
+                let executed = match done {
+                    // Confirmed: the exact status, or the timeout.
+                    Ok(executed) => {
+                        assert!(stop != 1 && exit_code.is_some(), "{at}");
+                        executed
+                    }
+                    Err(error) => {
+                        let unconfirmed = stop == 1;
+                        let code = if unconfirmed {
+                            error_code::FAILED
+                        } else {
+                            error_code::TIMEOUT
+                        };
+                        assert_eq!(error.code(), code, "{at}");
+                        assert_eq!(error.message().contains("may still run"), unconfirmed);
+                        serde_json::from_value(error.details().unwrap().clone()).unwrap()
+                    }
+                };
+                assert_eq!(executed.exit_code, exit_code, "{at}");
+                assert_eq!(executed.timed_out, exit_code.is_none(), "{at}");
+                assert_eq!(executed.stdout, "API_SECRET=[REDACTED]");
+            }
+        }
     }
 
     /// The command got its input and Incus never says how it ended, nor that it did.

@@ -22906,7 +22906,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux task Instance, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
+        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux task Instance, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. When the node cannot confirm that everything it started has stopped, the Operation fails with `instance.exec_failed` and keeps the `result`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"

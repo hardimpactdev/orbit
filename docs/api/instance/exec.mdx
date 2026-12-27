@@ -22,8 +22,9 @@ curl -s -X POST "$HUB/api/v1/instances/42/exec" \
   - `timeout_seconds`: 1 to 3600, 600 by default.
 - **Execution (`instance.exec`)**: The Hub sends the command in a sealed order. `orbit-agent` checks that Incus marks the container as restricted, then runs the command through Incus as `agent`, with the runtime's `PATH` and no model key or other Orbit secret. It runs in a systemd scope of its own: everything it started ends with it, also what it put in the background.
 - **Result**: Poll [`operation:show`](/api/operation/show). Its `result` holds `exit_code`, `timed_out`, `stdout`, `stderr`, `truncated` and `duration_ms`. Each output keeps its last 32 KiB, with recognized credentials redacted.
-  - A command that ends by itself gives a `succeeded` Operation, whatever its `exit_code`.
+  - A command that ends by itself, with nothing of it left, gives a `succeeded` Operation, whatever its `exit_code`.
   - A command that runs out of time gets `SIGTERM`, then `SIGKILL` after 10 seconds. The Operation is `failed` with `instance.exec_timeout`, and `result` holds the output so far with `exit_code` `null`.
+  - If the node cannot confirm that everything the command started has stopped, the Operation is `failed` with `instance.exec_failed`, whatever the command's own end. Its message says that processes may still run, and `result` keeps how the command itself ended.
 - **Cancel**: [`operation:cancel`](/api/operation/cancel) ends the command the same way. The Operation stays `running`, and holds the Instance, until nothing of the command is left. Then it becomes `cancelled` and keeps no output. If the node cannot confirm that the command stopped, the Operation is `failed` with `instance.exec_failed` instead.
 - **Retry**: Send an `Idempotency-Key`. A repeated request returns the first Operation and never runs the command again. A new run needs a new key.
 - **Privacy**: The Operation and its activity never hold the command. The Operation keeps its SHA-256 digest (`command_sha256`) and length (`command_bytes`). Redaction finds known credential shapes only, so do not print secrets.
