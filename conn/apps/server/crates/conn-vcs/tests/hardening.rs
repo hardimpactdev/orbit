@@ -645,6 +645,12 @@ async fn cleanup_reads_a_hostile_submodule_without_running_its_programs() {
     let nested = cleanup::submodule_paths(&fx.work).await.unwrap().unwrap();
     assert_eq!(nested, std::slice::from_ref(&checkout));
     let _ = status::local_status(&fx.work).await.unwrap();
+    // Orbit's work read looks inside it too, with the same guards.
+    let work = conn_vcs::work::unpushed_work(&fx.work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.uncommitted.paths, ["sm/"]);
 
     assert_eq!(marks_left(&marks), Vec::<String>::new());
     let _ = raw_git(&fx.work, &["status", "--porcelain"]);

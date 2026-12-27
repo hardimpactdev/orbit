@@ -2,7 +2,7 @@
 //!
 //! The server stores nothing. The tool's result carries the text as `sentMessage`; the
 //! provider records the call as a `dynamic_tool` turn item, and clients render that item's
-//! `sentMessage` as the agent's own words (`sentMessageFromToolItem` in `@t3tools/shared`).
+//! `sentMessage` as the agent's own words (`sentMessageFromToolItem` in upstream's shared package).
 
 use serde_json::json;
 

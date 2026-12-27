@@ -1400,11 +1400,12 @@ impl Machine for Container<'_> {
                 super::rebind::rewrite(self.ctx, &self.project, &self.name, self.web.as_ref())
             })?;
             rebind_ms = elapsed_ms();
-            super::unshift_start(
+            nested::unshift_start(
                 &self.project,
                 &self.name,
                 unshift.as_ref().map(|(p, i)| (p.as_str(), i.as_str())),
                 stopped,
+                self.inner().as_ref().map(|inner| inner.pool.as_str()),
             )?;
             unshift_start_ms = elapsed_ms();
             let (project, name) = (&self.project, &self.name);

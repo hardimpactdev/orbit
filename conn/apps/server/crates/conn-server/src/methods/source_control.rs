@@ -3,7 +3,7 @@
 //! and source control track. The host work lives in `conn-source-control`; `git` and `jj` come
 //! from `conn-vcs`.
 //!
-//! The sign-in methods answer as an upstream server without `T3CODE_GITHUB_APP_CLIENT_ID` does
+//! The sign-in methods answer as an upstream server without a GitHub App does
 //! (`SourceControlSignIn.ts`, `GitHubAppSignIn.ts`): GitHub's app sign-in is not built here, so
 //! discovery offers none, and a client that asks anyway gets upstream's own refusal.
 
@@ -352,7 +352,7 @@ fn sign_in_refusal(input: &SourceControlSignInInput, step: SignInStep) -> Source
         SignInStep::Start => error(
             host,
             SourceControlSignInFailure::Unsupported,
-            "This server is not set up to sign in with T3 Code for GitHub.".into(),
+            "This server is not set up to sign in with a GitHub App.".into(),
         ),
         SignInStep::Wait | SignInStep::Cancel => error(
             host,
@@ -508,7 +508,7 @@ mod tests {
         }
     }
 
-    // SourceControlSignIn.ts and GitHubAppSignIn.ts without T3CODE_GITHUB_APP_CLIENT_ID.
+    // SourceControlSignIn.ts and GitHubAppSignIn.ts without a GitHub App.
     #[test]
     fn sign_in_answers_as_upstream_without_an_app() {
         let github = sign_in_refusal(&sign_in("github", " GitHub.com "), SignInStep::Start);
@@ -519,7 +519,7 @@ mod tests {
         );
         assert_eq!(github.host, "github.com", "host lowercased");
         assert_eq!(
-            github.detail, "This server is not set up to sign in with T3 Code for GitHub.",
+            github.detail, "This server is not set up to sign in with a GitHub App.",
             "start detail"
         );
         let waiting = sign_in_refusal(&sign_in("github", "github.com"), SignInStep::Wait);

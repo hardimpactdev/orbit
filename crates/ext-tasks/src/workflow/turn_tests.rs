@@ -528,6 +528,84 @@ async fn turn_failure_reconciles_real_state_waits_for_an_unreadable_receipt(_app
     assert_eq!(prompts(&fake).len(), 1);
 }
 
+/// The task checkout at [`HEAD`] with `pending` not committed.
+fn leaves(fake: &Fake, pending: &[&str]) {
+    let row = checkout_row(orbit_proto::INSTANCE_WORKSPACE, pending, 1, 0);
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work("dirty", &[row])));
+}
+
+/// A receipt beside uncommitted work hands nothing in: the failed run is continued, and its settle then gets the one
+/// correction. A complete handoff read before the retry goes out advances the task instead.
+#[laravel::test(app = app)]
+async fn turn_failure_with_an_incomplete_handoff_is_retried_and_then_corrected(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let thread = thread_of(task).await;
+    receipt_reads(&fake, valid_delivery());
+    leaves(&fake, &["wip.rs"]);
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+    assert_eq!(streak(task).await.unwrap().1.as_deref(), Some("run-1"));
+    assert!(fake.check_calls.lock().unwrap().is_empty());
+    crate::retries::tick_at(&host, now + TimeDelta::seconds(15))
+        .await
+        .unwrap();
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("Continue the same work"));
+
+    Box::pin(end_turn(&fake, &thread, "run-2", &[])).await;
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].contains("\n- \"wip.rs\"\n"), "{}", sent[2]);
+
+    // The correction's own run fails too. By the time its retry is due the handoff is complete.
+    let now = Utc::now();
+    let event = failed_event(task, "run-3", Some(TurnFailureReason::ServerError)).await;
+    conn_answers(
+        &fake,
+        Some(run_answer(
+            "run-3",
+            "failed",
+            Some(TurnFailureReason::ServerError),
+        )),
+    );
+    observe(Arc::clone(&host), &event).await.unwrap();
+    assert_eq!(streak(task).await.unwrap().1.as_deref(), Some("run-3"));
+    leaves(&fake, &[]);
+    crate::retries::tick_at(&host, now + TimeDelta::minutes(5))
+        .await
+        .unwrap();
+    assert_eq!(prompts(&fake).len(), 3, "nothing more is sent");
+    assert_eq!(fake.check_operations().len(), 1);
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+}
+
+/// A checkout the node cannot read proves the receipt neither complete nor missing: nothing is retried or flagged yet.
+#[laravel::test(app = app)]
+async fn turn_failure_beside_an_unreadable_checkout_waits_for_its_handoff(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    receipt_reads(&fake, valid_delivery());
+    *fake.work_reply.lock().unwrap() =
+        Some(Err(Refusal::new(502, "conn.work_failed", "no answer")));
+    let now = Utc::now();
+    assert!(!run_fails(&fake, task, TurnFailureReason::Fatal, now).await);
+    assert_eq!(streak(task).await, None);
+    assert_eq!(active_run(task).await, ("run-1".to_owned(), false));
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    leaves(&fake, &[]);
+    crate::retries::tick_at(&host, now + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    assert_delivered(task, &fake).await;
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
 /// Orbit learns of a failure an hour late: the wait for its receipt still starts at the first look, both before the retry
 /// is scheduled and before it goes out.
 #[laravel::test(app = app)]

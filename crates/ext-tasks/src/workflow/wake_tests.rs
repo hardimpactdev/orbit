@@ -268,7 +268,7 @@ pub(crate) struct Fake {
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
     /// While set, the next receipt read answers only once it is notified, as a slow node does.
     receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    work_failure: Mutex<Option<Refusal>>,
+    pub(super) work_failure: Mutex<Option<Refusal>>,
     /// What Conn Server's unsaved-work read answers, while set; otherwise the task checkout is clean.
     pub(super) work_reply: Mutex<Option<HostResult<orbit_proto::conn::Work>>>,
     /// How many unsaved-work reads were made, and the power of the task instance at each.
@@ -316,12 +316,12 @@ pub(super) fn checkout_row(
     json!({
         "path": path, "projectId": "p1", "threadIds": [], "reason": null,
         "work": {
-            "state": if dirty { "dirty" } else { "clean" }, "branch": "task-1", "headCommit": HEAD,
+            "state": if dirty { "dirty" } else { "clean" }, "branch": NAME, "headCommit": HEAD,
             "hasRemote": true, "hasUpstream": true, "aheadOfUpstream": unpushed, "behindUpstream": 0,
             "stashes": stashes,
             "unpushed": {"count": unpushed, "head": unpushed, "branches": [], "commits": [], "truncated": false},
             "uncommitted": {"files": uncommitted.len(), "insertions": 0, "deletions": 0,
-                            "paths": uncommitted, "truncated": false}
+                            "paths": uncommitted, "truncated": false, "exact": true}
         }
     })
 }
@@ -481,6 +481,26 @@ impl Fake {
             run.facts.error = result.err().map(|error| error.message);
         }
         self.find(id)
+    }
+
+    /// A clean task checkout at the commit of the newest delivery receipt, as an agent that committed its work leaves it.
+    fn delivered_work(&self) -> orbit_proto::conn::Work {
+        let receipts = self.receipts.lock().unwrap();
+        let newest = receipts
+            .iter()
+            .filter_map(|(id, file)| match file {
+                ReceiptFile::Present(text) => {
+                    let receipt: Value = serde_json::from_str(text).ok()?;
+                    Some((id, receipt["candidate_commit"].as_str()?.to_owned()))
+                }
+                _ => None,
+            })
+            .max();
+        let mut work = clean_work();
+        if let Some((_, commit)) = newest {
+            work.checkouts[0].work.as_mut().unwrap().head_commit = Some(commit);
+        }
+        work
     }
 
     pub(crate) fn host(self: &Arc<Self>) -> Arc<dyn Host> {
@@ -1056,7 +1076,7 @@ impl Host for Fake {
                 .lock()
                 .unwrap()
                 .clone()
-                .unwrap_or_else(|| Ok(clean_work()))
+                .unwrap_or_else(|| Ok(self.delivered_work()))
         })
     }
 
@@ -1983,6 +2003,7 @@ async fn published(group: &Row) {
         .await
         .unwrap();
     workflow.step = Step::Approved(commit(HEAD));
+    workflow.only_work = Some(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
     store::progress(group.id, TaskStatus::WaitingForReview)
         .await
@@ -3539,7 +3560,7 @@ fn prompts(fake: &Fake) -> Vec<String> {
 }
 
 /// Marks the accepted turn ended (`TurnFinished` seen) at `ended_at`, with progress last seen then.
-async fn mark_turn_ended(task: i64, at: DateTime<Utc>) {
+pub(super) async fn mark_turn_ended(task: i64, at: DateTime<Utc>) {
     let mut wf = store::workflow(task).await.unwrap().unwrap();
     if let Step::Agent(active) = &mut wf.step
         && let Turn::Accepted {
@@ -4826,7 +4847,7 @@ async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) 
 }
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.
-fn handoff_in(prompt: &str) -> String {
+pub(super) fn handoff_in(prompt: &str) -> String {
     assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
     assert_eq!(prompt.matches("~/.orbit/orbit-receipt ").count(), 1);
     let id = prompt
@@ -4843,7 +4864,7 @@ fn handoff_in(prompt: &str) -> String {
 }
 
 /// The active agent's Conn thread now.
-async fn thread_of(task: i64) -> String {
+pub(super) async fn thread_of(task: i64) -> String {
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected an active agent")
@@ -4856,7 +4877,12 @@ async fn thread_of(task: i64) -> String {
 }
 
 /// The agent writes `receipts` into the task checkout, then Conn reports `run` ended on `thread` and the work settled.
-async fn end_turn(fake: &Arc<Fake>, thread: &str, run: &str, receipts: &[(&str, ReceiptFile)]) {
+pub(super) async fn end_turn(
+    fake: &Arc<Fake>,
+    thread: &str,
+    run: &str,
+    receipts: &[(&str, ReceiptFile)],
+) {
     fake.receipts.lock().unwrap().extend(
         receipts
             .iter()
@@ -5401,7 +5427,7 @@ async fn missed_settle(
     (group.id, fake, handoff)
 }
 
-fn valid_delivery() -> ReceiptFile {
+pub(super) fn valid_delivery() -> ReceiptFile {
     ReceiptFile::Present(
         json!({"candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": "Checked."})
             .to_string(),
@@ -5503,6 +5529,41 @@ async fn the_watchdog_decides_a_valid_receipt_held_by_a_leftover_background_wait
             .unwrap()
     );
     assert_delivered(task, &fake).await;
+}
+
+/// The newest handoff ID holds a stale receipt and an earlier one the receipt of the clean HEAD: while a leftover wait
+/// keeps Conn's settle open, the watchdog reads both and delivers the one that names HEAD.
+#[laravel::test(app = app)]
+async fn the_watchdog_delivers_the_receipt_that_names_head_past_a_newer_stale_one(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, first) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(clean_work()));
+    let second = Uuid::now_v7().to_string();
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected the implementer")
+    };
+    active.nudged = true;
+    active.handoffs.push(second.clone());
+    store::save(task, &workflow).await.unwrap();
+    let stale = super::review_guard_tests::delivery_of(&commit(BASE));
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(second.clone(), ReceiptFile::Present(stale.to_string()));
+    assert!(
+        reconcile_active_turn(&fake.host(), task, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_delivered(task, &fake).await;
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), [second, first]);
 }
 
 /// Real background work without a receipt of this turn keeps the turn waiting: a valid receipt under another handoff
@@ -6405,7 +6466,12 @@ async fn turn_failure_resume_or_park_keeps_the_session_and_the_one_reminder(_app
 
     let sent = prompts(&fake);
     assert_eq!(sent.len(), 3);
-    assert!(sent[2].starts_with("Your previous run in this conversation stopped early"));
+    // The reminded turn only completes its handoff, so its retry asks for nothing more.
+    assert!(sent[2].starts_with(
+        "Your turn was interrupted before it completed the handoff. Resume only that handoff."
+    ));
+    assert!(sent[2].contains("Do no other work"));
+    assert!(!sent[2].contains("Continue the same work"));
     assert!(
         !sent[2].contains("without a valid"),
         "the reminder is not sent again"

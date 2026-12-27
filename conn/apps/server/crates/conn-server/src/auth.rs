@@ -496,7 +496,7 @@ impl PairingRequest {
     }
 }
 
-/// A session issued without pairing (`t3 auth session issue`).
+/// A session issued without pairing (`conn-server auth session issue`).
 #[derive(Clone, Debug)]
 pub struct SessionRequest {
     pub scopes: Vec<String>,
@@ -1876,14 +1876,15 @@ fn has_auth_schema(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
                'auth_sessions',
                'pairing_links',
                'auth_meta',
-               'legacy_imports'
+               'legacy_imports',
+               'migrations'
            )",
         [],
         |row| row.get(0),
     )?;
-    Ok(count == 4
+    Ok(count == 5
         && conn.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('auth_sessions') WHERE name = 't3_signed')",
+            "SELECT EXISTS(SELECT 1 FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth')",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -3025,15 +3026,9 @@ mod tests {
     }
 
     fn restore_previous_auth_schema(dir: &Path) {
-        rusqlite::Connection::open(dir.join(crate::laravel_app::APP_DB_FILE))
-            .expect("open auth database")
-            .execute_batch(
-                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
-                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
-                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
-                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);",
-            )
-            .expect("restore previous auth schema");
+        let db = rusqlite::Connection::open(dir.join(crate::laravel_app::APP_DB_FILE))
+            .expect("open auth database");
+        conn_app_db::undo_auth_drop(&db).expect("restore previous auth schema");
     }
 
     #[test]

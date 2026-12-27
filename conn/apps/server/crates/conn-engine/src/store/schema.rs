@@ -137,11 +137,6 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value INTEGER NOT NULL
 );
--- Folders whose repository may still hold the refs, config and branches an older server named
--- (`repository_names.rs`). A row goes once its repository was renamed.
-CREATE TABLE IF NOT EXISTS former_repositories (
-  folder TEXT PRIMARY KEY
-) WITHOUT ROWID;
 -- The No project's id, so it keeps its id and threads when its folder moves.
 CREATE TABLE IF NOT EXISTS scratch_project (
   only       INTEGER PRIMARY KEY CHECK (only = 1),
@@ -528,35 +523,13 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         tx.execute_batch("PRAGMA user_version = 6").map_err(err)?;
         tx.commit().map_err(err)?;
     }
-    if version < 7 {
-        // 7: links, MCP app references and checkpoint refs take Conn's names. The refs
-        // themselves move with `SqliteEngine::rename_repositories`, in every folder a thread or
-        // project works in or has checkpoints of, each once it can be read.
-        let tx = conn.unchecked_transaction().map_err(err)?;
-        for (table, column) in [
-            ("events", "event"),
-            ("entities", "body"),
-            ("threads", "thread"),
-            ("threads", "shell"),
-        ] {
-            tx.execute_batch(&conn_contract::stored_names::rename_sql(table, column))
-                .map_err(err)?;
-        }
-        tx.execute_batch(
-            "INSERT OR IGNORE INTO former_repositories (folder)
-             SELECT folder FROM (
-               SELECT workspace_root AS folder FROM projects
-               UNION SELECT json_extract(body, '$.cwd') FROM entities
-                 WHERE kind = 'checkpointScopes' AND json_valid(body)
-               UNION SELECT json_extract(thread, '$.worktreePath') FROM threads
-                 WHERE json_valid(thread)
-               UNION SELECT json_extract(thread, '$.folderPath') FROM threads
-                 WHERE json_valid(thread)
-             ) WHERE folder IS NOT NULL;
-             PRAGMA user_version = 7;",
+    if version < 8 {
+        // 8: the folders step 7 listed for a rename of their repositories, which is over.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS former_repositories;
+             PRAGMA user_version = 8;",
         )
         .map_err(err)?;
-        tx.commit().map_err(err)?;
     }
     // A receipt's own time, which its expiry reads (`maintenance.rs`): its sequence is the
     // answer, often an older event of a quiet thread. Receipts from before count from the

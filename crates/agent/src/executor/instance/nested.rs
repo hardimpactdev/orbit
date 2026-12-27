@@ -13,7 +13,10 @@
 //!   snapshot both halves hold, copied as the Instance's own container and volume. The source is never changed.
 //! - The fleet phase ([`super::fleet`]) brings the inner fleet onto the Instance's commit and proves it before any seed.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use orbit_incus::{
     DeviceRequest, Failure, Local, PoolQuery, State, VolumeCopyScope, VolumeRequest,
@@ -32,6 +35,63 @@ const VOLUME_SECONDS: u64 = 600;
 
 fn deadline(secs: u64) -> Instant {
     Instant::now() + Duration::from_secs(secs)
+}
+
+pub(super) fn pool_driver(
+    pool: &str,
+    socket: Option<&str>,
+) -> Result<String, orbit_incus::Failure> {
+    Ok(orbit_incus::pool_read(&PoolQuery {
+        pool: pool.into(),
+        timeout_ms: 30_000,
+        socket: socket.map(str::to_owned),
+    })?
+    .driver)
+}
+
+// Linux assigns /dev/zdN numbers across all ZFS pools on the host.
+static ZFS_VOLUME: Mutex<()> = Mutex::new(());
+
+/// Serialize local zvol activation with Incus deactivation after btrfstune.
+/// Strict leaf: take after any instance, power or role lock. Never hold it
+/// across a guest readiness wait or a relayed transfer.
+pub(super) fn zfs_volume_lock<T>(
+    driver: &str,
+    pool: &str,
+    operation: &str,
+    run: impl FnOnce() -> T,
+) -> T {
+    if driver != "zfs" {
+        return run();
+    }
+    let start = Instant::now();
+    let guard = ZFS_VOLUME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let zfs_lock_wait_ms = start.elapsed().as_millis();
+    let result = run();
+    drop(guard);
+    tracing::info!(pool, operation, zfs_lock_wait_ms, "ZFS volume operation");
+    result
+}
+
+/// Keep the wait-online mask and the caller's systemd wait outside the host-wide ZFS lock.
+pub(super) fn unshift_start(
+    project: &str,
+    name: &str,
+    unshift: Option<(&str, &str)>,
+    stopped: bool,
+    inner_pool: Option<&str>,
+) -> Result<(), String> {
+    let Some(pool) = inner_pool.filter(|_| stopped) else {
+        return super::unshift_start(project, name, unshift, stopped);
+    };
+    let driver = pool_driver(pool, None).map_err(incus_error)?;
+    super::incus::mask_wait_online(project, name)?;
+    zfs_volume_lock(&driver, pool, "start", || {
+        // Already masked above.
+        super::unshift_start(project, name, unshift, false)
+    })
 }
 
 /// The inner volume's configuration on a pool of `driver`: on btrfs a plain subvolume, on ZFS a block volume formatted
@@ -351,14 +411,8 @@ impl Inner {
 
     /// A default's empty inner volume, made once; a repeat converges its keys.
     pub fn ensure_empty(&self, fleet: &NestedFleet) -> Result<(), ActionError> {
-        let driver = orbit_incus::pool_read(&PoolQuery {
-            pool: self.pool.clone(),
-            timeout_ms: 30_000,
-            socket: None,
-        })
-        .map_err(incus_error)?
-        .driver;
-        orbit_incus::volume_ensure(&VolumeRequest {
+        let driver = pool_driver(&self.pool, None).map_err(incus_error)?;
+        let request = VolumeRequest {
             project: self.project.clone(),
             pool: self.pool.clone(),
             name: self.volume(),
@@ -366,6 +420,9 @@ impl Inner {
             timeout_ms: VOLUME_SECONDS * 1000,
             config: volume_config(&driver, fleet)?,
             ..VolumeRequest::default()
+        };
+        zfs_volume_lock(&driver, &self.pool, "ensure", || {
+            orbit_incus::volume_ensure(&request)
         })
         .map_err(incus_error)?;
         Ok(())
@@ -384,8 +441,9 @@ impl Inner {
         if self.names(&local)?.contains(&self.volume()) {
             self.remove()?;
         }
-        local
-            .volume_copy_local(
+        let driver = pool_driver(&self.pool, None).map_err(incus_error)?;
+        zfs_volume_lock(&driver, &self.pool, "volume_copy_local", || {
+            local.volume_copy_local(
                 &self.project,
                 &self.pool,
                 &format!("{source}/{snapshot}"),
@@ -393,7 +451,8 @@ impl Inner {
                 VolumeCopyScope::VolumeOnly,
                 deadline(VOLUME_SECONDS),
             )
-            .map_err(incus_error)?;
+        })
+        .map_err(incus_error)?;
         Ok(())
     }
 
@@ -404,8 +463,9 @@ impl Inner {
         if self.names(&local)?.contains(&self.volume()) {
             self.remove()?;
         }
-        local
-            .volume_copy_from(
+        let driver = pool_driver(&self.pool, None).map_err(incus_error)?;
+        zfs_volume_lock(&driver, &self.pool, "volume_copy_from", || {
+            local.volume_copy_from(
                 &source.project,
                 &pair.pool,
                 &format!("{}/{}", pair.volume, pair.snapshot),
@@ -414,7 +474,8 @@ impl Inner {
                 &self.volume(),
                 deadline(VOLUME_SECONDS),
             )
-            .map_err(incus_error)?;
+        })
+        .map_err(incus_error)?;
         Ok(())
     }
 
@@ -531,7 +592,11 @@ impl Inner {
     }
 
     pub(super) fn remove_at(&self, socket: Option<&str>) -> Result<bool, ActionError> {
-        let changed = orbit_incus::volume_ensure(&VolumeRequest {
+        let driver = match pool_driver(&self.pool, socket) {
+            Err(e) if e.code == "incus.pool_missing" => return Ok(false),
+            result => result.map_err(incus_error)?,
+        };
+        let request = VolumeRequest {
             socket: socket.map(str::to_owned),
             project: self.project.clone(),
             pool: self.pool.clone(),
@@ -540,6 +605,9 @@ impl Inner {
             timeout_ms: VOLUME_SECONDS * 1000,
             with_snapshots: true,
             ..VolumeRequest::default()
+        };
+        let changed = zfs_volume_lock(&driver, &self.pool, "remove", || {
+            orbit_incus::volume_ensure(&request)
         })
         .map_err(incus_error)?;
         Ok(changed > 0)
@@ -895,6 +963,39 @@ mod tests {
             memory: None,
             swap: None,
         }
+    }
+
+    #[test]
+    fn zfs_volume_lock_serializes_different_pools_and_bypasses_other_drivers() {
+        let (events, observed) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        std::thread::scope(move |scope| {
+            let first = events.clone();
+            scope.spawn(move || {
+                zfs_volume_lock("zfs", "pool-a", "migrate", || {
+                    first.send("entered").unwrap();
+                    done.recv().unwrap();
+                    first.send("pool-a").unwrap();
+                });
+            });
+            assert_eq!(observed.recv().unwrap(), "entered");
+            assert!(ZFS_VOLUME.try_lock().is_err());
+            scope.spawn(move || {
+                events.send("waiting").unwrap();
+                zfs_volume_lock("zfs", "pool-b", "restore", || {
+                    events.send("pool-b").unwrap();
+                });
+            });
+            assert_eq!(observed.recv().unwrap(), "waiting");
+            for driver in ["btrfs", "dir"] {
+                zfs_volume_lock(driver, "pool-b", "copy", || {
+                    assert!(ZFS_VOLUME.try_lock().is_err());
+                });
+            }
+            release.send(()).unwrap();
+            assert_eq!(observed.recv().unwrap(), "pool-a");
+            assert_eq!(observed.recv().unwrap(), "pool-b");
+        });
     }
 
     #[test]

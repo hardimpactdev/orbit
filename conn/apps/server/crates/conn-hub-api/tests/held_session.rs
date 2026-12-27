@@ -399,7 +399,7 @@ fn repeated_operations_are_paced_and_bounded_only_by_the_deadline() {
             ),
         ));
     }
-    replies.push((SESSION_PATH, answer(200, &held_answer("t3"))));
+    replies.push((SESSION_PATH, answer(200, &held_answer("third"))));
     let (result, trace) = drive(target(), None, replies);
     assert!(result.is_ok(), "held after three Operations");
     // poll 2 s each, plus a 2 s pause before re-reading after the second and third success.

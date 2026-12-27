@@ -235,7 +235,7 @@ test(
       });
 
       await section(observations, "an automated delivery says who saw its UI", async () => {
-        const seen = scriptedModel(w, "finish", 8118);
+        const seen = scriptedModel(w, "finish", 8120);
         ok("POST", "/ai-router", { cliproxy_url: seen.url, ...routerKeys });
         const body = { project_id: shop.id, title: "Proof automated task", brief: brief("The proof page lacks PROOF-EDIT-A."), objectives: [objective] };
         const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
@@ -279,6 +279,28 @@ test(
         await cancel(id);
         // The evidence outlives the copy it was made in.
         expect(page().status).toBe(200);
+      });
+
+      await section(observations, "a handoff corrected once", async () => {
+        const worker = scriptedModel(w, "handoff", 8118);
+        ok("POST", "/ai-router", { cliproxy_url: worker.url, ...routerKeys });
+        const earlier = kinds("tasks.check").map((op) => op.id);
+        // Nobody stands beside an automated task. Its first turn leaves a file uncommitted and writes no receipt.
+        const body = { project_id: shop.id, title: "Proof handoff task", mode: "automated", brief: brief("The proof page lacks PROOF-HANDOFF."), objectives: [objective] };
+        const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
+        ok("PATCH", "/tasks/" + id, { status: "todo" });
+        // The corrected commit is checked. This Hub has no GitHub App any more, so its publication ends the run.
+        await until("the end of the corrected handoff", 300, () => task(id).attention?.reason === "publish_failed");
+        const [check, ...others] = kinds("tasks.check").filter((op) => !earlier.includes(op.id));
+        expect([check.status, others]).toEqual(["succeeded", []]);
+        const deliveries = records(w, `SELECT commit_sha FROM task_handoffs WHERE task_id = ${id} AND kind = 'delivery'`);
+        expect(deliveries).toEqual([{ commit_sha: check.result.commit }]);
+        // One worker, two turns: the work, and the one correction that named both the path and the missing receipt.
+        const turns = records(w, `SELECT a.id, a.role, t.state FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${id} ORDER BY t.id`);
+        expect(turns.map(({ role, state }) => [role, state])).toEqual([["implementer", "accepted"], ["implementer", "accepted"]]);
+        expect(turns[0].id).toBe(turns[1].id);
+        expect(worker.hits()).toEqual({ correct: 1, leave: 1 });
+        await cancel(id);
       });
 
       await section(observations, "a failed turn keeps its typed reason", async () => {

@@ -2005,7 +2005,7 @@ mod tests {
         for query in [
             "lakebed #7484",
             "lakebed draft",
-            "lakebed t3",
+            "lakebed conn",
             "lake #7483 draft",
             "lakebed pr 7483",
         ] {

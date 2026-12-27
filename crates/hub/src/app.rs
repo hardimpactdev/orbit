@@ -1925,7 +1925,7 @@ mod tests {
             .await;
             run(&format!(
                 "INSERT INTO factory_main_repairs ({REPAIRS}) VALUES
-                    (3, 1, 'main', '{e}', 'lint', 41, 't3', NULL, NULL),
+                    (3, 1, 'main', '{e}', 'lint', 41, 't2b', NULL, NULL),
                     (4, 1, 'main', '{e}', 'test', 42, 't4', 't5', '{f}')",
                 e = "e".repeat(40),
                 f = "f".repeat(40),
@@ -2160,7 +2160,7 @@ mod tests {
                         ('r2', 'hub:status', 'GET', '/p', 'succeeded', '{}', 't'),
                         ('r3', 'node:list', 'GET', '/p', 'succeeded', '{}', 't');
                      INSERT INTO task_project_settings VALUES
-                        (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't3');
+                        (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't2b');
                      INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
                      INSERT INTO factory_dependency_merges VALUES (1, 11, 10, 0);
                      INSERT INTO factory_project_observations VALUES (2, 'acme/policy', 'main', 'sha', '{}', '[]', '[]');

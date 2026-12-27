@@ -336,7 +336,7 @@ async fn concurrent_saves_preserve_both_entries() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn reads_upstream_records_and_refuses_corruption_without_overwriting_it() {
-    let dir = TempDir::new("t3-valid");
+    let dir = TempDir::new("conn-valid");
     let record = json!({
         "version": 1,
         "logins": [{
@@ -372,7 +372,7 @@ async fn reads_upstream_records_and_refuses_corruption_without_overwriting_it() 
     .into_iter()
     .enumerate()
     {
-        let dir = TempDir::new(&format!("t3-corrupt-{idx}"));
+        let dir = TempDir::new(&format!("conn-corrupt-{idx}"));
         conn_support::secret_store::write(&dir.0.join("secrets"), "test-logins", bytes).unwrap();
         let app = AppHandle::boot_with_options(&dir.0, None, None)
             .await

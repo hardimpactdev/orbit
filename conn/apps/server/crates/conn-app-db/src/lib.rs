@@ -54,6 +54,11 @@ pub const APP_DB_FILE: &str = "app.sqlite";
 /// Advisory lock file serializing `migrate --force` across daemon and CLI processes (`0600`).
 pub const MIGRATE_LOCK_FILE: &str = "app.sqlite.migrate.lock";
 
+/// `APP_BASE_PATH` for an application without a state directory. Laravel reads `lang/*.json` under
+/// the base path when it builds any application, and its default is the working directory, which may
+/// be a user's project. Nothing can exist under a device file, so Laravel finds no files there.
+pub const NO_BASE_PATH: &str = "/dev/null";
+
 /// Optional callback that registers Laravel container services during boot.
 pub type ServiceConfigurator = Box<dyn FnOnce(&mut laravel::container::Registrar) + Send>;
 
@@ -157,6 +162,26 @@ impl fmt::Debug for AppHandle {
             .field("extra_routes", &self.extra_routes)
             .finish_non_exhaustive()
     }
+}
+
+/// Puts back the empty columns and the table that `2026_12_21_000012_drop_t3_auth` drops, as its
+/// statements name them, and forgets that it ran, so the next boot runs it again. Answers the
+/// column that marks the sessions it deletes.
+#[cfg(any(test, feature = "test-util"))]
+pub fn undo_auth_drop(db: &rusqlite::Connection) -> rusqlite::Result<String> {
+    let source = include_str!("../database/migrations/2026_12_21_000012_drop_t3_auth.rs");
+    let mut marked = String::new();
+    for sql in source.split('"') {
+        if let Some((table, column)) = sql.split_once(" DROP COLUMN ") {
+            db.execute_batch(&format!("{table} ADD COLUMN {column} BOOLEAN DEFAULT 0"))?;
+        } else if let Some(table) = sql.strip_prefix("DROP TABLE ") {
+            db.execute_batch(&format!("CREATE TABLE {table} (id TEXT PRIMARY KEY)"))?;
+        } else if let Some(rule) = sql.strip_prefix("DELETE FROM auth_sessions WHERE ") {
+            marked = rule.trim_end_matches(" = 1").to_owned();
+        }
+    }
+    db.execute_batch("DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth'")?;
+    Ok(marked)
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -504,6 +529,7 @@ pub fn build_ephemeral_router(
         ("APP_ENV", "testing".to_owned()),
         ("APP_DEBUG", "false".to_owned()),
         ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+        ("APP_BASE_PATH", NO_BASE_PATH.to_owned()),
         ("CACHE_STORE", "memory".to_owned()),
         ("SESSION_DRIVER", "memory".to_owned()),
         ("QUEUE_CONNECTION", "sync".to_owned()),
@@ -1128,7 +1154,7 @@ pub fn build_cli_application_ephemeral_with(
     connection.max_connections = 1;
 
     build_cli_app_with_connection(
-        String::new(),
+        NO_BASE_PATH.to_owned(),
         app_key,
         connection,
         discover_crate,
@@ -1354,6 +1380,256 @@ mod tests {
         rebooted.shutdown().await;
     }
 
+    /// Runs again as a child process, whose environment and working directory belong to another
+    /// Laravel project.
+    #[test]
+    fn embedded_db_ignores_foreign_env() {
+        const CHILD_STATE_DIR: &str = "CONN_TEST_FOREIGN_ENV_STATE_DIR";
+        let foreign_key = "f".repeat(32);
+        if let Some(state_dir) = std::env::var_os(CHILD_STATE_DIR) {
+            assert_foreign_env_ignored(Path::new(&state_dir), &foreign_key);
+            return;
+        }
+
+        let state = TempDir::new("foreign-env-state");
+        let project = TempDir::new("foreign-env-project");
+        let foreign_db = project.0.join("foreign.sqlite");
+        fs::write(&foreign_db, b"").expect("foreign database");
+        fs::write(project.0.join(".env"), "APP_NAME=foreign\nAPP_LOCALE=es\n").expect(".env");
+        // Not a translation file, so an application that reads it cannot start.
+        fs::create_dir(project.0.join("lang")).expect("lang");
+        fs::write(project.0.join("lang/en.json"), "[]").expect("lang/en.json");
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(&project.0)
+                .expect("list project")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "tests::embedded_db_ignores_foreign_env"])
+            .current_dir(&project.0)
+            .env(CHILD_STATE_DIR, &state.0)
+            .env("APP_NAME", "foreign")
+            .env("APP_ENV", "local")
+            .env("APP_DEBUG", "true")
+            .env("APP_KEY", &foreign_key)
+            .env("APP_PREVIOUS_KEYS", &foreign_key)
+            .env("APP_BASE_PATH", &project.0)
+            .env("APP_LOCALE", "es")
+            .env("APP_FALLBACK_LOCALE", "es")
+            .env("ASSET_URL", "https://cdn.example.test")
+            .env("DB_CONNECTION", "pgsql")
+            .env("DB_URL", "postgres://127.0.0.1:1/foreign")
+            .env("DATABASE_URL", "postgres://127.0.0.1:1/foreign")
+            .env("DB_DATABASE", &foreign_db)
+            .env("CACHE_STORE", "database")
+            .env("SESSION_DRIVER", "database")
+            .env("QUEUE_CONNECTION", "database")
+            .env("LARAVEL_CLOUD", "1")
+            .output()
+            .expect("run child");
+        assert!(
+            out.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the child ran this test"
+        );
+        assert_eq!(entries(), before, "the project gains no files");
+        assert_eq!(
+            fs::metadata(&foreign_db).expect("foreign database").len(),
+            0,
+            "the project's database is untouched"
+        );
+    }
+
+    fn assert_foreign_env_ignored(state_dir: &Path, foreign_key: &str) {
+        fn assert_config(app: &Application, foreign_key: &str) {
+            let config = app.config();
+            assert_eq!(config.app.name, "conn-server");
+            assert_eq!(config.app.env.as_str(), "production");
+            assert!(!config.app.debug, "debug stays off");
+            assert!(!config.app.laravel_cloud, "not Laravel Cloud");
+            assert_ne!(config.app.key.as_deref(), Some(foreign_key));
+            assert_eq!(config.app.asset_url, None);
+            assert_eq!(config.app.locale, "en");
+            assert_eq!(config.app.fallback_locale, "en");
+            assert_eq!(config.database.default, "sqlite");
+        }
+
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let app = AppHandle::boot(state_dir).await.expect("boot");
+                assert_config(app.app(), foreign_key);
+                assert_eq!(app.app().config().app.base_path, state_dir);
+                let file: String = app
+                    .scope(async || -> laravel::Result<String> {
+                        let rows = laravel::db::query!("PRAGMA database_list").select().await?;
+                        rows[0].try_get("file")
+                    })
+                    .await
+                    .expect("database file");
+                assert_eq!(
+                    fs::canonicalize(file).expect("open database"),
+                    fs::canonicalize(state_dir.join(APP_DB_FILE)).expect("app.sqlite")
+                );
+                app.shutdown().await;
+            });
+
+        let cli = build_cli_application_with(state_dir, None, None, Box::new(|_| {}))
+            .expect("CLI application");
+        assert_config(&cli, foreign_key);
+        let help = build_cli_application_ephemeral_with(None, None, Box::new(|_| {}))
+            .expect("the --help application ignores lang/ in the working directory");
+        assert_config(&help, foreign_key);
+        let _router = build_ephemeral_router(Box::new(|_| {}), Box::new(|_| {}))
+            .expect("the ephemeral router ignores lang/ in the working directory");
+    }
+
+    /// `app.sqlite` as `laravel-rust` 0.4.0 wrote it, with rows encrypted under a synthetic key.
+    #[tokio::test]
+    async fn encrypted_rows_survive_reopen_and_rotation() {
+        use laravel::model::create;
+        use models::{SecretRequest, TestLogin};
+
+        type Stored = Vec<(String, String)>;
+        type Read = Vec<Option<(String, Option<String>)>>;
+
+        /// Every migration with its batch, and every ciphertext, as the file holds them.
+        fn stored(path: &Path) -> (Stored, Stored) {
+            let db = rusqlite::Connection::open(path).expect("open app.sqlite");
+            let rows = |sql: &str| {
+                db.prepare(sql)
+                    .expect("prepare")
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .expect("query")
+                    .collect::<rusqlite::Result<Stored>>()
+                    .expect("rows")
+            };
+            (
+                rows("SELECT migration, id || ':' || batch FROM migrations ORDER BY id"),
+                rows(
+                    "SELECT login_id, password || '|' || COALESCE(otp_secret, '') FROM test_logins
+                     UNION ALL SELECT reference, value FROM secret_requests",
+                ),
+            )
+        }
+
+        /// The logins, oldest first. `None` is a row that this key cannot decrypt.
+        async fn logins(app: &AppHandle) -> Read {
+            app.scope(async || {
+                let mut read = Vec::new();
+                for id in ["login-040", "login-070"] {
+                    let row = TestLogin::query()
+                        .filter(TestLogin::login_id.eq(id))
+                        .first()
+                        .await;
+                    match row {
+                        Ok(None) => {}
+                        Ok(Some(row)) => read.push(Some((
+                            row.password.into_inner(),
+                            row.otp_secret.map(laravel::crypt::Encrypted::into_inner),
+                        ))),
+                        Err(error) => {
+                            let text = format!("{error:#}");
+                            assert!(
+                                text.contains("decoding column password: The MAC is invalid"),
+                                "a decryption failure: {text}"
+                            );
+                            assert!(!text.contains("synthetic-"), "no plaintext: {text}");
+                            read.push(None);
+                        }
+                    }
+                }
+                read
+            })
+            .await
+        }
+
+        let old = || {
+            Some((
+                "synthetic-password-040".to_owned(),
+                Some("synthetic-otp-040".to_owned()),
+            ))
+        };
+        let new = || Some(("synthetic-password-070".to_owned(), None));
+        let old_key = "c".repeat(32);
+        let new_key = "d".repeat(32);
+
+        let dir = TempDir::new("encrypted-rows");
+        let path = dir.0.join(APP_DB_FILE);
+        rusqlite::Connection::open(&path)
+            .expect("create app.sqlite")
+            .execute_batch(include_str!("../fixtures/app-sqlite-0.4.0.sql"))
+            .expect("load the 0.4.0 database");
+        let (migrations, old_rows) = stored(&path);
+        assert_eq!(migrations.len(), APP_MIGRATION_NAMES.len());
+
+        // The old key, twice: old rows decrypt and no migration runs again.
+        for _ in 0..2 {
+            let app = AppHandle::boot_with_options(&dir.0, Some(old_key.clone()), None)
+                .await
+                .expect("reopen");
+            assert_eq!(logins(&app).await, [old()]);
+            let secret = app
+                .scope(async || SecretRequest::query().first().await)
+                .await
+                .expect("read secret")
+                .expect("secret row");
+            assert_eq!(secret.value.into_inner(), "synthetic-secret-040");
+            app.shutdown().await;
+            assert_eq!(stored(&path), (migrations.clone(), old_rows.clone()));
+        }
+
+        // Rotated, with the old key as a previous key: both generations are readable.
+        let rotated = || {
+            AppHandle::boot_with_keys(&dir.0, Some(new_key.clone()), Some(old_key.clone()), None)
+        };
+        let app = rotated().await.expect("rotate");
+        app.scope(async || {
+            create!(TestLogin {
+                login_id: "login-070",
+                label: "Synthetic",
+                url: "https://example.test",
+                username: "synthetic-user",
+                password: "synthetic-password-070".to_owned(),
+                otp_secret: None,
+                created_by: "test",
+                created_at_iso: "2026-12-27T00:00:00.000Z",
+            })
+            .await
+        })
+        .await
+        .expect("write under the new key");
+        assert_eq!(logins(&app).await, [old(), new()]);
+        app.shutdown().await;
+        let rows = stored(&path);
+
+        // Without the old key its row fails to decrypt, and stays as it was.
+        let app = AppHandle::boot_with_options(&dir.0, Some(new_key.clone()), None)
+            .await
+            .expect("boot without the old key");
+        assert_eq!(logins(&app).await, [None, new()]);
+        app.shutdown().await;
+        assert_eq!(stored(&path), rows, "a failed read changes nothing");
+        assert!(old_rows.iter().all(|row| rows.1.contains(row)));
+
+        let app = rotated().await.expect("restore the previous key");
+        assert_eq!(logins(&app).await, [old(), new()]);
+        app.shutdown().await;
+        assert_eq!(stored(&path), rows);
+    }
+
     #[tokio::test]
     async fn drop_upstream_auth_preserves_native_sessions() {
         let dir = TempDir::new("auth-migration");
@@ -1364,16 +1640,14 @@ mod tests {
         app.shutdown().await;
         {
             let db = rusqlite::Connection::open(&path).unwrap();
-            db.execute_batch(
-                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
-                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
-                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
-                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);
-                 INSERT INTO auth_sessions
-                    (session_id, token_hash, subject, scopes_json, issued_at_ms, expires_at_ms, t3_signed)
+            let column = undo_auth_drop(&db).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO auth_sessions
+                    (session_id, token_hash, subject, scopes_json, issued_at_ms, expires_at_ms, {column})
                  VALUES ('native', 'hash', 'owner', '[]', 1, 200, 0),
                         ('old', 'legacy', 'owner', '[]', 1, 200, 1);"
-            ).unwrap();
+            ))
+            .unwrap();
         }
         let app = AppHandle::boot_with_options(&dir.0, None, None)
             .await
@@ -1389,8 +1663,15 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(hash, "hash");
-        assert!(db.prepare("SELECT t3_signed FROM auth_sessions").is_err());
-        assert!(db.prepare("SELECT * FROM auth_spent_t3_pairings").is_err());
+        let left: i64 = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'auth_spent%')
+                   + (SELECT COUNT(*) FROM pragma_table_info('auth_sessions') WHERE name LIKE '%signed')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "the table and the column are gone");
         app.shutdown().await;
     }
 

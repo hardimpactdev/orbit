@@ -143,7 +143,7 @@ rl.on("line", (line) => {
       path: `/tmp/rollout-${threadId}.jsonl`,
       cwd: activeCwd,
       cliVersion: "0.156.1",
-      originator: "t3code_desktop",
+      originator: "Conn",
       source: "vscode",
       canAcceptDirectInput: true,
       threadSource: null,

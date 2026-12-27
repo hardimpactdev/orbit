@@ -543,8 +543,9 @@ fn is_currency_symbol(c: char) -> bool {
 const REDACTED: &str = "[redacted]";
 
 /// Upstream's `CREDENTIAL_NAME`:
-/// `/^(authorization|proxy-authorization|cookie|set-cookie|x-t3-relay-.*)$|token|secret|
-/// signature|key|password|auth|credential|hmac|jwt|assertion/i`. Without the `u` flag, `i`
+/// `/^(authorization|proxy-authorization|cookie|set-cookie)$|token|secret|
+/// signature|key|password|auth|credential|hmac|jwt|assertion/i`, and the `x-<vendor>-relay-…`
+/// headers of any vendor, which carry a relay's delivery credential. Without the `u` flag, `i`
 /// folds ASCII letters only.
 fn is_credential_name(name: &str) -> bool {
     const PARTS: [&str; 10] = [
@@ -560,12 +561,14 @@ fn is_credential_name(name: &str) -> bool {
         "assertion",
     ];
     let lower = name.to_ascii_lowercase();
+    let of_a_relay = lower
+        .strip_prefix("x-")
+        .and_then(|rest| rest.split_once("-relay-"))
+        .is_some_and(|(vendor, _)| !vendor.is_empty());
     // `authorization` and `proxy-authorization` contain `auth`.
     lower == "cookie"
         || lower == "set-cookie"
-        || lower
-            .strip_prefix("x-t3-relay-")
-            .is_some_and(|rest| !rest.contains(is_line_terminator))
+        || of_a_relay
         || PARTS.iter().any(|part| lower.contains(part))
 }
 
@@ -1147,7 +1150,8 @@ mod tests {
             ("authorization", "Bearer h-secret"),
             ("x-hub-signature-256", "sha256=abc"),
             ("x-shopify-hmac-sha256", "shop-hmac"),
-            ("x-t3-relay-delivery", "relay-jwt"),
+            ("x-acme-relay-delivery", "relay-jwt"),
+            ("X-V2-Relay-Delivery", "mixed-case-jwt"),
             ("cf-access-jwt-assertion", "cf-jwt"),
         ]));
         let whole =
@@ -1159,6 +1163,7 @@ mod tests {
             "sha256=abc",
             "shop-hmac",
             "relay-jwt",
+            "mixed-case-jwt",
             "cf-jwt",
         ] {
             assert!(!whole.contains(secret), "{secret} leaked");

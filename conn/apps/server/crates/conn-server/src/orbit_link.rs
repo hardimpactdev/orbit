@@ -46,7 +46,7 @@ const MAX_LIST_PAGES: usize = 50;
 /// environment refuses it; then it is read again.
 pub(crate) const NO_EXPIRY_MS: u64 = 8_640_000_000_000_000;
 
-/// `OrbitGatewayError`: the Hub's code, or `gateway.unreachable` /
+/// `HubError`: the Hub's code, or `gateway.unreachable` /
 /// `gateway.response_invalid`. Never the Hub's body.
 #[derive(Clone, Debug)]
 pub(crate) struct HubError {
@@ -200,8 +200,7 @@ pub async fn send_json(
     Ok((response.status, response.text()))
 }
 
-/// The Hub client, as far as environment listing and held sessions need it
-/// (`createOrbitGatewayClient`).
+/// The Hub client, as far as environment listing and held sessions need it.
 pub(crate) struct Hub {
     transport: Transport,
 }

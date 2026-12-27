@@ -130,7 +130,7 @@ fn check(p: &Params) -> Result<(), String> {
 /// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, restarted}`: key names,
 /// never a value.
 pub fn sync_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
-    sync_params(ctx, checked_params(params)?)
+    sync_params(ctx, checked_params(params)?, &mut || Ok(()))
 }
 
 /// Updates the application .env for a Route domain staged while the Instance slept.
@@ -139,6 +139,7 @@ pub(super) fn set_route_app_url(
     instance_id: u64,
     application: &str,
     domain: &str,
+    ready: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let params = Params {
         instance_id,
@@ -152,12 +153,16 @@ pub(super) fn set_route_app_url(
         websocket_generation: None,
     };
     check(&params)?;
-    sync_params(ctx, params).map(drop)
+    sync_params(ctx, params, ready).map(drop)
 }
 
-fn sync_params(ctx: &Context, p: Params) -> Result<Value, String> {
+fn sync_params(
+    ctx: &Context,
+    p: Params,
+    ready: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Value, String> {
     let incus = Inner::node(None).map_err(|error| error.code)?;
-    sync_container(&incus, &Local::default(), &ctx.roles, p)
+    sync_container(&incus, &Local::default(), &ctx.roles, p, ready)
 }
 
 fn deadline() -> Instant {
@@ -169,6 +174,7 @@ fn sync_container(
     client: &Local,
     settings: &Settings,
     p: Params,
+    ready: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<Value, String> {
     let project = super::project_of(settings, p.instance_id)?;
     let name = container_name(p.instance_id);
@@ -220,15 +226,17 @@ fn sync_container(
     if p.websocket_generation.is_some() && !report.kept.is_empty() {
         return Err("env.write_failed: the application .env kept a websocket reference".into());
     }
-    if let Some((content, owner)) = &changed {
-        publish(client, &project, &name, &file, content, *owner)?;
-    }
     // A previous wake may have written the file but failed to refresh its services.
     let pending = p.websocket_generation.is_some()
         && websocket_path(settings, p.instance_id)
             .try_exists()
             .map_err(|error| error.to_string())?;
     let restarted = if changed.is_some() || pending {
+        // A failed readiness check must leave the change visible to the next wake.
+        ready()?;
+        if let Some((content, owner)) = &changed {
+            publish(client, &project, &name, &file, content, *owner)?;
+        }
         refresh_on(client, settings, &project, &name, &p.application)
             .map_err(|error| format!("env.runtime_refresh_failed: {error}"))?
     } else {
@@ -295,6 +303,7 @@ pub(super) fn apply_websocket(
     ctx: &Context,
     instance: u64,
     env: &InstanceEnv,
+    ready: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let p = Params {
         instance_id: instance,
@@ -312,7 +321,7 @@ pub(super) fn apply_websocket(
         websocket_generation: Some(env.generation),
     };
     check(&p)?;
-    let out = sync_params(ctx, p)?;
+    let out = sync_params(ctx, p, ready)?;
     match out["environment"]["status"].as_str() {
         Some("changed" | "unchanged") => Ok(()),
         _ => {
@@ -375,6 +384,7 @@ mod tests {
             &Local::at(&socket),
             &s,
             params(),
+            &mut || Ok(()),
         )
         .unwrap_err();
         assert!(error.starts_with("process.target_inactive:"));
@@ -404,6 +414,7 @@ mod tests {
             &Local::at(&socket),
             &settings,
             update,
+            &mut || Ok(()),
         )
         .unwrap();
 
@@ -420,6 +431,53 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn websocket_wake_waits_only_for_a_change_or_pending_refresh() {
+        let fake = orbit_incus::fake::Fake::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit-test");
+        s.state = dir.path().to_str().unwrap().to_owned();
+        let project = super::super::project(&s);
+        fake.insert(
+            &format!("/1.0/instances/instance-7?project={project}"),
+            json!({"status": "Running"}),
+        );
+        let url = format!(
+            "/1.0/instances/instance-7/files?project={project}&path=%2Fsrv%2Fworkspace%2F.env"
+        );
+        fake.put_guest_file(&url, (1000, 1000, 0o600), b"REVERB_APP_ID=current\n");
+        let socket = fake.socket();
+        let apply = |value| {
+            let mut update = params();
+            update.set = vec![pair("REVERB_APP_ID", value)];
+            update.websocket_generation = Some(2);
+            sync_container(
+                &Inner::node(Some(&socket)).unwrap(),
+                &Local::at(&socket),
+                &s,
+                update,
+                &mut || Err("waiting for systemd".into()),
+            )
+        };
+        assert_eq!(
+            apply("current").unwrap()["environment"]["status"],
+            "unchanged"
+        );
+        assert_eq!(apply("changed").unwrap_err(), "waiting for systemd");
+        keep_websocket(
+            &s,
+            7,
+            &InstanceEnv {
+                generation: 2,
+                application: APP.into(),
+                values: Default::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(apply("current").unwrap_err(), "waiting for systemd");
+        assert!(pending_websocket(&s, 7).unwrap().is_some());
     }
 
     /// Reads one typed client request without needing an Incus daemon.
@@ -481,6 +539,7 @@ mod tests {
             &Local::at(socket),
             &settings("orbit-test"),
             params(),
+            &mut || Ok(()),
         );
         worker.join().unwrap();
         result

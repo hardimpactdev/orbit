@@ -55,7 +55,7 @@ function writeFile(file, body, mode = 0o644) {
  * - `<root>/stubs` (stand-in uname, mktemp, ditto, plutil, codesign, security)
  */
 function setupFixture(t, {
-  versionLine = `conn-server ${V} (T3 server 0.0.1 contract, contract digest 0123456789ab)`,
+  versionLine = `conn-server ${V} (upstream server 0.0.1 contract, contract digest 0123456789ab)`,
   exeBytes = ARM64_MACHO,
   exeMode = 0o755,
   iconMode = 0o644,

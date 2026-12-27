@@ -2,30 +2,11 @@
 //! and only an explicit destination snapshot can become a generation.
 use super::{
     ActionError, MARK, Part, Plan, Store, Ticket, deadline, digest, incus_error, invalid,
-    nested_fleet, replica,
+    nested_fleet, replica, zfs_volume_lock,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
-};
-
-type Volume = (String, String, String);
-static MIGRATIONS: Mutex<BTreeMap<Volume, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
-
-fn migration_lock(key: Volume) -> Arc<Mutex<()>> {
-    let mut locks = MIGRATIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.retain(|_, lock| lock.strong_count() != 0);
-    let entry = locks.entry(key).or_default();
-    entry.upgrade().unwrap_or_else(|| {
-        let lock = Arc::new(Mutex::new(()));
-        *entry = Arc::downgrade(&lock);
-        lock
-    })
-}
+use std::{collections::BTreeMap, time::Instant};
 
 const OWNER: &str = "user.orbit.replica_stage";
 const INCOMPLETE: &str = "user.orbit.replica_incomplete";
@@ -35,7 +16,15 @@ pub(super) enum Side {
     Destination,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preparation {
+    Cold,
+    Refresh,
+    Recover,
+}
+
 pub(super) struct Stage<'a> {
+    side: Side,
     store: &'a Store,
     plan: &'a Plan,
     pub(super) name: String,
@@ -55,6 +44,7 @@ impl<'a> Stage<'a> {
             Side::Destination => ("destination", format!("inner-stage-{id}")),
         };
         Ok(Self {
+            side,
             store,
             plan,
             name,
@@ -112,12 +102,19 @@ impl<'a> Stage<'a> {
         let Some((_, tag)) = self.owned()? else {
             return Ok(());
         };
-        let removed = self.store.local.change::<Value>(
-            "DELETE",
-            &self.path(&self.name),
-            None,
-            Some(&tag),
-            deadline(600),
+        let removed = zfs_volume_lock(
+            &self.store.driver()?,
+            &self.store.pool,
+            "remove_stage",
+            || {
+                self.store.local.change::<Value>(
+                    "DELETE",
+                    &self.path(&self.name),
+                    None,
+                    Some(&tag),
+                    deadline(600),
+                )
+            },
         );
         // A concurrent 404 or a lost delete receipt is clean only after a fresh read.
         if self.owned()?.is_some() {
@@ -163,21 +160,48 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
-    fn prepare(&self) -> Result<bool, ActionError> {
+    fn prepare(&self) -> Result<Preparation, ActionError> {
+        let start = Instant::now();
+        let result = self.prepare_owned();
+        tracing::info!(stage = %self.name, stage_prepare_ms = start.elapsed().as_millis(), "prepare inner stage");
+        result
+    }
+
+    fn prepare_owned(&self) -> Result<Preparation, ActionError> {
         let Some((mut meta, tag)) = self.owned()? else {
-            return Ok(false);
+            return Ok(Preparation::Cold);
         };
-        if !self.compatible(&meta) || meta["config"].get(INCOMPLETE).is_some() {
+        let incomplete = meta["config"].get(INCOMPLETE).is_some();
+        // Destination generations can pin snapshots and prevent rollback.
+        if !self.compatible(&meta) || (incomplete && matches!(self.side, Side::Destination)) {
             self.remove()?;
-            return Ok(false);
+            return Ok(Preparation::Cold);
         }
-        meta["config"][INCOMPLETE] = json!("true");
-        self.update(&self.name, &meta, &tag)?;
+        if meta["config"][INCOMPLETE] != "true" {
+            meta["config"][INCOMPLETE] = json!("true");
+            self.update(&self.name, &meta, &tag)?;
+        }
+        if let Err(error) = self.prune_retake() {
+            if !incomplete {
+                return Err(error);
+            }
+            tracing::warn!(stage = %self.name, code = error.code(), "cannot prepare incomplete source snapshots, rebuilding");
+            self.remove()?;
+            return Ok(Preparation::Cold);
+        }
+        Ok(if incomplete {
+            Preparation::Recover
+        } else {
+            Preparation::Refresh
+        })
+    }
+
+    fn prune_retake(&self) -> Result<(), ActionError> {
         // A retake has the same name but a different ZFS GUID.
         if self.snapshots(&self.name)?.contains(&self.plan.snapshot) {
             self.prune(&self.plan.snapshot)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn receiver(&self, refresh: bool) -> Value {
@@ -247,17 +271,18 @@ impl<'a> Stage<'a> {
                 self.prune(name)?;
             }
         }
-        self.store
-            .local
-            .volume_restore(
+        let (_, tag) = self.owned()?.ok_or_else(invalid)?;
+        zfs_volume_lock("zfs", &self.store.pool, "restore", || {
+            self.store.local.volume_restore(
                 &self.store.project,
                 &self.store.pool,
                 &self.name,
                 seed,
-                &self.owned()?.ok_or_else(invalid)?.1,
+                &tag,
                 deadline(600),
             )
-            .map_err(incus_error)?;
+        })
+        .map_err(incus_error)?;
         self.finish()
     }
 
@@ -300,19 +325,8 @@ impl<'a> Stage<'a> {
         if digest(&snapshot, &self.plan.snapshot)? != expected {
             return Err(invalid());
         }
-        // No instance lock during a potentially full local copy. Hub rechecks both halves.
-        let lock = migration_lock((
-            self.store.project.clone(),
-            self.store.pool.clone(),
-            live.clone(),
-        ));
-        self.copy_local(base_snapshot, |body| {
-            // Incus freezes the live filesystem on each attempt, including a cold retry.
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            migrate(&live, body)
-        })?;
+        // Only ZFS reaches here. The host-wide lock also serializes freezes of the same live volume.
+        self.copy_local(base_snapshot, |body| migrate(&live, body))?;
         Ok(true)
     }
 
@@ -321,15 +335,30 @@ impl<'a> Stage<'a> {
         base_snapshot: Option<&str>,
         mut migrate: impl FnMut(&Value) -> Result<(), orbit_incus::Failure>,
     ) -> Result<(), ActionError> {
-        let refresh = self.prepare()?;
-        match migrate(&self.receiver(refresh)) {
-            Err(e) if refresh && e.code == "incus.guid_mismatch" => {
+        let preparation = self.prepare()?;
+        let mut attempt = |refresh| {
+            let body = self.receiver(refresh);
+            let start = Instant::now();
+            let result = zfs_volume_lock("zfs", &self.store.pool, "migrate", || migrate(&body));
+            tracing::info!(stage = %self.name, refresh, stage_migrate_ms = start.elapsed().as_millis(), "migrate inner stage");
+            result
+        };
+        let was_incomplete = preparation == Preparation::Recover;
+        let refresh = preparation != Preparation::Cold;
+        let recovered = match attempt(refresh) {
+            Ok(()) => was_incomplete,
+            Err(e) if was_incomplete || (refresh && e.code == "incus.guid_mismatch") => {
+                tracing::warn!(stage = %self.name, code = e.code, was_incomplete, "source refresh failed, rebuilding once");
                 self.remove()?;
-                migrate(&self.receiver(false)).map_err(incus_error)?;
+                attempt(false).map_err(incus_error)?;
+                false
             }
-            result => result.map_err(incus_error)?,
-        }
-        self.sanitize(base_snapshot)
+            Err(e) => return Err(incus_error(e).into()),
+        };
+        let start = Instant::now();
+        let result = self.sanitize(base_snapshot);
+        tracing::info!(stage = %self.name, stage_sanitize_ms = start.elapsed().as_millis(), incomplete_recovered = recovered && result.is_ok(), "sanitize inner stage");
+        result
     }
 
     pub(super) fn pull(&self, ticket: &Ticket) -> Result<(), ActionError> {
@@ -343,14 +372,20 @@ impl<'a> Stage<'a> {
         &self,
         receive: impl FnOnce(&str, &Value) -> Result<(), ActionError>,
     ) -> Result<(), ActionError> {
-        let refresh = self.prepare()?;
+        let body = self.receiver(self.prepare()? != Preparation::Cold);
         let path = format!(
             "/1.0/storage-pools/{}/volumes/custom?project={}",
             self.store.pool, self.store.project
         );
-        receive(&path, &self.receiver(refresh))?;
+        let start = Instant::now();
+        let result = receive(&path, &body);
+        tracing::info!(stage = %self.name, stage_receive_ms = start.elapsed().as_millis(), "receive inner stage");
+        result?;
         self.finish()?;
-        self.materialize(&path)
+        let start = Instant::now();
+        let result = self.materialize(&path);
+        tracing::info!(stage = %self.name, stage_materialize_ms = start.elapsed().as_millis(), "materialize inner stage");
+        result
     }
 
     fn materialize(&self, path: &str) -> Result<(), ActionError> {
@@ -360,10 +395,12 @@ impl<'a> Stage<'a> {
         // A tip copy leaves an internal @copy snapshot blocking the next refresh.
         let body = json!({"name":name,"type":"custom","content_type":"filesystem","config":config,
             "source":{"type":"copy","pool":self.store.pool,"name":format!("{}/{}",self.name,self.plan.snapshot),"volume_only":true}});
-        self.store
-            .local
-            .change("POST", path, Some(&body), None, deadline(1800))
-            .map_err(incus_error)?;
+        zfs_volume_lock("zfs", &self.store.pool, "materialize", || {
+            self.store
+                .local
+                .change("POST", path, Some(&body), None, deadline(1800))
+        })
+        .map_err(incus_error)?;
         let (mut meta, tag) = self
             .store
             .local
@@ -389,7 +426,7 @@ impl<'a> Stage<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{plan, put_receive, source_pair};
+    use super::super::tests::{plan, put_receive, source_pair, stage_store};
     use super::*;
     use std::sync::{
         Barrier,
@@ -397,7 +434,124 @@ mod tests {
     };
 
     #[test]
-    fn source_serializes_only_migrations_from_the_same_live_volume() {
+    fn incomplete_source_prunes_retake_and_clears_marker_only_after_restore() {
+        let fake = orbit_incus::fake::Fake::new();
+        let store = stage_store(&fake);
+        let p = plan();
+        let stage = Stage::new(&store, &p, Side::Source).unwrap();
+        let path = stage.path(&stage.name);
+        let previous = "seed-1111111";
+        put_receive(
+            &fake,
+            &stage.receiver(false),
+            &[(previous, 1), (&p.snapshot, 2)],
+        );
+        stage
+            .copy_local(None, |body| {
+                assert_eq!(body["source"]["refresh"], true);
+                assert_eq!(body["config"][INCOMPLETE], "true");
+                assert_eq!(fake.doc(&path).unwrap()["config"][INCOMPLETE], "true");
+                assert_eq!(stage.snapshots(&stage.name).unwrap(), [previous]);
+                put_receive(&fake, body, &[(&p.snapshot, 3)]);
+                Ok(())
+            })
+            .unwrap();
+        let calls = fake.calls();
+        let writes: Vec<_> = calls
+            .iter()
+            .filter(|c| c.target == path && c.method != "GET")
+            .collect();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].body, json!({"restore": p.snapshot}));
+        assert!(writes[1].body["config"].get(INCOMPLETE).is_none());
+        assert!(stage.ready_snapshots().is_ok());
+    }
+
+    #[test]
+    fn incomplete_source_rebuilds_once_on_any_refresh_error() {
+        for code in ["incus.guid_mismatch", "incus.api_failed"] {
+            let fake = orbit_incus::fake::Fake::new();
+            let store = stage_store(&fake);
+            let p = plan();
+            let stage = Stage::new(&store, &p, Side::Source).unwrap();
+            let path = stage.path(&stage.name);
+            put_receive(&fake, &stage.receiver(false), &[]);
+            let mut attempts = Vec::new();
+            stage
+                .copy_local(None, |body| {
+                    let refresh = body["source"]["refresh"].as_bool().unwrap();
+                    attempts.push(refresh);
+                    assert_eq!(fake.doc(&path).is_some(), refresh);
+                    if refresh {
+                        return Err(orbit_incus::Failure {
+                            code,
+                            detail: String::new(),
+                        });
+                    }
+                    put_receive(&fake, body, &[(&p.snapshot, 2)]);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(attempts, [true, false]);
+            assert!(stage.ready_snapshots().is_ok());
+        }
+    }
+
+    #[test]
+    fn incomplete_source_with_unreadable_snapshots_rebuilds_cold() {
+        let fake = orbit_incus::fake::Fake::new();
+        let store = stage_store(&fake);
+        let p = plan();
+        let stage = Stage::new(&store, &p, Side::Source).unwrap();
+        put_receive(&fake, &stage.receiver(false), &[]);
+        let list = stage.path(&format!("{}/snapshots", stage.name));
+        fake.insert(&list, json!(["invalid-snapshot-url"]));
+        stage
+            .copy_local(None, |body| {
+                assert_eq!(body["source"]["refresh"], false);
+                assert!(fake.doc(&stage.path(&stage.name)).is_none());
+                // The fake keeps the malformed listing separately from the deleted volume.
+                store
+                    .local
+                    .change::<Value>("DELETE", &list, None, None, deadline(5))?;
+                put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn incompatible_source_and_incomplete_destination_are_replaced_before_transfer() {
+        let fake = orbit_incus::fake::Fake::new();
+        let store = stage_store(&fake);
+        let p = plan();
+        let source = Stage::new(&store, &p, Side::Source).unwrap();
+        let mut bad = source.receiver(false);
+        bad["config"]["size"] = json!("1MiB");
+        put_receive(&fake, &bad, &[]);
+        source
+            .copy_local(None, |body| {
+                assert_eq!(body["source"]["refresh"], false);
+                assert!(fake.doc(&source.path(&source.name)).is_none());
+                put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                Ok(())
+            })
+            .unwrap();
+
+        let destination = Stage::new(&store, &p, Side::Destination).unwrap();
+        put_receive(&fake, &destination.receiver(false), &[]);
+        destination
+            .receive(|_, body| {
+                assert_eq!(body["source"]["refresh"], false);
+                assert!(fake.doc(&destination.path(&destination.name)).is_none());
+                put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn source_serializes_concurrent_migrations_on_the_same_zfs_pool() {
         let fake = orbit_incus::fake::Fake::new();
         let p = plan();
         let (store, identity) = source_pair(&fake, &p);
@@ -407,11 +561,14 @@ mod tests {
         );
         let stage = Stage::new(&store, &p, Side::Source).unwrap();
         fake.insert(&stage.path("inner-1"), stage.receiver(false));
-        let key = |live: &str| (store.project.clone(), store.pool.clone(), live.to_owned());
-        let start = Barrier::new(2);
+        fake.insert(&stage.path("inner-2"), stage.receiver(false));
+        let snapshot = store.read(Part::Inner, "inner-1", &p.snapshot).unwrap();
+        fake.insert(&store.path(Part::Inner, "inner-2", &p.snapshot), snapshot);
+        let start = Barrier::new(3);
         let active = AtomicBool::new(false);
-        let copy = |destination: &str| {
+        let copy = |id, destination: &str| {
             let mut plan = p.clone();
+            plan.instance_id = id;
             plan.destination = destination.into();
             let stage = Stage::new(&store, &plan, Side::Source).unwrap();
             start.wait();
@@ -419,8 +576,7 @@ mod tests {
                 stage
                     .source_with(identity.inner.as_deref().unwrap(), None, |live, body| {
                         assert!(!active.swap(true, Ordering::SeqCst));
-                        assert!(migration_lock(key(live)).try_lock().is_err());
-                        assert!(migration_lock(key("inner-2")).try_lock().is_ok());
+                        assert_eq!(live, nested_fleet::volume(id));
                         put_receive(&fake, body, &[(&p.snapshot, 1)]);
                         active.store(false, Ordering::SeqCst);
                         Ok(())
@@ -429,10 +585,9 @@ mod tests {
             );
         };
         std::thread::scope(|scope| {
-            scope.spawn(|| copy("two"));
-            copy("three");
+            scope.spawn(|| copy(1, "two"));
+            scope.spawn(|| copy(1, "three"));
+            copy(2, "two");
         });
-        let _other = migration_lock(key("inner-2"));
-        assert!(!MIGRATIONS.lock().unwrap().contains_key(&key("inner-1")));
     }
 }

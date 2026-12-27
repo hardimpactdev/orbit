@@ -7139,7 +7139,7 @@ mod tests {
         let uid = env.primary_user_uid().unwrap();
         let live_app = env.system_applications_dir.join("Conn Server.app");
         let live_exec_path = live_app.join("Contents/MacOS/conn-server");
-        let target = format!("gui/{uid}/com.nckrtl.conn-server");
+        let target = format!("gui/{uid}/dev.hardimpact.conn.server");
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
         verifier.running.store(true, Ordering::SeqCst);
         verifier.set_launchd_job(
@@ -7306,11 +7306,7 @@ mod tests {
 
     #[tokio::test]
     async fn conn_server_restart_requested_and_done_kickstarts_running_job() {
-        for label in [
-            "dev.hardimpact.conn.server",
-            "com.nckrtl.conn-server",
-            "com.t3tools.t3code.service",
-        ] {
+        for label in ["dev.hardimpact.conn.server", "com.nckrtl.conn-server"] {
             let (fetcher, server, orders) =
                 spawn_conn_server_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
             let tmp = tempfile::tempdir().unwrap();
@@ -7452,7 +7448,7 @@ mod tests {
         let uid = env.primary_user_uid().unwrap();
         let live_app = env.system_applications_dir.join("Conn Server.app");
         let live_exec = live_app.join("Contents/MacOS/conn-server");
-        let target = format!("gui/{uid}/com.t3tools.t3code.service");
+        let target = format!("gui/{uid}/com.nckrtl.conn-server");
         let verifier = Arc::new(FakeVerifier::new(live_app));
 
         // Seed v1 then upgrade to v2 (no job loaded yet) so 1 rollback copy (v1) exists on disk.

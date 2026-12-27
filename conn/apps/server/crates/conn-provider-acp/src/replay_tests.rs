@@ -32,11 +32,27 @@ fn read_golden(flavor: &str, name: &str) -> Value {
         env!("CARGO_MANIFEST_DIR")
     );
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let text = with_prefix(&text, "conn", "-xai-prompt-");
     let mut golden: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
     if flavor == "grok" {
         mark_session_model(&mut golden);
     }
     golden
+}
+
+/// A recording's names that end in `shared`, with the word before it as Conn writes it today. The
+/// recordings keep the word of their day.
+pub(crate) fn with_prefix(recorded: &str, prefix: &str, shared: &str) -> String {
+    let mut parts: Vec<&str> = recorded.split(shared).collect();
+    let last = parts.pop().unwrap_or_default();
+    let mut named = String::new();
+    for part in parts {
+        named.push_str(part.trim_end_matches(|c: char| c.is_ascii_alphanumeric()));
+        named.push_str(prefix);
+        named.push_str(shared);
+    }
+    named.push_str(last);
+    named
 }
 
 /// Upstream recorded `grok-build` as the session's own model, whatever it was. A thread, and a
@@ -1116,7 +1132,7 @@ async fn antigravity_reports_the_model_agy_executed() {
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(
         logs.join("transcript.jsonl"),
-        "{\"step_index\":0,\"type\":\"USER_INPUT\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-test-high\",\"content\":\"T3 READY\"}\n",
+        "{\"step_index\":0,\"type\":\"USER_INPUT\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-test-high\",\"content\":\"CONN READY\"}\n",
     )
     .unwrap();
     let mut fixture = antigravity_one_turn("Say ready", &[], Vec::new(), true);

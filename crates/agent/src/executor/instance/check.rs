@@ -22,7 +22,6 @@ use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
     instance_check::{Check, Commit, MergeRound, REPORT_BYTES},
-    preview::TOOLING,
 };
 use serde_json::{Value, json};
 
@@ -100,13 +99,12 @@ struct Instance<'a> {
 }
 
 impl Instance<'_> {
-    /// The paths `query` answers about the checkout's commits, or `None` when Git cannot.
-    fn paths(&self, query: HistoryQuery) -> Option<Vec<String>> {
+    /// What Git answers `query` about the checkout's commits, or `None` when it cannot.
+    fn history(&self, query: HistoryQuery) -> Option<Answer> {
         let read = HistoryInput::new(self.workspace, vec![query])
             .and_then(|input| history_read(&NodeSystem::new(), &input.at(self.at.clone())));
-        match read.map(|history| history.answers.into_iter().next()) {
-            Ok(Some(Answer::Paths(paths))) => Some(paths),
-            Ok(_) => None,
+        match read {
+            Ok(history) => history.answers.into_iter().next(),
             Err(failure) => {
                 tracing::warn!(
                     code = failure.code,
@@ -192,20 +190,26 @@ impl Steps for Instance<'_> {
 
     fn changed_paths(&self, base: &Commit, candidate: &Commit) -> Option<Vec<String>> {
         let range = [base, candidate].map(|commit| commit.as_str().to_owned());
-        self.paths(HistoryQuery::ChangedPaths(range))
+        match self.history(HistoryQuery::ChangedPaths(range))? {
+            Answer::Paths(paths) => Some(paths),
+            _ => None,
+        }
     }
 
-    fn browser_modules(
+    fn files(
         &self,
         base: &Commit,
         candidate: &Commit,
         paths: &[&str],
-    ) -> Option<Vec<String>> {
-        self.paths(HistoryQuery::Lacking {
+    ) -> Option<Vec<(String, String)>> {
+        let query = HistoryQuery::Files {
             commits: [base, candidate].map(|commit| commit.as_str().to_owned()),
-            pattern: TOOLING.to_owned(),
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-        })
+        };
+        match self.history(query)? {
+            Answer::Files(files) => Some(files),
+            _ => None,
+        }
     }
 
     fn run(
@@ -544,6 +548,18 @@ mod tests {
                 "const [, , tag] = process.argv;\n",
             ),
             ("helpers/pack.cjs", "const fs = require('fs');\n"),
+            (
+                "scripts/release.ts",
+                "import { execa } from 'execa'\nawait execa('npm', ['publish'])\n",
+            ),
+            (
+                "scripts/build-icons.mjs",
+                "import { icons } from '@acme/icons';\nawait icons.write('dist');\n",
+            ),
+            (
+                "tools/codegen.js",
+                "const { generate } = require('@acme/schema');\ngenerate();\n",
+            ),
         ];
         for tool in tools {
             assert_eq!(classify(&[tool]), Vec::<String>::new(), "{}", tool.0);
@@ -564,12 +580,44 @@ mod tests {
                 "conn/tools/panel-starter/src/notes.ts",
                 "export const notes = [];\n",
             ),
+            (
+                "helpers/exit-code.ts",
+                "export function render(process: {exitCode: number}) { document.body.textContent = String(process.exitCode) }\n",
+            ),
+            (
+                "helpers/file.ts",
+                "import type { Stats } from 'node:fs';\nexport const size = (file: Stats) => `${file.size} B`;\n",
+            ),
         ];
         for view in views {
             assert_eq!(classify(&[view]), [view.0]);
         }
         let mixed: Vec<_> = tools.into_iter().chain(views).collect();
         assert_eq!(classify(&mixed).len(), views.len());
+        // A page's module that becomes a tool leaves the page, and so does one that goes.
+        git(root, &["checkout", "-q", "-B", "task", &base]);
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        for path in ["scripts/menu.js", "scripts/gone.js"] {
+            std::fs::write(root.join(path), menu).unwrap();
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "page"]);
+        let from = git(root, &["rev-parse", "HEAD"]);
+        std::fs::write(root.join("scripts/menu.js"), server).unwrap();
+        std::fs::remove_file(root.join("scripts/gone.js")).unwrap();
+        git(root, &["commit", "-qam", "tool"]);
+        let mut order = order(
+            root,
+            &git(root, &["rev-parse", "HEAD"]),
+            Some("task"),
+            "true",
+        );
+        order.preview_base = Commit::parse(&from);
+        let left = check_with(root, "/nonexistent", &order)
+            .unwrap()
+            .preview
+            .unwrap();
+        assert_eq!(left.paths, ["scripts/gone.js", "scripts/menu.js"]);
     }
 
     fn check(workspace: &Path, commit: &str, branch: Option<&str>, command: &str) -> Checked {

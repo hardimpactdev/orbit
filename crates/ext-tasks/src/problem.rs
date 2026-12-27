@@ -204,7 +204,7 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
         ),
         AttentionReason::UnsavedWork => text(
             "Unsaved work",
-            "Orbit kept the task's machine because it may hold work that is saved nowhere else. Push that work and end the task again, or force the end to discard it.",
+            "Orbit kept the task's machine because it may hold work that is saved nowhere else. Look at that work and start the task again, or save it elsewhere and end the task again.",
         ),
         AttentionReason::BlockerEnded => text(
             "Waits for a task that did not complete",

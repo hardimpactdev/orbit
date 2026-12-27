@@ -28,6 +28,12 @@ uuid.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 flate2 = "1"
+# Tells a command line module from a browser one in a delivery's diff: types and scopes need a real parser.
+oxc_allocator = "0.164"
+oxc_ast = "0.164"
+oxc_parser = "0.164"
+oxc_semantic = "0.164"
+oxc_span = "0.164"
 plist = "1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }

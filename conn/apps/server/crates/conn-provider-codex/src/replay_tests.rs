@@ -2275,7 +2275,7 @@ fn a_turn_without_model_notifications_names_the_loaded_else_the_requested_model(
     assert_model(&turn, "requested");
     // A model Codex reports wins over the request, and stays for the next turn.
     mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}, "model": "loaded"}));
-    for id in ["t2", "t3"] {
+    for id in ["t2", "third"] {
         let turn = completed_turn(&mut mapper, id, "requested", &[]);
         assert_model(&turn, "loaded");
     }
@@ -2301,7 +2301,7 @@ fn a_rerouted_model_stays_until_codex_reports_another() {
     assert_model(&turn, "routed");
     let turn = completed_turn(&mut mapper, "t2", "asked", &[]);
     assert_model(&turn, "routed");
-    let turn = completed_turn(&mut mapper, "t3", "asked", &[settings("set")]);
+    let turn = completed_turn(&mut mapper, "third", "asked", &[settings("set")]);
     assert_model(&turn, "set");
     let turn = completed_turn(&mut mapper, "t4", "asked", &[]);
     assert_model(&turn, "set");

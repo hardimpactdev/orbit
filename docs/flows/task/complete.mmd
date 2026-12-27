@@ -54,9 +54,10 @@ sequenceDiagram
       %%> What it does:
       %%> - finds a copy created just before a Hub restart by its reserved name, even when its ID was never recorded
       opt the Instance exists
-        alt merged and parked with no running wake, except a Mac with Project teardown steps
+        alt merged and parked with no running wake at the published commit, except a Mac with Project teardown steps
           G->>D: Finish without a task wake, slot claim or work read<br/>use the history saved at park
           %%> What it does:
+          %%> - the last commit the task delivered, checked or approved must be the recorded published one, and its handoff must have found no other local work (a published update carried on GitHub counts as the delivery it updates): no stash and no commit on another branch or in another checkout. An interactive delivery and a record without that proof do not qualify. Any later implementer turn ends the proof when it is sent, also when a green rerun gives its repair up and restores the approval. A turn without an accepted handoff, or a newer commit whose check or publication failed, may exist only in the Instance: the Instance then wakes once and its work is read first
           %%> - clear any queued completion and its wake request and release its slot. A running wake keeps the end until it resumes
         else force is not set
           G->>I: Read its unsaved work<br/>task.work · Conn Server GET /api/orbit/work · awake Instance only
@@ -64,9 +65,10 @@ sequenceDiagram
           %%> - the Orbit Agent reads Conn Server's snapshot with a read-only session within 20 s; it never wakes the Instance
           %%> - Conn Server's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Hub checks that the task checkout is reported and clean, and that no other checkout holds work
           alt work is safe
+            %%> - This read is independent of the one that accepted the handoff (see `task/lifecycle`), which proves nothing about work left since. An `unsaved_work` a handoff left is checked again here.
             %%> - Commits reported as unpushed are safe only if confined to the current branch at the recorded published HEAD with no additional local work.
             I-->>G: Clean<br/>nothing unsaved
-          else safety wake unspent and the Instance is busy or a parked Mac needs teardown steps
+          else safety wake unspent and the Instance is busy, its work is not known to be published or a parked Mac needs teardown steps
             G->>D: Record the pending teardown<br/>end · spent safety wake · wake request
             G-)I: Request one wake without the task lock<br/>tasks.wake · 60 s after admission · see task/park-and-wake
             G--xC: Operation failed<br/>tasks.instance_waking
@@ -80,6 +82,7 @@ sequenceDiagram
             G->>D: Keep the Instance and flag it<br/>needs_attention unsaved_work · what was found
             G--xC: Operation failed<br/>tasks.unsaved_work
             %%> Errors:
+            %%> - The message quotes file names and withholds one that looks like a credential.
             %%> - Uncommitted, untracked, unsaved commits or stashes, missing task checkout or incomplete work information hold removal.
             %%> - Preserve the work before retrying task:complete. Use force only to discard remaining work.
           end

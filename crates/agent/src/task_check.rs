@@ -14,6 +14,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::module_kind;
+
 use orbit_proto::ActionError;
 use orbit_proto::instance_check::{
     Check, CheckReport, Checked, Commit, MergeRound, OBJECTIVE_OUTPUT_BYTES, ObjectiveResult,
@@ -100,14 +102,14 @@ pub trait Steps {
     fn changed_paths(&self, _base: &Commit, _candidate: &Commit) -> Option<Vec<String>> {
         None
     }
-    /// Those of the modules `paths` that no command line runs ([`orbit_proto::preview::TOOLING`]) in either commit, or `None` when they
-    /// cannot be read. Asked only for a change whose paths alone do not tell.
-    fn browser_modules(
+    /// The text of the files `paths` in both commits, each with its path, or `None` when they cannot be read. Asked only
+    /// for a change whose paths alone do not tell whether a page loads it.
+    fn files(
         &self,
         _base: &Commit,
         _candidate: &Commit,
         _paths: &[&str],
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<(String, String)>> {
         None
     }
     /// Runs `command` in `folder` as the task agent's account: its exit status and the end of its combined output. An
@@ -272,14 +274,15 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
         let paths = steps.changed_paths(base, &order.candidate_commit)?;
         let ambiguous = preview::ambiguous(&paths);
         // Without an answer about them they count as views: nothing proves that the change has no UI.
-        let browser = (1..=preview::MAX_AMBIGUOUS)
+        let files = (1..=preview::MAX_AMBIGUOUS)
             .contains(&ambiguous.len())
-            .then(|| steps.browser_modules(base, &order.candidate_commit, &ambiguous))
-            .flatten();
+            .then(|| steps.files(base, &order.candidate_commit, &ambiguous))
+            .flatten()
+            .unwrap_or_default();
+        // A module that was a page's or becomes one changes the UI.
         let is_tool = |path: &str| {
-            browser
-                .as_ref()
-                .is_some_and(|browser| !browser.iter().any(|module| module == path))
+            let mut texts = files.iter().filter(|(file, _)| file == path).peekable();
+            texts.peek().is_some() && texts.all(|(file, text)| module_kind::is_tool(file, text))
         };
         Some(Preview::of(
             base,

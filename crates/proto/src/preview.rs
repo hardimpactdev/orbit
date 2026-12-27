@@ -381,14 +381,11 @@ const WEB_ROOTS: [&str; 10] = [
 ];
 /// Folders whose plain modules a server runs, never a page.
 const SERVERS: [&str; 2] = ["server", "migrations"];
-/// Folders that hold browser modules as well as command line tools. Only the module itself tells them apart.
+/// Folders that hold browser modules as well as command line tools. Only the module itself tells them apart, which
+/// the node's agent reads.
 const MIXED: [&str; 4] = ["scripts", "tools", "bin", "helpers"];
 /// Parts of this repository whose modules no page loads.
 const HEADLESS: [&str; 2] = ["conn/apps/server/", "contracts/typescript/"];
-/// What only a module of the command line or a server has, as a POSIX extended expression for `git grep`: an interpreter
-/// line, a runtime's own modules, or its process. Modules that browser bundles also provide, such as `path`, count only
-/// under their `node:` name.
-pub const TOOLING: &str = r#"^#!|(from|import|require\()[[:space:]]*["'](node:|bun:|bun["']|(child_process|fs|fs/promises|http|https|net|os|readline|worker_threads)["'])|(^|[^[:alnum:]_.])(process\.(argv|exit|exitCode|cwd|stdin|stdout|stderr)|Bun\.|Deno\.)|import\.meta\.(main|dir)"#;
 /// The most modules worth a look. A larger change counts them all as views.
 pub const MAX_AMBIGUOUS: usize = 200;
 /// Conn's web panels. The rest of its Mac app is native.
