@@ -1,7 +1,7 @@
 //! Orbit documents shown in the Files panel.
 //!
 //! An agent links an Orbit Project document as `orbit://document/<project>/<entry>` (Hub writes
-//! these links; `orbit-dev://`, `conn://` and `conn-dev://` name the same document). Clicking
+//! these links; no other scheme names a document). Clicking
 //! one opens the document read-only in the Files panel as its own right-panel tab
 //! ([`crate::PanelSurface::OrbitDocument`]). The tab needs no thread or workspace: the document
 //! is read from the Orbit Hub, not from a Conn Server.

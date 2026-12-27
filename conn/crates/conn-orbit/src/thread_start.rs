@@ -38,7 +38,7 @@ pub struct OrbitConnProjectCheck {
     pub message: Option<String>,
 }
 
-/// One row of `GET /api/v1/conn/projects` (mirrors `OrbitGatewayProjectListing`).
+/// One row of `GET /api/v1/conn/projects` (mirrors `OrbitHubProjectListing`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrbitConnProject {
     pub id: i64,
@@ -199,7 +199,7 @@ pub struct PreparedOrbitInstance {
 }
 
 /// Derives a valid Orbit Instance name from the thread's first message plus a random suffix
-/// (port of `orbitThreadInstanceName` in `packages/client-runtime/src/orbitGateway/threadStart.ts`).
+/// (port of `orbitThreadInstanceName` in `packages/client-runtime/src/orbitHub/threadStart.ts`).
 #[must_use]
 pub fn orbit_thread_instance_name(message: &str, suffix: &str, slug_length: usize) -> String {
     let clean_suffix: String = suffix
@@ -765,9 +765,9 @@ pub(crate) fn decode_operation(value: &Value, path: &str) -> ProfileResult<Orbit
     });
     let result = obj.get("result").and_then(Value::as_object);
     let result_environment_id = result
-        .and_then(|r| r.get("conn").or_else(|| r.get("t3")))
+        .and_then(|r| r.get("conn"))
         .and_then(Value::as_object)
-        .and_then(|upstream| optional_text(upstream.get("environment_id")));
+        .and_then(|conn| optional_text(conn.get("environment_id")));
     let result_branch = result.and_then(|r| optional_text(r.get("branch")));
     let result_base_branch = result.and_then(|r| optional_text(r.get("base_branch")));
     let completion_operation_id = result

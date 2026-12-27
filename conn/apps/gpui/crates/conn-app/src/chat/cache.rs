@@ -1961,7 +1961,7 @@ mod tests {
                 pending: true,
                 created_at: None,
             },
-            tool("t3"),
+            tool("tool3"),
         ];
         let mut cache = RowCache::default();
         cache.sync(
@@ -1999,7 +1999,7 @@ mod tests {
             tool("t1"),
             tool("proposal"),
             tool("t2"),
-            tool("t3"),
+            tool("tool3"),
             tool("broken"),
         ];
         let mut cache = RowCache::default();

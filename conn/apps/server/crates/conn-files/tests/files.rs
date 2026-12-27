@@ -226,23 +226,26 @@ fn an_optional_read_in_a_removed_worktree_is_absent() {
     );
 
     // An existing worktree: a missing optional file is absent; a present one reads.
-    let missing = read_at(&worktree, "t3.json", true).unwrap();
+    let missing = read_at(&worktree, "conn.json", true).unwrap();
     assert_eq!(missing.exists, Some(false));
-    fs::write(worktree.join("t3.json"), "{}").unwrap();
-    assert_eq!(read_at(&worktree, "t3.json", true).unwrap().contents, "{}");
+    fs::write(worktree.join("conn.json"), "{}").unwrap();
+    assert_eq!(
+        read_at(&worktree, "conn.json", true).unwrap().contents,
+        "{}"
+    );
 
     git(
         &f.project,
         &["worktree", "remove", "--force", worktree.to_str().unwrap()],
     );
     assert!(!worktree.exists());
-    let removed = read_at(&worktree, "t3.json", true).unwrap();
+    let removed = read_at(&worktree, "conn.json", true).unwrap();
     assert_eq!(
         (removed.relative_path.as_str(), removed.exists),
-        ("t3.json", Some(false))
+        ("conn.json", Some(false))
     );
     assert_eq!(
-        root_failure(read_at(&worktree, "t3.json", false)),
+        root_failure(read_at(&worktree, "conn.json", false)),
         realpath_root
     );
 
@@ -250,14 +253,14 @@ fn an_optional_read_in_a_removed_worktree_is_absent() {
     // A file as a root component gives ENOTDIR for every user, root included.
     let file = f._base.0.join("plain-file");
     fs::write(&file, "x").unwrap();
-    let not_dir = read_at(&file.join("root"), "t3.json", true);
+    let not_dir = read_at(&file.join("root"), "conn.json", true);
     assert_eq!(root_failure(not_dir), realpath_root);
 
     // Permission denied, where the runner can actually be denied (not root).
     let locked = f._base.0.join("locked");
     fs::create_dir_all(locked.join("root")).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let denied = read_at(&locked.join("root"), "t3.json", true);
+    let denied = read_at(&locked.join("root"), "conn.json", true);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     match denied {
         Err(failure) => assert_eq!(

@@ -13,7 +13,7 @@ LAB_SHA=30d117b3651cd8122ca89bfdeec0c30826cf952b
 git fetch https://github.com/nckrtl/conn.git "$LAB_SHA"
 git worktree add --detach ../conn-thread-qa-lab "$LAB_SHA"
 cd ../conn-thread-qa-lab
-corepack pnpm --filter @t3tools/lab-ios... --filter @t3tools/web... install --frozen-lockfile --ignore-scripts
+corepack pnpm --filter '{./apps/lab-ios}...' --filter '{./apps/web}...' install --frozen-lockfile --ignore-scripts
 cd apps/lab-ios
 PORT=19873 node ../../node_modules/vite-plus/bin/vp dev
 ```

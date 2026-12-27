@@ -1718,13 +1718,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual({g for g, _ in found},
                          {"orbit-macos", "static-php", "orbit-core-yaml-nightly", "hub-inventory", "remote-control"})
 
-    def test_the_root_upstream_json_offers_conns_actions_in_conn(self):
-        """Conn Desktop reads t3.json only at the opened root. The combined repository's root offers Conn's two
+    def test_the_root_conn_json_offers_conns_actions_in_conn(self):
+        """Conn Desktop reads conn.json only at the opened root. The combined repository's root offers Conn's two
         actions, run from conn/ (its toolchain and .cargo/config.toml), and keeps Orbit's project identity: no
-        project-level iconPath. conn/t3.json stays as it is for a checkout opened at conn/."""
+        project-level iconPath. conn/conn.json stays as it is for a checkout opened at conn/."""
         import json as _json
-        conn = _json.loads((ROOT / "conn/t3.json").read_text())
-        root = _json.loads((ROOT / "t3.json").read_text())
+        conn = _json.loads((ROOT / "conn/conn.json").read_text())
+        root = _json.loads((ROOT / "conn.json").read_text())
         self.assertNotIn("iconPath", root)
         self.assertEqual(set(root), {"scripts"})
         self.assertEqual(conn["iconPath"], "apps/gpui/crates/conn-assets/assets/icons/brand/conn-mark.svg")
@@ -1735,13 +1735,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
                          [f"cd conn && {s['command']}" for s in conn["scripts"]])
         self.assertEqual([set(s) for s in root["scripts"]], [set(s) for s in conn["scripts"]])
         self.assertTrue(os.access(ROOT / "conn/apps/server/tools/check.sh", os.X_OK))
-        for path in ("t3.json", "conn/t3.json"):
+        for path in ("conn.json", "conn/conn.json"):
             with self.subTest(path):
                 result = select(path)
                 self.assertFalse(result.full)
                 self.assertTrue(result.tooling)
-        # Conn's parser test includes conn/t3.json, so it also checks the shared core.
-        self.assertIn("conn-state", select("conn/t3.json").core)
+        # Conn's parser test includes conn/conn.json, so it also checks the shared core.
+        self.assertIn("conn-state", select("conn/conn.json").core)
 
     def test_the_prose_exemptions_are_no_checks_input(self):
         """monorepo/README.md, the iPhone app's standalone prose and the skills' Markdown select

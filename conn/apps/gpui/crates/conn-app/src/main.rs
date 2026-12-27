@@ -412,7 +412,7 @@ fn start_desktop_control_socket(
             let home = std::env::var_os("HOME")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
-            home.join(".t3").join("userdata")
+            home.join(".conn").join("userdata")
         });
     let uid = nix_uid();
     let address = conn_desktop::control::resolve_control_socket_address(

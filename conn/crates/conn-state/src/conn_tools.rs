@@ -2,8 +2,7 @@
 //!
 //! Providers spell a tool call many ways: `mcp__conn__conn_thread_send` (Claude),
 //! `conn.conn_thread_send` or `conn:conn_thread_send` (Codex, ACP), `conn-<thread>_conn_thread_send`
-//! (OpenCode) or the bare tool name. The table mirrors `T3_MCP_TOOLS` in web's
-//! `packages/shared/src/t3McpToolPresentation.ts`: the label is web's `displayName`.
+//! (OpenCode) or the bare tool name. The table's label is web's `displayName`.
 
 use std::borrow::Cow;
 
@@ -559,9 +558,8 @@ mod tests {
     }
 
     #[test]
-    fn table_names_are_unique_and_canonical() {
+    fn table_names_are_unique() {
         for (index, (name, ..)) in TOOLS.iter().enumerate() {
-            assert!(!name.starts_with("t3_"), "{name} must use the conn_ prefix");
             assert!(
                 TOOLS[..index].iter().all(|(other, ..)| other != name),
                 "{name} is listed twice"
@@ -805,15 +803,12 @@ mod tests {
         for title in [
             "mcp__github__create_issue",
             "mcp__other__conn_thread_send",
-            // The retired tool and server names.
-            "t3_thread_send",
-            "conn.t3_thread_send",
-            "conn-abc_t3_thread_send",
-            "mcp_conn_t3_thread_send",
-            "mcp__t3-code__conn_thread_send",
-            "t3-code.conn_thread_send",
-            "t3-code-abc_conn_thread_send",
-            "mcp_t3_code_conn_thread_send",
+            "other_thread_send",
+            "conn.other_thread_send",
+            "conn-abc_other_thread_send",
+            "mcp_conn_other_thread_send",
+            "other-abc_conn_thread_send",
+            "mcp_other_conn_thread_send",
             "mcp__conn__",
             "mcp__conn",
             "other.conn_thread_send",

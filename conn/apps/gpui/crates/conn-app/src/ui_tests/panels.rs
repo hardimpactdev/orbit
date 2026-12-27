@@ -4703,8 +4703,8 @@ fn tiny_png() -> Vec<u8> {
 }
 
 /// A clicked Orbit document link opens the document read-only in the Files viewer as its own tab,
-/// with no thread selected and no server connection. Every scheme opens it, the app's own
-/// `conn://document-start` label opens nothing, a missing document shows its error in the tab,
+/// with no thread selected and no server connection. Another scheme and the app's own
+/// `conn://document-start` label open nothing, a missing document shows its error in the tab,
 /// and an image document opens in the image viewer when clicked.
 #[gpui_kit::test]
 fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut TestAppContext) {
@@ -4740,7 +4740,14 @@ fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut Tes
         cx.read(|cx| app.read(cx).layout().selected_thread_id.clone()),
         None
     );
-    click(cx, "conn://document/orbit/341");
+    for other in ["conn", "conn-dev", "orbit-dev"] {
+        click(cx, &format!("{other}://document/orbit/341"));
+        assert!(
+            !matches!(active(cx), Some(PanelSurface::OrbitDocument(_))),
+            "{other}"
+        );
+    }
+    click(cx, "orbit://document/orbit/341");
     assert_eq!(active(cx), Some(PanelSurface::OrbitDocument(doc(341))));
     cx.update(|cx| {
         let files = files.read(cx);
@@ -4764,8 +4771,8 @@ fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut Tes
     .expect("window");
     assert!(cx.read(|cx| app.read(cx).layout().right_panel_open));
 
-    // The other schemes, and the OS deep link path, open the same way.
-    click(cx, "orbit-dev://document/orbit/404");
+    // The OS deep link path opens the same way.
+    click(cx, "orbit://document/orbit/404");
     assert_eq!(active(cx), Some(PanelSurface::OrbitDocument(doc(404))));
     cx.update(|cx| {
         assert_eq!(

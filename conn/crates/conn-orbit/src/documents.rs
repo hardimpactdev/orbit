@@ -19,24 +19,21 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::hub::{
-    DEFAULT_ORBIT_HUB_URL, HubError, HubRequest, HubResponse, HubTransport, LEGACY_ORBIT_HUB_URL,
-    OrbitHub,
+    DEFAULT_ORBIT_HUB_URL, HubError, HubRequest, HubResponse, HubTransport, OrbitHub,
 };
 
 /// Where the path of a Hub document URL starts. Read from links, never requested.
 const DOCUMENT_URL_PATH: &str = "/api/v1/projects/";
 
 /// The Project and entry a Hub document URL names, as written in it:
-/// `https://hub.orbit/api/v1/projects/<project>/documents/<entry>`, alone or with `/content`, also at the Hub's older
-/// name `gateway.orbit`. Stored messages and documents hold such URLs, so they open the document instead of its raw
-/// text. A query or fragment is ignored; any other origin or path is no document. The caller checks both values.
+/// `https://hub.orbit/api/v1/projects/<project>/documents/<entry>`, alone or with `/content`. Stored messages and
+/// documents hold such URLs, so they open the document instead of its raw text. A query or fragment is
+/// ignored; any other origin or path is no document. The caller checks both values.
 #[must_use]
 pub fn document_of_url(raw: &str) -> Option<(String, String)> {
     let url = url::Url::parse(raw).ok()?;
-    let hub = [DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL]
-        .iter()
-        .any(|hub| url::Url::parse(hub).is_ok_and(|hub| hub.origin() == url.origin()));
-    if !hub || !url.username().is_empty() || url.password().is_some() {
+    let hub = url::Url::parse(DEFAULT_ORBIT_HUB_URL).ok()?;
+    if hub.origin() != url.origin() || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
     let path = url.path().strip_prefix(DOCUMENT_URL_PATH)?;
@@ -49,13 +46,9 @@ pub fn document_of_url(raw: &str) -> Option<(String, String)> {
 /// use it to find bare links.
 #[must_use]
 pub fn starts_document_url(text: &str) -> bool {
-    [DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL]
-        .iter()
-        .any(|hub| {
-            text.get(..hub.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(hub))
-                && text[hub.len()..].starts_with(DOCUMENT_URL_PATH)
-        })
+    text.get(..DEFAULT_ORBIT_HUB_URL.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(DEFAULT_ORBIT_HUB_URL))
+        && text[DEFAULT_ORBIT_HUB_URL.len()..].starts_with(DOCUMENT_URL_PATH)
 }
 
 /// The largest text document the Files viewer shows: 1 MiB.
@@ -720,27 +713,32 @@ mod tests {
     }
 
     #[test]
-    fn a_document_url_at_either_hub_name_names_its_document() {
+    fn only_a_document_url_at_the_hub_names_a_document() {
         let orbit = Some(("orbit".to_owned(), "341".to_owned()));
         for url in [
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
             "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341",
-            "https://GATEWAY.orbit:443/api/v1/projects/orbit/documents/341/content?version=2#L10",
+            "https://hub.orbit/api/v1/projects/orbit/documents/341",
+            "https://HUB.orbit:443/api/v1/projects/orbit/documents/341/content?version=2#L10",
         ] {
             assert_eq!(document_of_url(url), orbit, "{url}");
         }
         assert!(starts_document_url(
-            "https://GATEWAY.orbit/api/v1/projects/orbit/documents/341"
+            "https://HUB.orbit/api/v1/projects/orbit/documents/341"
         ));
-        assert!(!starts_document_url("https://gateway.orbit/api/v1/nodes"));
+        assert!(!starts_document_url("https://hub.orbit/api/v1/nodes"));
+        let former = format!(
+            "{}/api/v1/projects/orbit/documents/341/content",
+            crate::hub::LEGACY_ORBIT_HUB_URL
+        );
+        assert!(!starts_document_url(&former));
         for url in [
-            "http://gateway.orbit/api/v1/projects/orbit/documents/341/content",
-            "https://gateway.orbit:8443/api/v1/projects/orbit/documents/341/content",
-            "https://user@gateway.orbit/api/v1/projects/orbit/documents/341/content",
-            "https://gateway.orbit.example/api/v1/projects/orbit/documents/341/content",
+            former.as_str(),
+            "http://hub.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit:8443/api/v1/projects/orbit/documents/341/content",
+            "https://user@hub.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit.example/api/v1/projects/orbit/documents/341/content",
             "https://example.com/api/v1/projects/orbit/documents/341/content",
-            "https://gateway.orbit/api/v1/projects/orbit",
+            "https://hub.orbit/api/v1/projects/orbit",
             "conn://document/orbit/341",
         ] {
             assert_eq!(document_of_url(url), None, "{url}");

@@ -10,7 +10,7 @@ export const source = {
 
 /** Operations a panel may and may not call through the `api.send` bridge. */
 export const scope = {
-  "origin": "https://gateway.orbit",
+  "origin": "https://hub.orbit",
   "eligible": {
     "operation-show": {
       "method": "GET",

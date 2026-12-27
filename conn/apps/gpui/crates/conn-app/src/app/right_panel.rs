@@ -876,7 +876,7 @@ impl ConnMacApp {
         }
     }
 
-    /// Opens an Orbit document link (`conn://document/<project>/<entry>`) read-only in the Files
+    /// Opens an Orbit document link (`orbit://document/<project>/<entry>`) read-only in the Files
     /// viewer as its own tab. It needs no thread or connection: the document comes from Hub.
     pub(crate) fn open_orbit_document(
         &mut self,

@@ -501,6 +501,25 @@ fn build_panel_url_with_bridge(base_url: &str, bridge: Option<(&str, &str)>) -> 
     parsed.into()
 }
 
+/// The Hub a page sends its requests to, when the environment names one.
+#[cfg(not(test))]
+pub(crate) fn page_hub_origin() -> Option<String> {
+    conn_desktop::orbit::hub::panel_hub_origin_from(|name| std::env::var(name).ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`page_hub_origin`] reads in place of the environment.
+    static HUB_ENV_FOR_TEST: std::cell::RefCell<HashMap<&'static str, &'static str>> = std::cell::RefCell::default();
+}
+
+#[cfg(test)]
+pub(crate) fn page_hub_origin() -> Option<String> {
+    conn_desktop::orbit::hub::panel_hub_origin_from(|name| {
+        HUB_ENV_FOR_TEST.with_borrow(|env| env.get(name).map(|value| (*value).to_owned()))
+    })
+}
+
 /// What a page receives in `setBridge`. `hubUrl` is there only when the environment names a Hub: a
 /// page sends its Hub requests to the default one otherwise.
 fn bridge_payload(url: &str, token: &str, hub_url: Option<&str>) -> Value {
@@ -1609,7 +1628,7 @@ impl WebPanelHost {
             .zip(bridge_url.as_deref())
             .map(|(session, url)| (url, session.bearer_token.as_str()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(parts);
-        let hub_url = conn_desktop::orbit::hub::configured_hub_origin();
+        let hub_url = page_hub_origin();
         let target_url = if attach_bridge_credentials {
             with_hub_param(target_url, hub_url.as_deref())
         } else {
@@ -3613,21 +3632,22 @@ impl WebPanelHost {
         });
     }
 
-    fn push_bridge(&self, loaded_url: &str, cx: &Context<'_, Self>) {
+    /// The `setBridge` call for the document loaded at `loaded_url`, or `None` when it must get nothing.
+    fn bridge_delivery(&self, loaded_url: &str) -> Option<String> {
         if !self.attach_bridge_credentials {
-            return;
+            return None;
         }
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
+        let session = self.session.as_ref()?;
         let payload = bridge_payload(
             &session.base_url(),
             &session.bearer_token,
-            conn_desktop::orbit::hub::configured_hub_origin().as_deref(),
+            page_hub_origin().as_deref(),
         );
-        if let Some(code) =
-            build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)
-        {
+        build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)
+    }
+
+    fn push_bridge(&self, loaded_url: &str, cx: &Context<'_, Self>) {
+        if let Some(code) = self.bridge_delivery(loaded_url) {
             self.note_delivery("bridge");
             self.surface.read(cx).run_js(&code);
         }
@@ -4715,7 +4735,7 @@ mc.registerTool({{
         // Retired and older capability names never grant bridge credentials to a remote panel.
         let mut remote_with_retired_caps = config;
         remote_with_retired_caps.capabilities = vec![
-            "orbit.gateway".to_owned(),
+            "orbit.retired".to_owned(),
             "conn.host.actions".to_owned(),
             "mcp.call".to_owned(),
         ];
@@ -4751,7 +4771,7 @@ mc.registerTool({{
                 order: None,
                 capabilities: vec![
                     CAPABILITY_API_SEND.to_owned(),
-                    "orbit.gateway".to_owned(),
+                    "orbit.retired".to_owned(),
                     "conn.host.actions".to_owned(),
                     "mcp.call".to_owned(),
                 ],
@@ -5059,7 +5079,7 @@ mc.registerTool({{
             ),
             (
                 "older names only",
-                nodes_profile_panel(None, &["orbit.gateway"], Some(31), Some(502)),
+                nodes_profile_panel(None, &["orbit.retired"], Some(31), Some(502)),
             ),
             (
                 "wrong origin",

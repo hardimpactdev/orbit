@@ -15,7 +15,7 @@
         "properties": {
           "slug": {
             "type": "string",
-            "description": "Feature slug to open (for example, 't3code-worktree-presets')."
+            "description": "Feature slug to open (for example, 'worktree-presets')."
           },
           "id": {
             "type": "integer",

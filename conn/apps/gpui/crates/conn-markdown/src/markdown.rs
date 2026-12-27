@@ -4280,12 +4280,8 @@ mod tests {
     fn orbit_document_links_open_in_the_app_in_every_form() {
         let doc = |url: &str| ClickTarget::DeepLink(url.to_owned());
         for url in [
-            "conn://document/orbit/341",
-            "conn-dev://document/orbit/341",
             "orbit://document/orbit/341",
-            "orbit-dev://document/42/7",
-            // Stored messages hold the Hub's own URL of a document, at its older name too.
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            // Stored messages hold the Hub's own URL of a document.
             "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
         ] {
             // A Markdown link keeps its label; a bare link and an autolink are the link itself.
@@ -4311,10 +4307,10 @@ mod tests {
             );
         }
         // Hub escapes brackets in a document's name.
-        let spans = paragraph_spans(r"Read [Plan \[draft\] v2](conn://document/orbit/341).");
+        let spans = paragraph_spans(r"Read [Plan \[draft\] v2](orbit://document/orbit/341).");
         assert_eq!(
             linked(&spans),
-            vec![("Plan [draft] v2", "conn://document/orbit/341")]
+            vec![("Plan [draft] v2", "orbit://document/orbit/341")]
         );
         // The app's own labels and Hub URLs are left alone.
         assert!(
@@ -4323,46 +4319,67 @@ mod tests {
             ))
             .is_empty()
         );
-        let hub = "https://gateway.orbit/api/v1/projects/orbit/documents";
-        assert_eq!(
-            click_targets(&format!("[raw]({hub})")),
-            vec![ClickTarget::Url(hub.to_owned())]
-        );
+        // No other scheme names a document, and at the Hub's former name its address is a web link.
+        for other in ["conn", "conn-dev", "orbit-dev"] {
+            let url = format!("{other}://document/orbit/341");
+            assert!(linked(&paragraph_spans(&format!("Read {url}."))).is_empty());
+            assert!(
+                linked(&parse_plain_inline_spans(
+                    &format!("[Guide]({url}) or {url}."),
+                    None
+                ))
+                .is_empty()
+            );
+            assert_eq!(
+                link_click_target(&url, true, Some("/repo")),
+                ClickTarget::Url(url.clone())
+            );
+            assert!(!opens_externally(&url), "{url}");
+        }
+        for web in [
+            "https://hub.orbit/api/v1/projects/orbit/documents".to_owned(),
+            format!(
+                "{}/api/v1/projects/orbit/documents/341/content",
+                conn_desktop::orbit::hub::LEGACY_ORBIT_HUB_URL
+            ),
+        ] {
+            assert_eq!(
+                click_targets(&format!("[raw]({web})")),
+                vec![ClickTarget::Url(web)]
+            );
+        }
     }
 
     #[test]
     fn user_bubbles_link_bare_and_escaped_document_links() {
         let spans = parse_plain_inline_spans(
-            r"See [Plan \[draft\]](conn://document/orbit/341) and orbit://document/42/7, \
-              not conn://document-start or xconn://document/a/1.",
+            r"See [Plan \[draft\]](orbit://document/orbit/341) and orbit://document/42/7, \
+              not conn://document-start or xorbit://document/a/1.",
             None,
         );
         assert_eq!(
             linked(&spans),
             vec![
-                ("Plan [draft]", "conn://document/orbit/341"),
+                ("Plan [draft]", "orbit://document/orbit/341"),
                 ("orbit://document/42/7", "orbit://document/42/7"),
             ]
         );
         let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-        assert!(text.ends_with("not conn://document-start or xconn://document/a/1."));
-        let stored = "https://gateway.orbit/api/v1/projects/orbit/documents/341/content";
+        assert!(text.ends_with("not conn://document-start or xorbit://document/a/1."));
+        let stored = "https://hub.orbit/api/v1/projects/orbit/documents/341/content";
         let spans = parse_plain_inline_spans(&format!("[Guide]({stored}) or {stored}."), None);
         assert_eq!(linked(&spans), vec![("Guide", stored), (stored, stored)]);
-        let spans = parse_plain_inline_spans("[Guide](<conn-dev://document/orbit/9>)", None);
-        assert_eq!(
-            linked(&spans),
-            vec![("Guide", "conn-dev://document/orbit/9")]
-        );
+        let spans = parse_plain_inline_spans("[Guide](<orbit://document/orbit/9>)", None);
+        assert_eq!(linked(&spans), vec![("Guide", "orbit://document/orbit/9")]);
         // An escaped label still links a thread, and a label with an open bracket stays text.
         let spans = parse_plain_inline_spans(r"[a \] b](conn://thread/env-1/thr-1)", None);
         assert_eq!(linked(&spans), vec![("a ] b", "conn://thread/env-1/thr-1")]);
         assert_eq!(
             linked(&parse_plain_inline_spans(
-                "[a [b](conn://document/o/1)",
+                "[a [b](orbit://document/o/1)",
                 None
             )),
-            vec![("b", "conn://document/o/1")]
+            vec![("b", "orbit://document/o/1")]
         );
     }
 

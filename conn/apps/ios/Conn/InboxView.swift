@@ -945,7 +945,7 @@ struct InboxBranchFixture: View {
             agent("b1", "Scan open PRs for stalled checks", .working),
             agent("b2", "List threads idle for a day", .waiting, nested: 1),
         ]),
-        thread("t3", "Upstream Features and AI CLI Upgrades", .working, []),
+        thread("thread3", "Upstream Features and AI CLI Upgrades", .working, []),
     ]
 }
 #endif

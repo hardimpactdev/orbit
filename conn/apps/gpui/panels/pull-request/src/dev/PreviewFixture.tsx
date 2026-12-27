@@ -195,7 +195,7 @@ const FIXTURE_ENTRIES: PullRequestListEntry[] = [
     minutesAgo: 38,
     state: "open",
     checksState: "failing",
-    label: "gateway",
+    label: "hub",
     additions: 64,
     deletions: 18,
     headBranch: "fix/tls-renewal",

@@ -1,6 +1,6 @@
 //! Orbit Project documents in the Files viewer.
 //!
-//! A `conn://document/<project>/<entry>` link opens the document read-only in the file tab. The
+//! An `orbit://document/<project>/<entry>` link opens the document read-only in the file tab. The
 //! panel does not fetch it itself: `conn-app` hands it an [`OrbitDocumentSource`] that reads the
 //! document through the Orbit Hub. The panel shows the result with the same viewer a
 //! workspace file gets (Markdown with its source toggle, highlighted text, tables, images),
@@ -237,19 +237,7 @@ fn image_line(line: &str) -> Option<(String, String)> {
 /// Whether an inline picture's URL is one the panel loads: an Orbit document link or an
 /// absolute `http(s)` address.
 pub(crate) fn loads_inline(url: &str) -> bool {
-    conn_desktop_document(url) || conn_desktop_web(url)
-}
-
-fn conn_desktop_document(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    ["conn://", "conn-dev://", "orbit://", "orbit-dev://"]
-        .iter()
-        .any(|scheme| {
-            lower
-                .strip_prefix(scheme)
-                .is_some_and(|rest| rest.starts_with("document/"))
-        })
-        && document_ref_of_url(url).is_some()
+    document_ref_of_url(url).is_some() || conn_desktop_web(url)
 }
 
 fn conn_desktop_web(url: &str) -> bool {
@@ -259,12 +247,15 @@ fn conn_desktop_web(url: &str) -> bool {
 
 /// The Orbit document an inline picture's link names, if it is a document link.
 pub fn document_ref_of_url(url: &str) -> Option<OrbitDocumentRef> {
-    let (_, rest) = url.trim().split_once("://")?;
-    let rest = rest.get(.."document/".len()).and_then(|head| {
-        head.eq_ignore_ascii_case("document/")
-            .then(|| &rest["document/".len()..])
-    })?;
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    const PREFIX: &str = "orbit://document/";
+    let url = url.trim();
+    if !url.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let path = url[PREFIX.len()..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
     let path = path.strip_suffix('/').unwrap_or(path);
     let (project, entry) = path.split_once('/')?;
     OrbitDocumentRef::parse(project, entry)
@@ -828,14 +819,14 @@ mod tests {
 
     #[test]
     fn splits_markdown_around_inline_pictures() {
-        let source = "# Plan\n\nIntro.\n![Diagram](conn://document/orbit/9)\nMiddle\n\n  ![](https://example.com/a.png \"t\")  \n```\n![code](conn://document/orbit/1)\n```\n![local](./a.png)\n";
+        let source = "# Plan\n\nIntro.\n![Diagram](orbit://document/orbit/9)\nMiddle\n\n  ![](https://example.com/a.png \"t\")  \n```\n![code](orbit://document/orbit/1)\n```\n![local](./a.png)\n";
         assert_eq!(
             segments(source),
             vec![
                 Segment::Markdown("# Plan\n\nIntro.\n".into()),
                 Segment::Image {
                     alt: "Diagram".into(),
-                    url: "conn://document/orbit/9".into()
+                    url: "orbit://document/orbit/9".into()
                 },
                 Segment::Markdown("Middle\n\n".into()),
                 Segment::Image {
@@ -843,7 +834,7 @@ mod tests {
                     url: "https://example.com/a.png".into()
                 },
                 Segment::Markdown(
-                    "```\n![code](conn://document/orbit/1)\n```\n![local](./a.png)\n".into()
+                    "```\n![code](orbit://document/orbit/1)\n```\n![local](./a.png)\n".into()
                 ),
             ]
         );
@@ -884,9 +875,16 @@ mod tests {
         )));
         assert!(!is_orbit_path("src/lib.rs"));
         assert_eq!(
-            document_ref_of_url("orbit-dev://document/42/7?version=1"),
+            document_ref_of_url("orbit://document/42/7?version=1"),
             OrbitDocumentRef::parse("42", "7")
         );
+        for other in ["conn", "conn-dev", "orbit-dev", "https"] {
+            assert_eq!(
+                document_ref_of_url(&format!("{other}://document/42/7")),
+                None,
+                "{other}"
+            );
+        }
         assert_eq!(document_ref_of_url("conn://document-start"), None);
     }
 }
@@ -1251,12 +1249,12 @@ mod panel_tests {
                 "Plan.md",
                 "Plan.md",
                 1,
-                "# Plan\n\n![Shot](conn://document/orbit/9)\n\n![Gone](https://example.invalid/x.png)\n",
+                "# Plan\n\n![Shot](orbit://document/orbit/9)\n\n![Gone](https://example.invalid/x.png)\n",
             ),
         );
         hub.images
             .borrow_mut()
-            .insert("conn://document/orbit/9".into(), Ok(("image/png", png())));
+            .insert("orbit://document/orbit/9".into(), Ok(("image/png", png())));
         hub.images.borrow_mut().insert(
             "https://example.invalid/x.png".into(),
             Err("not found".into()),
@@ -1305,8 +1303,8 @@ mod panel_tests {
             assert_eq!(
                 files.inline_images_for_test(),
                 [
-                    ("conn://document/orbit/9".into(), "ready"),
                     ("https://example.invalid/x.png".into(), "failed"),
+                    ("orbit://document/orbit/9".into(), "ready"),
                 ]
             );
         });

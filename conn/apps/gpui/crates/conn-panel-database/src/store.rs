@@ -25,8 +25,7 @@ const CELL_PAD_X_PX: f32 = 24.0;
 /// Number of rows scanned when estimating column widths.
 const WIDTH_SAMPLE_ROWS: usize = 64;
 
-/// Persisted Database panel state across projects (`database.json`), matching Conn's
-/// `t3code:database-panel:v1` shape.
+/// Persisted Database panel state across projects (`database.json`), keyed by project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DatabaseStore {

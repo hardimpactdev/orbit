@@ -47,7 +47,7 @@ for text in [
     "orbit://thread/env-1", "orbit://thread/env-1/thread-2/extra", "orbit://thread//thread-2",
     "orbit://thread/", "orbit://other/env-1/thread-2", "orbit-dev://thread/env-1/thread-2",
     "conn://thread/env-1", "conn://thread/env-1/thread-2/extra", "conn://thread//thread-2",
-    "conn://other/env-1/thread-2", "t3-thread://v2/env-1/thread-2",
+    "conn://other/env-1/thread-2", "conn-thread://v2/env-1/thread-2",
     "https://thread/env-1/thread-2",
 ] {
     expect(text, nil)

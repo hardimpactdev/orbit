@@ -97,7 +97,7 @@
     "bearer-access-token",
     "dpop-access-token"
    ],
-   "sessionCookieName": "t3_session_64367_37ff9951a678",
+   "sessionCookieName": "conn_session",
    "serverUpdateScope": "environment:maintain"
   },
   "cwd": "/var/folders/1j/07wx_xvs2j11pqghj72mqlt80000gn/T/conn-rec-YzHC8m/ts-project",
@@ -598,7 +598,7 @@
      "type": "oauth-personal"
     },
     "checkedAt": "2026-11-13T12:21:09.884Z",
-    "message": "Antigravity is disabled in T3 Code settings.",
+    "message": "Antigravity is disabled in Conn settings.",
     "models": [],
     "slashCommands": [],
     "skills": []
@@ -736,7 +736,7 @@
    },
    "threadTitleInstructions": "",
    "branchNamingMode": "static",
-   "branchNamePrefix": "t3",
+   "branchNamePrefix": "conn",
    "branchNameInstructions": "",
    "removeAgentCreditsOnMerge": false,
    "sourceControlWritingStyle": {

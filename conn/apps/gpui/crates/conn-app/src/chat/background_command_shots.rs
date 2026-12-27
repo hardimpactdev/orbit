@@ -10,7 +10,7 @@ use conn_state::{
 
 use super::left_align_shots::render_pngs;
 
-const LONG_COMMAND: &str = "L=~/apps/conn-gpui-dev/apps/conn-gpui/.t3/dev-hot.log; N=$(( $(wc -l < $L) + 1 )); until tail -n +$N $L | grep -q 'build finished'; do sleep 2; done";
+const LONG_COMMAND: &str = "L=~/apps/conn-gpui-dev/apps/conn-gpui/.dev/dx-hot.log; N=$(( $(wc -l < $L) + 1 )); until tail -n +$N $L | grep -q 'build finished'; do sleep 2; done";
 
 fn base(entries: Vec<TimelineEntry>) -> ThreadState {
     let mut thread = ThreadState::new("thread-selected");

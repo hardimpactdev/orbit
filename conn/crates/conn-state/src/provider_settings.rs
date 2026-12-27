@@ -118,7 +118,7 @@ pub const DRIVERS: &[DriverDef] = &[
                 "shadowHomePath",
                 "Shadow home path",
                 "Account-specific Codex home. Keeps auth.json separate while sharing state from CODEX_HOME.",
-                "~/.codex-t3/personal",
+                "~/.codex-conn/personal",
             ),
             text(
                 "launchArgs",

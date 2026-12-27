@@ -705,7 +705,7 @@ impl From<OrbitConnProjectCheck> for FfiOrbitProjectCheck {
     }
 }
 
-/// First-party Orbit Project from `GET /api/v1/conn/projects` (mirrors `OrbitGatewayProjectListing`).
+/// First-party Orbit Project from `GET /api/v1/conn/projects` (mirrors `OrbitHubProjectListing`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitProject {
     pub id: i64,

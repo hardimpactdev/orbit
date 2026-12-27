@@ -84,7 +84,7 @@ fn conn_icon_path(icon: ConnToolIcon) -> &'static str {
 }
 
 /// Title to show for a tool row. A Conn MCP tool call (`mcp__conn__conn_thread_send`, any provider
-/// spelling, or the pre-rename `t3` forms) gets Conn's friendly label; other rows keep their title.
+/// spelling) gets Conn's friendly label; other rows keep their title.
 /// The label is always one line, like web's `truncate whitespace-nowrap` cell; a command also
 /// loses its `sh -c "…"` wrapper (`commandDisplayText`).
 pub(super) fn tool_display_title<'a>(kind: &str, title: &'a str) -> Cow<'a, str> {

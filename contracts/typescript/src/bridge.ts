@@ -1,6 +1,6 @@
 // Typed calls to the Orbit Hub through Conn's Desktop bridge (`api.send`): a
 // panel posts `POST <bridge>/api/send` with its bearer, and the desktop relays the request to
-// `https://gateway.orbit/api/v1/*` (stripping routing headers for `gateway.orbit`). Only
+// `https://hub.orbit/api/v1/*` (stripping routing headers for `hub.orbit`). Only
 // operations in `scope.eligible` can be called; a denied or unknown operation is refused here
 // before any request is made.
 //

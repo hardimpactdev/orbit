@@ -1496,7 +1496,8 @@ impl SessionLedger {
 
 /// Everything that decides whether a panel's host page can be kept across a Conn restart:
 /// every axis of [`crate::addons::PanelAddon::same_host`], with the entry resolved against the
-/// bridge origin that survives.
+/// bridge origin that survives, and the Hub the page was told with its bridge. A kept page is told
+/// nothing again, so what it holds must be what this Conn would tell it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostCompatInputs {
     /// The registration id.
@@ -1523,6 +1524,8 @@ pub struct HostCompatInputs {
     pub api_send: bool,
     /// The Nodes route.
     pub nodes_route: Option<(u64, u64)>,
+    /// The Hub the page is told, when the environment names one.
+    pub page_hub: Option<String>,
 }
 
 impl HostCompatInputs {
@@ -1572,6 +1575,7 @@ impl HostCompatInputs {
             nodes_route: config
                 .orbit_route
                 .map(|route| (route.project_id, route.instance_id)),
+            page_hub: crate::web_panel::page_hub_origin(),
         }
     }
 
@@ -1593,7 +1597,8 @@ impl HostCompatInputs {
             }
         }
         let mut hasher = Sha256::new();
-        field(&mut hasher, b"conn-panel-host-compat-v1");
+        // v1 recorded no Hub, and its pages may hold one that this Conn no longer reads: none of them fits.
+        field(&mut hasher, b"conn-panel-host-compat-v2");
         field(&mut hasher, self.registration_id.as_bytes());
         hasher.update([u8::from(self.bundled), u8::from(self.synced)]);
         opt(&mut hasher, self.placeholder.as_deref().map(str::as_bytes));
@@ -1626,6 +1631,7 @@ impl HostCompatInputs {
             }
             None => hasher.update([0]),
         }
+        opt(&mut hasher, self.page_hub.as_deref().map(str::as_bytes));
         hasher
             .finalize()
             .iter()

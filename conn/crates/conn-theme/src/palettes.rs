@@ -136,15 +136,10 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
             CONN_LIGHT_ROLES,
         ),
         ("conn-dark", "Conn Dark", Appearance::Dark, CONN_DARK_ROLES),
+        ("chat", "Chat", Appearance::Light, UPSTREAM_CHAT_LIGHT_ROLES),
         (
-            "t3-chat",
-            "T3 Chat",
-            Appearance::Light,
-            UPSTREAM_CHAT_LIGHT_ROLES,
-        ),
-        (
-            "t3-chat-dark",
-            "T3 Chat Dark",
+            "chat-dark",
+            "Chat Dark",
             Appearance::Dark,
             UPSTREAM_CHAT_DARK_ROLES,
         ),

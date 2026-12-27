@@ -483,7 +483,7 @@ struct ProviderIcon: View {
         case "antigravity":
             Image("provider-antigravity").resizable().scaledToFit().frame(width: size, height: size)
         case "grok":
-            // `@t3tools/provider-grok/client`'s icon: #F5F5F5 (dark) or #0F0F0F (light).
+            // The Grok provider client's icon: #F5F5F5 (dark) or #0F0F0F (light).
             Image("provider-grok")
                 .resizable()
                 .renderingMode(.template)

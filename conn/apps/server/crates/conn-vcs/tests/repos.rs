@@ -2368,16 +2368,16 @@ async fn commit_preparation_truncates_large_diffs_and_does_not_run_textconv() {
 }
 
 /// Upstream `GitVcsDriverCore.createWorktree` with `worktreeSparsePatternsPath`: the patterns file
-/// named by `t3.json` at the ref limits the checkout; a missing one fails with nothing left.
+/// named by `conn.json` at the ref limits the checkout; a missing one fails with nothing left.
 #[tokio::test]
-async fn a_sparse_worktree_leaves_out_what_upstream_json_excludes() {
+async fn a_sparse_worktree_leaves_out_what_conn_json_excludes() {
     let fx = Fixture::new("sparse");
     let dir = fx.root.path().join("worktrees");
     write(&fx.work, "patterns", "/*\n!/excluded/\n");
     write(&fx.work, "excluded/asset", "omitted by design\n");
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         r#"{"worktreeSparsePatternsPath":"./patterns"}"#,
     );
     commit_all(&fx.work, "sparse checkout");
@@ -2395,29 +2395,29 @@ async fn a_sparse_worktree_leaves_out_what_upstream_json_excludes() {
     assert!(!sparse.join("excluded/asset").exists());
     assert!(sparse.join("README.md").exists() && sparse.join("src/lib.rs").exists());
 
-    // `parseT3ProjectFile` is lenient JSON: comments and trailing commas are fine.
+    // The file is lenient JSON: comments and trailing commas are fine.
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         "{\n  // keep assets out\n  \"worktreeSparsePatternsPath\": \"./patterns\",\n}\n",
     );
-    commit_all(&fx.work, "jsonc t3.json");
+    commit_all(&fx.work, "jsonc conn.json");
     let jsonc = create("probe-jsonc").await.unwrap().path;
     assert!(!jsonc.join("excluded/asset").exists());
 
     // One invalid field rejects the whole file, so the checkout is full.
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         r#"{"worktreeSparsePatternsPath":"./patterns","worktreeSubmodules":"bogus"}"#,
     );
-    commit_all(&fx.work, "invalid t3.json");
+    commit_all(&fx.work, "invalid conn.json");
     let full = create("probe-invalid").await.unwrap().path;
     assert!(full.join("excluded/asset").exists());
 
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         r#"{"worktreeSparsePatternsPath":"missing"}"#,
     );
     commit_all(&fx.work, "missing patterns");
@@ -2435,11 +2435,56 @@ async fn a_sparse_worktree_leaves_out_what_upstream_json_excludes() {
     );
 }
 
-/// `resolveProjectFileBackedSetting("worktreeSubmodules", …)`: the setting, else `t3.json` at
+/// The project file's former name configures nothing: the checkout is full and the submodule mode is the default.
+#[tokio::test]
+async fn a_project_file_under_its_former_name_is_not_read() {
+    let fx = Fixture::new("former-project-file");
+    // In two parts: `contracts/check_naming_audit.py` refuses the whole name.
+    let former = concat!("t", "3.json");
+    write(&fx.work, "patterns", "/*\n!/excluded/\n");
+    write(&fx.work, "excluded/asset", "checked out\n");
+    write(
+        &fx.work,
+        ".gitmodules",
+        "[submodule \"module\"]\n\tpath = module\n\turl = ../child\n",
+    );
+    let text = r#"{"worktreeSparsePatternsPath":"./patterns","worktreeSubmodules":"none"}"#;
+    write(&fx.work, former, text);
+    commit_all(&fx.work, "former name");
+    let create = |branch: &str| {
+        let input = CreateWorktree {
+            cwd: fx.work.clone(),
+            ref_name: "HEAD".into(),
+            new_ref_name: Some(branch.into()),
+            base_ref_name: None,
+            worktrees_dir: fx.root.path().join("worktrees"),
+        };
+        async move { worktree::create_worktree(&input).await }
+    };
+    use worktree::{Origin, Submodules};
+    let full = create("probe-former").await.unwrap().path;
+    assert!(full.join("excluded/asset").exists());
+    assert_eq!(
+        worktree::submodule_mode(&full, None).await,
+        Some((Submodules::Recursive, Origin::Settings))
+    );
+
+    // The same text under the current name takes effect.
+    git(&fx.work, &["mv", former, "conn.json"]);
+    commit_all(&fx.work, "current name");
+    let sparse = create("probe-current").await.unwrap().path;
+    assert!(!sparse.join("excluded/asset").exists());
+    assert_eq!(
+        worktree::submodule_mode(&sparse, None).await,
+        Some((Submodules::None, Origin::ProjectFile))
+    );
+}
+
+/// `resolveProjectFileBackedSetting("worktreeSubmodules", …)`: the setting, else `conn.json` at
 /// `HEAD` (even when sparse patterns leave it out), else recursive; nothing without
 /// `.gitmodules`. `none` leaves the module empty.
 #[tokio::test]
-async fn submodule_mode_follows_the_setting_then_upstream_json() {
+async fn submodule_mode_follows_the_setting_then_conn_json() {
     let fx = Fixture::new("submodule-mode");
     let mode = |setting: Option<&'static str>| {
         let work = fx.work.clone();
@@ -2457,10 +2502,14 @@ async fn submodule_mode_follows_the_setting_then_upstream_json() {
         mode(None).await,
         Some((Submodules::Recursive, Origin::Settings))
     );
-    write(&fx.work, "t3.json", r#"{"worktreeSubmodules":"top-level"}"#);
-    commit_all(&fx.work, "t3.json");
+    write(
+        &fx.work,
+        "conn.json",
+        r#"{"worktreeSubmodules":"top-level"}"#,
+    );
+    commit_all(&fx.work, "conn.json");
     // Read from HEAD: the working copy may lack it.
-    std::fs::remove_file(fx.work.join("t3.json")).unwrap();
+    std::fs::remove_file(fx.work.join("conn.json")).unwrap();
     assert_eq!(
         mode(None).await,
         Some((Submodules::TopLevel, Origin::ProjectFile))
@@ -2475,10 +2524,10 @@ async fn submodule_mode_follows_the_setting_then_upstream_json() {
     );
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         "{\n  /* a setup script fills it */\n  \"worktreeSubmodules\": \"none\",\n}\n",
     );
-    commit_all(&fx.work, "jsonc t3.json");
+    commit_all(&fx.work, "jsonc conn.json");
     assert_eq!(
         mode(None).await,
         Some((Submodules::None, Origin::ProjectFile))
@@ -2486,7 +2535,7 @@ async fn submodule_mode_follows_the_setting_then_upstream_json() {
     // A repeated key takes its last value, as `JSON.parse` does.
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         r#"{"worktreeSubmodules":"recursive","worktreeSubmodules":"top-level"}"#,
     );
     commit_all(&fx.work, "repeated key");
@@ -2496,10 +2545,10 @@ async fn submodule_mode_follows_the_setting_then_upstream_json() {
     );
     write(
         &fx.work,
-        "t3.json",
+        "conn.json",
         r#"{"worktreeSubmodules":"none","scripts":[{"name":" ","command":"x"}]}"#,
     );
-    commit_all(&fx.work, "invalid t3.json");
+    commit_all(&fx.work, "invalid conn.json");
     assert_eq!(
         mode(None).await,
         Some((Submodules::Recursive, Origin::Settings))

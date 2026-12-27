@@ -1,6 +1,6 @@
 //! Orbit Hub profile, workspace, appearance, and desktop settings sync.
 //!
-//! Port of Conn's `packages/client-runtime/src/orbitGateway/{client,profileDocument,sectionMerge,
+//! Port of Conn's `packages/client-runtime/src/orbitHub/{client,profileDocument,sectionMerge,
 //! workspaceMerge,profileSync}.ts` against `https://hub.orbit/api/v1/conn`:
 //! - `GET /me` — current Orbit Node and bound profile
 //! - `GET /profiles` / `POST /profiles` / `PUT /me/profile` — list, create, bind profile
@@ -1466,7 +1466,7 @@ mod tests {
             },
             "customThemes": [
                 { "id": "t1", "name": "One", "appearance": "dark", "colors": { "canvas": "#111111" } },
-                { "id": "t3", "name": "Remote Three", "appearance": "light", "colors": { "canvas": "#fafafa" } }
+                { "id": "theme3", "name": "Remote Three", "appearance": "light", "colors": { "canvas": "#fafafa" } }
             ]
         });
 
@@ -1492,7 +1492,7 @@ mod tests {
             .iter()
             .map(|t| t["id"].as_str().unwrap())
             .collect();
-        assert_eq!(custom_ids, vec!["t1", "t2", "t3"]);
+        assert_eq!(custom_ids, vec!["t1", "t2", "theme3"]);
     }
 
     #[test]

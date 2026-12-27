@@ -283,7 +283,7 @@ GPUI_SCRIPTS = (
     "conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py",
 )
 # Conn Desktop's project actions, read at the opened root: Conn's own and the combined repository's.
-PROJECT_ACTION_FILES = ("t3.json", "conn/t3.json")
+PROJECT_ACTION_FILES = ("conn.json", "conn/conn.json")
 # The agent's launcher for main's release planner: tools/ci-plan/test_planner_reuse.py reads its module list.
 PLANNER_LAUNCHER = "crates/agent/src/executor/instance/fleet/runtime.rs"
 # The UniFFI bridge whose Swift bindings the iPhone app commits (conn/apps/ios/ConnCore/Generated).
@@ -334,7 +334,7 @@ AGENT_SKILL_DOCS = (".agents/skills/*/SKILL.md", ".agents/skills/*/references/*.
 AGENT_INSTRUCTIONS = ("AGENTS.md", "conn/AGENTS.md", "conn/apps/server/AGENTS.md", "conn/apps/gpui/AGENTS.md")
 # Paths that no check reads. Each entry is deliberate; anything unlisted is conservative.
 CONN_INERT = (
-    "conn/*.md", "conn/LICENSE", "conn/t3.json", "conn/.gitignore",
+    "conn/*.md", "conn/LICENSE", "conn/conn.json", "conn/.gitignore",
     "conn/.agents/**", "conn/.claude/**", "conn/apps/*/.claude/**",
     # GitHub reads workflows only from the root .github; conn/.github (templates) is inert.
     "conn/.github/**",
@@ -352,7 +352,7 @@ CONN_INERT = (
 ORBIT_KNOWN = (
     "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "proofs/**", "scripts/**", "swamp/**", "tools/**", "monorepo/*.py",
     ".agents/**", ".claude/**", ".config/**", ".github/**", "contracts/**",
-    "AGENTS.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
+    "AGENTS.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "conn.json",
     "Cargo.toml", "Cargo.lock", "clippy.toml", *RUST_BUILD_CONFIG, *TRUSTED_PROSE,
 )
 

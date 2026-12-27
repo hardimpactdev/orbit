@@ -1317,7 +1317,7 @@ mod tests {
                   "updated_at": "2026-01-01T00:00:00Z" },
                 { "environment_id": "env-a", "thread_id": "t2", "project_id": 1,
                   "updated_at": "2026-01-01T00:00:00Z" },
-                { "environment_id": "env-b", "thread_id": "t3", "project_id": 2,
+                { "environment_id": "env-b", "thread_id": "thread3", "project_id": 2,
                   "updated_at": "2026-01-01T00:00:00Z" }
             ]),
         )
@@ -1481,7 +1481,7 @@ mod tests {
                 to_project_id: 2,
             }]
         );
-        // t2 is unfiled; t3's environment env-b is no longer listed, so it says nothing.
+        // t2 is unfiled; thread3's environment env-b is no longer listed, so it says nothing.
         assert_eq!(changes.unfiled, [thread("env-a", "t2")]);
         assert_eq!(
             changes.icons,

@@ -252,14 +252,14 @@ mod tests {
         for (env, thread) in [
             ("env-a", "t1"),
             ("env-a", "t2"),
-            ("env-a", "t3"),
+            ("env-a", "thread3"),
             ("env-z", "t1"),
         ] {
             assert_eq!(cached.filing_of(env, thread), live.filing_of(env, thread));
             resolved += 1;
         }
         assert_eq!(resolved, 4);
-        assert_eq!(cached.filing_of("env-a", "t3"), HubFiling::Unfiled);
+        assert_eq!(cached.filing_of("env-a", "thread3"), HubFiling::Unfiled);
         assert_eq!(cached.filing_of("env-z", "t1"), HubFiling::Unknown);
         assert!(cached.projects().eq(live.projects()));
         assert!(cached.filed_projects().eq(live.filed_projects()));

@@ -333,12 +333,12 @@ impl ScriptedHub {
     fn body(entry: u64) -> Option<String> {
         match entry {
             408 => Some(format!(
-                "# Automatic provider updates\n\n{}\n\n![Shot](conn://document/orbit/9)\n\n{}\n",
+                "# Automatic provider updates\n\n{}\n\n![Shot](orbit://document/orbit/9)\n\n{}\n",
                 fence(FLOW),
                 fence(SEQUENCE)
             )),
             409 => Some(format!(
-                "{}\n\n![Shot](conn://document/orbit/9)\n",
+                "{}\n\n![Shot](orbit://document/orbit/9)\n",
                 fence(FLOW)
             )),
             _ => None,
@@ -396,7 +396,7 @@ fn open_orbit_document(
     });
     assert!(cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.handle_deep_link(&format!("conn://document/orbit/{entry}"), cx)
+            app.handle_deep_link(&format!("orbit://document/orbit/{entry}"), cx)
         })
     }));
     requested_frames(cx, window);
