@@ -1348,7 +1348,7 @@ async fn failed_job_signature_is_attempt_bound() {
     }
 }
 
-/// A service outage is what the failed test's own panic reports. A status the test only wanted, a warning beside it, a
+/// A service outage is the error that ended the test: its own panic, or what it returned. A status the test only wanted, a warning beside it, a
 /// bare network word, a local or reserved address and another test's output prove nothing.
 #[test]
 fn a_service_outage_is_the_error_that_ended_the_test() {
@@ -1408,16 +1408,97 @@ fn a_service_outage_is_the_error_that_ended_the_test() {
     ] {
         assert_eq!(job(&output), [None], "{output}");
     }
-    // Two failed tests: the outage is the first one's alone.
-    let list = "FAIL [   0.010s] probe tests::fetch\nFAIL [   0.010s] probe tests::other\n";
+    // Returned from the test, alone or as the cause of a report. libtest's own words may follow.
+    for (output, wanted) in [
+        (
+            "running 1 test\ntest tests::fetch ... FAILED\n\nfailures:\n\nfailures:\n    tests::fetch\n\n  stderr ───\n    Error: reqwest::Error { kind: Status(503, None), url: \"https://registry.npmjs.org/x\" }\n\n",
+            Some("registry.npmjs.org answered 503"),
+        ),
+        (
+            "Error: could not load the index\n\nCaused by:\n    0: request failed\n    1: HTTP status server error (502 Bad Gateway) for url (https://index.crates.io/x)\n\ntest tests::fetch ... FAILED\n",
+            Some("index.crates.io answered 502"),
+        ),
+        // Logged before another error, before other output, or beside the returned one.
+        (
+            "Error: reqwest::Error { kind: Status(503, None), url: \"https://registry.npmjs.org/x\" }\nError: the port is taken\n",
+            None,
+        ),
+        (
+            "Error: reqwest::Error { kind: Status(503, None), url: \"https://registry.npmjs.org/x\" }\nusing the cached copy\n",
+            None,
+        ),
+        (
+            "Error: the port is taken\nretry: HTTP status server error (503) for url (https://index.crates.io/x)\n",
+            None,
+        ),
+        (
+            "Error: \"expected HTTP status server error (503) for url (https://index.crates.io/x), got 200\"\n",
+            None,
+        ),
+    ] {
+        assert_eq!(job(output), [wanted.map(str::to_owned)], "{output}");
+    }
+    // A panic decides over an error the test only printed.
     let both = format!(
-        "{list}{}{}Summary [   1.000s] 2 tests run: 0 passed, 2 failed, 0 skipped\n{list}",
-        panicked("tests::fetch", error),
-        panicked("tests::other", "boom")
+        "{}Error: {error}\n",
+        panicked("tests::fetch", "the port is taken")
+    );
+    assert_eq!(job(&both), [None]);
+
+    // Another test, also one of the same name in another binary, keeps its own reason.
+    let two = |first: (&str, &str), second: (&str, &str)| {
+        let fail = |binary: &str| format!("FAIL [   0.010s] {binary}\n");
+        read(&format!(
+            "{}{}{}{}Summary [   1.000s] 2 tests run: 0 passed, 2 failed, 0 skipped\n{}{}",
+            fail(first.0),
+            first.1,
+            fail(second.0),
+            second.1,
+            fail(first.0),
+            fail(second.0)
+        ))
+    };
+    let down = panicked("tests::fetch", error);
+    let fallback = panicked("tests::fetch", "assertion failed: the fallback answers");
+    let outage = Some("index.crates.io answered 503".to_owned());
+    assert_eq!(
+        two(
+            ("probe tests::fetch", &down),
+            ("probe tests::other", &panicked("tests::other", "boom"))
+        ),
+        [outage.clone(), None]
     );
     assert_eq!(
-        read(&both),
-        [Some("index.crates.io answered 503".to_owned()), None]
+        two(
+            ("probe::offline tests::fetch", &fallback),
+            ("probe::online tests::fetch", &down)
+        ),
+        [None, outage.clone()]
+    );
+    // A passed test between them ends the output of the one before it.
+    assert_eq!(
+        job(&format!(
+            "the port is taken\nPASS [   0.020s] probe tests::warns\n{down}"
+        )),
+        [None]
+    );
+
+    // libtest names no target: a name that two of them have proves nothing for either.
+    let libtest = |package: &str, message: &str| {
+        format!(
+            "test tests::fetch ... FAILED\n\nfailures:\n\n---- tests::fetch stdout ----\n{}\nfailures:\n    tests::fetch\n\n\
+             test result: FAILED. 9 passed; 1 failed; 0 ignored\n\nerror: test failed, to rerun pass `-p {package} --lib`\n",
+            panicked("tests::fetch", message)
+        )
+    };
+    assert_eq!(read(&libtest("probe", error)), [outage]);
+    assert_eq!(
+        read(&format!(
+            "{}{}",
+            libtest("probe", error),
+            libtest("other", "assertion failed: the fallback answers")
+        )),
+        [None, None]
     );
 }
 

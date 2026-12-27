@@ -40,7 +40,7 @@ pub(super) struct Failure {
     pub suite: String,
     pub identity: String,
     pub files: Vec<String>,
-    /// The external service whose failure its own panic message reports.
+    /// The external service whose failure is the error that ended it.
     pub outage: Option<String>,
 }
 
@@ -74,9 +74,9 @@ struct Reader {
     before_gap: BTreeSet<String>,
     runner: Runner,
     panics: Vec<(String, String)>,
-    /// The test whose panic message is read now with the lines left of it, and the service each test's message blames.
-    panicking: Option<(String, usize)>,
-    services: Vec<(String, String)>,
+    /// The failed test whose own output is read now, and per failed test the service that ended each output shown.
+    section: Option<Section>,
+    ended: BTreeMap<Shown, Vec<Option<String>>>,
     /// The error a `-->` line locates, and the errors that wait for `could not compile`.
     error: Option<String>,
     errors: BTreeSet<(String, String)>,
@@ -84,6 +84,23 @@ struct Reader {
     python_seen: usize,
     bun_file: Option<String>,
     bun_seen: usize,
+}
+
+/// Whose output a section is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Shown {
+    /// Nextest runs each test in a process of its own and names its package and binary.
+    Nextest { package: String, identity: String },
+    /// libtest names only the test, which another target can have too.
+    Libtest(String),
+}
+
+/// The output of one failed test.
+struct Section {
+    of: Shown,
+    /// The test's name in its binary, which is also the name of its thread.
+    test: String,
+    lines: Vec<String>,
 }
 
 /// The most lines of a panic message that are read.
@@ -147,9 +164,8 @@ impl Reader {
         self.outage |= names(&OUTAGES);
         self.misconfigured |= names(&MISCONFIGURED);
         let text = line.trim();
-        self.panic_message(text);
+        self.read_section(text);
         if text == GAP {
-            self.panicking = None;
             self.before_gap.append(&mut self.names);
             self.before_gap.append(&mut self.unnamed);
             self.runner.results = None;
@@ -170,30 +186,64 @@ impl Reader {
         self.located_line(text);
     }
 
-    /// Follows the message of a test's panic, which says what ended the test. Other output, such as a warning about a
-    /// download that a later attempt made good, does not.
-    fn panic_message(&mut self, text: &str) {
-        if let Some(rest) = text.strip_prefix("thread '") {
-            self.panicking = rest
-                .split_once('\'')
-                .filter(|(name, rest)| !runtime_thread(name) && rest.contains("panicked at "))
-                .map(|(name, _)| (bounded(&test_name(name)), PANIC_LINES));
+    /// Keeps each failed test's own output apart, so what ended one test says nothing about another, not even one of the
+    /// same name in another binary.
+    fn read_section(&mut self, text: &str) {
+        let listed = self.nextest_counted.is_some();
+        let next = if let Some((status, rest)) = nextest_status(text) {
+            // The list after the summary repeats the failures without their output.
+            nextest_test(rest)
+                .filter(|_| status == "FAIL" && !listed)
+                .map(|(package, identity, test)| Section {
+                    of: Shown::Nextest {
+                        package: package.to_owned(),
+                        identity: bounded(&identity),
+                    },
+                    test: test.to_owned(),
+                    lines: Vec::new(),
+                })
+        } else if text == GAP {
+            // What is left out may be the error.
+            self.section = None;
             return;
-        }
-        let Some((test, left)) = self.panicking.take() else {
+        } else if text.starts_with("Summary [") || text.starts_with("##[") {
+            None
+        } else if matches!(&self.section, Some(section) if matches!(section.of, Shown::Nextest { .. }))
+        {
+            if let Some(section) = &mut self.section {
+                section.lines.push(text.to_owned());
+            }
+            return;
+        } else if let Some(name) = text
+            .strip_prefix("---- ")
+            .and_then(|rest| rest.strip_suffix(" stdout ----"))
+        {
+            Some(Section {
+                of: Shown::Libtest(bounded(&test_name(name))),
+                test: test_name(name),
+                lines: Vec::new(),
+            })
+        } else if text == "failures:"
+            || text.starts_with("test result: ")
+            || text.starts_with("--- ")
+        {
+            None
+        } else {
+            if let Some(section) = &mut self.section {
+                section.lines.push(text.to_owned());
+            }
             return;
         };
-        if left == 0
-            || text.is_empty()
-            || text.starts_with("note: ")
-            || text.starts_with("stack backtrace")
-            || compares(text)
-        {
-            return;
-        }
-        match service_failure(text) {
-            Some(service) => self.services.push((test, service)),
-            None => self.panicking = Some((test, left - 1)),
+        self.end_section();
+        self.section = next;
+    }
+
+    fn end_section(&mut self) {
+        if let Some(Section { of, test, lines }) = self.section.take() {
+            self.ended
+                .entry(of)
+                .or_default()
+                .push(ended_by(&test, &lines));
         }
     }
 
@@ -376,19 +426,7 @@ impl Reader {
                 || (status.starts_with("SIG") && status.bytes().all(|b| b.is_ascii_uppercase())))
             && let Some((_, rest)) = rest.split_once(']')
         {
-            // Newer versions count the test before its name: `( 3/10)`.
-            let rest = rest.trim_start();
-            let rest = match rest.strip_prefix('(') {
-                Some(counted) => counted.split_once(')').map_or("", |(_, rest)| rest),
-                None => rest,
-            };
-            if let Some((binary, test)) = rest.trim().split_once(' ') {
-                let package = binary.split("::").next().unwrap_or(binary);
-                let identity = if binary == package {
-                    test.trim().to_owned()
-                } else {
-                    format!("{binary} {}", test.trim())
-                };
+            if let Some((package, identity, _)) = nextest_test(rest) {
                 self.add(package, &identity, None);
                 self.nextest
                     .insert((package.to_owned(), bounded(&identity)));
@@ -399,7 +437,6 @@ impl Reader {
         if text.starts_with("Summary [")
             && let Some((_, results)) = text.split_once(" run: ")
         {
-            self.panicking = None;
             let failed: usize = results
                 .split(", ")
                 .filter(|result| result.contains(" failed") || result.contains(" timed out"))
@@ -438,7 +475,6 @@ impl Reader {
             return true;
         }
         if text.starts_with("test result: FAILED") {
-            self.panicking = None;
             self.in_failures = false;
             let failed = count(text, " failed");
             self.unnamed_short |= self.names.len() < failed;
@@ -625,6 +661,7 @@ impl Reader {
     }
 
     fn finish(mut self) -> Failures {
+        self.end_section();
         if !self.runner.targets.is_empty() {
             self.finish_runner();
         } else if !self.nextest.is_empty() || self.nextest_counted.is_some() {
@@ -655,26 +692,50 @@ impl Reader {
                     .map(|(_, file)| file.clone()),
             );
         }
-        let services = self.services;
-        let outage = |identity: &str| {
-            services
-                .iter()
-                .find(|(test, _)| {
-                    identity
-                        .strip_suffix(test.as_str())
-                        .is_some_and(|target| target.is_empty() || target.ends_with(' '))
-                })
-                .map(|(_, service)| service.clone())
+        // Every output shown of a test must say so. A name that several found tests have names none of them.
+        let every = |outputs: &Vec<Option<String>>| {
+            let first = outputs.first()?.clone();
+            outputs.iter().all(Option::is_some).then_some(first)?
         };
+        let named = |identity: &str, name: &str| {
+            identity
+                .strip_suffix(name)
+                .is_some_and(|target| target.is_empty() || target.ends_with(' '))
+        };
+        let outages: BTreeMap<(String, String), String> = self
+            .ended
+            .iter()
+            .filter_map(|(of, outputs)| {
+                let key = match of {
+                    Shown::Nextest { package, identity } => (package.clone(), identity.clone()),
+                    Shown::Libtest(name) => {
+                        let mut found = self
+                            .found
+                            .keys()
+                            .filter(|(_, identity)| named(identity, name));
+                        let only = found.next()?.clone();
+                        if found.next().is_some() {
+                            return None;
+                        }
+                        only
+                    }
+                };
+                Some((key, every(outputs)?))
+            })
+            .collect();
         let found: Vec<_> = self
             .found
             .into_iter()
             .take(MAX_FAILURES)
-            .map(|((suite, identity), files)| Failure {
-                outage: outage(&identity),
-                suite,
-                identity,
-                files: files.into_iter().collect(),
+            .map(|(key, files)| {
+                let outage = outages.get(&key).cloned();
+                let (suite, identity) = key;
+                Failure {
+                    outage,
+                    suite,
+                    identity,
+                    files: files.into_iter().collect(),
+                }
             })
             .collect();
         Failures {
@@ -685,7 +746,111 @@ impl Reader {
     }
 }
 
-/// Whether a panic message compares a result with a wanted one. A status it names may be the wanted one, so the failure is
+/// A line that nextest starts with a status and a time, such as `FAIL [   0.010s] probe tests::fetch`.
+fn nextest_status(text: &str) -> Option<(&str, &str)> {
+    let (status, rest) = text.split_once(" [")?;
+    let status = status.trim_end();
+    let (time, rest) = rest.split_once(']')?;
+    let timed = time
+        .trim()
+        .trim_start_matches(['>', ' '])
+        .strip_suffix('s')
+        .is_some_and(|time| time.parse::<f64>().is_ok());
+    (timed
+        && !status.is_empty()
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b' ' | b'-')))
+    .then_some((status, rest))
+}
+
+/// The package, identity and name of the test after a status.
+fn nextest_test(rest: &str) -> Option<(&str, String, &str)> {
+    // Newer versions count the test before its name: `( 3/10)`.
+    let rest = rest.trim_start();
+    let rest = match rest.strip_prefix('(') {
+        Some(counted) => counted.split_once(')').map_or("", |(_, rest)| rest),
+        None => rest,
+    };
+    let (binary, test) = rest.trim().split_once(' ')?;
+    let package = binary.split("::").next().unwrap_or(binary);
+    let test = test.trim();
+    let identity = if binary == package {
+        test.to_owned()
+    } else {
+        format!("{binary} {test}")
+    };
+    Some((package, identity, test))
+}
+
+/// The external service whose failure ended `test`, from its own `output`: the panic of its own thread or, without any
+/// panic, the error it returned. Whatever else it printed, such as a warning about a request that a later one made good, is
+/// not what ended it.
+fn ended_by(test: &str, output: &[String]) -> Option<String> {
+    let panic = |line: &String| {
+        let (thread, rest) = line.strip_prefix("thread '")?.split_once('\'')?;
+        rest.contains("panicked at ").then(|| test_name(thread))
+    };
+    let panicked: Vec<_> = output
+        .iter()
+        .enumerate()
+        .filter_map(|(at, line)| Some((at, panic(line)?)))
+        .collect();
+    if !panicked.is_empty() {
+        let (at, _) = panicked
+            .iter()
+            .rfind(|(_, thread)| *thread == test_name(test) && !runtime_thread(thread))?;
+        let message = output[at + 1..]
+            .iter()
+            .take(PANIC_LINES)
+            .take_while(|line| {
+                !line.is_empty()
+                    && !line.starts_with("note: ")
+                    && !line.starts_with("stack backtrace")
+            })
+            .collect::<Vec<_>>();
+        return reported(&message);
+    }
+    // libtest prints what the test returned last: `Error: ` with the value, and an error report's chain of causes.
+    let at = output
+        .iter()
+        .rposition(|line| line.starts_with("Error: "))?;
+    let mut error = vec![&output[at]];
+    let mut rest = output[at + 1..].iter().peekable();
+    while rest.next_if(|line| line.is_empty()).is_some() {}
+    if rest.next_if(|line| *line == "Caused by:").is_some() {
+        while let Some(cause) = rest.next_if(|line| !line.is_empty() && !libtest_words(test, line))
+        {
+            error.push(cause);
+        }
+    }
+    if !rest.all(|line| libtest_words(test, line)) {
+        return None;
+    }
+    reported(&error)
+}
+
+/// The service that the lines of one error report, unless the error is a comparison.
+fn reported(error: &[&String]) -> Option<String> {
+    if error.iter().any(|line| compares(line)) {
+        return None;
+    }
+    error.iter().find_map(|line| service_failure(line))
+}
+
+/// What libtest and nextest themselves print around the output of `test`.
+fn libtest_words(test: &str, line: &str) -> bool {
+    line.is_empty()
+        || line == test
+        || line == "failures:"
+        || line.starts_with("running ")
+        || line.starts_with("test ")
+        || line.starts_with("note: ")
+        || line.ends_with("───")
+        || (line.starts_with("--- STD") && line.ends_with(" ---"))
+}
+
+/// Whether an error compares a result with a wanted one. A status it names may be the wanted one, so the failure is
 /// the comparison.
 fn compares(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -711,7 +876,7 @@ fn service_failure(text: &str) -> Option<String> {
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
         .next()?;
     let host = public(host)?;
-    if text.contains("dns error: ") && text.contains("failed to lookup address") {
+    if text.contains("dns error") && text.contains("failed to lookup address") {
         return Some(format!("{host} did not resolve"));
     }
     let code = [

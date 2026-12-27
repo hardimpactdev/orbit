@@ -1,0 +1,61 @@
+sequenceDiagram
+  %% kind: tasks.review
+  %% internal: `tasks.review` names the Hub's independent read-only review loop, convergence guard and review history on checked candidate commits; it is not a public API command, HTTP endpoint or MCP tool
+  autonumber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=instance tone=amber
+  %% lane GH icon=cloud pill=external tone=teal
+  participant G as Hub<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Task Instance<br/>Conn Server · reviewer
+  participant GH as GitHub<br/>pull request · checks
+  opt automated task
+    G->>GH: Publish the locally checked commit as a draft
+    %%> - Export and push through the Hub only. A failed publication stops review. See `task/publish-and-merge`.
+    opt any objective requires_hosted_ci
+      GH-->>G: Settled CI for this head · include red results and sanitized job tails
+    end
+  end
+  G->>I: Fresh independent read-only review · reviewing<br/>checked commit · ordered objectives · verified results
+  %%> What it does:
+  %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project output tail.
+  %%> - Show the assumptions of exactly this delivery as bounded, redacted data, and nothing when it recorded none.
+  %%> - Each checked candidate is reviewed in a fresh reviewer conversation. Only a retry of the same review keeps it. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
+  %%> - The reviewer pages through changed files and patches with `orbit_review_read`. It finds tracked files by name or text across the whole candidate and reads them there or at a bound base. The task base, current round and last rejection or approval before a CI repair define the available comparisons and bases. A first review traces callers and consumers before its verdict. A repair review consults them only to check the repair. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
+  %%> - The first review of a delivery loop covers the whole change and numbers every blocker F1, F2 and so on, each with a condition a later reviewer can observe. Each later review gets exactly the findings still unresolved and the changes since the last reviewed commit. It decides every listed finding as resolved or still blocking, and adds only regressions the repair introduced or exposed, under fresh IDs.
+  %%> - The repair diff starts at the commit the last completed review read, never at the task base or a red CI base. When the repair took in the base branch, the changes that came only from it are left out, also in a file both changed. Repairs stay. Each merge commit is also compared with Git's own merge of its parents, so a conflict resolution shows even where the base branch won, and every path a merge could not settle is listed. Only the pinned base or origin's base branch proves such a change. A missing commit, a rewritten history that took in the base branch or an unclear separation flags `turn_failed`, and a missing earlier receipt does too. Neither spends a review.
+  %%> - When the candidate repairs red CI on an approved head, the review covers only the changes since that head and how they interact with it. It blocks on a defect the repair introduces, an incomplete or weakened CI fix, or a severe issue such as data loss, a security hole or stopping live work outside the task. Weakened assertions, skipped tests and disabled checks always block. A first review, a review after a rejection, a requested change and a conflict round keep their own scope.
+  I-->>G: Review receipt<br/>verdict on the checked commit
+  %%> Checks:
+  %%> - Approval requires independent evidence for every saved objective ID and every earlier finding resolved. A change request needs a blocking finding. A missing, repeated, contradictory or reused finding ID makes the receipt invalid.
+  %%> - Count the completed review once as its receipt is accepted, with the unresolved findings and the reviewed commit. A receipt without IDs comes from a task Instance provisioned before findings were numbered: the Hub numbers new findings, keeps every earlier one open and accepts no approval that leaves one undecided.
+  alt blockers remain and the loop stops
+    G->>D: Hold the repair · needs_attention review_limit<br/>blocker counts and last findings
+    %%> What it does:
+    %%> - From the second review the unresolved blockers must be fewer than after the review before. The first flat or rising count stops the loop as not converging, and so does a count that is not known. The fourth review with blockers stops it as the review limit. This applies on every path: findings returned at once, joined with red CI or taken into a conflict round.
+  else blocking findings with CI pending or green
+    G->>I: Return findings immediately · keep the pull request in draft
+    %%> - Ignore later CI for the rejected head.
+  else CI already red or turns red after approval
+    G->>I: Send one repair with CI failures and any findings · at most two automated CI repairs
+    %%> - The two CI repairs and the review loop have separate budgets. Either one stops the repair with review_limit, keeping the draft and findings.
+  else approved and checks passed
+    %%> - Approval waits for settled CI on the same draft head.
+    G->>D: Record approval of this commit
+  end
+  Note over G,D: Review history and rejected commit<br/>kept across a nudge · task:start · conflict · Hub restart
+  %%> What it does:
+  %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the review history and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
+  %%> - `task:start` after `turn_failed`, `missing_receipt` or a handoff's `unsaved_work` resends the same turn on the same piece of work and keeps both, and never allows a second nudge; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the count of Project repairs back to zero and the review history kept (see `task/start`)
+  %%> - both live in the task's stored workflow record, so a Hub restart keeps them; the restart's recovery never sends a turn held by `review_limit`
+  %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
+  %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at review 1; an approval ends the loop. An automatic repair, retry, resume or conflict round never starts a new one. A green rerun of an earlier approved head changes nothing while a loop is open
+  %%> - a workflow saved before the review history was kept gets it from the review handoffs since the last approval. Reviews before that approval are never charged to it. Only without an approval does the saved count show that handoffs are missing. A review whose findings are missing stays unknown and stops the loop, and one with four reviews starts no fifth
+  %%> - `task:start` after a loop that did not converge sends the held repair for one more review in the same loop. After the fourth review it needs `guidance`: that explicit correction starts the next loop at review 1, which covers the whole change and still decides the unresolved findings (see `task/start`)
+  G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
+  opt no recorded merge
+    G->>GH: Mark the automated draft Ready after verifying approval, holds and live CI
+    %%> - Interactive tasks publish after approval. Keep the task Instance alive.
+    %%> - Publication failures flag `publish_failed`. Outside conflict rounds Orbit retries transient failures (see `task/turn-failure`) and `task:start` retries publication. Use `task:resolve-conflicts` for a conflict repair. See `task/publish-and-merge`.
+  end

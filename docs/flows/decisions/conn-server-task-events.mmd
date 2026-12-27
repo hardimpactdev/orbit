@@ -82,7 +82,7 @@ sequenceDiagram
   else turn_failed
     GW->>Agent: Once the work settled, ask about that exact run<br/>and read its receipts
     %%> Result:
-    %%> - a valid receipt advances the task. Without one, a confirmed passing failure is retried in the same thread at most three times in a row, without a flag. Any other failure marks the task `needs_attention` (see `task/lifecycle`)
+    %%> - a valid receipt advances the task. Without one, a confirmed passing failure is retried in the same thread at most three times in a row, without a flag. Any other failure marks the task `needs_attention` (see `task/turn-failure`)
   else input or approval
     Note over GW: Flag the operator<br/>needs_attention + reason
     %%> Result:

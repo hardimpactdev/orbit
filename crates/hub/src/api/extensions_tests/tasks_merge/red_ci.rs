@@ -3339,6 +3339,89 @@ async fn main_failures_the_pull_request_does_not_show_keep_their_owner() {
     .await;
 }
 
+/// A repair of main is about the failures it was opened for, also when it was the check's first and main had no other. One
+/// that main gains later, and that is proven to come from outside, opens nothing again for the same job, and does for a new
+/// one.
+#[tokio::test]
+async fn a_growing_red_job_never_widens_a_repair_nor_repeats_a_settled_one() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        for number in [62, 63] {
+            github.lock().unwrap().pulls.get_mut(&number).unwrap()["draft"] = json!(true);
+        }
+        let log = |tests: &[&str]| failed_all(&tests.iter().map(|test| ("conn-panel-device", *test)).collect::<Vec<_>>());
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint")];
+            github.commits.insert(BASE, vec![failure("lint")]);
+            github.ci.raw_logs = HashMap::from([("lint", log(&["tests::first"]))]);
+            github.ci.base_logs = HashMap::from([("lint", log(&["tests::first"]))]);
+        }
+        read_once(&app, task).await;
+        let first = base_failures().await[0].0;
+        github.lock().unwrap().ci.base_logs = HashMap::from([("lint", log(&["tests::first", "tests::later"]))]);
+        read_once(&app, task).await;
+        let [(_, Some(second), _)] = &failure_repairs().await[..] else {
+            panic!("one repair for the later failure");
+        };
+        let second = *second;
+        for (owner, own, other) in [(first, "tests::first", "tests::later"), (second, "tests::later", "tests::first")] {
+            let shown = task_brief(&s, owner).await;
+            let work = format!("{} {}", shown["brief"], shown["objectives"]);
+            assert!(work.contains(own) && !work.contains(other), "{work}");
+            for whole in ["passes on", "makes the named check pass", "makes the check pass"] {
+                assert!(!work.contains(whole), "{whole}: {work}");
+            }
+        }
+
+        // The later one came from outside. The pull request still waits for the first.
+        db::sql("INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+                 VALUES (?1, ?1, ?1, 'reviewer', 'per_task_group', 'codex', 'test', 'high', 'idle', ?2)")
+            .unwrap().bind(second).bind(db::ts(Utc::now())).statement().await.unwrap();
+        let id = count("SELECT max(id) FROM task_failure_repairs").await;
+        for (kind, receipt) in [
+            ("delivery", json!({"verification_summary": format!("ci-outside-repository-{id} proven: the registry was down")})),
+            ("review", json!({
+                "objective_evidence": [{"id": format!("repair-{id}"), "evidence": format!("ci-outside-repository-{id} confirmed: its log shows it")}],
+                "verdict": "approved", "commit": WRONG_CHECK, "blocking_findings": [], "title": "Ready", "body": "Reviewed"
+            })),
+        ] {
+            db::sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                     VALUES (?1, ?1, ?1, ?2, ?2, ?3, ?4, ?5)")
+                .unwrap().bind(second).bind(kind).bind(WRONG_CHECK).bind(receipt.to_string())
+                .bind(db::ts(Utc::now())).statement().await.unwrap();
+        }
+        tick().await;
+        assert_eq!(failure_repairs().await[0].2, "outside");
+        let tasks = count("SELECT count(*) FROM tasks").await;
+        for _ in 0..2 {
+            read_once(&app, task).await;
+            crate::extensions::reconcile_runtime("tasks").await;
+            tick().await;
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+            assert_eq!((failure_repairs().await.len(), count("SELECT count(*) FROM tasks").await), (1, tasks));
+        }
+        assert_eq!(base_failures().await[0].0, first);
+
+        // Main moved, and its next job fails that way too: a new occurrence, with a new decision.
+        {
+            let mut github = github.lock().unwrap();
+            github.commits.insert(GROUP, vec![failure("lint")]);
+            github.tip = Some(GROUP);
+        }
+        for _ in 0..2 {
+            read_once(&app, task).await;
+        }
+        let states: Vec<_> = failure_repairs().await.into_iter().map(|(_, _, state)| state).collect();
+        assert_eq!(states, ["outside", "open"]);
+        assert_eq!(count("SELECT count(*) FROM tasks").await, tasks + 1);
+    })
+    .await;
+}
+
 /// A repair whose own draft came from other feedback takes a failure on within that round: its request stays open and in
 /// view, and nobody is left waiting for a repair that cannot be linked.
 #[tokio::test]
@@ -3401,12 +3484,13 @@ pub(super) async fn reviewed_fixup(task: i64, request: &str) {
 }
 
 /// An outside cause of a failure that a repair of the base branch covers is proven and confirmed for exactly that
-/// failure, though the task has one objective for the whole check.
+/// failure, though the task has one objective for the whole check. One review can confirm several.
 #[tokio::test]
-async fn a_base_repair_can_prove_an_outside_cause_of_one_linked_failure() {
-    let github = MockGitHub::default();
-    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
-    app.scope(async || {
+async fn a_base_repair_can_prove_an_outside_cause_of_each_linked_failure() {
+    for confirmed in [1, 2] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+        app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
         let both = failed_all(&[("conn-panel-device", "tests::one"), ("conn-panel-device", "tests::two")]);
@@ -3443,24 +3527,40 @@ async fn a_base_repair_can_prove_an_outside_cause_of_one_linked_failure() {
             "objective_evidence": [{"id": objective, "evidence": evidence}], "verdict": "approved",
             "commit": WRONG_CHECK, "blocking_findings": [], "title": "Ready", "body": "Reviewed"
         });
-        let claim = format!("ci-outside-repository-{} proven: registry.npmjs.org answered 503", ids[0]);
+        let claim = ids[..confirmed]
+            .iter()
+            .map(|id| format!("ci-outside-repository-{id} proven: registry.npmjs.org answered 503"))
+            .collect::<Vec<_>>()
+            .join("\n");
         handoff("claim", "delivery", json!({"verification_summary": claim})).await;
         for (run, evidence) in [
             ("generic", "The check passes".to_owned()),
-            ("other", format!("ci-outside-repository-{} confirmed: both logs show it", ids[1])),
+            ("other", format!("ci-outside-repository-{} confirmed: both logs show it", ids[1] + 7)),
         ] {
             handoff(run, "review", review(evidence)).await;
             tick().await;
             assert_eq!(waiters().await.len(), 2, "{run}");
         }
-        handoff("confirms", "review", review(format!("ci-outside-repository-{} confirmed: both logs show it", ids[0]))).await;
+        let confirmations = ids[..confirmed]
+            .iter()
+            .map(|id| format!("ci-outside-repository-{id} confirmed: both logs show it"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        handoff("confirms", "review", review(format!("Read both runs.\n{confirmations}"))).await;
         tick().await;
-        let states: Vec<_> = failure_repairs().await.into_iter().map(|(test, _, state)| (test, state)).collect();
-        assert_eq!(states, [("tests::one".to_owned(), "outside".to_owned()), ("tests::two".to_owned(), "open".to_owned())]);
-        assert_eq!(waiters().await, [("tests::two".to_owned(), tasks[1])]);
-        assert_eq!(admission_refusal(&s, tasks[1]).await, "tasks.pr_merge.ci_repeated_failure");
+        let states: Vec<_> = failure_repairs().await.into_iter().map(|(_, _, state)| state).collect();
+        if confirmed == 1 {
+            assert_eq!(states, ["outside", "open"]);
+            assert_eq!(waiters().await, [("tests::two".to_owned(), tasks[1])]);
+            assert_eq!(admission_refusal(&s, tasks[1]).await, "tasks.pr_merge.ci_repeated_failure");
+        } else {
+            assert_eq!(states, ["outside", "outside"]);
+            assert!(waiters().await.is_empty());
+            assert!(question(&s, tasks[1]).await.is_empty());
+        }
     })
     .await;
+    }
 }
 
 /// An outage that the test's own error proves in both attempts asks a person after the one rerun and opens no repair,
@@ -3472,13 +3572,19 @@ async fn a_proven_service_outage_opens_no_repair() {
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
+        // Nextest prints a test's output after its status.
+        let shows = |output: &str| {
+            failed("conn-panel-device", "tests::fetches").replacen('\n', &format!("\n{output}\n"), 1)
+        };
         let with = |message: &str| {
-            format!(
-                "thread 'tests::fetches' (7) panicked at crates/conn-panel-device/src/lib.rs:7:5:\n{message}\n{}",
-                failed("conn-panel-device", "tests::fetches")
-            )
+            shows(&format!(
+                "thread 'tests::fetches' (7) panicked at crates/conn-panel-device/src/lib.rs:7:5:\n{message}"
+            ))
         };
         let outage = with("HTTP status server error (503 Service Unavailable) for url (https://registry.npmjs.org/x)");
+        let returned = shows(
+            "Error: reqwest::Error { kind: Status(503, None), url: \"https://registry.npmjs.org/x\" }",
+        );
         let vague = with("Connection timed out");
         // The test wants that answer and gets another one, and a download that went on after a warning.
         let wanted = with("expected status 503 from https://registry.npmjs.org/x, got 200");
@@ -3491,21 +3597,24 @@ async fn a_proven_service_outage_opens_no_repair() {
             github.actions = vec![failure("lint"), failure("Required checks")];
             github.ci.raw_logs = HashMap::from([("lint", log.to_owned())]);
         };
-        // Main fails the same way during the outage.
-        github.lock().unwrap().commits.insert(BASE, vec![failure("lint")]);
-        github.lock().unwrap().ci.base_log = Some(outage.clone());
-        red(&outage);
-        read_once(&app, task).await;
-        assert_eq!((requested(&github), shared_repairs().await.len()), (1, 0));
-        read_once(&app, task).await;
-        read_once(&app, task).await;
-        assert_eq!(requested(&github), 1);
-        assert_eq!(reruns().await, [(HEAD.to_owned(), "cleared".to_owned())]);
-        let asked = question(&s, task).await;
-        assert!(asked.contains("an external service failed") && asked.contains("Service: registry.npmjs.org answered 503"), "{asked}");
-        assert!(failure_repairs().await.is_empty() && shared_repairs().await.is_empty());
-        assert!(repairs(&s, task).await.is_empty());
-        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+        // Main fails the same way during the outage. The test panicked with the client's error, or returned it.
+        for outage in [&outage, &returned] {
+            github.lock().unwrap().commits.insert(BASE, vec![failure("lint")]);
+            github.lock().unwrap().ci.base_log = Some(outage.clone());
+            red(outage);
+            read_once(&app, task).await;
+            assert_eq!((requested(&github), shared_repairs().await.len()), (1, 0));
+            read_once(&app, task).await;
+            read_once(&app, task).await;
+            assert_eq!(requested(&github), 1);
+            assert_eq!(reruns().await, [(HEAD.to_owned(), "cleared".to_owned())]);
+            let asked = question(&s, task).await;
+            assert!(asked.contains("an external service failed") && asked.contains("Service: registry.npmjs.org answered 503"), "{asked}");
+            assert!(failure_repairs().await.is_empty() && shared_repairs().await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
+            assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+            waiting_again(task, &github).await;
+        }
 
         github.lock().unwrap().commits.clear();
         for (first, second) in [

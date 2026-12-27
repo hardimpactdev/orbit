@@ -82,7 +82,7 @@ sequenceDiagram
           %%> - The conflict round keeps the review history. The turn is held if these findings stop the loop.
         else changes requested with CI pending or green
           G->>I: Return findings immediately · keep draft open
-          %%> - Ignore late checks for the rejected head. The repair is held for task:start when the reviews stop converging or reach four (see `task/lifecycle`).
+          %%> - Ignore late checks for the rejected head. The repair is held for task:start when the reviews stop converging or reach four (see `task/review`).
         else CI already red or turns red after approval
           G->>D: Keep draft open · one repair with related failures and any findings unless held or exhausted
           %%> - Each failure is attributed first, as below. Findings that return early carry only finished failures of required checks that the change can have caused. The first required failure is kept as the head's first CI result whosever it is. When no failed job can be tied to a red required summary, that summary is kept, and its output is never sent. Other failures never delay or join them.
@@ -183,7 +183,7 @@ sequenceDiagram
       %%> - a green head GitHub never evicted starts no round, even when a check failed on it before a rerun
       %%> - on the published head, each failure is attributed before any repair, base repair or rerun starts (below); a merge group's or eviction's failure is not
       %%> - when no failure is the task's and it has at least one concrete failing check (not a summary job such as `Required checks` or `Plan`) and the tip of the pull request's base branch fails each the same way, no round starts: the task waits with `last_admission_refusal` `tasks.pr_merge.main_red` for one shared repair task per check, which the first such pull request opens (internal Operation `tasks.main_repair`) and every other one reuses; a shared repair task's own pull request is never held, and its repair ends when Tasks finishes its task (`tasks.main_repair_finish`), so a later failure opens a new one
-      %%> - once the repairs of such a check are spent, the task keeps waiting with `tasks.pr_merge.main_red` and records that a person must repair the base branch, which `problem` shows at once (see `task/lifecycle`); a repaired base branch, a new round or a new head clears it
+      %%> - once the repairs of such a check are spent, the task keeps waiting with `tasks.pr_merge.main_red` and records that a person must repair the base branch, which `problem` shows at once (see `task/show`); a repaired base branch, a new round or a new head clears it
       %%> - red CI on the published head that is only CI infrastructure starts no round and spends none of the two: when every concrete failing GitHub Actions job ended `cancelled`, `timed_out`, `startup_failure` or `stale` (or, with no concrete failing job, every failing check did, as when a workflow failed to start) and no commit status failed, the task waits with `last_admission_refusal` `tasks.pr_merge.ci_infra_failure` while a rerun runs; a green rerun admits the pull request and clears it, a rerun with a real failure starts the normal round and clears it, and one with a real failure the task does not act on (ignored or past its rounds) takes admission's own refusal instead. One real failure beside cancelled jobs, such as a fail-fast matrix, is code; a task already waiting with `tasks.pr_merge.main_red` keeps that refusal; a merge group or an eviction is never infrastructure only
       G->>GH: Read the failed jobs of this run attempt<br/>jobs · log tails · planner scope · changed files
       %%> Checks:
@@ -200,7 +200,7 @@ sequenceDiagram
       %%> - Related: the failure names a changed file, or its package or suite owns, reads, builds against or tests a changed path, and the 24 hours were read in full without a match.
       %%> - Unrelated: no changed path reaches its package. Shared: other work fails the same way, and the failure names no changed file.
       %%> - Infrastructure: the job ended before the repository's code ran, and its log names a GitHub or network outage. An unknown action, or a setup failure without that evidence, is uncertain.
-      %%> - A failed test keeps the external service that its own panic message reports as the error: a public host that answered a 5xx status or did not resolve. A status the test only wanted, a warning beside the panic, a network word without a host, a local or reserved address and the output of another test prove nothing. It changes nobody's attribution.
+      %%> - A failed test keeps the external service that the error which ended it reports, the panic of its own thread or what it returned: a public host that answered a 5xx status or did not resolve. The output counts for exactly that test of that target. A status the test only wanted, a warning or another line beside the error, a network word without a host, a local or reserved address and the output of another test prove nothing. It changes nobody's attribution.
       %%> - Uncertain: anything else, such as a missing scope without a match, a changed file whose failure other work has too, a job cut off after its checkout, or history that could not be read in full without a match.
       alt at least one related failure and fewer than two post-publication repairs
         G->>D: Record one fixup with only the related failures, redacted logs and independent findings for this head
@@ -208,7 +208,8 @@ sequenceDiagram
       else no related failure · base branch tip fails every check the same way
         G->>D: Hold without spending a task repair round
         %%> - The job that fails the check on the tip now must fail the same way. The same job red with another failure, or an earlier attempt or push that failed this way, is history only. The logs of those jobs alone decide whether a waiting pull request is released, however much of the other recent work was read. When the base branch recovers, each failure is attributed again: the recovery itself wakes nobody.
-        %%> - A shared repair keeps the failures it was opened for (`task_main_repairs.signatures`). They alone are its task's work, whatever else that check shares. The base branch's own job decides them, also those this pull request does not show. A failure that already has a repair stays with that task: the new repair gets only the others, its brief names the rest with their tasks and quotes no job output, and none opens when each has its own. A failure that appears while the check's repair works gets one task beside it.
+        %%> - A shared repair keeps the failures it was opened for (`task_main_repairs.signatures`). They alone are its task's work, whatever else that check shares. The base branch's own job decides them, also those this pull request does not show. A failure that already has a repair stays with that task: the new repair gets only the others, its brief names the rest with their tasks and quotes no job output, and none opens when each has its own. A repair of known failures is about those alone from the start, in its brief and its review. A failure that appears while it works gets one task beside it.
+        %%> - A failure proven to come from outside the repository opens no repair again for a base branch job that showed it before. Another job, also a rerun, is a new occurrence.
         %%> - Each check decides for itself. One that only an external service failed, by the proof below, opens no repair and flags needs_attention beside a check that waits for one.
       else any other failure uncertain
         G->>D: Leave the merge queue · flag needs_attention · check_failed<br/>failures · job links · scope and history reasons
@@ -241,7 +242,7 @@ sequenceDiagram
           end
           opt the repair's delivery proves a cause outside the repository
             G->>D: Settle the repair as outside · end its holds
-            %%> - A line of the latest delivery's `verification_summary` starts with `ci-outside-repository-<repair> proven:` and the proof. The reviewer gets that claim to verify against the recorded evidence, and confirms it by starting the evidence of objective `repair-<repair>` with `ci-outside-repository-<repair> confirmed:`. A repair of the base branch has one objective for its check and confirms there; the number still names exactly one failure. Only the latest review counts, made after that delivery, of exactly its commit. A mention in a sentence, an earlier or carried approval and one that does not confirm leave the hold.
+            %%> - A line of the latest delivery's `verification_summary` starts with `ci-outside-repository-<repair> proven:` and the proof. The reviewer gets that claim to verify against the recorded evidence, and confirms it with a line in the evidence of objective `repair-<repair>` that starts with `ci-outside-repository-<repair> confirmed:`. A repair of the base branch has one objective for its check and confirms there, with one line for each failure; the number names exactly one. Only the latest review counts, made after that delivery, of exactly its commit. A mention in a sentence, an earlier or carried approval and one that does not confirm leave the hold.
             %%> - Both statements are kept redacted and never logged. They answer only the pull requests that waited then: the same test failing again is a new failure with its own repair. No operator action ends a hold.
           end
           G->>GH: Read the repair's merge and the default branch · confirm that the branch contains it
@@ -256,7 +257,7 @@ sequenceDiagram
           %%> - Another held failure still holds. The same failure on a head with the repair starts over with that head's one rerun and, if it comes back, a new repair. On a head without it, the pull request is only updated.
         else another failure
           G->>D: Attribute it again · no second rerun for this head
-          %%> - A repeated infrastructure failure only flags needs_attention. So does the same test when its panic reports a failing external service in both attempts: no repair opens or is joined, and the usual checks decide. Proof in one attempt alone is a repeat.
+          %%> - A repeated infrastructure failure only flags needs_attention. So does the same test when the error that ended it reports a failing external service in both attempts: no repair opens or is joined, and the usual checks decide. Proof in one attempt alone is a repeat.
         end
       else two repairs already ran
         G->>D: Flag needs_attention<br/>review_limit · keep draft and findings

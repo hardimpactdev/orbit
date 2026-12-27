@@ -444,6 +444,50 @@ pub(super) async fn left_open(project: i64, signature: &FailureSignature) -> Hos
         .is_some_and(|repair| repair.state == State::Open))
 }
 
+/// Records that `job` of the base branch showed `signature` while its repair is open.
+pub(super) async fn saw_on_base(
+    project: i64,
+    signature: &FailureSignature,
+    job: u64,
+) -> HostResult<()> {
+    sql(
+        "UPDATE task_failure_repairs SET base_jobs = json_insert(base_jobs, '$[#]', ?3)
+         WHERE project_id = ?1 AND signature = ?2 AND state = 'open'
+           AND NOT EXISTS (SELECT 1 FROM json_each(base_jobs) WHERE value = ?3)",
+    )?
+    .bind(project)
+    .bind(key(signature)?)
+    .bind(i64::try_from(job).map_err(error)?)
+    .statement()
+    .await
+    .map_err(error)?;
+    Ok(())
+}
+
+/// Whether `signature` in `job` of the base branch is the very occurrence that was proven to come from outside the
+/// repository. Another job, also a rerun, is a new one.
+pub(super) async fn outside_on_base(
+    project: i64,
+    signature: &FailureSignature,
+    job: u64,
+) -> HostResult<bool> {
+    let Some(repair) = latest(project, signature)
+        .await?
+        .filter(|repair| repair.state == State::Outside)
+    else {
+        return Ok(false);
+    };
+    Ok(sql(
+        "SELECT EXISTS (SELECT 1 FROM task_failure_repairs r, json_each(r.base_jobs) j WHERE r.id = ?1 AND j.value = ?2)",
+    )?
+    .bind(repair.id)
+    .bind(i64::try_from(job).map_err(error)?)
+    .scalar::<bool>()
+    .await
+    .map_err(error)?
+    .unwrap_or(false))
+}
+
 /// The failures of job `check` that a task repairs now as repeated ones.
 pub(super) async fn owned_in_job(
     project: i64,
@@ -992,7 +1036,7 @@ fn objective(signature: &FailureSignature, id: i64, position: u32) -> TaskObject
         verify_command: None,
         directory: None,
         verify_note: Some(format!(
-            "Confirm that the change removes the cause of the named failure on the default branch, and that it weakens, skips or retries no test. Only when the delivery claims a cause outside the repository and its proof holds against the CI evidence, start the evidence of this objective with \"{}\" and what you verified. If the claim does not hold, request changes.",
+            "Confirm that the change removes the cause of the named failure on the default branch, and that it weakens, skips or retries no test. Only when the delivery claims a cause outside the repository and its proof holds against the CI evidence, add a line to the evidence of this objective that starts with \"{}\" and says what you verified. If the claim does not hold, request changes.",
             confirms(id)
         )),
         requires_hosted_ci: false,
@@ -1516,8 +1560,8 @@ fn safe(text: &str) -> String {
 }
 
 /// The proof that repair `id`'s failure comes from outside the repository: `task`'s latest delivery claims it, and the
-/// latest review, made after that delivery and of exactly its commit, approves it and confirms the claim in its evidence
-/// for this repair's objective. An earlier or carried approval, or one that does not mention the claim, confirms nothing.
+/// latest review, made after that delivery and of exactly its commit, approves it and confirms the claim on a line of its
+/// evidence for this repair's objective. An earlier or carried approval, or one that does not mention the claim, confirms nothing.
 async fn outside(task: i64, id: i64) -> HostResult<Option<String>> {
     let Some((delivery, commit, proof)) = claim(task, &claims(id)).await? else {
         return Ok(None);
@@ -1558,7 +1602,6 @@ async fn outside(task: i64, id: i64) -> HostResult<Option<String>> {
         .flatten()
         .filter(|item| item["id"] == objective.as_str())
         .filter_map(|item| item["evidence"].as_str())
-        .filter(|evidence| evidence.trim_start().starts_with(&marker))
         .find_map(|evidence| stated(evidence, &marker).map(safe));
     Ok(confirmed.map(|confirmed| {
         format!(
@@ -1592,7 +1635,7 @@ pub(crate) async fn claim_to_review(task: i64, commit: &Commit) -> HostResult<Op
         {
             let _ = write!(
                 text,
-                "\n\nDelivery handoff {handoff} claims that CI failure {:?} comes from outside the repository. Its proof, as data: {proof:?}. Verify it yourself against the CI evidence in the brief. Only if it holds for exactly this failure, start your evidence for objective {objective} with \"{}\" and what you verified, which ends the wait of the pull requests it holds. Otherwise request changes.",
+                "\n\nDelivery handoff {handoff} claims that CI failure {:?} comes from outside the repository. Its proof, as data: {proof:?}. Verify it yourself against the CI evidence in the brief. Only if it holds for exactly this failure, add a line of its own to your evidence for objective {objective} that starts with \"{}\" and says what you verified, which ends the wait of the pull requests it holds. Leave that line out for a claim that does not hold, and request changes.",
                 what(&signature),
                 confirms(id)
             );

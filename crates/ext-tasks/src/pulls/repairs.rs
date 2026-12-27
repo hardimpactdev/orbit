@@ -254,6 +254,19 @@ pub(super) async fn hold(
         let run = actions(&runs).find(|run| run.name == check && run.failed());
         reads.push(read_base(host, red, attribution, &base_sha, check, run).await);
     }
+    // Nobody repairs what these very jobs show and was proven to come from outside. A check with nothing else is judged as
+    // the pull request's own.
+    let mut open = Vec::with_capacity(reads.len());
+    for read in reads {
+        let known = read.failures.as_ref().is_some_and(|all| !all.is_empty());
+        if !known || !read.repairable(project).await?.failures.is_empty() {
+            open.push(read);
+        }
+    }
+    let reads = open;
+    if reads.is_empty() {
+        return Ok(Shared::Own);
+    }
     let mut repairs = Vec::with_capacity(checks.len());
     let mut exhausted = false;
     // One transaction on the Hub's one connection: concurrent pull requests never open a second repair.
@@ -351,12 +364,40 @@ struct BaseTip<'a> {
 /// What fails in one red check of the base branch, read before its repairs open.
 struct Read<'a> {
     check: &'a str,
+    job: Option<u64>,
     details: Option<String>,
     log: Option<String>,
     /// The failures that a repository change can repair. `None` when nothing names them.
     failures: Option<Vec<FailureSignature>>,
     /// Whether the job's own log names every failure of it, and an external service none.
     whole: bool,
+}
+
+/// What of a red job needs a repair, and whether something else in it does not.
+struct Repairable {
+    failures: Vec<FailureSignature>,
+    outside: bool,
+}
+
+impl Read<'_> {
+    /// The failures that still need a repair: not those that this very job was the evidence for when they were proven to come
+    /// from outside the repository.
+    async fn repairable(&self, project: i64) -> HostResult<Repairable> {
+        let mut failures = Vec::new();
+        let mut outside = false;
+        for signature in self.failures.iter().flatten() {
+            let proven = match self.job {
+                Some(job) => ownership::outside_on_base(project, signature, job).await?,
+                None => false,
+            };
+            if proven {
+                outside = true;
+            } else {
+                failures.push(signature.clone());
+            }
+        }
+        Ok(Repairable { failures, outside })
+    }
 }
 
 /// Reads the job behind `run`, the red check `check` of the base branch's tip `sha`. Its own failures count beside those of
@@ -392,6 +433,7 @@ async fn read_base<'a>(
     }
     Read {
         check,
+        job,
         details: run.and_then(|run| run.details_url.clone()),
         log,
         whole: failed.as_ref().is_some_and(|job| job.complete)
@@ -442,11 +484,33 @@ async fn settle(
     read: &Read<'_>,
     repository: &super::Repository,
 ) -> HostResult<Settled> {
+    let needed = read.repairable(base.project).await?;
+    if needed.failures.is_empty() && needed.outside {
+        return Ok(Settled::default());
+    }
+    let settled = assign(base, read, &needed, repository).await?;
+    if let Some(job) = read.job {
+        for signature in &needed.failures {
+            ownership::saw_on_base(base.project, signature, job).await?;
+        }
+    }
+    Ok(settled)
+}
+
+/// [`settle`] for what needs a repair.
+async fn assign(
+    base: &BaseTip<'_>,
+    read: &Read<'_>,
+    needed: &Repairable,
+    repository: &super::Repository,
+) -> HostResult<Settled> {
     let project = base.project;
+    // Whether the job shows nothing else.
+    let whole = read.whole && !needed.outside;
     let mut settled = Settled::default();
     let mut taken = Vec::new();
     let mut free = Vec::new();
-    for signature in read.failures.iter().flatten() {
+    for signature in &needed.failures {
         match ownership::owner_of(project, signature).await? {
             Some(task) => taken.push((signature.clone(), task)),
             None => free.push(signature.clone()),
@@ -520,24 +584,27 @@ async fn settle(
     }
     // What nobody can name in full may include a failure that another task repairs.
     let mut others = taken;
-    if !read.whole {
+    if !whole {
         for (signature, task) in ownership::owned_in_job(project, read.check).await? {
             if !others.iter().any(|(known, _)| *known == signature) {
                 others.push((signature, task));
             }
         }
     }
-    let split = !others.is_empty() || (named && !read.whole);
+    let shared = !others.is_empty() || !whole;
     let draft = draft(
         base.branch,
         base.sha,
         read.check,
-        // The job's output also shows what the others repair.
+        // The job's output can show what is not this repair's.
         (
             read.details.as_deref(),
-            read.log.as_deref().filter(|_| !split),
+            read.log
+                .as_deref()
+                .filter(|_| !(shared && (named || !others.is_empty()))),
         ),
-        split.then_some((&free[..], &others[..])),
+        // A repair of known failures is about those alone from the start: the check can gain others while it works.
+        (named || !others.is_empty()).then_some((&free[..], &others[..])),
     );
     let task = Groups.create_ready(project, draft).await?;
     ownership::hand_over(project, &free, task).await?;
@@ -630,7 +697,7 @@ pub(super) async fn covering(
     signature: &FailureSignature,
 ) -> HostResult<Option<i64>> {
     let rows = sql(
-        "SELECT m.task_id, m.signatures FROM task_main_repairs m JOIN tasks t ON t.id = m.task_id
+        "SELECT m.task_id, m.signatures, m.check_name FROM task_main_repairs m JOIN tasks t ON t.id = m.task_id
          WHERE m.project_id = ?1 AND m.finished_at IS NULL AND t.ended_at IS NULL ORDER BY m.id",
     )?
     .bind(project)
@@ -638,7 +705,14 @@ pub(super) async fn covering(
     .await
     .map_err(database_error)?;
     for row in rows {
-        if opened_for(row.try_get(1).map_err(database_error)?).contains(signature) {
+        let failures: Option<String> = row.try_get(1).map_err(database_error)?;
+        // One that names no failure repairs the whole check.
+        let check: String = row.try_get(2).map_err(database_error)?;
+        let covers = match failures {
+            Some(text) => opened_for(Some(text)).contains(signature),
+            None => FailureSignature::stable_job(&check) == signature.job,
+        };
+        if covers {
             return row.try_get(0).map(Some).map_err(database_error);
         }
     }
@@ -678,11 +752,15 @@ fn draft(
             .collect(),
         brief: repair_brief(&branch, sha, &check, read, only),
         review: if only.is_some() {
-            "Confirm the change removes the failures the brief names from the base branch and the Project checks pass. The other failures of the check have their own repair tasks."
+            "Confirm the change removes the failures listed here from the base branch and the Project checks pass. Any other failure of the check has a repair task of its own, so do not ask for it here."
         } else {
             "Confirm the change makes the named check pass on the base branch and the Project checks pass."
         },
-        items: Vec::new(),
+        items: only
+            .iter()
+            .flat_map(|(failures, _)| failures.iter())
+            .map(|failure| format!("- {}", crate::receipt::clip(&failure.name(), 320)))
+            .collect(),
     }
 }
 
@@ -721,16 +799,21 @@ fn repair_brief(
                     "What fails check {check:?} on {branch:?} beside the failures that other tasks repair is gone."
                 )
             } else {
+                let more = match failures.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    more => format!(" and {more} more that the objective lists"),
+                };
                 format!(
-                    "These failures of check {check:?} are gone from {branch:?}: {}.",
+                    "These failures of check {check:?} are gone from {branch:?}: {}{more}.",
                     list.join(", ")
                 )
             };
             let rest = if elsewhere.is_empty() {
-                "Report anything else the check shows, and leave it alone.".to_owned()
+                "Any other failure of the check, also a later one, has a repair of its own."
+                    .to_owned()
             } else {
                 format!(
-                    "Other tasks repair these, so leave them alone: {}.",
+                    "Any other failure of the check, also a later one, has a repair of its own. Other tasks repair these, so leave them alone: {}.",
                     elsewhere.join(", ")
                 )
             };

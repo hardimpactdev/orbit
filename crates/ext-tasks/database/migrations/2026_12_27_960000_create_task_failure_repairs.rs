@@ -14,6 +14,9 @@ use laravel::db::Transaction;
 /// `adopted` marks a failure that another repair took over from a task that ended, or that nobody repaired: its merge
 /// counts only with a review that covered the added objective (`repair-<id>`).
 ///
+/// `base_jobs` are the red jobs of the base branch, as JSON, that showed the failure while the repair was open. A job runs
+/// once, so the same evidence never opens another repair of a failure that was proven to come from outside.
+///
 /// `task_failure_waiters` links each affected task. A link ends (`released_at`) once the task's own published head
 /// contains the landed repair. `refreshed_head` is the head Orbit asked GitHub to update from the base branch, so nothing
 /// asks twice; without `refreshed_at` that head needs a person.
@@ -32,6 +35,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             merge_commit_sha TEXT,
             evidence TEXT,
             adopted INTEGER NOT NULL DEFAULT 0,
+            base_jobs TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             settled_at TEXT
         )",
