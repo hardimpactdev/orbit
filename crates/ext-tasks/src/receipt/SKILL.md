@@ -41,11 +41,30 @@ first review inspect all pages of the `task` (and any `round`) scope through
 `next_offset` null; on a re-review start with the `repair` scope and listed
 findings and inspect the full `task` scope only as needed; on a post-approval
 CI fix inspect only the `repair` scope and its interactions with the approved
-head. Use `view` set to
-`file` with a repository-relative `path` (omit `path` or pass `.` for the root)
-to read a committed file or directory listing, and `view` set to `search` (with
-`pattern`, optional `fixed_strings: true`, and optional `path` filter) to check
-callers, tests, and seams outside the diff. Inspect the check evidence too.
+head.
+
+To check callers, tests and seams outside the diff, use these views. They read
+the whole checked commit, including files the change does not touch:
+
+- `paths` with a `pattern` finds tracked files by name.
+- `search` with a `pattern` finds text such as a symbol. Each match is
+  `path:line:text`.
+- `file` with a repository-relative `path` reads a file or directory listing
+  (omit `path` or pass `.` for the root). Pass `line` to start at a match.
+
+`pattern` is an extended regex, or literal text with `fixed_strings: true`.
+`path` limits `paths` and `search` to one file or directory. Results are
+complete only when `next_offset` is null: pass it as `offset` or narrow the
+search. A timeout or refused path is not an empty result.
+
+These views read the candidate. Set `at` to `task`, `round` or `repair` to read
+the base of a scope the prompt names, such as a file before the change or one
+the change deleted. The answer names the `commit` it read.
+
+On a first review, trace each changed name, file and contract to its callers
+and consumers before you give one comprehensive verdict. On a re-review or a
+post-approval CI fix, use these views only to check the repair, its
+interactions, a listed finding or an objective. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
 prompt, `commit` with the full checked SHA, and the `verdict` fields below.
 Conn checks the active handoff and checkout `HEAD` and runs the validator.

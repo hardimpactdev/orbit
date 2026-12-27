@@ -38,6 +38,8 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Keeps a dictation the user started recording while the iPhone is locked.
+        UIBackgroundModes: [audio]
         NSLocalNetworkUsageDescription: Conn connects to your Orbit devices on the local network.
         NSMicrophoneUsageDescription: Conn records your voice to dictate messages.
         NSSpeechRecognitionUsageDescription: Conn uses speech recognition on this device to turn your dictation into text.
