@@ -167,6 +167,23 @@ pub(in crate::executor::roles) fn install(tool: &Tool) -> Result<bool, String> {
 
 /// As [`install`], reading what uses a Vite+ home from `inspect`.
 pub(super) fn install_with(tool: &Tool, inspect: &Inspect) -> Result<bool, String> {
+    install_from(tool, inspect, None)
+}
+
+/// Only a Node verified and published in this batch can replace the second archive extraction.
+/// A previous install may have drifted, even if its version directory still exists.
+pub(in crate::executor::roles) fn install_in_batch(
+    tool: &Tool,
+    fresh_node: &mut Option<Tool>,
+) -> Result<bool, String> {
+    let changed = install_from(tool, &Inspect::system(), fresh_node.as_ref())?;
+    if matches!(tool, Tool::Node { .. }) {
+        *fresh_node = changed.then(|| tool.clone());
+    }
+    Ok(changed)
+}
+
+fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Result<bool, String> {
     match tool {
         Tool::Composer {
             root,
@@ -196,6 +213,8 @@ pub(super) fn install_with(tool: &Tool, inspect: &Inspect) -> Result<bool, Strin
             node_archive,
             vp_version,
             inspect,
+            matches!(fresh_node, Some(Tool::Node { root: dir, version, archive })
+                if dir == root && version == node_version && archive == node_archive),
         ),
         Tool::NatsServer {
             root,
@@ -602,6 +621,27 @@ fn package_version(path: &Path) -> Option<String> {
     package_field(path, "version")
 }
 
+/// Give vp setup private files it can rewrite without touching the published Node. Preserve
+/// relative links as links and never use hard links or follow a directory symlink.
+fn copy_node(source: &Path, dest: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let path = dest.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(&path)?;
+            copy_node(&entry.path(), &path)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, path)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), path)?;
+        } else {
+            return Err(io::Error::other("unexpected file in Node release"));
+        }
+    }
+    Ok(())
+}
+
 fn vite_home(
     root: &Path,
     id: &str,
@@ -609,6 +649,7 @@ fn vite_home(
     node_archive: &Download,
     vp_version: &str,
     inspect: &Inspect,
+    fresh_node: bool,
 ) -> Result<bool, String> {
     plain_name("Vite+ home", id)?;
     plain_name("Node version", node_version)?;
@@ -669,7 +710,11 @@ fn vite_home(
     // vp's setup takes the pinned Node from the home's bundled runtimes rather than downloading one.
     let bundled = home.join("js_runtime/node").join(node_version);
     fs::create_dir_all(&bundled).map_err(fail("create"))?;
-    unpack_node(node_archive.obtain()?, node_version, &bundled)?;
+    if fresh_node {
+        copy_node(&shared_node, &bundled).map_err(fail("copy Node"))?;
+    } else {
+        unpack_node(node_archive.obtain()?, node_version, &bundled)?;
+    }
     let mut setup = run.command(&vp, SETUP_LIMIT);
     setup
         .env("VP_SETUP_NODE_VERSION", node_version)

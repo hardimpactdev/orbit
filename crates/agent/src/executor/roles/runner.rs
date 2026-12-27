@@ -1,5 +1,5 @@
 //! Carries out [`Step`]s on the node, as root, and reports each step and whether it changed
-//! anything. The first failing step stops the run; its error names the step.
+//! anything. The first failure in plan order names its step.
 //!
 //! Files, folders, links and removals go through `orbit-host`'s `file_ensure`, and units through
 //! its `manager_ensure` and `unit_ensure`; packages, users and the HTTP wait stay commands
@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 
 use super::{Owned, Step, prerequisites};
 
-/// Runs `steps` in order in a run of their own. Returns one `{"step", "changed"}` entry per step.
+mod development;
+
+/// Runs `steps` in a run of their own. Returns one `{"step", "changed"}` entry per step.
 pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
     Run::default()
         .steps(steps)
@@ -126,6 +128,18 @@ fn owner(o: &Owned) -> Owner {
     }
 }
 
+fn measured(
+    step: &Step,
+    apply: impl FnOnce() -> Result<bool, ActionError>,
+) -> Result<Value, ActionError> {
+    let what = describe(step);
+    let started = Instant::now();
+    let changed = apply().map_err(|err| err.in_phase(&what))?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(step = %what, changed, elapsed_ms, "role step");
+    Ok(json!({"step": what, "changed": changed}))
+}
+
 impl Run {
     /// Carries the Hub's recorded development container addresses, by container name, to the instance-host step.
     pub fn with_dev_addresses(mut self, addresses: BTreeMap<String, String>) -> Self {
@@ -143,19 +157,10 @@ impl Run {
         std::mem::take(&mut self.problems)
     }
 
-    /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
+    /// Runs the steps and reports them in plan order.
     pub fn steps(&mut self, steps: &[Step]) -> Result<Vec<Value>, ActionError> {
         prerequisites::check_paths(steps)?;
-        let mut report = Vec::with_capacity(steps.len());
-        for step in steps {
-            let what = describe(step);
-            let started = Instant::now();
-            let changed = self.step(step).map_err(|err| err.in_phase(&what))?;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            tracing::info!(step = %what, changed, elapsed_ms, "role step");
-            report.push(json!({"step": what, "changed": changed}));
-        }
-        Ok(report)
+        development::execute(self, steps)
     }
 
     /// Standalone Conn hosts only own the provider cache entries and links.

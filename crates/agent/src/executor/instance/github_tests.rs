@@ -30,6 +30,9 @@ const OLD_PROFILE: &str = "%2Fetc%2Fprofile.d%2F90-orbit-test-github.sh";
 struct GuestState {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     frozen: AtomicBool,
+    baked: AtomicBool,
+    packages: Mutex<Vec<Vec<String>>>,
+    stdout: Mutex<String>,
     /// The exit code of the last command the fake ran.
     code: AtomicI64,
 }
@@ -119,7 +122,24 @@ fn exec_reply(
             .unwrap()
             .iter()
             .map(|arg| arg.as_str().unwrap());
-        assert_eq!(args.next(), Some("/usr/bin/git"));
+        let command = args.next().unwrap();
+        if matches!(command, "/usr/bin/dpkg-query" | "/usr/bin/apt-get") {
+            let argv = serde_json::from_value(req["command"].clone()).unwrap();
+            state.packages.lock().unwrap().push(argv);
+            let query = command == "/usr/bin/dpkg-query";
+            let baked = state.baked.load(Ordering::SeqCst);
+            state
+                .code
+                .store(i64::from(query && !baked), Ordering::SeqCst);
+            *state.stdout.lock().unwrap() = match (query, baked) {
+                (true, true) => "installed\ninstalled\n",
+                (true, false) => "installed\n",
+                _ => "",
+            }
+            .into();
+            return Some(r#"{"type":"async","operation":"/1.0/operations/abcd"}"#.to_owned());
+        }
+        assert_eq!(command, "/usr/bin/git");
         let args = args.collect::<Vec<_>>();
         let code = if req.get("cwd").is_some() {
             assert_eq!(req["cwd"], WORKSPACE);
@@ -148,6 +168,9 @@ fn exec_reply(
     }
     if target.starts_with(EXEC_LOGS) {
         return match method {
+            "GET" if target.contains(".stdout?") => {
+                Some(std::mem::take(&mut *state.stdout.lock().unwrap()))
+            }
             "GET" => Some(String::new()),
             "DELETE" => Some(r#"{"type":"sync","metadata":{}}"#.to_owned()),
             _ => None,
@@ -399,6 +422,52 @@ fn restricting_a_clone_marks_it_restricted_and_removes_the_github_socket_device(
             .count(),
         1
     );
+}
+
+#[test]
+fn baked_github_clients_skip_apt_and_old_images_still_install_them() {
+    for baked in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("incus.sock");
+        let api = guest_api(&socket);
+        api.baked.store(baked, Ordering::SeqCst);
+        Guest {
+            project: PROJECT,
+            name: INSTANCE,
+            incus: Inner::node(socket.to_str()).unwrap(),
+        }
+        .ensure_client_packages()
+        .unwrap();
+        let commands = api.packages.lock().unwrap();
+        assert_eq!(
+            commands[0],
+            [
+                "/usr/bin/dpkg-query",
+                "-W",
+                "-f=${db:Status-Status}\\n",
+                "curl",
+                "gh"
+            ]
+        );
+        if baked {
+            assert_eq!(commands.len(), 1);
+        } else {
+            assert_eq!(commands.len(), 3);
+            assert_eq!(commands[1], ["/usr/bin/apt-get", "-q", "update"]);
+            assert_eq!(
+                commands[2],
+                [
+                    "/usr/bin/apt-get",
+                    "-qy",
+                    "install",
+                    "--no-install-recommends",
+                    "--no-remove",
+                    "curl",
+                    "gh"
+                ]
+            );
+        }
+    }
 }
 
 #[test]

@@ -62,7 +62,7 @@ pub(super) use orbit_agent::provider_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
 pub use tools::Tool;
-pub(super) use tools::install as install_tool;
+pub(super) use tools::{install as install_tool, install_in_batch};
 
 /// The Phpactor release, installed as a PHAR and run with the Instance's PHP.
 pub(in crate::executor) const PHPACTOR_VERSION: &str = "2026.11.22.0";
