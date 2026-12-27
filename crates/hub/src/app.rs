@@ -41,6 +41,7 @@ const PASSED_THROUGH: [&str; 8] = [
     "ORBIT_TASKS_CARGO_INDEX",
 ];
 
+use orbit_hub_core::app::database_file;
 #[cfg(test)]
 use orbit_hub_core::app::migrations;
 pub use orbit_hub_core::app::schema_migration;
@@ -164,7 +165,9 @@ pub fn tool(db_path: &str, network: Option<WireGuardNetwork>) -> Application {
 }
 
 pub(crate) fn offline_tool(db_path: &std::path::Path, read_only: bool) -> Application {
-    let options = SqliteOptions::new().filename(db_path).read_only(read_only);
+    let options = SqliteOptions::new()
+        .filename(database_file(db_path))
+        .read_only(read_only);
     tool_with_database(ConnectionConfig::sqlite(options).max_connections(1), None)
 }
 
@@ -1059,6 +1062,38 @@ mod tests {
         assert!(checked(app(vec![("APP_KEY", "base64:dG9vIHNob3J0")])).is_err());
         let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
         assert!(checked(app(vec![("APP_KEY", &key)])).is_ok());
+    }
+
+    /// Laravel reads `lang/*.json` under its base path when it builds an application. A Hub command takes none from
+    /// the folder it runs in, and still opens a relative `ORBIT_DB` there. Runs again as a child process, whose
+    /// working directory is a project of its own.
+    #[test]
+    fn a_command_takes_only_its_database_from_the_working_directory() {
+        const CHILD: &str = "ORBIT_TEST_WORKING_DIRECTORY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let app = tool("orbit.db", None);
+            laravel::testing::__run(app.scope(async || migrate().await.unwrap()));
+            drop(app);
+            offline_tool(std::path::Path::new("orbit.db"), true);
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("lang")).unwrap();
+        // Not a translation file: an application that reads it does not start.
+        std::fs::write(project.path().join("lang/en.json"), "[]").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::a_command_takes_only_its_database_from_the_working_directory",
+            ])
+            .current_dir(project.path())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
+        assert!(project.path().join("orbit.db").is_file());
     }
 
     #[test]
