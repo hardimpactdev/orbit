@@ -393,6 +393,10 @@ impl Extension for Tasks {
         })
     }
 
+    fn claimed_linux_wakes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, Vec<i64>> {
+        Box::pin(wake::claimed_on(node))
+    }
+
     fn node_converged<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()

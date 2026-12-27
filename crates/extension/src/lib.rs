@@ -396,6 +396,13 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
+    /// The sleeping task Instances on Linux node `node` whose wake holds a task slot already, also before core records
+    /// the `instance.wake`. Core counts each once beside its own records. Called inside core's admission transaction, so
+    /// it must not wait.
+    fn claimed_linux_wakes<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, Vec<i64>> {
+        Box::pin(async { Vec::new() })
+    }
+
     /// A Mac's capacity, eligibility or template inventory may have changed.
     /// The extension rechecks admission after commit without waiting for provisioning.
     fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {

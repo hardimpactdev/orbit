@@ -1384,6 +1384,54 @@ pub async fn reserved_linux_task_slots(node: &str) -> Result<usize> {
     Ok(awake_task_copy_count(node).await? + incoming_task_transfer_count(node).await?)
 }
 
+/// The sleeping Linux task Instances on `node` whose wake is on its way, each counted once: those with an open
+/// `instance.wake` Operation, and those of `claimed`, whose wake the tasks extension admitted and has yet to record.
+/// [`reserved_linux_task_slots`] does not count them.
+pub async fn waking_linux_task_slots(node: &str, claimed: &[i64]) -> Result<usize> {
+    let count: i64 = sql("SELECT COUNT(*) FROM instances AS i
+         WHERE i.node = ?1
+           AND i.kind != ?2
+           AND i.name != ?3
+           AND i.status IN (?4, ?5, ?6)
+           AND i.power = ?7
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_nested AS n
+               WHERE n.instance_id = i.id AND n.candidate = 1
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM project_previous_defaults AS pd
+               WHERE pd.instance_id = i.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_vm_templates AS v
+               WHERE v.instance_id = i.id
+           )
+           AND EXISTS (
+               SELECT 1 FROM instance_restricted_guests AS r
+               WHERE r.instance_id = i.id
+           )
+           AND (i.id IN (SELECT value FROM json_each(?9))
+               OR EXISTS (
+                   SELECT 1 FROM operations AS o
+                   WHERE o.kind = ?8
+                     AND o.status IN ('queued', 'running')
+                     AND json_extract(o.params, '$.instance_id') = i.id
+               ))")?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::ASLEEP)
+    .bind(crate::operations::kinds::INSTANCE_WAKE)
+    .bind(serde_json::json!(claimed).to_string())
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 /// Whether Instance `instance_id` is a restricted Linux task copy still residing off
 /// `destination` (so an ended pre-cutover `instance.transfer` targeting `destination` just
 /// released its reserved slot there).

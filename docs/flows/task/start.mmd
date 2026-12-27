@@ -282,7 +282,7 @@ sequenceDiagram
               alt no other healthy node
                 G->>D: Keep the failed copy and flag start_failed<br/>failed node · cause · Operation
                 G--xC: Operation failed<br/>tasks.instance_operation_failed
-                %%> - ready means opted in, online and with a verified replica of the current seed. Free slots do not count, and neither does a deployment of the default that waits or runs, so a one-node Project keeps its failed copy also then. The default's node alone serves a fleet that opted no node in, so nothing else is eligible there
+                %%> - ready means opted in, online and with a verified replica of the current seed. Free slots do not count, and neither does a deployment of the default that waits or runs, so a one-node Project keeps its failed copy also then. While no node's settings opt in, the default's node alone takes copies: it is the other node of a copy that failed elsewhere, such as on a replica node opted out since, and there is none for a copy that failed on it
               else another node is healthy, also when it is full
                 G->>I: Remove the failed copy<br/>instance.destroy · wait for the node
                 alt removal not confirmed
@@ -292,7 +292,7 @@ sequenceDiagram
                 else copy and its record gone
                   G->>D: Queue the start in Linux FIFO order<br/>failed node excluded · reservation given back · one transaction
                   G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
-                  %%> - the start joins the queue behind the starts that already wait, and the worker above admits it like any other. Core passes over the failed node in the same clone transaction that checks slots and readiness
+                  %%> - the start joins the queue behind the starts that already wait, and the worker above admits it like any other. Core passes over the failed node in the same clone transaction that checks slots and readiness. It counts a slot a wake holds as taken, from the moment the wake claims it, so a deferred wake that took the last slot keeps it; a wake that fails wakes this queue
                   %%> - core spends the start's one other copy in the transaction that admits it, only while the attempt still owns the start. A wait for a slot or a seed, or a restart before the admission, spends nothing. An admitted copy counts even when it is gone later: a copy whose base lacks a blocker's merge is removed as below, and the start then ends instead of waiting to clone again
                   %%> - while it waits, a full node and one whose replica is being refreshed can still take it. When the last such node opts out, goes offline, loses its replica or fails its refresh, the start ends, also while no slot of the fleet is free. It ends as well when that copy fails for any reason or core refuses it: `start_failed`, with the failures in its message and no automatic retry. A second failed copy stays
                   %%> - every step is recorded before the next, behind the attempt's fence: a restart goes on from it, and a cancel or a newer attempt stops it. An automatic retry of a transient refusal is the same start request and gets no further copy; `task:start` after the start ended is a new one

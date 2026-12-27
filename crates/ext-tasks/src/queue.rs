@@ -313,8 +313,8 @@ async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
     let mut free = true;
     for task in queued {
         free = free && has_free_linux_task_slot(&**host).await?;
-        // A start that left a node waits for the others only. Losing the last of them ends it, whatever the slots say; its
-        // own read-only check decides that and starts no Operation while one is left.
+        // A start that left a node waits for the others only. Losing the last of them ends it, whatever the slots say. Its
+        // own read-only check decides that. It counts wakes as `free` does, so it admits nothing on a full node.
         if !free && failover::excluded_node(task).await?.is_none() {
             continue;
         }

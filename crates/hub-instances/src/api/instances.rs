@@ -677,20 +677,24 @@ impl TaskNodes {
                 .any(|n| is_linux_app_dev(n) && n.settings.task_instances == Some(true))
     }
 
-    /// The managed Linux `app-dev` nodes with `task_instances = true` and `task_slots >= 1`, and their slots.
-    fn opted_in<'a>(
-        &'a self,
-        excluded: Option<&'a str>,
-    ) -> impl Iterator<Item = (&'a db::Node, u16)> {
+    /// The nodes that take task copies, and their slots, without `excluded`: the managed Linux `app-dev` nodes with
+    /// `task_instances = true` and `task_slots >= 1`, or, while no node's settings say so, the default's node alone.
+    fn candidates(&self, excluded: Option<&str>) -> Vec<(&db::Node, u16)> {
+        let explicit = self.explicit();
+        let replicas = self.replica_nodes.iter().filter(|_| explicit);
         self.seed_node
             .iter()
-            .chain(&self.replica_nodes)
-            .filter(move |n| is_linux_app_dev(n) && Some(n.name.as_str()) != excluded)
-            .filter(|n| n.settings.task_instances == Some(true))
-            .filter_map(|n| Some((n, n.settings.task_slots.filter(|&s| s >= 1)?)))
+            .chain(replicas)
+            .filter(|n| is_linux_app_dev(n) && Some(n.name.as_str()) != excluded)
+            .filter(|n| !explicit || n.settings.task_instances == Some(true))
+            .filter_map(|n| {
+                let slots = n.settings.task_slots.or((!explicit).then_some(u16::MAX));
+                Some((n, slots.filter(|&s| s >= 1)?))
+            })
+            .collect()
     }
 
-    /// Whether opted-in `node` can take a copy, free slots aside.
+    /// Whether candidate `node` can take a copy, free slots aside.
     async fn fitness(&self, state: &AppState, node: &db::Node) -> ApiResult<Fitness> {
         if !state.presence.is_online(&node.name)
             || state.node_states.provider_clis_failed(&node.name)
@@ -736,11 +740,7 @@ pub async fn other_linux_task_node(state: &AppState, project: i64, node: &str) -
     if nodes.seed.status != status::ACTIVE || nodes.seed.seed_snapshot.is_none() {
         return Ok(false);
     }
-    // Without an opt-in only the default's node takes copies, and one that failed there has no other.
-    if !nodes.explicit() {
-        return Ok(false);
-    }
-    for (other, _) in nodes.opted_in(Some(node)) {
+    for (other, _) in nodes.candidates(Some(node)) {
         if nodes.fitness(state, other).await? == Fitness::Ready {
             return Ok(true);
         }
@@ -750,7 +750,7 @@ pub async fn other_linux_task_node(state: &AppState, project: i64, node: &str) -
 
 /// With `excluded`, a start already failed on that node: it is no candidate, but it still counts for the fleet's opt-in.
 /// The start then waits only while another node can still take it, which is checked before anything else, so a seed in
-/// flight or a full fleet never hides that the last one is lost.
+/// flight or a full fleet never hides that the last one is lost. A slot that a wake holds is taken for it, recorded or not.
 async fn linux_task_node(
     state: &AppState,
     p: &Project,
@@ -767,14 +767,10 @@ async fn linux_task_node(
         e.finish()?;
     }
 
-    let selected = if !nodes.explicit() {
+    let selected = if excluded.is_none() && !nodes.explicit() {
         // Legacy unconfigured fallback: treat `seed.node` alone as opted in (respecting its
         // `task_slots` if set, otherwise uncapped). Never send tasks to unconfigured replicas.
-        let Some(node) = nodes
-            .seed_node
-            .clone()
-            .filter(|n| is_linux_app_dev(n) && Some(n.name.as_str()) != excluded)
-        else {
+        let Some(node) = nodes.seed_node.clone().filter(is_linux_app_dev) else {
             return Err(ApiError::conflict(
                 orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
                 format!(
@@ -822,10 +818,9 @@ async fn linux_task_node(
         }
         node
     } else {
-        // Explicit opt-in mode: only managed Linux `app-dev` nodes with `task_instances = true`
-        // and `task_slots >= 1` are eligible.
-        let opted_in: Vec<_> = nodes.opted_in(excluded).collect();
-        if opted_in.is_empty() {
+        // Explicit opt-in mode, or a start that left a node: only the candidates are eligible.
+        let candidates = nodes.candidates(excluded);
+        if candidates.is_empty() {
             return Err(ApiError::conflict(
                 orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
                 format!(
@@ -837,7 +832,7 @@ async fn linux_task_node(
 
         let mut fit = Vec::new();
         let mut refreshing = false;
-        for (node, cap) in opted_in {
+        for (node, cap) in candidates {
             match nodes.fitness(state, node).await? {
                 Fitness::Ready => fit.push((node, cap)),
                 Fitness::Refreshing => refreshing = true,
@@ -864,7 +859,10 @@ async fn linux_task_node(
             {
                 continue;
             }
-            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
+            let mut occupied = idb::reserved_linux_task_slots(&node.name).await?;
+            if excluded.is_some() {
+                occupied += crate::extensions::waking_linux_task_slots(&node.name).await?;
+            }
             if occupied >= usize::from(cap) {
                 continue;
             }

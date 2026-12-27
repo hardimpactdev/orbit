@@ -304,50 +304,10 @@ async fn occupied_linux_task_slots(node: &str) -> HostResult<usize> {
     let awake = instances::reserved_linux_task_slots(node)
         .await
         .map_err(db_error)?;
-    let waking: i64 = db::sql(
-        "SELECT COUNT(*) FROM instances AS i
-         WHERE i.node = ?1
-           AND i.kind != ?2
-           AND i.name != ?3
-           AND i.status IN (?4, ?5, ?6)
-           AND i.power = ?7
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_nested AS n
-               WHERE n.instance_id = i.id AND n.candidate = 1
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM project_previous_defaults AS pd
-               WHERE pd.instance_id = i.id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_vm_templates AS v
-               WHERE v.instance_id = i.id
-           )
-           AND EXISTS (
-               SELECT 1 FROM instance_restricted_guests AS r
-               WHERE r.instance_id = i.id
-           )
-           AND EXISTS (
-               SELECT 1 FROM operations AS o
-               WHERE o.kind = ?8
-                 AND o.status IN ('queued', 'running')
-                 AND json_extract(o.params, '$.instance_id') = i.id
-           )",
-    )
-    .map_err(db_error)?
-    .bind(node)
-    .bind(instances::kind::PRODUCTION)
-    .bind(instances::DEFAULT)
-    .bind(instances::status::CREATING)
-    .bind(instances::status::ACTIVE)
-    .bind(instances::status::DESTROYING)
-    .bind(instances::power::ASLEEP)
-    .bind(crate::operations::kinds::INSTANCE_WAKE)
-    .scalar()
-    .await
-    .map_err(db_error)?
-    .unwrap_or(0);
-    Ok(awake.saturating_add(usize::try_from(waking).unwrap_or(0)))
+    let waking = instances::waking_linux_task_slots(node, &[])
+        .await
+        .map_err(db_error)?;
+    Ok(awake.saturating_add(waking))
 }
 
 pub fn outside_transaction() -> HostResult<()> {

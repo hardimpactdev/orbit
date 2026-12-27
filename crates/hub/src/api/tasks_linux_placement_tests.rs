@@ -2196,6 +2196,7 @@ mod start_failover_respects_placement {
             "copy-failed" if node == "beast" => {
                 phase("container", "incus.operation_failed: no space left")
             }
+            "shark-gone" if node == "shark" => ActionError::coded("incus.pool_missing", "no pool"),
             "everywhere" => phase("container", "incus.operation_failed: no space left"),
             "generic" => "the node said no".into(),
             "refused" => phase("container", "incus.api_failed: /1.0/instances: Error(500)"),
@@ -2221,6 +2222,9 @@ mod start_failover_respects_placement {
                     if let Some(error) = broken(node, slug, !params["vm_template"].is_null()) {
                         return Err(error);
                     }
+                }
+                if kind == action::INSTANCE_WAKE {
+                    return Err(ActionError::coded("instance.wake_failed", "no wake"));
                 }
                 Ok(linux_answer(kind, params))
             });
@@ -2573,6 +2577,112 @@ mod start_failover_respects_placement {
 
         patch_task_settings(&full.s, "shark", json!(false), json!(null)).await;
         ends_without_a_free_slot(&app, &full).await;
+    }
+
+    /// A deferred wake goes before queued starts and may take the last slot of the only other node. The start must see
+    /// that slot as taken from the claim on, while the copy still reads asleep.
+    #[laravel::test(app = failing_app)]
+    async fn a_wake_that_holds_the_other_nodes_slot_keeps_the_start_queued(app: Application) {
+        let full = full_fleet(&app).await;
+        let s = &full.s;
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        let sleeper = add_active_task_copy(full.failing, full.default, "shark", "sleeper").await;
+        idb::set_power(sleeper, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let sleeping = waiting_task(full.failing, sleeper).await;
+        settle_linux_wakeups(&app).await;
+        db::sql("UPDATE task_instances SET wake_requested_at = 'now' WHERE task_id = ?1")
+            .unwrap()
+            .bind(sleeping)
+            .statement()
+            .await
+            .unwrap();
+        // The copy's sleep Operation still holds it, so its wake claims the slot long before core records it.
+        let hold = json!({"instance_id": sleeper});
+        let mut hold = crate::operations::record("shark", crate::operations::power::SLEEP, hold)
+            .await
+            .unwrap();
+        agent.hold_kind(action::INSTANCE_WAKE);
+        let stays_queued = async || {
+            settle_linux_wakeups(&app).await;
+            assert_eq!(awake().await, (1, 0), "the copy still reads asleep");
+            let shown = show(s, &full.task).await;
+            assert_eq!(shown["start_waiting"]["position"], 1, "{shown}");
+            assert_eq!(shown["needs_attention"], false, "{shown}");
+            assert!(task_copy(full.failing, &full.task).await.is_none());
+            assert_eq!(orders(s, action::INSTANCE_CREATE, 0), ["beast"; 2]);
+            let claimed = "SELECT COUNT(*) FROM task_start_failovers WHERE claimed_at IS NOT NULL";
+            assert_eq!(mac::count(claimed).await, 0, "waiting spends no attempt");
+        };
+        idb::set_power(full.held, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        stays_queued().await;
+        let wakes = "SELECT COUNT(*) FROM operations WHERE kind = 'instance.wake'";
+        assert_eq!(mac::count(wakes).await, 0, "claimed, not recorded");
+
+        // Core records the wake and the node carries it out. Free slots on the failed node change nothing either.
+        hold.status = db::Status::Succeeded;
+        hold.finished_at = Some(Utc::now());
+        db::finish_operation(&hold).await.unwrap();
+        agent.wait_for_held_receipt().await;
+        orbit_hub_core::extensions::linux_task_capacity_changed()
+            .await
+            .unwrap();
+        stays_queued().await;
+        assert_eq!(mac::count(wakes).await, 1);
+
+        // The wake fails and gives the slot back: the start hears of it and takes its one other copy there.
+        s.bus.release_held();
+        let copy = wait_task_copy(full.failing, &full.task).await;
+        assert_eq!(copy.node, "shark");
+        assert_eq!(wait_create_for(s, copy.id).await["status"], "succeeded");
+        assert_eq!(awake().await, (1, 1));
+    }
+
+    /// Taking a broken replica node out of task placement leaves the default's node as the only one that takes copies.
+    /// A copy still pinned to the replica node has it as its other node, while it is healthy.
+    #[laravel::test(app = failing_app)]
+    async fn a_copy_pinned_to_an_opted_out_replica_moves_to_the_defaults_node(app: Application) {
+        let s = pool(&app, 1).await;
+        patch_task_settings(&s, "beast", json!(null), json!(null)).await;
+        let (project, _) = project(&s, "shark-gone").await;
+        let task = todo_task(&s, project).await;
+        let evidence = ["node shark", "No other healthy Linux task node"];
+        let stops = async || {
+            let op = begin_start(&app, &s, &task).await;
+            assert_eq!(op.status, db::Status::Failed, "{op:?}");
+            settle_linux_wakeups(&app).await;
+            needs_attention(&s, &task, &evidence).await;
+            let copy = task_copy(project, &task).await.unwrap();
+            assert_eq!(
+                (copy.node.as_str(), copy.status.as_str()),
+                ("shark", "failed")
+            );
+        };
+        // Only shark opted in.
+        stops().await;
+        // Now nobody did, but the default's node is away.
+        patch_task_settings(&s, "shark", json!(false), json!(null)).await;
+        s.presence.forget("beast");
+        stops().await;
+
+        crate::presence::test_seen("beast", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let op = begin_start(&app, &s, &task).await;
+        assert_eq!(op.status, db::Status::Succeeded, "{op:?}");
+        settle_linux_wakeups(&app).await;
+        let copy = wait_task_copy(project, &task).await;
+        assert_eq!(copy.node, "beast");
+        assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
+        assert_eq!(
+            orders(&s, action::INSTANCE_CREATE, 0),
+            ["shark", "shark", "shark", "beast"]
+        );
+        assert_eq!(orders(&s, action::INSTANCE_DESTROY, 0), ["shark"]);
+        assert_eq!(awake().await, (1, 0));
     }
 
     #[laravel::test(app = failing_app)]
