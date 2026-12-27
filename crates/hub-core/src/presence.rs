@@ -951,14 +951,22 @@ fn schedule_grace(presence: Presence, node: String, conn_gen: u64, delay: Durati
         tokio::time::sleep(delay).await;
         let at = Utc::now();
         if presence_for_task.expire_grace(&node_for_task, conn_gen, at) {
-            if let Err(err) = db::set_offline_since(&node_for_task, Some(at)).await {
-                tracing::warn!(node = %node_for_task, %err, "persist offline_since");
-            }
-            node_updated(&node_for_task).await;
+            went_offline(&node_for_task, at).await;
         }
     })
     .abort_handle();
     presence.install_grace_handle(node, handle);
+}
+
+/// Records that `node` is offline and tells whoever counts on it: clients, and task starts that wait for a Linux node.
+async fn went_offline(node: &str, at: DateTime<Utc>) {
+    if let Err(err) = db::set_offline_since(node, Some(at)).await {
+        tracing::warn!(%node, %err, "persist offline_since");
+    }
+    node_updated(node).await;
+    if task_node(node).await == Some(TaskNode::Linux) {
+        crate::extensions::spawn_linux_task_capacity_signal().await;
+    }
 }
 
 pub(crate) async fn apply_connz(
@@ -1140,7 +1148,8 @@ async fn record_state(
             .as_ref()
             .is_some_and(|report| report.failed.is_some())
     };
-    let clis_recovered = !clis_failed(&observed) && previous.as_ref().is_some_and(clis_failed);
+    // A node whose approved provider CLIs fail takes no new copy, and takes them again once they work.
+    let clis_changed = clis_failed(&observed) != previous.as_ref().is_some_and(clis_failed);
     let wake_conn_server = queue_events
         && node.agent
         && node.platform == "linux"
@@ -1173,11 +1182,11 @@ async fn record_state(
         {
             tracing::warn!(%error, "could not signal Mac template change");
         }
-        if clis_recovered
+        if clis_changed
             && node.platform == "linux"
             && let Err(error) = crate::extensions::linux_task_capacity_changed().await
         {
-            tracing::warn!(%error, "could not signal a node's recovered provider CLIs");
+            tracing::warn!(%error, "could not signal a node's changed provider CLIs");
         }
         node_updated(&node.name).await;
     }
@@ -1219,7 +1228,7 @@ pub async fn test_go_offline(state: &AppState, node: &str, at: DateTime<Utc>) {
         entry.conn_gen
     };
     if state.presence.expire_grace(node, conn_gen, at) {
-        let _ = db::set_offline_since(node, Some(at)).await;
+        went_offline(node, at).await;
     }
 }
 

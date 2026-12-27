@@ -1,6 +1,7 @@
 use super::*;
 use crate::executor::instance::{
     CopyFrom, copy_order, github, machine, nested,
+    replica::MARK,
     replica::tests::{check_task_copy, task_replica},
 };
 use orbit_incus::{InstanceRequest, InstanceState, Local, VolumeCopyScope};
@@ -326,5 +327,83 @@ fn fleet_failure_preserves_existing_copies() {
                 .any(|c| c.method == "DELETE" || c.method == "PUT" && c.target == TARGET),
             "{fault:?}"
         );
+    }
+}
+
+/// A seed snapshot the replica no longer has is a definite answer. A read the node could not make is none.
+#[test]
+fn only_an_absent_seed_snapshot_confirms_a_failed_replica() {
+    use orbit_incus::fake::Fault;
+    use orbit_proto::create_failure::confirmed_cause;
+
+    let copy = ReplicaCopy::new();
+    let container = copy.source.container();
+    let snapshot = format!("/1.0/instances/{container}/snapshots/seed-abc1234");
+    copy.io.fail_next("GET", &snapshot, Fault::Refused(500));
+    let (mut copy, calls, result) = provision(copy, false);
+    let error = result.unwrap_err();
+    assert!(calls.is_empty());
+    assert_eq!(confirmed_cause(&error), None, "{error}");
+
+    // The node holds the replica's container, but not its snapshot.
+    copy.source.generation = uuid::Uuid::new_v4();
+    copy.io.insert(
+        &format!("/1.0/instances/{}?project=nested", copy.source.container()),
+        json!({"status":"Stopped","config":{(MARK):copy.source.generation}}),
+    );
+    let (_, calls, result) = provision(copy, false);
+    let error = result.unwrap_err();
+    assert!(calls.is_empty());
+    assert_eq!(error.code(), "instance.default_seed_unpaired");
+    assert_eq!(confirmed_cause(&error), Some(error.code()));
+}
+
+/// What the Hub may read from a create that failed at its container, through the real Incus client and the text it
+/// wraps: only an answer that settles the matter lets a task start leave the node.
+#[test]
+fn only_a_definite_incus_answer_confirms_a_failed_container() {
+    use orbit_incus::fake::Fault;
+    use orbit_proto::create_failure::confirmed_cause;
+
+    const COPY: &str = "/1.0/instances";
+    const START: &str = "/1.0/instances/instance-3/state";
+    let failed = || Fault::Failed("no space left".into());
+    for (method, path, fault, code, confirmed) in [
+        ("POST", COPY, Fault::Refused(409), "incus.api_failed", false),
+        ("POST", COPY, Fault::Refused(500), "incus.api_failed", false),
+        ("POST", COPY, Fault::LostWait, "incus.api_failed", false),
+        ("POST", COPY, failed(), "incus.operation_failed", true),
+        ("PUT", START, Fault::Refused(503), "incus.api_failed", false),
+        ("PUT", START, Fault::LostWait, "incus.api_failed", false),
+        ("PUT", START, failed(), "incus.operation_failed", true),
+    ] {
+        let copy = ReplicaCopy::new();
+        copy.io.fail_next(method, path, fault.clone());
+        let (_, _, result) = provision(copy, false);
+        let error = result.unwrap_err();
+        assert_eq!(error.phase(), Some("container"), "{method} {fault:?}");
+        let text = error.message();
+        assert!(text.starts_with(&format!("container: {code}: ")), "{text}");
+        let cause = confirmed.then_some(code);
+        assert_eq!(confirmed_cause(&error), cause, "{method} {fault:?}: {text}");
+    }
+
+    // A busy host: the boot check's command times out or fails, and the wait for systemd wraps its text.
+    for code in [
+        "incus.operation_timeout",
+        "incus.api_failed",
+        "incus.operation_failed",
+    ] {
+        let read = || {
+            let detail = "exec".to_owned();
+            Err(super::super::super::incus::run_error(
+                "systemctl",
+                90,
+                orbit_incus::Failure { code, detail },
+            ))
+        };
+        let text = super::super::super::wait_systemd_with("c", Duration::ZERO, read).unwrap_err();
+        let error = ActionError::from(text).in_phase("container");
+        assert_eq!(confirmed_cause(&error), None, "{error}");
     }
 }

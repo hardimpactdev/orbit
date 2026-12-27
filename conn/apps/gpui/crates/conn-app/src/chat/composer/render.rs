@@ -158,14 +158,7 @@ impl Render for Composer {
         }
         let length_alert = prompt_length_message(&self.textarea.read(cx).value());
         let is_editing_queued = self.editing_queued.is_some();
-        let has_ready_attachments = self
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentUploadStatus::Ready(_)));
-        let is_uploading = self
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
+        let attachments_ready = self.attachments_ready();
         let has_non_empty_text = !self.textarea.read(cx).value().trim().is_empty();
         let send_action = composer_send_action(&self.pending_request, !has_non_empty_text);
         let choice_only = self
@@ -173,11 +166,11 @@ impl Render for Composer {
             .question
             .is_some_and(|q| !q.allow_custom_answer);
         let has_sendable = if is_editing_queued {
-            has_non_empty_text && !is_uploading
+            has_non_empty_text && attachments_ready
         } else if self.pending_request.question.is_some() {
             send_action == ComposerSendAction::AnswerQuestion
         } else {
-            (has_non_empty_text || has_ready_attachments) && !is_uploading
+            (has_non_empty_text || !self.attachments.is_empty()) && attachments_ready
         };
         let uploading_count = self
             .attachments
@@ -185,7 +178,9 @@ impl Render for Composer {
             .filter(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)))
             .count();
         let attachment_block_reason = match uploading_count {
-            0 => None,
+            // An answer to a question carries no files, so a failed one does not hold it.
+            0 if attachments_ready || self.pending_request.question.is_some() => None,
+            0 => Some("Retry or remove the failed attachment".to_owned()),
             1 => Some("Attachment still uploading".to_owned()),
             _ => Some("Attachments still uploading".to_owned()),
         };

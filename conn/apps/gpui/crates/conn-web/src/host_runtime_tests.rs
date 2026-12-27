@@ -2,130 +2,12 @@
 
 #![expect(clippy::panic, reason = "test helpers panic as assertions")]
 
+use super::testing::{Fixture, INCARNATION, create, fixture, hello, push, recv, snapshot};
 use super::*;
 use crate::ipc::{Connection, IpcServer, PeerRequirement};
 use crate::proxy::HostProxy;
-use conn_web_proto::{
-    ClientToHost, ControllerEpoch, DialogId, DocumentCommitted, Hello, LoadingState, PickerId, Role,
-};
+use conn_web_proto::{ClientToHost, ControllerEpoch, DialogId, DocumentCommitted, PickerId, Role};
 use std::sync::mpsc;
-
-const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
-
-const INCARNATION: ProcessIncarnation = ProcessIncarnation {
-    pid: 4242,
-    start_time_us: 1_000,
-};
-
-fn hello() -> Hello {
-    Hello::new(ARCHIVE, "dev")
-}
-
-struct Fixture {
-    _root: tempfile::TempDir,
-    _server: IpcServer,
-    host: Connection,
-    live: Arc<Live>,
-}
-
-fn fixture(generation: u64) -> Fixture {
-    let root = tempfile::tempdir().expect("tempdir");
-    let dir = root.path().join("ns");
-    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
-    let (host, proxy) = std::thread::scope(|scope| {
-        let accept = scope.spawn(|| {
-            let mut host = server.accept().expect("accept");
-            host.handshake(&hello()).expect("host handshake");
-            host
-        });
-        let proxy =
-            HostProxy::connect(&dir, &PeerRequirement::SameUser, &hello()).expect("connect");
-        (accept.join().expect("accept thread"), proxy)
-    });
-    host.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    let live = Arc::new(Live {
-        generation,
-        incarnation: Some(INCARNATION),
-        proxy,
-        session: None,
-        router: Arc::new(Router::default()),
-        stopped: AtomicBool::new(false),
-        read_only: AtomicBool::new(false),
-    });
-    Fixture {
-        _root: root,
-        _server: server,
-        host,
-        live,
-    }
-}
-
-fn snapshot(page: PageId, revision: u64, url: &str, title: &str, locked: bool) -> PageSnapshot {
-    PageSnapshot {
-        page,
-        revision,
-        nav_seq: 1,
-        document: Some(DocumentId(1)),
-        url: url.into(),
-        origin: Some("https://site.test".into()),
-        title: title.into(),
-        loading: LoadingState::Idle,
-        can_go_back: false,
-        can_go_forward: false,
-        controller_epoch: Some(ControllerEpoch(1)),
-        frame: None,
-        devtools_open: false,
-        devtools: None,
-        devtools_parent: None,
-        credential_locked: locked,
-    }
-}
-
-fn recv(host: &mut Connection) -> ClientToHost {
-    host.recv_message::<ClientToHost>().expect("host recv").0
-}
-
-fn push(host: &mut Connection, message: &HostToClient) {
-    host.send_message(message, None).expect("push");
-}
-
-/// Makes a view of page `page` while the host answers as controller with epoch 1.
-fn create(fx: &mut Fixture, page: PageId) -> HostView {
-    std::thread::scope(|scope| {
-        let live = &fx.live;
-        let pending = scope.spawn(move || {
-            HostView::create(
-                live,
-                ViewRequest::new(
-                    crate::Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 32.0,
-                        height: 16.0,
-                    },
-                    2.0,
-                    "https://site.test/",
-                    &BrowserProfile::Shared,
-                ),
-            )
-        });
-        let ClientToHost::CreatePage { request, .. } = recv(&mut fx.host) else {
-            panic!("expected CreatePage");
-        };
-        push(
-            &mut fx.host,
-            &HostToClient::Attached {
-                request,
-                role: Role::Controller,
-                epoch: Some(ControllerEpoch(1)),
-                snapshot: snapshot(page, 1, "https://site.test/", "one", false),
-                document_blob: None,
-            },
-        );
-        pending.join().expect("create thread").expect("create")
-    })
-}
 
 /// Routes pushed messages the way the session pump does, until `done`.
 fn pump_until(fx: &Fixture, mut done: impl FnMut() -> bool) {
@@ -1378,4 +1260,153 @@ fn an_observer_view_is_promoted_without_a_synthetic_focus_change() {
         "the first message after the promotion is the real blur"
     );
     view.detach();
+}
+
+/// Collects every event's text, from any thread.
+struct Diagnostics(Arc<Mutex<String>>);
+
+impl tracing::Subscriber for Diagnostics {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text<'a>(&'a mut String);
+        impl tracing::field::Visit for Text<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = writeln!(self.0, "{field}={value:?}");
+            }
+        }
+        event.record(&mut Text(&mut lock(&self.0)));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn commit(page: PageId, document: u64, origin: &str) -> HostToClient {
+    HostToClient::DocumentCommitted(DocumentCommitted {
+        page,
+        document: DocumentId(document),
+        url: format!("{origin}/"),
+        origin: origin.into(),
+    })
+}
+
+#[test]
+fn a_script_for_an_origin_waits_for_its_document_and_failures_hide_its_text() {
+    const ORIGIN: &str = "http://127.0.0.1:4000";
+    const SECRET: &str = "synthetic-signature";
+    let diagnostics = Arc::new(Mutex::new(String::new()));
+    tracing::subscriber::set_global_default(Diagnostics(diagnostics.clone())).expect("subscriber");
+    let mut fx = fixture(1);
+    let page = PageId(3);
+    // The page starts on another document, as a new one does on its initial empty one.
+    let view = create(&mut fx, page);
+    view.resume_events();
+    let (tx, rx) = mpsc::channel();
+    let run = |code: &str| {
+        let tx = tx.clone();
+        // Says how the callback went: called, or dropped without a call.
+        struct Dropped(mpsc::Sender<&'static str>, bool);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.send("dropped");
+                }
+            }
+        }
+        let mut done = Dropped(tx, false);
+        view.execute_in_origin(ORIGIN, code, move || {
+            done.1 = true;
+            let _ = done.0.send("completed");
+        });
+    };
+    let answer = |fx: &mut Fixture, document: u64, source: &str, outcome: JsOutcome| {
+        let ClientToHost::ExecuteJs(js) = recv(&mut fx.host) else {
+            panic!("expected ExecuteJs");
+        };
+        assert_eq!(
+            (js.document, js.expected_origin.as_str(), js.source.as_str()),
+            (DocumentId(document), ORIGIN, source)
+        );
+        push(
+            &mut fx.host,
+            &HostToClient::JsResult {
+                request: js.request,
+                outcome,
+            },
+        );
+    };
+    let wait = Duration::from_secs(5);
+
+    // The load can be reported before the commit: the script is kept, not lost, and another
+    // origin's document does not get it.
+    let load = view.load_count();
+    push(
+        &mut fx.host,
+        &HostToClient::Load(LoadEvent::End {
+            page,
+            url: format!("{ORIGIN}/"),
+            status: 200,
+        }),
+    );
+    pump_until(&fx, || view.load_count() > load);
+    run("early()");
+    push(&mut fx.host, &commit(page, 2, "https://other.test"));
+    push(&mut fx.host, &commit(page, 3, ORIGIN));
+    pump_until(&fx, || {
+        view.sink.document_serial.load(Ordering::Acquire) == 2
+    });
+    let value = || JsOutcome::Value {
+        json: "null".into(),
+    };
+    answer(&mut fx, 3, "early()", value());
+    assert_eq!(rx.recv_timeout(wait), Ok("completed"));
+
+    // Its document is there already.
+    run("late()");
+    answer(&mut fx, 3, "late()", value());
+    assert_eq!(rx.recv_timeout(wait), Ok("completed"));
+
+    // A script that throws is not completed, and no text of it reaches the log.
+    let code = format!("load('{ORIGIN}/page?sig={SECRET}')");
+    run(&code);
+    answer(
+        &mut fx,
+        3,
+        &code,
+        JsOutcome::Exception {
+            message: format!("Uncaught Error: {SECRET}"),
+        },
+    );
+    assert_eq!(rx.recv_timeout(wait), Ok("dropped"));
+    let logged = lock(&diagnostics).clone();
+    assert!(logged.contains("it threw"), "the failure is logged");
+    assert!(
+        !logged.contains(SECRET),
+        "neither the URL nor the exception"
+    );
+
+    // A page that closes answers a script it still holds.
+    push(&mut fx.host, &commit(page, 4, "https://other.test"));
+    pump_until(&fx, || {
+        view.sink.document_serial.load(Ordering::Acquire) == 3
+    });
+    run("never()");
+    push(
+        &mut fx.host,
+        &HostToClient::PageClosed {
+            page,
+            reason: CloseReason::Crashed,
+        },
+    );
+    pump_until(&fx, || view.closed().is_some());
+    assert_eq!(rx.recv_timeout(wait), Ok("dropped"));
+    run("closed()");
+    assert_eq!(rx.recv_timeout(wait), Ok("dropped"));
 }

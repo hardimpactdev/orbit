@@ -113,14 +113,15 @@ use serde_json::{Map, Value, json};
 
 pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
 pub use host::{
-    AcceptedTaskTurn, ActionCheck, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
-    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
-    DockerPort, DockerProcess, DockerRestart, DockerVolume, GitHubContentsAccess,
-    GitHubQueueAccess, GitHubRunner, Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode,
-    MacRunner, NodeFacts, OperationFacts, OperationOutput, OperationStatus, PrivateRouteTls,
-    ProcessFacts, ProjectFacts, PublishedPullRequest, RestrictedClone, ReviewedPullRequest,
-    RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPageAsk,
-    TaskPageFacts, TaskPullRequest, TaskTurnStatus, Transactions,
+    AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
+    CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
+    DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
+    GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock, HostResult,
+    InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts, OperationOutput,
+    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, PublishedPullRequest,
+    RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget,
+    Secret, StartProcess, TaskPageAsk, TaskPageFacts, TaskPullRequest, TaskTurnStatus,
+    Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]
@@ -394,6 +395,13 @@ pub trait Extension: Send + Sync + 'static {
         _node: &'a NodeFacts,
     ) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// The sleeping task Instances on Linux node `node` whose wake holds a task slot already, also before core records
+    /// the `instance.wake`. Core counts each once beside its own records. Called inside core's admission transaction, so
+    /// it must not wait.
+    fn claimed_linux_wakes<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, Vec<i64>> {
+        Box::pin(async { Vec::new() })
     }
 
     /// A Mac's capacity, eligibility or template inventory may have changed.
