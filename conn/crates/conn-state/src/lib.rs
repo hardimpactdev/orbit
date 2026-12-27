@@ -104,8 +104,8 @@ pub use crate::drafts::{
 pub use crate::hub_filings::{HubFiling, HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
 pub use crate::layout::{
     API_ADDON_ID, BrowserTabId, CHAT_BESIDE_PANEL_MIN_WIDTH, LINKED_ITEMS_ADDON_ID, LayoutState,
-    MAIN_CONTENT_MIN_WIDTH, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID, PanelSurface,
-    RETIRED_TASKS_ADDON_ID, RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH,
+    MAIN_CONTENT_MIN_WIDTH, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID, PULL_REQUEST_ADDON_ID,
+    PanelSurface, RETIRED_TASKS_ADDON_ID, RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH,
     RIGHT_PANEL_MIN_WIDTH, RightPanelTab, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
     SIDEBAR_MIN_WIDTH, right_panel_max_width, sidebar_max_width,
 };
@@ -122,6 +122,7 @@ pub use crate::order_keys::{
 pub use crate::panel_tabs::{
     AdoptedTabs, ClosedTab, MAX_SAVED_THREAD_PANELS, PanelOwner, RightPanelTabs, SavedSurface,
     SavedThreadPanel, SavedThreadPanels, ThreadPanel, ThreadPanels, browser_tab_title,
+    normalize_retired_panel_tabs,
 };
 pub use crate::question::{
     clamp_context, markdown_preview_text, seed_user_input_drafts, split_recommended_label,

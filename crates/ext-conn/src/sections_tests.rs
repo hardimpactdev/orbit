@@ -218,7 +218,8 @@ fn thread_tabs_value() -> Value {
             {"id": "file", "kind": "file", "destination": {"type": "file", "path": "src/a.rs", "line": 3}},
             {"id": "document", "kind": "file", "destination": {"type": "document", "project": "orbit", "entry": 9}},
             {"id": "pull", "kind": "pull-requests",
-                "destination": {"type": "pullRequest", "repository": "acme/app", "number": 7}},
+                "destination": {"type": "pullRequest", "host": "gitlab.example.test",
+                    "repository": "group/team/app", "number": 7}},
             {"id": "terminal", "kind": "terminal", "destination": {"type": "terminal", "terminalId": "term-1"}},
             {"id": "addon", "kind": "addon:not-installed", "destination": {"type": "route", "route": "/a?view=b"}}
         ],
@@ -252,6 +253,11 @@ fn thread_tabs_reject_unsafe_values() {
     let page = "/threads/0/tabs/0/destination/url";
     for url in [
         "https://app.example.test/?access_token=synthetic-marker",
+        "https://app.example.test/reset?reset_key=synthetic-marker",
+        "https://app.example.test/reset?reset%5Fkey=synthetic-marker",
+        "http://localhost:5173/?bridge=synthetic-marker",
+        "http://localhost:5173/?bridge_hub=synthetic-marker",
+        "https://app.example.test/run?query=SELECT%20synthetic-marker",
         "https://sam:synthetic-marker@app.example.test/",
         "https://app.example.test/#id_token=synthetic-marker",
         "file:///home/synthetic-marker",
@@ -276,6 +282,19 @@ fn thread_tabs_reject_unsafe_values() {
         (
             "/threads/0/tabs/5/destination/data",
             json!({"query": MARKER}),
+        ),
+        (
+            "/threads/0/tabs/5/destination/route",
+            json!("/run?query=SELECT%20synthetic-marker"),
+        ),
+        (
+            "/threads/0/tabs/3/destination/host",
+            json!("sam:synthetic-marker@example.test"),
+        ),
+        ("/threads/0/environmentId", json!("token=synthetic-marker")),
+        (
+            "/threads/0/threadId",
+            json!("https://sam:synthetic-marker@example.test/"),
         ),
         ("/threads/0/synthetic-marker", json!(true)),
         ("/threads/0/focused", json!(true)),

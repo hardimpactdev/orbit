@@ -75,14 +75,14 @@
             "threadId": "thread-1",
             "tabs": [
               {"id": "0f2d6c1be5a94d0c8d3b7a6f5e4c3b2a", "kind": "browser", "title": "Release board", "destination": {"type": "url", "url": "https://app.example.test/board?tab=open"}},
-              {"id": "file:9ae16a3b2f90404f", "kind": "file", "destination": {"type": "file", "path": "src/main.rs", "line": 42}},
-              {"id": "document:orbit:341", "kind": "file", "destination": {"type": "document", "project": "orbit", "entry": 341}},
-              {"id": "pull-requests", "kind": "pull-requests", "destination": {"type": "pullRequest", "repository": "acme/app", "number": 7}},
+              {"id": "file:df9f8d2d8eb12e9c", "kind": "file", "destination": {"type": "file", "path": "src/main.rs", "line": 42}},
+              {"id": "document:ba9bf82b2ba79e02", "kind": "file", "destination": {"type": "document", "project": "orbit", "entry": 341}},
+              {"id": "pull-requests", "kind": "pull-requests", "destination": {"type": "pullRequest", "host": "github.com", "repository": "acme/app", "number": 7}},
               {"id": "terminal", "kind": "terminal", "destination": {"type": "terminal", "terminalId": "term-1"}},
               {"id": "addon:reports", "kind": "addon:reports", "destination": {"type": "route", "route": "/runs?view=failed"}},
               {"id": "files", "kind": "files"}
             ],
-            "selected": "file:9ae16a3b2f90404f"
+            "selected": "file:df9f8d2d8eb12e9c"
           }]}
         }
       }
@@ -101,14 +101,14 @@
             "threadId": "thread-1",
             "tabs": [
               {"id": "0f2d6c1be5a94d0c8d3b7a6f5e4c3b2a", "kind": "browser", "title": "Release board", "destination": {"type": "url", "url": "https://app.example.test/board?tab=open"}},
-              {"id": "file:9ae16a3b2f90404f", "kind": "file", "destination": {"type": "file", "path": "src/main.rs", "line": 42}},
-              {"id": "document:orbit:341", "kind": "file", "destination": {"type": "document", "project": "orbit", "entry": 341}},
-              {"id": "pull-requests", "kind": "pull-requests", "destination": {"type": "pullRequest", "repository": "acme/app", "number": 7}},
+              {"id": "file:df9f8d2d8eb12e9c", "kind": "file", "destination": {"type": "file", "path": "src/main.rs", "line": 42}},
+              {"id": "document:ba9bf82b2ba79e02", "kind": "file", "destination": {"type": "document", "project": "orbit", "entry": 341}},
+              {"id": "pull-requests", "kind": "pull-requests", "destination": {"type": "pullRequest", "host": "github.com", "repository": "acme/app", "number": 7}},
               {"id": "terminal", "kind": "terminal", "destination": {"type": "terminal", "terminalId": "term-1"}},
               {"id": "addon:reports", "kind": "addon:reports", "destination": {"type": "route", "route": "/runs?view=failed"}},
               {"id": "files", "kind": "files"}
             ],
-            "selected": "file:9ae16a3b2f90404f"
+            "selected": "file:df9f8d2d8eb12e9c"
           }]}
         },
         "sections": {

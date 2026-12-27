@@ -44,8 +44,8 @@ sequenceDiagram
   %%> - the Hub does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will
   %%> Thread tabs:
   %%> - a thread is named once by `environmentId` and `threadId`, and a tab once by its `id`, open or in `closed`; `selected` names an open tab
-  %%> - a tab's `destination` is one of its `kind`: a web address, a project file and line, an Orbit document, a pull request, an add-on's route or a terminal's name; the Hub does not check that any of them exists
-  %%> - userinfo, sensitive parameters, credentials in any text and unknown fields are refused, without repeating the value
+  %%> - a tab's `destination` is one of its `kind`: a web address, a project file and line, an Orbit document, a pull request on its forge, an add-on's route or a terminal's name; the Hub does not check that any of them exists
+  %%> - userinfo, sensitive parameters, query payloads, credentials in any text or id and unknown fields are refused, without repeating the value
   %%> - the Hub never evicts or merges: Conn does, before it writes
   %%> Refuses:
   %%> - `422 validation.failed` naming each failing field, before anything is written

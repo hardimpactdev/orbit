@@ -4,8 +4,6 @@
 //! the same code). This module only decides which tabs, order and selection come out when two
 //! devices changed a thread.
 
-use std::collections::HashSet;
-
 pub use conn_hub_api::contract::thread_tabs::*;
 
 /// Merges `local` with `remote`, both changed from `base`, the last state this device shared.
@@ -15,10 +13,11 @@ pub use conn_hub_api::contract::thread_tabs::*;
 ///   tab in `base` that is missing from `local` was closed here.
 /// - **Title and destination, each on its own:** the side that changed it wins. When both did,
 ///   `local` wins, as in the profile's other sections: the later writer, whose result both keep.
-/// - **Order:** `remote`'s, unless only `local` reordered. A tab one side added follows its nearest
-///   neighbour there.
-/// - **Selection:** `local`'s when it changed it, else `remote`'s. When that tab is closed, the
-///   other side's, else the first.
+/// - **Order:** each pair of tabs stands as the side that swapped it left it, so moves of different
+///   tabs all count. Where the moves contradict each other, `remote`'s order stands. A tab one side
+///   added follows its nearest neighbour there.
+/// - **Selection:** `local`'s when it changed it, else `remote`'s. When that tab is not open, the
+///   other side's, else the first: only an empty strip has none.
 ///
 /// Without a `base` nothing counts as closed: the result is the union by tab id, and `remote`'s
 /// version of a shared tab stands. Without a `remote`, only `local` changed. When `local` equals
@@ -47,40 +46,32 @@ pub fn merge_thread_tabs(
         }
     };
 
-    let reordered = |side: &ThreadTabs| base.is_some_and(|base| !same_order(base, side));
-    let (first, second) = if reordered(local) && !reordered(remote) {
-        (local, remote)
-    } else {
-        (remote, local)
-    };
-    let mut tabs: Vec<Tab> = first.tabs.iter().filter_map(|t| merged(&t.id)).collect();
-    for (index, tab) in second.tabs.iter().enumerate() {
-        if first.tab(&tab.id).is_some() {
-            continue;
+    let mut order = merge_order(base, local, remote);
+    for side in [remote, local] {
+        for (index, tab) in side.tabs.iter().enumerate() {
+            if order.contains(&&tab.id) || merged(&tab.id).is_none() {
+                continue;
+            }
+            let after = side.tabs[..index]
+                .iter()
+                .rev()
+                .find_map(|before| order.iter().position(|placed| **placed == before.id));
+            order.insert(after.map_or(0, |at| at + 1), &tab.id);
         }
-        let Some(tab) = merged(&tab.id) else { continue };
-        let after = second.tabs[..index]
-            .iter()
-            .rev()
-            .find_map(|before| tabs.iter().position(|placed| placed.id == before.id));
-        tabs.insert(after.map_or(0, |at| at + 1), tab);
     }
+    let tabs: Vec<Tab> = order.into_iter().filter_map(merged).collect();
 
-    let (wanted, other) = match base {
-        Some(base) if local.selected != base.selected => (&local.selected, &remote.selected),
-        Some(_) => (&remote.selected, &local.selected),
-        None if remote.selected.is_some() => (&remote.selected, &local.selected),
-        None => (&local.selected, &remote.selected),
+    let wanted = match base {
+        Some(base) if local.selected != base.selected => [&local.selected, &remote.selected],
+        _ => [&remote.selected, &local.selected],
     };
     let is_open = |id: &&TabId| tabs.iter().any(|tab| tab.id == **id);
-    let selected = wanted.as_ref().and_then(|wanted| {
-        [Some(wanted), other.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(is_open)
-            .or(tabs.first().map(|tab| &tab.id))
-            .cloned()
-    });
+    let selected = wanted
+        .into_iter()
+        .flatten()
+        .find(is_open)
+        .or(tabs.first().map(|tab| &tab.id))
+        .cloned();
 
     let mut closed: Vec<TabId> = base
         .into_iter()
@@ -123,13 +114,73 @@ fn merge_tab(base: Option<&Tab>, mine: &Tab, theirs: &Tab) -> Tab {
     }
 }
 
-/// Whether the tabs both sides have stand in the same order.
-fn same_order(left: &ThreadTabs, right: &ThreadTabs) -> bool {
-    let ids = |side: &ThreadTabs| -> HashSet<TabId> {
-        side.tabs.iter().map(|tab| tab.id.clone()).collect()
+/// The tabs both sides have open, in their merged order.
+fn merge_order<'a>(
+    base: Option<&ThreadTabs>,
+    local: &ThreadTabs,
+    remote: &'a ThreadTabs,
+) -> Vec<&'a TabId> {
+    struct Place<'a> {
+        id: &'a TabId,
+        base: Option<usize>,
+        local: usize,
+    }
+    let position = |side: &ThreadTabs, id: &TabId| side.tabs.iter().position(|tab| tab.id == *id);
+    // In `remote`'s order, so a place's index is its position there.
+    let places: Vec<Place<'a>> = remote
+        .tabs
+        .iter()
+        .filter_map(|tab| {
+            Some(Place {
+                id: &tab.id,
+                base: base.and_then(|base| position(base, &tab.id)),
+                local: position(local, &tab.id)?,
+            })
+        })
+        .collect();
+    // Only two sides, so a pair both swapped stands the same way in both.
+    let swapped_here = |a: usize, b: usize| {
+        let (a, b) = (&places[a], &places[b]);
+        a.base
+            .zip(b.base)
+            .is_some_and(|(in_a, in_b)| (in_a < in_b) != (a.local < b.local))
     };
-    let (in_left, in_right) = (ids(left), ids(right));
-    let left = left.tabs.iter().filter(|tab| in_right.contains(&tab.id));
-    let right = right.tabs.iter().filter(|tab| in_left.contains(&tab.id));
-    left.map(|tab| &tab.id).eq(right.map(|tab| &tab.id))
+    let stands_before = |a: usize, b: usize| {
+        if swapped_here(a, b) {
+            places[a].local < places[b].local
+        } else {
+            a < b
+        }
+    };
+    let mut left: Vec<usize> = (0..places.len()).collect();
+    let moved_here = |left: &[usize]| {
+        left.iter()
+            .any(|a| left.iter().any(|b| a < b && swapped_here(*a, *b)))
+    };
+    let mut order = Vec::with_capacity(places.len());
+    if moved_here(&left) {
+        while let Some(leader) = left
+            .iter()
+            .copied()
+            .max_by_key(|a| left.iter().filter(|b| stands_before(*a, **b)).count())
+        {
+            // The leader, and every tab that contradicting moves put before it in a circle.
+            let mut circle = vec![leader];
+            let mut at = 0;
+            while let Some(&member) = circle.get(at) {
+                for other in &left {
+                    if !circle.contains(other) && stands_before(*other, member) {
+                        circle.push(*other);
+                    }
+                }
+                at += 1;
+            }
+            let next = circle.into_iter().min().unwrap_or(leader);
+            left.retain(|place| *place != next);
+            order.push(places[next].id);
+        }
+    } else {
+        order.extend(places.iter().map(|place| place.id));
+    }
+    order
 }

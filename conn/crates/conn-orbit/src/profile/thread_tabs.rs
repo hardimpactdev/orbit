@@ -105,31 +105,22 @@ impl ThreadTabsSync {
                 };
                 list.push(merged.clone());
             }
-            merge.sync.shared.extend(next_base(base, mine, theirs));
+            merge.sync.shared.extend(next_base(base, theirs));
             merge.threads.push(merged);
         }
         Ok(merge)
     }
 }
 
-/// The base after a merge: what the profile has now, or had before it evicted the thread. A close
-/// made here that the profile has not recorded stays visible as one: its tab remains in the base.
-fn next_base(
-    base: Option<&ThreadTabs>,
-    mine: &ThreadTabs,
-    theirs: Option<&ThreadTabs>,
-) -> Option<ThreadTabs> {
-    let (Some(base), Some(theirs)) = (base, theirs) else {
-        return theirs.or(base).cloned();
-    };
-    let mut next = theirs.clone();
-    let unrecorded = base.tabs.iter().filter(|tab| {
-        mine.tab(&tab.id).is_none()
-            && theirs.tab(&tab.id).is_none()
-            && !theirs.closed.contains(&tab.id)
-    });
-    next.tabs.extend(unrecorded.cloned());
-    Some(next)
+/// The base after a merge: what the profile has now, or had before it evicted the thread. A tab
+/// shared earlier that the profile does not know now stays in the base, so closing it here, before
+/// or after this merge, is still a close other devices hear of.
+fn next_base(base: Option<&ThreadTabs>, theirs: Option<&ThreadTabs>) -> Option<ThreadTabs> {
+    match (base, theirs) {
+        // As if nothing had changed here.
+        (Some(base), Some(theirs)) => Some(merge_thread_tabs(Some(base), base, Some(theirs))),
+        (base, theirs) => theirs.or(base).cloned(),
+    }
 }
 
 impl ThreadTabsMerge {
@@ -462,6 +453,93 @@ mod tests {
         assert_eq!(nick.ids("t2"), ["x"]);
     }
 
+    /// Two Macs that shared one thread, and changed it apart before either heard of the other.
+    async fn apart(
+        tabs: &[&str],
+        here: impl FnOnce(&mut ThreadTabs),
+        there: impl FnOnce(&mut ThreadTabs),
+    ) -> [ThreadTabs; 2] {
+        let wire = wire();
+        let mut nick = Mac::new(&wire, vec![thread("t1", tabs)]).await;
+        nick.push().await.expect("shares");
+        let mut studio = Mac::new(&wire, Vec::new()).await;
+        studio.pull().await;
+        here(nick.thread("t1"));
+        there(studio.thread("t1"));
+        let (sync, local) = (studio.sync.clone(), studio.local.clone());
+        nick.push().await.expect("shares");
+        studio.push().await.expect("merges and retries");
+        assert!(!nick.pull().await && !studio.pull().await);
+        let sent = patches(&wire);
+        let mut replayed = Mac::new(&wire, local).await;
+        replayed.sync = sync;
+        for mac in [&mut nick, &mut studio, &mut replayed] {
+            mac.push().await.expect("nothing to share");
+        }
+        assert_eq!(patches(&wire), sent, "everyone has converged");
+        assert_eq!(replayed.local, studio.local);
+        [nick, studio].map(|mut mac| mac.thread("t1").clone())
+    }
+
+    #[tokio::test]
+    async fn thread_tabs_merge_independent_moves_and_settle_contradicting_ones() {
+        let ids = |thread: &ThreadTabs| -> String {
+            thread.tabs.iter().map(|tab| tab.id.as_str()).collect()
+        };
+        // Each Mac swaps its own pair, and one selects another tab.
+        let [nick, studio] = apart(
+            &["a", "b", "c", "d"],
+            |here| here.tabs.swap(0, 1),
+            |there| {
+                there.tabs.swap(2, 3);
+                there.selected = TabId::new("c");
+            },
+        )
+        .await;
+        assert_eq!(ids(&nick), "badc");
+        assert_eq!(nick.selected, TabId::new("c"));
+        assert_eq!(nick, studio);
+        // Both move `b`, to opposite ends: the order shared first stands. `e` still moves.
+        let [nick, studio] = apart(
+            &["a", "b", "c", "d", "e"],
+            |here| here.tabs.swap(0, 1),
+            |there| {
+                let b = there.tabs.remove(1);
+                there.tabs.insert(2, b);
+                there.tabs.swap(3, 4);
+            },
+        )
+        .await;
+        assert_eq!(ids(&nick), "baced");
+        assert_eq!(nick, studio);
+    }
+
+    #[tokio::test]
+    async fn thread_tabs_select_the_tab_a_last_close_leaves() {
+        let [nick, studio] = apart(
+            &["a"],
+            |here| {
+                here.tabs.clear();
+                here.selected = None;
+            },
+            |there| there.tabs.push(tab("b")),
+        )
+        .await;
+        assert_eq!(nick, studio);
+        assert_eq!((nick.tabs.len(), nick.selected), (1, TabId::new("b")));
+        let [nick, studio] = apart(
+            &["a"],
+            |here| {
+                here.tabs.clear();
+                here.selected = None;
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(nick, studio);
+        assert_eq!((nick.tabs.len(), nick.selected), (0, None));
+    }
+
     #[tokio::test]
     async fn thread_tabs_first_join_is_a_union() {
         let wire = wire();
@@ -561,13 +639,26 @@ mod tests {
         third.push().await.expect("shares");
         assert!(nick.pull().await, "the union is news to the profile");
         assert_eq!(nick.ids(&last).len(), 61);
-        // A close made before that union is shared still counts.
+        // A close made before that union is shared is recorded, so no Mac that still has the tab
+        // brings it back.
+        assert_eq!(studio.ids(&last).len(), 60);
         nick.close(&last, "tab-5");
-        nick.pull().await;
+        assert!(nick.pull().await);
         nick.push().await.expect("shares");
-        assert!(!third.pull().await);
-        assert_eq!(third.ids(&last).len(), 60);
-        assert!(!third.ids(&last).contains(&"tab-5".to_owned()));
+        let section = wire.0.lock().expect("hub").section.clone();
+        let section = ThreadTabsSection::decode(&section.expect("a section")).expect("valid");
+        assert_eq!(section.threads[0].closed, TabId::new("tab-5").as_slice());
+        let sent = patches(&wire);
+        for mac in [&mut studio, &mut third, &mut nick] {
+            assert!(!mac.pull().await);
+            mac.push().await.expect("nothing to share");
+        }
+        assert_eq!(patches(&wire), sent);
+        let expected = nick.thread(&last).clone();
+        assert_eq!(expected.tabs.len(), 60);
+        assert!(!nick.ids(&last).contains(&"tab-5".to_owned()));
+        assert_eq!(studio.thread(&last), &expected);
+        assert_eq!(third.thread(&last), &expected);
     }
 
     #[tokio::test]
@@ -581,6 +672,12 @@ mod tests {
             ),
             (
                 json!({"schema": 1, "threads": [{"token": "synthetic-marker"}]}),
+                invalid(SECTION),
+            ),
+            (
+                json!({"schema": 1, "threads": [
+                    {"environmentId": "env", "threadId": "token=synthetic-marker", "tabs": []}
+                ]}),
                 invalid(SECTION),
             ),
         ] {

@@ -94,7 +94,7 @@ checked_string!(
 checked_string!(
     /// A tab's stable identity within its thread, the same on every device.
     TabId,
-    |v| is_name(v, MAX_ID_BYTES, "-_.:")
+    |v| is_name(v, MAX_ID_BYTES, "-_.:") && !names_secret_segment(v)
 );
 checked_string!(
     /// A terminal's name within its thread, such as `term-1`. It opens nothing by itself: the
@@ -128,11 +128,14 @@ checked_string!(
     |v| is_name(v, 63, "-_")
 );
 checked_string!(
-    /// A GitHub repository, `<owner>/<name>`.
+    /// A forge's host in lowercase, with its port when it has one, such as `github.com`.
+    ForgeHost,
+    |v| v.len() <= 255 && is_authority(v) && !v.contains(|c: char| c.is_ascii_uppercase())
+);
+checked_string!(
+    /// A repository's path on its forge: `<owner>/<name>`, or as many groups as the forge nests.
     Repository,
-    |v| v.split_once('/').is_some_and(|(owner, name)| {
-        is_name(owner, 39, "-") && is_name(name, 100, "-_.") && !matches!(name, "." | "..")
-    })
+    is_repository
 );
 
 impl TabId {
@@ -272,6 +275,8 @@ pub enum Destination {
     },
     /// One pull request.
     PullRequest {
+        /// The forge. Two forges can hold the same repository path and number.
+        host: ForgeHost,
         /// The repository.
         repository: Repository,
         /// The pull request's number.
@@ -314,8 +319,9 @@ impl Destination {
 
     /// A pull request, or `None` when the reference is malformed.
     #[must_use]
-    pub fn pull_request(repository: &str, number: u64) -> Option<Self> {
+    pub fn pull_request(host: &str, repository: &str, number: u64) -> Option<Self> {
         Some(Self::PullRequest {
+            host: ForgeHost::new(&host.to_ascii_lowercase())?,
             repository: Repository::new(repository)?,
             number: NonZeroU64::new(number)?,
         })
@@ -436,13 +442,14 @@ impl ThreadTabs {
             return Err(Invalid::new(".selected", "must name an open tab"));
         }
         if encoded_size(self) > MAX_THREAD_BYTES {
-            return Err(Invalid::new("", "must be at most 32 KB"));
+            return Err(Invalid::new("", THREAD_TOO_LARGE));
         }
         Ok(())
     }
 }
 
 const DUPLICATE: &str = "must name a tab once";
+const THREAD_TOO_LARGE: &str = "must be at most 32 KB";
 
 /// The whole section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -492,6 +499,10 @@ impl ThreadTabsSection {
             .enumerate()
             .map(|(index, thread)| {
                 let at = format!(".threads.{index}");
+                // The Hub stores the value as sent, so that is what must fit.
+                if encoded_size(thread) > MAX_THREAD_BYTES {
+                    return Err(Invalid::new(at, THREAD_TOO_LARGE));
+                }
                 // serde's own message can quote the value.
                 let thread = ThreadTabs::deserialize(thread)
                     .map_err(|_| Invalid::new(&at, "must hold only safe thread tab fields"))?;
@@ -562,9 +573,17 @@ fn encoded_size(value: &impl Serialize) -> usize {
 
 // ---- Field rules ----
 
+/// An id is opaque text that may join other ids with colons and percent encoding. It has no
+/// parameters, userinfo or address, so a value with their marks is no id.
 fn is_owner_id(value: &str) -> bool {
     (1..=255).contains(&value.chars().count())
         && !value.chars().any(|c| c.is_whitespace() || is_hidden(c))
+        && !at_any_layer(value, |text| {
+            text.contains(['=', '@', '?', '&', '#', ';'])
+                || text.contains("://")
+                || names_secret_segment(text)
+                || holds_credential(text)
+        })
 }
 
 /// 1 to `max` ASCII letters, digits and characters of `extra`, and no credential.
@@ -604,13 +623,18 @@ fn is_web_url(value: &str) -> bool {
         return false;
     }
     let (authority, target) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let (host, port) = match authority.strip_prefix('[') {
+    is_authority(authority) && !leaks(target)
+}
+
+/// A host name or address with an optional port, and no userinfo.
+fn is_authority(value: &str) -> bool {
+    let (host, port) = match value.strip_prefix('[') {
         Some(v6) => match v6.split_once(']') {
             Some((host, port)) if host.parse::<std::net::Ipv6Addr>().is_ok() => (host, port),
             _ => return false,
         },
         None => {
-            let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            let (host, port) = value.split_at(value.find(':').unwrap_or(value.len()));
             let named = host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
@@ -624,7 +648,20 @@ fn is_web_url(value: &str) -> bool {
         || port.strip_prefix(':').is_some_and(|port| {
             port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
         });
-    !host.is_empty() && port_fits && !holds_credential(host) && !leaks(target)
+    !host.is_empty() && port_fits && !holds_credential(host)
+}
+
+/// Two or more path segments as the forge's address has them, so a space is `%20`.
+fn is_repository(value: &str) -> bool {
+    let decoded = percent_decoded(value).unwrap_or_else(|| value.to_owned());
+    let segments = |path: &str| path.split('/').count();
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_.~%/".contains(&b))
+        && segments(value) >= 2
+        && segments(&decoded) == segments(value)
+        && value.len() <= MAX_PATH_BYTES
+        && is_project_path(&decoded)
 }
 
 fn is_project_path(value: &str) -> bool {
@@ -660,9 +697,16 @@ const MAX_ENCODING_LAYERS: usize = 4;
 /// Whether `text` could carry a credential or private payload: a sensitive parameter, userinfo or
 /// a known token form, at any layer of percent encoding. It errs towards yes.
 fn leaks(text: &str) -> bool {
+    at_any_layer(text, |text| {
+        names_secret(text) || holds_userinfo(text) || holds_credential(text)
+    })
+}
+
+/// Whether `found` holds for `text` at any layer of its percent encoding, or it has too many.
+fn at_any_layer(text: &str, found: impl Fn(&str) -> bool) -> bool {
     let mut text = Cow::Borrowed(text);
     for _ in 0..MAX_ENCODING_LAYERS {
-        if names_secret(&text) || holds_userinfo(&text) || holds_credential(&text) {
+        if found(&text) {
             return true;
         }
         match percent_decoded(&text) {
@@ -697,9 +741,10 @@ fn percent_decoded(text: &str) -> Option<String> {
     (decoded.len() < bytes.len()).then(|| String::from_utf8_lossy(&decoded).into_owned())
 }
 
-/// Whether a sensitive name is given a value: `token=…`, `"password": "…"`.
+/// Whether a sensitive name is given a value, `token=…` or `"password": "…"`, or any parameter a
+/// database statement.
 fn names_secret(text: &str) -> bool {
-    text.match_indices(['=', ':']).any(|(at, _)| {
+    text.match_indices(['=', ':']).any(|(at, mark)| {
         let before =
             text[..at].trim_end_matches(|c: char| c.is_whitespace() || "\"'])}".contains(c));
         let start = before
@@ -707,7 +752,8 @@ fn names_secret(text: &str) -> bool {
             .map_or(0, |index| {
                 index + before[index..].chars().next().map_or(1, char::len_utf8)
             });
-        is_sensitive_name(&before[start..], &text[at + 1..])
+        let value = &text[at + 1..];
+        is_sensitive_name(&before[start..], value) || (mark == "=" && is_statement(value))
     })
 }
 
@@ -718,6 +764,7 @@ const SENSITIVE_PARTS: [&str; 18] = [
     "password",
     "passwd",
     "passphrase",
+    "pwd",
     "credential",
     "signature",
     "session",
@@ -726,55 +773,116 @@ const SENSITIVE_PARTS: [&str; 18] = [
     "csrf",
     "xsrf",
     "saml",
-    "apikey",
-    "accesskey",
-    "privatekey",
-    "accountkey",
+    "jwt",
     "invite",
+    "sql",
+    "graphql",
 ];
-/// Names that are sensitive only as a whole. The last ones carry a query, command or unsaved text.
-const SENSITIVE_NAMES: [&str; 23] = [
+/// A name with one of these words is sensitive: `reset_key`, `loginCode`, and the `bridge` and
+/// `bridge_hub` that Conn adds to a panel's address.
+const SENSITIVE_WORDS: [&str; 14] = [
     "key",
+    "keys",
     "code",
     "sig",
     "sid",
     "pass",
-    "pwd",
     "pw",
     "pin",
     "otp",
-    "jwt",
     "ticket",
     "nonce",
     "assertion",
     "verifier",
-    "codeverifier",
-    "sql",
+    "bridge",
+];
+/// Names that, alone, carry a query, a command or unsaved text.
+const PAYLOAD_NAMES: [&str; 11] = [
+    "query",
+    "statement",
     "payload",
     "command",
     "cmd",
     "body",
+    "content",
+    "contents",
     "draft",
     "prompt",
     "script",
 ];
 
 fn is_sensitive_name(name: &str, value: &str) -> bool {
-    let name: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if name == "state" {
+    let joined = joined_name(name);
+    if joined == "state" {
         // `state=open` filters a list. An OAuth `state` is an opaque value.
         let value = value.split(['&', '#', ';']).next().unwrap_or_default();
         return value.len() > 16 || value.bytes().any(|b| b.is_ascii_digit() || b == b'%');
     }
     // `author` names a person; `authorization` does not.
-    let auth = name.replace("authoriz", "auth-").replace("author", "");
+    let auth = joined.replace("authoriz", "auth-").replace("author", "");
     auth.contains("auth")
-        || SENSITIVE_PARTS.iter().any(|part| name.contains(part))
-        || SENSITIVE_NAMES.contains(&name.as_str())
+        // Signed storage addresses.
+        || joined.starts_with("xamz")
+        || joined.starts_with("xgoog")
+        || joined.ends_with("key")
+        || SENSITIVE_PARTS.iter().any(|part| joined.contains(part))
+        || PAYLOAD_NAMES.contains(&joined.as_str())
+        || words(name).any(|word| SENSITIVE_WORDS.contains(&word.as_str()))
+}
+
+/// `name` in lowercase without its separators.
+fn joined_name(name: &str) -> String {
+    words(name).collect()
+}
+
+/// The words of a `snake_case`, `kebab-case` or `camelCase` name, in lowercase.
+fn words(name: &str) -> impl Iterator<Item = String> {
+    let mut words = vec![String::new()];
+    let mut was_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() || (was_lower && c.is_ascii_uppercase()) {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.push(c.to_ascii_lowercase());
+        }
+        was_lower = c.is_ascii_lowercase();
+    }
+    words.into_iter().filter(|word| !word.is_empty())
+}
+
+/// Whether a parameter's value starts a database statement, such as `SELECT 1`.
+fn is_statement(value: &str) -> bool {
+    const VERBS: [&str; 8] = [
+        "select", "insert", "update", "delete", "create", "alter", "drop", "truncate",
+    ];
+    value
+        .split_once(|c: char| c.is_whitespace() || c == '+')
+        .is_some_and(|(verb, _)| VERBS.iter().any(|known| verb.eq_ignore_ascii_case(known)))
+}
+
+/// Whether a colon-joined id has a segment that names a secret and one that could be it, as in
+/// `password:…`. Other sensitive names are ordinary there: `thread:command_output:…`.
+fn names_secret_segment(id: &str) -> bool {
+    const SECRETS: [&str; 11] = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "key",
+        "authorization",
+        "bearer",
+        "cookie",
+    ];
+    id.split_once(':').is_some_and(|(name, rest)| {
+        let name = joined_name(name);
+        SECRETS.iter().any(|secret| name.ends_with(secret)) || names_secret_segment(rest)
+    })
 }
 
 /// Whether an address in `text` has userinfo: `://user@host`, or `user:password@host`.
@@ -841,7 +949,9 @@ mod tests {
 
     use super::*;
 
-    const ORDINARY_URLS: [&str; 9] = [
+    const ORDINARY_URLS: [&str; 11] = [
+        "https://example.test/list?page=2&view=board&filter=open&sort=-updated&keyword=tabs",
+        "https://example.test/search?q=is%3Aopen+selected+tabs&author=sam&columns=name%2Csize",
         "https://example.test",
         "http://localhost:5173/tasks?tab=board&page=2#top",
         "http://[::1]:8080/",
@@ -853,7 +963,20 @@ mod tests {
         "https://example.test/go?to=https%3A%2F%2Fother.test%2Fa%3Fb%3Dc",
     ];
 
-    const UNSAFE_URLS: [&str; 24] = [
+    const UNSAFE_URLS: [&str; 37] = [
+        "https://example.test/reset?reset_key=synthetic",
+        "https://example.test/reset?custom-key=synthetic",
+        "https://example.test/reset?resetKey=synthetic",
+        "https://example.test/reset?resetkey=synthetic",
+        "https://example.test/reset?reset%5Fkey=synthetic",
+        "https://example.test/reset?reset_%6Bey=synthetic",
+        "https://example.test/reset?go=%2Fa%3Freset%255Fkey%3Dsynthetic",
+        "https://example.test/reset?login_code=synthetic",
+        "http://localhost:5173/?bridge=http%3A%2F%2F127.0.0.1%3A4000",
+        "http://localhost:5173/?bridge_hub=https%3A%2F%2Fhub.test",
+        "https://example.test/run?query=SELECT%201",
+        "https://example.test/run?q=select+*+from+users",
+        "https://example.test/run?db_pwd=synthetic",
         "https://sam:synthetic@example.test/",
         "https://synthetic@example.test/",
         "https://example.test/?access_token=synthetic",
@@ -901,6 +1024,9 @@ mod tests {
             "/a/../b",
             "/a/%2e%2e/b",
             "/a?session_id=synthetic",
+            "/reset?reset_key=synthetic",
+            "/run?query=SELECT%201",
+            "/?bridge_hub=synthetic",
             "https://other.test/",
             "/a b",
         ] {
@@ -936,6 +1062,7 @@ mod tests {
         assert_eq!(title(" \u{202e} "), None);
         for text in [
             "token=synthetic",
+            "reset_key=synthetic",
             "https://example.test/?password=synthetic",
             "https://sam:synthetic@example.test",
             "Authorization: Bearer synthetic-value",
@@ -946,6 +1073,96 @@ mod tests {
         }
         let hidden_past_the_cut = format!("{} token=synthetic", "a".repeat(250));
         assert_eq!(title(&hidden_past_the_cut), None);
+    }
+
+    #[test]
+    fn owners_and_tabs_have_ids_not_secrets() {
+        for id in [
+            "thread-1",
+            "0f2eb5a3-17c3-45d8-831a-e78b17f6c3d7",
+            "thread:subagent:c6f9b9caff4a69b0",
+            "thread:fixture:command_output:project:project%3Afixture%3Atodo%3Af2604e9d:0f2eb5a3",
+        ] {
+            assert_eq!(ThreadId::new(id).unwrap().as_str(), id);
+            assert_eq!(EnvironmentId::new(id).is_some(), !id.contains(':'), "{id}");
+        }
+        for id in [
+            "",
+            "a b",
+            "token=synthetic",
+            "token%3Dsynthetic",
+            "thread:access_token:synthetic",
+            "thread:access_token%3Asynthetic",
+            "https://sam:synthetic@example.test/",
+            "https://example.test/",
+            "a?reset_key",
+            "ghp_syntheticsyntheticsynthetic",
+        ] {
+            assert_eq!(ThreadId::new(id), None, "{id}");
+            assert_eq!(EnvironmentId::new(id), None, "{id}");
+        }
+        assert!(TabId::new("addon:token-usage").is_some());
+        assert_eq!(TabId::new("password:synthetic"), None);
+    }
+
+    #[test]
+    fn a_pull_request_names_its_forge() {
+        let target = |host, repository| {
+            let target = Destination::pull_request(host, repository, 7)?;
+            let json = serde_json::to_string(&target).unwrap();
+            assert_eq!(serde_json::from_str::<Destination>(&json).unwrap(), target);
+            Some(target)
+        };
+        let github = target("github.com", "acme/app");
+        assert!(github.is_some());
+        assert_ne!(github, target("git.example.test:8443", "acme/app"));
+        assert_eq!(github, target("GitHub.com", "acme/app"));
+        for repository in [
+            "group/subgroup/team/app",
+            "org/My%20Project/_git/app",
+            "projects/APP/repos/app",
+        ] {
+            assert!(
+                target("gitlab.example.test", repository).is_some(),
+                "{repository}"
+            );
+        }
+        for host in [
+            "",
+            "sam:synthetic@github.com",
+            "github.com/a",
+            "github.com?token=a",
+        ] {
+            assert_eq!(target(host, "acme/app"), None, "{host}");
+        }
+        for repository in [
+            "app",
+            "acme//app",
+            "acme/../app",
+            "acme/%2e%2e/app",
+            "acme/a%2Fb",
+            "acme/app?token=synthetic",
+            "acme/app/ghp_syntheticsyntheticsynthetic",
+            "acme/token%3Dsynthetic",
+        ] {
+            assert_eq!(target("github.com", repository), None, "{repository}");
+        }
+    }
+
+    #[test]
+    fn a_thread_is_measured_as_it_was_sent() {
+        let tabs: Vec<Value> = (0..MAX_TABS)
+            .map(|n| {
+                json!({"id": format!("{n:080}"), "kind": "browser", "title": "x".repeat(200),
+                    "destination": null})
+            })
+            .collect();
+        let thread = json!({"environmentId": "env", "threadId": "t", "tabs": tabs});
+        assert!(encoded_size(&thread) > MAX_THREAD_BYTES);
+        let read: ThreadTabs = serde_json::from_value(thread.clone()).unwrap();
+        assert_eq!(read.check(), Ok(()), "it fits only without its nulls");
+        let error = ThreadTabsSection::decode(&json!({"schema": 1, "threads": [thread]}));
+        assert_eq!(error.unwrap_err().path, ".threads.0");
     }
 
     fn thread(id: &str) -> Value {
@@ -959,7 +1176,7 @@ mod tests {
                 {"id": "file:2", "kind": "file",
                     "destination": {"type": "document", "project": "orbit", "entry": 341}},
                 {"id": "pull-requests", "kind": "pull-requests",
-                    "destination": {"type": "pullRequest", "repository": "acme/app", "number": 7}},
+                    "destination": {"type": "pullRequest", "host": "github.com", "repository": "acme/app", "number": 7}},
                 {"id": "terminal", "kind": "terminal",
                     "destination": {"type": "terminal", "terminalId": "term-1"}},
                 {"id": "addon:later", "kind": "addon:later",
@@ -1002,6 +1219,16 @@ mod tests {
         for (pointer, replacement) in [
             ("/threads/0/synthetic-marker", json!(1)),
             ("/threads/0/environmentId", json!(format!("a:{marker}"))),
+            ("/threads/0/environmentId", json!(format!("token={marker}"))),
+            (
+                "/threads/0/threadId",
+                json!(format!("https://sam:{marker}@example.test/")),
+            ),
+            (
+                "/threads/0/tabs/3/destination/host",
+                json!(format!("{marker}@example.test")),
+            ),
+            ("/threads/0/tabs/3/destination/url", json!(marker)),
             ("/threads/0/tabs/0/kind", json!(marker)),
             ("/threads/0/tabs/0/kind", json!(format!("addon:{marker}!"))),
             ("/threads/0/tabs/0/title", json!(format!("token={marker}"))),

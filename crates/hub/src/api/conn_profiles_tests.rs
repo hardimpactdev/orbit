@@ -836,8 +836,28 @@ async fn thread_tabs_settings_round_trip(app: Application) {
             .map(|n| json!({"id": format!("tab-{n}"), "kind": "browser"}))
             .collect::<Vec<_>>()
     );
+    let mut unsafe_link = tabs.clone();
+    unsafe_link["threads"][0]["tabs"][0]["destination"]["url"] =
+        json!("https://app.example.test/reset?reset%5Fkey=synthetic-marker");
+    let mut unsafe_query = tabs.clone();
+    unsafe_query["threads"][0]["tabs"][5]["destination"]["route"] =
+        json!("/run?query=SELECT%20synthetic-marker");
+    let mut unsafe_thread = tabs.clone();
+    unsafe_thread["threads"][0]["threadId"] = json!("https://sam:synthetic-marker@example.test/");
+    let mut unsafe_environment = tabs.clone();
+    unsafe_environment["threads"][1]["environmentId"] = json!("token=synthetic-marker");
+    // Over 32 KiB only through its nulls, which the Hub would store.
+    let nulls = json!({"schema": 1, "threads": [{"environmentId": "env", "threadId": "t", "tabs":
+        (0..100).map(|n| json!({"id": format!("{n:080}"), "kind": "browser", "title": "x".repeat(200),
+            "destination": null})).collect::<Vec<_>>()
+    }]});
     for (value, at) in [
         (unsafe_tabs, "threads.0"),
+        (unsafe_link, "threads.0"),
+        (unsafe_query, "threads.0"),
+        (unsafe_thread, "threads.0"),
+        (unsafe_environment, "threads.1"),
+        (nulls, "threads.0"),
         (unselected, "threads.1.selected"),
         (twice, "threads.1"),
         (large, "threads.0.tabs"),

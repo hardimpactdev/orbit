@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use conn_state::SavedThreadPanels;
+use conn_state::{SavedThreadPanels, normalize_retired_panel_tabs};
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{Context, Task};
@@ -360,64 +360,6 @@ impl ConnMacApp {
             }),
             cx,
         );
-    }
-}
-
-/// Normalizes panel tabs persisted in older `thread-panels.json` files, adjusting each thread's
-/// `active` index on deduplication. The retired `"api"`, `"mcp"` and `"linked-items"` tabs
-/// already decode as their add-ons (`RightPanelTab::from_serialized_str`); this drops the
-/// duplicates that leaves and folds the Pull request add-on into its built-in. The retired Tasks
-/// surface (`"tasks"` and `"addon:tasks-addon"`, both decoding as the retired Tasks add-on) is
-/// dropped: its board lives in the Mission Control add-on now, which the user opens on its own.
-/// A thread whose shown tab was dropped shows the surviving tab before it (the first surviving
-/// tab when none precedes it), and none only when no tab survives.
-fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
-    use conn_state::{RightPanelTab, SavedSurface};
-
-    let retired_tasks = RightPanelTab::Addon(conn_state::RETIRED_TASKS_ADDON_ID.to_owned());
-    let pull_request_addon =
-        RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
-    for thread in &mut saved.threads {
-        let old_active = thread.active;
-        let mut new_active = None;
-        // How many surviving tabs preceded the shown tab, when retirement dropped it.
-        let mut dropped_active_after = None;
-        let mut out = Vec::with_capacity(thread.tabs.len());
-        for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
-            if let SavedSurface::Panel { ref mut tab } = surface {
-                if *tab == retired_tasks {
-                    if old_active == Some(old_idx) {
-                        dropped_active_after = Some(out.len());
-                    }
-                    continue;
-                }
-                if *tab == pull_request_addon {
-                    *tab = RightPanelTab::PullRequests;
-                }
-            }
-            let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
-                let idx = out.len();
-                out.push(surface);
-                idx
-            } else {
-                match out.iter().position(|entry| entry == &surface) {
-                    Some(existing_idx) => existing_idx,
-                    None => {
-                        let idx = out.len();
-                        out.push(surface);
-                        idx
-                    }
-                }
-            };
-            if old_active == Some(old_idx) {
-                new_active = Some(target_idx);
-            }
-        }
-        if let Some(before) = dropped_active_after {
-            new_active = Some(before.saturating_sub(1));
-        }
-        thread.tabs = out;
-        thread.active = new_active.filter(|&idx| idx < thread.tabs.len());
     }
 }
 

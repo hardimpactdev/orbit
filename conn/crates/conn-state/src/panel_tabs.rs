@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::OrbitDocumentRef;
-use crate::layout::{BrowserTabId, PanelSurface, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab};
+use crate::layout::{
+    BrowserTabId, PULL_REQUEST_ADDON_ID, PanelSurface, RETIRED_TASKS_ADDON_ID,
+    RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
+};
 use crate::thread_tabs::{
     Destination, EnvironmentId, Tab, TabId, TabKind, ThreadId, ThreadTabs, Title, merge_thread_tabs,
 };
@@ -54,9 +57,8 @@ impl TabView {
             ),
             PanelSurface::OrbitDocument(document) => (
                 named(&format!(
-                    "document:{}:{}",
-                    document.project(),
-                    document.entry()
+                    "document:{:016x}",
+                    stable_hash(&document.short_title())
                 )),
                 Destination::document(document.project(), document.entry()),
             ),
@@ -959,6 +961,67 @@ fn deserialize_shared<'de, D: Deserializer<'de>>(de: D) -> Result<Option<ThreadT
     Ok(serde_json::from_value(value).ok())
 }
 
+/// Rewrites tabs older builds saved. A tab of a retired surface becomes its add-on or built-in, and
+/// joins that one's tab when both were open. Browser tabs never join, and neither do the bare file
+/// panels that stand for Orbit documents: each is a tab of its own, told apart by `shared`. A tab
+/// of the retired Tasks surface (`"tasks"` and `"addon:tasks-addon"`, both decoding as the retired
+/// Tasks add-on) is dropped: its board lives in the Mission Control add-on now, which the user
+/// opens on its own. A thread whose shown tab was dropped shows the surviving tab before it (the
+/// first surviving tab when none precedes it), and none only when no tab survives.
+pub fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
+    let retired_tasks = RightPanelTab::Addon(RETIRED_TASKS_ADDON_ID.to_owned());
+    let pull_request_addon = RightPanelTab::Addon(PULL_REQUEST_ADDON_ID.to_owned());
+    for thread in &mut saved.threads {
+        let old_active = thread.active;
+        let mut new_active = None;
+        // How many surviving tabs preceded the shown tab, when retirement dropped it.
+        let mut dropped_active_after = None;
+        let mut out = Vec::with_capacity(thread.tabs.len());
+        for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
+            if let SavedSurface::Panel { ref mut tab } = surface {
+                if *tab == retired_tasks {
+                    if old_active == Some(old_idx) {
+                        dropped_active_after = Some(out.len());
+                    }
+                    continue;
+                }
+                if *tab == pull_request_addon {
+                    *tab = RightPanelTab::PullRequests;
+                }
+            }
+            let stands_alone = matches!(
+                surface,
+                SavedSurface::Browser { .. }
+                    | SavedSurface::Panel {
+                        tab: RightPanelTab::File
+                    }
+            );
+            let target_idx = if stands_alone {
+                let idx = out.len();
+                out.push(surface);
+                idx
+            } else {
+                match out.iter().position(|entry| entry == &surface) {
+                    Some(existing_idx) => existing_idx,
+                    None => {
+                        let idx = out.len();
+                        out.push(surface);
+                        idx
+                    }
+                }
+            };
+            if old_active == Some(old_idx) {
+                new_active = Some(target_idx);
+            }
+        }
+        if let Some(before) = dropped_active_after {
+            new_active = Some(before.saturating_sub(1));
+        }
+        thread.tabs = out;
+        thread.active = new_active.filter(|&idx| idx < thread.tabs.len());
+    }
+}
+
 impl SavedThreadPanel {
     fn new(
         owner: &PanelOwner,
@@ -1664,6 +1727,14 @@ mod tests {
         panels.switch(Some(owner.clone()), &mut shown);
         let tabs = &mut shown.tabs;
         assert_eq!(tabs.share(&owner), None, "an untouched panel says nothing");
+        let mut opened = tabs.clone();
+        opened.open(RightPanelTab::Files);
+        for unsafe_owner in [
+            PanelOwner::new("token=synthetic-marker", "t1"),
+            PanelOwner::new("env", "https://sam:synthetic-marker@example.test/"),
+        ] {
+            assert_eq!(opened.share(&unsafe_owner), None);
+        }
 
         // Two browser tabs on one page stay two tabs.
         let page = Destination::url("https://example.test/list?page=2");
@@ -1692,6 +1763,9 @@ mod tests {
         // Unsafe values leave the identity alone.
         for url in [
             "https://example.test/?access_token=synthetic-marker",
+            "https://example.test/reset?reset%5Fkey=synthetic-marker",
+            "http://localhost:5173/?bridge_hub=synthetic-marker",
+            "https://example.test/run?query=SELECT%20synthetic-marker",
             "https://sam:synthetic-marker@example.test/",
         ] {
             let id = browser(tabs);
@@ -1728,7 +1802,7 @@ mod tests {
         assert!(!tabs.navigate(&file, Destination::file("src/lib.rs", None)));
         assert!(tabs.navigate(
             &id("pull-requests"),
-            Destination::pull_request("acme/app", 7)
+            Destination::pull_request("github.com", "acme/app", 7)
         ));
         assert!(tabs.navigate(&id("terminal"), Destination::terminal("term-1")));
         let addon = id("addon:configured-later");
@@ -1748,6 +1822,9 @@ mod tests {
         assert_eq!(
             kinds,
             [
+                "browser",
+                "browser",
+                "browser",
                 "browser",
                 "browser",
                 "browser",
@@ -1840,5 +1917,74 @@ mod tests {
         let shared = restarted.share(&RightPanelTabs::default());
         assert_eq!(shared.len(), 1);
         assert!(shared[0].tabs.is_empty());
+    }
+
+    /// Two documents and a file keep their own tabs through a save, the older-tab rewrite every
+    /// launch and handover runs, and a restore.
+    #[test]
+    fn thread_tabs_keep_each_document_through_a_normalized_restart() {
+        let owner = PanelOwner::new("env", "t1");
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some(owner.clone()), &mut shown);
+        let document = |entry| {
+            PanelSurface::OrbitDocument(OrbitDocumentRef::new("orbit", entry).expect("a document"))
+        };
+        shown.tabs.activate(document(1));
+        shown.tabs.activate(document(2));
+        shown
+            .tabs
+            .activate(PanelSurface::File("src/main.rs".into()));
+        shown.tabs.activate(document(2));
+        let shared = shown.tabs.share(&owner).expect("shared");
+        let restart = |saved: SavedThreadPanels| {
+            let mut saved = SavedThreadPanels::from_json(&saved.to_json()).expect("this format");
+            normalize_retired_panel_tabs(&mut saved);
+            let mut restarted = ThreadPanels::default();
+            restarted.restore(saved, &mut RightPanelTabs::default());
+            let mut shown = ThreadPanel::default();
+            restarted.switch(Some(owner.clone()), &mut shown);
+            shown.tabs
+        };
+        let saved = panels.save(&shown, |_| None);
+        let restored = restart(saved.clone());
+        assert_eq!(restored, shown.tabs);
+        let after = restored.share(&owner).expect("shared");
+        assert_eq!(merge_thread_tabs(Some(&shared), &after, None), shared);
+
+        // An older build's save names no documents, so only the file comes back.
+        let mut older = saved;
+        older.threads[0].shared = None;
+        let older = restart(older);
+        assert_eq!(older.tabs(), [PanelSurface::File("src/main.rs".into())]);
+        assert_eq!(older.active(), None);
+    }
+
+    /// Closing the only tab while another device opens one behind it leaves that one, selected.
+    #[test]
+    fn thread_tabs_select_what_a_last_tab_close_leaves() {
+        let owner = PanelOwner::new("env", "t1");
+        let mut here = RightPanelTabs::default();
+        here.open(RightPanelTab::Files);
+        let base = here.share(&owner).expect("shared");
+        let mut there = here.clone();
+        there.close(&PanelSurface::Kind(RightPanelTab::Files));
+        let remote = merge_thread_tabs(Some(&base), &there.share(&owner).expect("shared"), None);
+        assert_eq!((remote.tabs.len(), &remote.selected), (0, &None));
+
+        here.new_background_browser();
+        let sent = here.share(&owner).expect("shared");
+        assert_eq!(
+            sent.selected, base.selected,
+            "it opened behind the shown tab"
+        );
+        let result = merge_thread_tabs(Some(&base), &sent, Some(&remote));
+        here.adopt(Some(&sent), &result);
+        there.adopt(there.share(&owner).as_ref(), &result);
+        for tabs in [here, there] {
+            assert_eq!(tabs.tabs().len(), 1);
+            assert_eq!(tabs.active(), tabs.tabs().first());
+            assert!(matches!(tabs.active(), Some(PanelSurface::Browser(_))));
+        }
     }
 }
