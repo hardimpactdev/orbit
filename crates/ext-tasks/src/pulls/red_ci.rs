@@ -542,8 +542,9 @@ pub(super) struct Early {
     pub brief: Option<String>,
 }
 
-/// Reads the already finished failures without waiting for the checks that still run, for an independent review that
-/// returns findings early. A failure that is not related is left for the settled read of a later head.
+/// Reads the already finished failures without waiting for the checks that still run: for an independent review that
+/// returns findings early, and for a repair that starts before CI settles. A failure that is not related is left for the
+/// settled read.
 pub(super) async fn early(host: &dyn Host, red: &RedCi<'_>) -> Early {
     let Some(all) = completed_failing(&red.ci.early_failures, &red.ci.statuses) else {
         return Early::default();
