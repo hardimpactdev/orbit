@@ -48,15 +48,19 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 | `tokens` | Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Usage with a turn still missing is unknown. |
 | `tokens_per_merged_pr` | Known tokens divided by the merged rows with known tokens. |
 | `wasted_share` | Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing. |
+| `wait_time_ms` | Median from first entering `todo` (`ready_at`) to first starting (`started_at`), over merged rows. |
 | `lead_time_ms` | Median from ready to merged. |
+| `delivery_time_ms` | Median from first starting (`started_at`) to done (`merged_at`, or `ended_at` when completed without a merge). |
+| `deploy_wait_ms` | Median from merged to deployed, over merged rows whose merge a verified live release contains. |
 | `pr_merge_wait_ms` | Median from the first publication of the pull request to its merge (full PR lifetime). Pull requests published before Orbit recorded this time have none. |
 | `pr_review_wait_ms` | Median from the first publication of the pull request to latest ready for review (includes review, CI, and repair cycles before ready), over merged rows with both times recorded. |
 | `pr_ready_to_enqueue_ms` | Median from latest ready for review to latest merge queue admission, when both times are recorded. |
 | `pr_queue_wait_ms` | Median from latest merge queue admission to merge, over merged rows with an observed merge queue admission (excludes direct merges and historical rows without queue admission times). |
-| `pr_first_pass` | Share of merged rows whose first conclusive CI result passed, with no feedback fixup, conflict round, failed Project check or commit pushed to the task branch outside Orbit. Tasks keeps only the first result on each task's pull request. Merged rows with no recorded first CI result are left out, whatever their rework. A draft's CI is not recorded. |
+| `pr_first_pass` | Share of merged rows with a pull request and complete revision history (`task_published_revisions`) that had exactly one published revision and no review round that requested changes. Older rows whose revision history is incomplete are excluded. |
 | `touchless_share` | Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded `task:start`, `task:wake`, `task:turn`, `task:resolve-conflicts`, `task:complete`, `task:request-changes`, `task:model-set` or `task:cancel` after the task was ready, and with no person (a GitHub sender that is not a bot) converting its pull request to a draft, marking it ready for review, adding it to the merge queue, reopening it or removing it from the queue. Moving a task out of the backlog and `task:finish` do not count, nor does Orbit's own GitHub App. Tasks created before Orbit recorded task Activity targets are not judged, nor is a merge still waiting for its verified deploy or with no merge commit recorded to verify it by. |
 | `review_rounds` | Review verdicts per reviewed subtask. |
-| `delivery_time_ms`, `deploy_wait_ms` | Median from ready to deployed, and from merged to deployed, over merged rows whose merge a verified live release contains. |
+| `checks_reruns` | Mean per merged row with recorded Hub checks (`task_checks`, excluding `refused` rows) of reruns after the first run (`runs - 1`, never below zero), counting both same-commit reruns and runs triggered by a new revision. |
+| `stuck_prs` | Live count of open task pull requests created more than two hours ago, independent of the requested period. Reported in `current`; `null` in `previous` and trend buckets. |
 
 The five deploy and maintenance fields appear in `current`, `previous` and each `daily` or `hourly` bucket. Older Hubs may omit them.
 

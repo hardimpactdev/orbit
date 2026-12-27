@@ -9,8 +9,14 @@
 //!   head Orbit produced, that no operator verb touched after it was ready ([`OPERATOR_VERBS`], from the Activities of
 //!   `task` targets), and whose pull request no person changed by hand on GitHub (`external_touch`). Only tasks created
 //!   since `track_touchless` was recorded count; a merged row still waiting for its deploy is not yet judged.
-//! - First pass: a merged row whose first conclusive CI result (`task_first_ci`) passed, with no feedback fix-up,
-//!   conflict round, failed Project check or outside commit. A row with no CI result recorded is not judged.
+//! - First pass: a merged row with a pull request and complete revision history (`task_published_revisions`, recorded
+//!   since [`REVISION_HISTORY_SINCE`]) that went from creation to merge with exactly one published revision and no
+//!   review round that requested changes (`task_handoffs` verdict `changes_requested`, GitHub `review:*` feedback
+//!   fixups, or `task_corrections`). Older rows whose revision history is incomplete are excluded from the denominator.
+//! - Checks reruns: mean per merged row with recorded Hub checks (`task_checks`, excluding `refused` rows that ran
+//!   nothing) of `runs - 1` (never below 0), counting both same-commit reruns and runs triggered by a new revision.
+//! - Stuck PRs: live count of open task pull requests (`pull_requests.state = 'open'`) created more than
+//!   [`STUCK_PR_AGE`] ago, reported in `current` regardless of the requested period (`null` in `previous` and trends).
 //! - Waste: every known token of a failed or cancelled row that did not merge, and of a merged row the tokens of the
 //!   agents of its feedback fix-up subtasks. A completed row that did not merge wasted nothing.
 //! - Open: the tasks that have not ended, now, apart from the window. One is stuck ([`stuck`]) while it needs
@@ -53,6 +59,14 @@ const OPERATOR_VERBS: [&str; 8] = [
 
 /// The merge queue refusal of a pull request that is not open and ready for review, such as a draft.
 const NOT_READY: &str = "tasks.pr_merge.not_ready";
+
+/// An open task pull request created more than this long ago counts as stuck in `current.stuck_prs`.
+const STUCK_PR_AGE: TimeDelta = TimeDelta::hours(2);
+
+/// When `task_published_revisions` began recording every revision live (PR #808 / migration
+/// `2026_12_20_996000_create_task_published_revisions`). Earlier publications were backfilled with a single
+/// overwritten row, so their revision history is incomplete and excluded from `pr_first_pass`.
+const REVISION_HISTORY_SINCE: &str = "2026-12-21T14:39:09Z";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Period {
@@ -246,11 +260,13 @@ struct Summary {
     /// Every known token of the rows; null when no row's tokens are known.
     tokens: Option<u64>,
     tokens_per_merged_pr: Option<u64>,
+    /// Ready (`ready_at`) to started (`started_at`), over merged rows.
+    wait_time_ms: Option<i64>,
     /// Ready to merged, over merged rows.
     lead_time_ms: Option<i64>,
-    /// Ready to verified deploy, over merged rows with a recorded deploy.
+    /// Started (`started_at`) to done (`merged_at`, or `ended_at` when completed without a merge).
     delivery_time_ms: Option<i64>,
-    /// Merged to verified deploy, over the same rows.
+    /// Merged to verified deploy, over merged rows with a recorded deploy.
     deploy_wait_ms: Option<i64>,
     /// Pull request first published to merged, over merged rows with a recorded publication time.
     pr_merge_wait_ms: Option<i64>,
@@ -260,12 +276,16 @@ struct Summary {
     pr_ready_to_enqueue_ms: Option<i64>,
     /// Pull request latest merge queue admission to merged, over merged rows with an observed queue admission.
     pr_queue_wait_ms: Option<i64>,
-    /// Merged rows that passed their first CI with no rework, of merged rows with a recorded first CI result.
+    /// Share of merged rows with a PR and complete revision history that had 1 published revision and no changes-requested review round.
     pr_first_pass: Option<f64>,
     /// Wasted tokens of every known token.
     wasted_share: Option<f64>,
     /// Review verdicts per reviewed subtask.
     review_rounds: Option<f64>,
+    /// Mean per merged row with recorded Hub checks of reruns after the first run (`runs - 1`, min 0).
+    checks_reruns: Option<f64>,
+    /// Live count of open task PRs created more than [`STUCK_PR_AGE`] ago; present in `current`, null in `previous` and trends.
+    stuck_prs: Option<u64>,
     /// Touchless rows of the judged rows of tracked tasks.
     touchless_share: Option<f64>,
 }
@@ -308,7 +328,10 @@ struct BreakdownRow {
     completed: u64,
     merged: u64,
     tokens_per_merged_pr: Option<u64>,
+    wait_time_ms: Option<i64>,
     lead_time_ms: Option<i64>,
+    delivery_time_ms: Option<i64>,
+    checks_reruns: Option<f64>,
     #[serde(rename = "yield")]
     merged_share: Option<f64>,
     touchless_share: Option<f64>,
@@ -410,6 +433,8 @@ async fn report(
     .await?;
     let current = within(&rows, &window);
     let (daily, hourly) = period.series(&rows, window.start);
+    let mut current_summary = summary(&current);
+    current_summary.stuck_prs = Some(stuck_prs(db, project_id, now).await?);
     Ok(Report {
         period,
         from: rfc3339(window.start),
@@ -432,7 +457,7 @@ async fn report(
             model: by_model(&current),
         },
         previous: summary(&within(&rows, &previous)),
-        current: summary(&current),
+        current: current_summary,
         projects: summarize(db, project_id, window.clone()).await?,
         open: open(db, project_id, now).await?,
         attention_causes: attention_causes(db, project_id, window.clone()).await?,
@@ -467,17 +492,21 @@ struct Row {
     /// Known tokens spent on work that did not land: all of a failed or cancelled task that did not merge, and the
     /// agents of the feedback fix-up subtasks of a merged one.
     wasted: Option<u64>,
+    /// Ready to started.
+    wait: Option<i64>,
     lead: Option<i64>,
     pr_merge_wait: Option<i64>,
     pr_review_wait: Option<i64>,
     pr_ready_to_enqueue: Option<i64>,
     pr_queue_wait: Option<i64>,
-    /// Ready to verified deploy.
+    /// Started to done (merged, or completed without a merge).
     delivery: Option<i64>,
     /// Merged to verified deploy.
     deploy_wait: Option<i64>,
-    /// Whether a merged row passed its first CI with no rework; null when no first CI result is recorded.
+    /// Whether a merged row with complete revision history had 1 published revision and no changes-requested review round.
     first_pass: Option<bool>,
+    /// Hub check reruns after the first run (`runs - 1`, min 0) on a merged row with recorded checks.
+    check_reruns: Option<u64>,
     verdicts: u64,
     reviewed_subtasks: u64,
     /// Whether the row was touchless; null when it is not judged: an untracked task, or a merge waiting for its deploy.
@@ -551,6 +580,8 @@ struct Facts {
     at: i64,
     end: End,
     ready: Option<i64>,
+    started: Option<i64>,
+    ended: Option<i64>,
     merged: Option<i64>,
     published: Option<i64>,
     pr_ready: Option<i64>,
@@ -558,10 +589,12 @@ struct Facts {
     deployed: Option<i64>,
     deploy: Option<Deploy>,
     work: Work,
-    /// `passed` or `failed`, the first conclusive CI result on the task's pull request.
-    first_ci: Option<String>,
-    /// A feedback fix-up, a conflict round, a failed Project check or an outside commit.
-    reworked: bool,
+    /// Published revision count for a task with a PR and complete revision history; `None` when incomplete.
+    published_revisions: Option<u64>,
+    /// Whether any review round requested changes.
+    changes_requested: bool,
+    /// Recorded Hub check runs (`task_checks`, excluding `refused` rows that ran nothing).
+    check_runs: u64,
     verdicts: u64,
     reviewed_subtasks: u64,
     /// The task's agents in order: role, model, the Conn usage of each of its conversations, and whether it works a
@@ -603,11 +636,18 @@ impl Facts {
                 0
             }
         });
-        // Only a merge with a recorded first CI result is judged, whatever rework it had.
-        let first_pass = match (merged, self.first_ci.as_deref()) {
-            (true, Some(outcome)) => Some(outcome == "passed" && !self.reworked),
+        // Only merged tasks with a PR and complete revision history (at least one recorded revision) are judged.
+        let first_pass = match (merged, self.published_revisions) {
+            (true, Some(revisions)) if revisions >= 1 => {
+                Some(revisions == 1 && !self.changes_requested)
+            }
             _ => None,
         };
+        let done = self
+            .merged
+            .or_else(|| (self.end == End::Completed).then_some(self.ended).flatten());
+        let check_reruns =
+            (merged && self.check_runs > 0).then(|| self.check_runs.saturating_sub(1));
         let touchless = if self.operator == Operator::Untracked || self.ready.is_none() {
             None
         } else if !merged {
@@ -640,14 +680,16 @@ impl Facts {
                 .map(|(_, model, _, _)| model.clone()),
             tokens,
             wasted,
+            wait: span(self.ready, self.started),
             lead: span(self.ready, self.merged),
             pr_merge_wait: span(self.published, self.merged),
             pr_review_wait: span(self.published, self.pr_ready),
             pr_ready_to_enqueue: span(self.pr_ready, self.pr_enqueued),
             pr_queue_wait: span(self.pr_enqueued, self.merged),
-            delivery: self.merged.and(span(self.ready, self.deployed)),
+            delivery: span(self.started, done),
             deploy_wait: span(self.merged, self.deployed),
             first_pass,
+            check_reruns,
             verdicts: self.verdicts,
             reviewed_subtasks: self.reviewed_subtasks,
             touchless,
@@ -672,11 +714,15 @@ async fn rows(
              ), groups AS (
                 SELECT t.id, t.project_id, t.status, t.track_touchless, t.external_commit, t.external_touch, t.ready_at,
                        CAST(round(unixepoch(t.ready_at, 'subsec') * 1000) AS INTEGER) AS ready,
+                       CAST(round(unixepoch(t.started_at, 'subsec') * 1000) AS INTEGER) AS started,
+                       CAST(round(unixepoch(t.ended_at, 'subsec') * 1000) AS INTEGER) AS ended,
                        CAST(round(unixepoch(t.merged_at, 'subsec') * 1000) AS INTEGER) AS merged,
                        CAST(round(unixepoch(t.deployed_at, 'subsec') * 1000) AS INTEGER) AS deployed,
                        CAST(round(unixepoch(p.published_at, 'subsec') * 1000) AS INTEGER) AS published,
                        CAST(round(unixepoch(p.pr_ready_at, 'subsec') * 1000) AS INTEGER) AS pr_ready,
                        CAST(round(unixepoch(p.pr_enqueued_at, 'subsec') * 1000) AS INTEGER) AS pr_enqueued,
+                       p.task_id IS NOT NULL AND p.published_at IS NOT NULL
+                           AND unixepoch(p.published_at, 'subsec') >= unixepoch(?6, 'subsec') AS revisions_complete,
                        CAST(round(unixepoch(
                            CASE WHEN t.merged_at IS NOT NULL THEN t.merged_at
                                 WHEN t.status IN ('completed', 'failed', 'cancelled') THEN t.ended_at END,
@@ -698,12 +744,14 @@ async fn rows(
              )
              SELECT at, status = 'completed', status IN ('failed', 'cancelled'), ready, merged, published, deployed,
                     deploy,
-                    (SELECT c.outcome FROM task_first_ci c WHERE c.task_id = groups.id),
-                    external_commit = 1
-                       OR EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = groups.id)
-                       OR EXISTS (SELECT 1 FROM task_conflict_rounds r WHERE r.task_id = groups.id)
-                       OR EXISTS (SELECT 1 FROM task_checks c
-                                  WHERE c.task_id = groups.id AND c.kind = 'command' AND c.status = 'failed'),
+                    CASE WHEN revisions_complete
+                         THEN (SELECT count(*) FROM task_published_revisions r WHERE r.task_id = groups.id) END,
+                    EXISTS (SELECT 1 FROM task_handoffs h
+                            WHERE h.task_id = groups.id AND h.kind = 'review'
+                              AND json_extract(h.receipt, '$.verdict') = 'changes_requested')
+                       OR EXISTS (SELECT 1 FROM task_feedback_fixups f
+                                  WHERE f.task_id = groups.id AND f.source LIKE 'review:%')
+                       OR EXISTS (SELECT 1 FROM task_corrections c WHERE c.task_id = groups.id),
                     (SELECT count(*) FROM task_handoffs h WHERE h.task_id = groups.id AND h.kind = 'review'
                        AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'),
                     (SELECT count(DISTINCT h.work_id) FROM task_handoffs h
@@ -730,7 +778,10 @@ async fn rows(
                     external_touch = 1,
                     (project_id, id) IN (SELECT project_id, task_id FROM maintenance),
                     pr_ready,
-                    pr_enqueued
+                    pr_enqueued,
+                    started,
+                    ended,
+                    (SELECT count(*) FROM task_checks c WHERE c.task_id = groups.id AND c.status <> 'refused')
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
@@ -740,6 +791,7 @@ async fn rows(
         .bind(window.end.timestamp_millis())
         .bind(json(&scope.deployed_by_release)?)
         .bind(json(&OPERATOR_VERBS)?)
+        .bind(REVISION_HISTORY_SINCE)
         .select()
         .await?;
     rows.iter()
@@ -756,6 +808,8 @@ async fn rows(
                     End::Open
                 },
                 ready: row.try_get(3)?,
+                started: row.try_get(20)?,
+                ended: row.try_get(21)?,
                 merged: row.try_get(4)?,
                 published: row.try_get(5)?,
                 pr_ready: row.try_get(18)?,
@@ -764,8 +818,9 @@ async fn rows(
                 deploy: row
                     .try_get::<Option<String>>(7)?
                     .map(|word| Deploy::parse(Some(&word))),
-                first_ci: row.try_get(8)?,
-                reworked: row.try_get(9)?,
+                published_revisions: row.try_get(8)?,
+                changes_requested: row.try_get(9)?,
+                check_runs: row.try_get(22)?,
                 verdicts: row.try_get(10)?,
                 reviewed_subtasks: row.try_get(11)?,
                 agents,
@@ -837,8 +892,9 @@ fn summary(rows: &[&Row]) -> Summary {
         merged: count(&merged, |_| true),
         tokens,
         tokens_per_merged_pr: tokens_per_merged_pr(rows),
+        wait_time_ms: median(merged.iter().filter_map(|row| row.wait)),
         lead_time_ms: median(merged.iter().filter_map(|row| row.lead)),
-        delivery_time_ms: median(merged.iter().filter_map(|row| row.delivery)),
+        delivery_time_ms: median(rows.iter().filter_map(|row| row.delivery)),
         deploy_wait_ms: median(merged.iter().filter_map(|row| row.deploy_wait)),
         pr_merge_wait_ms: median(merged.iter().filter_map(|row| row.pr_merge_wait)),
         pr_review_wait_ms: median(merged.iter().filter_map(|row| row.pr_review_wait)),
@@ -853,8 +909,18 @@ fn summary(rows: &[&Row]) -> Summary {
             rows.iter().map(|row| row.verdicts).sum(),
             rows.iter().map(|row| row.reviewed_subtasks).sum(),
         ),
+        checks_reruns: checks_reruns(&merged),
+        stuck_prs: None,
         touchless_share: touchless_share(rows),
     }
+}
+
+/// Mean Hub check reruns (`runs - 1`, min 0) over merged rows with recorded checks; null when none has any.
+fn checks_reruns(merged: &[&Row]) -> Option<f64> {
+    share(
+        merged.iter().filter_map(|row| row.check_reruns).sum(),
+        count(merged, |row| row.check_reruns.is_some()),
+    )
 }
 
 /// Touchless rows of the rows judged; null when none is.
@@ -887,7 +953,8 @@ fn by_model(rows: &[&Row]) -> Vec<BreakdownRow> {
     models
         .into_iter()
         .map(|(model, rows)| {
-            let merged = count(&rows, |row| row.merged);
+            let merged_rows: Vec<&Row> = rows.iter().copied().filter(|row| row.merged).collect();
+            let merged = count(&merged_rows, |_| true);
             BreakdownRow {
                 key: model.to_owned(),
                 label: if model.is_empty() { "Unknown" } else { model }.to_owned(),
@@ -895,11 +962,10 @@ fn by_model(rows: &[&Row]) -> Vec<BreakdownRow> {
                 completed: count(&rows, |row| row.completed),
                 merged,
                 tokens_per_merged_pr: tokens_per_merged_pr(&rows),
-                lead_time_ms: median(
-                    rows.iter()
-                        .filter(|row| row.merged)
-                        .filter_map(|row| row.lead),
-                ),
+                wait_time_ms: median(merged_rows.iter().filter_map(|row| row.wait)),
+                lead_time_ms: median(merged_rows.iter().filter_map(|row| row.lead)),
+                delivery_time_ms: median(rows.iter().filter_map(|row| row.delivery)),
+                checks_reruns: checks_reruns(&merged_rows),
                 merged_share: share(merged, count(&rows, |_| true)),
                 touchless_share: touchless_share(&rows),
             }
@@ -997,6 +1063,37 @@ async fn summarize(
             failure_causes: project.failure_causes,
         })
         .collect())
+}
+
+/// Open task pull requests created more than [`STUCK_PR_AGE`] ago, right now, independent of the requested period.
+async fn stuck_prs(
+    db: &Connection,
+    project_id: Option<i64>,
+    now: DateTime<Utc>,
+) -> laravel::Result<u64> {
+    let cutoff_ms = (now - STUCK_PR_AGE).timestamp_millis();
+    Ok(db
+        .query(
+            "SELECT count(DISTINCT p.rowid)
+             FROM task_publications l
+             JOIN tasks t ON t.id = l.task_id
+             JOIN projects j ON j.id = t.project_id
+             JOIN pr_sources s ON s.project_id = j.id
+                  AND 'github.com/' || s.repository = j.repository_identity COLLATE NOCASE
+             JOIN pull_requests p ON p.project_id = s.project_id AND p.repository_id = s.repository_id
+                  AND p.number = json_extract(l.pull_request, '$.number')
+                  AND p.url = json_extract(l.pull_request, '$.url') COLLATE NOCASE
+             WHERE t.parent_id IS NULL
+               AND t.merged_at IS NULL
+               AND (?1 IS NULL OR t.project_id = ?1)
+               AND p.state = 'open'
+               AND CAST(round(unixepoch(p.created_at, 'subsec') * 1000) AS INTEGER) < ?2",
+        )
+        .bind(project_id)
+        .bind(cutoff_ms)
+        .scalar::<u64>()
+        .await?
+        .unwrap_or(0))
 }
 
 /// The open top-level tasks out of the backlog, now, and the oldest red check on an open task pull request.
@@ -1532,35 +1629,70 @@ mod tests {
     }
 
     #[test]
-    fn delivery_and_deploy_wait_run_to_the_verified_deploy() {
-        let row = Facts {
-            deployed: Some(9000),
+    fn wait_and_delivery_split_todo_time_from_execution_time() {
+        // Ready at 1000, started at 4000 (3s wait in Todo), merged at 9000 (5s delivery).
+        // Todo time lands only in wait_time_ms; delivery_time_ms starts at started and does not depend on deploy.
+        let task = Facts {
+            ready: Some(1000),
+            started: Some(4000),
+            merged: Some(9000),
+            deployed: Some(15_000),
             deploy: Some(Deploy::Verified),
+            agents: vec![agent(100)],
             ..merged()
         }
         .row();
         assert_eq!(
-            (row.lead, row.delivery, row.deploy_wait),
-            (Some(4000), Some(8000), Some(4000))
+            (task.wait, task.delivery, task.lead, task.deploy_wait),
+            (Some(3000), Some(5000), Some(8000), Some(6000))
         );
-        let row = merged().row();
-        assert_eq!((row.delivery, row.deploy_wait), (None, None));
-        let summary = summary(&[
-            &Facts {
-                deployed: Some(9000),
-                ..merged()
-            }
-            .row(),
-            &Facts {
-                deployed: Some(7000),
-                ..merged()
-            }
-            .row(),
-            &merged().row(),
-        ]);
+
+        // Completed without a PR or deploy still contributes started -> ended to delivery_time_ms.
+        let completed_no_pr = Facts {
+            end: End::Completed,
+            ready: Some(1000),
+            started: Some(2000),
+            ended: Some(5000),
+            merged: None,
+            ..Facts::default()
+        }
+        .row();
+        assert_eq!(completed_no_pr.delivery, Some(3000));
+
+        // Never started or reversed spans are excluded without crashing.
+        let never_started = Facts {
+            ready: Some(1000),
+            started: None,
+            merged: Some(9000),
+            ..merged()
+        }
+        .row();
+        let reversed = Facts {
+            ready: Some(5000),
+            started: Some(4000),
+            merged: Some(3000),
+            ..merged()
+        }
+        .row();
+        assert_eq!((never_started.wait, never_started.delivery), (None, None));
+        assert_eq!((reversed.wait, reversed.delivery), (None, None));
+
+        let rows = [&task, &completed_no_pr, &never_started, &reversed];
+        let s = summary(&rows);
+        assert_eq!(s.wait_time_ms, Some(3000));
+        assert_eq!(s.delivery_time_ms, Some(3000)); // nearest-rank median of [3000, 5000]
+        assert_eq!(s.lead_time_ms, Some(8000));
+        assert_eq!(s.deploy_wait_ms, Some(6000));
+
+        let models = by_model(&[&task]);
+        assert_eq!(models.len(), 1);
         assert_eq!(
-            (summary.delivery_time_ms, summary.deploy_wait_ms),
-            (Some(6000), Some(2000))
+            (
+                models[0].wait_time_ms,
+                models[0].delivery_time_ms,
+                models[0].lead_time_ms
+            ),
+            (Some(3000), Some(5000), Some(8000))
         );
     }
 
@@ -1603,64 +1735,207 @@ mod tests {
     }
 
     #[test]
-    fn first_pass_needs_a_passed_first_ci_and_no_rework() {
+    fn first_pass_requires_one_revision_and_no_changes_requested_with_complete_history() {
         let first = |facts: Facts| facts.row().first_pass;
-        let passed = || Facts {
-            first_ci: Some("passed".into()),
+        let one_rev = || Facts {
+            published_revisions: Some(1),
             ..merged()
         };
-        assert_eq!(first(passed()), Some(true));
+        assert_eq!(first(one_rev()), Some(true));
+        // Two published revisions: not a first pass.
         assert_eq!(
             first(Facts {
-                first_ci: Some("failed".into()),
+                published_revisions: Some(2),
                 ..merged()
             }),
             Some(false)
         );
-        // A fix-up, a conflict round, a failed Project check or an outside commit is rework.
+        // One published revision with a changes-requested review round: not a first pass.
         assert_eq!(
             first(Facts {
-                reworked: true,
-                ..passed()
+                changes_requested: true,
+                ..one_rev()
             }),
             Some(false)
         );
-        // No first CI result: not judged, rather than a first pass or a rework, as for a merge before it was recorded.
-        assert_eq!(
-            first(Facts {
-                reworked: true,
-                ..merged()
-            }),
-            None
-        );
+        // Incomplete revision history (None or 0 rows) or unmerged: excluded rather than counted as pass or fail.
         assert_eq!(first(merged()), None);
         assert_eq!(
             first(Facts {
-                merged: None,
-                ..passed()
+                published_revisions: Some(0),
+                ..merged()
             }),
             None
         );
-        // Of the judged merges, one passed and one was reworked; the two without a result are left out.
+        assert_eq!(
+            first(Facts {
+                changes_requested: true,
+                ..merged()
+            }),
+            None
+        );
+        assert_eq!(
+            first(Facts {
+                merged: None,
+                ..one_rev()
+            }),
+            None
+        );
+        // Of the judged merges (one pass, one two-revision, one changes-requested), 1/3 passed; incomplete excluded.
         let rows = [
-            passed().row(),
+            one_rev().row(),
             Facts {
-                reworked: true,
-                ..passed()
-            }
-            .row(),
-            merged().row(),
-            Facts {
-                reworked: true,
+                published_revisions: Some(2),
                 ..merged()
             }
             .row(),
+            Facts {
+                changes_requested: true,
+                ..one_rev()
+            }
+            .row(),
+            merged().row(),
         ];
         assert_eq!(
             summary(&rows.iter().collect::<Vec<_>>()).pr_first_pass,
-            Some(0.5)
+            Some(1.0 / 3.0)
         );
         assert_eq!(summary(&[&merged().row()]).pr_first_pass, None);
+    }
+
+    #[test]
+    fn checks_reruns_counts_extra_runs_after_the_first() {
+        let one_run = Facts {
+            check_runs: 1,
+            ..merged()
+        }
+        .row();
+        let three_runs = Facts {
+            check_runs: 3,
+            ..merged()
+        }
+        .row();
+        let none_recorded = merged().row();
+        let unmerged = Facts {
+            merged: None,
+            check_runs: 4,
+            ..merged()
+        }
+        .row();
+        assert_eq!(one_run.check_reruns, Some(0));
+        assert_eq!(three_runs.check_reruns, Some(2));
+        assert_eq!(none_recorded.check_reruns, None);
+        assert_eq!(unmerged.check_reruns, None);
+
+        assert_eq!(summary(&[&one_run]).checks_reruns, Some(0.0));
+        assert_eq!(summary(&[&three_runs]).checks_reruns, Some(2.0));
+        assert_eq!(
+            summary(&[&one_run, &three_runs, &none_recorded, &unmerged]).checks_reruns,
+            Some(1.0)
+        );
+        assert_eq!(summary(&[&none_recorded, &unmerged]).checks_reruns, None);
+
+        let models = by_model(&[&one_run, &three_runs]);
+        assert_eq!(models[0].checks_reruns, Some(1.0));
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn stuck_prs_counts_open_prs_older_than_two_hours(_app: laravel::Application) {
+        let db = laravel::db::default_connection().unwrap();
+        let now = at("2026-12-27T12:00:00Z");
+        let ts = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        db.query(
+            "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+             VALUES (1, 'Alpha', 'alpha', 'ALP', 'github_app', 'github.com/acme/alpha')",
+        )
+        .statement()
+        .await
+        .unwrap();
+        db.query(
+            "INSERT INTO pr_sources (project_id, repository_id, repository)
+             VALUES (1, 100, 'acme/alpha')",
+        )
+        .statement()
+        .await
+        .unwrap();
+
+        let seed = async |task_id: i64,
+                          number: i64,
+                          state: &str,
+                          created: DateTime<Utc>,
+                          merged: Option<DateTime<Utc>>| {
+            let url = format!("https://github.com/acme/alpha/pull/{number}");
+            let status = if merged.is_some() {
+                "completed"
+            } else {
+                "waiting_for_review"
+            };
+            db.query(
+                "INSERT INTO tasks (id, project_id, number, title, brief, status, merged_at, created_at, updated_at)
+                 VALUES (?1, 1, ?2, 't', 'b', ?3, ?4, ?5, ?5)",
+            )
+            .bind(task_id)
+            .bind(number)
+            .bind(status)
+            .bind(merged.map(ts))
+            .bind(ts(created))
+            .statement()
+            .await
+            .unwrap();
+            db.query(
+                "INSERT INTO task_publications (task_id, pull_request, published_at)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .bind(task_id)
+            .bind(
+                serde_json::json!({"number": number, "url": url, "commit": "a".repeat(40)})
+                    .to_string(),
+            )
+            .bind(ts(created))
+            .statement()
+            .await
+            .unwrap();
+            db.query(
+                "INSERT INTO pull_requests (project_id, repository_id, number, url, state, created_at)
+                 VALUES (1, 100, ?1, ?2, ?3, ?4)",
+            )
+            .bind(number)
+            .bind(url)
+            .bind(state)
+            .bind(ts(created))
+            .statement()
+            .await
+            .unwrap();
+        };
+
+        // Open and older than 2h: counted.
+        seed(
+            1,
+            10,
+            "open",
+            now - STUCK_PR_AGE - TimeDelta::seconds(1),
+            None,
+        )
+        .await;
+        // Open and newer than 2h (and exactly 2h): ignored.
+        seed(2, 11, "open", now - TimeDelta::minutes(30), None).await;
+        seed(3, 12, "open", now - STUCK_PR_AGE, None).await;
+        // Merged and older than 2h: ignored.
+        seed(
+            4,
+            13,
+            "merged",
+            now - TimeDelta::hours(5),
+            Some(now - TimeDelta::hours(1)),
+        )
+        .await;
+        // Closed and older than 2h: ignored.
+        seed(5, 14, "closed", now - TimeDelta::hours(5), None).await;
+
+        assert_eq!(stuck_prs(&db, None, now).await.unwrap(), 1);
+        assert_eq!(stuck_prs(&db, Some(1), now).await.unwrap(), 1);
+        assert_eq!(stuck_prs(&db, Some(999), now).await.unwrap(), 0);
     }
 
     #[test]
@@ -1836,7 +2111,7 @@ mod tests {
     fn a_touch_on_github_is_not_touchless_but_still_a_first_pass() {
         let touched = Facts {
             external_touch: true,
-            first_ci: Some("passed".into()),
+            published_revisions: Some(1),
             ..merged()
         }
         .row();
@@ -1845,7 +2120,7 @@ mod tests {
             (Some(false), Some(true))
         );
         let untouched = Facts {
-            first_ci: Some("passed".into()),
+            published_revisions: Some(1),
             ..merged()
         }
         .row();
