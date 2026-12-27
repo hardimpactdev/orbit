@@ -2248,7 +2248,7 @@ fi
     }
 
     fn check_fleet(&mut self, commit: &str) -> Result<Value, ActionError> {
-        use super::fleet::{self, BRANCH, GitHub, Origin, Releases};
+        use super::fleet::{self, BRANCH, Origin, Releases};
 
         if self.nested.is_none() {
             return Err("not a nested-fleet Instance".into());
@@ -2258,8 +2258,7 @@ fi
         let mirror = self.mirror.clone();
         let on_main = move |c: &str| mirror_has_first_parent(&mirror, BRANCH, c).unwrap_or(false);
         // The agent reads the published builds itself with the order's read token, which never enters the container.
-        let mut github = fleet::github_repository(&self.url)
-            .and_then(|repository| GitHub::new(&repository, self.token.as_deref()).ok());
+        let mut github = fleet::published_builds(&self.url, self.token.as_deref())?;
         let origin = Origin {
             tools: fleet::Tools::for_deploy(
                 &self.url,

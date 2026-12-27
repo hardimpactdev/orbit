@@ -1,7 +1,11 @@
-//! Orbit's published main builds: the commit-keyed `orbit-hub` (or `orbit-gateway`) and `orbit-agent` assets and
-//! their `.sha256` checksums on the repository's `builds-main` release, as CI's `tools/ci-plan/github.py publish` uploads them. Main's
-//! CI publishes a binary only for a push that changed its release inputs, so a commit holds either binary, both or
+//! Orbit's published main builds: the commit-keyed `orbit-hub` and `orbit-agent` assets and their `.sha256` checksums
+//! on the repository's `builds-main` release, as CI's `tools/ci-plan/github.py publish` uploads them. Main's CI
+//! publishes a binary only for a push that changed its release inputs, so a commit holds either binary, both or
 //! neither.
+//!
+//! Each binary is published as an archive of one regular file, `<stem>-<commit>-linux-x86_64.tar.gz`. The Hub was
+//! published as a bare executable before, under its current name and under its former one: a commit that holds only
+//! that is still read ([`BinaryNames::published_names`]).
 //!
 //! The agent reads the release and downloads an asset itself, with the Project's read token when the order carries one
 //! and through the node's egress proxy, so the token never enters the Instance container. A download is kept only when
@@ -23,6 +27,9 @@ pub const TAG: &str = "builds-main";
 pub const BRANCH: &str = "main";
 /// The platform every published asset is built for.
 pub const ARCH: &str = "x86_64";
+
+/// What an asset that is an archive of the one executable ends in.
+pub const ARCHIVE: &str = ".tar.gz";
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
@@ -74,6 +81,7 @@ impl Binary {
     }
 
     /// Its asset on [`TAG`] for `commit`.
+    #[cfg(test)]
     #[must_use]
     pub fn asset(self, commit: &str) -> String {
         self.names().asset(commit)
@@ -90,30 +98,35 @@ impl BinaryNames {
         token == self.release_token || Some(token) == self.former
     }
 
+    /// Its archive for `commit`: the name CI publishes it under.
     pub(super) fn asset(self, commit: &str) -> String {
-        self.asset_as(self.asset_stem, commit)
+        format!("{}{ARCHIVE}", self.bare(self.asset_stem, commit))
     }
 
-    /// Every name its asset for `commit` may have on [`TAG`], preferred first.
-    fn published_names(self, commit: &str) -> impl Iterator<Item = String> {
-        [self.asset_stem]
-            .into_iter()
-            .chain(self.former)
-            .map(move |stem| self.asset_as(stem, commit))
-    }
-
-    fn asset_as(self, stem: &str, commit: &str) -> String {
-        let suffix = match self.role {
-            Binary::Hub => "",
-            Binary::Agent => ".tar.gz",
+    /// Every name its asset for `commit` may have on [`TAG`], preferred first: the archive, then for the Hub the bare
+    /// executable it was published as before, under its current and its former name.
+    pub(super) fn published_names(self, commit: &str) -> impl Iterator<Item = String> {
+        let bare = match self.role {
+            Binary::Hub => [Some(self.asset_stem), self.former],
+            Binary::Agent => [None, None],
         };
-        format!("{stem}-{commit}-linux-{ARCH}{suffix}")
+        std::iter::once(self.asset(commit)).chain(
+            bare.into_iter()
+                .flatten()
+                .map(move |stem| self.bare(stem, commit)),
+        )
+    }
+
+    fn bare(self, stem: &str, commit: &str) -> String {
+        format!("{stem}-{commit}-linux-{ARCH}")
     }
 }
 
 /// A verified download in the agent's private temporary folder.
 #[derive(Debug)]
 pub struct Fetched {
+    /// The asset's name on [`TAG`]: an archive when it ends in [`ARCHIVE`].
+    pub name: String,
     pub path: PathBuf,
     pub sha256: String,
 }
@@ -336,6 +349,7 @@ impl GitHub {
         file.flush().map_err(|e| format!("{}: {e}", asset.name))?;
         verified(&asset.name, &found, &wanted)?;
         Ok(Fetched {
+            name: asset.name,
             path,
             sha256: found,
         })
@@ -358,9 +372,10 @@ impl Releases for GitHub {
         let pairs: Vec<_> = requests
             .iter()
             .map(|&(binary, commit)| {
-                let pair = self
-                    .pair(binary, commit)?
-                    .ok_or_else(|| format!("{TAG} has no {} pair", binary.asset(commit)))?;
+                let pair = self.pair(binary, commit)?.ok_or_else(|| {
+                    let names: Vec<_> = binary.names().published_names(commit).collect();
+                    format!("{TAG} has no {} pair", names.join(" or "))
+                })?;
                 if !names.insert(pair.0.name.clone()) {
                     return Err(format!("duplicate download of {}", pair.0.name));
                 }
@@ -522,13 +537,25 @@ mod tests {
     }
 
     #[test]
-    fn asset_names_follow_cis_publication() {
+    fn asset_names_prefer_the_archive_and_keep_the_bare_hub_names() {
         let c = "a".repeat(40);
-        assert_eq!(Binary::Hub.asset(&c), format!("orbit-hub-{c}-linux-x86_64"));
+        let names = |binary: Binary| binary.names().published_names(&c).collect::<Vec<_>>();
         assert_eq!(
-            Binary::Agent.asset(&c),
-            format!("orbit-agent-{c}-linux-x86_64.tar.gz")
+            names(Binary::Hub),
+            [
+                format!("orbit-hub-{c}-linux-x86_64.tar.gz"),
+                format!("orbit-hub-{c}-linux-x86_64"),
+                format!("orbit-gateway-{c}-linux-x86_64"),
+            ]
         );
+        assert_eq!(
+            names(Binary::Agent),
+            [format!("orbit-agent-{c}-linux-x86_64.tar.gz")]
+        );
+        for binary in Binary::ALL {
+            assert_eq!(binary.asset(&c), names(binary)[0]);
+            assert!(binary.asset(&c).ends_with(ARCHIVE));
+        }
     }
 
     #[test]
@@ -536,15 +563,15 @@ mod tests {
         let name = DIVERGENT.asset("main");
         let mut assets = HashMap::from([
             asset(&name, 10),
-            asset("installed-bin-main-linux-x86_64.sha256", 100),
+            asset("installed-bin-main-linux-x86_64.tar.gz.sha256", 100),
         ]);
         assert!(complete_pair(&assets, &name).is_none());
-        assets.extend([asset("published-file-main-linux-x86_64.sha256", 100)]);
+        assets.extend([asset("published-file-main-linux-x86_64.tar.gz.sha256", 100)]);
         let (file, _) = complete_pair(&assets, &name).unwrap();
         let digest = "b".repeat(64);
-        let wrong = format!("{digest}  installed-bin-main-linux-x86_64");
+        let wrong = format!("{digest}  installed-bin-main-linux-x86_64.tar.gz");
         assert!(parse_checksum(wrong.as_bytes(), &file.name).is_err());
-        let checksum = format!("{digest}  published-file-main-linux-x86_64");
+        let checksum = format!("{digest}  published-file-main-linux-x86_64.tar.gz");
         let wanted = parse_checksum(checksum.as_bytes(), &file.name).unwrap();
         assert!(verified(&file.name, &"c".repeat(64), &wanted).is_err());
     }
@@ -571,22 +598,44 @@ mod tests {
         assert!(complete_pair(&oversized, &former).is_none());
     }
 
+    /// The Hub's archive, its bare executable and the bare executable under its former name: the first complete pair
+    /// in that order, and never an asset of one with the checksum of another.
     #[test]
-    fn a_hub_pair_counts_under_either_name_but_never_across_names() {
+    fn a_hub_pair_is_the_archive_first_then_bare_and_never_across_names() {
         let c = "a".repeat(40);
         let [hub, former] = ["orbit-hub", "orbit-gateway"].map(|n| format!("{n}-{c}-linux-x86_64"));
-        let [hub_sum, former_sum] = [&hub, &former].map(|n| format!("{n}.sha256"));
+        let archive = format!("{hub}{ARCHIVE}");
+        let [archive_sum, hub_sum, former_sum] =
+            [&archive, &hub, &former].map(|n| format!("{n}.sha256"));
         let found = |names: &[&String]| {
             let assets = names.iter().map(|name| asset(name, 10)).collect();
             published_pair(&assets, Binary::Hub, &c).map(|(file, sum)| (file.name, sum.name))
         };
+        let archive_pair = Some((archive.clone(), archive_sum.clone()));
         let hub_pair = Some((hub.clone(), hub_sum.clone()));
         let former_pair = Some((former.clone(), former_sum.clone()));
+        // Each form alone: a commit from before the archive still has its bare pair.
+        assert_eq!(found(&[&archive, &archive_sum]), archive_pair);
         assert_eq!(found(&[&hub, &hub_sum]), hub_pair);
         assert_eq!(found(&[&former, &former_sum]), former_pair);
-        assert_eq!(found(&[&former, &former_sum, &hub, &hub_sum]), hub_pair);
+        // The archive is preferred, then the current bare name.
+        let all = [&former, &former_sum, &hub, &hub_sum, &archive, &archive_sum];
+        assert_eq!(found(&all), archive_pair);
+        assert_eq!(found(&all[..4]), hub_pair);
+        // An incomplete archive pair does not count; the complete bare pair beside it does.
+        assert_eq!(found(&[&archive, &hub, &hub_sum]), hub_pair);
         assert_eq!(found(&[&former, &former_sum, &hub]), former_pair);
-        assert_eq!(found(&[&hub, &former_sum]), None);
+        for mixed in [
+            [&archive, &hub_sum],
+            [&hub, &archive_sum],
+            [&hub, &former_sum],
+        ] {
+            assert_eq!(found(&mixed), None);
+        }
+        // The agent has no bare form.
+        let agent = format!("orbit-agent-{c}-linux-x86_64");
+        let assets = [asset(&agent, 10), asset(&format!("{agent}.sha256"), 10)].into();
+        assert!(published_pair(&assets, Binary::Agent, &c).is_none());
     }
 
     #[test]
@@ -683,6 +732,7 @@ mod tests {
                         assert!(result.unwrap_err().contains("SHA-256"));
                     } else {
                         let fetched = result.unwrap();
+                        assert_eq!(fetched.name, binary.asset("main"));
                         assert_eq!(
                             std::fs::read_to_string(fetched.path).unwrap(),
                             binary.names().executable
