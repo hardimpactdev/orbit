@@ -868,6 +868,8 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("project-schedule-create", "target_kind", "string"),
         ("project-schedule-update", "enabled", "boolean"),
         ("project-schedule-update", "concurrency", "string"),
+        ("project-schedule-run", "idempotency_key", "string"),
+        ("project-schedule-runs", "limit", "integer"),
         ("instance-websocket-add", "app", "string"),
         ("instance-clone", "node", "string"),
         ("firewall-rule-list", "node", "string"),
@@ -1897,6 +1899,139 @@ async fn node_role_relocate_tool_refuses_hub_before_any_operation(app: Applicati
         "active"
     );
     assert!(db::list_roles("hub-dst").await.unwrap().is_empty());
+}
+
+const RUN_SECRET: &str = "synthetic-run-secret";
+
+fn testing_mcp_with_leaking_agent() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| {
+            Err(orbit_proto::ActionError::coded(
+                "schedule.failed",
+                format!("echo {RUN_SECRET} and API_TOKEN={RUN_SECRET}"),
+            ))
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// `project-schedule-run` starts a run, and `project-schedule-runs` pages through it and the node's reports, newest
+/// first, without the command.
+#[laravel::test(app = testing_mcp_with_leaking_agent)]
+async fn project_schedule_run_tools_start_and_list_runs(app: Application) {
+    use crate::db::{self, schedules as sdb};
+    use chrono::{DateTime, Utc};
+
+    record_serving().await;
+    let state = api::tests::state(&app).await;
+    let agent = state.bus.agent().unwrap().clone();
+    orbit_hub_test_support::online_node(&agent, "dev", &["app-dev"]).await;
+    let instance = orbit_hub_test_support::instance_on(
+        "dev",
+        "shop",
+        "laravel-app",
+        db::instances::status::ACTIVE,
+    )
+    .await;
+    let tool = async |name: &str, mut arguments: Value| {
+        arguments["project"] = json!("shop");
+        if name != "project-schedule-create" {
+            arguments["schedule"] = json!("daily");
+        }
+        let call = json!({"name": name, "arguments": arguments});
+        let (status, reply) = rpc(&app, "tools/call", call).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        assert!(!reply.to_string().contains(RUN_SECRET), "{name}: {reply}");
+        tool_body(&reply)
+    };
+    let command = format!("echo {RUN_SECRET}");
+    let created = tool(
+        "project-schedule-create",
+        json!({"name": "daily", "environments": ["development"],
+               "spec": {"command": command, "calendar": "daily", "timeout_seconds": 30}}),
+    )
+    .await;
+    assert_eq!(created["data"]["name"], "daily", "{created}");
+    let refused = tool("project-schedule-run", json!({})).await;
+    assert_eq!(refused["error"]["code"], "schedule.target_unavailable");
+
+    let now = Utc::now();
+    let schedule = sdb::Schedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        instance_id: Some(instance),
+        node: None,
+        working_directory: None,
+        user: None,
+        project_schedule_id: created["data"]["id"].as_str().map(str::to_owned),
+        name: "daily".into(),
+        calendar: "daily".into(),
+        command,
+        timeout_seconds: 30,
+        desired_timer_state: sdb::desired::ENABLED.into(),
+        status: sdb::status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        created_at: now,
+        updated_at: now,
+        last_run: Default::default(),
+    };
+    sdb::save(&schedule).await.unwrap();
+    let started = tool("project-schedule-run", json!({"idempotency_key": "k"})).await;
+    let operation = &started["data"]["runs"][0]["operation_id"];
+    api::tests::finished(&state, operation.as_str().unwrap()).await;
+    for end in [1_765_000_000, 1_765_000_060] {
+        let report = orbit_proto::ScheduleRun {
+            instance_id: Some(instance.unsigned_abs()),
+            schedule_id: schedule.id.clone(),
+            started_at: DateTime::from_timestamp(end - 50, 0),
+            trigger: Some(orbit_proto::ScheduleRunTrigger::Timer),
+            finished_at: DateTime::from_timestamp(end, 0).unwrap(),
+            status: orbit_proto::ScheduleRunStatus::Error,
+            result: "exit-code".into(),
+            exit_code: Some(1),
+            timer_state: None,
+        };
+        let payload = serde_json::to_vec(&report).unwrap();
+        for _ in 0..2 {
+            assert!(crate::schedule_runs::answer("dev", &payload).await.ok);
+        }
+    }
+
+    let first = tool("project-schedule-runs", json!({"limit": 2})).await;
+    let cursor = &first["meta"]["next_cursor"];
+    let rest = tool(
+        "project-schedule-runs",
+        json!({"limit": 2, "cursor": cursor}),
+    )
+    .await;
+    assert_eq!(rest["meta"]["next_cursor"], Value::Null, "{rest}");
+    let mut runs = first["data"].as_array().unwrap().clone();
+    runs.extend(rest["data"].as_array().unwrap().clone());
+    let seen: Vec<_> = runs
+        .iter()
+        .map(|run| (&run["trigger"], &run["operation_id"], &run["status"]))
+        .collect();
+    let (scheduled, manual) = (json!("scheduled"), json!("manual"));
+    let failed = json!("failed");
+    assert_eq!(
+        seen,
+        [
+            (&manual, operation, &failed),
+            (&scheduled, &Value::Null, &failed),
+            (&scheduled, &Value::Null, &failed),
+        ]
+    );
+    assert!(runs[1]["finished_at"].as_str() > runs[2]["finished_at"].as_str());
+    assert_eq!(runs[2]["started_at"], "2025-12-06T05:45:50Z");
+    assert_eq!(runs[2]["finished_at"], "2025-12-06T05:46:40Z");
+    assert!(runs[0]["error"].as_str().unwrap().contains("[REDACTED]"));
+    for run in &runs {
+        assert_eq!(run["schedule_id"], schedule.id.as_str());
+        assert_eq!(run["task_id"], Value::Null);
+        assert_eq!(run["workflow_run_id"], Value::Null);
+    }
 }
 
 /// `project:sync` through the Hub's real router: admission needs only an authenticated peer, and the in-process MCP

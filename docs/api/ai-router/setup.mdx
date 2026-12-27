@@ -21,7 +21,7 @@ curl -s -X POST "$HUB/api/v1/ai-router" \
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Node keys**: The Hub creates a CLIProxyAPI client key for each node that forwards models. Changing `cliproxy_url` deletes the nodes' keys at the previous router and creates new ones at the next. If the previous router does not answer, remove its `orbit-node-` keys there yourself. See [One router key per node](/concepts/ai-router#one-router-key-per-node).
+- **Node keys**: The Hub creates a CLIProxyAPI client key for each node that forwards models. Changing `cliproxy_url` deletes the nodes' keys at the previous router and creates new ones at the next. If the previous router does not answer, setup still succeeds and the Hub deletes the keys there when it is back. The Hub also adds `cliproxy_client_key` to the router's client keys if it is missing. See [One router key per node](/concepts/ai-router#one-router-key-per-node).
 - **Unreadable setup**: If the Hub cannot decrypt the stored setup, it refuses a new one with `500 internal` and changes nothing. Call [`ai-router:destroy`](/api/ai-router/destroy) first, then set it up again.
 - **Encrypted storage**: Stores `cliproxy_management_key` and `cliproxy_client_key` encrypted in `ai_router_setups`. Credentials are covered by `APP_KEY` rotation even while the extension is disabled, and are never returned in responses or Activity records.
 - **Snapshot bucket and collector**: Ensures the NATS KV bucket `orbit_ai_router_snapshot` exists and notifies the in-process collector to collect immediately.

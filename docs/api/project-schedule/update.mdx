@@ -15,7 +15,7 @@ description: "Replace a Project schedule."
   - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: must satisfy the [`schedule:create`](/api/schedule/create) rules. A failed spec rule answers `422 validation_failed` with a message starting with `spec:`.
   - `target_kind`, `enabled`, `concurrency`: optional. One that is left out keeps its stored value, so an edit never turns a disabled Project schedule on. `target_kind` cannot change (`422 validation_failed`). To set existing timers too, use [`project:schedule:enable`](/api/project-schedule/enable) or [`project:schedule:disable`](/api/project-schedule/disable).
 - **Secrets**: `spec` is stored encrypted at rest with `APP_KEY`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (the last three are `null` for a `command`), and `spec` with `command`, `calendar`, and `timeout_seconds`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`.
 
 ## Flow
 

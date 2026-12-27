@@ -3,7 +3,12 @@
 //! A key is recorded before the router gets it, so no key exists at the router that the Hub does not know. It belongs to one
 //! node identity: a node that gets new NATS credentials gets a new key, and the old one ends. A key that ended keeps its row
 //! without a node until the router has deleted it, so an unreachable router delays the deletion and never the node's
-//! removal.
+//! removal. The same holds for a router the Hub leaves: its keys stay recorded with the way to reach it.
+//!
+//! The Hub's own client key belongs in the list beside the nodes' keys, since the relay sends it for every node without a
+//! key of its own.
+
+use std::collections::BTreeMap;
 
 use laravel::crypt::Encrypted;
 use orbit_extension::{Host, HostResult, Refusal, Secret};
@@ -44,11 +49,13 @@ struct Row {
     current: bool,
 }
 
+/// The keys at the router of the present setup.
 async fn rows(host: &dyn Host) -> HostResult<Vec<Row>> {
     host.database()?
         .query(
             "SELECT k.id, k.node, k.router_key, n.nats_key IS k.nats_key
-             FROM ai_router_node_keys k LEFT JOIN nodes n ON n.name = k.node ORDER BY k.id",
+             FROM ai_router_node_keys k LEFT JOIN nodes n ON n.name = k.node
+             WHERE k.router_url IS NULL ORDER BY k.id",
         )
         .select()
         .await
@@ -153,22 +160,50 @@ pub(crate) async fn reconcile(host: &dyn Host) -> HostResult<Settled> {
     })
 }
 
-/// Writes the recorded keys to the router, then records that it has them. While the extension is off it only ends the
-/// keys that ended here. Answers the nodes whose key the router accepts from now on. Called with the lock held.
+/// The client key the Hub's relay sends to the present router.
+async fn relay_key(host: &dyn Host) -> HostResult<Option<Secret>> {
+    let row = host
+        .database()?
+        .query("SELECT client_key FROM ai_router_setups WHERE id = 1 AND client_key IS NOT NULL")
+        .select_one()
+        .await
+        .map_err(database_error)?;
+    row.map(|row| {
+        let key: Encrypted<String> = row.try_get(0).map_err(database_error)?;
+        Ok(Secret::new(key.into_inner()))
+    })
+    .transpose()
+}
+
+/// Writes the recorded keys and the relay's to the router, then records that it has them. While the extension is off it
+/// only ends the keys that ended here. Answers the nodes whose key the router accepts from now on. Called with the lock
+/// held.
 async fn settle(host: &dyn Host) -> HostResult<Vec<String>> {
     let (mut held, ended): (Vec<_>, Vec<_>) = rows(host)
         .await?
         .into_iter()
         .partition(|row| row.node.is_some());
-    if !host.extension_enabled(crate::SLUG).await? {
+    let enabled = host.extension_enabled(crate::SLUG).await?;
+    if !enabled {
         held.clear();
     }
-    if held.is_empty() && ended.is_empty() {
+    let idle = held.is_empty() && ended.is_empty();
+    if idle && !enabled {
         return Ok(Vec::new());
     }
-    let config = load_config(host).await?.ok_or_else(unavailable)?;
+    let Some(config) = load_config(host).await? else {
+        return if idle {
+            Ok(Vec::new())
+        } else {
+            Err(unavailable())
+        };
+    };
+    let relay = relay_key(host).await?;
     let secrets = |rows: &[Row]| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
-    change(&config, &secrets(&held), &secrets(&ended)).await?;
+    // The relay's key also when no node key changed: the setup can name another one since the list was closed.
+    let mut add: Vec<Secret> = relay.iter().filter(|_| enabled).cloned().collect();
+    add.extend(secrets(&held));
+    change(&config, &add, &secrets(&ended), relay.as_ref()).await?;
     let db = host.database()?;
     for row in ended {
         db.query("DELETE FROM ai_router_node_keys WHERE id = ?1 AND node IS NULL")
@@ -195,45 +230,117 @@ async fn settle(host: &dyn Host) -> HostResult<Vec<String>> {
     Ok(accepted)
 }
 
-/// Runs `replace`, which gives up the present setup, and forgets every node key with it in one transaction, so no node
-/// ever gets one router's address with another's key. Then it ends the keys at the router `previous` names. One that does
-/// not answer keeps them until its operator removes them: the Hub can no longer reach it.
+/// Runs `replace`, which gives up the present setup, and takes every node key from its node in one transaction, so no node
+/// ever gets one router's address with another's key. Each key stays recorded with the way to its router until
+/// [`end_left`] has deleted it there. A setup the Hub cannot read has no `previous`, and its
+/// keys go with it.
 pub(crate) async fn leave(
     host: &dyn Host,
     previous: Option<&Config>,
     replace: impl Future<Output = HostResult<()>> + Send,
 ) -> HostResult<()> {
     let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
-    let keys: Vec<Secret> = match previous {
-        Some(_) => rows(host).await?.into_iter().map(|row| row.key).collect(),
-        None => Vec::new(),
+    let retire = if previous.is_some() {
+        "UPDATE ai_router_node_keys SET node = NULL, registered = 0,
+             router_url = (SELECT router_url FROM ai_router_setups WHERE id = 1),
+             management_key = (SELECT management_key FROM ai_router_setups WHERE id = 1)
+         WHERE router_url IS NULL"
+    } else {
+        "DELETE FROM ai_router_node_keys WHERE router_url IS NULL"
     };
     orbit_extension::transaction(database_error, async {
-        replace.await?;
         host.database()?
-            .query("DELETE FROM ai_router_node_keys")
+            .query(retire)
             .statement()
             .await
             .map_err(database_error)?;
-        Ok(())
+        replace.await
     })
-    .await?;
-    if let Some(previous) = previous
-        && !keys.is_empty()
-        && change(previous, &[], &keys).await.is_err()
-    {
-        tracing::warn!(
-            keys = keys.len(),
-            "the previous AI router did not delete its node keys; remove its orbit-node keys there"
-        );
-    }
-    Ok(())
+    .await
 }
 
-async fn change(config: &Config, add: &[Secret], remove: &[Secret]) -> HostResult<()> {
+/// A router the Hub left, with the keys it may still accept.
+struct Left {
+    config: Config,
+    keys: Vec<(i64, Secret)>,
+}
+
+/// Deletes the node keys at the routers the Hub left. One that does not answer keeps its records for the next time, and
+/// never holds up another.
+pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
+    let db = host.database()?;
+    let rows = db
+        .query(
+            "SELECT id, router_key, router_url, management_key FROM ai_router_node_keys
+             WHERE router_url IS NOT NULL ORDER BY id",
+        )
+        .select()
+        .await
+        .map_err(database_error)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut routers: BTreeMap<String, Left> = BTreeMap::new();
+    for row in &rows {
+        let key: Encrypted<String> = row.try_get(1).map_err(database_error)?;
+        let url: String = row.try_get(2).map_err(database_error)?;
+        let management_key: Encrypted<String> = row.try_get(3).map_err(database_error)?;
+        let origin = router_origin(&url).to_owned();
+        let config = Config {
+            url,
+            management_key: Secret::new(management_key.into_inner()),
+        };
+        let left = routers.entry(origin).or_insert_with(|| Left {
+            config: config.clone(),
+            keys: Vec::new(),
+        });
+        // The way to it that was used last.
+        left.config = config;
+        left.keys.push((
+            row.try_get(0).map_err(database_error)?,
+            Secret::new(key.into_inner()),
+        ));
+    }
+    // The Hub can be back at one of them, with a newer management key and its relay.
+    let mut relay = None;
+    if let Some(present) = load_config(host).await?
+        && let Some(left) = routers.get_mut(router_origin(&present.url))
+    {
+        relay = relay_key(host)
+            .await?
+            .map(|key| (router_origin(&present.url).to_owned(), key));
+        left.config = present;
+    }
+    let mut result = Ok(());
+    for (origin, left) in routers {
+        let keys: Vec<Secret> = left.keys.iter().map(|(_, key)| key.clone()).collect();
+        let relay = relay
+            .as_ref()
+            .and_then(|(at, key)| (*at == origin).then_some(key));
+        if let Err(error) = change(&left.config, &[], &keys, relay).await {
+            result = Err(error);
+            continue;
+        }
+        for (id, _) in left.keys {
+            db.query("DELETE FROM ai_router_node_keys WHERE id = ?1")
+                .bind(id)
+                .statement()
+                .await
+                .map_err(database_error)?;
+        }
+    }
+    result
+}
+
+async fn change(
+    config: &Config,
+    add: &[Secret],
+    remove: &[Secret],
+    relay: Option<&Secret>,
+) -> HostResult<()> {
     let changed = async {
         Management::new(config)?
-            .change_client_keys(add, remove)
+            .change_client_keys(add, remove, relay)
             .await
     };
     changed.await.map_err(|error: FetchError| {

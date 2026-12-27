@@ -172,8 +172,15 @@ incus exec gateway -- sh -eu -c '
     changed=$1; shift
     systemctl is-enabled -q "$u" 2>/dev/null || continue
     if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
-      # A previous publish may have flipped current but stopped before restarting the unit.
-      pid=$(systemctl show --value -p MainPID "$u")
+      # A previous publish may have flipped current but stopped before restarting the unit. A main process read
+      # between fork and exec is still systemd-executor, not a stale binary: give it 5 s to run the binary of the unit.
+      i=0
+      while [ "$i" -lt 50 ]; do
+        pid=$(systemctl show --value -p MainPID "$u")
+        link=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+        case "${link% (deleted)}" in */bin/"$u") break ;; esac
+        i=$((i + 1)); sleep 0.1
+      done
       if cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u"; then
         continue
       fi

@@ -4,7 +4,11 @@
 //! In order, through [`Inside`]: the inner Incus through its own socket under the container's root (typed, no `incus`
 //! command), and the fleet tooling as root in the container:
 //!
-//! 1. The inner Incus is ready and every inner guest runs (a stopped one is started).
+//! 0. Before the phase, the Machine grows a default's inner volume to the fleet's size where it is smaller
+//!    ([`super::nested::Inner::grow`]): the room is there when the phase reads it, and the seed has that size.
+//! 1. The inner Incus is ready and every inner guest runs (a stopped one is started). The inner volume and the Hub
+//!    guest's root have room ([`MIN_FREE`]), read here and again before the proof: a fleet about to run out of disk
+//!    fails naming what is full, not as an unhealthy Hub.
 //! 2. **Runtime** ([`runtime`]): the Hub's guest must hold and run one runtime (both units on `current`'s binaries,
 //!    an agent beside it). It is kept for the commit when its provenance record names that identity and the commit (a
 //!    copy of a seed, on any branch), when `VERSION` names the commit and `current` holds the workspace's own build, or
@@ -72,12 +76,21 @@ const RUNTIME_VERSION: &str = "/opt/orbit-runtime/current/VERSION";
 const RUNTIME_CURRENT: &str = "/opt/orbit-runtime/current";
 const AGENT_BINARY: &str = "/opt/orbit-agent/current/bin/orbit-agent";
 /// A node's boot state, its agent unit's `ActiveState`, and the SHA-256 of the executable the unit's main process runs.
+/// As [`runtime::IDENTITY`]: a main process still in `systemd-executor` (read mid-restart) runs no agent yet.
 const RUNNING_AGENT: &str = r#"echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "state $(systemctl show --value -p ActiveState orbit-agent.service 2>/dev/null)"
 pid=$(systemctl show --value -p MainPID orbit-agent.service 2>/dev/null)
-[ "${pid:-0}" -gt 0 ] && echo "running $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)"
+if [ "${pid:-0}" -gt 0 ] && link=$(readlink "/proc/$pid/exe" 2>/dev/null); then
+  case "${link% (deleted)}" in
+    */bin/orbit-agent) echo "running $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)" ;;
+  esac
+fi
 true
 "#;
+
+/// The least free space the inner volume and the Hub guest's root may have. NATS JetStream stops below 512 MiB, and
+/// the inner Hub then cannot start: the phase names the full disk before that shows as an unhealthy Hub.
+const MIN_FREE: u64 = 1 << 30;
 
 pub(super) const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
 
@@ -397,6 +410,20 @@ struct NodeAgent {
 }
 
 impl NodeAgent {
+    /// Parses [`RUNNING_AGENT`]'s output.
+    fn parse(out: &str) -> Self {
+        let mut read = Self::default();
+        for line in out.lines() {
+            match line.split_once(' ') {
+                Some(("system", v)) => read.system = v.trim().to_owned(),
+                Some(("state", v)) => read.state = v.trim().to_owned(),
+                Some(("running", v)) => read.running = first_word(v),
+                _ => {}
+            }
+        }
+        read
+    }
+
     /// As [`runtime::Identity::starting`]: the node may still be bringing its agent up.
     fn starting(&self) -> bool {
         self.running.is_none()
@@ -406,19 +433,53 @@ impl NodeAgent {
 }
 
 fn node_agent(sh: &mut impl Inside, node: &str) -> NodeAgent {
-    let Ok(out) = sh.in_guest(node, 30, &["sh", "-c", RUNNING_AGENT]) else {
-        return NodeAgent::default();
-    };
-    let mut read = NodeAgent::default();
-    for line in out.lines() {
-        match line.split_once(' ') {
-            Some(("system", v)) => read.system = v.trim().to_owned(),
-            Some(("state", v)) => read.state = v.trim().to_owned(),
-            Some(("running", v)) => read.running = first_word(v),
-            _ => {}
+    sh.in_guest(node, 30, &["sh", "-c", RUNNING_AGENT])
+        .map(|out| NodeAgent::parse(&out))
+        .unwrap_or_default()
+}
+
+/// Refuses a fleet about to run out of disk ([`MIN_FREE`]): the inner volume every guest lives on, and the Hub
+/// guest's own root, where NATS JetStream stores.
+fn storage(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), ActionError> {
+    let mount = orbit_proto::nested_fleet::MOUNT;
+    // The bytes still free on the file system that holds `path`, after a header line.
+    let df = |path: &'static str| ["df", "-B1", "--output=avail", "--", path];
+    let reads = [
+        (
+            format!("the inner volume {mount}"),
+            sh.outer(30, &df(mount)),
+        ),
+        (
+            format!("{}'s root", fleet.hub),
+            sh.in_guest(&fleet.hub, 30, &df("/")),
+        ),
+    ];
+    for (what, read) in reads {
+        let out = read.map_err(|e| {
+            unhealthy(
+                "storage",
+                format_args!("cannot read the free space of {what}: {e}"),
+            )
+        })?;
+        let free: u64 = out
+            .lines()
+            .last()
+            .and_then(|bytes| bytes.trim().parse().ok())
+            .ok_or_else(|| {
+                unhealthy("storage", format_args!("df gave no free space for {what}"))
+            })?;
+        if free < MIN_FREE {
+            return Err(unhealthy(
+                "storage",
+                format_args!(
+                    "{what} has {} MiB free, less than the {} MiB the fleet needs: below 512 MiB NATS JetStream stops and the inner Hub cannot start",
+                    free >> 20,
+                    MIN_FREE >> 20
+                ),
+            ));
         }
     }
-    read
+    Ok(())
 }
 
 /// The SHA-256 of the agent a node actually runs: its unit's main process's executable; none when it runs none.
@@ -919,6 +980,7 @@ pub fn converge(
         .filter_map(|(g, state)| (state != "Running").then_some(g))
         .collect();
     start(sh, &fleet.hub, &started)?;
+    storage(sh, fleet)?;
 
     let start_ms = lap(sh.now());
     // 2. The runtime for the commit, kept or published, and the Hub's guest then holding and running it.
@@ -1055,7 +1117,9 @@ pub fn converge(
     }
 
     let converge_ms = lap(sh.now());
-    // 6. Proof, read until every node reported after the converge, within a bound.
+    // 6. Proof, read until every node reported after the converge, within a bound. The publish and the converge wrote
+    // to the inner volume: a fleet they left without room is not proved.
+    storage(sh, fleet)?;
     let mut waits = proof_waits();
     let mut proof_rounds = 0;
     let mut proof_sleep = Duration::ZERO;
@@ -1304,6 +1368,8 @@ mod tests {
     const PUB_GW: &str = "4444444444444444444444444444444444444444444444444444444444444444";
     const PUB_AG: &str = "5555555555555555555555555555555555555555555555555555555555555555";
     const NATS: &str = "6666666666666666666666666666666666666666666666666666666666666666";
+    /// The free space a fixture has unless it names less.
+    const PLENTY: u64 = 20 << 30;
 
     fn records() -> Records {
         Records::of("orbit")
@@ -1373,40 +1439,63 @@ mod tests {
         assert!(!dir.path().join("pending").exists());
     }
 
+    /// The real probe over a folder: `current` holds the units' binaries and `exe-<unit>` is the link
+    /// `/proc/<MainPID>/exe` would be.
     #[cfg(target_os = "linux")]
     #[test]
-    fn identity_hashes_executables_unless_the_live_inode_matches() {
+    fn identity_counts_only_a_units_own_executable_and_hashes_it_unless_the_live_inode_matches() {
         use std::{fs, os::unix::fs::symlink, process::Command};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        fs::create_dir(root.join("bin")).unwrap();
-        symlink(".", root.join("current")).unwrap();
-        fs::write(root.join("old"), "old").unwrap();
-        for unit in ["orbit-gateway", "nats-server"] {
-            fs::write(root.join("bin").join(unit), "live").unwrap();
+        for folder in ["bin", "old/bin", "moved/bin", "lib/systemd"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
         }
+        symlink(".", root.join("current")).unwrap();
+        for (file, content) in [
+            ("agent", "agent"),
+            ("bin/orbit-hub", "live"),
+            ("bin/nats-server", "nats"),
+            ("old/bin/orbit-hub", "old"),
+            ("lib/systemd/systemd-executor", "systemd"),
+        ] {
+            fs::write(root.join(file), content).unwrap();
+        }
+        // An unlinked executable reads as `<path> (deleted)`.
+        for (source, deleted) in [
+            ("old/bin/orbit-hub", "old/bin/orbit-hub (deleted)"),
+            ("bin/orbit-hub", "moved/bin/orbit-hub (deleted)"),
+        ] {
+            fs::hard_link(root.join(source), root.join(deleted)).unwrap();
+        }
+        symlink("./bin/nats-server", root.join("exe-nats-server")).unwrap();
         let script = format!(
             r#"
-systemctl() {{ echo 1; }}
+systemctl() {{
+  case "$*" in
+    is-system-running) echo running ;;
+    *ActiveState*orbit-hub.service | *ActiveState*nats-server.service) echo active ;;
+    *MainPID*) echo 1 ;;
+    *) echo inactive ;;
+  esac
+}}
 sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
 {}
 "#,
             runtime::IDENTITY
                 .replace("/opt/orbit-runtime/current", "current")
-                .replace("/opt/orbit-agent/current/bin/orbit-agent", "old")
-                .replace("/proc/$pid/exe", "exe")
+                .replace("/opt/orbit-agent/current/bin/orbit-agent", "agent")
+                .replace("/proc/$pid/exe", "exe-$u")
         );
-        for (target, calls, matches) in [
-            ("bin/orbit-gateway", 4, true),
-            ("old", 5, false),
-            ("old (deleted)", 5, false),
-            ("live (deleted)", 5, true),
+        // The Hub unit's executable, the hashes taken, and whether it runs `current`'s binary (none: it runs nothing).
+        for (target, calls, runs) in [
+            ("./bin/orbit-hub", 3, Some(true)),
+            ("./old/bin/orbit-hub", 4, Some(false)),
+            ("./old/bin/orbit-hub (deleted)", 4, Some(false)),
+            ("./moved/bin/orbit-hub (deleted)", 4, Some(true)),
+            // Read between fork and exec, the main process is still systemd's own executor.
+            ("./lib/systemd/systemd-executor", 3, None),
         ] {
-            if target.ends_with("(deleted)") {
-                let source = if matches { "bin/orbit-gateway" } else { "old" };
-                fs::hard_link(root.join(source), root.join(target)).unwrap();
-            }
-            symlink(target, root.join("exe")).unwrap();
+            symlink(target, root.join("exe-orbit-hub")).unwrap();
             fs::write(root.join("calls"), "").unwrap();
             let out = Command::new("sh")
                 .current_dir(root)
@@ -1415,14 +1504,78 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 .unwrap();
             assert!(out.status.success());
             let id = runtime::Identity::parse(&String::from_utf8(out.stdout).unwrap());
-            assert_eq!(id.hub == id.running_hub, matches);
+            assert_eq!(id.running_nats, id.nats, "{target}");
+            match runs {
+                Some(current) => {
+                    assert!(!id.running_hub.is_empty() && !id.starting(), "{target}");
+                    assert_eq!(id.running_hub == id.hub, current, "{target}");
+                    assert_eq!(id.consistent(), current, "{target}");
+                }
+                None => {
+                    assert!(id.running_hub.is_empty() && !id.consistent(), "{target}");
+                    assert!(
+                        id.starting(),
+                        "an active unit that runs nothing yet is waited on"
+                    );
+                }
+            }
             assert_eq!(
                 fs::read_to_string(root.join("calls"))
                     .unwrap()
                     .lines()
                     .count(),
-                calls
+                calls,
+                "{target}"
             );
+            fs::remove_file(root.join("exe-orbit-hub")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_nodes_agent_runs_only_once_its_main_process_is_the_agent() {
+        use sha2::{Digest, Sha256};
+        use std::{fs, os::unix::fs::symlink, process::Command};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (file, content) in [
+            ("v1/bin/orbit-agent", "agent"),
+            ("lib/systemd/systemd-executor", "systemd"),
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), content).unwrap();
+        }
+        let script = format!(
+            r#"
+systemctl() {{
+  case "$*" in
+    is-system-running) echo running ;;
+    *ActiveState*) echo active ;;
+    *MainPID*) echo 1 ;;
+  esac
+}}
+{}
+"#,
+            RUNNING_AGENT.replace("/proc/$pid/exe", "exe")
+        );
+        for (target, running) in [
+            (
+                "./v1/bin/orbit-agent",
+                Some(format!("{:x}", Sha256::digest(b"agent"))),
+            ),
+            // Read between fork and exec: the node is waited on, never switched as if it ran another agent.
+            ("./lib/systemd/systemd-executor", None),
+        ] {
+            symlink(target, root.join("exe")).unwrap();
+            let out = Command::new("sh")
+                .current_dir(root)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let read = NodeAgent::parse(&String::from_utf8(out.stdout).unwrap());
+            assert_eq!(read.starting(), running.is_none(), "{target}");
+            assert_eq!(read.running, running, "{target}");
             fs::remove_file(root.join("exe")).unwrap();
         }
     }
@@ -1502,6 +1655,14 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         units_failed: bool,
         /// Every read of a guest's units.
         unit_reads: u32,
+        /// Per guest, the reads that find a unit mid-restart: active, its main process still `systemd-executor`.
+        restarting: BTreeMap<String, u32>,
+        /// The bytes free on the inner volume and in the Hub guest's root (none: plenty), what a converge writes to
+        /// the latter, and an inner volume `df` cannot read.
+        pool_free: Option<u64>,
+        hub_free: Option<u64>,
+        converge_uses: u64,
+        pool_unreadable: bool,
     }
 
     impl Fleet {
@@ -1532,6 +1693,17 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         fn boots(&mut self, guest: &str) -> bool {
             self.unit_reads += 1;
             match self.booting.get_mut(guest) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// Whether this read finds `guest`'s unit mid-restart.
+        fn restarts(&mut self, guest: &str) -> bool {
+            match self.restarting.get_mut(guest) {
                 Some(left) if *left > 0 => {
                     *left -= 1;
                     true
@@ -1621,6 +1793,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     Ok(String::new())
                 }
                 ["cat", RUNTIME_VERSION] => Ok(format!("commit={}\n", self.runtime_commit)),
+                ["df", "-B1", "--output=avail", "--", "/"] => Ok(format!(
+                    "       Avail\n{}\n",
+                    self.hub_free.unwrap_or(PLENTY)
+                )),
                 ["readlink", _] => Ok(format!("{}\n", self.runtime_id)),
                 ["sha256sum", _] if guest == "gateway" => {
                     Ok(format!("{}  {AGENT_BINARY}\n", self.hub_agent))
@@ -1642,13 +1818,25 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                         ));
                     }
                     let running = self.running_hub.clone().unwrap_or_else(|| current.clone());
-                    Ok(format!(
+                    let mut out = format!(
                         "system running\n{files}state_orbit-gateway active\nrunning_orbit-gateway {running}\nstate_nats-server active\nrunning_nats-server {NATS}\n"
-                    ))
+                    );
+                    // Mid-restart the Hub's unit is active and runs nothing of its own yet.
+                    if self.restarts(guest) {
+                        out = out
+                            .lines()
+                            .filter(|line| !line.starts_with("running_orbit-"))
+                            .map(|line| format!("{line}\n"))
+                            .collect();
+                    }
+                    Ok(out)
                 }
                 ["sh", "-c", RUNNING_AGENT] => {
                     if self.boots(guest) {
                         return Ok("system starting\nstate inactive\n".into());
+                    }
+                    if self.restarts(guest) {
+                        return Ok("system running\nstate active\n".into());
                     }
                     if self.stale_once_at_proof
                         && guest == "app-prod"
@@ -1707,6 +1895,15 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 | ["install", "-d", ..]
                 | ["rm", "-rf", ..]
                 | ["ln", "-f", "-T", ..] => Ok(String::new()),
+                ["df", "-B1", "--output=avail", "--", "/srv/inner-pool"] => {
+                    if self.pool_unreadable {
+                        return Err("df exited with 1: df: /srv/inner-pool: No such file".into());
+                    }
+                    Ok(format!(
+                        "       Avail\n{}\n",
+                        self.pool_free.unwrap_or(PLENTY)
+                    ))
+                }
                 [
                     "sh",
                     "-c",
@@ -1862,6 +2059,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 }
                 [FLEET_TOOL, "converge"] => {
                     self.converged = true;
+                    if let Some(free) = &mut self.hub_free {
+                        *free = free.saturating_sub(self.converge_uses);
+                    }
                     Ok(String::new())
                 }
                 [FLEET_TOOL, "join", "--defer-prune"] => Ok(self.join_output.clone()),
@@ -2507,6 +2707,71 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             "three retries for each of the three guests, no fixed wait"
         );
         assert_eq!(proved(&sh).commit, C1);
+    }
+
+    /// A unit read mid-restart is active and runs nothing yet (its main process is still `systemd-executor`): the
+    /// phase waits for the unit's own binary, and takes the moment neither for an unfinished publish nor a stale agent.
+    #[test]
+    fn units_read_mid_restart_are_waited_on_and_keep_the_runtime_and_agents() {
+        let mut sh = recorded();
+        sh.restarting = [(fleet().hub, 2), ("app-dev".into(), 1)].into();
+        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(out["changed"], json!([]));
+        assert_eq!(out["converged"], false);
+        assert_eq!(sh.pauses, 3, "one retry for each read mid-restart");
+        assert!(sh.built.is_empty() && sh.pending.is_empty());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH
+            || r.contains(FLEET_TOOL)
+            || r.contains("A=/opt/orbit-agent")));
+    }
+
+    /// A fleet about to run out of disk fails before the runtime step and names what is full.
+    #[test]
+    fn a_fleet_short_of_disk_fails_before_the_runtime_step_and_names_what_is_full() {
+        type Change = fn(&mut Fleet);
+        let cases: [(Change, &str); 3] = [
+            (
+                |f| f.pool_free = Some(MIN_FREE - 1),
+                "storage: the inner volume /srv/inner-pool has 1023 MiB free, less than the 1024 MiB the fleet needs",
+            ),
+            (
+                |f| f.hub_free = Some(300 << 20),
+                "'s root has 300 MiB free, less than the 1024 MiB the fleet needs",
+            ),
+            (
+                |f| f.pool_unreadable = true,
+                "storage: cannot read the free space of the inner volume /srv/inner-pool: df exited with 1",
+            ),
+        ];
+        for (change, message) in cases {
+            let mut sh = stale();
+            change(&mut sh);
+            let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+            assert_eq!(err.code(), UNHEALTHY);
+            assert!(err.message().contains(message), "{err}");
+            assert!(!ran(&sh, runtime::IDENTITY) && sh.built.is_empty());
+            assert!(sh.pending.is_empty() && sh.provenance.is_empty());
+        }
+        // Exactly the floor is room enough.
+        let mut sh = recorded();
+        (sh.pool_free, sh.hub_free) = (Some(MIN_FREE), Some(MIN_FREE));
+        converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+    }
+
+    /// A converge that leaves the Hub's guest without room is not proved: no record, and the retry finds the publish.
+    #[test]
+    fn a_converge_that_fills_the_disk_is_not_proved_or_recorded() {
+        let mut sh = stale();
+        sh.hub_free = Some(2 * MIN_FREE);
+        sh.converge_uses = MIN_FREE + 1;
+        let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        let full = format!("storage: {}'s root has 1023 MiB free", fleet().hub);
+        assert!(err.message().contains(&full), "{err}");
+        assert!(ran(&sh, &format!("{FLEET_TOOL} converge")));
+        assert_eq!(sh.marker, format!("{LIVE}:{OLD}\n"));
+        assert!(sh.provenance.is_empty() && !sh.pending.is_empty());
     }
 
     /// A Hub whose units fail to start is not waited on: the guest is booted and the units failed, so the record is

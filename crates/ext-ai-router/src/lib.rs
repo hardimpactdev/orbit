@@ -233,7 +233,10 @@ impl Extension for AiRouter {
                 ),
                 EncryptedTable::new(
                     "ai_router_node_keys",
-                    &[EncryptedColumn::Text("router_key")],
+                    &[
+                        EncryptedColumn::Text("router_key"),
+                        EncryptedColumn::Text("management_key"),
+                    ],
                 ),
             ]
         }

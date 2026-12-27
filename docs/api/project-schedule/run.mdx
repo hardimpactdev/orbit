@@ -1,0 +1,38 @@
+---
+title: "project:schedule:run"
+sidebarTitle: "project:schedule:run"
+openapi: "/openapi.json POST /api/v1/projects/{project}/schedules/{schedule}/run"
+description: "Start one run of a Project schedule on each of its Instances now."
+---
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Execution**: Starts one `schedule.run` Operation, as [`schedule:run`](/api/schedule/run) does, for each [Schedule](/api/schedule/list) recorded from the Project schedule, and records a `manual` run for each. It answers `200 OK` without waiting for those Operations. Follow each with [`operation:show`](/api/operation/show). It also works while the Project schedule is disabled, and the timers keep their state.
+- **Run status**: A `manual` run ends with its Operation: `succeeded` means that the node started the command. How the command itself ended is the `last_run_status` and `last_run_exit_code` of its [Schedule](/api/schedule/show), which the node reports. The report adds no second run to [`project:schedule:runs`](/api/project-schedule/runs).
+- **Idempotency**: Send an optional `idempotency_key` (1 to 128 characters from `A-Z a-z 0-9 . _ : -`) in the body. Each Instance records at most one run per key. Repeating the request answers those runs, starts nothing on their Instances, and reaches the Instances that were `unavailable`.
+- **Concurrency**: With `concurrency: "forbid"`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run with `schedule.run_active` and the `operation_id` of the open run. With `allow`, the request waits up to 30 seconds for the Instance.
+- **Unavailable Instances**: An Instance that cannot run it now does not fail the request. It is named in `unavailable` with its `error_code`, and no run is recorded for it.
+
+| `error_code` | Meaning |
+| --- | --- |
+| `schedule.target_inactive` | The Instance is asleep. |
+| `schedule.target_unavailable` | The Instance is not `active`, or it has no live release yet. |
+| `schedule.node_unreachable` | The Instance's node is offline. |
+| `schedule.state_invalid` | The Schedule is not `active`. |
+| `schedule.project_schedule_inactive` | The Project schedule does not name the Instance's environment. |
+| `operation.target_busy` | Another Operation held the Instance for more than 30 seconds. |
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/run"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
+| `409` | `schedule.target_unavailable` | No Instance can run it now: none has a Schedule recorded from it, or every one is unavailable. The message names each with its code. |
+| `422` | `validation.failed` | The key is invalid, or the body has an unknown field. |
+| `500` | `internal` | Internal database error. |

@@ -26,7 +26,7 @@ const CLIENT_KEY_ATTEMPTS: usize = 5;
 /// The most a management API answer may hold: the account list and provider quota replies are small JSON.
 const MANAGEMENT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) url: String,
     pub(crate) management_key: Secret,
@@ -371,27 +371,41 @@ impl<'a> Management<'a> {
 
     /// Adds and removes client keys in the router's list, and leaves every other key as it is. The router replaces the
     /// list as a whole, so each write names the configuration it was read from and a concurrent change is read again.
+    ///
+    /// A list without a key turns the router's client authentication off, and the first key turns it on. The Hub's own
+    /// client key `relay` goes along then: it worked on the open router, and the Hub's relay still sends it. A router that
+    /// is open stays open while there is no node key to add or remove.
     pub(crate) async fn change_client_keys(
         &self,
         add: &[Secret],
         remove: &[Secret],
+        relay: Option<&Secret>,
     ) -> Result<(), FetchError> {
+        // The router ignores blank keys.
+        let blank = |key: &str| key.trim().is_empty();
+        let relay = relay.map(Secret::expose).filter(|key| !blank(key));
+        let only_relay = remove.is_empty() && add.iter().all(|key| Some(key.expose()) == relay);
         for _ in 0..CLIENT_KEY_ATTEMPTS {
             let (current, etag) = self.client_keys().await?;
+            if only_relay && current.iter().all(|key| blank(key)) {
+                return Ok(());
+            }
             let mut next: Vec<&str> = current
                 .iter()
                 .map(String::as_str)
                 .filter(|key| !remove.iter().any(|gone| gone.expose() == *key))
                 .collect();
+            if next.iter().all(|key| blank(key)) {
+                next.extend(relay);
+            }
             for key in add {
                 if !next.contains(&key.expose()) {
                     next.push(key.expose());
                 }
             }
-            // An empty list turns the router's client authentication off, also one that was empty before, and the router
-            // ignores blank keys. A key that nobody holds closes it.
+            // Never leave the list open, also one that was open before. Without a relay key, one that nobody holds closes it.
             let closed;
-            if next.iter().all(|key| key.trim().is_empty()) {
+            if next.iter().all(|key| blank(key)) {
                 closed = random_key("orbit-closed")?;
                 next.push(closed.expose());
             }

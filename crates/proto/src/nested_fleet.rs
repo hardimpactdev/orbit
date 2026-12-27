@@ -28,7 +28,7 @@ pub const MEMBERS: [&str; 6] = ["api", "hub", "nodes", "inner_size", "memory", "
 /// The inner Hub's guest when the Project names none.
 pub const DEFAULT_HUB: &str = "gateway";
 /// An inner volume's size when the Project names none (where the pool needs one: ZFS).
-pub const DEFAULT_INNER_SIZE: &str = "30GiB";
+pub const DEFAULT_INNER_SIZE: &str = "60GiB";
 /// A nested Instance's memory and swap limits when the Project names none.
 pub const DEFAULT_MEMORY: &str = "12GiB";
 pub const DEFAULT_SWAP: &str = "12GiB";
@@ -249,6 +249,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"api": f.api, "nodes": ["app-dev"]}))
                 .unwrap();
         assert_eq!(parsed.hub, "gateway");
+        assert_eq!(parsed.inner_size(), "60GiB");
         // A stored fleet, or an earlier Hub's order.
         let stored: NestedFleet = serde_json::from_value(
             serde_json::json!({"api": f.api, "gateway": "inner", "nodes": ["app-dev"]}),

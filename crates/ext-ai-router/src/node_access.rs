@@ -241,10 +241,15 @@ pub(crate) fn refresh_keys(access: Inject<NodeAccess>, host: Inject<dyn Host>) {
     });
 }
 
-/// Brings the router's node keys up to date ([`router_keys::reconcile`]) and tells the nodes whose key changed.
+/// Brings the router's node keys up to date ([`router_keys::reconcile`]), tells the nodes whose key changed, and then ends
+/// the keys at routers the Hub left ([`router_keys::end_left`]). Neither router waits for the other to answer.
 pub(crate) async fn reconcile_keys(access: &NodeAccess, host: &dyn Host) -> HostResult<()> {
-    let settled = router_keys::reconcile(host).await?;
-    access.deliver(host, settled).await
+    let present = async {
+        let settled = router_keys::reconcile(host).await?;
+        access.deliver(host, settled).await
+    }
+    .await;
+    present.and(router_keys::end_left(host).await)
 }
 
 /// Has `node` ask again when it started or stopped running Instances: its last state is from before that.
