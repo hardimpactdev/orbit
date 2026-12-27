@@ -6,7 +6,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Condvar;
 use std::time::Duration;
 
+use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use futures::FutureExt as _;
 use libc::qos_class_t::{self, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INTERACTIVE};
 use tokio::sync::mpsc;
 
@@ -673,13 +675,17 @@ fn disconnect_holds_lock_across_stop_and_active_file_removal_against_concurrent_
 
 // --- The real data plane over loopback ---------------------------------------------------------------------------
 
-fn public_of(private_b64: &str) -> String {
+fn secret_of(private_b64: &str) -> StaticSecret {
     let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
         .decode(private_b64)
         .unwrap()
         .try_into()
         .unwrap();
-    let public = PublicKey::from(&StaticSecret::from(bytes));
+    StaticSecret::from(bytes)
+}
+
+fn public_of(private_b64: &str) -> String {
+    let public = PublicKey::from(&secret_of(private_b64));
     base64::engine::general_purpose::STANDARD.encode(public.as_bytes())
 }
 
@@ -1465,8 +1471,6 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
 
 #[tokio::test]
 async fn lan_restart_static_peer_handshakes_at_start() {
-    use boringtun::noise::{Packet, Tunn};
-
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let hub = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = hub.local_addr().unwrap();
@@ -1514,8 +1518,24 @@ fn loopback_peer(key: String, port: u16, host: u8) -> orbit_proto::lan_route::La
     }
 }
 
+/// A connected manager that owns one loopback UDP port for the whole test. Every bind gets a clone of the held socket,
+/// so no parallel test can take the port between a shutdown and the restore that needs it back.
 fn lan_manager(dir: &Path, key: &str, host: u8) -> (WireGuardManager, Ends) {
-    let (wg, ends) = mock_manager(dir, Arc::default());
+    let held = bind_loopback(None).unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let (base, ends) = mock_manager(dir, Arc::default());
+    let backend = Backend {
+        bind_socket: Arc::new(move |port| {
+            assert!(
+                port.is_none_or(|port| port == held_port),
+                "asked for UDP port {port:?}, the fixture holds {held_port}"
+            );
+            held.try_clone()
+                .map_err(|e| format!("clone the held UDP socket: {e}"))
+        }),
+        ..base.backend.clone()
+    };
+    let wg = WireGuardManager::with_backend(dir, backend);
     // No reachable hub. Delivery proves the dynamic /32 won in both directions.
     let profile = format!(
         "[Interface]\nPrivateKey = {key}\nAddress = 10.44.0.{host}/32\n\
@@ -1537,6 +1557,8 @@ fn controller(
     )
 }
 
+/// Restarts one of two live managers under continuous traffic, on the real clock. The `lan_restart_by_hand_` tests prove
+/// the same steps in order without one.
 async fn restart_pair(restart: usize) {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let keys = [KEY_A, KEY_B];
@@ -1635,13 +1657,246 @@ async fn restart_pair(restart: usize) {
 }
 
 #[tokio::test]
+#[ignore = "wall-clock: recovery within two seconds of shutdown"]
 async fn lan_restart_restarted_side_recovers() {
     restart_pair(0).await;
 }
 
 #[tokio::test]
+#[ignore = "wall-clock: recovery within two seconds of shutdown"]
 async fn lan_restart_survivor_side_recovers() {
     restart_pair(1).await;
+}
+
+/// Sent from the engine's own socket, so it reaches the peer after everything the engine sent before it.
+const MARKER: &[u8] = b"marker";
+
+/// The other Mac of a restart test (`10.44.0.10`, [`KEY_B`]), moved by hand: it has no timers, controller or task, so
+/// the test decides when each datagram is read and answered.
+struct HandPeer {
+    tunn: Tunn,
+    udp: tokio::net::UdpSocket,
+    /// A clone of the socket the manager holds, and its address.
+    engine_udp: std::net::UdpSocket,
+    engine: SocketAddr,
+}
+
+impl HandPeer {
+    async fn new(wg: &WireGuardManager) -> Self {
+        let engine_udp = (wg.backend.bind_socket)(None).unwrap();
+        let port = engine_udp.local_addr().unwrap().port();
+        Self {
+            tunn: Self::session(),
+            udp: tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            engine_udp,
+            engine: SocketAddr::from(([127, 0, 0, 1], port)),
+        }
+    }
+
+    fn session() -> Tunn {
+        let engine_key = PublicKey::from(&secret_of(KEY_A));
+        Tunn::new(secret_of(KEY_B), engine_key, None, None, 0, None)
+    }
+
+    fn order(&self) -> WireGuardLanPeers {
+        let port = self.udp.local_addr().unwrap().port();
+        WireGuardLanPeers {
+            listen_port: Some(self.engine.port()),
+            lan_peers: vec![loopback_peer(public_of(KEY_B), port, 10)],
+            ..Default::default()
+        }
+    }
+
+    async fn receive(&self) -> Vec<u8> {
+        let mut buf = vec![0; 2048];
+        let (len, from) = self.udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, self.engine, "the engine sends from the held port");
+        buf.truncate(len);
+        buf
+    }
+
+    /// Every datagram the engine sent before this call and the peer has not read.
+    async fn sent_by_engine(&self) -> Vec<Vec<u8>> {
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let port = self.udp.local_addr().unwrap().port();
+        let to = if self.engine_udp.local_addr().unwrap().is_ipv6() {
+            SocketAddr::from((ip.to_ipv6_mapped(), port))
+        } else {
+            SocketAddr::from((ip, port))
+        };
+        self.engine_udp.send_to(MARKER, to).unwrap();
+        let mut sent = Vec::new();
+        loop {
+            let datagram = self.receive().await;
+            if datagram == MARKER {
+                return sent;
+            }
+            sent.push(datagram);
+        }
+    }
+
+    /// Takes one datagram into the session, sends the session's answer, and returns the packet it carried.
+    async fn accept(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![0; 2048];
+        match self.tunn.decapsulate(None, datagram, &mut out) {
+            TunnResult::WriteToTunnelV4(packet, _) => Some(packet.to_vec()),
+            TunnResult::WriteToNetwork(answer) => {
+                self.udp.send_to(answer, self.engine).await.unwrap();
+                None
+            }
+            // An error is a late datagram of a session that a restart dropped.
+            _ => None,
+        }
+    }
+
+    async fn send(&mut self, packet: &[u8]) {
+        let mut out = vec![0; 2048];
+        let TunnResult::WriteToNetwork(datagram) = self.tunn.encapsulate(packet, &mut out) else {
+            panic!("expected an encrypted packet");
+        };
+        self.udp.send_to(datagram, self.engine).await.unwrap();
+    }
+
+    /// Answers the probe `wg` has just started, and promotes the peer on its confirmation.
+    async fn answer_probe(&mut self, wg: &WireGuardManager) {
+        let sent = self.sent_by_engine().await;
+        assert!(
+            matches!(
+                sent.first().map(|d| Tunn::parse_incoming_packet(d)),
+                Some(Ok(Packet::HandshakeInit(_)))
+            ),
+            "a probe sends its handshake before it returns"
+        );
+        for datagram in &sent {
+            assert_eq!(self.accept(datagram).await, None);
+        }
+        // The engine takes the response, answers with data and signals the confirmation in one step. It reads the
+        // snapshot request, sent after that answer arrived, only when the step is over.
+        loop {
+            let datagram = self.receive().await;
+            assert_eq!(self.accept(&datagram).await, None);
+            if matches!(
+                Tunn::parse_incoming_packet(&datagram),
+                Ok(Packet::PacketData(_))
+            ) {
+                break;
+            }
+        }
+        let handle = wg.current_handle().unwrap();
+        let live = || handle.snapshot().unwrap().live_lan_peers.remove(0);
+        assert!(live().last_handshake_monotonic.is_some());
+        assert_eq!(live().promoted_ip, None);
+        assert_eq!(
+            wg.active.probe_confirmed.notified().now_or_never(),
+            Some(()),
+            "an answered probe is confirmed at once"
+        );
+        wg.run_lan_phase(LanPhase::Confirm).unwrap();
+        assert_eq!(live().promoted_ip, Some("10.44.0.10".parse().unwrap()));
+    }
+
+    /// Carries `payload` to the engine's device and back. Only the promoted /32 delivers either packet.
+    async fn exchange(
+        &mut self,
+        device: &mut (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
+        payload: &[u8],
+    ) {
+        let inbound = ipv4_packet([10, 44, 0, 10], [10, 44, 0, 6], payload);
+        self.send(&inbound).await;
+        assert_eq!(device.1.recv().await.unwrap()[4..], inbound);
+        let outbound = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], payload);
+        device.0.send(outbound.clone()).await.unwrap();
+        let received = loop {
+            let datagram = self.receive().await;
+            if let Some(packet) = self.accept(&datagram).await {
+                break packet;
+            }
+        };
+        assert_eq!(received, outbound);
+    }
+}
+
+/// Ends a test whose engine never sends what the test waits for. Nothing in the test is timed against it.
+async fn or_hung(test: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(60), test)
+        .await
+        .expect("the engine never sent what the test waits for");
+}
+
+fn assert_probe_requested(wg: &WireGuardManager) {
+    assert_eq!(
+        wg.active.tunnel_up.notified().now_or_never(),
+        Some(()),
+        "a tunnel that comes up asks the controller for a probe at once"
+    );
+}
+
+#[tokio::test]
+async fn lan_restart_by_hand_restarted_side_probes_confirms_and_recovers() {
+    or_hung(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (wg, ends) = lan_manager(dir.path(), KEY_A, 6);
+        let mut peer = HandPeer::new(&wg).await;
+        assert_probe_requested(&wg);
+        wg.apply_lan_peers_order(&peer.order()).unwrap();
+        peer.answer_probe(&wg).await;
+        let mut device = ends.lock().unwrap().pop().unwrap();
+        peer.exchange(&mut device, b"before").await;
+
+        wg.shutdown();
+        peer.sent_by_engine().await;
+        // The survivor still sends on its original session. The restored engine must drop this.
+        let stale = ipv4_packet([10, 44, 0, 10], [10, 44, 0, 6], b"stale");
+        peer.send(&stale).await;
+
+        // Only the persisted profile and order are left to restore from.
+        wg.begin_restore().unwrap().run();
+        assert_probe_requested(&wg);
+        let probe = wg.run_lan_phase(LanPhase::Probe).unwrap();
+        assert_eq!(probe.outcome, ProbeOutcome::NeedsSettle);
+        peer.answer_probe(&wg).await;
+        let mut device = ends.lock().unwrap().pop().unwrap();
+        peer.exchange(&mut device, b"after").await;
+        wg.shutdown();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lan_restart_by_hand_survivor_side_answers_and_recovers() {
+    or_hung(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (wg, ends) = lan_manager(dir.path(), KEY_A, 6);
+        let mut peer = HandPeer::new(&wg).await;
+        wg.apply_lan_peers_order(&peer.order()).unwrap();
+        peer.answer_probe(&wg).await;
+        let mut device = ends.lock().unwrap().pop().unwrap();
+        peer.exchange(&mut device, b"before").await;
+
+        // The peer comes back with its key and port, and no session.
+        peer.tunn = HandPeer::session();
+        let mut out = vec![0; 2048];
+        let TunnResult::WriteToNetwork(init) =
+            peer.tunn.format_handshake_initiation(&mut out, false)
+        else {
+            panic!("expected a handshake initiation");
+        };
+        peer.udp.send_to(init, peer.engine).await.unwrap();
+        loop {
+            let datagram = peer.receive().await;
+            assert_eq!(peer.accept(&datagram).await, None);
+            if matches!(
+                Tunn::parse_incoming_packet(&datagram),
+                Ok(Packet::HandshakeResponse(_))
+            ) {
+                break;
+            }
+        }
+        // The survivor kept the direct path: no probe or promotion runs before the exchange.
+        peer.exchange(&mut device, b"after").await;
+        wg.shutdown();
+    })
+    .await;
 }
 
 #[tokio::test]
