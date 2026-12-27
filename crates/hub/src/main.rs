@@ -76,6 +76,8 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 
+const UNKNOWN_COMMAND: &str = "unknown command: the first argument is not an orbit-hub command (not shown, it may hold a secret)";
+
 /// What one `orbit-hub` command line asks for.
 #[derive(Debug)]
 enum Command {
@@ -97,14 +99,15 @@ enum Command {
 
 impl Command {
     /// Names the command of `args`, the command line after the program name. Anything unknown is refused here: the
-    /// framework reads its arguments only after it has booted the application, so after the migrations.
-    fn parse(args: &[OsString]) -> Result<Self, String> {
+    /// framework reads its arguments only after it has booted the application, so after the migrations. A refusal is a
+    /// fixed text: the argument may be a misplaced `ORBIT_NATS_SEED=...`, and service logs keep stderr.
+    fn parse(args: &[OsString]) -> Result<Self, &'static str> {
         let Some((name, rest)) = args.split_first() else {
             return Ok(Self::Serve);
         };
         Ok(match name.to_str() {
             Some("serve") if rest.is_empty() => Self::Serve,
-            Some("serve") => return Err("serve takes no arguments".to_owned()),
+            Some("serve") => return Err("serve takes no arguments"),
             Some("--version") => Self::Version,
             Some(hub_release::SWAP_ARG) => Self::ReleaseSwap,
             Some(hub_restore::COMMAND) => Self::HubRestore,
@@ -117,10 +120,7 @@ impl Command {
             Some(broker_adopt::UNADOPT) => Self::BrokerUnadopt,
             _ => match offline_command(name) {
                 Some(command) => Self::Offline(command),
-                None => {
-                    let name = orbit_redact::redact_credentials(&name.to_string_lossy());
-                    return Err(format!("unknown command {name:?}"));
-                }
+                None => return Err(UNKNOWN_COMMAND),
             },
         })
     }
@@ -367,17 +367,16 @@ fn unknown_command_lines_are_refused() {
     ] {
         assert_eq!(
             Command::parse(&[name.into()]).unwrap_err(),
-            format!("unknown command {name:?}")
+            UNKNOWN_COMMAND,
+            "{name:?}"
         );
     }
     // A known name with a stray byte is not that name.
     let error = Command::parse(&[OsString::from_vec(b"serve\xff".to_vec())]).unwrap_err();
-    assert_eq!(error, "unknown command \"serve\u{fffd}\"");
+    assert_eq!(error, UNKNOWN_COMMAND);
     // The framework would refuse this one too, but only after the migrations.
     let error = Command::parse(&["serve".into(), "--bogus".into()]).unwrap_err();
     assert_eq!(error, "serve takes no arguments");
-    let error = Command::parse(&["--token=synthetic-value".into()]).unwrap_err();
-    assert!(!error.contains("synthetic-value"), "{error}");
 }
 
 const FLEET_CA_USAGE: &str = "usage: orbit-hub fleet-ca generate [--replace]

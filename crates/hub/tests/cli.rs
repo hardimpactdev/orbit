@@ -7,22 +7,26 @@ use std::process::{Command, Output};
 
 use base64::Engine as _;
 
+const UNKNOWN_COMMAND: &str = "orbit-hub: unknown command: the first argument is not an orbit-hub command \
+     (not shown, it may hold a secret)\n";
+
+/// A synthetic key: the Hub takes both `APP_KEY` and `ORBIT_NATS_SEED` as `base64:` and 32 bytes.
+fn key(byte: u8) -> String {
+    let bytes = base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+    format!("base64:{bytes}")
+}
+
 /// Runs `orbit-hub` in `dir` with a configuration that boots as far as the migrations, on a database that does not
 /// exist yet. Nothing listens at its NATS URL.
 fn orbit_hub(dir: &Path, args: &[OsString]) -> Output {
-    // Synthetic: the Hub takes both of its keys as `base64:` and 32 bytes.
-    let key = format!(
-        "base64:{}",
-        base64::engine::general_purpose::STANDARD.encode([7; 32])
-    );
     Command::new(env!("CARGO_BIN_EXE_orbit-hub"))
         .args(args)
         .current_dir(dir)
         .env_clear()
-        .env("APP_KEY", &key)
+        .env("APP_KEY", key(7))
         .env("ORBIT_DB", dir.join("orbit.db"))
         .env("ORBIT_LISTEN", "127.0.0.1:0")
-        .env("ORBIT_NATS_SEED", &key)
+        .env("ORBIT_NATS_SEED", key(7))
         .env("ORBIT_NATS_URL", "nats://127.0.0.1:1")
         .env("ORBIT_WIREGUARD_CIDR", "10.44.0.0/24")
         .output()
@@ -32,13 +36,15 @@ fn orbit_hub(dir: &Path, args: &[OsString]) -> Output {
 #[test]
 fn a_refused_command_line_never_touches_the_database() {
     for (args, message) in [
-        (
-            vec!["removed-helper".into()],
-            "orbit-hub: unknown command \"removed-helper\"\n",
-        ),
+        (vec!["removed-helper".into()], UNKNOWN_COMMAND),
         (
             vec![OsString::from_vec(b"nats-config\xff".to_vec())],
-            "orbit-hub: unknown command \"nats-config\u{fffd}\"\n",
+            UNKNOWN_COMMAND,
+        ),
+        // A setting meant for the environment. The exact message below proves the value stays out of it.
+        (
+            vec![format!("ORBIT_NATS_SEED={}", key(9)).into()],
+            UNKNOWN_COMMAND,
         ),
         (
             vec!["serve".into(), "--bogus".into()],
