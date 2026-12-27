@@ -198,9 +198,17 @@ final class ThreadFeedScrollTests: XCTestCase {
         FeedRow(id: "live", gap: 24, signature: 1) { AnyView(Color.clear.frame(height: 24)) }
     }
 
-    /// Lets SwiftUI and Core Animation commit frames, as between two flushes.
-    private func runFrames(_ seconds: TimeInterval = 0.04) {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+    /// Lets SwiftUI and Core Animation commit frames, as between two flushes: for `seconds`, and until the display has
+    /// passed three frames. The feed moves and draws with a frame, and on a busy machine the time alone passes without one.
+    private func runFrames(_ seconds: TimeInterval = 0.04, line: UInt = #line) {
+        let frames = FrameCounter()
+        defer { frames.stop() }
+        let end = Date(timeIntervalSinceNow: seconds)
+        let limit = Date(timeIntervalSinceNow: seconds + 30)
+        while Date() < end || frames.count < 3 {
+            guard Date() < limit else { return XCTFail("the display drew no frames", line: line) }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+        }
     }
 
     private func screenY(_ id: String, in controller: ThreadFeedController) throws -> CGFloat {
@@ -780,6 +788,24 @@ private final class RowWork: Sendable {
     func sized() { counts.withLock { $0.sizes += 1 } }
     func drew() { counts.withLock { $0.draws += 1 } }
     func reset() { counts.withLock { $0 = (0, 0) } }
+}
+
+/// Counts the display's frames from its creation until `stop`.
+@MainActor
+private final class FrameCounter: NSObject {
+    private(set) var count = 0
+    private var link: CADisplayLink?
+
+    override init() {
+        super.init()
+        link = CADisplayLink(target: self, selector: #selector(tick))
+        link?.add(to: .main, forMode: .common)
+    }
+
+    /// The link holds its target until then.
+    func stop() { link?.invalidate() }
+
+    @objc private func tick() { count += 1 }
 }
 
 /// Passes one view through, counting each time SwiftUI asks for its size.
