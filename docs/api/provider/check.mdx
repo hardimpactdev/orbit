@@ -7,7 +7,7 @@ description: "Check for new models, provider CLIs and AI Router versions, and cr
 
 Use `provider:check` to find out whether a vendor released something Orbit has not handled yet. The Hub starts a `provider.check` Operation and returns `202 Accepted` immediately. If something is new, the Operation creates one task in Orbit's own Project and starts it. The MCP tool is `provider-check`.
 
-The Hub also runs this check every night, at the time in [`ORBIT_NODE_MAINTENANCE_UTC`](/concepts/node-maintenance#provider-check).
+The Hub also runs this check every night, from the Project schedule [`provider-nightly-check`](/concepts/node-maintenance#provider-check).
 
 ```bash
 curl -X POST https://hub.example/api/v1/providers/check

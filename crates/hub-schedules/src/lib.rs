@@ -19,6 +19,7 @@ pub use orbit_hub_core::{
     ssh, validation,
 };
 pub mod schedule_runs;
+pub mod scheduler;
 
 #[cfg(test)]
 mod app;

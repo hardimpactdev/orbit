@@ -15,7 +15,13 @@ Enabling or disabling a Project schedule also sets the timers already recorded f
 
 [`project:schedule:run`](/api/project-schedule/run) starts one run on every Instance that has a Schedule from the Project schedule and can take it now, also while the Project schedule is disabled. [`project:schedule:runs`](/api/project-schedule/runs) lists the history of all its Instances: a `manual` run for each run started this way, which ends when the node has started the command, and a `scheduled` run for each run that a timer started, once it ended. The history goes when the Project schedule is destroyed.
 
-A Project schedule's `target_kind` is `command`. The kinds `operation`, `task` and `workflow` are reserved for runs that the Hub will start itself.
+### Operations the Hub starts itself
+
+A Project schedule with `target_kind: "operation"` starts a native Orbit Operation. It reaches no Instance, so it has no `environments`, and its `spec` holds only `operation` and `calendar`. The only Operation you can schedule is [`provider.check`](/api/provider/check), on a Project that reads Orbit's release repository through the GitHub App. The kinds `task` and `workflow` are reserved.
+
+The Hub evaluates the calendar itself, in UTC: `minutely`, `hourly`, `daily`, `weekly`, or `[weekdays] [*-*-*] HH:MM[:SS] [UTC]`, where the hour and the minute may be `*`. It looks for due Project schedules every 15 seconds. `next_run_at` names the next start. If the Hub was away at one or more of those times, it makes one run when it is back.
+
+Each start is one run in [`project:schedule:runs`](/api/project-schedule/runs), with its `operation_id`, and the `task_id` of a task it created. With `concurrency: "forbid"`, a start is `skipped` while an earlier run is open. Only one `provider.check` runs at a time, also with `allow`. After a restart, the Hub ends or starts every run that was still open.
 
 ## What a Schedule holds
 

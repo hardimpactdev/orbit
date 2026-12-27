@@ -13,6 +13,8 @@ use super::*;
 use crate::api::tests::{SERVING_IP, TestState, call, finished, state};
 
 const PATH: &str = "/api/v1/providers/check";
+const SCHEDULES: &str = "/api/v1/projects/orbit/schedules";
+const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
 const NPM: &str = "/registry.npmjs.org/@anthropic-ai";
 const MANIFESTS: &str = "/antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 /// Vendors put prose beside a release. It must never reach a brief.
@@ -286,12 +288,32 @@ async fn objective(s: &TestState, task: &Value) -> String {
     note.as_str().unwrap().to_owned()
 }
 
-async fn last_check() -> String {
-    db::sql("SELECT id FROM operations WHERE kind = 'provider.check' ORDER BY rowid DESC LIMIT 1")
-        .unwrap()
-        .scalar()
+async fn seed() -> bool {
+    let time = NaiveTime::from_hms_opt(3, 0, 0).unwrap();
+    seed_nightly(time).await.unwrap()
+}
+
+async fn project() -> i64 {
+    release_projects().await.unwrap()[0]
+}
+
+async fn nightly_schedule() -> ProjectSchedule {
+    sdb::get_project_schedule(project().await, NIGHTLY)
         .await
         .unwrap()
+        .unwrap()
+}
+
+/// The Hub's scheduler at the next time the nightly Project schedule names.
+async fn nightly(s: &TestState) {
+    let due = nightly_schedule().await.runs.next_run_at.unwrap();
+    orbit_hub_schedules::scheduler::tick(s, due).await;
+}
+
+/// The runs of the nightly Project schedule, newest first.
+async fn runs() -> Vec<ProjectScheduleRun> {
+    sdb::list_project_schedule_runs(&nightly_schedule().await.id, None, 50)
+        .await
         .unwrap()
 }
 
@@ -451,15 +473,20 @@ async fn everything_new_goes_into_one_started_task_once(app: Application) {
 
     // They are remembered again, so the nightly run stays quiet.
     end(&again["task_id"], "failed").await;
+    assert!(seed().await);
     nightly(&s).await;
-    let op = finished(&s, &last_check().await).await;
-    assert_eq!(op["input"]["trigger"], "nightly");
+    let started = runs().await.remove(0);
+    let op = finished(&s, started.operation_id.as_ref().unwrap()).await;
+    assert_eq!(op["input"]["trigger"], "scheduled");
+    assert_eq!(op["input"]["schedule_run_id"], started.id.as_str());
     assert_eq!(op["result"]["outcome"], "nothing_new", "{op}");
+    let ended = runs().await.remove(0);
+    assert_eq!((ended.status.as_str(), ended.task_id), ("succeeded", None));
     assert_eq!(task_ids().await.len(), 3);
 }
 
 #[laravel::test(app = app)]
-async fn nightly_and_manual_starts_at_once_create_one_task(app: Application) {
+async fn scheduled_and_manual_starts_at_once_create_one_task(app: Application) {
     let (s, vendors) = ready(&app).await;
     vendors.offer(Vendor::Grok, &later(Vendor::Grok, 1));
     let other = Ipv4Addr::new(10, 44, 0, 77);
@@ -478,7 +505,15 @@ async fn nightly_and_manual_starts_at_once_create_one_task(app: Application) {
             (reply.status(), body)
         }
     };
-    let (_, a, b) = tokio::join!(nightly(&s), start(SERVING_IP), start(other));
+    assert!(seed().await);
+    let run = format!("{SCHEDULES}/{NIGHTLY}/run");
+    let (_, a, b, (status, by_hand)) = tokio::join!(
+        nightly(&s),
+        start(SERVING_IP),
+        start(other),
+        call(&s, Method::POST, &run, None)
+    );
+    assert_eq!(status, StatusCode::OK, "{by_hand}");
     let mut admitted = 0;
     for (status, body) in [a, b] {
         if status == StatusCode::ACCEPTED {
@@ -502,7 +537,273 @@ async fn nightly_and_manual_starts_at_once_create_one_task(app: Application) {
     assert_eq!(operations.len(), 1);
     let op = finished(&s, &operations[0]).await;
     assert_eq!(op["result"]["outcome"], "task_created", "{op}");
-    assert_eq!(task_ids().await.len(), 1);
+    let tasks = task_ids().await;
+    assert_eq!(tasks.len(), 1);
+
+    // The run that carries the check ends with it. One that came too late names it and stays skipped.
+    let recorded = runs().await;
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    for run in &recorded {
+        assert!(run.finished_at.is_some(), "{run:?}");
+        if op["input"]["schedule_run_id"] == run.id.as_str() {
+            assert_eq!(
+                (run.status.as_str(), run.task_id),
+                ("succeeded", Some(tasks[0]))
+            );
+        } else {
+            assert_eq!((run.status.as_str(), run.task_id), ("skipped", None));
+        }
+        if run.error_code.as_deref() != Some("schedule.run_active") {
+            assert_eq!(run.operation_id.as_ref(), Some(&operations[0]));
+        }
+    }
+    // The next night finds nothing new and creates nothing.
+    end(&json!(tasks[0]), "completed").await;
+    nightly(&s).await;
+    let next = runs().await.remove(0);
+    finished(&s, next.operation_id.as_ref().unwrap()).await;
+    assert_eq!(runs().await[0].status, "succeeded");
+    assert_eq!(task_ids().await, tasks);
+}
+
+#[laravel::test(app = app)]
+async fn the_nightly_schedule_is_recorded_once_and_stays_the_operators(app: Application) {
+    let (s, _) = ready(&app).await;
+    db::sql("UPDATE projects SET source_access = 'gh_cli'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    assert!(!seed().await, "no Project can hold the task");
+    db::sql("UPDATE projects SET source_access = 'github_app'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    assert!(seed().await);
+    assert!(!seed().await);
+    let (_, listed) = call(&s, Method::GET, SCHEDULES, None).await;
+    let listed = listed["data"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    let nightly = &listed[0];
+    assert_eq!(nightly["name"], "provider-nightly-check");
+    assert_eq!(nightly["target_kind"], "operation");
+    assert_eq!(nightly["environments"], json!([]));
+    assert_eq!(nightly["enabled"], true);
+    assert_eq!(nightly["concurrency"], "forbid");
+    assert_eq!(
+        nightly["spec"],
+        json!({"operation": KIND, "calendar": "*-*-* 03:00:00 UTC"})
+    );
+    assert!(
+        nightly["next_run_at"]
+            .as_str()
+            .unwrap()
+            .contains("T03:00:00")
+    );
+
+    let edited = json!({"name": "checks", "spec": {"operation": KIND, "calendar": "Mon 05:30"}});
+    let one = format!("{SCHEDULES}/{NIGHTLY}");
+    let (status, body) = call(&s, Method::PUT, &one, Some(edited)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["data"]["next_run_at"]
+            .as_str()
+            .unwrap()
+            .contains("T05:30:00")
+    );
+    let (status, off) = call(
+        &s,
+        Method::POST,
+        &format!("{SCHEDULES}/checks/disable"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{off}");
+    assert_eq!(off["data"]["next_run_at"], Value::Null);
+    assert_eq!(off["data"]["timers"], json!([]));
+    assert!(!seed().await);
+    let (_, kept) = call(&s, Method::GET, SCHEDULES, None).await;
+    let mut want = off["data"].clone();
+    want.as_object_mut().unwrap().remove("timers");
+    assert_eq!(kept["data"], json!([want]));
+    let (_, on) = call(
+        &s,
+        Method::POST,
+        &format!("{SCHEDULES}/checks/enable"),
+        None,
+    )
+    .await;
+    assert!(
+        on["data"]["next_run_at"]
+            .as_str()
+            .unwrap()
+            .contains("T05:30:00")
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_run_by_hand_starts_one_check_per_key(app: Application) {
+    let (s, vendors) = ready(&app).await;
+    vendors.offer(Vendor::Grok, &later(Vendor::Grok, 1));
+    assert!(seed().await);
+    let run = format!("{SCHEDULES}/{NIGHTLY}/run");
+    let key = || Some(json!({"idempotency_key": "k"}));
+    let (status, first) = call(&s, Method::POST, &run, key()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["data"]["unavailable"], json!([]));
+    let started = &first["data"]["runs"][0];
+    assert_eq!(started["trigger"], "manual");
+    let op = finished(&s, started["operation_id"].as_str().unwrap()).await;
+    assert_eq!(op["input"]["trigger"], "manual");
+
+    let (_, again) = call(&s, Method::POST, &run, key()).await;
+    let again = &again["data"]["runs"][0];
+    assert_eq!(again["id"], started["id"]);
+    assert_eq!(again["status"], "succeeded");
+    assert_eq!(again["task_id"], op["result"]["task_id"]);
+    let kinds: Vec<String> = db::sql("SELECT kind FROM operations ORDER BY rowid")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get(0).unwrap())
+        .collect();
+    // The task it created starts work of its own.
+    let checks = kinds.iter().filter(|kind| *kind == KIND).count();
+    assert_eq!(checks, 1, "{kinds:?}");
+
+    // `provider:check` keeps its own input.
+    end(&op["result"]["task_id"], "completed").await;
+    let (_, direct) = call(&s, Method::POST, PATH, None).await;
+    assert_eq!(
+        direct["data"]["input"],
+        json!({"trigger": "manual", "include": []})
+    );
+    finished(&s, direct["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(runs().await.len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn only_an_allowed_operation_of_an_eligible_project_is_scheduled(app: Application) {
+    let (s, _) = ready(&app).await;
+    let other = json!({"slug": "other", "type": "laravel-package", "root": ".", "repository_url": "https://github.com/acme/other.git"});
+    let (status, body) = call(&s, Method::POST, "/api/v1/projects", Some(other)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let valid = json!({"name": "check", "target_kind": "operation",
+                       "spec": {"operation": KIND, "calendar": "daily"}});
+    for (field, change) in [
+        (
+            "spec",
+            json!({"spec": {"operation": "node.remove", "calendar": "daily"}}),
+        ),
+        (
+            "spec",
+            json!({"spec": {"operation": SECRET, "calendar": "daily"}}),
+        ),
+        (
+            "spec",
+            json!({"spec": {"command": SECRET, "calendar": "daily", "timeout_seconds": 1}}),
+        ),
+        (
+            "spec",
+            json!({"spec": {"operation": KIND, "command": SECRET, "calendar": "daily"}}),
+        ),
+        (
+            "spec",
+            json!({"spec": {"operation": KIND, "calendar": "*:0/15"}}),
+        ),
+        ("environments", json!({"environments": ["production"]})),
+        ("target_kind", json!({"target_kind": "task"})),
+        ("target_kind", json!({"target_kind": "workflow"})),
+    ] {
+        let mut body = valid.clone();
+        for (key, value) in change.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let (status, reply) = call(&s, Method::POST, SCHEDULES, Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{change}: {reply}"
+        );
+        assert!(reply["error"]["details"][field].is_array(), "{reply}");
+        assert!(!reply.to_string().contains(SECRET), "{reply}");
+    }
+    let path = "/api/v1/projects/other/schedules";
+    let (status, reply) = call(&s, Method::POST, path, Some(valid.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "provider.check_project_ineligible");
+
+    // The Project stops reading the repository through the App after the Project schedule was made.
+    assert!(seed().await);
+    let before = nightly_schedule().await;
+    db::sql("UPDATE projects SET source_access = 'gh_cli' WHERE slug = 'orbit'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    for (path, body) in [
+        (SCHEDULES.to_owned(), Some(valid)),
+        (format!("{SCHEDULES}/{NIGHTLY}/run"), None),
+    ] {
+        let (status, reply) = call(&s, Method::POST, &path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "provider.check_project_ineligible");
+    }
+    orbit_hub_schedules::scheduler::tick(&s, before.runs.next_run_at.unwrap()).await;
+    let recorded = sdb::list_project_schedule_runs(&before.id, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1, "a refused request records no run");
+    assert_eq!(recorded[0].status, "failed");
+    assert_eq!(
+        recorded[0].error_code.as_deref(),
+        Some("provider.check_project_ineligible")
+    );
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_check_ends_its_run_without_the_secret(app: Application) {
+    let (_s, _) = ready(&app).await;
+    assert!(seed().await);
+    let now = Utc::now();
+    let run = ProjectScheduleRun {
+        id: Uuid::new_v4().to_string(),
+        project_schedule_id: nightly_schedule().await.id,
+        trigger: RunTrigger::Scheduled,
+        scheduled_for: Some(now),
+        idempotency_key: None,
+        status: "queued".into(),
+        summary: None,
+        error: None,
+        error_code: None,
+        schedule_id: None,
+        operation_id: None,
+        task_id: None,
+        workflow_run_id: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    assert!(sdb::insert_project_schedule_run(&run).await.unwrap());
+    let input = json!({"trigger": "scheduled", "include": [], "schedule_run_id": run.id});
+    let mut op = operations::record("*", KIND, input).await.unwrap();
+    assert!(sdb::link_operation_run(&run.id, &op).await.unwrap());
+    // As an Operation that did not redact its error itself.
+    op.status = db::Status::Failed;
+    op.error = Some(format!("the feed refused token={SECRET}"));
+    op.error_code = Some("provider.feed".into());
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+    let ended = runs().await.remove(0);
+    assert_eq!(ended.status, "failed");
+    assert_eq!(ended.error_code.as_deref(), Some("provider.feed"));
+    let error = ended.error.unwrap();
+    assert!(error.contains("the feed refused"), "{error}");
+    assert!(!error.contains(SECRET), "{error}");
 }
 
 #[laravel::test(app = app)]

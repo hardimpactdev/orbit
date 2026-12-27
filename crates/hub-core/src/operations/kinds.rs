@@ -22,6 +22,8 @@ pub const HUB_RELEASE: &str = "hub.release";
 pub const PROVIDER_ROLLOUT: &str = "provider.rollout";
 /// The check for new models, provider CLIs and AI Router versions (`provider:check`). It holds no node and sends no order.
 pub const PROVIDER_CHECK: &str = "provider.check";
+/// The kinds a Project schedule with `target_kind` `operation` may start.
+pub const SCHEDULABLE: [&str; 1] = [PROVIDER_CHECK];
 /// Bounded opt-in GitHub Actions Organization Scale Set single-job proof (`ci:scaleset:proof`).
 pub const CI_SCALESET_PROOF: &str = "ci.scaleset_proof";
 /// Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT

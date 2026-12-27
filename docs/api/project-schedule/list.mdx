@@ -12,7 +12,7 @@ description: "List a Project's schedules, without their commands."
 - **Query parameters** (unknown parameters are refused with `422 validation_failed`):
   - `limit`: optional integer from `1` to `200` (default `50`).
   - `cursor`: optional opaque cursor from the previous page's `meta.next_cursor`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `calendar` and `timeout_seconds` (`command` is omitted).
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is when the Hub starts an enabled `operation` next, and `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `calendar` and `timeout_seconds` (`command` is omitted). The `spec` of an `operation` has `operation` and `calendar`.
 
 ## Flow
 
