@@ -45,8 +45,10 @@ pub(crate) fn seal_state_folder(dir: &std::path::Path) -> anyhow::Result<()> {
     // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
     let own = meta.uid() == unsafe { libc::geteuid() };
     anyhow::ensure!(meta.is_dir() && own, "unsafe agent state folder");
-    if meta.mode() & 0o077 != 0 {
+    if meta.mode() & 0o7777 != 0o700 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mode = dir.symlink_metadata()?.mode() & 0o7777;
+        anyhow::ensure!(mode == 0o700, "agent state folder stays at mode {mode:o}");
     }
     Ok(())
 }
@@ -160,8 +162,9 @@ mod tests {
         let state = dir.path().join("agent");
         std::fs::create_dir(&state).unwrap();
         let mode = || state.metadata().unwrap().permissions().mode() & 0o7777;
-        for open in [0o755, 0o750, 0o711, 0o700] {
+        for open in [0o755, 0o750, 0o711, 0o2700, 0o1700, 0o500, 0o700] {
             std::fs::set_permissions(&state, std::fs::Permissions::from_mode(open)).unwrap();
+            assert_eq!(mode(), open);
             seal_state_folder(&state).unwrap();
             assert_eq!(mode(), 0o700, "{open:o}");
         }

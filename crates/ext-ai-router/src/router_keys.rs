@@ -71,7 +71,8 @@ pub(crate) async fn registered(host: &dyn Host, node: &str) -> HostResult<Option
     .transpose()
 }
 
-/// Creates the node's key when it has none. Answers the nodes whose key the router accepts from now on.
+/// Creates the node's key when it has none, unless the setup was destroyed meanwhile. Answers the nodes whose key the
+/// router accepts from now on.
 pub(crate) async fn ensure(host: &dyn Host, node: &str) -> HostResult<Vec<String>> {
     let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
     if registered(host, node).await?.is_some() {
@@ -81,7 +82,7 @@ pub(crate) async fn ensure(host: &dyn Host, node: &str) -> HostResult<Vec<String
     host.database()?
         .query(
             "INSERT OR IGNORE INTO ai_router_node_keys (node, router_key, created_at)
-             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+             SELECT ?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE EXISTS (SELECT 1 FROM ai_router_setups)",
         )
         .bind(node)
         .bind(encrypt(key.expose().to_owned()).await?)

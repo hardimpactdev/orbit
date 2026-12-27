@@ -12,7 +12,7 @@ use laravel::crypt::Encrypted;
 use orbit_ai_forwarder::{Change, CredentialDecision, InstanceCredential, Snapshot};
 use orbit_extension::{Host, HostResult, InstanceFacts, NodeFacts, Refusal};
 
-use crate::node_access::{announce, linux_app_dev, push, serves_models};
+use crate::node_access::{announce, linux_app_dev, push, runs_instances, serves_models};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -51,8 +51,8 @@ impl InstanceCredentials {
         })
     }
 
-    /// Fills `state` with the development Instances the Hub records on `node`: all of them, the digests of their active
-    /// credentials and, for a Mac, the ones that never got a credential.
+    /// Fills `state` with the development Instances the Hub records on `node`: all of them, whatever their state, and for
+    /// a node that runs Instances the digests of their active credentials and, on a Mac, the ones that never got one.
     ///
     /// # Errors
     ///
@@ -69,13 +69,14 @@ impl InstanceCredentials {
         .select()
         .await
         .map_err(|_| unavailable())?;
+        let runs = runs_instances(node);
         for row in rows {
             let id: i64 = row.try_get(0).map_err(|_| unavailable())?;
             let digest: Option<String> = row.try_get(1).map_err(|_| unavailable())?;
             let never_issued: bool = row.try_get(2).map_err(|_| unavailable())?;
             let destroying: bool = row.try_get(3).map_err(|_| unavailable())?;
             state.instances.insert(id);
-            if destroying {
+            if destroying || !runs {
                 continue;
             }
             if let Some(digest) = digest {

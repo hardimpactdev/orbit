@@ -143,11 +143,11 @@ async fn state(host: &dyn Host, node: &str, version: Version) -> HostResult<Snap
         unissued: BTreeSet::new(),
         instances: BTreeSet::new(),
     };
-    let Some(facts) = facts.filter(runs_instances) else {
+    let Some(facts) = facts else {
         return Ok(state);
     };
     InstanceCredentials::on_node(&facts, &mut state).await?;
-    if state.models {
+    if state.models && runs_instances(&facts) {
         state.router = match router_keys::registered(host, node).await? {
             Some(router) => seal(node, router).await?,
             None => None,
@@ -164,10 +164,14 @@ pub(crate) async fn current_state(host: &dyn Host, node: &str) -> HostResult<Sna
     state(host, node, advance(&mut revision)).await
 }
 
-/// Sends `node` its router and key as recorded now. It reads them inside the sequence, so a router the Hub gives up
-/// meanwhile never arrives after its successor. False when there is nothing to send yet.
+/// Sends `node` its router and key as recorded now. It reads them and the switch inside the sequence, so a router the Hub
+/// gives up meanwhile never arrives after its successor, and none arrives after the snapshot of a disabled extension.
+/// False when there is nothing to send.
 async fn push_router(host: &dyn Host, node: &str) -> HostResult<bool> {
     let mut revision = SEQUENCE.1.lock().await;
+    if !host.extension_enabled(crate::SLUG).await? {
+        return Ok(false);
+    }
     let router = match router_keys::registered(host, node).await? {
         Some(router) => seal(node, router).await?,
         None => None,
