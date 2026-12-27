@@ -149,7 +149,9 @@ CI
 }
 
 bootstrap_hub() {
-  # Idempotent setup of the Hub's user, SSH key, hub.env and systemd units in gateway.
+  # Idempotent setup of the Hub's user, SSH key, hub.env and systemd units in its guest.
+  /usr/local/sbin/orbit-runtime-refresh unit \
+    | incus exec gateway -- sh -c 'umask 022; cat > /etc/systemd/system/orbit-bus.service'
   incus exec gateway -- sh -s <<'GW'
 set -eu
 id -u orbit-hub >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin orbit-hub
@@ -168,28 +170,6 @@ ORBIT_WIREGUARD_CIDR=10.232.2.0/24
 ENV
   )
 fi
-cat > /etc/systemd/system/orbit-bus.service <<'UNIT'
-[Unit]
-Description=Orbit message bus (inner fleet)
-After=network-online.target
-Wants=network-online.target
-StartLimitIntervalSec=0
-# orbit-runtime-refresh writes the config, once there is a runtime.
-ConditionPathExists=/etc/orbit/bus.json
-
-[Service]
-Type=simple
-Environment=ORBIT_BUS_CONFIG=/etc/orbit/bus.json
-ExecStart=/opt/orbit-runtime/current/bin/orbit-bus
-Restart=always
-RestartSec=2
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=true
-
-[Install]
-WantedBy=multi-user.target
-UNIT
 cat > /etc/systemd/system/orbit-hub.service <<'UNIT'
 [Unit]
 Description=Orbit Hub (inner fleet)

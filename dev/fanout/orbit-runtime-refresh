@@ -5,9 +5,10 @@
 #
 #   orbit-runtime-refresh       publish both folders, then the inner message bus and Hub on them
 #   orbit-runtime-refresh bus   only the inner message bus's config, and the services that do not run as they should
+#   orbit-runtime-refresh unit  print the unit of the bus beside the Hub (inner-setup.sh)
 #
-#   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/orbit-bus}, current         mounted at /opt/orbit-runtime in gateway
-#   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
+#   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/orbit-bus}, current         mounted at /opt/orbit-runtime in the Hub's guest
+#   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in the Hub's guest
 #
 # Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Hub's node:add copies the agent from
 # /opt/orbit-agent to each node's own agent folder; fanout-fleet.py join brings a new agent to joined nodes.
@@ -19,18 +20,77 @@ GW_ENV=/etc/orbit/hub.env
 UNITS=/etc/systemd/system
 BUS_CONFIG=/etc/orbit/bus.json
 
+# hub_guest <command...>: runs it in the Hub's guest.
+hub_guest() { incus exec gateway -- "$@"; }
+
+# bus_holder: the node that holds the bus role in the Hub's records, whose agent runs the bus there. Nothing while the bus
+# runs beside the Hub.
+bus_holder() {
+  hub_guest python3 - /var/lib/orbit/hub.db <<'PY'
+import os, sqlite3, sys
+if os.path.exists(sys.argv[1]):
+    db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
+    for row in db.execute("SELECT node FROM node_roles WHERE role = 'bus' AND status = 'active'"):
+        print(row[0])
+PY
+}
+
+# bus_unit: the unit of the bus beside the Hub.
+bus_unit() {
+  cat <<'UNIT'
+[Unit]
+Description=Orbit message bus (inner fleet)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+# orbit-runtime-refresh writes the config, once there is a runtime.
+ConditionPathExists=/etc/orbit/bus.json
+
+[Service]
+Type=simple
+Environment=ORBIT_BUS_CONFIG=/etc/orbit/bus.json
+ExecStart=/opt/orbit-runtime/current/bin/orbit-bus
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# adopt_bus: gives a Hub guest that was seeded with the former message broker the bus instead, once. Its Hub starts after the
+# bus from then on, and the broker stops. The nodes' agents keep the settings they have and find the Hub with them.
+adopt_bus() {
+  bus_unit | hub_guest sh -euc '
+    cat > "$1/orbit-bus.service.new"
+    sed -i "s/nats-server\.service/orbit-bus.service/g" "$1/orbit-hub.service"
+    mv "$1/orbit-bus.service.new" "$1/orbit-bus.service"
+    systemctl daemon-reload
+    systemctl disable --now --quiet nats-server.service 2>/dev/null || true
+    systemctl enable --quiet orbit-bus.service orbit-hub.service
+  ' sh "$UNITS"
+  echo "orbit-runtime-refresh: the inner Hub guest runs orbit-bus from now on"
+}
+
 # services <bus changed> <hub changed>: writes the bus's config when there is none, or when the Fleet Root CA or the
 # address in it is no longer the Hub's, then restarts the services that run from the runtime folder: the bus first,
 # because the Hub connects to it. The config holds the bus's private key, so it never reaches a log. The app nodes run
-# their own agent folder.
+# their own agent folder. A bus that moved to a node is that node's: only the Hub is looked at then.
 services() {
-  incus exec gateway -- sh -eu -c '
+  local holder
+  holder=$(bus_holder)
+  hub_guest sh -eu -c '
   bus_changed=$1
   hub_changed=$2
   env=$3
   config=$4
+  holder=$5
   hub=/opt/orbit-runtime/current/bin/orbit-hub
   [ -r "$env" ] || { echo "orbit-runtime-refresh: missing $env" >&2; exit 1; }
+  if [ -z "$holder" ]; then
   umask 077
   next=$(mktemp "$(dirname "$config")/.bus.json.XXXXXX")
   trap '\''rm -f "$next"'\'' EXIT
@@ -64,10 +124,12 @@ sys.exit(old != new)
     1) mv -f "$next" "$config"; bus_changed=1; echo "orbit-runtime-refresh: new message bus config in $config" ;;
     *) echo "orbit-runtime-refresh: $hub bus-config printed no usable config" >&2; exit 1 ;;
   esac
+  fi
 
   set -- "$bus_changed" "$hub_changed"
   for u in orbit-bus orbit-hub; do
     changed=$1; shift
+    [ "$u" != orbit-bus ] || [ -z "$holder" ] || continue
     systemctl is-enabled -q "$u" 2>/dev/null || continue
     if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
       # A previous publish may have flipped current but stopped before restarting the unit.
@@ -78,22 +140,20 @@ sys.exit(old != new)
     fi
     systemctl restart "$u"
   done
-' sh "$1" "$2" "$GW_ENV" "$BUS_CONFIG" </dev/null
+' sh "$1" "$2" "$GW_ENV" "$BUS_CONFIG" "$holder" </dev/null
 }
 
 case "$*" in
   '') ;;
   bus) services 0 0; exit 0 ;;
-  *) echo "usage: orbit-runtime-refresh [bus]" >&2; exit 2 ;;
+  unit) bus_unit; exit 0 ;;
+  *) echo "usage: orbit-runtime-refresh [bus|unit]" >&2; exit 2 ;;
 esac
 
 install -d -m 755 "$RT" "$AG"
-# A fleet seeded before orbit-hub ran beside orbit-bus lacks one of these units. Refuse it before `current`
-# moves, so its Hub keeps running.
-for unit in orbit-hub orbit-bus; do
-  incus exec gateway -- test -f "$UNITS/$unit.service" </dev/null \
-    || { echo "orbit-runtime-refresh: the inner gateway has no $unit.service; make this fleet again from a base seeded with $unit" >&2; exit 1; }
-done
+# A fleet seeded before orbit-hub lacks its unit. Refuse it before `current` moves, so its Hub keeps running.
+hub_guest test -f "$UNITS/orbit-hub.service" </dev/null \
+  || { echo "orbit-runtime-refresh: the inner Hub guest has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
 commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
 
 # publish <folder> <stage>: moves the stage to <folder>/<id> (or drops it when that version exists), flips current, and
@@ -131,9 +191,12 @@ printf 'commit=%s\n' "$commit" > "$stage/VERSION"
 ag=$(publish "$AG" "$stage")
 echo "runtime current -> $rt, agent current -> $ag ($commit)"
 
-# The gateway guest mounts both folders (inner-setup.sh); keep the mounts in place.
+# The Hub's guest mounts both folders (inner-setup.sh); keep the mounts in place.
 incus config device get gateway runtime source >/dev/null 2>&1 \
   || incus config device add gateway runtime disk source="$RT" path=/opt/orbit-runtime readonly=true shift=false </dev/null
 incus config device get gateway agent source >/dev/null 2>&1 \
   || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
+if [ -z "$(bus_holder)" ] && ! hub_guest test -f "$UNITS/orbit-bus.service" </dev/null; then
+  adopt_bus
+fi
 services "$bus_changed" "$hub_changed"

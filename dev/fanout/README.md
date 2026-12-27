@@ -43,7 +43,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 | --- | --- |
 | `orbit-base.sh seed\|refresh\|snapshot\|status\|prune` | Beast: seed `orbit-base` once (fresh `inner-orbit-base` btrfs volume + fresh Ubuntu 26.04 inner guests); refresh = sizes, `hub.env`, `main`'s head, container-local Rust toolchain, runtime build, health + Fleet Root CA trust, fleet join, full converge, inner `base` snapshots, snapshot |
 | `fanout-fleet.py join\|agents\|converge\|check\|attest` | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined; `agents` puts the Hub's agent on each node and waits for it online; `converge` runs one full `node.converge` of both nodes and fails when it fails; `check` prints one line per node and fails on a node whose staged agent differs from the Hub's or on a failed attestation; `attest [--json] [node...]` hashes `/proc/<MainPID>/exe` of `orbit-hub.service` and each node's `orbit-agent.service` against the staged builds (exit 10 stale running binary, 12 unobservable, such as `MainPID` 0: an infrastructure failure) |
-| `orbit-runtime-refresh` | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/orbit-runtime` and `/srv/orbit-agent`, switch `current`, write the message bus's config when the Fleet Root CA or address changed, restart the bus and the Hub; `bus` does only the last two |
+| `orbit-runtime-refresh` | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/orbit-runtime` and `/srv/orbit-agent`, switch `current`, write the message bus's config when the Fleet Root CA or address changed, restart the bus and the Hub; `bus` does only the last two, `unit` prints the bus's unit. While a node holds the `bus` role it leaves the bus alone |
 | `inner-setup.sh [limits]` | In a base (`/root/inner-setup.sh`): create the `inner` btrfs pool, `oe-nested`, and missing Ubuntu 26.04 guests + bootstrap `gateway` units; `limits` sets the existing guests' CPU, memory and swap to its table |
 | `orbit-host-copy.sh <shark\|sabre>` | From the Mac: copy or refresh `orbit-base` on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind outer bridge IP (when different) and inner DNAT, then one full converge of the inner nodes before snapshotting |
 | `orbit-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | Relay a built runtime to a clone on a host that never builds (Sabre) |
@@ -75,8 +75,10 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
   table: they need not resolve. A route over the `orbit`/`wg` interface (`utun` on the Mac) is refused. Each transfer prints bytes,
   seconds and MB/s.
 - **Protected:** live Orbit Instances, systemd units, and `/var/lib/orbit*` are never touched.
-- **Bases from before `orbit-hub` or `orbit-bus`:** a base whose inner Hub guest lacks either unit is not converted. `refresh` and
+- **Bases from before `orbit-hub`:** a base whose inner Hub guest has no `orbit-hub.service` is not converted. `refresh` and
   `orbit-runtime-refresh` refuse it before they change its runtime: delete the base, `seed` it again, and make its clones again.
+- **Bases from before `orbit-bus`:** `orbit-runtime-refresh` replaces the inner Hub guest's former broker by `orbit-bus` once. The
+  inner agents keep their settings and find the Hub at the address they had for the broker.
 
 ## Use
 

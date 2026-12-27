@@ -1005,6 +1005,7 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^GW_ENV=.*|GW_ENV=$tmp/etc/orbit/hub.env|" \
     -e "s|^UNITS=.*|UNITS=$tmp/units|" \
     -e "s|^BUS_CONFIG=.*|BUS_CONFIG=$tmp/etc/orbit/bus.json|" \
+    -e "s|/var/lib/orbit/hub.db|$tmp/hub.db|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
     -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
 mkdir -p "$tmp/running" "$tmp/units" "$tmp/etc/orbit"
@@ -1032,6 +1033,7 @@ case "$1" in
     echo "restart $2" >>"$RT_TEST/events"
     cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/$2"
     ;;
+  daemon-reload|disable|enable) echo "$*" >>"$RT_TEST/events" ;;
   *) exit 1 ;;
 esac
 SH
@@ -1112,19 +1114,44 @@ refresh $'orbit-bus\n' '' '' bus
 hub three root-2
 refresh ''
 
-# A fleet seeded without one of the units is refused before anything is published.
+# A fleet seeded without the Hub's unit is refused before anything is published.
 echo refused >"$tmp/release/orbit-hub"
-for unit in orbit-hub orbit-bus; do
-    mv "$tmp/units/$unit.service" "$tmp/former.service"
-    if TEST_COMMIT=refused bash "$tmp/refresh" 2>"$RT_TEST/err"; then
-        echo "FAIL: a guest without $unit.service must be refused" >&2
-        exit 1
-    fi
-    grep -q "no $unit.service" "$RT_TEST/err"
-    [ "$(readlink "$RT_TEST/current")" = "$before" ]
-    mv "$tmp/former.service" "$tmp/units/$unit.service"
-done
+mv "$tmp/units/orbit-hub.service" "$tmp/former.service"
+if TEST_COMMIT=refused bash "$tmp/refresh" 2>"$RT_TEST/err"; then
+    echo "FAIL: a guest without orbit-hub.service must be refused" >&2
+    exit 1
+fi
+grep -q "no orbit-hub.service" "$RT_TEST/err"
+[ "$(readlink "$RT_TEST/current")" = "$before" ]
+
+# One seeded with the former broker gets the bus in its place, and the Hub starts after the bus from then on.
+printf '[Unit]\nAfter=network-online.target nats-server.service\nWants=nats-server.service\n' >"$tmp/units/orbit-hub.service"
+rm "$tmp/units/orbit-bus.service" "$config"
 hub three root-2
+refresh $'orbit-bus\n'
+diff <(bash "$tmp/refresh" unit) "$tmp/units/orbit-bus.service"
+[ "$(cat "$tmp/units/orbit-hub.service")" = $'[Unit]\nAfter=network-online.target orbit-bus.service\nWants=orbit-bus.service' ]
+grep -q '^disable --now --quiet nats-server.service$' "$RT_TEST/events"
+[ -f "$config" ]
+
+# While a node holds the bus role, its agent runs the bus: the one beside the Hub is neither needed nor touched.
+python3 - "$tmp/hub.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE node_roles (node, role, status)")
+db.execute("INSERT INTO node_roles VALUES ('app-dev', 'bus', 'active')")
+db.commit()
+PY
+mv "$tmp/units/orbit-bus.service" "$tmp/former.service"
+rm "$config"
+hub five
+echo another >"$tmp/release/orbit-bus"
+refresh $'orbit-hub\n' orbit-bus orbit-bus
+[ ! -e "$config" ] && [ ! -e "$tmp/units/orbit-bus.service" ]
+mv "$tmp/former.service" "$tmp/units/orbit-bus.service"
+rm "$tmp/hub.db"
+hub three root-2
+refresh $'orbit-bus\norbit-hub\n'
 for unit in orbit-bus orbit-hub; do
     refresh "$unit"$'\n' "$unit"
     refresh '' "$unit" "$unit"
