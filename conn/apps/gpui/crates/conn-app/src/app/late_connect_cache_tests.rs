@@ -289,7 +289,6 @@ pub(crate) fn orbit_fetch(targets: Vec<OrbitServerTarget>, local_node: &str) -> 
             name: local_node.to_owned(),
             wireguard_ip: "127.0.0.1".to_owned(),
             profile: None,
-            profile_channel: None,
         },
         profiles: Vec::new(),
         settings: None,

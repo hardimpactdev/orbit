@@ -1,26 +1,59 @@
-//! Orbit Omega live invalidations over a single scoped NATS WebSocket.
+//! Orbit's live notices over its message bus.
+//!
+//! `GET /api/v1/realtime` says where the bus is and `POST /api/v1/realtime/auth` answers the ticket that lets the app in.
+//! A notice says only that something changed: the app reads what over HTTP. The bus keeps nothing, so after every gap
+//! the follower asks for all of it again.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures::StreamExt as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use orbit_bus_client::client::{Delivery, Event, Status};
+use orbit_bus_client::link::Tuning;
+use orbit_bus_client::proto::control::HubPresence;
+use orbit_bus_client::proto::{Endpoint, code};
+use orbit_bus_client::{Client, Config, Credentials, Error};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
-use tokio::sync::{broadcast, watch};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
-use url::Url;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::client::{OrbitTasksClient, TasksInvalidation};
-use super::hub::{HubRequest, HubTransport, platform_tls_config};
+use super::hub::{HubRequest, HubTransport};
 
 const BATCH: Duration = Duration::from_millis(250);
-const HANDSHAKE: Duration = Duration::from_secs(15);
-const RETRY: Duration = Duration::from_secs(5);
-const REFRESH_EARLY: Duration = Duration::from_secs(30);
-const GRANT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// How long the Hub may take to answer.
+const ANSWER: Duration = Duration::from_secs(15);
+/// The longest a ticket counts.
+const TICKET_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// How many notices wait for the batch.
+const HEARD: usize = 64;
+
+/// How long the follower waits on the bus. Tests shorten it.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// The pause between two looks at a bus that is away.
+    retry: Duration,
+    /// How long before its end a ticket is replaced.
+    refresh_early: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            retry: Duration::from_secs(5),
+            refresh_early: Duration::from_secs(30),
+        }
+    }
+}
 
 /// How often the follower reads the whole list again.
 pub const ORBIT_TASKS_REFRESH: Duration = Duration::from_secs(30);
+
+/// Whether notices arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TasksLiveStatus {
     Connecting,
@@ -28,21 +61,19 @@ pub enum TasksLiveStatus {
     Polling,
 }
 
-/// App-wide Orbit Hub realtime notice delivered over Orbit NATS (`EVENTS`) so Nodes, Instances, and profiles stay fresh in the background without
-/// polling.
+/// App-wide Orbit Hub notice, so that Nodes, Instances and profiles stay fresh in the background without polling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrbitRealtimeEvent {
     /// A Node or Instance was created, updated, woken, stopped, deployed, or removed.
     FleetChanged,
-    /// Re-read the bound profile after a notice or a poll without NATS.
+    /// Re-read the bound profile after a notice, or a poll without the bus.
     ProfileChanged,
     /// Orbit Hub updated the fleet-wide pull request projection.
     PullRequestsInvalidated,
     /// Orbit Hub committed an annotation change somewhere in the fleet, or the follower may
     /// have missed one. The notice is opaque: re-read `GET /api/v1/annotations` with the
     /// stored annotation cursor, and read the full list when Hub answers
-    /// `full_refresh_required`. The annotation cursor is separate from the realtime replay
-    /// sequence.
+    /// `full_refresh_required`.
     AnnotationsInvalidated,
 }
 
@@ -67,107 +98,41 @@ pub fn orbit_realtime_event(event: &str) -> Option<OrbitRealtimeEvent> {
     }
 }
 
-/// A JSON object, also from a string that holds one.
-fn realtime_object(value: &Value) -> Option<Map<String, Value>> {
-    match value {
-        Value::String(text) => realtime_object(&serde_json::from_str(text).ok()?),
-        Value::Object(map) => Some(map.clone()),
-        _ => None,
+/// What the Hub publishes for people's apps.
+#[derive(Debug, Deserialize)]
+struct Notice {
+    #[serde(rename = "type")]
+    kind: String,
+    /// The record; null when only one profile may know which one it is.
+    #[serde(default)]
+    id: Value,
+    /// The task the record belongs to.
+    #[serde(default)]
+    task_id: Value,
+}
+
+impl Notice {
+    /// What to read again about tasks, if anything.
+    fn task(&self) -> Option<TasksInvalidation> {
+        let number = |value: &Value| value.as_i64().filter(|id| *id > 0);
+        let id = match self.kind.as_str() {
+            "tasks.updated" => return Some(TasksInvalidation::List),
+            "task.created" | "task.updated" | "task.deleted" => {
+                number(&self.task_id).or_else(|| number(&self.id))
+            }
+            "agent_thread.updated" => number(&self.task_id),
+            "task_group.created" | "task_group.updated" => number(&self.id),
+            _ => None,
+        };
+        id.map(TasksInvalidation::Task)
     }
 }
 
-/// The invalidation a channel event asks for, if any.
-pub fn orbit_task_notice(event: &str, data: &Value) -> Option<TasksInvalidation> {
-    if event == "tasks.updated" {
-        return Some(TasksInvalidation::List);
-    }
-    let payload = realtime_object(data)?;
-    let id = match event {
-        "task.created" | "task.updated" | "task.deleted" => payload.get("task_id"),
-        "agent_thread.updated" => payload.get("task_group_id"),
-        "task_group.updated" | "task_group.created" => payload.get("id"),
-        _ => None,
-    }?;
-    let id = id.as_i64().filter(|id| *id > 0)?;
-    Some(TasksInvalidation::Task(id))
-}
-
-/// The invalidation a NATS record event asks for, if any, read from the envelope's `data`.
-/// A task group's own record ID stands in when its `data` has none.
-///
-/// `event` is any record envelope that serializes as Orbit's `RecordBroadcast` payload
-/// (`type`, `id`, `data`), such as the `EventEnvelope` this helper took before the
-/// `orbit-nats` pin was retired.
-pub fn nats_task_notice<T: serde::Serialize + ?Sized>(event: &T) -> Option<TasksInvalidation> {
-    let envelope = serde_json::to_value(event).ok()?;
-    let name = envelope.get("type")?.as_str()?;
-    let data = envelope.get("data").unwrap_or(&Value::Null);
-    orbit_task_notice(name, data).or_else(|| match name {
-        "task_group.created" | "task_group.updated" => {
-            let id = envelope.get("id")?.as_i64()?;
-            orbit_task_notice(name, &json!({ "id": id }))
-        }
-        _ => None,
-    })
-}
-
-/// The app-wide notice a NATS record event asks for, if any.
-///
-/// `event` is any record envelope that serializes with a `type` name, as
-/// [`nats_task_notice`] reads it.
-pub fn nats_realtime_event<T: serde::Serialize + ?Sized>(event: &T) -> Option<OrbitRealtimeEvent> {
-    let envelope = serde_json::to_value(event).ok()?;
-    orbit_realtime_event(envelope.get("type")?.as_str()?)
-}
-
-pub fn nats_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, NatsUrlError> {
-    let raw = match config.get("url") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(raw)) => raw,
-        Some(_) => return Err(NatsUrlError),
-    };
-    let raw = raw.trim();
-    let url = Url::parse(raw).map_err(|_| NatsUrlError)?;
-    if url.scheme() != "wss"
-        || !explicit_wss_authority(raw)
-        || url.host_str().is_none_or(str::is_empty)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(NatsUrlError);
-    }
-    Ok(Some(url))
-}
-
-/// Whether `raw` starts with an explicit `wss://` authority: the prefix (any ASCII case)
-/// followed by a host, not `/` or `\`, and no ASCII control character anywhere. URL parsing
-/// normalizes `wss:///host`, `wss://\host` and `wss:host` to `wss://host/`, and strips tabs and
-/// newlines before it reads the authority, so the parsed URL alone cannot tell them apart.
-fn explicit_wss_authority(raw: &str) -> bool {
-    !raw.bytes().any(|byte| byte.is_ascii_control())
-        && raw
-            .get(..6)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
-        && raw
-            .as_bytes()
-            .get(6)
-            .is_some_and(|next| *next != b'/' && *next != b'\\')
-}
-
-/// A realtime URL that is present but not a usable `wss://` URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("Realtime URL is not a wss:// URL")]
-pub struct NatsUrlError;
-
-/// A running follower. Dropping it stops the connection and the poll.
+/// A running follower. Dropping it leaves the bus and stops the poll.
 #[derive(Debug)]
 pub struct TasksFollower {
     status: watch::Receiver<TasksLiveStatus>,
     events: broadcast::Sender<OrbitRealtimeEvent>,
-    profile_channel: watch::Sender<Option<String>>,
-    profile_id: watch::Sender<Option<i64>>,
     task: JoinHandle<()>,
 }
 
@@ -177,37 +142,9 @@ impl TasksFollower {
         self.status.clone()
     }
 
-    /// Subscribes to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`) arriving
-    /// over Orbit NATS.
+    /// Subscribes to the app-wide notices, such as `FleetChanged` and `ProfileChanged`.
     pub fn subscribe_events(&self) -> broadcast::Receiver<OrbitRealtimeEvent> {
         self.events.subscribe()
-    }
-
-    /// Retains the legacy channel value for callers that persist it.
-    pub fn set_profile_channel(&self, channel: Option<String>) {
-        let normalized = channel
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty());
-        if *self.profile_channel.borrow() != normalized {
-            self.profile_channel.send_replace(normalized);
-        }
-    }
-
-    /// Reconnects when the bound profile changes.
-    pub fn set_profile_id(&self, id: Option<i64>) {
-        self.profile_id.send_if_modified(|previous| {
-            if *previous == id {
-                return false;
-            }
-            *previous = id;
-            true
-        });
-    }
-
-    /// Returns the most recently set private Conn profile channel, if any.
-    #[must_use]
-    pub fn current_profile_channel(&self) -> Option<String> {
-        self.profile_channel.borrow().clone()
     }
 }
 
@@ -217,268 +154,265 @@ impl Drop for TasksFollower {
     }
 }
 
-/// Starts one follower for Tasks, Fleet and the caller's bound profile.
+/// Starts one follower for tasks, the fleet and the caller's bound profile.
 pub fn follow_orbit_tasks(
     runtime: &tokio::runtime::Handle,
     client: OrbitTasksClient,
 ) -> TasksFollower {
+    follow_at(runtime, client, Pace::default())
+}
+
+fn follow_at(
+    runtime: &tokio::runtime::Handle,
+    client: OrbitTasksClient,
+    pace: Pace,
+) -> TasksFollower {
     let (sender, status) = watch::channel(TasksLiveStatus::Connecting);
     let (events, _) = broadcast::channel(64);
-    let (profile_channel, _) = watch::channel(None);
-    let (profile_id, profile_rx) = watch::channel(None);
-    let task = runtime.spawn(run(client, sender, events.clone(), profile_rx));
+    let (heard, inbox) = mpsc::channel(HEARD);
+    let listener = Listener {
+        transport: client.transport(),
+        status: sender,
+        heard,
+        pace,
+    };
+    let deliver = deliver(client, events.clone(), status.clone(), inbox);
+    let task = runtime.spawn(async move {
+        tokio::join!(listener.run(), deliver);
+    });
     TasksFollower {
         status,
         events,
-        profile_channel,
-        profile_id,
         task,
     }
 }
 
+/// Where the bus is.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Bus {
+    /// Empty when the Hub has no bus.
+    endpoints: Vec<Endpoint>,
+    /// The Fleet Root CA certificate, the only one the bus is checked against.
+    root: String,
+    subject: String,
+    /// Where the ticket comes from. The app asks only the path it knows.
+    auth_endpoint: String,
+}
+
+/// The Hub's answer to a request for a ticket.
 #[derive(Deserialize)]
 struct Grant {
-    token: String,
+    ticket: String,
     expires_at: u64,
-    replay: Option<Replay>,
 }
 
-#[derive(Deserialize)]
-struct Replay {
-    stream: String,
-    subject: String,
-    inbox_prefix: String,
-    after: u64,
-}
-
-async fn get_config(transport: &dyn HubTransport) -> Option<Map<String, Value>> {
-    let response = transport
-        .send(HubRequest::get("/realtime").at_root())
-        .await
-        .ok()?;
-    if response.status != 200 {
-        return None;
+impl Grant {
+    /// The ticket, and when to replace it.
+    fn read(&self, early: Duration) -> Option<(Vec<u8>, Instant)> {
+        let ticket = URL_SAFE_NO_PAD.decode(&self.ticket).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let left = Duration::from_secs(self.expires_at)
+            .saturating_sub(now)
+            .min(TICKET_LIFETIME);
+        // With a clock far ahead of the Hub's, a ticket looks old at once. That must not ask for one after another.
+        let wait = left.saturating_sub(early).max(early);
+        Some((ticket, Instant::now() + wait))
     }
-    let body: Value = serde_json::from_str(&response.body).ok()?;
-    body.get("data")?.as_object().cloned()
 }
 
-enum GrantError {
-    CursorUnavailable,
-    Unavailable,
+/// What came from the bus.
+#[derive(Debug)]
+enum Heard {
+    Notice(Notice),
+    /// Notices may be missing: everything has to be read again.
+    Gap,
 }
 
-async fn get_grant(
-    transport: &dyn HubTransport,
-    profile: Option<i64>,
-    after: Option<u64>,
-) -> Result<Grant, GrantError> {
-    let body = profile.map_or_else(
-        || json!({}),
-        |profile| json!({"profile": profile, "replay": {"after": after}}),
-    );
-    let response = transport
-        .send(
-            HubRequest::post("/realtime/auth")
-                .at_root()
-                .with_body(body.to_string()),
-        )
-        .await
-        .map_err(|_| GrantError::Unavailable)?;
-    let value: Value = serde_json::from_str(&response.body).map_err(|_| GrantError::Unavailable)?;
-    if response.status != 200 {
-        return Err(
-            if response.status == 409 && value["error"]["code"] == "realtime.cursor_unavailable" {
-                GrantError::CursorUnavailable
-            } else {
-                GrantError::Unavailable
-            },
-        );
-    }
-    serde_json::from_value(value["data"].clone()).map_err(|_| GrantError::Unavailable)
+/// Whether the bus turned the app away for its ticket.
+fn refuses_ticket(status: &Status) -> bool {
+    let code = status.last_error.as_ref().and_then(Error::code);
+    status.connected.is_none() && matches!(code, Some(code::TICKET_EXPIRED | code::TICKET_INVALID))
 }
 
-#[derive(Default)]
-struct Cursor {
-    scope: Option<(String, i64)>,
-    after: Option<u64>,
+/// Keeps the app on the bus and hands on what it hears.
+struct Listener {
+    transport: Arc<dyn HubTransport>,
+    status: watch::Sender<TasksLiveStatus>,
+    heard: mpsc::Sender<Heard>,
+    pace: Pace,
 }
 
-struct Live {
-    client: async_nats::Client,
-    subscription: async_nats::Subscriber,
-    lost: watch::Receiver<bool>,
-    replay: Option<Replay>,
-    inbox: Option<String>,
-    remaining: u16,
-    refresh_at: Instant,
-}
-
-async fn open(transport: &dyn HubTransport, cursor: &mut Cursor) -> Option<Live> {
-    let config = get_config(transport).await?;
-    if config.get("auth_endpoint")?.as_str()? != "/api/v1/realtime/auth" {
-        return None;
-    }
-    let url = nats_endpoint(&config).ok()??;
-    let fleet = config.get("subjects")?.get("fleet")?.as_str()?;
-    let prefix = fleet.strip_suffix(".events.>")?;
-    let profile = config["subjects"]["profile"].as_str().and_then(|subject| {
-        subject
-            .strip_prefix(prefix)?
-            .strip_prefix(".profiles.")?
-            .strip_suffix(".>")?
-            .parse()
-            .ok()
-    });
-    let scope = profile.map(|id| (prefix.to_owned(), id));
-    if cursor.scope != scope {
-        *cursor = Cursor { scope, after: None };
-    }
-    let grant = match get_grant(transport, profile, cursor.after).await {
-        Ok(grant) => grant,
-        Err(GrantError::CursorUnavailable) => {
-            cursor.after = None;
-            get_grant(transport, profile, None).await.ok()?
-        }
-        Err(GrantError::Unavailable) => return None,
-    };
-    if grant.token.is_empty() || grant.replay.is_some() != profile.is_some() {
-        return None;
-    }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let refresh_at = Instant::now()
-        + Duration::from_secs(grant.expires_at)
-            .checked_sub(now)?
-            .min(GRANT_LIFETIME)
-            .checked_sub(REFRESH_EARLY)?;
-    let (lost_tx, lost) = watch::channel(false);
-    // Give each socket one CONNECT credential. The follower issues a fresh grant after a
-    // disconnect, even if async-nats attempts to reconnect the old client first.
-    let token = std::sync::Mutex::new(Some(grant.token));
-    let mut options = async_nats::ConnectOptions::with_auth_callback(move |_| {
-        let auth = token
-            .lock()
-            .ok()
-            .and_then(|mut token| token.take())
-            .map(|token| {
-                let mut auth = async_nats::Auth::new();
-                auth.token = Some(token);
-                auth
-            })
-            .ok_or_else(|| async_nats::AuthError::new("A fresh Orbit realtime grant is required"));
-        std::future::ready(auth)
-    })
-    .tls_client_config(platform_tls_config().ok()?)
-    .ignore_discovered_servers()
-    .connection_timeout(HANDSHAKE)
-    .max_reconnects(1)
-    .name("conn")
-    .event_callback(move |event| {
-        if matches!(
-            event,
-            async_nats::Event::Disconnected | async_nats::Event::Closed
-        ) {
-            lost_tx.send_replace(true);
-        }
-        std::future::ready(())
-    });
-    if let Some(replay) = &grant.replay {
-        options = options.custom_inbox_prefix(&replay.inbox_prefix);
-    }
-    let client = options.connect(url.as_str()).await.ok()?;
-    let (subscription, inbox) = if let Some(replay) = &grant.replay {
-        let inbox = client.new_inbox();
-        let subscription = client.subscribe(inbox.clone()).await.ok()?;
-        cursor.after = Some(replay.after);
-        (subscription, Some(inbox))
-    } else {
-        (client.subscribe(fleet.to_owned()).await.ok()?, None)
-    };
-    client.flush().await.ok()?;
-    Some(Live {
-        client,
-        subscription,
-        lost,
-        replay: grant.replay,
-        inbox,
-        remaining: 0,
-        refresh_at,
-    })
-}
-
-const PULL_BATCH: u16 = 64;
-
-impl Live {
-    /// Reads one frame. A pull's count stays on the connection across select cancellations.
-    async fn next(&mut self) -> Option<(Option<u64>, Option<RecordNotice>)> {
+impl Listener {
+    async fn run(self) {
         loop {
-            if self.remaining == 0
-                && let (Some(replay), Some(inbox)) = (&self.replay, &self.inbox)
+            if let Some(bus) = self.get_config().await
+                && !bus.endpoints.is_empty()
+                && let Some((ticket, refresh_at)) = self.get_grant().await
             {
-                self.client
-                    .publish_with_reply(
-                        replay.subject.clone(),
-                        inbox.clone(),
-                        json!({"batch": PULL_BATCH}).to_string().into(),
-                    )
-                    .await
-                    .ok()?;
-                self.remaining = PULL_BATCH;
+                self.follow(&bus, ticket, refresh_at).await;
             }
-            let message = self.subscription.next().await?;
-            match message.status {
-                Some(async_nats::StatusCode::TIMEOUT | async_nats::StatusCode::NOT_FOUND) => {
-                    self.remaining = 0;
-                    continue;
-                }
-                Some(_) => return None,
-                None => {}
-            }
-            let Some(replay) = &self.replay else {
-                return Some((None, serde_json::from_slice(&message.payload).ok()));
-            };
-            self.remaining = self.remaining.checked_sub(1)?;
-            let message = async_nats::jetstream::Message {
-                message,
-                context: async_nats::jetstream::new(self.client.clone()),
-            };
-            let info = message.info().ok()?;
-            if info.stream != replay.stream {
-                return None;
-            }
-            return Some((
-                Some(info.stream_sequence),
-                serde_json::from_slice(&message.payload).ok(),
-            ));
+            self.set_status(TasksLiveStatus::Polling);
+            sleep(self.pace.retry).await;
         }
     }
-}
 
-#[derive(Deserialize)]
-struct RecordNotice {
-    #[serde(rename = "type")]
-    kind: String,
-    id: Value,
-    data: Value,
-}
+    /// The `data` of the Hub's answer.
+    async fn read<T: DeserializeOwned>(&self, request: HubRequest) -> Option<T> {
+        #[derive(Deserialize)]
+        struct Answer<T> {
+            data: T,
+        }
+        let sent = timeout(ANSWER, self.transport.send(request));
+        let response = sent.await.ok()?.ok()?;
+        if response.status != 200 {
+            return None;
+        }
+        let answer: Answer<T> = serde_json::from_str(&response.body).ok()?;
+        Some(answer.data)
+    }
 
-impl RecordNotice {
-    fn apply(self, pending: &mut Pending) {
-        let mut task = orbit_task_notice(&self.kind, &self.data);
-        if task.is_none()
-            && matches!(
-                self.kind.as_str(),
-                "task.created" | "task.updated" | "task.deleted"
-            )
-        {
-            task = orbit_task_notice(&self.kind, &json!({"task_id": self.id}));
+    async fn get_config(&self) -> Option<Bus> {
+        let bus: Bus = self.read(HubRequest::get("/realtime").at_root()).await?;
+        (bus.auth_endpoint == "/api/v1/realtime/auth").then_some(bus)
+    }
+
+    async fn get_grant(&self) -> Option<(Vec<u8>, Instant)> {
+        let request = HubRequest::post("/realtime/auth").at_root();
+        let grant: Grant = self.read(request).await?;
+        grant.read(self.pace.refresh_early)
+    }
+
+    fn set_status(&self, next: TasksLiveStatus) {
+        self.status
+            .send_if_modified(|status| std::mem::replace(status, next) != next);
+    }
+
+    async fn hand_on(&self, heard: Heard) {
+        // The receiver lives as long as `self`: one task runs both.
+        let _ = self.heard.send(heard).await;
+    }
+
+    /// Follows `bus` until it moved or refuses the subscription. The client connects again on its own.
+    async fn follow(&self, bus: &Bus, ticket: Vec<u8>, refresh_at: Instant) {
+        let started = Client::start(Config {
+            endpoints: bus.endpoints.clone(),
+            root: bus.root.clone(),
+            credentials: Credentials::Ticket(ticket),
+            tuning: Tuning::default(),
+        });
+        let client = match started {
+            Ok(client) => client,
+            Err(error) => {
+                log::warn!("Orbit's bus cannot be used: {error}");
+                return;
+            }
+        };
+        tokio::select! {
+            () = self.hear(&client, &bus.subject) => {}
+            () = self.watch_connection(&client) => {}
+            () = self.keep(&client, bus, refresh_at) => {}
         }
-        if let Some(task) = task {
-            pending.enqueue(task);
+    }
+
+    /// Hands on the notices, and each gap in them. Ends when the bus refuses the subscription.
+    async fn hear(&self, client: &Client, subject: &str) {
+        let Ok(mut notices) = client.subscribe(subject).await else {
+            return;
+        };
+        let mut hub = client.hub();
+        self.caught_up(client).await;
+        loop {
+            tokio::select! {
+                event = notices.next() => match event {
+                    Ok(Event::Item(Delivery::Message { payload, .. })) => {
+                        if let Ok(notice) = serde_json::from_slice(&payload) {
+                            self.hand_on(Heard::Notice(notice)).await;
+                        }
+                    }
+                    Ok(Event::Item(Delivery::Missed(_))) => self.hand_on(Heard::Gap).await,
+                    Ok(Event::Interrupted) => self.caught_up(client).await,
+                    Ok(Event::Current) => {}
+                    Err(_) => return,
+                },
+                // What the Hub had to say while it was away is lost. When this app was away itself, the subscription
+                // says so once it is open again.
+                Ok(()) = hub.changed() => {
+                    let online = *hub.borrow_and_update() != HubPresence::Offline;
+                    let live = *self.status.borrow() == TasksLiveStatus::Live;
+                    if online && live {
+                        self.hand_on(Heard::Gap).await;
+                    }
+                }
+            }
         }
-        if let Some(event) = orbit_realtime_event(&self.kind) {
-            pending.enqueue_orbit_event(event);
+    }
+
+    /// The subscription is open, and nothing before it was heard.
+    async fn caught_up(&self, client: &Client) {
+        // It may be lost again already. Then the next one counts.
+        if client.status().borrow().connected.is_some() {
+            self.set_status(TasksLiveStatus::Live);
+            self.hand_on(Heard::Gap).await;
         }
+    }
+
+    /// Shows that the app polls while it has no connection.
+    async fn watch_connection(&self, client: &Client) {
+        let mut status = client.status();
+        while status.changed().await.is_ok() {
+            if status.borrow_and_update().connected.is_none() {
+                self.set_status(TasksLiveStatus::Polling);
+            }
+        }
+    }
+
+    /// Replaces the ticket before it ends, or when the bus refuses it. Ends when the bus moved.
+    async fn keep(&self, client: &Client, bus: &Bus, mut refresh_at: Instant) {
+        let mut look_at = Instant::now();
+        loop {
+            tokio::select! {
+                () = sleep_until(refresh_at) => {}
+                () = async {
+                    sleep_until(look_at).await;
+                    self.trouble(client).await;
+                } => {}
+            }
+            if self.get_config().await.is_some_and(|now| now != *bus) {
+                return;
+            }
+            let refused = refuses_ticket(&client.status().borrow());
+            if refused || Instant::now() >= refresh_at {
+                refresh_at = self.refresh(client).await;
+            }
+            look_at = Instant::now() + self.pace.retry;
+        }
+    }
+
+    /// Waits until the bus refuses the ticket, or the Hub is not on the bus for a while. It never is while the bus itself
+    /// is away, and it is on another one when the bus moved.
+    async fn trouble(&self, client: &Client) {
+        let mut hub = client.hub();
+        let mut status = client.status();
+        loop {
+            let _ = hub.wait_for(|hub| *hub == HubPresence::Offline).await;
+            tokio::select! {
+                _ = hub.wait_for(|hub| *hub != HubPresence::Offline) => {}
+                _ = status.wait_for(refuses_ticket) => return,
+                () = sleep(self.pace.retry) => return,
+            }
+        }
+    }
+
+    /// Gives the client a new ticket and answers when to do so again.
+    async fn refresh(&self, client: &Client) -> Instant {
+        if let Some((ticket, refresh_at)) = self.get_grant().await {
+            // Without a connection this waits for one. The next connection uses the ticket either way.
+            let refreshed = timeout(self.pace.retry, client.refresh_ticket(ticket)).await;
+            if !matches!(refreshed, Ok(Err(Error::Refused(_)))) {
+                return refresh_at;
+            }
+        }
+        Instant::now() + self.pace.retry
     }
 }
 
@@ -493,6 +427,20 @@ struct Pending {
 }
 
 impl Pending {
+    fn hear(&mut self, heard: &Heard) {
+        match heard {
+            Heard::Gap => self.refresh_all(),
+            Heard::Notice(notice) => {
+                if let Some(task) = notice.task() {
+                    self.enqueue(task);
+                }
+                if let Some(event) = orbit_realtime_event(&notice.kind) {
+                    self.enqueue_orbit_event(event);
+                }
+            }
+        }
+    }
+
     fn enqueue(&mut self, target: TasksInvalidation) {
         self.batch = Some(match self.batch {
             None => target,
@@ -535,9 +483,7 @@ impl Pending {
         }
     }
 
-    /// Asks every consumer for an authoritative read. Runs on each new connection, which
-    /// covers a first connect, a reconnect after missed frames, and a replay cursor that
-    /// Orbit no longer retains (`realtime.cursor_unavailable`).
+    /// Asks every consumer for an authoritative read: after the first connect and after each gap.
     fn refresh_all(&mut self) {
         self.enqueue(TasksInvalidation::List);
         self.enqueue_orbit_event(OrbitRealtimeEvent::FleetChanged);
@@ -557,364 +503,55 @@ impl Pending {
     }
 }
 
-async fn run(
+/// Batches what was heard, and polls.
+async fn deliver(
     client: OrbitTasksClient,
-    status: watch::Sender<TasksLiveStatus>,
     events: broadcast::Sender<OrbitRealtimeEvent>,
-    mut profile: watch::Receiver<Option<i64>>,
+    status: watch::Receiver<TasksLiveStatus>,
+    mut heard: mpsc::Receiver<Heard>,
 ) {
-    let transport = client.transport();
-    let mut cursor = Cursor::default();
     let mut pending = Pending::default();
     let mut poll =
         tokio::time::interval_at(Instant::now() + ORBIT_TASKS_REFRESH, ORBIT_TASKS_REFRESH);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let mut live = tokio::select! {
-            result = timeout(HANDSHAKE, open(&*transport, &mut cursor)) => result.ok().flatten(),
-            Ok(()) = profile.changed() => continue,
-        };
-        status.send_replace(if live.is_some() {
-            TasksLiveStatus::Live
-        } else {
-            TasksLiveStatus::Polling
-        });
-        if live.is_some() {
-            pending.refresh_all();
-        }
-        let retry = live
-            .as_ref()
-            .map_or_else(|| Instant::now() + RETRY, |live| live.refresh_at);
-        let mut lost = live.as_ref().map(|live| live.lost.clone());
-        let disconnected = loop {
-            tokio::select! {
-                () = sleep_until(retry) => break false,
-                Ok(()) = profile.changed() => break false,
-                () = async {
-                    if let Some(lost) = &mut lost {
-                        let _ = lost.wait_for(|lost| *lost).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break true,
-                frame = async {
-                    match &mut live {
-                        Some(live) if live.replay.is_some() => {
-                            timeout(Duration::from_secs(12), live.next()).await.ok().flatten()
-                        }
-                        Some(live) => live.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => match frame {
-                    Some((sequence, event)) => {
-                        if let Some(event) = event {
-                            event.apply(&mut pending);
-                        }
-                        if sequence.is_some() {
-                            cursor.after = sequence;
-                        }
-                    }
-                    None => break true,
-                },
-                () = async {
-                    if let Some(deadline) = pending.batch_at {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => pending.flush(&client, &events),
-                _ = poll.tick() => {
-                    pending.poll(live.is_some());
-                    pending.flush(&client, &events);
+        let batch_at = pending.batch_at;
+        tokio::select! {
+            Some(heard) = heard.recv() => pending.hear(&heard),
+            () = async {
+                match batch_at {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
-            }
-        };
-        drop(live);
-        pending.flush(&client, &events);
-        if disconnected {
-            status.send_replace(TasksLiveStatus::Polling);
-            tokio::select! {
-                () = tokio::time::sleep(RETRY) => {}
-                _ = profile.changed() => {}
+            } => pending.flush(&client, &events),
+            _ = poll.tick() => {
+                let live = *status.borrow() == TasksLiveStatus::Live;
+                pending.poll(live);
+                pending.flush(&client, &events);
             }
         }
     }
 }
 
 #[cfg(test)]
+mod bus_tests;
+
+#[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use serde_json::json;
 
     use super::*;
     use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
 
-    struct Hub(Mutex<Vec<HubRequest>>);
-
-    impl HubTransport for Hub {
-        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
-            let mut requests = self.0.lock().unwrap();
-            assert!(request.root);
-            let result = match requests.len() {
-                0 => {
-                    assert_eq!(request.method, HubMethod::Get);
-                    assert_eq!(request.path, "/realtime");
-                    (
-                        200,
-                        json!({"data":{
-                            "url":"wss://nats.example.test:4223/", "subjects":{"fleet":"omega.events.>","profile":"omega.profiles.7.>"},
-                            "auth_endpoint":"/api/v1/realtime/auth",
-                        }}),
-                    )
-                }
-                1 | 2 => {
-                    assert_eq!(request.method, HubMethod::Post);
-                    assert_eq!(request.path, "/realtime/auth");
-                    let body: Value =
-                        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-                    assert_eq!(body["profile"], 7);
-                    if requests.len() == 1 {
-                        assert_eq!(body["replay"]["after"], 41);
-                        (409, json!({"error":{"code":"realtime.cursor_unavailable"}}))
-                    } else {
-                        assert!(body["replay"]["after"].is_null());
-                        // A grant with no replay payload must be refused for a bound profile.
-                        (
-                            200,
-                            json!({"data":{"token":"signed","expires_at":u64::MAX}}),
-                        )
-                    }
-                }
-                _ => panic!("unexpected call"),
-            };
-            requests.push(request);
-            Box::pin(async move {
-                Ok(HubResponse {
-                    status: result.0,
-                    body: result.1.to_string(),
-                })
-            })
-        }
+    fn notice(value: Value) -> Notice {
+        serde_json::from_value(value).unwrap()
     }
 
-    #[tokio::test]
-    async fn a_stale_scoped_cursor_is_replaced_through_the_grant_endpoint() {
-        let transport = Hub(Mutex::new(Vec::new()));
-        let mut cursor = Cursor {
-            scope: Some(("omega".to_owned(), 7)),
-            after: Some(41),
-        };
-        assert!(open(&transport, &mut cursor).await.is_none());
-        assert_eq!(transport.0.lock().unwrap().len(), 3);
-        assert!(cursor.after.is_none());
+    fn heard(pending: &mut Pending, value: Value) {
+        pending.hear(&Heard::Notice(notice(value)));
     }
 
-    #[test]
-    fn decodes_omega_events_and_refuses_insecure_or_secret_urls() {
-        let mut pending = Pending::default();
-        for event in [
-            json!({"type":"task.updated","id":4,"data":{"task_id":4}}),
-            json!({"type":"instance.updated","id":5,"data":{}}),
-            json!({"type":"conn.profile.updated","id":7,"data":{"profile_id":7,"version":8}}),
-        ] {
-            serde_json::from_value::<RecordNotice>(event)
-                .unwrap()
-                .apply(&mut pending);
-        }
-        assert_eq!(pending.batch, Some(TasksInvalidation::Task(4)));
-        assert!(pending.fleet_dirty && pending.profile_dirty);
-        for bad in [
-            "ws://nats.test",
-            "wss://nats.test?token=bad",
-            "wss:///nats.test",
-            "wss://user@nats.test",
-        ] {
-            let config = Map::from_iter([("url".to_owned(), json!(bad))]);
-            assert_eq!(nats_endpoint(&config), Err(NatsUrlError), "{bad}");
-        }
-    }
-
-    /// The `RecordBroadcast` envelope as `orbit-nats` 47c0ccc0 serialized it: `type`, an
-    /// untagged integer or string `id`, `at` and `data`.
-    #[derive(serde::Serialize)]
-    struct LegacyEnvelope {
-        #[serde(rename = "type")]
-        event_type: &'static str,
-        id: Value,
-        at: &'static str,
-        data: Value,
-    }
-
-    fn legacy(event_type: &'static str, id: Value, data: Value) -> LegacyEnvelope {
-        LegacyEnvelope {
-            event_type,
-            id,
-            at: "2026-12-12T00:00:00+00:00",
-            data,
-        }
-    }
-
-    #[test]
-    fn nats_task_notice_reads_data_first() {
-        let event = legacy("task.updated", json!(99), json!({"task_id": 7}));
-        assert_eq!(nats_task_notice(&event), Some(TasksInvalidation::Task(7)));
-        let event = legacy("task_group.updated", json!(99), json!({"id": 5}));
-        assert_eq!(nats_task_notice(&event), Some(TasksInvalidation::Task(5)));
-        let event = legacy("tasks.updated", json!("x"), Value::Null);
-        assert_eq!(nats_task_notice(&event), Some(TasksInvalidation::List));
-    }
-
-    #[test]
-    fn nats_task_notice_falls_back_to_a_task_group_record_id_only() {
-        for name in ["task_group.created", "task_group.updated"] {
-            assert_eq!(
-                nats_task_notice(&legacy(name, json!(12), json!({}))),
-                Some(TasksInvalidation::Task(12)),
-                "{name}"
-            );
-            for id in [json!(0), json!(-3), json!("12"), Value::Null] {
-                assert_eq!(
-                    nats_task_notice(&legacy(name, id.clone(), json!({}))),
-                    None,
-                    "{name} {id}"
-                );
-            }
-        }
-        for name in ["task.updated", "agent_thread.updated", "node.updated"] {
-            assert_eq!(
-                nats_task_notice(&legacy(name, json!(12), json!({}))),
-                None,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn nats_helpers_take_borrowed_unsized_values() {
-        let event = json!({"type": "task_group.created", "id": 4, "data": "{}"});
-        let borrowed: &Value = &event;
-        assert_eq!(nats_task_notice(borrowed), Some(TasksInvalidation::Task(4)));
-        let map: &Map<String, Value> = event.as_object().unwrap();
-        assert_eq!(nats_task_notice(map), Some(TasksInvalidation::Task(4)));
-        let raw: &str = "not an envelope";
-        assert_eq!(nats_task_notice(raw), None);
-        assert_eq!(nats_realtime_event(raw), None);
-        assert_eq!(nats_task_notice(&json!({"id": 4})), None);
-    }
-
-    #[test]
-    fn nats_realtime_event_uses_the_existing_classifier() {
-        for (name, expected) in [
-            ("node.updated", Some(OrbitRealtimeEvent::FleetChanged)),
-            ("instance.updated", Some(OrbitRealtimeEvent::FleetChanged)),
-            (
-                "deployment.finished",
-                Some(OrbitRealtimeEvent::FleetChanged),
-            ),
-            (
-                "conn.profile.updated",
-                Some(OrbitRealtimeEvent::ProfileChanged),
-            ),
-            (
-                "pull_request.invalidated",
-                Some(OrbitRealtimeEvent::PullRequestsInvalidated),
-            ),
-            (
-                "annotation.invalidated",
-                Some(OrbitRealtimeEvent::AnnotationsInvalidated),
-            ),
-            ("annotation.created", None),
-            ("annotations.invalidated", None),
-            ("task.updated", None),
-        ] {
-            let event = legacy(name, json!(1), json!({}));
-            assert_eq!(nats_realtime_event(&event), expected, "{name}");
-            assert_eq!(
-                nats_realtime_event(&event),
-                orbit_realtime_event(name),
-                "{name}"
-            );
-        }
-    }
-
-    /// Answers each realtime-auth request with the next `(status, body)` and records the request bodies.
-    struct GrantHub(Mutex<Vec<(u16, Value)>>, Mutex<Vec<Value>>);
-
-    impl HubTransport for GrantHub {
-        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
-            assert!(request.root);
-            assert_eq!(
-                (request.method, request.path.as_str()),
-                (HubMethod::Post, "/realtime/auth")
-            );
-            self.1
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
-            let (status, body) = self.0.lock().unwrap().remove(0);
-            Box::pin(async move {
-                Ok(HubResponse {
-                    status,
-                    body: body.to_string(),
-                })
-            })
-        }
-    }
-
-    /// The grants and refusals in the monorepo's `contracts/realtime-auth.json`, which Orbit's tests assert
-    /// against its replay provisioning, decode through the follower's own grant request.
-    #[tokio::test]
-    async fn grant_requests_decode_the_shared_realtime_auth_contract() {
-        let contract: Value =
-            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
-        let answers = [
-            "replay_grant",
-            "grant",
-            "cursor_unavailable",
-            "replay_unavailable",
-        ]
-        .map(|case| {
-            (
-                u16::try_from(contract[case]["status"].as_u64().unwrap()).unwrap(),
-                contract[case]["answer"].clone(),
-            )
-        });
-        let transport = GrantHub(Mutex::new(answers.to_vec()), Mutex::new(Vec::new()));
-
-        let Ok(grant) = get_grant(&transport, Some(1), Some(41)).await else {
-            panic!("the replay grant decodes");
-        };
-        let replay = grant.replay.expect("replay");
-        let expected = &contract["replay_grant"]["answer"]["data"];
-        assert_eq!(grant.token, expected["token"].as_str().unwrap());
-        assert_eq!(grant.expires_at, expected["expires_at"].as_u64().unwrap());
-        assert_eq!(
-            json!({"stream": replay.stream, "subject": replay.subject,
-                "inbox_prefix": replay.inbox_prefix, "after": replay.after}),
-            expected["replay"]
-        );
-
-        let Ok(fleet) = get_grant(&transport, None, None).await else {
-            panic!("the plain grant decodes");
-        };
-        assert!(fleet.replay.is_none() && fleet.token == "fixture-token");
-        assert!(matches!(
-            get_grant(&transport, Some(1), Some(41)).await,
-            Err(GrantError::CursorUnavailable)
-        ));
-        assert!(matches!(
-            get_grant(&transport, Some(1), Some(41)).await,
-            Err(GrantError::Unavailable)
-        ));
-
-        let sent = transport.1.lock().unwrap();
-        assert_eq!(
-            sent[0], contract["replay_request"],
-            "the request Orbit accepts"
-        );
-        assert_eq!(sent[1], json!({}));
-    }
-
-    /// Never sent: the follower only reads `invalidate` broadcasts in these tests.
+    /// Never asked: `flush` only broadcasts.
     struct Offline;
 
     impl HubTransport for Offline {
@@ -925,93 +562,161 @@ mod tests {
 
     /// Flushes `pending` and returns the app-wide notices it sent.
     fn flushed(pending: &mut Pending) -> Vec<OrbitRealtimeEvent> {
-        let client = OrbitTasksClient::new(std::sync::Arc::new(Offline));
+        let client = OrbitTasksClient::new(Arc::new(Offline));
         let (events, mut rx) = broadcast::channel(16);
         pending.flush(&client, &events);
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    fn notice(value: Value) -> RecordNotice {
-        serde_json::from_value(value).unwrap()
+    pub(super) const EVERYTHING: [OrbitRealtimeEvent; 4] = [
+        OrbitRealtimeEvent::FleetChanged,
+        OrbitRealtimeEvent::ProfileChanged,
+        OrbitRealtimeEvent::PullRequestsInvalidated,
+        OrbitRealtimeEvent::AnnotationsInvalidated,
+    ];
+
+    /// Answers the two realtime routes from the shared contract.
+    struct Contract(Value);
+
+    impl HubTransport for Contract {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            assert!(request.root && request.body.is_none());
+            let case = match (request.method, request.path.as_str()) {
+                (HubMethod::Get, "/realtime") => &self.0["config"],
+                (HubMethod::Post, "/realtime/auth") => &self.0["grant"],
+                other => panic!("unexpected call {other:?}"),
+            };
+            let answer = HubResponse {
+                status: case["status"].as_u64().unwrap().try_into().unwrap(),
+                body: case["answer"].to_string(),
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    fn listener(hub: impl HubTransport + 'static) -> (Listener, mpsc::Receiver<Heard>) {
+        let (heard, inbox) = mpsc::channel(HEARD);
+        let listener = Listener {
+            transport: Arc::new(hub),
+            status: watch::Sender::new(TasksLiveStatus::Connecting),
+            heard,
+            pace: Pace::default(),
+        };
+        (listener, inbox)
+    }
+
+    /// The answers and notices in `contracts/realtime-auth.json`, which Orbit's tests hold the Hub to.
+    #[tokio::test]
+    async fn grant_requests_decode_the_shared_realtime_auth_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
+        let (listener, _heard) = listener(Contract(contract.clone()));
+
+        let bus = listener.get_config().await.unwrap();
+        assert_eq!(bus.endpoints, ["quic://10.6.0.1:4470".parse().unwrap()]);
+        assert!(bus.root.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(bus.subject, "conn.events");
+        let (ticket, _) = listener.get_grant().await.unwrap();
+        assert_eq!(ticket, b"fixture-ticket");
+
+        let mut pending = Pending::default();
+        for value in contract["notices"].as_array().unwrap() {
+            heard(&mut pending, value.clone());
+        }
+        assert_eq!(pending.batch, Some(TasksInvalidation::Task(7)));
+        assert_eq!(flushed(&mut pending), EVERYTHING[..2]);
     }
 
     #[test]
-    fn annotation_invalidated_is_an_opaque_app_wide_notice() {
-        for data in [
-            json!({}),
-            Value::Null,
-            json!("{}"),
-            json!({"project_id": 3, "annotation_id": 9}),
+    fn a_notice_names_the_task_to_read_again() {
+        let task = |id| Some(TasksInvalidation::Task(id));
+        for (value, expected) in [
+            (
+                json!({"type": "tasks.updated", "id": null}),
+                Some(TasksInvalidation::List),
+            ),
+            (
+                json!({"type": "task.created", "id": 9, "task_id": 7}),
+                task(7),
+            ),
+            (json!({"type": "task.updated", "id": 7}), task(7)),
+            (json!({"type": "task.deleted", "id": 7}), task(7)),
+            (
+                json!({"type": "agent_thread.updated", "id": "t1", "task_id": 5}),
+                task(5),
+            ),
+            // A thread's own id is no task.
+            (json!({"type": "agent_thread.updated", "id": 5}), None),
+            (json!({"type": "task_group.created", "id": 12}), task(12)),
+            (json!({"type": "task_group.updated", "id": 12}), task(12)),
+            (json!({"type": "task_group.updated", "id": 0}), None),
+            (json!({"type": "task_group.updated", "id": "12"}), None),
+            (json!({"type": "task.updated", "id": -3}), None),
+            (json!({"type": "node.updated", "id": 5, "task_id": 5}), None),
         ] {
-            let mut pending = Pending::default();
-            notice(json!({"type":"annotation.invalidated","id":null,"data":data}))
-                .apply(&mut pending);
-            assert!(pending.annotations_dirty, "{data}");
-            assert!(pending.batch.is_none(), "no task invalidation for {data}");
-            assert!(!pending.pull_requests_dirty && !pending.fleet_dirty && !pending.profile_dirty);
-            assert!(pending.batch_at.is_some());
-            assert_eq!(
-                flushed(&mut pending),
-                [OrbitRealtimeEvent::AnnotationsInvalidated]
+            assert_eq!(notice(value.clone()).task(), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn an_event_type_names_the_app_wide_notice() {
+        use OrbitRealtimeEvent::{
+            AnnotationsInvalidated, FleetChanged, ProfileChanged, PullRequestsInvalidated,
+        };
+        for (kind, expected) in [
+            ("node.updated", Some(FleetChanged)),
+            ("instance.updated", Some(FleetChanged)),
+            ("conn.environment.updated", Some(FleetChanged)),
+            ("deployment.finished", Some(FleetChanged)),
+            ("conn.profile.updated", Some(ProfileChanged)),
+            ("profile.updated", Some(ProfileChanged)),
+            ("pull_request.invalidated", Some(PullRequestsInvalidated)),
+            ("annotation.invalidated", Some(AnnotationsInvalidated)),
+            ("annotation.created", None),
+            ("annotations.invalidated", None),
+            ("task.updated", None),
+        ] {
+            assert_eq!(orbit_realtime_event(kind), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn notices_in_one_batch_coalesce_and_keep_its_deadline() {
+        let mut pending = Pending::default();
+        for id in 0..5 {
+            heard(
+                &mut pending,
+                json!({"type": "annotation.invalidated", "id": id}),
             );
         }
-        let mut pending = Pending::default();
-        notice(json!({"type":"annotation.updated","id":4,"data":{}})).apply(&mut pending);
-        assert!(!pending.annotations_dirty && pending.batch_at.is_none());
-    }
-
-    #[test]
-    fn annotation_notices_in_one_batch_coalesce_into_one_refresh() {
-        let mut pending = Pending::default();
-        for _ in 0..5 {
-            notice(json!({"type":"annotation.invalidated","id":1,"data":{}})).apply(&mut pending);
-        }
-        notice(json!({"type":"pull_request.invalidated","id":1,"data":{}})).apply(&mut pending);
         let deadline = pending.batch_at;
-        notice(json!({"type":"annotation.invalidated","id":2,"data":{}})).apply(&mut pending);
-        assert_eq!(
-            pending.batch_at, deadline,
-            "later notices keep the first deadline"
+        assert!(deadline.is_some() && pending.batch.is_none());
+        heard(
+            &mut pending,
+            json!({"type": "pull_request.invalidated", "id": 1}),
         );
-        assert_eq!(
-            flushed(&mut pending),
-            [
-                OrbitRealtimeEvent::PullRequestsInvalidated,
-                OrbitRealtimeEvent::AnnotationsInvalidated
-            ]
-        );
-        assert!(pending.batch_at.is_none() && !pending.annotations_dirty);
-        assert!(
-            flushed(&mut pending).is_empty(),
-            "a flush sends each notice once"
-        );
-        notice(json!({"type":"annotation.invalidated","id":3,"data":{}})).apply(&mut pending);
-        assert_eq!(
-            flushed(&mut pending),
-            [OrbitRealtimeEvent::AnnotationsInvalidated],
-            "a notice after the flush starts a new batch"
-        );
+        assert_eq!(pending.batch_at, deadline);
+        assert_eq!(flushed(&mut pending), EVERYTHING[2..]);
+        assert!(pending.batch_at.is_none() && flushed(&mut pending).is_empty());
+
+        heard(&mut pending, json!({"type": "task.updated", "id": 1}));
+        heard(&mut pending, json!({"type": "task.updated", "id": 1}));
+        assert_eq!(pending.batch, Some(TasksInvalidation::Task(1)));
+        heard(&mut pending, json!({"type": "task.updated", "id": 2}));
+        assert_eq!(pending.batch, Some(TasksInvalidation::List));
     }
 
     #[test]
-    fn a_new_connection_or_lost_live_stream_recovers_annotations_with_a_full_read() {
-        // Every (re)connect, including one after `realtime.cursor_unavailable` reset the replay
-        // cursor, asks for an authoritative read, folded into any notices already pending.
+    fn a_gap_reads_everything_and_a_poll_what_no_notice_can_tell() {
         let mut pending = Pending::default();
-        notice(json!({"type":"annotation.invalidated","id":1,"data":{}})).apply(&mut pending);
-        pending.refresh_all();
-        assert_eq!(pending.batch, Some(TasksInvalidation::List));
-        assert_eq!(
-            flushed(&mut pending),
-            [
-                OrbitRealtimeEvent::FleetChanged,
-                OrbitRealtimeEvent::ProfileChanged,
-                OrbitRealtimeEvent::PullRequestsInvalidated,
-                OrbitRealtimeEvent::AnnotationsInvalidated
-            ]
+        heard(
+            &mut pending,
+            json!({"type": "annotation.invalidated", "id": 1}),
         );
+        pending.hear(&Heard::Gap);
+        assert_eq!(pending.batch, Some(TasksInvalidation::List));
+        assert_eq!(flushed(&mut pending), EVERYTHING);
 
-        // Polling without a live stream cannot hear notices, so each poll re-reads annotations.
         pending.poll(false);
         assert_eq!(
             flushed(&mut pending),
@@ -1020,9 +725,31 @@ mod tests {
                 OrbitRealtimeEvent::AnnotationsInvalidated
             ]
         );
-        // A live stream delivers notices, so its poll leaves annotations alone.
         pending.poll(true);
         assert_eq!(pending.batch, Some(TasksInvalidation::List));
         assert!(flushed(&mut pending).is_empty());
+    }
+
+    #[test]
+    fn a_ticket_is_replaced_early_but_never_at_once() {
+        let early = Pace::default().refresh_early;
+        let wait = |expires_at| {
+            let ticket = "dA".to_owned();
+            let (_, at) = Grant { ticket, expires_at }.read(early).unwrap();
+            at.saturating_duration_since(Instant::now())
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let usual = wait(now + 900);
+        assert!(usual > early * 28 && usual <= early * 29, "{usual:?}");
+        assert!(wait(u64::MAX) <= early * 29);
+        assert!(wait(0) > early / 2);
+        let malformed = Grant {
+            ticket: "not base64!".to_owned(),
+            expires_at: now + 900,
+        };
+        assert!(malformed.read(early).is_none());
     }
 }

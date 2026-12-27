@@ -808,25 +808,6 @@ impl ::std::convert::TryFrom<::std::string::String> for ProjectType {
         value.parse()
     }
 }
-///`RealtimeAuthRequest`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
-#[serde(deny_unknown_fields)]
-pub struct RealtimeAuthRequest {
-    ///The caller's bound Conn profile ID. Omit for fleet events only.
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub profile: ::std::option::Option<i64>,
-    ///Request a replay consumer for this grant. Requires `profile`.
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub replay: ::std::option::Option<RealtimeAuthRequestReplay>,
-}
-///Request a replay consumer for this grant. Requires `profile`.
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
-#[serde(deny_unknown_fields)]
-pub struct RealtimeAuthRequestReplay {
-    ///The last ORBIT_EVENTS stream sequence the client applied. Omit to start after the last retained event.
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub after: ::std::option::Option<i64>,
-}
 ///`RealtimeAuthResponse`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct RealtimeAuthResponse {
@@ -835,40 +816,26 @@ pub struct RealtimeAuthResponse {
 ///`RealtimeAuthResponseData`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct RealtimeAuthResponseData {
-    ///Grant expiry in Unix seconds.
+    ///Ticket expiry in Unix seconds.
     pub expires_at: i64,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub replay: ::std::option::Option<RealtimeAuthResponseDataReplay>,
-    pub token: ::std::string::String,
-}
-///Present only when the request asked for `replay`.
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct RealtimeAuthResponseDataReplay {
-    ///The resolved cursor. Delivery starts at `after + 1`.
-    pub after: i64,
-    ///The inbox prefix the client must use; pulls answered elsewhere are dropped.
-    pub inbox_prefix: ::std::string::String,
-    ///The JetStream stream the consumer reads.
-    pub stream: ::std::string::String,
-    ///Publish `{"batch": 1..64}` here with a reply inbox to pull events.
-    pub subject: ::std::string::String,
+    ///The signed ticket, unpadded base64url.
+    pub ticket: ::std::string::String,
 }
 ///`RealtimeInfo`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct RealtimeInfo {
-    ///POST here for a new WSS grant.
+    ///POST here for a ticket.
     pub auth_endpoint: RealtimeInfoAuthEndpoint,
-    ///Event types include `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`. The subject of each event is `<prefix>.events.<type>`.
+    ///Where the message bus is, such as `quic://10.6.0.1:4470`. Empty when the Hub knows none. Read it again when the bus stays unreachable: it may have moved.
+    pub endpoints: ::std::vec::Vec<::std::string::String>,
+    ///The notice types, such as `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`.
     pub events: ::std::vec::Vec<::std::string::String>,
-    ///Subject to subscribe to, `<prefix>.events.>`.
-    pub subject: ::std::string::String,
-    pub subjects: RealtimeInfoSubjects,
-    ///NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`.
-    #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub url: ::std::option::Option<::std::string::String>,
+    ///The Fleet Root CA certificate, PEM. The bus's certificate is under it.
+    pub root: ::std::string::String,
+    ///Subject to subscribe to.
+    pub subject: RealtimeInfoSubject,
 }
-///POST here for a new WSS grant.
+///POST here for a ticket.
 #[derive(
     ::serde::Deserialize,
     ::serde::Serialize,
@@ -919,14 +886,56 @@ impl ::std::convert::TryFrom<::std::string::String> for RealtimeInfoAuthEndpoint
         value.parse()
     }
 }
-///`RealtimeInfoSubjects`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-pub struct RealtimeInfoSubjects {
-    ///Fleet events subject, available with any realtime grant.
-    pub fleet: ::std::string::String,
-    ///The caller's Conn profile events subject, or null when the caller has no active profile binding. Subscribe with a grant for this profile.
-    #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub profile: ::std::option::Option<::std::string::String>,
+///Subject to subscribe to.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RealtimeInfoSubject {
+    #[serde(rename = "conn.events")]
+    ConnEvents,
+}
+impl ::std::fmt::Display for RealtimeInfoSubject {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::ConnEvents => f.write_str("conn.events"),
+        }
+    }
+}
+impl ::std::str::FromStr for RealtimeInfoSubject {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "conn.events" => Ok(Self::ConnEvents),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RealtimeInfoSubject {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RealtimeInfoSubject {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 ///`RealtimeShowResponse`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

@@ -508,65 +508,29 @@ fn profile_operations_decode_the_shared_contract() {
     );
 }
 
-/// `contracts/realtime-auth.json`: the replay request Conn sends, and the grants and refusals Orbit answers.
+/// `contracts/realtime-auth.json`: Conn asks without a body, and decodes the ticket Orbit answers.
 #[test]
-fn realtime_auth_asks_for_replay_and_decodes_the_grant() {
-    let contract = contract("realtime-auth.json");
-    let status = |case: &str| {
-        u16::try_from(contract[case]["status"].as_u64().expect("status")).expect("u16")
-    };
-    let ask = RealtimeAuth {
-        body: Some(types::RealtimeAuthRequest {
-            profile: Some(1),
-            replay: Some(types::RealtimeAuthRequestReplay { after: Some(41) }),
-        }),
-    };
+fn realtime_auth_asks_for_a_ticket_and_decodes_the_grant() {
+    let grant = &contract("realtime-auth.json")["grant"];
     assert_eq!(RealtimeAuth::PATH_TEMPLATE, "/api/v1/realtime/auth", "path");
+    assert!(RealtimeAuth.body().is_none(), "no body");
+    let decoded = RealtimeAuth::decode_success(200, &bytes(&grant["answer"])).expect("CONTRACT");
     assert_eq!(
-        serde_json::to_value(ask.body()).expect("body encodes"),
-        contract["replay_request"],
-        "request"
+        serde_json::to_value(&decoded).expect("re-encodes"),
+        grant["answer"],
+        "the grant keeps every field"
     );
-    assert!(
-        serde_json::from_value::<types::RealtimeAuthRequestReplay>(json!({"before": 1})).is_err(),
-        "the replay request takes `after` only"
-    );
-
-    for case in ["replay_grant", "grant"] {
-        let answer = &contract[case]["answer"];
-        let decoded = RealtimeAuth::decode_success(status(case), &bytes(answer))
-            .unwrap_or_else(|error| panic!("CONTRACT realtime-auth {case}: {error}"));
-        assert_eq!(
-            serde_json::to_value(&decoded).expect("re-encodes"),
-            *answer,
-            "{case} keeps every field"
-        );
-    }
-
-    for case in ["cursor_unavailable", "replay_unavailable"] {
-        let answer = &contract[case]["answer"];
-        let error = RealtimeAuth::decode_error(status(case), &bytes(answer))
-            .unwrap_or_else(|error| panic!("CONTRACT realtime-auth {case}: {error}"));
-        assert_eq!(
-            error.error.code,
-            answer["error"]["code"].as_str().expect("code"),
-            "{case}"
-        );
-    }
-    let stale = bytes(&contract["cursor_unavailable"]["answer"]);
+    let refusal = bytes(&json!({"error": {
+        "code": "node_access.required", "message": "The caller needs a grant to the Hub."
+    }}));
+    let refused = RealtimeAuth::decode_error(403, &refusal).expect("a documented refusal");
+    assert_eq!(refused.error.code, "node_access.required", "code");
     assert!(
         matches!(
-            RealtimeAuth::decode_error(500, &stale),
+            RealtimeAuth::decode_error(500, &refusal),
             Err(DecodeError::UnexpectedStatus(500))
         ),
-        "an undocumented error status is refused"
-    );
-    assert!(
-        matches!(
-            RealtimeAuth::decode_success(204, b""),
-            Err(DecodeError::UnexpectedStatus(204))
-        ),
-        "an undocumented status is refused"
+        "an undocumented status is no refusal"
     );
 }
 
@@ -690,12 +654,13 @@ fn conn_environment_session_decodes_every_documented_failure() {
 
 #[test]
 fn realtime_show_decodes_the_discovery_answer() {
-    let answer = br#"{"data":{"url":null,"subject":"orbit.events.>",
-        "subjects":{"fleet":"orbit.events.>","profile":"orbit.profiles.1.>"},
-        "auth_endpoint":"/api/v1/realtime/auth","events":["instance.updated"]}}"#;
-    let decoded = RealtimeShow::decode_success(200, answer).expect("discovery decodes");
-    assert!(decoded.data.url.is_none(), "no WSS URL configured");
-    assert_eq!(decoded.data.subject, "orbit.events.>", "fleet subject");
+    let config = &contract("realtime-auth.json")["config"]["answer"];
+    let decoded = RealtimeShow::decode_success(200, &bytes(config)).expect("discovery decodes");
+    assert_eq!(
+        serde_json::to_value(&decoded).expect("re-encodes"),
+        *config,
+        "the discovery answer keeps every field"
+    );
 }
 
 /// `contracts/hub-shared-operations/tests/instance-wake.json` (synthetic): the running `instance.wake`

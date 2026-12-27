@@ -450,7 +450,7 @@ pub(crate) struct ConnMacApp {
     /// terminal run a local shell; any launch Orbit may still connect waits for the Hub-confirmed
     /// server's `terminal.attach` instead.
     offline_demo: bool,
-    /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
+    /// App-owned Orbit Tasks client & shared realtime follower,
     /// independent of whether the Tasks panel is mounted.
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     /// Orbit task previews being opened in a Browser tab.
@@ -1391,10 +1391,6 @@ impl ConnMacApp {
         // The catalogue depends on the cached profile, or its absence.
         app.reload_panel_addons(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
-            // The realtime follower starts bound to the profile this device was bound to last
-            // time, so the launch read's bind changes nothing and opens no second connection.
-            app.orbit_tasks
-                .set_orbit_profile_id(app.orbit.snapshot.profile_id);
             app.sync_orbit_profile(
                 crate::orbit_sync::allow_startup_theme_adopt(),
                 crate::orbit_sync::ProfileTrigger::Startup,
@@ -1406,7 +1402,7 @@ impl ConnMacApp {
             if let Some(rx) = app.orbit_tasks.subscribe_task_invalidations() {
                 Self::pump_panel_route_invalidations(rx, cx);
             }
-            Self::start_orbit_profile_channel_renewal(cx);
+            Self::start_orbit_profile_renewal(cx);
             Self::start_project_sync_refresh(cx);
         }
         app

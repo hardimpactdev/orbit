@@ -3069,7 +3069,6 @@ fn legacy_mcp_actions_refuse_an_mcp_addon_registration_without_the_bridge(cx: &m
                 settings_version: 2,
                 updated_at: "2026-12-09T12:00:00Z".to_owned(),
             }),
-            profile_channel: Some("private-conn-profile.abc123".to_owned()),
         },
         profiles: Vec::new(),
         settings: Some(conn_desktop::orbit::OrbitProfileSettings {
@@ -3555,7 +3554,6 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
                 settings_version: 2,
                 updated_at: "2026-11-29T19:00:00Z".to_owned(),
             }),
-            profile_channel: Some("private-conn-profile.abc123".to_owned()),
         },
         profiles: Vec::new(),
         settings: Some(conn_desktop::orbit::OrbitProfileSettings {
@@ -3619,7 +3617,6 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
                 settings_version: 3,
                 updated_at: "2026-11-29T19:01:00Z".to_owned(),
             }),
-            profile_channel: Some("private-conn-profile.abc123".to_owned()),
         },
         profiles: Vec::new(),
         settings: Some(conn_desktop::orbit::OrbitProfileSettings {
@@ -3700,7 +3697,6 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
                     settings_version: version + 1,
                     updated_at: "2026-11-29T20:00:00Z".to_owned(),
                 }),
-                profile_channel: Some("private-conn-profile.abc123".to_owned()),
             },
             profiles: Vec::new(),
             settings: Some(conn_desktop::orbit::OrbitProfileSettings {

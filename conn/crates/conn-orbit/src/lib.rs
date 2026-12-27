@@ -2,10 +2,11 @@
 //! logic shared by `conn-gpui` (macOS) and the SwiftUI iOS app (via UniFFI).
 //!
 //! Clients reach `https://hub.orbit` over WireGuard with plain HTTPS and no credentials (the
-//! Hub identifies callers by their WireGuard address). Both HTTPS (`OrbitHub`) and Orbit
-//! NATS WebSockets (`realtime`) verify TLS via `rustls-platform-verifier`, which calls Apple's
-//! `Security.framework` (`SecTrustEvaluateWithError`) on both macOS and iOS so the Orbit root CA
-//! installed in the macOS Keychain or iOS device trust store is trusted without duplicating roots.
+//! Hub identifies callers by their WireGuard address). HTTPS (`OrbitHub`) verifies TLS via
+//! `rustls-platform-verifier`, which calls Apple's `Security.framework`
+//! (`SecTrustEvaluateWithError`) on both macOS and iOS so the Orbit root CA installed in the macOS
+//! Keychain or iOS device trust store is trusted without duplicating roots. Orbit's message bus
+//! (`realtime`) runs over QUIC and trusts only the Fleet Root CA that the Hub names over HTTPS.
 //!
 //! Typical use from a Tokio runtime:
 //!

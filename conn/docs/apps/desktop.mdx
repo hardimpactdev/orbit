@@ -10,7 +10,7 @@ description: "Conn for Mac: native macOS 120 fps Metal desktop application built
 GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, typing, and window resizing completely jank-free:
 
 1. **`conn-client` and `conn-orbit`** execute on a dedicated multi-threaded Tokio runtime.
-2. Incoming WebSocket RPC chunks and Orbit NATS WebSocket notices flow over bounded channels into pure reducers in **`crates/conn-state`**.
+2. Incoming WebSocket RPC chunks and Orbit message bus notices flow over bounded channels into pure reducers in **`crates/conn-state`**.
 3. Only changed snapshots notify GPUI entities on the main thread — never raw WebSocket parsing, SQL queries, or blocking disk I/O.
 
 ## Crate map

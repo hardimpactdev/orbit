@@ -124,6 +124,11 @@ pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
         path: &["nodes", "whoami", "enroll"],
     },
     HubCredentialEndpoint {
+        operation: "node-bus-certificate",
+        method: "POST",
+        path: &["nodes", "bus-certificate"],
+    },
+    HubCredentialEndpoint {
         operation: "metrics-credentials",
         method: "GET",
         path: &["metrics", "credentials"],

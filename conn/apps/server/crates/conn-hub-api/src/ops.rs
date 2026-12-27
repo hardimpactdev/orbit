@@ -491,19 +491,17 @@ impl crate::HubOperation for ProjectList {
         }
     }
 }
-///`POST /api/v1/realtime/auth`: Mint a realtime WebSocket grant
-#[derive(Debug, Clone)]
-pub struct RealtimeAuth {
-    pub body: Option<crate::types::RealtimeAuthRequest>,
-}
+///`POST /api/v1/realtime/auth`: Get a ticket for the message bus
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealtimeAuth;
 impl crate::HubOperation for RealtimeAuth {
     const ID: &'static str = "realtime-auth";
     const METHOD: crate::Method = crate::Method::Post;
     const PATH_TEMPLATE: &'static str = "/api/v1/realtime/auth";
     const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
     const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 409, 422, 503];
-    type Body = crate::types::RealtimeAuthRequest;
+    const ERROR_STATUSES: &'static [u16] = &[403, 422];
+    type Body = crate::NoBody;
     type Success = crate::types::RealtimeAuthResponse;
     type Error = crate::types::ErrorResponse;
     fn path(&self) -> String {
@@ -516,7 +514,7 @@ impl crate::HubOperation for RealtimeAuth {
         Vec::new()
     }
     fn body(&self) -> Option<&Self::Body> {
-        self.body.as_ref()
+        None
     }
     fn decode_success(
         status: u16,

@@ -9,8 +9,8 @@ use crate::orbit_sync::{ProfileFetchDone, ProfileRequest, ProfileTrigger};
 const PROJECT_SYNC_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl ConnMacApp {
-    /// Listens to app-wide Orbit Hub NATS notices (`FleetChanged`, `ProfileChanged`) on
-    /// the shared `private-orbit` WebSocket so Nodes, Instances, and profiles refresh live.
+    /// Listens to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`) so Nodes,
+    /// Instances, and profiles refresh live.
     pub(super) fn pump_orbit_realtime(
         mut events: tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>,
         cx: &mut Context<'_, Self>,
@@ -64,8 +64,8 @@ impl ConnMacApp {
         .detach();
     }
 
-    /// Checks the current profile binding periodically so the follower can pick up changes.
-    pub(super) fn start_orbit_profile_channel_renewal(cx: &mut Context<'_, Self>) {
+    /// Reads the current profile binding again periodically: no notice tells when it changed.
+    pub(super) fn start_orbit_profile_renewal(cx: &mut Context<'_, Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -211,7 +211,7 @@ impl ConnMacApp {
         self.shell.set_hub_environment_ids(ids);
     }
 
-    /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit NATS notices.
+    /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit notices.
     pub(super) fn refresh_orbit_fleet(&mut self, cx: &mut Context<'_, Self>) {
         // Tests count the request instead: the Hub is not there, and a Tokio task finishing
         // after a `#[gpui::test]` trips the next test's `TestScheduler`.
@@ -493,12 +493,10 @@ impl ConnMacApp {
                 if let Some(read) = result.project_sync.take() {
                     self.apply_project_sync(read, cx);
                 }
-                let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
                 let profile_was_known = self.orbit.panel_profile_known();
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
-                self.orbit_tasks.set_orbit_profile_id(profile_id);
                 self.sync_linked_environments(cx);
                 if effects.panels_changed || !profile_was_known {
                     self.reload_panel_addons(cx);
@@ -962,7 +960,6 @@ pub(crate) mod project_sync_tests {
                 name: account.to_owned(),
                 wireguard_ip: String::new(),
                 profile: None,
-                profile_channel: None,
             };
             let who = crate::orbit_sync::ConfirmedHubAccount::of(hub, &node).expect("confirmed");
             self.adopt_confirmed_account(&who, cx);

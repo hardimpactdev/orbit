@@ -4224,7 +4224,7 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 
 
 /**
- * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, its realtime follower, and shared Tokio runtime handle.
  */
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
@@ -4524,16 +4524,14 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func startProjectThread(target: FfiOrbitProjectTarget, text: String, listener: CoreListener) async throws  -> FfiStartedOrbitThread
     
     /**
-     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-     * `PROFILE_NOTICES`, plus a
-     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`: notices over Orbit's message bus,
+     * plus a 30 s poll) and forwards task/fleet/profile invalidations to `listener`.
      * Replaces any active follower.
      */
     func startRealtime(listener: OrbitListener) 
     
     /**
-     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+     * Stops Orbit's active realtime follower, if any. Safe to call more than once.
      */
     func stopRealtime() 
     
@@ -4705,7 +4703,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, its realtime follower, and shared Tokio runtime handle.
  */
 open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -5475,10 +5473,8 @@ open func startProjectThread(target: FfiOrbitProjectTarget, text: String, listen
 }
     
     /**
-     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-     * `PROFILE_NOTICES`, plus a
-     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`: notices over Orbit's message bus,
+     * plus a 30 s poll) and forwards task/fleet/profile invalidations to `listener`.
      * Replaces any active follower.
      */
 open func startRealtime(listener: OrbitListener)  {try! rustCall() {
@@ -5491,7 +5487,7 @@ open func startRealtime(listener: OrbitListener)  {try! rustCall() {
 }
     
     /**
-     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+     * Stops Orbit's active realtime follower, if any. Safe to call more than once.
      */
 open func stopRealtime()  {try! rustCall() {
         uniffiCallStatus in
@@ -5907,13 +5903,13 @@ public protocol OrbitListener: AnyObject, Sendable {
     func onTasksChanged(taskId: Int64?) 
     
     /**
-     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
+     * Fired when Orbit's realtime follower transitions between `Connecting`, `Live`, and
      * `Polling`.
      */
     func onRealtimeStatus(status: FfiTasksLiveStatus) 
     
     /**
-     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+     * Fired when a Node or Instance changed.
      */
     func onFleetChanged() 
     
@@ -6001,7 +5997,7 @@ open func onTasksChanged(taskId: Int64?)  {try! rustCall() {
 }
     
     /**
-     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
+     * Fired when Orbit's realtime follower transitions between `Connecting`, `Live`, and
      * `Polling`.
      */
 open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
@@ -6014,7 +6010,7 @@ open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
 }
     
     /**
-     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+     * Fired when a Node or Instance changed.
      */
 open func onFleetChanged()  {try! rustCall() {
         uniffiCallStatus in
@@ -31849,10 +31845,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 49625) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 43584) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 3298) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 47588) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 62133) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 5549) {
@@ -31903,10 +31899,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_tasks_changed() != 39529) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 18806) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 15385) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 28361) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 24396) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 28485) {

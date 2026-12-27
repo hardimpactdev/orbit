@@ -4,11 +4,11 @@ sequenceDiagram
   autonumber
   %% lane ClientA icon=desktop pill=writer tone=gray
   %% lane Orbit icon=gateway pill=authority tone=blue
-  %% lane NATS icon=workflow pill=realtime tone=green
+  %% lane Bus icon=workflow pill=realtime tone=green
   %% lane ClientB icon=mobile pill=peer-client tone=purple
   participant ClientA as Desktop (GPUI)<br/>conn-orbit · orbit_sync
   participant Orbit as Orbit Hub<br/>/api/v1/conn/profiles
-  participant NATS as Orbit NATS WSS<br/>ProfileUpdatedNotice
+  participant Bus as Orbit message bus<br/>conn.events
   participant ClientB as iPhone / Other Mac<br/>conn-ffi · conn-orbit
   ClientA->>Orbit: Identify node & bound profile<br/>GET /api/v1/conn/me
   %%> Request:
@@ -28,12 +28,12 @@ sequenceDiagram
   %%> - Sends an all-or-nothing `SectionPatch` carrying the expected base version for each modified section
   alt Base version matches
     Orbit-->>ClientA: 200 OK · updated section versions<br/>Settings persisted
-    Orbit->>NATS: Publish ProfileUpdatedNotice<br/>orbit.events.profile.{id}
+    Orbit->>Bus: Publish conn.profile.updated<br/>conn.events
     %%> Invalidation-only contract:
-    %%> - NATS WebSocket notices only carry invalidation metadata (`ProfileUpdatedNotice`), never secrets or full payloads
-    NATS-->>ClientB: Deliver invalidation notice<br/>coalesced over 250 ms
+    %%> - The notice is `{"type":"conn.profile.updated","id":null}`: it names no profile and holds no settings, and each app re-reads its own
+    Bus-->>ClientB: Deliver invalidation notice<br/>coalesced over 250 ms
     %%> Fallback safety:
-    %%> - If NATS WSS is disconnected, `conn-orbit::realtime` backs off from 2s to 60s and falls back to periodic 30s polling
+    %%> - While the bus is away, `conn-orbit::realtime` polls every 30s; once it is back it reads everything again, because the bus keeps nothing
     ClientB->>Orbit: Fetch authoritative settings<br/>GET /api/v1/conn/profiles/{id}/settings
     Orbit-->>ClientB: Updated settings & themes<br/>200 OK
     Note over ClientB: Apply new theme, workspaces, or panels<br/>live UI update without restart

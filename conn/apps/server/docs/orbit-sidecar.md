@@ -2,7 +2,7 @@
 
 Read routes for a process on the same host as a Conn Server: Orbit's agent (`orbit-agent`) in
 a task instance. The agent follows the server's events, pulls usage, line diffs, unpushed
-work and the task history export, and relays them to the Hub over NATS. **The Conn
+work and the task history export, and relays them to the Hub over the fleet's message bus. **The Conn
 Server never calls the Hub for these.** Code: `crates/conn-server/src/routes/orbit.rs`
 and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
 `task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.

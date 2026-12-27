@@ -21,7 +21,7 @@ Click any step inside a diagram to inspect its exact payload, invariants, and fa
     `delegate_task` → `PeerLinks` / `orbit_link.rs` → `delegate_task_launch` → 45 s follower loop → parent wake-up or cascading Stop.
   </Card>
   <Card title="Orbit Profile & Settings Sync" icon="refresh-cw" href="/flows/profile-sync">
-    WireGuard `GET /me` → pure `conn-orbit` section merges → `409` conflict rebase (3×) → NATS WSS `ProfileUpdatedNotice`.
+    WireGuard `GET /me` → pure `conn-orbit` section merges → `409` conflict rebase (3×) → message bus notice `conn.profile.updated`.
   </Card>
   <Card title="PHP & Laravel Go-to-Definition" icon="folder-code" href="/flows/files-definition">
     Files panel / `files_definition` → `InternalPaths` → `notify` watcher + 128-entry mtime cache → Phpactor RPC → `phpactor` + `laravel-lsp`.

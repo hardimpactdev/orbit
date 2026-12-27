@@ -8,7 +8,7 @@ recordings, fake providers and recording stubs. No check calls a model.
 - The monorepo's root `.github/workflows/ci.yml` decides from the full diff which checks run
   (`tools/ci-plan/surfaces.py`, shared with `monorepo/check.py`). It selects the Conn Server
   when a change touches `conn/apps/server/**`, `conn/rustfmt.toml`, `conn/.cargo/`, a crate
-  the server uses through a path dependency, Orbit's NATS wire (`crates/proto/`,
+  the server uses through a path dependency, Orbit's wire types (`crates/proto/`,
   `crates/hub-websockets/`), the release workflow's toolchain pin, or the CI definitions.
   A main push runs what its diff selects, unless a pull request already proved the same tree.
 - `conn-server-checks.yml` (`tools/check.sh`), called by `ci.yml`: two jobs, `--group rust`

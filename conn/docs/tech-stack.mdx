@@ -16,7 +16,7 @@ Conn prioritizes small binaries, low idle memory, shared typed contracts, and na
 | **Conn for Mac browser** | `cef-rs` (`conn-web`) loaded via `dlopen` + CDP (`conn-preview-driver`) | Shared Chromium runtime for collaborative browser tabs and web-panel add-ons. |
 | **Conn for Mac terminal** | `alacritty_terminal` (`conn-panel-terminal`) + server `pty-process` (`conn-terminal`) | Native GPU-rendered terminal attached to server-owned PTYs with scrollback. |
 | **Conn for iPhone UI** | SwiftUI + `DesignKit` + `ConnCore.xcframework` (UniFFI from `crates/conn-ffi`) | Reuses `conn-client`, `conn-state`, and `conn-orbit` verbatim from Rust. |
-| **Orbit Hub transport** | HTTPS + NATS WebSockets via `rustls-platform-verifier` | Uses macOS Keychain / iOS `SecTrustEvaluateWithError` / OS trust store directly for Orbit's Root CA. |
+| **Orbit Hub transport** | HTTPS via `rustls-platform-verifier`, notices over QUIC via `orbit-bus-client` | HTTPS uses macOS Keychain / iOS `SecTrustEvaluateWithError` / OS trust store directly for Orbit's Root CA. The bus trusts only the root the Hub names. |
 
 ## Crate inventory
 
@@ -26,7 +26,7 @@ Conn prioritizes small binaries, low idle memory, shared typed contracts, and na
 | --- | --- |
 | `conn-client` | Dedicated Tokio WebSocket client speaking `conn-ws` Effect RPC with `Ack` flow control and reconnect. |
 | `conn-state` | Pure Rust state reducers for workspaces, threads, turns, diffs, and panels (zero GPUI deps). |
-| `conn-orbit` | Orbit Hub client (`GET /me`, profiles/settings sync, Tasks board, Fleet discovery, NATS WSS follower, Project clone thread starts). |
+| `conn-orbit` | Orbit Hub client (`GET /me`, profiles/settings sync, Tasks board, Fleet discovery, message bus follower, Project clone thread starts). |
 | `conn-ffi` | UniFFI surface exposing `conn-client`, `conn-state`, `conn-orbit`, and question/task projections to SwiftUI on iOS. |
 | `conn-theme` | Theme definitions, light/dark palettes, contrast rules, and shell tokens. |
 | `conn-panel-proto` | Line-delimited JSON protocol on stdio between `ConnMacApp` and out-of-process declarative panels. |

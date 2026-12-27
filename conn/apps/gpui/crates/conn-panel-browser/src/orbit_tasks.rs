@@ -1,4 +1,4 @@
-//! App-level Orbit Tasks client and shared NATS realtime follower (`EVENTS` + `PROFILE_NOTICES`).
+//! App-level Orbit Tasks client and the shared follower of Orbit's live notices.
 //!
 //! Owned directly by `ConnMacApp` so Orbit fleet and profile notices stay alive even
 //! when the Tasks panel is not mounted, and shared with bundled web panels subscribing
@@ -30,7 +30,7 @@ fn build_client() -> Result<OrbitTasksClient, String> {
     OrbitTasksClient::live().map_err(|err| err.to_string())
 }
 
-/// Shared Orbit Tasks client + NATS realtime follower managed at app lifetime.
+/// Shared Orbit Tasks client and realtime follower, managed at app lifetime.
 pub struct OrbitTasksRuntime {
     client: Option<OrbitTasksClient>,
     follower: Option<TasksFollower>,
@@ -46,7 +46,7 @@ impl fmt::Debug for OrbitTasksRuntime {
 }
 
 impl OrbitTasksRuntime {
-    /// Starts the shared Orbit Tasks client and background NATS follower on [`conn_ui::RT`].
+    /// Starts the shared Orbit Tasks client and background follower on [`conn_ui::RT`].
     #[must_use]
     pub fn start() -> Self {
         let client = build_client().ok();
@@ -56,8 +56,7 @@ impl OrbitTasksRuntime {
         Self { client, follower }
     }
 
-    /// Creates a runtime backed by an explicit client (without starting a live NATS socket unless
-    /// desired) for unit tests.
+    /// Creates a runtime backed by an explicit client and without a follower, for unit tests.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn for_test_client(client: OrbitTasksClient) -> Self {
@@ -67,17 +66,10 @@ impl OrbitTasksRuntime {
         }
     }
 
-    /// Subscribes to app-wide Orbit Hub NATS events (`FleetChanged`, `ProfileChanged`).
+    /// Subscribes to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`).
     #[must_use]
     pub fn subscribe_orbit_events(&self) -> Option<broadcast::Receiver<OrbitRealtimeEvent>> {
         self.follower.as_ref().map(TasksFollower::subscribe_events)
-    }
-
-    /// Updates the profile binding used by the shared Orbit realtime follower.
-    pub fn set_orbit_profile_id(&self, profile_id: Option<i64>) {
-        if let Some(follower) = &self.follower {
-            follower.set_profile_id(profile_id);
-        }
     }
 
     /// Subscribes to task list/detail invalidation events emitted by the shared follower.

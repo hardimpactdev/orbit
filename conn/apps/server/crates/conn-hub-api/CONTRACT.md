@@ -92,8 +92,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 definitions). `conn-orbit` also sends `instance-wake` (`OrbitFleetClient::wake_instance`) and
 `conn-me` (`OrbitProfileClient::me`) with their definitions (`src/contract.rs`: method and path)
 and reads each answer with the definition first. An answer the definition does not document (an
-older Hub's node without `profile` or with its legacy `id`, `wireguard_ip` and
-`profile_channel`, another 2xx, an Operation state such as `waiting` or `interrupted`, an
+older Hub's node without `profile` or with its legacy `id` and `wireguard_ip`, another 2xx, an Operation state such as `waiting` or `interrupted`, an
 unlisted code, a body that is not the Hub's) is read with the earlier hand-written decoder,
 with the same result as before; nothing is sent again, and no wake starts on its own. Their
 other Hub calls still use hand-written decoders.
@@ -140,6 +139,6 @@ No route was added to Orbit's document for either release.
 | `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}` | all served (it called the two pairing routes until 2B-7) |
 | Orbit's Orbit Agent, `crates/agent/src/conn_guest/register.rs` at the repository root (Linux and Mac) | `POST /api/v1/conn/environments` (`conn-environment-register`) | served (7D-9a: registers the host Conn Server at start and before its admin session ends, from the Node's WireGuard address; 7D-9b removed the `t3-orbit-register` shell it replaced) |
 
-Orbit's `GET /conn/me` names the node and its profile only. `conn-orbit` decodes the node `id`,
-`wireguard_ip` and `profile_channel` it does not send as `0`, `""` and `None`. Profile events
-reach Conn through `realtime-show`'s `subjects.profile` and a `realtime-auth` profile grant.
+Orbit's `GET /conn/me` names the node and its profile only. `conn-orbit` decodes the node `id`
+and `wireguard_ip` it does not send as `0` and `""`. A changed profile reaches Conn as a notice
+without an id on the message bus that `realtime-show` names, with a `realtime-auth` ticket.
