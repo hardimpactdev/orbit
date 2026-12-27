@@ -31,13 +31,9 @@ RELEASE_PACKAGES = {
     "orbit-hub": "orbit-hub",
     "orbit-agent": "orbit-agent",
     "orbit-dns": "orbit-dns",
+    "orbit-bus": "orbit-bus",
 }
 BINARIES = tuple(RELEASE_PACKAGES)
-# The standalone DNS server reads no NATS and stays out of the agent shard.
-NATS_PACKAGES = {
-    "orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects",
-    "orbit-hub-schedules", "orbit-hub-websockets", "orbit-proto",
-}
 # Dynamic sharding splits for hosted Linux runners so full-workspace runs fan out across free
 # GitHub Team slots while small single-crate PRs only spawn the shard(s) they actually touch.
 # Any crate not in `orbit-hub` or AGENT_SHARD_PACKAGES automatically lands in the `crates`
@@ -50,11 +46,7 @@ EXT_SHARD_PACKAGES = frozenset({
     "orbit-ext-ai-router", "orbit-ext-analytics", "orbit-ext-conn", "orbit-ext-documents",
     "orbit-ext-factory", "orbit-ext-metrics", "orbit-ext-probe", "orbit-ext-probe-dependent",
     "orbit-ext-tasks", "orbit-ext-upcloud", "orbit-ext-vault", "orbit-extension",
-    "orbit-github-api", "orbit-github-repository", "orbit-broker-handoff", "orbit-hub-operations",
-})
-NATS_CORE_PACKAGES = frozenset({
-    "orbit-hub-core", "orbit-hub-projects", "orbit-hub-schedules",
-    "orbit-hub-websockets", "orbit-proto",
+    "orbit-github-api", "orbit-github-repository", "orbit-hub-operations",
 })
 CONFIG = surfaces.RUST_BUILD_CONFIG
 # The feature-gated Core YAML binary does not ship. Its sources select its offline
@@ -358,24 +350,6 @@ def rust_shards(packages, doctests, nightly):
     return shards
 
 
-def nats_shards(packages):
-    """Partition affected live NATS packages into 1-3 balanced shards (`core`, `agent-bin`, `hub-bin`)."""
-    nats_pkgs = [p for p in packages if p in NATS_PACKAGES]
-    core_pkgs = [p for p in nats_pkgs if p in NATS_CORE_PACKAGES]
-    bin_pkgs = [p for p in nats_pkgs if p not in NATS_CORE_PACKAGES]
-    shards = []
-    if core_pkgs:
-        shards.append({"id": "core", "packages": " ".join(core_pkgs)})
-    if "orbit-agent" in bin_pkgs:
-        shards.append({"id": "agent-bin", "packages": "orbit-agent"})
-    if "orbit-hub" in bin_pkgs:
-        shards.append({"id": "hub-bin", "packages": "orbit-hub"})
-    other_bins = [p for p in bin_pkgs if p not in ("orbit-agent", "orbit-hub")]
-    if other_bins:
-        shards.append({"id": "bins", "packages": " ".join(other_bins)})
-    return shards
-
-
 @dataclass
 class Plan:
     packages: list[str]
@@ -390,14 +364,13 @@ class Plan:
             "rust": bool(self.packages),
             "packages": " ".join(self.packages),
             "rust_shards": json.dumps(rust_shards(self.packages, self.doctests, self.nightly), separators=(",", ":")),
-            "nats_packages": " ".join(p for p in self.packages if p in NATS_PACKAGES),
-            "nats_shards": json.dumps(nats_shards(self.packages), separators=(",", ":")),
             "macos_agent": RELEASE_PACKAGES["orbit-agent"] in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
             "hub_changed": "orbit-hub" in self.releases,
             "agent_changed": "orbit-agent" in self.releases,
             "dns_changed": "orbit-dns" in self.releases,
+            "bus_changed": "orbit-bus" in self.releases,
             "docs": self.docs,
             "proof": self.proof,
             "core_yaml_nightly": self.nightly,
@@ -510,7 +483,7 @@ def orbit_jobs(result):
     outputs = result.outputs()
     rust = outputs["rust"] or outputs["core_yaml_nightly"]
     return {job for job, run in (
-        ("rust", rust), ("rust-clippy", rust), ("nats", bool(outputs["nats_packages"])),
+        ("rust", rust), ("rust-clippy", rust),
         ("macos-agent", outputs["macos_agent"]), ("docs", outputs["docs"]),
     ) if run}
 

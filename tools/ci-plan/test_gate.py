@@ -95,7 +95,7 @@ class GateTests(unittest.TestCase):
         self.assertTrue(check(needs(["rust"]), ["rust", "conn-watch"]))
 
     def test_orbit_only_merge_publishes_only_its_binaries(self):
-        selected = ["rust", "nats"]
+        selected = ["rust", "rust-clippy"]
         results = needs(selected, releases=("release-binaries", "publish"))
         self.assertEqual(check(results, selected, event="push", hub=True), [])
         # The agent changed: the macOS agent build is required as well.

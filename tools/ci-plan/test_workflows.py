@@ -396,7 +396,8 @@ class WorkflowTests(unittest.TestCase):
         step = next(s for s in job["steps"] if s.get("id") == "build")
         self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertEqual(step["env"]["ORBIT_HUB_BUILD_COMMIT"], "${{ github.sha }}")
-        self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
+        self.assertEqual(step["env"]["ORBIT_BUS_BUILD_COMMIT"], "${{ github.sha }}")
+        self.assertIn('"./assets/$binary" --version | grep -Fx "$binary $GITHUB_SHA"', step["run"])
         self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
             self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
@@ -427,6 +428,21 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         # A binary without the commit embedded fails the smoke check.
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_release_binaries_builds_and_smoke_checks_orbit_bus(self):
+        self.assertEqual(self.jobs["plan"]["outputs"]["bus_changed"], "${{ steps.release_plan.outputs.bus_changed }}")
+        for name in ("release-binaries", "publish"):
+            self.assertIn("needs.plan.outputs.bus_changed == 'true'", self.jobs[name]["if"], name)
+        self.assertNotIn("bus_changed", self.jobs["release-agent-darwin"]["if"])
+        verify = next(s for s in self.jobs["required"]["steps"] if s.get("name") == "Verify every stage")
+        self.assertEqual(verify["env"]["BUS_CHANGED"], "${{ needs.plan.outputs.bus_changed }}")
+        run, tmp, sha = self.run_linux_release_build(["orbit-bus"])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((tmp / "cargo.log").read_text(), "build --locked --release -p orbit-bus --bin orbit-bus\n")
+        asset = f"orbit-bus-{sha}-linux-x86_64"
+        self.assertEqual(sorted(p.name for p in (tmp / "assets").iterdir()), [asset, f"{asset}.sha256"])
+        run, _, _ = self.run_linux_release_build(["orbit-bus"], embed=False)
         self.assertNotEqual(run.returncode, 0)
 
     def test_a_dns_only_main_push_builds_and_publishes_linux_only(self):
@@ -660,7 +676,6 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(bool(eval_github_expression(test_packages["if"], {"matrix.shard.packages": value})), runs)
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["core_yaml_nightly"], "${{ steps.plan.outputs.core_yaml_nightly }}")
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["rust_shards"], "${{ steps.plan.outputs.rust_shards }}")
-        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["nats_shards"], "${{ steps.plan.outputs.nats_shards }}")
         # A selected macos-ipc or tooling job that is missing, skipped, cancelled or failed fails both
         # verdicts, for pull requests and merge groups alike; only success passes.
         for selected in (["macos-ipc"], ["screen-helpers"], ["tooling"], ["rust"]):
@@ -777,25 +792,6 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("uses", job)
                     else:
                         self.assertIsNone(runner_policy_problem(path.name, name, runner))
-
-    def test_the_live_nats_tests_run_on_the_pinned_server_only(self):
-        pin = re.search(r'NATS_SERVER_VERSION: &str = "([\d.]+)"', (ROOT / "crates/proto/src/nats.rs").read_text())[1]
-        self.assertIn(f"NATS={pin} ", (ROOT / "proofs/host/setup-vm.sh").read_text())
-        step = next(s for s in self.jobs["nats"]["steps"] if s.get("name") == "Install nats-server")
-        self.assertEqual(set(re.findall(r"v(\d+\.\d+\.\d+)", step["run"])), {pin})
-        for found, downloads in ((pin, False), ("2.15.1", True), (None, True)):
-            with self.subTest(found=found), tempfile.TemporaryDirectory() as folder:
-                stubs = {"curl": "echo asked >>curl.log; exit 7"}
-                if found:
-                    stubs["nats-server"] = f"echo 'nats-server: v{found}'"
-                for name, source in stubs.items():
-                    (Path(folder) / name).write_text(f"#!/bin/sh\n{source}\n")
-                    (Path(folder) / name).chmod(0o755)
-                env = {"PATH": f"{folder}:/usr/bin:/bin", "GITHUB_ENV": f"{folder}/env"}
-                result = subprocess.run([linux_bash(), "-e", "-c", step["run"]], cwd=folder, env=env, capture_output=True, check=False)
-                self.assertEqual(result.returncode != 0, downloads, result.stderr)
-                self.assertEqual((Path(folder) / "curl.log").exists(), downloads)
-                self.assertEqual((Path(folder) / "env").exists(), not downloads)
 
     def test_the_proof_machines_are_reached_only_by_two_authors(self):
         workflow = load("proofs-spike.yml")
@@ -2851,7 +2847,7 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if step.get("name") == "Reuse warm self-hosted check target":
                     with self.subTest(job=job_name, warm_target=True):
-                        self.assertIn(job_name, {"rust", "rust-clippy", "nats", "macos-agent"})
+                        self.assertIn(job_name, {"rust", "rust-clippy", "macos-agent"})
                         self.assertIn("needs.plan.outputs.clean != 'true'", step["if"])
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
@@ -5266,7 +5262,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
 
     def test_release_outputs_and_apple_signing_plan_use_push_before(self):
         outputs = self.jobs["plan"]["outputs"]
-        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed"):
+        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed", "bus_changed"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
             self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
                              f"${{{{ steps.plan.outputs.{key} }}}}", key)
@@ -5282,12 +5278,12 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         env = {"PUSH_BEFORE": "b" * 40,
                "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
                "PLAN_HUB_CHANGED": "false",
-               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false"}
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "PLAN_BUS_CHANGED": "false"}
         status, outputs, _, log = run_step(script, env)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
                                   'hub_changed=false\n'
-                                  'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
+                                  'agent_changed=true\ndns_changed=false\nbus_changed=false\nsupplement_agent_base=\n')
 
     def test_canonical_main_push_supplements_from_builds_main(self):
         script = self.plan_steps["release_plan"]["run"]
@@ -5297,7 +5293,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_SHA": "c" * 40,
             "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
             "PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}",
-            "PLAN_HUB_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
+            "PLAN_HUB_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false", "PLAN_BUS_CHANGED": "false",
         }
         expected = (
             'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'

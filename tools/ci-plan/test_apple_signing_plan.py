@@ -944,7 +944,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(conn_release["artifacts"], {})
                 self.assertEqual(conn_release["current_releases"], [])
 
-        agent_jobs = {"lint", "macos-agent", "nats", "rust", "rust-clippy"}
+        agent_jobs = {"lint", "macos-agent", "rust", "rust-clippy"}
         script_jobs = {
             path: agent_jobs | {"tooling"} | ({"conn-ios"} if path.startswith("conn/") else set())
             for path in ios_scripts

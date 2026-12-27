@@ -13,7 +13,7 @@ from test_surfaces import documents
 import surfaces
 from plan import (
     PROOF, Workspace, changed_paths, has_rust_doctests, inline_test_spans,
-    nats_shards, orbit_jobs, outputs, plan, run, rust_shards,
+    orbit_jobs, outputs, plan, run, rust_shards,
 )
 
 NAMES = {
@@ -155,7 +155,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_the_core_yaml_nightly_updater_selects_only_its_check(self):
         """The updater's sources and the files they include select its feature-enabled clippy and tests
-        only: no package, release, NATS or macOS job. Library changes stay conservative and select it too."""
+        only: no package, release or macOS job. Library changes stay conservative and select it too."""
         from unittest.mock import patch
         with patch.dict(NAMES, {"orbit-core-yaml": "crates/core-yaml"}), \
                 patch.dict(EDGES, {"orbit-agent": EDGES["orbit-agent"] + [("orbit-core-yaml", None)]}):
@@ -174,7 +174,7 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(library.nightly)
         self.assertTrue({"orbit-core-yaml", "orbit-agent"} <= set(library.packages))
         self.assertIn("orbit-agent", library.releases)
-        self.assertEqual(orbit_jobs(library), {"rust", "rust-clippy", "nats", "macos-agent"})
+        self.assertEqual(orbit_jobs(library), {"rust", "rust-clippy", "macos-agent"})
         mixed = plan(workspace, None, {"crates/core-yaml/src/bin/nightly/main.rs", "crates/macros/src/lib.rs"})
         self.assertTrue(mixed.nightly)
         self.assertNotIn("orbit-core-yaml", mixed.packages)
@@ -223,19 +223,18 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(result.releases, ["orbit-hub"])
                 self.assertEqual(result.docs, file.startswith("docs/"))
 
-    def test_platform_and_nats_jobs_follow_affected_packages(self):
-        for path, macos, nats in (
-            ("docs/start.mdx", False, ""),
-            ("docs/openapi.json", False, "orbit-hub"),
-            ("crates/shared/src/lib.rs", True, "orbit-agent orbit-hub"),
-            ("crates/agent/tests/local.rs", True, "orbit-agent orbit-hub"),
-            (".github/workflows/ci.yml", True, "orbit-agent orbit-hub"),
+    def test_platform_jobs_follow_affected_packages(self):
+        for path, macos in (
+            ("docs/start.mdx", False),
+            ("docs/openapi.json", False),
+            ("crates/shared/src/lib.rs", True),
+            ("crates/agent/tests/local.rs", True),
+            (".github/workflows/ci.yml", True),
         ):
             with self.subTest(path=path):
                 result = plan(self.workspace, None, {path})
                 outputs = result.outputs()
                 self.assertEqual(outputs["macos_agent"], macos)
-                self.assertEqual(outputs["nats_packages"], nats)
                 if path.endswith("ci.yml"):
                     self.assertTrue(result.docs)
 
@@ -286,7 +285,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_contract_checkers_and_crates_release_nothing(self):
         for path in ("contracts/check-hub-api.sh", "contracts/check_boundaries.py",
-                     "contracts/target-notices/src/lib.rs", "contracts/gateway/v1.json"):
+                     "contracts/hub-openapi/src/lib.rs", "contracts/gateway/v1.json"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual(result.packages, [])
@@ -393,10 +392,9 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(result.releases, ["orbit-agent"])
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
-                self.assertIn("orbit-agent", out["nats_packages"])
                 self.assertFalse(out["hub_changed"])
                 selected = set(out["selected"].strip("[]").replace('"', "").split(","))
-                self.assertTrue({"rust", "nats", "macos-agent"} <= selected)
+                self.assertTrue({"rust", "macos-agent"} <= selected)
 
         # Test-only include under #[cfg(test)] runs orbit-agent tests without releasing.
         sel_test = surfaces.select({"conn/apps/ios/scripts/test_fixture.json"}, self.workspace.root)
@@ -438,12 +436,20 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(out["dns_changed"], "orbit-dns" in releases)
                 self.assertEqual(out["agent_changed"], "orbit-agent" in releases)
                 self.assertEqual(out["hub_changed"], "orbit-hub" in releases)
-                self.assertNotIn("orbit-dns", out["nats_packages"].split())
                 if path.startswith("crates/dns/"):
                     self.assertEqual(result.packages, ["orbit-dns"])
                     self.assertFalse(out["macos_agent"])
-                    self.assertEqual(out["nats_packages"], "")
                     self.assertEqual([s["id"] for s in rust_shards(result.packages, [], False)], ["crates"])
+
+    def test_orbit_bus_releases_on_its_own(self):
+        from unittest.mock import patch
+        with patch.dict(NAMES, {"orbit-bus": "crates/orbit-bus"}), \
+                patch.dict(EDGES, {"orbit-bus": [], "orbit-hub": EDGES["orbit-hub"] + [("orbit-bus", "dev")]}):
+            workspace = self.make_workspace(self.root / "bus")
+        result = plan(workspace, None, {"crates/orbit-bus/src/broker.rs"})
+        # The Hub's tests run a real bus, and its release holds none.
+        self.assertEqual((result.packages, result.releases), (["orbit-bus", "orbit-hub"], ["orbit-bus"]))
+        self.assertTrue(result.outputs()["bus_changed"])
 
     def test_the_change_that_introduces_a_binary_compares_nothing_with_base(self):
         base = self.make_workspace(self.root / "base")
@@ -472,7 +478,7 @@ class PlannerTests(unittest.TestCase):
         git("commit", "--quiet", "-m", "move")
         self.assertEqual(changed_paths(repo, "HEAD^"), {"old file", "new file", "gone"})
 
-    def test_rust_and_nats_shards_cover_every_package_and_doctest_without_gaps(self):
+    def test_rust_shards_cover_every_package_and_doctest_without_gaps(self):
         # Full workspace: the Hub splits 4-way with only hub-1 saving cache; agent, ext & crates separate.
         pkgs = [
             "orbit-agent", "orbit-firewall", "orbit-ext-tasks", "orbit-hub",
@@ -514,43 +520,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(len(nightly_only), 1)
         self.assertEqual((nightly_only[0]["id"], nightly_only[0]["packages"], nightly_only[0]["nightly"]),
                          ("crates", "", True))
-
-    def test_nats_packages_covers_every_live_nats_test_in_workspace(self):
-        repo_root = Path(__file__).resolve().parents[2]
-        crates_dir = repo_root / "crates"
-        declared = set()
-        for manifest in sorted(crates_dir.glob("*/Cargo.toml")):
-            crate_dir = manifest.parent
-            has_live_nats = any(
-                "fn live_nats_" in rs.read_text(errors="ignore")
-                for rs in crate_dir.rglob("*.rs")
-            )
-            if not has_live_nats:
-                continue
-            name = planner.read_toml(manifest)["package"]["name"]
-            declared.add(name)
-        self.assertIn("orbit-proto", declared)
-        missing = declared - planner.NATS_PACKAGES
-        self.assertEqual(missing, set(), f"Workspace crates with live_nats_ tests missing from NATS_PACKAGES: {sorted(missing)}")
-        sharded = {
-            pkg
-            for shard in nats_shards(sorted(declared))
-            for pkg in shard["packages"].split()
-        }
-        self.assertEqual(sharded, declared)
         self.assertEqual(rust_shards([], [], nightly=False), [])
-
-        # NATS splits into core, agent-bin, and hub-bin, emitting only non-empty shards.
-        n_full = nats_shards(["orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects", "other"])
-        self.assertEqual(n_full, [
-            {"id": "core", "packages": "orbit-hub-core orbit-hub-projects"},
-            {"id": "agent-bin", "packages": "orbit-agent"},
-            {"id": "hub-bin", "packages": "orbit-hub"},
-        ])
-        self.assertEqual(nats_shards(["orbit-agent"]), [{"id": "agent-bin", "packages": "orbit-agent"}])
-        self.assertEqual(nats_shards(["orbit-hub"]), [{"id": "hub-bin", "packages": "orbit-hub"}])
-        self.assertEqual(nats_shards(["orbit-hub-core"]), [{"id": "core", "packages": "orbit-hub-core"}])
-        self.assertEqual(nats_shards(["orbit-new-crate"]), [])
 
 
 if __name__ == "__main__":

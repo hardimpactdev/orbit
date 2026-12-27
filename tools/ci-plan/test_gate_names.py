@@ -54,7 +54,7 @@ class GateNames(unittest.TestCase):
         names = set(want["names"])
         for name in ("api::hub::tests::served_openapi_is_the_checked_in_document",
                      "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency",
-                     "realtime::replay::tests::replay_answers_match_the_shared_contract_fixture",
+                     "api::realtime::tests::realtime_answers_are_the_documented_and_the_shared_ones",
                      "conn_me_reads_the_shared_fixture",
                      "every_release_2214_operation_is_generated_or_unsupported",
                      "fleet::tests::wake_reads_the_shared_instance_wake_answers",

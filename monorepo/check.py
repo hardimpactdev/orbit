@@ -71,7 +71,6 @@ import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
 
 REMOTE_CONTROL = surfaces.REMOTE_CONTROL.rstrip("/")
-LIVE_NATS_ARGS = ("live_nats_", "--", "--ignored", "--test-threads=4")
 WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + [".", REMOTE_CONTROL]
 # Lockfiles that must not change during a check run (the fixture lockfile included).
 LOCKFILES = [f"{d}/Cargo.lock".removeprefix("./") for d in WORKSPACE_DIRS] + [
@@ -282,15 +281,6 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     if orbit.packages:
         steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",),
                              doctests=orbit.doctests, workspace=workspace)
-        nats = orbit.outputs()["nats_packages"].split()
-        if nats:
-            # Keep Cargo's feature unification across both runs so the live filter reuses test binaries.
-            live_packages = dict.fromkeys([*orbit.packages, *nats])
-            live_args = [arg for package in live_packages for arg in ("-p", package)]
-            steps.append(Step("orbit", "live NATS tests", ".",
-                              [*orbit_cargo(), "test", "--locked", *live_args, *LIVE_NATS_ARGS],
-                              needs="" if os.environ.get("ORBIT_TEST_NATS_SERVER") else "nats-server (ORBIT_TEST_NATS_SERVER)",
-                              kind="live"))
         if "orbit-agent" in orbit.packages:
             steps.append(Step("orbit", "macOS agent tests", ".", ["cargo", "test", "--locked", "--package", "orbit-agent", "--bin", "orbit-agent", "macos::"], needs="" if IS_MAC else "macos", kind="platform"))
     if orbit.nightly:
@@ -800,7 +790,7 @@ def digest(rel: str) -> str:
 # --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests of a
 # few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
 # proofs run on Hosted Draft PR CI's parallel runners
-# (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
+# (`rust` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
     ("api-contract", "contracts/check-hub-api.sh"),
     ("conn-server", "tools/check.sh --group flows"),
@@ -809,7 +799,6 @@ TASK_CHECK_DEFERRED = {
 LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("orbit", "test"),
     ("orbit", "doctests"),
-    ("orbit", "live NATS tests"),
     ("orbit-core-yaml-nightly", "test"),
     ("remote-control", "test"),
     ("conn-core", "test"),

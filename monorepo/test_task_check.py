@@ -31,7 +31,7 @@ nested = subprocess.run(["python3", "-c", "import os, sys; print(sys.version_inf
 open(__file__ + ".python", "w").write("\\n".join([nested, os.path.realpath(sys.executable), shim,
                                                   oct(os.stat(shim).st_mode & 0o777)]))
 open(__file__ + ".args", "w").write(" ".join(sys.argv[1:]))
-open(__file__ + ".env", "w").write("\\n".join([os.environ["PATH"], os.environ.get("ORBIT_TEST_NATS_SERVER", "-"),
+open(__file__ + ".env", "w").write("\\n".join([os.environ["PATH"], os.environ.get("ORBIT_TEST_SERVER", "-"),
                                                os.environ.get("CARGO_BUILD_JOBS", "-"),
                                                shutil.which("vp") or "-"]))
 # A scripted outcome: `check.py.exit` holds the exit code, and `check.py.report` a report to write for --report
@@ -67,36 +67,6 @@ LINUX_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 MAC_RUN_BODY = launcher("crates/agent/src/macos/vmpal/check.rs", "RUN_BODY")
 MAC_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 USER_FOLDERS = (".vite-plus/bin", ".local/bin", ".local/share/orbit-python/bin", ".cargo/bin", ".bun/bin")
-
-
-class LiveNatsPlanTests(unittest.TestCase):
-    def orbit_steps(self, nats, server="/bin/true"):
-        orbit = check.ci_plan.Plan(["orbit-proto", "orbit-hub"], [], [], False, False)
-        outputs = {**orbit.outputs(), "nats_packages": nats}
-        with patch.object(check, "selection", return_value=(orbit, check.surfaces.Selection())), \
-                patch.object(check.ci_plan.Plan, "outputs", return_value=outputs), \
-                patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": server}):
-            steps, _ = check.plan([])
-        return {step.label: step for step in steps if step.group == "orbit"}
-
-    def test_live_reuses_test_packages_and_appends_only_missing_packages(self):
-        for nats, extra in [("orbit-hub", []), ("orbit-agent orbit-hub", ["-p", "orbit-agent"])]:
-            with self.subTest(nats=nats):
-                steps = self.orbit_steps(nats)
-                live = steps["live NATS tests"]
-                self.assertEqual(live.needs, "")
-                packages = ["-p", "orbit-proto", "-p", "orbit-hub"]
-                self.assertEqual([arg for arg in steps["test"].argv if arg.startswith("orbit-")],
-                                 packages[1::2])
-                self.assertEqual(live.argv, [*check.orbit_cargo(), "test", "--locked", *packages, *extra,
-                                             "live_nats_", "--", "--ignored", "--test-threads=4"])
-
-    def test_no_live_step_without_nats_packages(self):
-        self.assertNotIn("live NATS tests", self.orbit_steps(""))
-
-    def test_missing_server_keeps_live_step_skipped(self):
-        live = self.orbit_steps("orbit-hub", server="")["live NATS tests"]
-        self.assertEqual(live.needs, "nats-server (ORBIT_TEST_NATS_SERVER)")
 
 
 class DirectTestReportTests(unittest.TestCase):
@@ -412,7 +382,7 @@ class TaskCheckTests(unittest.TestCase):
         self.git("commit", "-qm", text)
         return self.git("rev-parse", "HEAD")
 
-    def run_check(self, *args, base=None, mac=False, nats=None, tmpdir=None, report_path=None):
+    def run_check(self, *args, base=None, mac=False, server=None, tmpdir=None, report_path=None):
         # The documented command, started from a `docs` application folder.
         command = " ".join(["cd", shlex.quote(str(self.repo)), "&&"]
                            + ([f"TASK_CHECK_BASE={shlex.quote(base)}"] if base is not None else [])
@@ -422,8 +392,8 @@ class TaskCheckTests(unittest.TestCase):
         folder = str(self.repo / "docs")
         if mac:
             env = {"HOME": str(self.home), "USER": "agent", "PATH": MAC_SYSTEM_PATH}
-            if nats:
-                env["ORBIT_TEST_NATS_SERVER"] = nats
+            if server:
+                env["ORBIT_TEST_SERVER"] = server
             run = subprocess.run(["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "-ec",
                                   MAC_RUN_BODY, "orbit-check", folder, command], capture_output=True, text=True)
             # The body exits 0 and reports the command's status as its last line of standard error.
@@ -433,7 +403,7 @@ class TaskCheckTests(unittest.TestCase):
             # A runtime profile like Orbit's: its runtime folders first, then the inherited PATH.
             profile = self.tmp / "90-orbit-runtime.sh"
             profile.write_text(f'PATH={self.runtime}:/opt/orbit-runtime/bin:$PATH\nexport PATH VP_HOME=/x\n'
-                               + (f"export ORBIT_TEST_NATS_SERVER={shlex.quote(nats)}\n" if nats else ""))
+                               + (f"export ORBIT_TEST_SERVER={shlex.quote(server)}\n" if server else ""))
             env = {"HOME": str(self.home), "XDG_RUNTIME_DIR": "/run/user/1000", "CARGO_BUILD_JOBS": "3",
                    "USER": "agent", "LOGNAME": "agent", "PATH": LINUX_SYSTEM_PATH}
             run = subprocess.run(["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "-ec",
@@ -447,8 +417,8 @@ class TaskCheckTests(unittest.TestCase):
         return code, out, args_seen
 
     def seen_env(self):
-        path, nats, jobs, self.vp = (self.repo / "monorepo/check.py.env").read_text().split("\n")
-        return path.split(":"), nats, jobs
+        path, server, jobs, self.vp = (self.repo / "monorepo/check.py.env").read_text().split("\n")
+        return path.split(":"), server, jobs
 
     def test_both_launchers_keep_their_path_and_environment(self):
         self.git("update-ref", "refs/remotes/origin/main", self.first)
@@ -475,9 +445,9 @@ class TaskCheckTests(unittest.TestCase):
         for name, inherited in launchers.items():
             for mode, expected in (((), "run --strict --task-check"), (("--plan",), "plan --task-check")):
                 with self.subTest(launcher=name, mode=expected):
-                    code, out, seen = self.run_check(*mode, mac=name == "mac", nats="nats://127.0.0.1:4222")
+                    code, out, seen = self.run_check(*mode, mac=name == "mac", server="127.0.0.1:4222")
                     self.assertEqual((code, seen), (0, f"{expected} --diff {self.first}..{self.second}"), out)
-                    path, nats, jobs = self.seen_env()
+                    path, server, jobs = self.seen_env()
                     # The private python3 link, the launcher's PATH in its order, the user's tool folders it
                     # lacks, then the fallbacks not already there; each folder once, no relative entry.
                     rest = [d for d in (*user, "/opt/orbit-runtime/bin", "/usr/local/bin", "/usr/bin", "/bin",
@@ -486,7 +456,7 @@ class TaskCheckTests(unittest.TestCase):
                     # Both launchers clear TMPDIR, so the link is under /tmp.
                     self.assertTrue(path[0].startswith("/tmp/task-check."), path[0])
                     self.assertEqual(self.vp, str((self.runtime if name == "linux" else self.home / ".vite-plus/bin") / "vp"))
-                    self.assertEqual(nats, "nats://127.0.0.1:4222")
+                    self.assertEqual(server, "127.0.0.1:4222")
                     self.assertEqual(jobs, "3" if name == "linux" else "-")
 
     def test_a_relative_or_empty_path_entry_is_dropped(self):

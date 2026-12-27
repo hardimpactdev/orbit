@@ -101,57 +101,6 @@ jobs:
           for package in "${packages[@]}"; do affected+=(-p "$package"); done
           cargo nextest run --locked "${affected[@]}" --no-run --profile ci
 
-  rust-nats:
-    name: Warm NATS cache (${{ matrix.shard }})
-    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [core, agent-bin, hub-bin]
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          clean: true
-          persist-credentials: false
-      - run: rustup show active-toolchain
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
-        with:
-          tool: mold
-      - name: Configure fast linker (mold)
-        run: |
-          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-          fi
-      - id: cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: ci-nats-${{ matrix.shard }}-v3
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Warm NATS test build
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          pkgs="$(python3 -c '
-          import json, os, subprocess
-          out = subprocess.check_output(["python3", "tools/ci-plan/plan.py", "all"], text=True)
-          shards = json.loads(next(l.split("=", 1)[1] for l in out.splitlines() if l.startswith("nats_shards=")))
-          target = os.environ["SHARD"]
-          s = next(x for x in shards if x["id"] == target)
-          print(s["packages"])
-          ')"
-          read -ra packages <<< "$pkgs"
-          affected=()
-          for package in "${packages[@]}"; do affected+=(-p "$package"); done
-          cargo test --locked "${affected[@]}" --no-run
-
   rust-clippy:
     name: Warm Rust clippy cache
     if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'

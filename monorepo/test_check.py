@@ -94,11 +94,11 @@ class StrictRun(unittest.TestCase):
 
     def test_a_missing_tool_is_a_setup_failure_and_platform_and_live_steps_are_inapplicable(self):
         steps = [self.step("ran"), self.step("mac", needs="macos", kind="platform"),
-                 self.step("nats", needs="nats-server (ORBIT_TEST_NATS_SERVER)", kind="live"),
+                 self.step("server", needs="a server (ORBIT_TEST_SERVER)", kind="live"),
                  self.step("lint", needs="actionlint")]
         code, out, results = self.run_steps(steps)
         self.assertEqual(code, 2)
-        self.assertEqual(results, [("ran", "passed"), ("mac", "inapplicable"), ("nats", "inapplicable"),
+        self.assertEqual(results, [("ran", "passed"), ("mac", "inapplicable"), ("server", "inapplicable"),
                                    ("lint", "failed")])
         self.assertIn("INAPPLICABLE (platform)  [t] mac", out)
         self.assertIn("1 passed, 2 inapplicable (platform or live), 1 failed (0 check, 1 setup)", out)
@@ -325,8 +325,7 @@ class StrictRun(unittest.TestCase):
         kinds = {(s.label, s.needs, s.kind) for s in steps if s.needs}
         for label, needs, kind in kinds:
             with self.subTest(label):
-                expected = "live" if needs.startswith("nats-server") else (
-                    "platform" if "mac" in needs.lower() or needs.startswith("linux") else "tool")
+                expected = "platform" if "mac" in needs.lower() or needs.startswith("linux") else "tool"
                 self.assertEqual(kind, expected, needs)
 
     def cargo_failure(self, env, *argv):
@@ -387,11 +386,10 @@ class StrictRun(unittest.TestCase):
         from unittest.mock import patch
         paths = ["crates/agent/src/lib.rs", "docs/openapi.json"]
         for linux, mac in ((True, False), (False, True)):
-            with self.subTest(linux=linux), patch.object(check, "IS_LINUX", linux), patch.object(check, "IS_MAC", mac), \
-                    patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": "/bin/true"}):
+            with self.subTest(linux=linux), patch.object(check, "IS_LINUX", linux), patch.object(check, "IS_MAC", mac):
                 steps, _ = check.plan(paths)
-                orbit = [s for s in steps if s.group == "orbit" and s.label in ("clippy", "test", "live NATS tests")]
-                self.assertEqual(len(orbit), 3)
+                orbit = [s for s in steps if s.group == "orbit" and s.label in ("clippy", "test")]
+                self.assertEqual(len(orbit), 2)
                 for s in orbit:
                     self.assertEqual(s.argv[0], "dev/cargo.sh" if linux else "cargo", s.label)
                     self.assertEqual(s.needs, "")
@@ -858,7 +856,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/screen-transport"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/bus-client", "contracts/bus-proto", "contracts/github-pr",
+                                  "contracts/screen-transport"})
         # Orbit reaches contracts/ only for the operations its Hub answers from (the shared ones
         # and the Hub's own), the message bus's wire format and client, and the shared pure PR helpers. The crates sit below the root, so the root
         # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The
@@ -1072,13 +1071,6 @@ class SelectorOnRealGraphs(unittest.TestCase):
         result = select("contracts/github-pr/src/lib.rs")
         self.assertTrue(result.contracts and result.server and result.server_release)
         self.assertTrue({"conn-checks", "conn-server-checks", "conn-server-ci"} <= heavy(result))
-        # A contract crate no Conn workspace uses (target-notices since 2D-3 removed managed
-        # mode) runs only the contracts workspace and the boundary check, and releases nothing.
-        result = select("contracts/target-notices/src/lib.rs")
-        self.assertTrue(result.contracts)
-        self.assertFalse(result.server or result.server_release)
-        self.assertEqual(heavy(result), {"conn-checks"})
-        self.assertFalse(result.gpui or result.core or result.hub_api)
         # Fixtures and the API checker run the Hub API contract; a fixture conn-orbit's tests
         # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
         for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-hub-api.sh"):
@@ -1106,7 +1098,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             with self.subTest(path):
                 self.assertTrue(select(path).contracts)
         self.assertEqual(select("contracts/README.md").jobs(), set())
-        for paths in (["contracts/target-notices/src/lib.rs"], ["contracts/conn-me.json"],
+        for paths in (["contracts/hub-openapi/src/lib.rs"], ["contracts/conn-me.json"],
                       ["contracts/check-hub-api.sh"], ["contracts/check_boundaries.py"],
                       ["contracts/realtime-auth.json"]):
             with self.subTest(release=paths):
@@ -1114,7 +1106,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertEqual(orbit.releases, [])
         # The fixtures Orbit's inline test modules include run those crates' tests.
         orbit, _ = check.selection(["contracts/realtime-auth.json"])
-        self.assertTrue({"orbit-hub", "orbit-hub-core"} <= set(orbit.packages))
+        self.assertIn("orbit-hub", orbit.packages)
         orbit, _ = check.selection(["docs/openapi.json"])
         self.assertIn("orbit-hub", orbit.releases)
 
@@ -1255,7 +1247,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             "crates/hub-core/database/migrations/2026_12_20_190000_node_offline_since.rs",
             "crates/hub-core/src/converge.rs",
             "crates/hub-core/src/db.rs",
-            "crates/hub-core/src/nats_auth.rs",
+            "crates/hub-core/src/bus_access.rs",
             "crates/hub-core/src/presence.rs",
             "crates/hub-core/src/realtime.rs",
             "crates/hub-core/src/state.rs",
@@ -1296,7 +1288,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertNotIn("conn-gpui", selected)
         self.assertNotIn("conn-ios", selected)
         self.assertFalse(out["conn_core"] or out["conn_mac_macos"] or out["conn_mac_scripts"])
-        self.assertTrue({"rust", "rust-clippy", "nats", "macos-agent", "tooling"} <= set(selected))
+        self.assertTrue({"rust", "rust-clippy", "macos-agent", "tooling"} <= set(selected))
 
         # Changes GPUI and conn-orbit really depend on still select conn-gpui.
         shared_contract = select("contracts/hub-shared-operations/src/wire.rs")
@@ -1473,10 +1465,11 @@ class SelectorOnRealGraphs(unittest.TestCase):
             "crates/hub/src/main.rs",
             "crates/agent/src/lib.rs",
             "crates/dns/src/main.rs",
+            "crates/orbit-bus/src/main.rs",
             "monorepo/check.py",
         }
         orbit, selection = plan.plan_paths(ROOT, changed, "HEAD")
-        self.assertEqual(orbit.releases, ["orbit-hub", "orbit-agent", "orbit-dns"])
+        self.assertEqual(orbit.releases, ["orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus"])
         self.assertTrue(selection.full and selection.clean)
         with tempfile.TemporaryDirectory() as directory:
             switches = Path(directory) / "publishing.json"
@@ -1594,9 +1587,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
                             <= set(s.argv) and "run" not in s.argv for s in steps))
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/bin/nightly/main.rs"})
         out = check.ci_plan.outputs(orbit, selection)
-        self.assertEqual((json.loads(out["selected"]), out["releases"], out["nats_packages"], out["macos_agent"],
+        self.assertEqual((json.loads(out["selected"]), out["releases"], out["macos_agent"],
                           out["tooling_checks"], out["hub_inventory"]),
-                         (["lint", "remote-control", "rust", "rust-clippy", "tooling"], "[]", "", False, False, True))
+                         (["lint", "remote-control", "rust", "rust-clippy", "tooling"], "[]", False, False, True))
         # The library stays conservative (its dependents and both binaries) and runs the updater's check.
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/lib.rs"})
         out = check.ci_plan.outputs(orbit, selection)
@@ -2173,8 +2166,7 @@ esac
                 "contracts": ("conn-checks", "conn_contracts"),
                 "remote-control": ("remote-control", None),
                 "orbit-core-yaml-nightly": ("rust", "core_yaml_nightly"),
-                "orbit": (("nats", "nats_packages") if step.label == "live NATS tests" else
-                          ("rust-clippy" if "clippy" in step.label else "rust", "rust")),
+                "orbit": ("rust-clippy" if "clippy" in step.label else "rust", "rust"),
             }[step.group]
             if flag is not None:
                 self.assertTrue(outputs[flag], (paths, step))
@@ -2254,7 +2246,7 @@ esac
     def test_openapi_only_defers_heavy_tests_and_keeps_fast_lint_and_validators(self):
         doc = "docs/openapi.json"
         steps, _ = self.cli_steps(doc)
-        self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling", "conn-checks"})
+        self.assert_owners([doc], steps, {"rust", "docs", "tooling", "conn-checks"})
         local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
         deferred = {(s.group, s.label) for s in steps if s.deferred}
         self.assertTrue({("orbit", "fmt"), ("orbit", "clippy"),
@@ -2348,14 +2340,14 @@ esac
                 self.assertEqual(orbit_local[1].argv, ["dev/cargo.sh", "clippy", "--locked",
                                                        *(a for n in direct for a in ("-p", n)), "--tests", "--", "-D", "warnings"])
                 orbit_deferred = {s.label for s in steps if s.group == "orbit" and s.deferred}
-                self.assertTrue({"test", "live NATS tests", "reverse-dependent clippy"} <= orbit_deferred, orbit_deferred)
+                self.assertTrue({"test", "reverse-dependent clippy"} <= orbit_deferred, orbit_deferred)
                 omitted = [n for n in packages if n not in direct]
                 rev, = [s for s in steps if s.group == "orbit" and s.label == "reverse-dependent clippy"]
                 self.assertEqual(rev, check.Step(
                     "orbit", "reverse-dependent clippy", ".",
                     ["dev/cargo.sh", "clippy", "--locked", *(a for n in omitted for a in ("-p", n)),
                      "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
-                self.assert_owners(paths, steps, {"rust", "rust-clippy", "nats"})
+                self.assert_owners(paths, steps, {"rust", "rust-clippy"})
 
     def direct_tests(self, *paths):
         """The local unit test steps' arguments after `test --locked`, and the workspace test steps' reasons."""
@@ -2365,7 +2357,7 @@ esac
         reasons = {s.group: s.deferred for s in steps
                    if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"}
         for s in steps:
-            if s.label in ("doctests", "live NATS tests"):
+            if s.label == "doctests":
                 self.assertTrue(s.deferred or s.needs, s)
         return local, reasons
 
@@ -2384,7 +2376,7 @@ esac
             # An Orbit member too: tested once.
             ([github], {"contracts": ("contracts", ["-p", "orbit-github-pr", "--lib", "--bins"])}),
         ):
-            with self.subTest(paths=paths), patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": "/bin/true"}):
+            with self.subTest(paths=paths):
                 local, reasons = self.direct_tests(*paths)
                 self.assertEqual(local, expected)
                 self.assertTrue(set(expected) <= set(reasons))
@@ -2841,11 +2833,10 @@ exit "$STATUS"
         self.assertIn(f"SKIP  [orbit] test: {check.MAC_DEFERRED_REASON}", out)
 
     def test_an_agent_diff_runs_only_the_macos_agent_tests(self):
-        with patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": ""}):
-            steps = self.profiled("crates/agent/src/main.rs")
+        steps = self.profiled("crates/agent/src/main.rs")
         local, deferred, inapplicable = self.sets(steps)
         self.assertEqual(local, {("orbit", "macOS agent tests")})
-        self.assertTrue({("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test"), ("orbit", "live NATS tests")}
+        self.assertTrue({("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test")}
                         <= deferred, deferred)
         self.assertEqual(inapplicable, set())
         code, out, document = self.task_run(steps)
@@ -2927,7 +2918,6 @@ exit "$STATUS"
             self.assertEqual({(s.group, s.label, s.deferred) for s in steps if s.deferred},
                              {("api-contract", TaskCheckProfile.HUB_API, check.DEFERRED_REASON),
                               ("orbit", "test", check.DEFERRED_REASON),
-                              ("orbit", "live NATS tests", check.DEFERRED_REASON),
                               ("contracts", "test", check.DEFERRED_REASON)})
             # Only deferred steps on Linux: no executed step, a setup failure.
             code, out, document = self.task_run([s for s in steps if s.deferred])

@@ -254,7 +254,7 @@ class SelectorTests(unittest.TestCase):
                 self.assertEqual(result.jobs(), expected)
                 self.assertFalse(result.full or result.server_release)
         for path in ("contracts/hub-openapi/PROVENANCE.md", "contracts/hub-shared-operations/PROVENANCE.md",
-                     "contracts/target-notices/PROVENANCE.md", "contracts/README.md"):
+                     "contracts/README.md"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertEqual(result.jobs(), set())
@@ -498,7 +498,7 @@ class SelectorTests(unittest.TestCase):
             "crates/hub-core/database/migrations/2026_12_20_190000_node_offline_since.rs",
             "crates/hub-core/src/converge.rs",
             "crates/hub-core/src/db.rs",
-            "crates/hub-core/src/nats_auth.rs",
+            "crates/hub-core/src/bus_access.rs",
             "crates/hub-core/src/presence.rs",
             "crates/hub-core/src/realtime.rs",
             "crates/hub-core/src/state.rs",
@@ -730,7 +730,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(mixed.jobs(), {"macos-ipc", "tooling"})
         everything = surfaces.everything(self.root, "all")
         self.assertTrue(everything.macos_ipc and everything.static_php)
-        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "station-linux"})
+        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "macos-agent", "docs", "station-linux"})
         self.assertFalse(self.select("apps/other/x.txt").macos_ipc)
 
     def test_every_workflow_file_runs_the_release_tool_suite(self):
@@ -813,7 +813,7 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(proof.conn_jobs()["proofs_offline"])
         self.assertFalse(proof.tooling)
         self.assertFalse(self.select("docs/README.md").conn_jobs()["proofs_offline"])
-        for pinned in ("crates/proto/src/nats.rs", "crates/ext-metrics/src/exporters.rs"):
+        for pinned in ("crates/agent-database/src/server.rs", "crates/ext-metrics/src/exporters.rs"):
             self.assertTrue(self.select(pinned).proofs_offline, pinned)
         workflow = self.select(".github/workflows/proofs-spike.yml")
         self.assertTrue(workflow.proofs_offline)
@@ -959,7 +959,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_everything_selects_every_conn_job(self):
         jobs = everything(self.root, "").jobs()
-        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "station-linux"})
+        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "macos-agent", "docs", "station-linux"})
 
     def test_ios_swift_only_skips_rust_bindings_while_rust_or_project_edits_run_them(self):
         for path in ("conn/apps/ios/Conn/ThreadView.swift",

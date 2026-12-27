@@ -24,7 +24,7 @@ from unittest import mock
 
 import plan
 import release_selection as rs
-from release_selection import (CONN_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
+from release_selection import (BUS_LINUX, CONN_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
                                CONN_SERVER_DARWIN, CONN_SERVER_LINUX, AGENT_DARWIN, AGENT_LINUX)
 import surfaces
 
@@ -68,6 +68,7 @@ class InterfaceTests(unittest.TestCase):
             "agent-linux-x86_64": {"component": "agent", "platform": "linux-x86_64"},
             "agent-darwin-arm64": {"component": "agent", "platform": "darwin-arm64"},
             "dns-linux-x86_64": {"component": "dns", "platform": "linux-x86_64"},
+            "bus-linux-x86_64": {"component": "bus", "platform": "linux-x86_64"},
             "conn-server-linux-x86_64": {"component": "conn-server", "platform": "linux-x86_64"},
             "conn-server-darwin-arm64": {"component": "conn-server", "platform": "darwin-arm64"},
             "conn-darwin-arm64": {"component": "conn", "platform": "darwin-arm64"},
@@ -510,7 +511,7 @@ class ScenarioTests(unittest.TestCase):
                                   "conn/apps/server/crates/conn-engine/tools/t3-fixture-replay/check.mjs",
                                   "conn/apps/server/crates/conn-mcp/tools.implemented",
                                   "conn/apps/gpui/crates/conn-assets/tests/new_test.rs",
-                                  "contracts/target-notices/LICENSE"), set())
+                                  "contracts/hub-openapi/PROVENANCE.md"), set())
 
     def test_licence_and_notice_texts_alone_select_nothing_and_say_why(self):
         for path in (*UNEMBEDDED, *LEGAL_ELSEWHERE):
@@ -603,7 +604,6 @@ class ScenarioTests(unittest.TestCase):
         result = select("crates/dns/src/server.rs")
         self.assertSelects(result, dns, dns)
         self.assertEqual(result["artifacts"][DNS_LINUX], ["crates/dns/src/server.rs: release input of orbit-dns (plan.py)"])
-        self.assertNotIn("nats", result["checks"])
         # The zone the Hub builds and the agent and orbit-dns serve: every Orbit binary that links it.
         self.assertSelects(select("crates/vpn-zone/src/lib.rs"), {*HUB_AND_AGENTS, DNS_LINUX},
                            {*HUB_AND_AGENTS, DNS_LINUX})
@@ -612,9 +612,13 @@ class ScenarioTests(unittest.TestCase):
                            {AGENT_LINUX, AGENT_DARWIN})
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
-    def test_broker_handoff_selects_the_hub_and_agents(self):
-        # The Hub runs the handoff in-process for a local agentless broker; the Orbit Agent runs it on managed nodes.
-        self.assertSelects(select("crates/broker-handoff/src/lib.rs"), HUB_AND_AGENTS, HUB_AND_AGENTS)
+    def test_the_bus_server_releases_alone_and_its_wire_reaches_everybody_on_it(self):
+        result = select("crates/orbit-bus/src/broker.rs")
+        self.assertSelects(result, {BUS_LINUX}, {BUS_LINUX})
+        # The frames and the client: the server, the Hub, the agents, and both Conn apps through conn-orbit.
+        for path in ("contracts/bus-proto/src/lib.rs", "contracts/bus-client/src/client.rs"):
+            with self.subTest(path):
+                self.assertLessEqual({BUS_LINUX, *HUB_AND_AGENTS, CONN_MACOS, CONN_IOS}, set(select(path)["artifacts"]))
 
     def test_shared_runtime_selects_its_real_dependents(self):
         self.assertSelects(select("crates/proto/src/egress.rs"), HUB_AND_AGENTS, HUB_AND_AGENTS)

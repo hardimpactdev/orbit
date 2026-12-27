@@ -86,8 +86,6 @@ jobs:
       packages: ${{ steps.plan.outputs.packages }}
       rust_shards: ${{ steps.plan.outputs.rust_shards }}
       macos_agent: ${{ steps.plan.outputs.macos_agent }}
-      nats_packages: ${{ steps.plan.outputs.nats_packages }}
-      nats_shards: ${{ steps.plan.outputs.nats_shards }}
       doctests: ${{ steps.plan.outputs.doctests }}
       core_yaml_nightly: ${{ steps.plan.outputs.core_yaml_nightly }}
       docs: ${{ steps.plan.outputs.docs }}
@@ -98,6 +96,7 @@ jobs:
       hub_changed: ${{ steps.release_plan.outputs.hub_changed }}
       agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
       dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
+      bus_changed: ${{ steps.release_plan.outputs.bus_changed }}
       apple_sign_conn_server: ${{ steps.apple_signing_plan.outputs.apple_sign_conn_server }}
       apple_sign_agent: ${{ steps.apple_signing_plan.outputs.apple_sign_agent }}
       apple_sign_conn: ${{ steps.apple_signing_plan.outputs.apple_sign_conn }}
@@ -217,6 +216,7 @@ jobs:
           PLAN_HUB_CHANGED: ${{ steps.plan.outputs.hub_changed }}
           PLAN_AGENT_CHANGED: ${{ steps.plan.outputs.agent_changed }}
           PLAN_DNS_CHANGED: ${{ steps.plan.outputs.dns_changed }}
+          PLAN_BUS_CHANGED: ${{ steps.plan.outputs.bus_changed }}
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
@@ -230,8 +230,8 @@ jobs:
             python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
             exit
           fi
-          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
-            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
+          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nbus_changed=%s\nsupplement_agent_base=\n' \
+            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" "$PLAN_BUS_CHANGED" | tee -a "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
@@ -408,63 +408,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly
-
-  nats:
-    name: NATS integration (${{ matrix.shard.id }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'nats') && needs.plan.outputs.proved != 'true'
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON((needs.plan.outputs.nats_shards != '' && needs.plan.outputs.nats_shards != '[]') && needs.plan.outputs.nats_shards || '[{"id":"none","packages":""}]') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          clean: true
-          persist-credentials: false
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
-        with:
-          tool: mold
-      - name: Configure fast linker (mold)
-        run: |
-          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-          fi
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: needs.plan.outputs.clean != 'true'
-        with:
-          shared-key: ci-nats-${{ matrix.shard.id }}-v3
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install nats-server
-        working-directory: ${{ runner.temp }}
-        run: |
-          # Only the release every Orbit broker runs, whatever else the runner has.
-          if [[ "$(nats-server -v 2>/dev/null)" == "nats-server: v2.15.2" ]]; then
-            echo "ORBIT_TEST_NATS_SERVER=$(command -v nats-server)" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          archive=nats-server-v2.15.2-linux-amd64
-          curl --fail --silent --show-error --location --retry 3 -o "$archive.tar.gz" \
-            "https://github.com/nats-io/nats-server/releases/download/v2.15.2/$archive.tar.gz"
-          echo "67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff  $archive.tar.gz" | sha256sum --check
-          tar -xzf "$archive.tar.gz" "$archive/nats-server"
-          echo "ORBIT_TEST_NATS_SERVER=$PWD/$archive/nats-server" >> "$GITHUB_ENV"
-      - name: Run live NATS tests
-        env:
-          NATS_PACKAGES: ${{ matrix.shard.packages }}
-        run: |
-          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          read -ra packages <<< "$NATS_PACKAGES"
-          affected=()
-          for package in "${packages[@]}"; do affected+=(-p "$package"); done
-          cargo test --locked "${affected[@]}" live_nats_ -- --ignored --test-threads=1
 
   macos-agent:
     name: macOS agent
@@ -946,7 +889,7 @@ jobs:
   verdict:
     name: Checks verdict
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios]
+    needs: [plan, lint, rust, rust-clippy, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
@@ -1000,7 +943,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
-      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
+      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
     # Dedicated isolated main-only release builder on Beast (`orbit-linux-release`, Ubuntu 24.04 /
     # GLIBC 2.39, never shared with PR jobs); falls back to hosted `ubuntu-24.04` otherwise.
@@ -1123,6 +1066,7 @@ jobs:
           RELEASE_PACKAGES: ${{ needs.plan.outputs.release_packages }}
           ORBIT_HUB_BUILD_COMMIT: ${{ github.sha }}
           ORBIT_DNS_BUILD_COMMIT: ${{ github.sha }}
+          ORBIT_BUS_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -1131,7 +1075,7 @@ jobs:
           cargo_args=()
           for binary in "${binaries[@]}"; do
             case "$binary" in
-              orbit-hub|orbit-agent|orbit-dns)
+              orbit-hub|orbit-agent|orbit-dns|orbit-bus)
                 package=$(jq -er --arg binary "$binary" '.[$binary] | strings | select(length > 0)' <<<"$RELEASE_PACKAGES")
                 cargo_args+=(-p "$package" --bin "$binary")
                 ;;
@@ -1157,10 +1101,10 @@ jobs:
                 cp "assets/$asset" "assets/$former"
                 (cd assets && sha256sum "$former" > "$former.sha256")
                 ;;
-              orbit-dns)
-                cp "$target_dir/release/orbit-dns" assets/orbit-dns
-                ./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"
-                mv assets/orbit-dns "assets/$asset"
+              orbit-dns|orbit-bus)
+                cp "$target_dir/release/$binary" "assets/$binary"
+                "./assets/$binary" --version | grep -Fx "$binary $GITHUB_SHA"
+                mv "assets/$binary" "assets/$asset"
                 ;;
               orbit-agent)
                 asset="$asset.tar.gz"
@@ -1480,7 +1424,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
-      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
+      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
       && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
@@ -1552,7 +1496,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, lint, rust, rust-clippy, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -1604,6 +1548,7 @@ jobs:
           HUB_CHANGED: ${{ needs.plan.outputs.hub_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
+          BUS_CHANGED: ${{ needs.plan.outputs.bus_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
           APPLE_SIGN_CONN_SERVER: ${{ needs.plan.outputs.apple_sign_conn_server }}
           APPLE_SIGN_AGENT: ${{ needs.plan.outputs.apple_sign_agent }}

@@ -21,7 +21,7 @@ KEYED_LOOKUPS = 5
 # Each binary this checkout publishes, with every name its assets and planner tokens may carry, preferred
 # first. A Hub build from before its rename has only its orbit-gateway pair.
 BINARIES = {"orbit-hub": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
-SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",)}
+SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",), "orbit-bus": ("orbit-bus",)}
 
 
 def released(tokens, binaries):
@@ -98,7 +98,7 @@ def releases(base, deadline):
 
 @cache
 def all_releases(base, deadline):
-    """Run the current planner against HEAD for all builds-main binaries including orbit-dns."""
+    """Run the current planner against HEAD for all builds-main binaries including orbit-dns and orbit-bus."""
     remaining = time_left(deadline, f"planner at {base}")
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "ci-plan" / "plan.py"), "--releases-only", base],
@@ -186,7 +186,7 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
 
 
 def supplement_plan(chain, assets, plan_releases, plan_packages,
-                    hub_changed, agent_changed, dns_changed, deadline):
+                    hub_changed, agent_changed, dns_changed, bus_changed, deadline):
     """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale."""
     missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
     selected = set(plan_releases) | set(missing)
@@ -197,12 +197,13 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
     new_hub = hub_changed or ("orbit-hub" in missing)
     new_agent = agent_changed or ("orbit-agent" in missing)
     new_dns = dns_changed or ("orbit-dns" in missing)
+    new_bus = bus_changed or ("orbit-bus" in missing)
     supplement_agent_base = ""
     if "orbit-agent" in missing and not agent_changed:
         idx = missing["orbit-agent"]
         if 0 < idx < len(chain):
             supplement_agent_base = chain[idx]
-    return ordered, packages, new_hub, new_agent, new_dns, supplement_agent_base
+    return ordered, packages, new_hub, new_agent, new_dns, new_bus, supplement_agent_base
 
 
 def published_assets():
@@ -262,6 +263,7 @@ def emit_supplement_plan():
     gw = os.environ.get("PLAN_HUB_CHANGED", "false") == "true"
     ag = os.environ.get("PLAN_AGENT_CHANGED", "false") == "true"
     dns = os.environ.get("PLAN_DNS_CHANGED", "false") == "true"
+    bus = os.environ.get("PLAN_BUS_CHANGED", "false") == "true"
     agent_base = ""
     if publishing.enabled("builds-main"):
         chain = subprocess.check_output(
@@ -282,8 +284,8 @@ def emit_supplement_plan():
                 packages.setdefault(b, plan.RELEASE_PACKAGES[b])
             gw, ag = True, True
         else:
-            ordered, packages, gw, ag, dns, agent_base = supplement_plan(
-                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180
+            ordered, packages, gw, ag, dns, bus, agent_base = supplement_plan(
+                chain, assets, plan_releases, plan_packages, gw, ag, dns, bus, time.monotonic() + 180
             )
     else:
         ordered, packages = plan_releases, plan_packages
@@ -292,6 +294,7 @@ def emit_supplement_plan():
     print(f"hub_changed={'true' if gw else 'false'}")
     print(f"agent_changed={'true' if ag else 'false'}")
     print(f"dns_changed={'true' if dns else 'false'}")
+    print(f"bus_changed={'true' if bus else 'false'}")
     print(f"supplement_agent_base={agent_base}")
 
 

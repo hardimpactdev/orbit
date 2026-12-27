@@ -97,7 +97,7 @@ TRUSTED_PROSE = ("monorepo/README.md",)
 
 # Orbit's crates under `crates/` (including `crates/proto/` and `crates/hub-websockets/`) have
 # no Cargo or file-read dependency from `conn/` (`contracts/check_boundaries.py` enforces that the
-# two products meet only in `contracts/` and `docs/openapi.json`). Conn's NATS realtime contract is
+# two products meet only in `contracts/` and `docs/openapi.json`). Conn's realtime contract is
 # pinned by `contracts/realtime-auth.json` (picked up via `included_by`), so edits to `crates/proto/`
 # or `crates/hub-websockets/` do not fan out to Conn core, GPUI, or iOS.
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker
@@ -207,7 +207,6 @@ GATE_TEST_FILES = (
     "contracts/hub-shared-operations/tests/session_contract.rs",
     "contracts/hub-shared-operations/tests/write_extension_contract.rs",
     "crates/hub-core/src/api/operations.rs",
-    "crates/hub-core/src/realtime/replay.rs",
     "crates/hub/src/api/conn_client_tests.rs",
     "crates/hub/src/api/conn_profiles_tests.rs",
     "crates/hub/src/api/hub.rs",
@@ -307,7 +306,7 @@ REMOTE_CONTROL_AGENT = REMOTE_CONTROL + "resources/"
 SCREEN_PROTOCOL_VECTORS = "contracts/screen-transport/fixtures/"
 REMOTE_CONTROL_INPUTS = (
     "contracts/screen-transport/",
-    "crates/proto/", "crates/atomic-file/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/",
+    "crates/proto/", "crates/atomic-file/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/", "contracts/bus-proto/",
 )
 RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
 # The standalone build runs from apps/remote-control. Cargo and rustup also
@@ -357,7 +356,7 @@ ORBIT_KNOWN = (
 # What proofs/offline/ reads. The live proofs themselves need Incus and never run in CI jobs.
 PROOFS_OFFLINE = ("proofs/", ".github/workflows/proofs-spike.yml", "crates/hub/Cargo.toml", "crates/agent/Cargo.toml",
                   # The templates and pins its fixtures must agree with.
-                  "crates/agent/assets/instances/", "crates/agent-database/src/server.rs", "crates/proto/src/nats.rs",
+                  "crates/agent/assets/instances/", "crates/agent-database/src/server.rs",
                   "crates/ext-metrics/src/workload.rs", "crates/ext-metrics/src/exporters.rs")
 
 
@@ -371,7 +370,7 @@ def is_prose(path: str) -> bool:
     return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS + AGENT_SKILL_DOCS)
 
 
-CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "remote-control", "screen-helpers", "docs",
+CHECK_JOBS = ("lint", "rust", "rust-clippy", "macos-agent", "macos-ipc", "remote-control", "screen-helpers", "docs",
               "tooling", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
 
 
