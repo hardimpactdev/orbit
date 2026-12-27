@@ -227,8 +227,13 @@ class CiResilienceTests(unittest.TestCase):
         self.assertEqual(done.returncode, 143, done.stdout + done.stderr)
         child = Path("/proc") / done.stderr.split()[0] / "stat"
         for _ in range(100):
-            # Gone, or a zombie that nothing has reaped yet.
-            if not child.exists() or child.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            # Gone, or a zombie that nothing has reaped yet. It can go at any moment, so only the read itself can
+            # tell: the open fails once it is gone, the read when it goes in between.
+            try:
+                state = child.read_text().rsplit(")", 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            if state == "Z":
                 break
             time.sleep(0.05)
         else:
