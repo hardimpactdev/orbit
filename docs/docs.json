@@ -226,6 +226,8 @@
               "api/project-schedule/show",
               "api/project-schedule/create",
               "api/project-schedule/update",
+              "api/project-schedule/enable",
+              "api/project-schedule/disable",
               "api/project-schedule/destroy"
             ]
           },
