@@ -6,9 +6,9 @@
 //! later check of the same delivery can bring one without reading the diff again. Its images stay in the node's own
 //! out-bucket, and the Hub takes and verifies each before anything counts as seen.
 //!
-//! Nothing here carries free diagnostics. A capture that failed names one [`CaptureOutcome`] and each view one
-//! [`CaptureAction`]. A view's route is the only free text, and [`CapturedView::label`] is the only form of it that may
-//! leave the Hub's memory.
+//! Nothing here carries free diagnostics. A capture that failed names one [`CaptureOutcome`], each view one
+//! [`CaptureAction`] and its [`Route`], which drops every part that could be a credential as it is made. So the answer is
+//! safe from its first byte on: in the agent's journal and receipt, and in all that the Hub makes of it.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
@@ -21,7 +21,7 @@ pub const MAX_PATHS: usize = 50;
 pub const MAX_PATH_BYTES: usize = 256;
 /// The most views one capture may show.
 pub const MAX_VIEWS: usize = 12;
-/// The most parts of a route that a label shows.
+/// The most parts of a route that [`Route`] shows.
 const MAX_PARTS: usize = 6;
 /// The largest screenshot, which a model provider still accepts once encoded.
 pub const MAX_IMAGE_BYTES: u64 = 3 * 1024 * 1024;
@@ -41,15 +41,21 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// The classification of the complete diff `base`..`commit`, which changed `paths`.
+    /// The classification of the complete diff `base`..`commit`, which changed `paths`. `is_tool` tells of a path that
+    /// [`ambiguous`] named whether its module runs on the command line.
     pub fn of<'a>(
         base: &Commit,
         commit: &Commit,
         paths: impl IntoIterator<Item = &'a str>,
+        is_tool: impl Fn(&str) -> bool,
     ) -> Self {
         let mut affected = 0_u32;
         let mut shown = Vec::new();
-        for path in paths.into_iter().filter(|path| is_web_view(path)) {
+        for path in paths.into_iter().filter(|path| match place(path) {
+            Place::View => true,
+            Place::Ambiguous => !is_tool(path),
+            Place::Elsewhere => false,
+        }) {
             affected = affected.saturating_add(1);
             if shown.len() < MAX_PATHS {
                 let mut end = path.len().min(MAX_PATH_BYTES);
@@ -99,9 +105,7 @@ pub enum CaptureOutcome {
 /// One view of a capture, after its action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedView {
-    /// The route or name of the view, such as `/settings`, as the capture used it. It can hold a credential: show
-    /// [`CapturedView::label`] instead.
-    pub view: String,
+    pub view: Route,
     /// What was done there before the screenshot.
     pub action: CaptureAction,
     /// `None` when this view has no screenshot.
@@ -140,7 +144,7 @@ impl CaptureAction {
     }
 }
 
-/// What stands for a part of a route that [`CapturedView::label`] does not show.
+/// What stands for a part of a route that [`Route`] does not show.
 pub const HIDDEN: &str = ":value";
 
 /// Parts of a route that a credential often follows. After one, only a single known word is shown.
@@ -166,7 +170,7 @@ const SENSITIVE: [&str; 20] = [
     "verification",
     "verify",
 ];
-/// Words of ordinary routes, beside those of the changed files.
+/// Words of ordinary routes.
 const ROUTE_WORDS: [&str; 72] = [
     "about",
     "account",
@@ -262,46 +266,67 @@ fn words(part: &str) -> Vec<String> {
     words
 }
 
-impl CapturedView {
-    /// The view as it may be stored and shown: its route without origin, query and fragment, in which every part that is
-    /// not made of known words reads [`HIDDEN`]. `paths` are the changed files, whose names are words of this repository
-    /// and no secret of its visitors.
-    pub fn label(&self, paths: &[String]) -> String {
-        let mut known: std::collections::HashSet<String> = ROUTE_WORDS
-            .iter()
-            .chain(&SENSITIVE)
-            .map(|word| (*word).to_owned())
-            .collect();
-        known.extend(paths.iter().flat_map(|path| words(path)));
-        let route = match self.view.split_once("://") {
+/// Where a capture looked, such as `/settings`: its route without origin, query and fragment, in which every part that is
+/// not made of the words of ordinary routes reads [`HIDDEN`]. An invitation or reset link holds its credential in the
+/// path, and nothing tells it from a page's own name, so only known words are kept.
+///
+/// The route as it was never exists as this type, also not after reading one: making and reading both drop it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct Route(String);
+
+impl Route {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<Route> for String {
+    fn from(route: Route) -> Self {
+        route.0
+    }
+}
+
+impl From<String> for Route {
+    fn from(route: String) -> Self {
+        Self::from(route.as_str())
+    }
+}
+
+impl From<&str> for Route {
+    fn from(raw: &str) -> Self {
+        let known = |word: &String| {
+            ROUTE_WORDS.contains(&word.as_str()) || SENSITIVE.contains(&word.as_str())
+        };
+        let route = match raw.split_once("://") {
             Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
-            None => &self.view,
+            None => raw,
         };
         let route = route.split(['?', '#']).next().unwrap_or_default().trim();
         let mut after_sensitive = false;
         let mut shown = Vec::new();
-        for part in route.split('/').filter(|part| !part.trim().is_empty()) {
-            let stem = part.trim().trim_end_matches(".html");
-            let words = words(stem);
+        for part in route
+            .split('/')
+            .filter(|part| !part.trim().is_empty())
+            .take(MAX_PARTS)
+        {
+            let words = words(part.trim().trim_end_matches(".html"));
             let safe = !words.is_empty()
                 && words.len() <= if after_sensitive { 1 } else { 4 }
-                && words.iter().all(|word| known.contains(word));
+                && words.iter().all(known);
             after_sensitive |= words.iter().any(|word| SENSITIVE.contains(&word.as_str()));
             shown.push(if safe {
                 words.join("-")
             } else {
                 HIDDEN.to_owned()
             });
-            if shown.len() == MAX_PARTS {
-                break;
-            }
         }
         let lead = if route.starts_with('/') || shown.is_empty() {
             "/"
         } else {
             ""
         };
-        format!("{lead}{}", shown.join("/"))
+        Self(format!("{lead}{}", shown.join("/")))
     }
 }
 
@@ -322,8 +347,8 @@ pub(crate) fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
-/// Folders whose files no web view renders: tests, documentation, fixtures and vendored code.
-const IGNORED: [&str; 14] = [
+/// Folders whose files no web view renders: tests, fixtures and installed packages.
+const IGNORED: [&str; 13] = [
     "test",
     "tests",
     "__tests__",
@@ -336,11 +361,11 @@ const IGNORED: [&str; 14] = [
     "testdata",
     "fixtures",
     "node_modules",
-    "vendor",
     ".github",
 ];
-/// Folders that hold documentation, unless they lie inside a [`WEB_ROOTS`] folder.
-const DOCS: [&str; 2] = ["docs", "doc"];
+/// Folders that hold documentation and vendored packages, unless they lie inside a [`WEB_ROOTS`] folder, as published
+/// views and assets do.
+const DOCS: [&str; 3] = ["docs", "doc", "vendor"];
 /// Folders a web frontend is built or served from.
 const WEB_ROOTS: [&str; 10] = [
     "src",
@@ -354,34 +379,18 @@ const WEB_ROOTS: [&str; 10] = [
     "templates",
     "panel",
 ];
-/// Folders whose plain modules a server or another package runs, never a page.
-const SERVERS: [&str; 3] = ["server", "contracts", "migrations"];
-/// Folders that hold browser modules as well as command line tools. The name of the file tells them apart.
-const MIXED: [&str; 3] = ["scripts", "tools", "bin"];
-/// First words of a command line tool's name in a [`MIXED`] folder.
-const TOOL_NAMES: [&str; 19] = [
-    "bench",
-    "benchmark",
-    "build",
-    "bundle",
-    "ci",
-    "codegen",
-    "deploy",
-    "gen",
-    "generate",
-    "lint",
-    "migrate",
-    "postbuild",
-    "postinstall",
-    "prebuild",
-    "preinstall",
-    "publish",
-    "release",
-    "seed",
-    "typecheck",
-];
+/// Folders whose plain modules a server runs, never a page.
+const SERVERS: [&str; 2] = ["server", "migrations"];
+/// Folders that hold browser modules as well as command line tools. Only the module itself tells them apart.
+const MIXED: [&str; 4] = ["scripts", "tools", "bin", "helpers"];
 /// Parts of this repository whose modules no page loads.
-const HEADLESS: [&str; 2] = ["conn/apps/server/", "contracts/"];
+const HEADLESS: [&str; 2] = ["conn/apps/server/", "contracts/typescript/"];
+/// What only a module of the command line or a server has, as a POSIX extended expression for `git grep`: an interpreter
+/// line, a runtime's own modules, or its process. Modules that browser bundles also provide, such as `path`, count only
+/// under their `node:` name.
+pub const TOOLING: &str = r#"^#!|(from|import|require\()[[:space:]]*["'](node:|bun:|bun["']|(child_process|fs|fs/promises|http|https|net|os|readline|worker_threads)["'])|(^|[^[:alnum:]_.])(process\.(argv|exit|exitCode|cwd|stdin|stdout|stderr)|Bun\.|Deno\.)|import\.meta\.(main|dir)"#;
+/// The most modules worth a look. A larger change counts them all as views.
+pub const MAX_AMBIGUOUS: usize = 200;
 /// Conn's web panels. The rest of its Mac app is native.
 const PANELS: &str = "conn/apps/gpui/panels/";
 /// Native apps of this repository.
@@ -393,15 +402,34 @@ const NATIVE: [&str; 5] = [
     "apps/android/",
 ];
 
-/// Whether a web view or panel renders the changed file `path`, relative to the repository root.
+/// The paths whose name does not tell whether a page loads them: plain modules in a folder that also holds command line
+/// tools. Empty for a change without any, which then needs no look at a file.
+pub fn ambiguous(paths: &[String]) -> Vec<&str> {
+    let paths = paths.iter().map(String::as_str);
+    paths
+        .filter(|path| place(path) == Place::Ambiguous)
+        .collect()
+}
+
+/// Where a changed file ends up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// A web view or panel renders it.
+    View,
+    /// A page or the command line: see [`ambiguous`].
+    Ambiguous,
+    Elsewhere,
+}
+
+/// Places the changed file `path`, relative to the repository root.
 ///
-/// It errs towards yes: a file it cannot place keeps a delivery unverified, while a wrong no would claim that the change
+/// It errs towards a view: a file it cannot place keeps a delivery unverified, while a wrong no would claim that the change
 /// has no UI at all.
-fn is_web_view(path: &str) -> bool {
+fn place(path: &str) -> Place {
     let lower = path.to_ascii_lowercase();
     let mut folders: Vec<&str> = lower.split('/').collect();
     let Some(name) = folders.pop() else {
-        return false;
+        return Place::Elsewhere;
     };
     let is_docs = |folder: &&str| DOCS.contains(folder);
     let web_root = folders.iter().position(|f| WEB_ROOTS.contains(f));
@@ -414,39 +442,43 @@ fn is_web_view(path: &str) -> bool {
             .iter()
             .any(|part| name.contains(part))
     {
-        return false;
+        return Place::Elsewhere;
     }
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     if matches!(extension, "md" | "mdx") {
-        return false;
+        return Place::Elsewhere;
     }
     // Everything a Conn panel ships reaches its page, its manifest and dependencies included.
     if lower.starts_with(PANELS) {
-        return true;
+        return Place::View;
     }
     if NATIVE.iter().any(|root| lower.starts_with(root))
         || folders
             .iter()
             .any(|f| f.ends_with(".xcassets") || f.ends_with(".xcodeproj"))
     {
-        return false;
+        return Place::Elsewhere;
     }
-    match extension {
+    let view = match extension {
         "jsx" | "tsx" | "vue" | "svelte" | "astro" | "css" | "scss" | "sass" | "less" | "pcss"
         | "styl" | "html" | "htm" | "twig" | "hbs" | "ejs" | "liquid" | "njk" | "webmanifest" => {
             true
         }
         "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => {
-            let first = name.split(['-', '_', '.']).next().unwrap_or_default();
-            let before_web = |folder: usize| web_root.is_none_or(|web| folder < web);
-            !name.ends_with(".d.ts")
-                && !HEADLESS.iter().any(|root| lower.starts_with(root))
-                && !folders.iter().position(|f| SERVERS.contains(f)).is_some_and(before_web)
-                // A web root below such a folder is a frontend of its own, such as `tools/starter/src`.
-                && !(TOOL_NAMES.contains(&first)
-                    && folders.iter().rposition(|f| MIXED.contains(f)).is_some_and(|tool| {
-                        folders.iter().rposition(|f| WEB_ROOTS.contains(f)).is_none_or(|web| web < tool)
-                    }))
+            let served = |folder: usize| web_root.is_none_or(|web| folder < web);
+            if name.ends_with(".d.ts")
+                || HEADLESS.iter().any(|root| lower.starts_with(root))
+                || folders
+                    .iter()
+                    .position(|f| SERVERS.contains(f))
+                    .is_some_and(served)
+            {
+                return Place::Elsewhere;
+            }
+            if folders.iter().any(|f| MIXED.contains(f)) {
+                return Place::Ambiguous;
+            }
+            true
         }
         "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "woff" | "woff2"
         | "ttf" | "otf" | "webm" | "mp4" => {
@@ -468,7 +500,8 @@ fn is_web_view(path: &str) -> bool {
         _ => folders
             .windows(2)
             .any(|pair| pair == ["resources", "views"]),
-    }
+    };
+    if view { Place::View } else { Place::Elsewhere }
 }
 
 #[cfg(test)]
@@ -480,7 +513,9 @@ mod tests {
 
     fn affected(paths: &[&str]) -> Vec<String> {
         let (base, head) = (Commit::parse(BASE).unwrap(), Commit::parse(HEAD).unwrap());
-        let found = Preview::of(&base, &head, paths.iter().copied());
+        let found = Preview::of(&base, &head, paths.iter().copied(), |path| {
+            path.contains("cli")
+        });
         assert_eq!(found.affected as usize, found.paths.len());
         assert_eq!((found.base, found.commit), (base, head));
         found.paths
@@ -494,6 +529,8 @@ mod tests {
             "resources/views/docs/index.blade.php",
             "app/Livewire/Counter.php",
             "public/logo.svg",
+            "public/vendor/editor/editor.js",
+            "resources/views/vendor/mail/button.blade.php",
             "crates/hub/templates/login.html",
             "apps/web/src/index.ts",
             // Conn's own panels, their manifests and dependencies included.
@@ -533,14 +570,14 @@ mod tests {
             "proofs/task/lifecycle.test.ts",
             "conn/apps/server/helpers/sdk-host/host.mjs",
             "contracts/typescript/src/index.ts",
-            "scripts/release.ts",
-            "scripts/build-icons.mjs",
-            "tools/codegen.js",
+            "scripts/cli.ts",
+            "conn/tools/panel-starter/scripts/cli/create.ts",
             "server/src/index.ts",
             "conn/apps/server/tools/bench/startup.mjs",
             "conn/apps/server/crates/conn-preview/src/injected.js",
             "scripts/menu.test.js",
             "helpers/README.md",
+            "vendor/acme/ui/resources/app.css",
             "app/Models/User.php",
             ".github/workflows/ci.yml",
         ] {
@@ -555,16 +592,27 @@ mod tests {
     }
 
     #[test]
-    fn a_label_names_the_view_and_never_a_credential_of_its_route() {
-        let label = |view: &str| {
-            let view = CapturedView {
-                view: view.into(),
-                action: CaptureAction::Open,
-                image: None,
-            };
-            view.label(&["resources/js/Pages/OrderSummary.vue".into()])
-        };
-        for (view, shown) in [
+    fn only_a_module_among_tools_needs_a_look() {
+        let paths = [
+            "src/main.rs",
+            "src/App.tsx",
+            "src/helpers/format.ts",
+            "tools/view.css",
+            "scripts/menu.js",
+            "scripts/menu.test.js",
+            "server/scripts/start.mjs",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            ambiguous(&paths),
+            ["src/helpers/format.ts", "scripts/menu.js"]
+        );
+        assert!(ambiguous(&["src/lib.rs".into(), "docs/a.md".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_route_names_the_view_and_never_holds_a_credential() {
+        for (raw, shown) in [
             (
                 "https://example.test/invite/synthetic-invite-code",
                 "/invite/:value",
@@ -579,15 +627,20 @@ mod tests {
             ("/synthetic-short-link", "/:value"),
             ("https://user:synthetic@example.test", "/"),
             ("/settings/profile#synthetic", "/settings/profile"),
-            (
-                "/projects/7f3a9c/order-summary",
-                "/projects/:value/order-summary",
-            ),
+            ("/projects/7f3a9c/orders", "/projects/:value/orders"),
             ("/orders/index.html", "/orders/index"),
             ("Nodes panel", "nodes-panel"),
             ("", "/"),
         ] {
-            assert_eq!(label(view), shown, "{view}");
+            // Made here, read from an answer, or read again: the raw route is gone each time.
+            let made = Route::from(raw);
+            assert_eq!(made.as_str(), shown, "{raw}");
+            let read: Route = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(
+                (&read, serde_json::to_value(&read).unwrap()),
+                (&made, serde_json::json!(shown))
+            );
+            assert_eq!(Route::from(shown), made);
         }
         let unknown = serde_json::from_str::<CaptureAction>("\"Type synthetic-token\"").unwrap();
         assert_eq!(unknown.label(), "Another action");
@@ -599,7 +652,7 @@ mod tests {
             .map(|n| format!("src/{}{n}.css", "é".repeat(200)))
             .collect();
         let (base, head) = (Commit::parse(BASE).unwrap(), Commit::parse(HEAD).unwrap());
-        let found = Preview::of(&base, &head, paths.iter().map(String::as_str));
+        let found = Preview::of(&base, &head, paths.iter().map(String::as_str), |_| false);
         assert_eq!((found.affected, found.paths.len()), (80, MAX_PATHS));
         assert!(found.paths.iter().all(|path| path.len() <= MAX_PATH_BYTES));
     }

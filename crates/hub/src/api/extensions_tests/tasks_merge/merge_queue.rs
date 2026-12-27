@@ -1195,6 +1195,84 @@ async fn a_carried_head_gets_its_own_preview_section_without_the_earlier_proof()
     .await;
 }
 
+/// A change without UI does no preview work: carrying its approval to an updated head asks GitHub for exactly what it asks
+/// for without a preview section, on that refresh and on every later one.
+#[tokio::test]
+async fn a_carried_backend_head_asks_github_for_nothing_more() {
+    let mut asked = Vec::new();
+    for section in [false, true] {
+        let remote = Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            node_order,
+            None,
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = base_updates::approved(&s, &github, &remote).await;
+            let text = "Reviewed.\n\n<!-- orbit:ui-preview -->\n### UI preview\n\n**Not applicable**. The change touches no web view.\n<!-- /orbit:ui-preview -->\n\nEdited since.";
+            if section {
+                db::sql(
+                    "INSERT INTO task_previews (task_id, commit_sha, base_sha, state, detail, affected, paths, created_at)
+                     VALUES (?1, ?2, ?2, 'not_applicable', 'The change touches no web view.', 0, '[]', '2026-12-27 10:00:00+00:00')",
+                )
+                .unwrap()
+                .bind(task)
+                .bind(remote.approved)
+                .statement()
+                .await
+                .unwrap();
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["body"] = json!(text);
+            }
+            let head = remote.merge();
+            base_updates::show(&github, head, "pending");
+            github.lock().unwrap().requests.clear();
+            for _ in 0..3 {
+                tick().await;
+            }
+            assert_eq!(base_updates::carries(task).await, [(head.to_owned(), "merge".to_owned())]);
+            assert_eq!(admission_refusal(&s, task).await, CI);
+            {
+                let github = github.lock().unwrap();
+                assert!(github.bodies.is_empty(), "{:?}", github.bodies);
+                assert!(!github.requests.iter().any(|request| request.starts_with("PATCH")));
+                // The commits differ between the two repositories. What is asked about them does not.
+                asked.push(
+                    github
+                        .requests
+                        .iter()
+                        .map(|request| {
+                            let sha = |part: &&str| part.len() == 40 && part.bytes().all(|b| b.is_ascii_hexdigit());
+                            let parts = request.split('/');
+                            parts.map(|part| if sha(&part) { "SHA" } else { part }).collect::<Vec<_>>().join("/")
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                if section {
+                    assert_eq!(github.pulls[&61]["body"], text);
+                }
+            }
+            if section {
+                let states: Vec<String> = db::sql("SELECT state FROM task_previews WHERE commit_sha = ?1")
+                    .unwrap()
+                    .bind(head)
+                    .select()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.try_get(0).unwrap())
+                    .collect();
+                assert_eq!(states, ["not_applicable"]);
+            }
+        })
+        .await;
+    }
+    assert!(!asked[0].is_empty());
+    assert_eq!(asked[0], asked[1]);
+}
+
 /// A pull request that is Ready already goes straight to admission, so the shared gate verifies hosted CI there too.
 #[tokio::test]
 async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {

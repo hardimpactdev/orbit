@@ -33,6 +33,7 @@ sequenceDiagram
     %%> - the body of an automated Linux task's pull request ends in one section about exactly the pushed commit: its preview state, a fixed reason, each captured view and action, and a link to the revision's private evidence (`task:preview`). A later publication replaces the section. No screenshot goes to GitHub
     %%> - missing proof is labelled informational and holds nothing
     %%> - when an approval was carried to a head pushed on GitHub, the next refresh rewrites only this section, about that head. A refresh that finds it right writes nothing, and a failed write is tried again
+    %%> - the section of a change without UI names no commit, so a base update never makes it stale and asks GitHub for nothing
     %%> Checks:
     %%> - GitHub can briefly return the previous head after a push. If the head still differs after three more reads, the step refuses with `tasks.pull_request_head_mismatch`
     %%> - a revision updates only the recorded open pull request. A closed or replaced pull request fails with `tasks.pull_request_not_open`

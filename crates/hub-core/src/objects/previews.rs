@@ -8,9 +8,7 @@
 //! A right size, digest and chunk checksum only prove that the bytes arrived as they were written. An image counts once
 //! its pixel data unpacks to exactly the rows its header promises, within [`MAX_RAW`].
 
-use std::io::Read;
-
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use orbit_proto::preview::{CapturedImage, MAX_IMAGE_BYTES};
 
 use super::{Expected, TakeVerifiedError, take_verified_node_object};
@@ -148,20 +146,73 @@ impl Header {
         if raw > MAX_RAW {
             return false;
         }
-        let mut unpacked = ZlibDecoder::new(pixels);
+        let mut stream = Unpacker::new(pixels);
         let mut row = Vec::new();
         for (rows, bytes) in passes {
             row.resize(bytes, 0);
             for _ in 0..rows {
-                if unpacked.read_exact(&mut row).is_err()
-                    || row.first().is_none_or(|filter| *filter > 4)
-                {
+                if !stream.fill(&mut row) || row.first().is_none_or(|filter| *filter > 4) {
                     return false;
                 }
             }
         }
-        // The stream ends here, and its own checksum holds.
-        matches!(unpacked.read(&mut [0]), Ok(0))
+        stream.ends()
+    }
+}
+
+/// A zlib stream, unpacked piece by piece. A reader's end of input does not tell a finished stream from one whose last
+/// bytes are missing, so this asks the decoder itself.
+struct Unpacker<'a> {
+    decoder: Decompress,
+    input: &'a [u8],
+    /// The decoder saw the last block and the checksum after it held.
+    ended: bool,
+}
+
+impl<'a> Unpacker<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self {
+            decoder: Decompress::new(true),
+            input,
+            ended: false,
+        }
+    }
+
+    /// Unpacks into `out` once and answers how many bytes came. `None` for a damaged or exhausted stream.
+    fn step(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.ended {
+            return None;
+        }
+        let (read, written) = (self.decoder.total_in(), self.decoder.total_out());
+        let status = self
+            .decoder
+            .decompress(self.input, out, FlushDecompress::None)
+            .ok()?;
+        let read = usize::try_from(self.decoder.total_in() - read).ok()?;
+        let written = usize::try_from(self.decoder.total_out() - written).ok()?;
+        self.input = self.input.get(read..)?;
+        self.ended = status == Status::StreamEnd;
+        (self.ended || read > 0 || written > 0).then_some(written)
+    }
+
+    fn fill(&mut self, mut out: &mut [u8]) -> bool {
+        while !out.is_empty() {
+            match self.step(out) {
+                Some(written) => out = &mut std::mem::take(&mut out)[written..],
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether the stream ends here with its checksum, and nothing follows it: bytes after it are drawn by nobody.
+    fn ends(mut self) -> bool {
+        while !self.ended {
+            if self.step(&mut [0]) != Some(0) {
+                return false;
+            }
+        }
+        self.input.is_empty()
     }
 }
 
@@ -342,6 +393,24 @@ mod tests {
                 "cut at {end}"
             );
         }
+        // The same for a compressed image of many rows. The last four bytes are the checksum: every pixel is there without
+        // them, and the stream is not finished.
+        let wide = [0, 0, 0, 32, 0, 0, 0, 16, 8, 0, 0, 0, 0];
+        let raw: Vec<u8> = (0..16_u32)
+            .flat_map(|row| (0..33).map(move |at| if at == 0 { 1 } else { (row * at % 251) as u8 }))
+            .collect();
+        let whole = packed(&raw);
+        assert!(clean(&image(wide, &[], &whole)).is_some());
+        for missing in 1..=whole.len() {
+            let cut = &whole[..whole.len() - missing];
+            assert_eq!(
+                clean(&image(wide, &[], cut)),
+                None,
+                "{missing} bytes missing"
+            );
+        }
+        let trailing = [PIXELS.as_slice(), b"token=synthetic-secret"].concat();
+        assert_eq!(clean(&image(one, &[], &trailing)), None);
         let mut wrong_sum = PIXELS;
         wrong_sum[12] ^= 1;
         for pixels in [

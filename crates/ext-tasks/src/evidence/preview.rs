@@ -231,9 +231,8 @@ fn judge(
     }
 }
 
-/// Takes the capture's screenshots from the node. One that is missing or damaged leaves its view without one. `paths` are
-/// the changed web files.
-async fn take(host: &dyn Host, instance: i64, capture: &Capture, paths: &[String]) -> Vec<Taken> {
+/// Takes the capture's screenshots from the node. One that is missing or damaged leaves its view without one.
+async fn take(host: &dyn Host, instance: i64, capture: &Capture) -> Vec<Taken> {
     let mut taken = Vec::new();
     for view in capture.views.iter().take(MAX_VIEWS) {
         let png = match &view.image {
@@ -241,7 +240,7 @@ async fn take(host: &dyn Host, instance: i64, capture: &Capture, paths: &[String
             None => None,
         };
         taken.push(Taken {
-            view: view.label(paths),
+            view: view.view.as_str().to_owned(),
             action: view.action.label(),
             png,
         });
@@ -319,9 +318,9 @@ impl Delivery<'_> {
         let affected = known.as_ref().map(|(_, affected, _)| *affected);
         // A change without UI, or one nobody could read, costs no transfer.
         let capture = capture.filter(|_| affected.is_some_and(|affected| affected > 0));
-        let taken = match (&capture, &known) {
-            (Some(capture), Some((_, _, paths))) if capture.commit == *self.commit => {
-                take(host, self.instance, capture, paths).await
+        let taken = match &capture {
+            Some(capture) if capture.commit == *self.commit => {
+                take(host, self.instance, capture).await
             }
             _ => Vec::new(),
         };
@@ -669,8 +668,21 @@ impl Evidence {
         }
     }
 
+    /// `body` with this section as its only one.
+    fn placed(&self, body: &str) -> String {
+        format!("{}\n\n{}", without_section(body), self.section())
+    }
+
     /// The section of the pull request's body.
     fn section(&self) -> String {
+        if self.state == State::NotApplicable {
+            // About the change, which a base update leaves as it is, so it names no commit it could outlive.
+            return format!(
+                "{OPEN}\n### UI preview\n\n**{}**. {}\n{CLOSE}",
+                title(self.state),
+                self.detail
+            );
+        }
         let mut out = format!(
             "{OPEN}\n### UI preview\n\n**{}** at `{}`. {}\n",
             title(self.state),
@@ -822,7 +834,7 @@ fn without_section(body: &str) -> String {
 /// The pull request body for `commit`: `body` with one section about exactly that revision.
 pub(crate) async fn body(task: &Row, commit: &Commit, body: &str) -> HostResult<String> {
     Ok(match of(task, commit.as_str()).await? {
-        Some(evidence) => format!("{}\n\n{}", without_section(body), evidence.section()),
+        Some(evidence) => evidence.placed(body),
         None => body.to_owned(),
     })
 }
@@ -839,7 +851,14 @@ pub(crate) async fn refreshed(
     if !current.contains(OPEN) {
         return Ok(None);
     }
-    let wanted = body(task, head, &current).await?;
+    let Some(evidence) = of(task, head.as_str()).await? else {
+        return Ok(None);
+    };
+    // A change without UI needs no preview work, and its section says nothing that another head could make wrong.
+    if evidence.state == State::NotApplicable {
+        return Ok(None);
+    }
+    let wanted = evidence.placed(&current);
     Ok((wanted.trim() != current.trim()).then_some(wanted))
 }
 

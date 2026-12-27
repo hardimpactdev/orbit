@@ -47,6 +47,15 @@ pub(crate) fn finalize(
     match result {
         Ok(mut output) => {
             orbit_redact::redact_command_output(kind, &mut output);
+            if kind == action::INSTANCE_CHECK
+                && let Some(capture) = output.get_mut("capture")
+            {
+                // Read as the type that keeps no raw route, whatever made the answer. One it cannot read says nothing.
+                let read = serde_json::from_value::<orbit_proto::preview::Capture>(capture.take());
+                *capture = read.map_or(serde_json::Value::Null, |capture| {
+                    serde_json::json!(capture)
+                });
+            }
             ActionResult::success(id, output)
         }
         // One place for every action: a failed step's output can carry a secret, and the error reaches the Hub.
@@ -414,6 +423,50 @@ mod tests {
         assert_eq!(checked.objective_results[0].output, "lint TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[0].output, "tests TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[1].output, "format TOKEN=[REDACTED]");
+    }
+
+    /// A captured invitation link holds its credential in the path. Neither the entry on this node's disk nor the receipt
+    /// to the Hub may, also when the answer was made without the typed route.
+    #[test]
+    fn a_captured_links_credential_reaches_neither_the_journal_nor_the_receipt() {
+        use orbit_proto::instance_check::Checked;
+        const SECRET: &str = "synthetic-invite-code";
+        let raw = json!({
+            "exit_code": 0, "output": "",
+            "capture": {
+                "commit": "0123456789abcdef0123456789abcdef01234567", "outcome": "captured",
+                "views": [{"view": format!("https://example.test/invite/{SECRET}?next={SECRET}"),
+                           "action": format!("Type {SECRET}")}]
+            }
+        });
+        let typed: Checked = serde_json::from_value(raw.clone()).unwrap();
+        for answer in [raw, json!(typed)] {
+            let result = finalize(uuid::Uuid::new_v4(), action::INSTANCE_CHECK, Ok(answer));
+            let folder = tempfile::tempdir().unwrap();
+            let journal = Journal::open(folder.path()).unwrap();
+            journal
+                .put("op.check.0", action::INSTANCE_CHECK, &result)
+                .unwrap();
+            let entry = std::fs::read_to_string(folder.path().join("op.check.0.json")).unwrap();
+            let receipt = serde_json::to_string(&Receipt {
+                order: "op.check.0".into(),
+                result,
+            })
+            .unwrap();
+            for kept in [entry, receipt] {
+                assert!(
+                    !kept.contains(SECRET) && !kept.contains("example.test"),
+                    "{kept}"
+                );
+                assert!(
+                    kept.contains("/invite/:value"),
+                    "the view stays identifiable: {kept}"
+                );
+            }
+        }
+        let odd = json!({"exit_code": 0, "output": "", "capture": {"view": SECRET}});
+        let result = finalize(uuid::Uuid::new_v4(), action::INSTANCE_CHECK, Ok(odd));
+        assert_eq!(result.output["capture"], serde_json::Value::Null);
     }
 
     struct FakeDelivery {

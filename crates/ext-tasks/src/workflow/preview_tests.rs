@@ -51,7 +51,9 @@ fn image(fake: &Fake, png: Option<&[u8]>) -> CapturedImage {
 
 /// The classification of a pull request that changed `paths`.
 fn found(head: &str, paths: &[&str]) -> Preview {
-    Preview::of(&commit(START), &commit(head), paths.iter().copied())
+    Preview::of(&commit(START), &commit(head), paths.iter().copied(), |_| {
+        false
+    })
 }
 
 /// A capture of two views, one behind an invitation link. `arrived` says which screenshots reached the node's bucket.
@@ -283,7 +285,17 @@ async fn a_backend_delivery_takes_no_screenshot(_app: Application) {
         (Some(backend), Some(shown)),
     )
     .await;
-    let (prompt, _) = handed_on(&fake).await;
+    let (prompt, body) = handed_on(&fake).await;
+    // Nothing about one commit, so no later head can make it stale.
+    let section = body.split_once("<!-- orbit:ui-preview -->").unwrap().1;
+    assert!(
+        section.contains("**Not applicable**. The change touches no web view."),
+        "{body}"
+    );
+    assert!(
+        !section.contains(HEAD) && !section.contains("previews/"),
+        "{body}"
+    );
     assert!(
         prompt.contains("Not applicable. The change touches no web view."),
         "{prompt}"
