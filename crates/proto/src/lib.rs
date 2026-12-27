@@ -22,6 +22,7 @@ pub mod ingress;
 pub mod apt_repository;
 pub mod cluster;
 pub mod conn;
+pub mod create_failure;
 pub mod dependencies;
 mod development_mail;
 pub mod dns_binary;

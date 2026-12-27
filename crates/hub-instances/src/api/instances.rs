@@ -233,6 +233,8 @@ struct Create {
     stage_default: bool,
     /// A macOS runner: the Instance is a `VMPal` clone of the typed template on that node, not a copy of the default.
     runner: Option<orbit_extension::MacRunner>,
+    /// The one other copy of a restricted clone's start: placement passes over the Linux node it failed on.
+    elsewhere: Option<orbit_extension::Elsewhere>,
 }
 
 /// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
@@ -428,6 +430,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         bun_version,
         stage_default,
         runner: None,
+        elsewhere: None,
     })
 }
 
@@ -585,8 +588,15 @@ struct ReadyTaskCandidate {
     is_default: bool,
 }
 
-/// A capacity signal can concern a different Project. This snapshot reserves nothing.
-pub async fn check_linux_task_placement(state: &AppState, project: i64) -> ApiResult<()> {
+/// Whether core would admit the Linux start that reserved `name` now. A capacity signal can concern a different Project,
+/// so the queue asks this of every start in its order. This snapshot reserves nothing. A failed copy under the name is
+/// created again on its own node, so that node decides. A start waits for an offline node, as its create would fail.
+pub async fn check_linux_task_placement(
+    state: &AppState,
+    project: i64,
+    name: &str,
+    excluded: Option<&str>,
+) -> ApiResult<()> {
     let p = pdb::get_project_by_id(project)
         .await?
         .ok_or_else(|| ApiError::not_found("Project"))?;
@@ -594,7 +604,28 @@ pub async fn check_linux_task_placement(state: &AppState, project: i64) -> ApiRe
         .kind
         .parse()
         .map_err(|error| ApiError::validation("type", error))?;
-    linux_task_node(state, &p, kind).await.map(|_| ())
+    if let Some(copy) = idb::by_name(p.id, name).await? {
+        return match db::get_node(&copy.node).await? {
+            Some(node) if copy.status == status::FAILED => {
+                let nested = db::nested_fleets::instance(copy.id).await?.is_some();
+                enforce_pinned_linux_task_capacity(state, &node, nested).await
+            }
+            // Admitted already, or for the attempt itself to refuse.
+            _ => Ok(()),
+        };
+    }
+    let (node, ..) = linux_task_node(state, &p, kind, excluded).await?;
+    if !state.presence.is_online(&node.name) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+            format!(
+                "Linux task node {} is currently offline; the start will wait until it comes online.",
+                node.name
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Atomically derives eligible Linux task nodes for a fresh restricted clone inside
@@ -606,7 +637,13 @@ async fn select_linux_task_placement(
     kind: ProjectType,
     c: &Create,
 ) -> ApiResult<(Create, db::Node, Instance, bool)> {
-    let (selected, seed, nested) = linux_task_node(state, p, kind).await?;
+    let (selected, seed, nested) = linux_task_node(
+        state,
+        p,
+        kind,
+        c.elsewhere.as_ref().map(|e| e.node.as_str()),
+    )
+    .await?;
     let placed = Create {
         node: selected.name.clone(),
         root: seed.root.clone(),
@@ -617,47 +654,147 @@ async fn select_linux_task_placement(
     Ok((placed, selected, seed, nested))
 }
 
+/// The default a task copy is cloned from, its node, and the nodes of its enabled replicas.
+struct TaskNodes {
+    seed: Instance,
+    nested: bool,
+    seed_node: Option<db::Node>,
+    replica_nodes: Vec<db::Node>,
+}
+
+impl TaskNodes {
+    async fn read(p: &Project) -> ApiResult<Self> {
+        let seed = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
+            ApiError::conflict(
+                "instance.default_missing",
+                "The Project has no default Instance.",
+            )
+        })?;
+        let mut seen = std::collections::BTreeSet::from([seed.node.clone()]);
+        let mut replica_nodes = Vec::new();
+        for row in db::replicas::list(seed.id, None).await? {
+            if row.enabled
+                && seen.insert(row.destination.clone())
+                && let Some(node) = db::get_node(&row.destination).await?
+            {
+                replica_nodes.push(node);
+            }
+        }
+        Ok(Self {
+            nested: db::nested_fleets::instance(seed.id).await?.is_some(),
+            seed_node: db::get_node(&seed.node).await?,
+            seed,
+            replica_nodes,
+        })
+    }
+
+    /// Whether a node's settings say which nodes take tasks. Otherwise the default's node alone does.
+    fn explicit(&self) -> bool {
+        let of_seed = self
+            .seed_node
+            .as_ref()
+            .and_then(|n| n.settings.task_instances);
+        of_seed.is_some()
+            || self
+                .replica_nodes
+                .iter()
+                .any(|n| is_linux_app_dev(n) && n.settings.task_instances == Some(true))
+    }
+
+    /// The nodes that take task copies, and their slots, without `excluded`: the managed Linux `app-dev` nodes with
+    /// `task_instances = true` and `task_slots >= 1`, or, while no node's settings say so, the default's node alone.
+    fn candidates(&self, excluded: Option<&str>) -> Vec<(&db::Node, u16)> {
+        let explicit = self.explicit();
+        let replicas = self.replica_nodes.iter().filter(|_| explicit);
+        self.seed_node
+            .iter()
+            .chain(replicas)
+            .filter(|n| is_linux_app_dev(n) && Some(n.name.as_str()) != excluded)
+            .filter(|n| !explicit || n.settings.task_instances == Some(true))
+            .filter_map(|n| {
+                let slots = n.settings.task_slots.or((!explicit).then_some(u16::MAX));
+                Some((n, slots.filter(|&s| s >= 1)?))
+            })
+            .collect()
+    }
+
+    /// Whether candidate `node` can take a copy, free slots aside.
+    async fn fitness(&self, state: &AppState, node: &db::Node) -> ApiResult<Fitness> {
+        if !state.presence.is_online(&node.name)
+            || state.node_states.provider_clis_failed(&node.name)
+            || (self.nested && nested_ready(state, node).is_err())
+            || super::private_address(node).is_err()
+            || db::role_relocation_running("app-dev", Some(&node.name)).await?
+        {
+            return Ok(Fitness::Unfit);
+        }
+        if node.name == self.seed.node
+            || replicas::ready(state, &self.seed, &node.name).await.is_ok()
+        {
+            return Ok(Fitness::Ready);
+        }
+        Ok(
+            if replicas::refreshing(state, &self.seed, &node.name).await? {
+                Fitness::Refreshing
+            } else {
+                Fitness::Unfit
+            },
+        )
+    }
+}
+
+/// How far a Linux task node is from taking a copy, free slots aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fitness {
+    Ready,
+    /// Its replica of the default's newest seed is on its way.
+    Refreshing,
+    /// Offline, moving, or without a replica that will become ready by itself.
+    Unfit,
+}
+
+/// Whether a start whose copy failed on `node` has another node to go to: one that is ready now, so the failed copy may
+/// go. Free slots do not matter, since the start can wait for one, and neither does a deployment of the default that
+/// waits or runs: the current seed stays usable on that node until a newer one replaces it.
+pub async fn other_linux_task_node(state: &AppState, project: i64, node: &str) -> ApiResult<bool> {
+    let p = pdb::get_project_by_id(project)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Project"))?;
+    let nodes = TaskNodes::read(&p).await?;
+    if nodes.seed.status != status::ACTIVE || nodes.seed.seed_snapshot.is_none() {
+        return Ok(false);
+    }
+    for (other, _) in nodes.candidates(Some(node)) {
+        if nodes.fitness(state, other).await? == Fitness::Ready {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// With `excluded`, a start already failed on that node: it is no candidate, but it still counts for the fleet's opt-in.
+/// The start then waits only while another node can still take it, which is checked before anything else, so a seed in
+/// flight or a full fleet never hides that the last one is lost. A slot that a wake holds is taken for it, recorded or not.
 async fn linux_task_node(
     state: &AppState,
     p: &Project,
     kind: ProjectType,
+    excluded: Option<&str>,
 ) -> ApiResult<(db::Node, Instance, bool)> {
-    let seed = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
-        ApiError::conflict(
-            "instance.default_missing",
-            "The Project has no default Instance.",
-        )
-    })?;
-    settled_seed(&seed).await?;
-    if let Some(r) = &seed.root {
+    let nodes = TaskNodes::read(p).await?;
+    if excluded.is_none() {
+        settled_seed(&nodes.seed).await?;
+    }
+    if let Some(r) = &nodes.seed.root {
         let mut e = Errors::default();
         rules::check_root(&mut e, r, kind);
         e.finish()?;
     }
-    let nested = db::nested_fleets::instance(seed.id).await?.is_some();
 
-    let seed_node = db::get_node(&seed.node).await?;
-    let mut seen = std::collections::BTreeSet::from([seed.node.clone()]);
-    let mut replica_nodes = Vec::new();
-    for row in db::replicas::list(seed.id, None).await? {
-        if row.enabled
-            && seen.insert(row.destination.clone())
-            && let Some(node) = db::get_node(&row.destination).await?
-        {
-            replica_nodes.push(node);
-        }
-    }
-
-    let seed_task_instances = seed_node.as_ref().and_then(|n| n.settings.task_instances);
-    let any_replica_opted_in = replica_nodes
-        .iter()
-        .any(|n| is_linux_app_dev(n) && n.settings.task_instances == Some(true));
-    let explicit_opt_in = seed_task_instances.is_some() || any_replica_opted_in;
-
-    let selected = if !explicit_opt_in {
+    let selected = if excluded.is_none() && !nodes.explicit() {
         // Legacy unconfigured fallback: treat `seed.node` alone as opted in (respecting its
         // `task_slots` if set, otherwise uncapped). Never send tasks to unconfigured replicas.
-        let Some(node) = seed_node.filter(is_linux_app_dev) else {
+        let Some(node) = nodes.seed_node.clone().filter(is_linux_app_dev) else {
             return Err(ApiError::conflict(
                 orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
                 format!(
@@ -666,32 +803,12 @@ async fn linux_task_node(
                 ),
             ));
         };
-        if nested {
+        if nodes.nested {
             nested_ready(state, &node)?;
         }
-        // A node an app-dev relocation empties takes no task copy; the start waits until the move ends.
-        if db::role_relocation_running("app-dev", Some(&node.name)).await? {
-            return Err(ApiError::new(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-                format!(
-                    "An app-dev relocation moves the Instances of node {}; the start will wait until it ends.",
-                    node.name
-                ),
-            ));
-        }
-        if state.node_states.provider_clis_failed(&node.name) {
-            return Err(ApiError::new(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-                format!(
-                    "Node {} could not activate the approved provider CLIs; the start will wait until it does.",
-                    node.name
-                ),
-            ));
-        }
+        refuse_held_up_task_node(state, &node).await?;
         if let Some(cap) = node.settings.task_slots {
-            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
+            let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -705,20 +822,9 @@ async fn linux_task_node(
         }
         node
     } else {
-        // Explicit opt-in mode: only managed Linux `app-dev` nodes with `task_instances = true`
-        // and `task_slots >= 1` are eligible.
-        let mut opted_in = Vec::new();
-        for node in seed_node.into_iter().chain(replica_nodes) {
-            if !is_linux_app_dev(&node) {
-                continue;
-            }
-            if node.settings.task_instances == Some(true)
-                && let Some(cap) = node.settings.task_slots.filter(|&s| s >= 1)
-            {
-                opted_in.push((node, cap));
-            }
-        }
-        if opted_in.is_empty() {
+        // Explicit opt-in mode, or a start that left a node: only the candidates are eligible.
+        let candidates = nodes.candidates(excluded);
+        if candidates.is_empty() {
             return Err(ApiError::conflict(
                 orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
                 format!(
@@ -728,37 +834,42 @@ async fn linux_task_node(
             ));
         }
 
+        let mut fit = Vec::new();
+        let mut refreshing = false;
+        for (node, cap) in candidates {
+            match nodes.fitness(state, node).await? {
+                Fitness::Ready => fit.push((node, cap)),
+                Fitness::Refreshing => refreshing = true,
+                Fitness::Unfit => {}
+            }
+        }
+        if let Some(excluded) = excluded {
+            if fit.is_empty() && !refreshing {
+                return Err(ApiError::conflict(
+                    orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
+                    format!(
+                        "No Linux task node for project {} other than {excluded} is online with a replica of the default.",
+                        p.slug
+                    ),
+                ));
+            }
+            settled_seed(&nodes.seed).await?;
+        }
         let mut ready = Vec::new();
-        for (node, cap) in opted_in {
-            if !state.presence.is_online(&node.name)
-                || state.node_states.provider_clis_failed(&node.name)
-            {
-                continue;
-            }
-            if nested && nested_ready(state, &node).is_err() {
-                continue;
-            }
-            if node.name != seed.node && replicas::ready(state, &seed, &node.name).await.is_err() {
-                continue;
-            }
-            if super::private_address(&node).is_err()
-                || db::role_relocation_running("app-dev", Some(&node.name)).await?
-            {
-                continue;
-            }
+        for (node, cap) in fit {
             if cdb::free_port(&node.name, state.conn_ports)
                 .await?
                 .is_none()
             {
                 continue;
             }
-            let occupied = idb::reserved_linux_task_slots(&node.name).await?;
+            let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
                 continue;
             }
             ready.push(ReadyTaskCandidate {
-                is_default: node.name == seed.node,
-                node,
+                is_default: node.name == nodes.seed.node,
+                node: node.clone(),
                 occupied,
                 cap,
             });
@@ -787,7 +898,32 @@ async fn linux_task_node(
         ready.into_iter().next().expect("non-empty").node
     };
 
-    Ok((selected, seed, nested))
+    Ok((selected, nodes.seed, nodes.nested))
+}
+
+/// Makes a Linux task start wait while `node` takes no new work: an app-dev relocation empties it, or it could not
+/// activate its approved provider CLIs, so a create there would fail. The end of either wakes the start.
+async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResult<()> {
+    let waits = |message: String| {
+        ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+            message,
+        )
+    };
+    if db::role_relocation_running("app-dev", Some(&node.name)).await? {
+        return Err(waits(format!(
+            "An app-dev relocation moves the Instances of node {}; the start will wait until it ends.",
+            node.name
+        )));
+    }
+    if state.node_states.provider_clis_failed(&node.name) {
+        return Err(waits(format!(
+            "Node {} could not activate the approved provider CLIs; the start will wait until it does.",
+            node.name
+        )));
+    }
+    Ok(())
 }
 
 /// Enforces live readiness and `task_slots` capacity (awake task Instances) on the pinned node before retrying a
@@ -818,8 +954,9 @@ async fn enforce_pinned_linux_task_capacity(
             ),
         ));
     }
+    refuse_held_up_task_node(state, node).await?;
     if let Some(cap) = node.settings.task_slots {
-        let occupied = idb::reserved_linux_task_slots(&node.name).await?;
+        let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
         if occupied >= usize::from(cap) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -1170,6 +1307,7 @@ pub async fn clone_restricted(
             bun_version: None,
             stage_default: false,
             runner: Some(runner),
+            elsewhere: None,
         };
         return create_instance(state, request, Some(clone.files)).await;
     }
@@ -1192,6 +1330,7 @@ pub async fn clone_restricted(
         bun_version: None,
         stage_default: false,
         runner: None,
+        elsewhere: clone.elsewhere,
     };
     create_instance(state, request, Some(clone.files)).await
 }
@@ -1226,6 +1365,15 @@ async fn create_instance(
             ));
         }
         let recorded = recorded_placement(&p, &c, files.is_some()).await?;
+        // Core removes the copy on the node a start leaves before the start asks again; one found there is never replayed.
+        if let Some(recorded) = &recorded
+            && c.elsewhere.as_ref().is_some_and(|e| e.node == recorded.node)
+        {
+            return Err(ApiError::conflict(
+                "instance.placement_conflict",
+                "Instance placement is immutable.",
+            ));
+        }
         let linux_restricted = files.is_some() && c.runner.is_none();
         let mut existing = idb::by_name(p.id, &name).await?;
         // A rolled-back capacity refusal can relinquish its name and ports for
@@ -1409,14 +1557,22 @@ async fn create_instance(
             if let Some(runner) = &c.runner {
                 input["vm_template"] = json!(runner.vm_template);
             }
+            // An open create is this copy's create, also while it waits for its node behind another Operation.
+            if existing.status == status::CREATING
+                && let Some(op) = db::latest_instance_operation(existing.id, ops::CREATE).await?
+                && op.status.is_open()
+            {
+                return Ok(CreateOutcome::Replay(existing.id, op));
+            }
+            // The start spent its one other copy on this one. Only its own create may finish it.
+            if c.elsewhere.is_some() && existing.status != status::ACTIVE {
+                return Err(ApiError::conflict(
+                    "instance.placement_conflict",
+                    "The start's one other copy has no create left to wait for.",
+                ));
+            }
             match existing.status.as_str() {
                 status::CREATING => {
-                    if let Some(op) =
-                        db::latest_instance_operation(existing.id, ops::CREATE).await?
-                        && op.status == db::Status::Running
-                    {
-                        return Ok(CreateOutcome::Replay(existing.id, op));
-                    }
                     if nested {
                         nested_ready(state, &node)?;
                     }
@@ -1602,6 +1758,10 @@ async fn create_instance(
         }
         hold_seed(&mut input, default.as_ref());
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
+        // The caller spends its one other copy with this admission, or neither happens.
+        if let Some(elsewhere) = &c.elsewhere {
+            (elsewhere.admitted)().await?;
+        }
         Ok(CreateOutcome::Start(instance.id, op))
     }))
     .await?;

@@ -15,8 +15,11 @@
 
 use std::time::{Duration, Instant};
 
-use orbit_incus::{DeviceRequest, Local, PoolQuery, State, VolumeCopyScope, VolumeRequest};
+use orbit_incus::{
+    DeviceRequest, Failure, Local, PoolQuery, State, VolumeCopyScope, VolumeRequest,
+};
 use orbit_proto::ActionError;
+use orbit_proto::create_failure::SNAPSHOT_MISSING;
 use orbit_proto::nested_fleet::{self, NestedFleet};
 use serde_json::Value;
 
@@ -309,6 +312,24 @@ fn newest_first(snapshots: &[Value]) -> Vec<&Value> {
     base
 }
 
+/// Refuses a volume `source` whose snapshots `halves` lack `snapshot`. Only a list the node read proves that they do.
+fn paired_half(
+    halves: Result<Vec<String>, Failure>,
+    source: &str,
+    snapshot: &str,
+) -> Result<(), ActionError> {
+    let halves = halves
+        .map_err(|f| ActionError::coded(UNPAIRED, format_args!("{source}: {}", incus_error(f))))?;
+    if halves.iter().any(|s| s == snapshot) {
+        return Ok(());
+    }
+    Err(ActionError::coded(
+        UNPAIRED,
+        format_args!("{source} has no snapshot {snapshot}"),
+    )
+    .with_step(SNAPSHOT_MISSING))
+}
+
 /// One nested Instance's inner volume on the node.
 #[derive(Debug, Clone)]
 pub struct Inner {
@@ -358,17 +379,8 @@ impl Inner {
 
     pub fn copy_snapshot(&self, source: &str, snapshot: &str) -> Result<(), ActionError> {
         let local = Local::default();
-        let halves = local
-            .volume_snapshot_list(&self.project, &self.pool, source, deadline(60))
-            .map_err(|f| {
-                ActionError::coded(UNPAIRED, format_args!("{source}: {}", incus_error(f)))
-            })?;
-        if !halves.iter().any(|s| s == snapshot) {
-            return Err(ActionError::coded(
-                UNPAIRED,
-                format_args!("{source} has no snapshot {snapshot}"),
-            ));
-        }
+        let halves = local.volume_snapshot_list(&self.project, &self.pool, source, deadline(60));
+        paired_half(halves, source, snapshot)?;
         if self.names(&local)?.contains(&self.volume()) {
             self.remove()?;
         }
@@ -778,6 +790,26 @@ mod tests {
             serde_json::json!({"api": "http://10.232.2.11:8080", "nodes": ["app-dev"]}),
         )
         .unwrap()
+    }
+
+    /// Only a snapshot list the node read proves that the replica's inner half is gone.
+    #[test]
+    fn an_unread_snapshot_list_confirms_no_missing_half() {
+        use orbit_proto::create_failure::confirmed_cause;
+
+        let check = |halves| super::paired_half(halves, "replica-1", "seed-a");
+        check(Ok(vec!["seed-b".into(), "seed-a".into()])).unwrap();
+        let absent = check(Ok(vec!["seed-b".into()])).unwrap_err();
+        let failure = orbit_incus::Failure {
+            code: "incus.api_failed",
+            detail: "500".into(),
+        };
+        let unread = check(Err(failure)).unwrap_err();
+        for (error, confirmed) in [(absent, true), (unread, false)] {
+            let error = error.in_phase("container");
+            assert_eq!(error.code(), super::UNPAIRED);
+            assert_eq!(confirmed_cause(&error).is_some(), confirmed, "{error}");
+        }
     }
 
     /// A running container stops its guests, then itself, and is read back stopped before any detach.
