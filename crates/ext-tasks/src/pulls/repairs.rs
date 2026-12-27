@@ -11,6 +11,7 @@ use std::fmt::{self, Write as _};
 use laravel::db::{Query, default_connection};
 use orbit_extension::{
     Host, HostResult, Refusal,
+    ci::FailureSignature,
     task_groups::{ReadyTaskGroup, TaskGroups},
 };
 
@@ -174,8 +175,9 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
 /// waited, its recorded `refusal` being [`MAIN_RED`], keeps waiting while the base branch's checks still run, then is
 /// released.
 ///
-/// `attribution` holds the failures of the published head. A check counts as red on the base branch only when its tip
-/// fails the same way: another failure of the same job is not this task's to wait for. A merge group's checks have none.
+/// `attribution` holds the failures of the published head. A check counts as red on the base branch only when the job
+/// that fails it on the tip now fails the same way: another failure of the same job, or one of an earlier attempt or
+/// push, is not this task's to wait for. A merge group's checks have none.
 pub(super) async fn hold(
     host: &dyn Host,
     red: &RedCi<'_>,
@@ -215,7 +217,11 @@ pub(super) async fn hold(
         if state == Base::Green {
             resolve(project, red.base_branch, check, &base_sha).await?;
         }
-        let same = attribution.is_none_or(|found| found.fails_on_base(check, &base_sha));
+        let failed = actions(&runs)
+            .filter(|run| run.name == check && run.failed())
+            .filter_map(CheckRun::job)
+            .collect();
+        let same = attribution.is_none_or(|found| found.fails_in(check, &failed));
         states.push(if state != Base::Red || same {
             state
         } else if refusal == Some(MAIN_RED)
@@ -291,6 +297,7 @@ pub(super) async fn hold(
                         red.base_branch,
                         &base_sha,
                         check,
+                        attribution.map(|found| found.signatures(check)),
                         &mut drafts,
                     )
                     .await?
@@ -360,13 +367,14 @@ async fn resolve(project: i64, branch: &str, check: &str, sha: &str) -> HostResu
     Ok(())
 }
 
-/// Opens the repair task of `check` from its draft. Called in the transaction that found no active repair.
+/// Opens the repair task of `check` from its draft, for the failures `signatures` when they are known. Called in the transaction that found no active repair.
 async fn open(
     groups: &dyn TaskGroups,
     project: i64,
     branch: &str,
     sha: &str,
     check: &str,
+    signatures: Option<Vec<FailureSignature>>,
     drafts: &mut Vec<(&str, ReadyTaskGroup)>,
 ) -> HostResult<i64> {
     let Some(index) = drafts.iter().position(|(name, _)| *name == check) else {
@@ -378,13 +386,19 @@ async fn open(
     };
     let (_, draft) = drafts.swap_remove(index);
     let task = groups.create_ready(project, draft).await?;
-    sql("INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)")?
+    let signatures = signatures
+        .map(|found| serde_json::to_string(&found))
+        .transpose()
+        .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
+    sql("INSERT INTO task_main_repairs
+             (project_id, base_branch, base_sha, check_name, task_id, signatures, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP)")?
     .bind(project)
     .bind(branch)
     .bind(sha)
     .bind(check)
     .bind(task)
+    .bind(signatures)
     .statement()
     .await
     .map_err(database_error)?;
@@ -396,13 +410,25 @@ fn actions(runs: &[CheckRun]) -> impl Iterator<Item = &CheckRun> {
         .filter(|run| run.app.as_ref().and_then(|app| app.slug.as_deref()) == Some(CHECK_APP))
 }
 
-/// The check whose failure on the base branch `task` repairs, while it is an active shared repair task.
-pub(super) async fn repairing(task: i64) -> HostResult<Option<String>> {
-    sql("SELECT check_name FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL ORDER BY id LIMIT 1")?
-        .bind(task)
-        .scalar::<String>()
-        .await
-        .map_err(database_error)
+/// The failures that shared repair task `task` was opened for, while it is active. Empty for one opened without them,
+/// from a merge group or before they were kept: its own red CI is then judged as any other task's.
+pub(super) async fn repairing(task: i64) -> HostResult<Option<Vec<FailureSignature>>> {
+    let row = sql(
+        "SELECT signatures FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL ORDER BY id LIMIT 1",
+    )?
+    .bind(task)
+    .select_one()
+    .await
+    .map_err(database_error)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let signatures: Option<String> = row.try_get(0).map_err(database_error)?;
+    Ok(Some(
+        signatures
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
+    ))
 }
 
 /// The active repair task of `check` on `branch`.
@@ -797,7 +823,7 @@ mod tests {
         assert_eq!(active(1, "main", "lint").await.unwrap(), Some(41));
         assert_eq!(active(1, "main", "test").await.unwrap(), None);
         assert_eq!(active(1, "release", "lint").await.unwrap(), None);
-        assert_eq!(repairing(41).await.unwrap().as_deref(), Some("lint"));
+        assert_eq!(repairing(41).await.unwrap(), Some(Vec::new()));
         assert_eq!(repairing(42).await.unwrap(), None);
         // A second active repair of the same check is refused: concurrent pull requests share one.
         assert!(

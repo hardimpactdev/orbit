@@ -1065,7 +1065,15 @@ async fn queue_with(
         None => store::agent_for(group.id, role).await?,
     };
     let facts = Box::pin(context::gather(group, candidate.as_ref(), pins)).await?;
-    let prompt = prompt(group, instruction, &facts);
+    let mut instruction = instruction.to_owned();
+    if role == Role::Implementer
+        && let Some(published) = publish::pull_request(group.id).await?
+        && let Some(note) = crate::pulls::repeat_note(group.id, &published).await?
+    {
+        instruction.push_str("\n\n");
+        instruction.push_str(&note);
+    }
+    let prompt = prompt(group, &instruction, &facts);
     let request_id = Uuid::now_v7();
     let step = Step::Agent(ActiveAgent {
         id,

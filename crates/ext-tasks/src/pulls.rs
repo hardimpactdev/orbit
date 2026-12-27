@@ -36,6 +36,7 @@ mod state;
 pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
 pub(crate) use repairs::MAIN_RED;
+pub(crate) use retry::note as repeat_note;
 pub(crate) use route::{asked, blocked, leave_queue};
 
 pub(super) const TASKS: &str = crate::SLUG;

@@ -1102,6 +1102,13 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(all(job == tooling and not prefix.startswith("monorepo.") for job, _, prefix in static_php))
         self.assertIn((tooling, "bun", "proofs/offline/"), suites("proofs/run.ts"))
         self.assertEqual(suites("crates/dns/src/lib.rs"), set())
+        # Two suites of that job have a `test_check.py` each: only the changed one's classes are named.
+        cli = "test_check.ManagedCliCheckTests."
+        router = {prefix for _, _, prefix in suites("tools/provider-proofs/ai-router-release/check.py")}
+        self.assertIn("test_check.Probes.", router)
+        self.assertFalse(router & {cli, "test_check."})
+        self.assertEqual({prefix for _, _, prefix in suites("tools/provider-proofs/managed-cli/check.py")}, {cli})
+        self.assertLessEqual({cli} | router, {prefix for _, _, prefix in suites("crates/core-yaml/core.yaml")})
         # A selection that runs every check for an unknown path relates to no suite either.
         self.assertEqual(suites("newthing/file.txt"), set())
         # A path the selector does not know leaves the scope incomplete, so it proves nothing unrelated.

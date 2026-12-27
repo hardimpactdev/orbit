@@ -1905,6 +1905,10 @@ mod tests {
                  VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')")
             .await;
             // As the database stood before Tasks owned the merge state, with what Tasks recorded.
+            // The migration that adds to these tables comes after them, so it had not run either.
+            run("DROP TABLE task_ci_retries").await;
+            run("DELETE FROM migrations WHERE migration = '2026_12_27_950000_create_task_ci_retries'")
+                .await;
             run("DROP TABLE task_first_ci").await;
             run("DROP TABLE task_main_repairs").await;
             run("DROP TABLE task_pull_state").await;

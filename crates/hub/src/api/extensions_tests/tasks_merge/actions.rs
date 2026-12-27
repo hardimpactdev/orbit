@@ -34,6 +34,8 @@ pub(super) struct Peer {
     pub path: &'static str,
     /// The commit it ran on.
     pub head: &'static str,
+    /// The log of the first of its two attempts, when it ran twice.
+    pub earlier: Option<String>,
 }
 
 impl Peer {
@@ -49,6 +51,7 @@ impl Peer {
             scope: None,
             path: "docs/a.md",
             head: PEER_HEAD,
+            earlier: None,
         }
     }
 
@@ -87,7 +90,13 @@ pub(super) struct Actions {
     pub steps: Option<Value>,
     pub peers: Vec<Peer>,
     /// The red checks of the base branch by commit, whose runs stay listed once it recovers.
-    pub base: std::collections::BTreeSet<(&'static str, &'static str)>,
+    pub base: Vec<(&'static str, &'static str)>,
+    /// The log of the base branch's red jobs, unless they fail as the head's own do.
+    pub base_log: Option<String>,
+    /// The log of the attempt before the one the base branch shows.
+    pub base_earlier: Option<String>,
+    /// GitHub fails each read of another pull request's files while set.
+    pub peer_files_fail: bool,
     /// GitHub fails each read of the head's jobs while set.
     pub unreadable: bool,
     /// Jobs of the workflow that the required summary does not need.
@@ -184,8 +193,8 @@ fn run_json(github: &GitHub, id: u64) -> Value {
 fn peer_json(id: u64, peer: &Peer) -> Value {
     let at = Utc::now() - TimeDelta::hours(peer.hours_ago);
     json!({
-        "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
-        "head_sha": peer.head, "head_branch": peer.branch, "event": peer.event, "status": "completed",
+        "id": id, "run_attempt": 1 + u32::from(peer.earlier.is_some()), "repository": {"id": 1},
+        "workflow_id": 2, "path": WORKFLOW, "head_sha": peer.head, "head_branch": peer.branch, "event": peer.event, "status": "completed",
         "conclusion": "failure", "created_at": at, "updated_at": at,
         "pull_requests": peer.pull_request.map(|number| json!({"number": number})).into_iter().collect::<Vec<_>>(),
     })
@@ -217,11 +226,41 @@ fn own_failure(name: &str) -> String {
 
 fn peer(github: &GitHub, id: u64) -> Option<Peer> {
     let index = usize::try_from(id.checked_sub(PEER)?).ok()?;
-    let base = github.ci.base.iter().map(|(sha, name)| Peer {
-        head: sha,
-        ..Peer::main(name, &own_failure(name))
+    let base = github.ci.base.iter().map(|(sha, name)| {
+        let own = match github.logs.get(name) {
+            Some(Ok(log)) => format!("{log}\n{}", own_failure(name)),
+            _ => own_failure(name),
+        };
+        Peer {
+            head: sha,
+            earlier: github.ci.base_earlier.clone(),
+            ..Peer::main(name, github.ci.base_log.as_ref().unwrap_or(&own))
+        }
     });
     github.ci.peers.iter().cloned().chain(base).nth(index)
+}
+
+/// Remembers the red checks of the base branch's tip, whose runs GitHub lists from now on.
+pub(super) fn note_base(github: &mut GitHub) {
+    let tip = github.tip.unwrap_or(BASE);
+    let mut red: Vec<_> = github
+        .commits
+        .get(tip)
+        .into_iter()
+        .flatten()
+        .filter(|run| run.2 == Some("failure"))
+        .map(|run| (tip, run.0))
+        .filter(|run| !github.ci.base.contains(run))
+        .collect();
+    red.sort_unstable();
+    github.ci.base.extend(red);
+}
+
+/// The run and job that check `name` reports on the base branch's commit `sha`.
+pub(super) fn base_job(github: &GitHub, sha: &str, name: &str) -> Option<(u64, u64)> {
+    let index = github.ci.base.iter().position(|run| *run == (sha, name))?;
+    let run = PEER + u64::try_from(github.ci.peers.len() + index).unwrap();
+    Some((run, run * 10))
 }
 
 /// Runs 7 and 8 as the review evidence tests need them while no test set the head's own runs.
@@ -247,14 +286,7 @@ fn settled_jobs(id: u64) -> Vec<Value> {
 
 async fn runs(State(github): State<MockGitHub>) -> Json<Value> {
     let mut github = github.lock().unwrap();
-    let red: Vec<_> = github
-        .commits
-        .iter()
-        .flat_map(|(sha, runs)| runs.iter().map(|run| (*sha, run)))
-        .filter(|(_, run)| run.2 == Some("failure"))
-        .map(|(sha, run)| (sha, run.0))
-        .collect();
-    github.ci.base.extend(red);
+    note_base(&mut github);
     let mut runs: Vec<_> = (PEER..)
         .map_while(|id| Some(peer_json(id, &peer(&github, id)?)))
         .collect();
@@ -272,16 +304,27 @@ async fn run(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Valu
     })
 }
 
+/// An earlier attempt of another run.
+async fn earlier(
+    State(github): State<MockGitHub>,
+    Path((id, read)): Path<(u64, u32)>,
+) -> Json<Value> {
+    let mut run = peer_json(id, &peer(&github.lock().unwrap(), id).unwrap());
+    run["run_attempt"] = json!(read);
+    Json(run)
+}
+
 async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32)>) -> Response {
     let github = github.lock().unwrap();
     if github.ci.unreadable {
         return StatusCode::BAD_GATEWAY.into_response();
     }
     let jobs: Vec<Value> = if let Some(peer) = peer(&github, id) {
+        let earlier = peer.earlier.is_some() && read == 1;
         let mut job = job_json(
             id,
-            1,
-            id * 10,
+            read,
+            id * 10 + u64::from(earlier),
             peer.job,
             peer.head,
             "completed",
@@ -379,7 +422,8 @@ async fn log(
     assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
     let github = github.lock().unwrap();
     if let Some(peer) = peer(&github, job / 10) {
-        return peer.log.into_response();
+        let earlier = peer.earlier.filter(|_| job % 10 == 1);
+        return earlier.unwrap_or(peer.log).into_response();
     }
     let named = github
         .actions
@@ -427,11 +471,12 @@ async fn rerun(
 }
 
 /// `GET /pulls/{number}/files`.
-pub(super) async fn files(
-    State(github): State<MockGitHub>,
-    Path(number): Path<u64>,
-) -> Json<Value> {
-    Json(json!(changed(&github.lock().unwrap(), number)))
+pub(super) async fn files(State(github): State<MockGitHub>, Path(number): Path<u64>) -> Response {
+    let github = github.lock().unwrap();
+    if number == 300 && github.ci.peer_files_fail {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    Json(json!(changed(&github, number))).into_response()
 }
 
 pub(super) fn changed(github: &GitHub, number: u64) -> Vec<Value> {
@@ -462,6 +507,7 @@ pub(super) fn routes() -> Router<MockGitHub> {
     Router::new()
         .route("/runs", get(runs))
         .route("/runs/{id}", get(run))
+        .route("/runs/{id}/attempts/{attempt}", get(earlier))
         .route("/runs/{id}/attempts/{attempt}/jobs", get(jobs))
         .route("/runs/{id}/artifacts", get(artifacts))
         .route("/runs/{id}/rerun-failed-jobs", post(rerun))

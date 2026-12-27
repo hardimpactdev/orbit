@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use orbit_extension::{
-    Host, HostResult,
+    Host, HostResult, Refusal,
     ci::{FailedJobsRerun, FailureSignature, RerunOutcome},
     task_merge::TaskReviews,
 };
@@ -113,12 +113,18 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
-    /// Takes the head out of GitHub's merge queue before its red CI holds the pull request, waits for a rerun or goes
-    /// to a person. When GitHub refuses, nothing is recorded and a later read tries again.
+    /// Takes the head out of GitHub's merge queue before its red CI holds the pull request, waits for a rerun, goes to a
+    /// person or is given to the task. When GitHub refuses, or shows another head than the published one, nothing is
+    /// recorded and a later read tries again. A managed draft is in no queue.
     async fn leave_queue(&self) -> HostResult<()> {
         let pull = self.repository.pull(self.number).await?;
-        if pull.state != "open" || pull.merged || pull.draft || pull.head.sha != self.head.as_str()
-        {
+        if pull.state != "open" || pull.merged || pull.head.sha != self.head.as_str() {
+            return Err(Refusal::conflict(
+                "tasks.pull_request_head_mismatch",
+                "The pull request is closed or no longer at the commit Orbit published, so its CI failure is out of date. Nothing changed.",
+            ));
+        }
+        if pull.draft {
             return Ok(());
         }
         withdraw(self.repository, &pull, self.head).await
@@ -205,7 +211,8 @@ pub(super) async fn refresh(
             // Green CI on a head the failure came back on, or without a documented repair, ends nothing.
             Some(held)
                 if held.repeats_on(target.head)
-                    || !retry::documented(target.pull(), target.task, &held).await? =>
+                    || !retry::documented(target.pull(), target.task, &held, target.head)
+                        .await? =>
             {
                 target.leave_queue().await?;
                 target.ask_about_repeat(&held).await
@@ -258,10 +265,14 @@ pub(super) async fn route(
     if attribution.findings.is_empty() {
         attribution.findings.push(Finding::summary_only());
     }
-    if let Some(target) = repairs::repairing(red.task).await? {
-        // The failure of its own check that the base branch shares is this repair task's work, and nothing else is.
+    if let Some(opened_for) = repairs::repairing(red.task).await? {
+        // The failures it was opened for are this repair task's work whoever shares them, and nothing else is.
         for finding in &mut attribution.findings {
-            if finding.check == target && finding.base.is_some() {
+            if finding
+                .signature
+                .as_ref()
+                .is_some_and(|signature| opened_for.contains(signature))
+            {
                 finding.whose = Whose::Related;
             }
         }
@@ -289,21 +300,26 @@ pub(super) async fn route(
     let (repeated, rest): (Vec<_>, Vec<_>) =
         attribution.findings.into_iter().partition(|f| repeats(f));
     attribution.findings = rest;
-    if attribution.any(Whose::Related) {
-        withdraw_question(red.task).await?;
-        return Ok(Route::Repair(attribution));
-    }
-    if let Some(held) = held.filter(|_| !repeated.is_empty()) {
+    let held = held.filter(|_| !repeated.is_empty());
+    if let Some(held) = &held {
+        // Recorded whatever else failed: a repair of something else must not leave an explanation standing that this
+        // head disproved.
         target.leave_queue().await?;
         if !held.repeats_on(red.head) {
             let again = Attribution {
-                attempts: attribution.attempts,
+                attempts: attribution.attempts.clone(),
                 findings: repeated,
                 ..Attribution::default()
             };
             let evidence = again.evidence(red.repository, &Whose::ALL);
-            retry::repeat_again(target.pull(), &held, red.head, &evidence).await?;
+            retry::repeat_again(target.pull(), held, red.head, &evidence).await?;
         }
+    }
+    if attribution.any(Whose::Related) {
+        withdraw_question(red.task).await?;
+        return Ok(Route::Repair(attribution));
+    }
+    if let Some(held) = held {
         reviews
             .set_admission_refusal(red.task, Some(CI_REPEATED.to_owned()))
             .await?;

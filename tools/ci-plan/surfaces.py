@@ -19,6 +19,7 @@ every changed path to the surfaces it can affect, across both products:
 
 from __future__ import annotations
 
+import ast
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1163,8 +1164,10 @@ UNITTEST_SUITES = (
     ("tooling", "monorepo", "monorepo.", PLANNER_INPUTS),
     ("tooling", "tools/static-php", "", STATIC_PHP),
     ("tooling", "proofs/offline", "", PROOFS_OFFLINE),
-    ("tooling", "tools/provider-proofs/ai-router-release", "", PROVIDER_PROOFS),
-    ("tooling", "tools/provider-proofs/managed-cli", "", PROVIDER_PROOFS),
+    ("tooling", "tools/provider-proofs/ai-router-release", "",
+     ("tools/provider-proofs/ai-router-release/", "crates/core-yaml/core.yaml")),
+    ("tooling", "tools/provider-proofs/managed-cli", "",
+     ("tools/provider-proofs/managed-cli/", "crates/core-yaml/core.yaml")),
     ("tooling", "contracts/hub-inventory", "contracts.hub-inventory.", ("contracts/hub-inventory/",)),
     ("docs", "docs/flows", "", ("docs/flows/", "tools/sequence-diagram/")),
 )
@@ -1180,14 +1183,42 @@ def planner_inputs(paths: set[str]) -> set[str]:
     return {p for p in paths if p.startswith(PLANNER_INPUTS)}
 
 
+def unittest_prefixes(root: Path) -> dict[tuple[str, str], set[str]]:
+    """How the identities of each suite's tests start, by (job, folder). Two folders of one job can both have a
+    `test_check.py`: those are told apart by their classes, and a class both have names neither suite."""
+    modules = {(job, folder): {f"{prefix}{path.stem}": path for path in (root / folder).glob("test_*.py")}
+               for job, folder, prefix, _ in UNITTEST_SUITES}
+
+    def classes(path):
+        try:
+            tree = ast.parse(path.read_text())
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            return set()
+        return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+
+    result = {}
+    for (job, folder), own in modules.items():
+        others = [found for key, found in modules.items() if key[0] == job and key[1] != folder]
+        result[job, folder] = prefixes = set()
+        for module, path in own.items():
+            twins = [found[module] for found in others if module in found]
+            if twins:
+                shared = set().union(*map(classes, twins))
+                prefixes.update(f"{module}.{name}." for name in classes(path) - shared)
+            else:
+                prefixes.add(f"{module}.")
+    return result
+
+
 def scope_suites(root: Path, paths: set[str]) -> list[dict]:
     """The suites whose own inputs `paths` change. An edit of a called workflow relates to that workflow's jobs."""
     def changed(inputs):
         return any(path == p or (p.endswith("/") and path.startswith(p)) for path in paths for p in inputs)
 
-    suites = [(CHECK_JOB_NAMES[job], "unittest", f"{prefix}{module.stem}.")
-              for job, folder, prefix, inputs in UNITTEST_SUITES if changed(inputs)
-              for module in (root / folder).glob("test_*.py")]
+    prefixes = unittest_prefixes(root)
+    suites = [(CHECK_JOB_NAMES[job], "unittest", prefix)
+              for job, folder, _, inputs in UNITTEST_SUITES if changed(inputs)
+              for prefix in prefixes[job, folder]]
     suites += [(CHECK_JOB_NAMES[job], suite, prefix)
                for job, names, prefix, inputs in OTHER_SUITES if changed(inputs) for suite in names]
     suites += [(CHECK_JOB_NAMES[SCOPED_WORKFLOWS[path]], "", "") for path in paths

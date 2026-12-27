@@ -23,8 +23,8 @@ use super::{
 const WINDOW: TimeDelta = TimeDelta::hours(24);
 /// A change here can change the planner that wrote the scope (`tools/ci-plan/surfaces.py`, `PLANNER_INPUTS`).
 const PLANNER_INPUTS: [&str; 3] = [".github/", "tools/ci-plan/", "monorepo/"];
-/// The most other pull requests checked for one failure.
-const MAX_PEERS: usize = 3;
+/// The most other pull requests whose changes are read for one failure.
+const MAX_PEERS: usize = 5;
 
 /// Whose a failure is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +63,8 @@ pub(super) struct Finding {
     pub scope: String,
     /// What other work showed.
     pub history: String,
-    /// The commit of the base branch's newest push that failed the same way.
-    pub base: Option<String>,
+    /// The jobs of the base branch's recent pushes that failed the same way.
+    pub base: BTreeSet<u64>,
     /// Whether the recent runs were read in full.
     pub compared: bool,
 }
@@ -79,7 +79,7 @@ impl Finding {
             whose: Whose::Uncertain,
             scope: why.to_owned(),
             history: "not compared".to_owned(),
-            base: None,
+            base: BTreeSet::new(),
             compared: false,
         }
     }
@@ -127,12 +127,18 @@ impl Attribution {
             .filter(move |finding| finding.check == name)
     }
 
-    /// Whether each failure of check `name` is also the base branch's at `sha`: the same failure, not only the same job.
-    pub(super) fn fails_on_base(&self, name: &str, sha: &str) -> bool {
+    /// Whether each failure of check `name` is also in `jobs`, the jobs that fail that check on the base branch now.
+    /// An earlier attempt or push that failed this way has other jobs: that is history, not what is red there.
+    pub(super) fn fails_in(&self, name: &str, jobs: &BTreeSet<u64>) -> bool {
         self.of(name).next().is_some()
-            && self
-                .of(name)
-                .all(|finding| finding.base.as_deref() == Some(sha))
+            && self.of(name).all(|finding| !finding.base.is_disjoint(jobs))
+    }
+
+    /// What fails in check `name`.
+    pub(super) fn signatures(&self, name: &str) -> Vec<FailureSignature> {
+        self.of(name)
+            .filter_map(|finding| finding.signature.clone())
+            .collect()
     }
 
     /// Whether what check `name` shares with other work could not be told.
@@ -198,7 +204,7 @@ fn job_url(repository: &Repository, run: u64, job: u64) -> String {
 /// What the pull request changes, as GitHub lists it now, and the scope that covers it.
 struct Change {
     paths: BTreeSet<String>,
-    scope: Result<CiScope, &'static str>,
+    scope: Result<CiScope, Missing>,
     planner: bool,
 }
 
@@ -323,7 +329,7 @@ async fn compare(
         .map(|failure| failure.signature.clone())
         .collect();
     let (change, history) = if signatures.is_empty() {
-        (Err("no failure to compare"), None)
+        (Err(Missing::Unfit("no failure to compare")), None)
     } else {
         let query = FailureHistoryQuery {
             run: attempt.run,
@@ -349,7 +355,7 @@ async fn compare(
             }
         )
     };
-    let compared = if history.as_ref().is_some_and(|history| history.complete) {
+    let listed = if history.as_ref().is_some_and(|history| history.complete) {
         Compared::InFull
     } else {
         Compared::InPart
@@ -358,19 +364,25 @@ async fn compare(
         for failure in &job.failures {
             let relation = match &change {
                 Ok(change) => relate(change, &job.name, failure),
-                Err(missing) => Relation::Unknown(missing),
+                Err(missing) => Relation::Unknown(missing.why()),
             };
-            let shared = shared(red.repository, history.as_ref(), &failure.signature).await;
+            let (shared, peers) =
+                shared(red.repository, history.as_ref(), &failure.signature).await;
+            let compared = if listed == Compared::InFull {
+                peers
+            } else {
+                listed
+            };
             let (whose, note) = decide(&relation, shared.as_ref(), compared);
             let (history, base) = match shared {
                 Some(shared) => (shared.what, shared.base),
                 None if compared == Compared::InFull => (
                     "no unrelated run of the last 24 hours fails this way".to_owned(),
-                    None,
+                    BTreeSet::new(),
                 ),
                 None => (
                     "no match, but the last 24 hours could not be read in full".to_owned(),
-                    None,
+                    BTreeSet::new(),
                 ),
             };
             result.findings.push(Finding {
@@ -406,8 +418,8 @@ enum Compared {
 /// The same failure in other work.
 struct Match {
     what: String,
-    /// The commit of the base branch's newest push that failed this way.
-    base: Option<String>,
+    /// The jobs of the base branch's pushes that failed this way.
+    base: BTreeSet<u64>,
 }
 
 /// The one decision both facts lead to, and what to add to the scope's reason.
@@ -445,6 +457,23 @@ impl Relation {
     }
 }
 
+/// Why a pull request's change is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// GitHub did not answer in full. Another read may.
+    Unread(&'static str),
+    /// It cannot say what the failed run tested.
+    Unfit(&'static str),
+}
+
+impl Missing {
+    fn why(self) -> &'static str {
+        match self {
+            Self::Unread(why) | Self::Unfit(why) => why,
+        }
+    }
+}
+
 /// Reads the pull request's complete file list and checks the published scope against it and against the tested merge
 /// commit. Any difference leaves the change without a scope, never with a smaller one.
 async fn change(
@@ -452,8 +481,9 @@ async fn change(
     number: u64,
     head: &str,
     scope: Option<&CiScope>,
-) -> Result<Change, &'static str> {
-    const UNREAD: &str = "GitHub did not give the pull request's complete file list";
+) -> Result<Change, Missing> {
+    const UNREAD: Missing =
+        Missing::Unread("GitHub did not give the pull request's complete file list");
     let files = repository
         .github
         .pull_files(number)
@@ -462,7 +492,9 @@ async fn change(
     // Read after the files, so a push meanwhile shows.
     let pull = repository.pull_any(number).await.map_err(|_| UNREAD)?;
     if pull.head.sha != head {
-        return Err("the pull request has a newer head than the failed run");
+        return Err(Missing::Unfit(
+            "the pull request has a newer head than the failed run",
+        ));
     }
     if files.is_empty() || pull.changed_files != Some(files.len()) {
         return Err(UNREAD);
@@ -476,7 +508,9 @@ async fn change(
         .iter()
         .any(|path| PLANNER_INPUTS.iter().any(|input| path.starts_with(input)));
     let scope = match scope {
-        None => Err("the run published no scope of what the change can break"),
+        None => Err(Missing::Unfit(
+            "the run published no scope of what the change can break",
+        )),
         Some(scope) => verified(repository, number, head, &paths, scope).await,
     };
     Ok(Change {
@@ -492,22 +526,26 @@ async fn verified(
     head: &str,
     paths: &BTreeSet<String>,
     scope: &CiScope,
-) -> Result<CiScope, &'static str> {
+) -> Result<CiScope, Missing> {
     if scope.pull_request != number || scope.head != head {
-        return Err("the published scope is another pull request's");
+        return Err(Missing::Unfit(
+            "the published scope is another pull request's",
+        ));
     }
     let planned: BTreeSet<&String> = scope.paths.iter().collect();
     if !paths.iter().all(|path| planned.contains(path)) {
-        return Err("the published scope misses a changed path");
+        return Err(Missing::Unfit("the published scope misses a changed path"));
     }
     let merge = repository
         .github
         .commit_object(&scope.merge)
         .await
-        .map_err(|_| "GitHub did not give the tested merge commit")?;
+        .map_err(|_| Missing::Unread("GitHub did not give the tested merge commit"))?;
     let parents: Vec<&str> = merge.parents.iter().map(|id| id.sha.as_str()).collect();
     if parents != [scope.base.as_str(), head] || merge.tree.sha != scope.tree {
-        return Err("the published scope does not match the tested merge");
+        return Err(Missing::Unfit(
+            "the published scope does not match the tested merge",
+        ));
     }
     Ok(scope.clone())
 }
@@ -523,7 +561,7 @@ fn relate(change: &Change, job: &str, failure: &JobFailure) -> Relation {
     }
     let scope = match &change.scope {
         Ok(scope) => scope,
-        Err(missing) => return Relation::Unknown(missing),
+        Err(missing) => return Relation::Unknown(missing.why()),
     };
     let suite = &failure.signature.suite;
     if scope.direct.contains(suite) {
@@ -565,12 +603,13 @@ pub(super) fn names(name: &str, job: &str) -> bool {
 }
 
 /// The first match that independent work confirms: a push to the base branch, or another pull request that provably
-/// cannot cause the failure either.
+/// cannot cause the failure either. Also whether every candidate was judged: one whose change could not be read, or
+/// that the bound left out, may be a match.
 async fn shared(
     repository: &Repository,
     history: Option<&FailureHistory>,
     signature: &FailureSignature,
-) -> Option<Match> {
+) -> (Option<Match>, Compared) {
     let peers = || {
         history
             .into_iter()
@@ -585,19 +624,37 @@ async fn shared(
             peer.attempt
         )
     };
-    if let Some(peer) = peers().find(|peer| peer.pull_request.is_none()) {
-        return Some(Match {
-            what: seen(peer, "the base branch"),
-            base: Some(peer.head.clone()),
-        });
+    let base = || peers().filter(|peer| peer.pull_request.is_none());
+    if let Some(newest) = base().next() {
+        let found = Match {
+            what: seen(newest, "the base branch"),
+            base: base().map(|peer| peer.job).collect(),
+        };
+        return (Some(found), Compared::InFull);
     }
-    for peer in peers().take(MAX_PEERS) {
-        let Some(number) = peer.pull_request else {
+    let mut compared = Compared::InFull;
+    let mut judged = 0;
+    for peer in peers() {
+        // Without a scope a run can prove nothing about its own change.
+        let (Some(number), Some(_)) = (peer.pull_request, &peer.scope) else {
             continue;
         };
-        let Ok(change) = change(repository, number, &peer.head, peer.scope.as_ref()).await else {
-            continue;
+        if judged == MAX_PEERS {
+            return (None, Compared::InPart);
+        }
+        judged += 1;
+        let change = match change(repository, number, &peer.head, peer.scope.as_ref()).await {
+            Ok(change) => change,
+            Err(Missing::Unfit(_)) => continue,
+            Err(Missing::Unread(_)) => {
+                compared = Compared::InPart;
+                continue;
+            }
         };
+        if matches!(change.scope, Err(Missing::Unread(_))) {
+            compared = Compared::InPart;
+            continue;
+        }
         let failure = JobFailure {
             signature: peer.signature.clone(),
             files: peer.files.clone(),
@@ -606,11 +663,12 @@ async fn shared(
             relate(&change, &peer.job_name, &failure),
             Relation::Disjoint(_)
         ) {
-            return Some(Match {
+            let found = Match {
                 what: seen(peer, &format!("unrelated pull request #{number}")),
-                base: None,
-            });
+                base: BTreeSet::new(),
+            };
+            return (Some(found), Compared::InFull);
         }
     }
-    None
+    (None, compared)
 }

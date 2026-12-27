@@ -75,7 +75,7 @@ pub async fn attempt(
         }
         failed.push(failed_job(&client, run.workflow_id, job).await?);
     }
-    let scope = scope(&client, repository, &run).await;
+    let scope = scope(&client, repository, &run).await.unwrap_or_default();
     // A rerun during the reads would mix two attempts.
     let now = client.run(run.id).await?;
     if now.attempt != run.attempt
@@ -199,12 +199,17 @@ impl Page for ArtifactPage {
 
 /// The scope `run` published, or `None` for a run without one, such as one from before scopes, and for one that does
 /// not name exactly this run. A rerun of failed jobs keeps the plan of the last attempt that planned.
-async fn scope(client: &ActionsClient, repository: &Repository, run: &Run) -> Option<CiScope> {
+///
+/// # Errors
+///
+/// Any refusal of the listing or the download, which says nothing about whether the run has a scope.
+async fn scope(
+    client: &ActionsClient,
+    repository: &Repository,
+    run: &Run,
+) -> Result<Option<CiScope>> {
     let path = format!("{}/{}/artifacts", client.runs_path(), run.id);
-    let rows = client
-        .paged::<ArtifactPage>(&path, &[], JOB_PAGES)
-        .await
-        .ok()?;
+    let rows = client.paged::<ArtifactPage>(&path, &[], JOB_PAGES).await?;
     let mut named = BTreeMap::<u32, Vec<ArtifactRow>>::new();
     for row in rows {
         if let Some(attempt) = row
@@ -216,27 +221,31 @@ async fn scope(client: &ActionsClient, repository: &Repository, run: &Run) -> Op
             named.entry(attempt).or_default().push(row);
         }
     }
-    let (attempt, rows) = named.pop_last()?;
+    let Some((attempt, rows)) = named.pop_last() else {
+        return Ok(None);
+    };
     let [row] = rows.as_slice() else {
-        return None;
+        return Ok(None);
     };
     let same_run = row
         .workflow_run
         .as_ref()
         .is_some_and(|named| named.id == run.id && named.head_sha == run.head_sha);
     if !same_run || row.expired || row.size_in_bytes > SCOPE_BYTES || row.id <= 0 {
-        return None;
+        return Ok(None);
     }
-    let scope: CiScope = serde_json::from_slice(&unpack(&client.artifact(row.id).await?)?).ok()?;
+    let packed = client.artifact(row.id).await?;
+    let scope = unpack(&packed).and_then(|text| serde_json::from_slice::<CiScope>(&text).ok());
     let name = format!("{}/{}", repository.owner, repository.name);
-    let workflow = run.path.as_deref()?.split('@').next()?;
-    (scope.version == SCOPE_VERSION
-        && scope.repository.eq_ignore_ascii_case(&name)
-        && scope.workflow == workflow
-        && i64::try_from(scope.run) == Ok(run.id)
-        && scope.attempt == attempt
-        && scope.head == run.head_sha)
-        .then_some(scope)
+    let workflow = run.path.as_deref().and_then(|path| path.split('@').next());
+    Ok(scope.filter(|scope| {
+        scope.version == SCOPE_VERSION
+            && scope.repository.eq_ignore_ascii_case(&name)
+            && workflow == Some(scope.workflow.as_str())
+            && i64::try_from(scope.run) == Ok(run.id)
+            && scope.attempt == attempt
+            && scope.head == run.head_sha
+    }))
 }
 
 /// The one expected file of a packed scope, within its bound.
@@ -257,7 +266,7 @@ fn unpack(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl ActionsClient {
-    async fn artifact(&self, id: i64) -> Option<Vec<u8>> {
+    async fn artifact(&self, id: i64) -> Result<Vec<u8>> {
         let path = format!(
             "/repositories/{}/actions/artifacts/{id}/zip",
             self.source.repository_id
@@ -274,8 +283,11 @@ impl ActionsClient {
             .await
             .send(spec)
             .await
-            .ok()?;
-        answer.successful().then(|| answer.body().to_vec())
+            .map_err(|_| ReadError::Unavailable)?;
+        if !answer.successful() {
+            return Err(ReadError::Unavailable);
+        }
+        Ok(answer.body().to_vec())
     }
 }
 
@@ -437,9 +449,15 @@ impl Search<'_> {
             .into_iter()
             .filter(|failure| wanted.contains(&failure.signature))
             .collect();
+        let mut read_scope = true;
         if !found.is_empty() {
             let scope = match pull_request {
-                Some(_) => scope(self.client, self.repository, run).await,
+                Some(_) => scope(self.client, self.repository, run)
+                    .await
+                    .unwrap_or_else(|_| {
+                        read_scope = false;
+                        None
+                    }),
                 None => None,
             };
             for failure in found {
@@ -457,8 +475,8 @@ impl Search<'_> {
                 });
             }
         }
-        // A log that shows only some of its failures may hide a match.
-        read.complete.then_some(())
+        // A log that shows only some of its failures may hide a match, and a scope that was not read an independent one.
+        (read.complete && read_scope).then_some(())
     }
 }
 

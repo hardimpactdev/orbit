@@ -281,18 +281,24 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
             assert!(shown["deliverables"].is_null());
         let brief = shown["brief"].as_str().unwrap();
         assert!(brief.contains(BASE) && brief.contains("error: lint broke main"), "{brief}");
-        assert!(brief.contains("actions/runs/7/job/9000"), "{brief}");
+        assert!(brief.contains("actions/runs/100/job/1000"), "{brief}");
+        let kept: String = db::sql("SELECT signatures FROM task_main_repairs").unwrap().scalar().await.unwrap().unwrap();
+        assert!(kept.contains("tests::lint"), "{kept}");
         assert!(brief.contains("[REDACTED]") && !brief.contains("ghs_syntheticprivatevalue"));
         assert!(brief.contains("## Proof\n- Explain how the change addresses the failure"));
 
-        // A shared repair task repairs its own check. Its pull request is never held by another repair.
+        // A shared repair task repairs what it was opened for. Its pull request is never held by another repair.
         db::sql(
-            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
-             SELECT project_id, 'main', ?2, 'fmt', id, CURRENT_TIMESTAMP FROM tasks WHERE id = ?1",
+            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, signatures, created_at)
+             SELECT project_id, 'main', ?2, 'fmt', id, ?3, CURRENT_TIMESTAMP FROM tasks WHERE id = ?1",
         )
         .unwrap()
         .bind(tasks[0])
         .bind(BASE)
+        .bind(
+            json!([{"workflow": 2, "job": "fmt", "platform": "linux", "suite": "probe", "identity": "tests::fmt"}])
+                .to_string(),
+        )
         .statement()
         .await
         .unwrap();
@@ -306,9 +312,21 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
 
+        // Another test of its own check, which an earlier push of main failed too, is not its work either.
+        let other = failed("conn-panel-device", "tests::other");
         {
             let mut github = github.lock().unwrap();
             github.actions = vec![failure("fmt")];
+            github.ci.raw_logs = HashMap::from([("fmt", other.clone())]);
+            github.ci.peers = vec![Peer::main("fmt", &other)];
+        }
+        read_once(&app, tasks[0]).await;
+        assert!(repairs(&s, tasks[0]).await.is_empty());
+        assert_eq!(requested(&github), 1);
+
+        {
+            let mut github = github.lock().unwrap();
+            github.ci.raw_logs.clear();
             github.commits.insert(BASE, vec![failure("lint"), failure("fmt")]);
         }
         app.resolve::<dyn TaskMergeQueue>().await.task_published(tasks[0]).await.unwrap();
@@ -2064,6 +2082,26 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 file(vec![Peer::main(JOB_NAME, "##[error]exit 1\n")]),
                 "ask",
             ),
+            (
+                "an independent match could not be checked",
+                super::actions::Actions {
+                    peer_files_fail: true,
+                    ..file(vec![pull()])
+                },
+                "ask",
+            ),
+            (
+                "more matches than are checked",
+                peers(vec![
+                    Peer {
+                        scope: Some(proto()),
+                        path: "crates/proto/src/lib.rs",
+                        ..pull()
+                    };
+                    6
+                ]),
+                "ask",
+            ),
             ("no changed path reaches it", disjoint(), "rerun"),
             (
                 "the job runs a suite of other inputs",
@@ -2289,6 +2327,25 @@ async fn only_related_failures_reach_feedback() {
             waiting_again(task, &github).await;
         }
 
+        // The planner's scope is gone, so nothing ties the job to the red summary. The summary itself is the first failure,
+        // and no brief quotes it.
+        {
+            let mut github = github.lock().unwrap();
+            github.required_checks = vec![json!({"context": "Required checks", "app_id": 15368})];
+            github.actions = vec![failure("lint"), failure("Required checks")];
+            github.logs.clear();
+            github.workflow_runs.clear();
+            github.ci.scope = Some(Value::Null);
+        }
+        rejected_draft(task, review, None).await;
+        read_once(&app, task).await;
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+        let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Fix checkout validation") && !prompt.contains("(failure)"), "{prompt}");
+        let first = first_ci(task).await.unwrap();
+        assert_eq!((first.1.as_str(), first.2.as_deref()), ("failed", Some("Required checks")));
+        waiting_again(task, &github).await;
+
         // CI was recorded red before the verdict arrived. Whatever keeps its failure from the task now, the findings go
         // back by themselves.
         for unreadable in [true, false] {
@@ -2375,6 +2432,16 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
             );
             waiting_again(task, &github).await;
         }
+        // The tip's job failed this way only in its first attempt. The attempt main shows fails another test.
+        {
+            let mut github = github.lock().unwrap();
+            github.ci.raw_logs = HashMap::from([("lint", flake.clone())]);
+            github.ci.base_earlier = Some(flake.clone());
+        }
+        read_once(&app, task).await;
+        assert!(shared_repairs().await.is_empty() && repairs(&s, task).await.is_empty());
+        assert_eq!(requested(&github), 1);
+        waiting_again(task, &github).await;
         github.lock().unwrap().commits.clear();
 
         // A job cut off after the checkout is nobody's proven failure: nothing runs again, not even the attributed one.
@@ -2482,7 +2549,7 @@ async fn a_queued_red_head_leaves_the_queue_before_it_is_held_or_repaired() {
         assert!(github.lock().unwrap().queued.is_empty());
         assert!(!question(&s, task).await.is_empty());
 
-        // Someone queued it again before a person starts the task.
+        // Someone queued it again before a person starts the task, or pushed another commit.
         let start = async || {
             let path = format!("/api/v1/tasks/{task}/start");
             let (status, body) = call(&s, Method::POST, &path, None).await;
@@ -2499,14 +2566,72 @@ async fn a_queued_red_head_leaves_the_queue_before_it_is_held_or_repaired() {
             github.queued = vec![61];
             github.dequeue_fails = true;
         }
-        let refused = start().await;
-        assert_eq!(refused.status, db::Status::Failed);
-        assert_eq!(refused.error_code.as_deref(), Some("tasks.pr_merge.github"));
-        assert!(!question(&s, task).await.is_empty() && repairs(&s, task).await.is_empty());
+        for (live, code) in [
+            (HEAD, "tasks.pr_merge.github"),
+            (MOVED, "tasks.pull_request_head_mismatch"),
+        ] {
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(live);
+            let refused = start().await;
+            assert_eq!(refused.status, db::Status::Failed);
+            assert_eq!(refused.error_code.as_deref(), Some(code));
+            assert!(!question(&s, task).await.is_empty() && repairs(&s, task).await.is_empty());
+            assert_eq!(github.lock().unwrap().queued, [61]);
+        }
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
         github.lock().unwrap().dequeue_fails = false;
         assert_eq!(start().await.status, db::Status::Succeeded);
         assert!(github.lock().unwrap().queued.is_empty());
         assert_eq!(repairs(&s, task).await.len(), 1);
+    })
+    .await;
+}
+
+/// A held failure that comes back beside one the change caused is recorded before the repair starts, and the repair's
+/// turn knows what its delivery must say.
+#[tokio::test]
+async fn a_repeat_beside_a_related_failure_is_recorded_before_the_repair() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        db::sql(
+            "INSERT INTO task_ci_retries (project_id, pull_request, head_sha, task_id, run_id, attempt, state,
+                 signatures, evidence, repeat_head_sha, repeat_handoff_id, claimed_at, updated_at)
+             SELECT project_id, 61, ?2, id, 5, 1, 'held', ?3, 'evidence', ?2, 0, ?4, ?4 FROM tasks WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(PENDING)
+        .bind(
+            json!([{"workflow": 2, "job": "flaky", "platform": "linux", "suite": "conn-panel-device",
+                    "identity": "tests::reconnects"}])
+            .to_string(),
+        )
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("flaky"), failure("lint"), failure("Required checks")];
+            github.ci.raw_logs = HashMap::from([("flaky", failed("conn-panel-device", "tests::reconnects"))]);
+        }
+        read_once(&app, task).await;
+        let rounds = repairs(&s, task).await;
+        assert_eq!((rounds.len(), requested(&github)), (1, 0));
+        assert!(!rounds[0]["brief"].as_str().unwrap().contains("tests::reconnects"));
+        let row = db::sql("SELECT repeat_head_sha, repeat_handoff_id FROM task_ci_retries WHERE state = 'held'")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>(0).unwrap(), HEAD);
+        assert!(row.try_get::<i64>(1).unwrap() > 0, "an earlier explanation no longer counts");
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+        let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
+        assert!(prompt.contains(&format!("ci-repeat-{}", &PENDING[..12])), "{prompt}");
     })
     .await;
 }
@@ -2706,8 +2831,13 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_repeated_failure");
         let asked = question(&s, task).await;
         assert!(asked.contains(&name) && asked.contains(MOVED), "{asked}");
-        for (run, summary) in [("second", "Merged main"), ("third", name.as_str())] {
-            deliver(run, MOVED, summary).await;
+        // Nor does a delivery that explained it but was reworked into another commit.
+        for (run, commit, summary) in [
+            ("discarded", WRONG_CHECK, repaired.as_str()),
+            ("second", MOVED, "Merged main"),
+            ("third", MOVED, name.as_str()),
+        ] {
+            deliver(run, commit, summary).await;
             assert!(advance(&app, task).await.is_none(), "{summary}");
         }
         deliver("fourth", MOVED, &repaired).await;

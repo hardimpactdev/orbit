@@ -276,19 +276,26 @@ pub(super) async fn repeat_again(
     Ok(())
 }
 
-/// Whether a delivery task `task` made after the failure came back names the repeat and says something about it in its
-/// `verification_summary`.
-pub(super) async fn documented(pull: Pull, task: i64, held: &Retry) -> HostResult<bool> {
+/// Whether task `task`'s delivery of exactly `candidate`, made after the failure came back, names the repeat and says
+/// something about it in its `verification_summary`. A delivery that failed its check or its review was of another
+/// commit, whatever it said.
+pub(super) async fn documented(
+    pull: Pull,
+    task: i64,
+    held: &Retry,
+    candidate: &Commit,
+) -> HostResult<bool> {
     let rows = sql(
         "SELECT json_extract(h.receipt, '$.verification_summary')
          FROM task_ci_retries r JOIN task_handoffs h ON h.task_id = r.task_id AND h.kind = 'delivery'
          WHERE r.project_id = ?1 AND r.pull_request = ?2 AND r.head_sha = ?3 AND r.task_id = ?4
-           AND h.id > r.repeat_handoff_id",
+           AND h.id > r.repeat_handoff_id AND h.commit_sha = ?5",
     )?
     .bind(pull.project)
     .bind(id(pull.number)?)
     .bind(held.head.as_str())
     .bind(task)
+    .bind(candidate.as_str())
     .select()
     .await
     .map_err(error)?;
@@ -315,7 +322,7 @@ pub(super) async fn repaired(pull: Pull, task: i64, head: &Commit) -> HostResult
     let Some(repeat) = held(pull).await? else {
         return Ok(());
     };
-    if repeat.repeats_on(head) || !documented(pull, task, &repeat).await? {
+    if repeat.repeats_on(head) || !documented(pull, task, &repeat, head).await? {
         return Ok(());
     }
     sql(
@@ -330,4 +337,23 @@ pub(super) async fn repaired(pull: Pull, task: i64, head: &Commit) -> HostResult
     .await
     .map_err(error)?;
     Ok(())
+}
+
+/// What every implementer turn of a held pull request must know, since only the delivery of the commit that merges can
+/// document the repair.
+pub(crate) async fn note(
+    task: i64,
+    published: &orbit_extension::TaskPullRequest,
+) -> HostResult<Option<String>> {
+    let project = crate::tasks::find(task).await?.project_id;
+    let pull = Pull {
+        project,
+        number: published.number,
+    };
+    Ok(held(pull).await?.map(|repeat| {
+        format!(
+            "The pull request is held for a CI failure that came back after its rerun, {0}. It merges only when the verification_summary of the delivered commit names {0} with the failure's cause and how this branch repairs it. Name it only when that is true.",
+            repeat.name()
+        )
+    }))
 }

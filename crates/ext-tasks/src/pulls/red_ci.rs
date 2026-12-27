@@ -551,11 +551,17 @@ pub(super) struct Early {
 /// Reads the already finished failures without waiting for the checks that still run, for an independent review that
 /// returns findings early. A failure that is not related is left for the settled read of a later head.
 pub(super) async fn early(host: &dyn Host, red: &RedCi<'_>) -> Early {
-    let Some(mut failing) = completed_failing(&red.ci.early_failures, &red.ci.statuses) else {
+    let Some(all) = completed_failing(&red.ci.early_failures, &red.ci.statuses) else {
         return Early::default();
     };
-    failing.retain(Failing::concrete);
+    let failing: Vec<_> = all
+        .iter()
+        .filter(|check| check.concrete())
+        .cloned()
+        .collect();
     let attribution = attribute(host, red, &failing).await;
+    // A required summary is red evidence of its own when nothing ties a job to it, as after a failed plan. Its output
+    // says nothing to the implementer.
     let first = failing
         .iter()
         .find(|check| {
@@ -563,6 +569,7 @@ pub(super) async fn early(host: &dyn Host, red: &RedCi<'_>) -> Early {
                 .required
                 .contains(&(check.name.to_owned(), check.job))
         })
+        .or_else(|| all.iter().find(|check| red.ci.requires(check)))
         .map(|check| FailedCheck {
             name: check.name.to_owned(),
             id: check.job,

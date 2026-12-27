@@ -491,6 +491,7 @@ async fn checks(
     if sha == BASE && github.base_fails {
         return Err(StatusCode::BAD_GATEWAY);
     }
+    actions::note_base(&mut github);
     let actions = match sha.as_str() {
         BASE | GROUP => github
             .commits
@@ -512,13 +513,14 @@ async fn checks(
         if let Some(app) = github.check_apps.get(name) {
             run["app"] = app.clone();
         }
+        let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
         let job = if matches!(sha.as_str(), BASE | GROUP) {
-            job_id(&github, name)
+            actions::base_job(&github, &sha, name)
+                .or_else(|| Some((workflow, job_id(&github, name)?)))
         } else {
-            actions::head_job(&github, name)
+            actions::head_job(&github, name).map(|job| (workflow, job))
         };
-        if let Some(job) = job {
-            let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
+        if let Some((workflow, job)) = job {
             run["id"] = json!(job);
             run["details_url"] = json!(format!(
                 "https://github.com/acme/probe-project/actions/runs/{workflow}/job/{job}"
