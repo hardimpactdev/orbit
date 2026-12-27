@@ -1150,6 +1150,15 @@ fi
 grep -q "moved to app-dev" "$RT_TEST/err"
 [ "$(readlink "$RT_TEST/current")" = "$before" ]
 [ ! -s "$RT_TEST/events" ]
+# `bus` refuses it too, before it writes a config or restarts anything.
+mv "$config" "$tmp/kept.json"
+if bash "$tmp/refresh" bus 2>"$RT_TEST/err"; then
+    echo "FAIL: bus must refuse a fleet whose broker was moved to a node" >&2
+    exit 1
+fi
+grep -q "moved to app-dev" "$RT_TEST/err"
+[ ! -e "$config" ] && [ ! -s "$RT_TEST/events" ]
+mv "$tmp/kept.json" "$config"
 
 # One seeded with the former broker gets the bus in its place, also when the Hub's own node holds the broker's role. The Hub
 # starts after the bus from then on, and never starts it.

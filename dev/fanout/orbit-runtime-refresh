@@ -160,9 +160,19 @@ sys.exit(old != new)
 ' sh "$1" "$2" "$GW_ENV" "$BUS_CONFIG" "$holder" </dev/null
 }
 
+# refuse_moved_broker: the records of a fleet whose former broker was moved to a node make that node the bus's, and it runs
+# none: neither the Hub nor a node would find the bus, whether or not one ran here. Refused before anything changes.
+refuse_moved_broker() {
+  local former serving
+  former=$(holder nats)
+  serving=$(hub_guest sh -c '. "$1"; echo "${ORBIT_SERVING_NODE:-}"' sh "$GW_ENV" </dev/null)
+  [ -z "$former" ] || [ "$former" = "$serving" ] \
+    || { echo "orbit-runtime-refresh: the former message broker of this fleet was moved to $former, which cannot take the message bus over; make this fleet again from a base" >&2; exit 1; }
+}
+
 case "$*" in
   '') ;;
-  bus) services 0 0; exit 0 ;;
+  bus) refuse_moved_broker; services 0 0; exit 0 ;;
   unit) bus_unit; exit 0 ;;
   *) echo "usage: orbit-runtime-refresh [bus|unit]" >&2; exit 2 ;;
 esac
@@ -171,12 +181,7 @@ install -d -m 755 "$RT" "$AG"
 # A fleet seeded before orbit-hub lacks its unit. Refuse it before `current` moves, so its Hub keeps running.
 hub_guest test -f "$UNITS/orbit-hub.service" </dev/null \
   || { echo "orbit-runtime-refresh: the inner Hub guest has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
-# The records of a fleet whose former broker was moved to a node make that node the bus's, and it runs none: neither the Hub
-# nor a node would find the bus, whether or not one ran here. Refuse it before anything changes too.
-former=$(holder nats)
-serving=$(hub_guest sh -c '. "$1"; echo "${ORBIT_SERVING_NODE:-}"' sh "$GW_ENV" </dev/null)
-[ -z "$former" ] || [ "$former" = "$serving" ] \
-  || { echo "orbit-runtime-refresh: the former message broker of this fleet was moved to $former, which cannot take the message bus over; make this fleet again from a base" >&2; exit 1; }
+refuse_moved_broker
 commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
 
 # publish <folder> <stage>: moves the stage to <folder>/<id> (or drops it when that version exists), flips current, and
