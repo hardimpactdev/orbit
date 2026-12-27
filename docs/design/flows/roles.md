@@ -13,7 +13,7 @@ Orbit sources read:
 - main: `docs/cli/node/role-add.mmd`, `role-converge.mmd`, `role-remove.mmd`, `docs/reference/node-provisioning.md`
 - `instance-host.yml`, `instance-pool-create.yml`, `instance-image.yml` (the app-dev Instance host:
   pool, image, ARC cap, shared folders, common ACL), `tasks/production-release-host.yml` (app-prod), `tasks/websocket.yml`
-- branch `feat/gateway-rust-migration`: `apps/gateway-rust/cluster-tool-node-design/node-role-{add,converge,remove}.mmd` and
+- the Rust migration branch: the old Rust Hub's `cluster-tool-node-design/node-role-{add,converge,remove}.mmd` and
   their `-review.md`; `src/families/node_tool/roles.rs`, `role_remove.rs`; the branch's `docs/cli/node/role-remove.mmd`
   (rewritten as engine steps)
 - `apps/agent` primitives on main (`package.ensure`, `file.ensure`, `config.apply`, `systemd.unit.ensure`, `incus.*`,
@@ -147,7 +147,7 @@ sequenceDiagram
 
 ## Review notes on Orbit's charts
 
-From gateway-rust's `node-role-*-review.md` and this reading:
+From the old Rust Hub's `node-role-*-review.md` and this reading:
 
 1. `role-remove.mmd` (branch engine version) dropped the "Require drained CI" step and the separate "Check the removal"
    phase, although the review requires both. The removal check must stay as its own step.

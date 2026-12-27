@@ -194,7 +194,7 @@ export function Composer({
     setPicker(false);
   }
   const popup = useRef<HTMLDivElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Dismiss the native-style popover when a pointer lands outside it.
+  // Dismiss the native-style popover when a pointer lands outside it.
   useEffect(() => {
     if (!picker) return;
     function outside(e: PointerEvent) {

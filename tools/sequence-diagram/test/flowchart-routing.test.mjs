@@ -71,7 +71,7 @@ const OBJS = [
   'search index', 'feature flag', 'ledger', 'manifest',
 ];
 const SG_NAMES = [
-  'Edge', 'Gateway', 'Auth', 'Orders', 'Payments', 'Inventory', 'Shipping',
+  'Edge', 'Hub', 'Auth', 'Orders', 'Payments', 'Inventory', 'Shipping',
   'Notifications', 'Analytics', 'Data platform', 'Ops', 'Billing', 'Search', 'Admin',
 ];
 const EDGE_LABELS = [

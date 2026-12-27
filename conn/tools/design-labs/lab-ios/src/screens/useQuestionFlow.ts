@@ -51,7 +51,7 @@ export function useQuestionFlow(scenario: QuestionScenario) {
   });
   const [advancing, setAdvancing] = useState<number | null>(null);
   const timer = useRef<number | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels a pending auto-advance on unmount
+  // Cancels a pending auto-advance on unmount
   useEffect(
     () => () => {
       if (timer.current !== null) window.clearTimeout(timer.current);

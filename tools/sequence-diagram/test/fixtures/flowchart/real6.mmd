@@ -21,7 +21,7 @@ flowchart LR
     n18([Fetch user record])
     n19([Enrich refund])
   end
-  subgraph sg1["Gateway"]
+  subgraph sg1["Hub"]
     n20{"Archive invoice?"}
     n21[(payment DB)]
     n22{"Notify webhook?"}

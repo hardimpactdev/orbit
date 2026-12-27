@@ -8,8 +8,8 @@
 //!
 //! Ported from the old Rust Hub (`firewall.rs`: `validated`, `normalize_port`, `normalize_source`, `within`;
 //! `firewall_deny.rs`: `guard`, `overlaps`; `firewall_policy.rs`: `order`, `overlap`, `contains`) and Orbit's
-//! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on branch
-//! `feat/gateway-rust-migration` (`e3644ad`) of hardimpactdev/orbit.
+//! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on
+//! the Rust migration branch (`e3644ad`) of hardimpactdev/orbit.
 
 use std::net::IpAddr;
 use std::num::NonZeroU16;

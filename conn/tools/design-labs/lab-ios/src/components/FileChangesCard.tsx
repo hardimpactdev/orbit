@@ -98,7 +98,7 @@ export function FileChangesCard({
               type="button"
               className="m-card-action m-change-all"
               aria-label={folderAction}
-              // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab-only icon action
+              // Lab-only icon action
               title={folderAction}
               data-collapse={allOpen}
               onClick={() => setExpanded(new Set(allOpen ? [] : directories))}
@@ -108,7 +108,7 @@ export function FileChangesCard({
             type="button"
             className="m-card-action"
             aria-label={diffAction}
-            // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab-only icon action
+            // Lab-only icon action
             title={diffAction}
             onClick={() => (selected === null ? openReview(files[0]?.path) : select(null))}
           >

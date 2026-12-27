@@ -3,7 +3,6 @@ import { Icon } from "./Icon";
 const samples = import.meta.glob<string>(
   [
     "../../../lab-shared/images/{antigravity,claude-code,codex,cursor,grok,opencode}-320.webp",
-    "../../../lab-shared/images/{t3-code-lime,t3-code-nightly-clouds}-320.webp",
     "../../../lab-shared/images/{app-desktop,social-card}.webp",
     "../../image-preview/handoff.webp",
     "../../../lab-shared/images/mobile-workspace-split.png",
@@ -19,7 +18,7 @@ export type SampleImage = (typeof sampleImages)[number];
 
 const comparisonImages = [
   "handoff.webp",
-  "t3-code-lime-320.webp",
+  "cursor-320.webp",
   "claude-code-320.webp",
   "app-desktop.webp",
   "codex-320.webp",

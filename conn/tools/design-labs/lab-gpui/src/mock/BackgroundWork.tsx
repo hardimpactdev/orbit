@@ -29,7 +29,7 @@ interface WorkCard {
 }
 
 const LONG_COMMAND =
-  "L=~/apps/conn-gpui-dev/apps/conn-gpui/.t3/dev-hot.log; N=$(( $(wc -l < $L) + 1 )); until tail -n +$N $L | grep -q 'build finished'; do sleep 2; done";
+  "L=~/apps/conn-gpui-dev/apps/conn-gpui/.conn/dev-hot.log; N=$(( $(wc -l < $L) + 1 )); until tail -n +$N $L | grep -q 'build finished'; do sleep 2; done";
 const verb = { Finished: "finished", Failed: "failed", Stopped: "was stopped" } as const;
 const summaryOf = (card: CommandCard) =>
   `Command "${card.label}" ${verb[card.outcome]}${card.exitCode === undefined ? "" : ` (exit ${card.exitCode})`}`;

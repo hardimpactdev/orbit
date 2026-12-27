@@ -1,6 +1,6 @@
 //! Strict `/etc/os-release` parser.
 //!
-//! Ported from `apps/agent/src/commands/os_release.rs` (`feat/gateway-rust-migration`): reads `ID`
+//! Ported from `apps/agent/src/commands/os_release.rs` (the Rust migration branch): reads `ID`
 //! and `VERSION_CODENAME` directly without ever sourcing the file in a shell. Each must appear
 //! once, with optional matching single or double quotes, as ASCII letters, digits, `.`, `_`, or `-`.
 

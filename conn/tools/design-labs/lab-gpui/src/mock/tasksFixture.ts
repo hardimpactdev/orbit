@@ -256,17 +256,17 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4890,
     agent_minutes: 38,
     tokens: 640_000,
-    workspace: "orbit-gateway",
+    workspace: "orbit-hub",
     branch: "orbit/476-tls-renewal",
     brief:
-      "Renew the gateway certificate before expiry and verify the renewed certificate on the serving node.",
+      "Renew the Hub certificate before expiry and verify the renewed certificate on the serving node.",
     objectives: objectives(
-      ["renew-before-expiry", "The gateway renews its certificate before the current one expires", true, {
-        area: "gateway",
+      ["renew-before-expiry", "The Hub renews its certificate before the current one expires", true, {
+        area: "hub",
       }],
       ["served-expiry", "The serving node presents the renewed certificate", true, {
-        area: "gateway",
-        verify_note: "Read the certificate the gateway serves and compare its expiry date.",
+        area: "hub",
+        verify_note: "Read the certificate the Hub serves and compare its expiry date.",
       }],
     ),
     agents: [implementer("Done")],
@@ -643,15 +643,15 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     brief:
       "Receipts report evidence per objective instead of per step. Keep reading old receipts until every task instance writes the new format.",
     objectives: objectives(
-      ["schema", "The receipt schema carries evidence per objective", true, { area: "gateway" }],
-      ["validate", "The gateway rejects evidence for an unknown objective", true, { area: "gateway" }],
-      ["old-receipts", "Old receipts still parse", true, { area: "gateway" }],
+      ["schema", "The receipt schema carries evidence per objective", true, { area: "hub" }],
+      ["validate", "The Hub rejects evidence for an unknown objective", true, { area: "hub" }],
+      ["old-receipts", "Old receipts still parse", true, { area: "hub" }],
       ["agent-writes", "Agents write the new format", true, { area: "agent" }],
       ["mail", "Receipt mail lists evidence under each objective", true, { area: "mail" }],
       ["api", "The tasks API returns evidence with each objective", true, { area: "api" }],
       ["openapi", "The OpenAPI document describes the new fields", true, { area: "api" }],
       ["detail", "The task detail page shows each objective’s evidence", true, { area: "panel" }],
-      ["checked-only", "Only an accepted delivery checks an objective", true, { area: "gateway" }],
+      ["checked-only", "Only an accepted delivery checks an objective", true, { area: "hub" }],
       ["migrate", "Stored receipts migrate without downtime", true, { area: "store" }],
       ["metrics", "Delivery metrics count objectives, not steps", true, { area: "metrics" }],
       ["docs", "The task guide explains objective evidence", true, { area: "docs" }],

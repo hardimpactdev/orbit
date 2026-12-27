@@ -1,6 +1,6 @@
 //! Shared `Idempotency-Key` replay for Operation starts and synchronous Cluster changes.
 //!
-//! Ported from Orbit's `apps/gateway-rust/src/public_http.rs` (`select_idempotency_key`,
+//! Ported from the old Rust Hub's `src/public_http.rs` (`select_idempotency_key`,
 //! `decode_unique_json`, `operation_fingerprint`, `operation_replay`) and
 //! `apps/gateway/app/Domain/Operations/{OperationIdempotency,OperationRequestFingerprint}.php`:
 //!

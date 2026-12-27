@@ -19,7 +19,7 @@ flowchart LR
     n16["Reconcile refund"]
     n17{"Render shipment?"}
   end
-  subgraph sg1["Gateway"]
+  subgraph sg1["Hub"]
     n18["Reconcile shipment"]
     n19["Retry refund"]
     n20["`**Queue** the _audit event_ and retry it`"]

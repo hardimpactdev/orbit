@@ -1,6 +1,6 @@
 //! Managed SSH account path checks, preparation, sudoers validation, and `StrictModes` verification.
 //!
-//! Ported from `apps/agent/src/commands/node_bootstrap.rs` (`feat/gateway-rust-migration`):
+//! Ported from `apps/agent/src/commands/node_bootstrap.rs` (the Rust migration branch):
 //! refuses symlinks and unsafe paths before touching packages or files, preserves existing
 //! `.ssh`/`.orbit` directory modes, handles missing trailing newlines in `authorized_keys`,
 //! validates the sudoers candidate with `visudo -cf` before writing access files, and verifies

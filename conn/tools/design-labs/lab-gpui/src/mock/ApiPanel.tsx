@@ -30,7 +30,7 @@ type ResponseTab = "body" | "headers";
 type ToolbarPanelId = "request" | "timings" | "memory" | "database" | "models" | "environment";
 
 function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for outside presses and Escape while a popup is open
+  // Listens for outside presses and Escape while a popup is open
   useEffect(() => {
     if (!open) return;
     const press = (event: PointerEvent) => {
@@ -657,7 +657,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
   );
   const capture = selectedCapture ?? history.at(-1);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes the committed project drafts to local storage
+  // Writes the committed project drafts to local storage
   useEffect(() => {
     try {
       window.localStorage.setItem(storageKey, JSON.stringify(drafts));

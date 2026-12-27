@@ -104,7 +104,7 @@ export function SidePanel({
   const available = panels.filter((p) => hasProject || !needsProject(p));
   const blocked = !available.includes(panel);
   const shown = blocked ? available[0]! : panel;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves the URL off a panel this thread cannot show
+  // Moves the URL off a panel this thread cannot show
   useEffect(() => {
     if (blocked) onPanel(available[0]!);
   }, [blocked]);
@@ -311,9 +311,9 @@ function CardMeta({
     observer.observe(line);
     return () => observer.disconnect();
   }, []);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a new lane width starts the fitting again
+  // A new lane width starts the fitting again
   useLayoutEffect(() => setFit(0), [width]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- steps down until the line fits, before paint
+  // Steps down until the line fits, before paint
   useLayoutEffect(() => {
     const line = ref.current;
     if (line && fit < 3 && line.scrollWidth > line.clientWidth) setFit(fit + 1);
@@ -403,7 +403,7 @@ function CardMeta({
 function LaneCards({ children }: { children: ReactNode }) {
   const scroller = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the edge fades aligned with the DOM scroll and size
+  // Keeps the edge fades aligned with the DOM scroll and size
   useLayoutEffect(() => {
     const area = scroller.current;
     if (!area || !list.current) return;

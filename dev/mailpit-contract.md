@@ -128,8 +128,8 @@ It is idempotent: a second run on a healthy Instance answers `unchanged`, `alrea
 | `instance_mail_line.py`, `tasks/instance-mail-line.yml` | `instance/mail.rs` `mailer_line`, `prefix_guard_line`, `apply_mailer` |
 | `instance-mail-update.yml`, `tasks/instance-mail.yml` | `instance.mailpit_setup` |
 | Refresh after the line changed (`config:clear`, `try-restart` web and queue units) | `attach::refresh`, shared with `instance.connection_environment` |
-| `apps/gateway-rust/src/families/instance/mail_update.rs` on `feat/gateway-rust-migration` (`e3644ad`): `owned_fragment`, the link check, `listeners_available` | `instance/mail.rs` `owned_fragment`, `enablement`, `port_in_use`: a unit with a drop-in or another fragment, or an enablement entry Orbit did not make, is `mail_unit_conflict` |
-| `apps/gateway-rust/src/families/instance/mail_update/{admit,refresh}.rs` | the Gateway admission above, and `attach::refresh` |
+| The old Rust Hub's `src/families/instance/mail_update.rs` on the Rust migration branch (`e3644ad`): `owned_fragment`, the link check, `listeners_available` | `instance/mail.rs` `owned_fragment`, `enablement`, `port_in_use`: a unit with a drop-in or another fragment, or an enablement entry Orbit did not make, is `mail_unit_conflict` |
+| The old Rust Hub's `src/families/instance/mail_update/{admit,refresh}.rs` | the Gateway admission above, and `attach::refresh` |
 | `docs/reference/development-containers.md#development-mail` | `docs/concepts/projects-and-instances.mdx#development-mail` |
 
 ## Changed from Orbit
@@ -191,5 +191,5 @@ sequenceDiagram
 - The staged `.env` publication that kept ACLs and xattrs: the file is written through Incus with its owner and mode, as `instance.connection_environment` writes it.
 - `config:clear` as `www-data` and the app-account move: the shared refresh removes `bootstrap/cache/config.php` and try-restarts the active `<prefix>-*.service` units.
 - The `instance:migrate` mail phase (`mail-result.json`): Orbit has no migrate.
-- From `feat/gateway-rust-migration`: the receipt-plan form (one primitive per step, etags, `from_revision`), the container ACL rule (`incus.acl.ensure` with "Orbit development SMTP") and the bridge endpoint step, and the seed manifest's mail-socket links (`apps/agent/crates/instance`). Orbit runs the whole action in the agent, has the guard ACL, and takes no seed manifest.
+- From the Rust migration branch: the receipt-plan form (one primitive per step, etags, `from_revision`), the container ACL rule (`incus.acl.ensure` with "Orbit development SMTP") and the bridge endpoint step, and the seed manifest's mail-socket links (`apps/agent/crates/instance`). Orbit runs the whole action in the agent, has the guard ACL, and takes no seed manifest.
 - Old Orbit had no Mailpit installer (an operator made the `mailpit` Docker Process), so the role's install is new.

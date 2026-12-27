@@ -87,7 +87,7 @@ function useRegistration(control: LabControl, id: string, visible = true) {
   const latest = useRef(control);
   const tokenRef = useRef<object | null>(null);
   latest.current = control;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this control with the inspector's external store while the panel is shown
+  // Registers this control with the inspector's external store while the panel is shown
   useEffect(() => {
     if (!active) {
       if (tokenRef.current) {
@@ -109,7 +109,7 @@ function useRegistration(control: LabControl, id: string, visible = true) {
     }
     emit();
   }, [active, id, visible]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- removes this control on unmount
+  // Removes this control on unmount
   useEffect(() => {
     return () => {
       if (tokenRef.current) {
@@ -154,7 +154,7 @@ export function useLabReadout(
   const active = useContext(LabActiveContext);
   const tokenRef = useRef<object | null>(null);
   const signature = JSON.stringify([section, key, label, rows, note ?? null]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the inspector's external store readout current while mounted
+  // Keeps the inspector's external store readout current while mounted
   useEffect(() => {
     if (!active) {
       if (tokenRef.current) {
@@ -175,7 +175,7 @@ export function useLabReadout(
     emit();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- signature serializes all displayed fields
   }, [active, signature]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- removes the readout on unmount
+  // Removes the readout on unmount
   useEffect(() => {
     return () => {
       if (tokenRef.current) {

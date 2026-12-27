@@ -693,7 +693,7 @@ fn acl_refuses_unknown_fields_bad_names_and_rules_before_any_request() {
     assert!(fake.seen().is_empty());
 }
 
-// Ported from feat/gateway-rust-migration apps/agent/crates/incus/src/resource_tests.rs (custom volumes).
+// Ported from the Rust migration branch: apps/agent/crates/incus/src/resource_tests.rs (custom volumes).
 
 fn volume(fake: &Fake, state: &str) -> Value {
     json!({"socket": fake.socket(), "project": "p1", "pool": "pool1", "name": "v2", "state": state, "timeout_ms": 2000})
