@@ -168,6 +168,199 @@ async fn project_schedules_list_by_name_replace_their_spec_and_refuse_a_taken_na
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn project_schedules_default_on_create_and_keep_what_an_update_leaves_out(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let url = "/api/v1/projects/shop/schedules";
+    let one = "/api/v1/projects/shop/schedules/scheduler";
+    let def = |change: Value| {
+        let mut body = json!({"name": "scheduler", "environments": ["development"],
+            "spec": {"command": "php artisan schedule:run --no-interaction", "calendar": "*:0/15", "timeout_seconds": 60}});
+        for (k, v) in change.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        Some(body)
+    };
+    let state_of = |body: &Value| {
+        let d = &body["data"];
+        json!([d["target_kind"], d["enabled"], d["concurrency"]])
+    };
+
+    let (status, created) = post(&s, url, def(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(state_of(&created), json!(["command", true, "forbid"]));
+    for field in ["next_run_at", "last_run_at", "last_run_status"] {
+        assert_eq!(created["data"].get(field), Some(&Value::Null), "{field}");
+    }
+    let (status, explicit) = post(
+        &s,
+        url,
+        def(json!({"name": "off", "target_kind": "command", "enabled": false, "concurrency": "allow"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{explicit}");
+    assert_eq!(state_of(&explicit), json!(["command", false, "allow"]));
+
+    // disable -> edit -> enable: the edit leaves the state alone.
+    let (status, off) = post(&s, &format!("{one}/disable"), None).await;
+    assert_eq!(status, StatusCode::OK, "{off}");
+    assert_eq!(state_of(&off), json!(["command", false, "forbid"]));
+    assert_eq!(off["data"]["timers"], json!([]));
+    for (change, want) in [
+        (json!({}), json!(["command", false, "forbid"])),
+        (
+            json!({"target_kind": "command", "concurrency": "allow"}),
+            json!(["command", false, "allow"]),
+        ),
+        (json!({}), json!(["command", false, "allow"])),
+    ] {
+        let (status, edited) = call(&s, Method::PUT, one, def(change.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(state_of(&edited), want, "{change}");
+        let (_, shown) = call(&s, Method::GET, one, None).await;
+        assert_eq!(state_of(&shown), want, "{change}");
+    }
+    let (_, on) = post(&s, &format!("{one}/enable"), None).await;
+    assert_eq!(state_of(&on), json!(["command", true, "allow"]));
+    let (_, edited) = call(&s, Method::PUT, one, def(json!({"enabled": false}))).await;
+    assert_eq!(state_of(&edited), json!(["command", false, "allow"]));
+
+    for (change, field) in [
+        (json!({"target_kind": "operation"}), Some("target_kind")),
+        (json!({"target_kind": "task"}), Some("target_kind")),
+        (json!({"target_kind": "workflow"}), Some("target_kind")),
+        (json!({"target_kind": "cron"}), None),
+        (json!({"concurrency": "queue"}), None),
+        (json!({"enabled": "yes"}), None),
+    ] {
+        let mut other = change.clone();
+        other["name"] = json!("other");
+        for (status, res) in [
+            post(&s, url, def(other)).await,
+            call(&s, Method::PUT, one, def(change.clone())).await,
+        ] {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}: {res}");
+            assert_eq!(code(&res), "validation.failed", "{change}");
+            if let Some(field) = field {
+                assert!(res["error"]["details"][field].is_array(), "{res}");
+            }
+        }
+    }
+    // A stored target is never changed, not even to one that is admitted.
+    db::sql("UPDATE project_schedules SET target_kind = 'task' WHERE name = 'off'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &s,
+        Method::PUT,
+        &format!("{url}/off"),
+        def(json!({"name": "off", "target_kind": "command"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    assert_eq!(listed["data"][0]["target_kind"], "task", "{listed}");
+    assert_eq!(listed["data"][1]["enabled"], false, "{listed}");
+
+    for verb in ["enable", "disable"] {
+        let (status, res) = post(&s, &format!("{url}/none/{verb}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {res}");
+    }
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+fn timer_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent =
+            crate::bus::fake::Agent::new(|_, _| Ok(json!({"enabled": true, "active": true})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// Disabling and enabling a Project schedule sets the timer of the awake Instance; the sleeping one is skipped.
+#[laravel::test(app = timer_agent)]
+async fn project_schedules_set_the_timers_recorded_from_them(app: Application) {
+    use crate::db::schedules::{self as sdb, desired};
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    orbit_hub_test_support::online_node(&agent, "dev", &["app-dev"]).await;
+    let awake = instance_on("dev", "shop", "laravel-app", instance_status::ACTIVE).await;
+    let project = db::instances::get(awake).await.unwrap().unwrap().project_id;
+    db::insert_node("prod", "h", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    let asleep =
+        orbit_hub_test_support::routes::second_dev_instance(project, "asleep", "10.0.0.9").await;
+    db::instances::set_power(asleep, db::instances::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let url = "/api/v1/projects/shop/schedules";
+    let (_, created) = post(
+        &s,
+        url,
+        Some(json!({"name": "scheduler", "environments": ["development"],
+            "spec": {"command": format!("run --token={SECRET}"), "calendar": "minutely", "timeout_seconds": 60}})),
+    )
+    .await;
+    let id = created["data"]["id"].as_str().unwrap();
+    for instance in [awake, asleep] {
+        sdb::save(&sdb::Schedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            instance_id: Some(instance),
+            node: None,
+            working_directory: None,
+            user: None,
+            project_schedule_id: Some(id.into()),
+            name: "scheduler".into(),
+            calendar: "minutely".into(),
+            command: format!("run --token={SECRET}"),
+            timeout_seconds: 60,
+            desired_timer_state: desired::ENABLED.into(),
+            status: sdb::status::ACTIVE.into(),
+            failed_step: None,
+            error_code: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_run: Default::default(),
+        })
+        .await
+        .unwrap();
+    }
+    for (verb, enabled, want) in [
+        ("disable", false, desired::DISABLED),
+        ("enable", true, desired::ENABLED),
+    ] {
+        let (status, res) = post(&s, &format!("{url}/scheduler/{verb}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["enabled"], enabled);
+        let timers = res["data"]["timers"].as_array().unwrap();
+        assert_eq!(timers.len(), 2, "{res}");
+        assert_eq!(timers[0]["instance_id"], awake);
+        assert_eq!(timers[0]["skipped"], Value::Null);
+        assert_eq!(timers[1]["instance_id"], asleep);
+        assert_eq!(timers[1]["skipped"], "schedule.target_inactive");
+        assert_eq!(timers[1]["operation_id"], Value::Null);
+        orbit_hub_test_support::settle(&s, &json!({"id": timers[0]["operation_id"]})).await;
+        assert_eq!(
+            sdb::for_instance(awake).await.unwrap()[0].desired_timer_state,
+            want
+        );
+        // The timer that kept running is recorded as it is.
+        assert_eq!(
+            sdb::for_instance(asleep).await.unwrap()[0].desired_timer_state,
+            desired::ENABLED
+        );
+    }
+    let kinds: Vec<_> = agent.runs().into_iter().map(|run| run.kind).collect();
+    assert_eq!(kinds, ["schedule.disable", "schedule.enable"]);
+    crate::api::tests::assert_operations_hold_none_of(&[SECRET]).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn dev_deploy_steps_follow_orbits_list_rules(app: Application) {
     let s = state(&app).await;
     instance("shop", instance_status::ACTIVE).await;

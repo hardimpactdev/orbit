@@ -15495,7 +15495,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Creates a Project schedule template. Each new Instance in a matching environment receives its own Schedule with the timer disabled. MCP results omit `spec.command`.",
+        "description": "Creates a Project schedule template. While it is enabled, each new Instance in a matching environment receives its own Schedule with the timer disabled. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15537,6 +15537,33 @@
                     "example": [
                       "development"
                     ]
+                  },
+                  "target_kind": {
+                    "type": "string",
+                    "enum": [
+                      "command",
+                      "operation",
+                      "task",
+                      "workflow"
+                    ],
+                    "description": "What the Project schedule starts. Only `command` is accepted; the reserved values answer `422`.",
+                    "example": "command",
+                    "default": "command"
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether new Instances and production releases receive the Schedule.",
+                    "default": true
+                  },
+                  "concurrency": {
+                    "type": "string",
+                    "enum": [
+                      "forbid",
+                      "allow"
+                    ],
+                    "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs.",
+                    "example": "forbid",
+                    "default": "forbid"
                   },
                   "spec": {
                     "$ref": "#/components/schemas/ProjectScheduleSpec"
@@ -15636,7 +15663,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Replaces a Project schedule's name, environments, and spec. Existing Instance Schedules keep their values. MCP results omit `spec.command`.",
+        "description": "Replaces a Project schedule's name, environments, and spec. An omitted `target_kind`, `enabled` or `concurrency` keeps its stored value. Existing Instance Schedules keep their values and timers. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15681,6 +15708,30 @@
                     "example": [
                       "development"
                     ]
+                  },
+                  "target_kind": {
+                    "type": "string",
+                    "enum": [
+                      "command",
+                      "operation",
+                      "task",
+                      "workflow"
+                    ],
+                    "description": "What the Project schedule starts. Only `command` is accepted; the reserved values answer `422`. It cannot change. Omit it to keep it.",
+                    "example": "command"
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether new Instances and production releases receive the Schedule. It sets no timer: use `project:schedule:enable` or `project:schedule:disable` for that. Omit it to keep the stored value."
+                  },
+                  "concurrency": {
+                    "type": "string",
+                    "enum": [
+                      "forbid",
+                      "allow"
+                    ],
+                    "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs. Omit it to keep the stored value.",
+                    "example": "forbid"
                   },
                   "spec": {
                     "$ref": "#/components/schemas/ProjectScheduleSpec"
@@ -15758,6 +15809,94 @@
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/ProjectSchedule"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/schedules/{schedule}/enable": {
+      "post": {
+        "operationId": "project-schedule-enable",
+        "summary": "Enable a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Records the Project schedule as enabled and starts a `schedule.enable` Operation for each `active` Schedule recorded from it. New Instances and production releases receive it again. An Instance that is asleep, busy, or without a live release is skipped. Repeat the request to reach a skipped timer. MCP results omit `spec.command`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The enabled Project schedule including `spec.command`, and its timers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectScheduleToggle"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/schedules/{schedule}/disable": {
+      "post": {
+        "operationId": "project-schedule-disable",
+        "summary": "Disable a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Records the Project schedule as disabled and starts a `schedule.disable` Operation for each `active` Schedule recorded from it. New Instances and production releases no longer receive it. An Instance that is asleep or busy is skipped. Repeat the request to reach a skipped timer. MCP results omit `spec.command`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The disabled Project schedule including `spec.command`, and its timers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectScheduleToggle"
                     }
                   }
                 }
@@ -37614,6 +37753,12 @@
           "project_id",
           "name",
           "environments",
+          "target_kind",
+          "enabled",
+          "concurrency",
+          "next_run_at",
+          "last_run_at",
+          "last_run_status",
           "spec"
         ],
         "properties": {
@@ -37649,6 +37794,53 @@
             "example": [
               "development"
             ]
+          },
+          "target_kind": {
+            "type": "string",
+            "enum": [
+              "command",
+              "operation",
+              "task",
+              "workflow"
+            ],
+            "description": "What the Project schedule starts: a shell `command` in each matching Instance. `operation`, `task` and `workflow` are reserved.",
+            "example": "command"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether new Instances and production releases receive the Schedule."
+          },
+          "concurrency": {
+            "type": "string",
+            "enum": [
+              "forbid",
+              "allow"
+            ],
+            "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs.",
+            "example": "forbid"
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub starts it next. `null` for a `command`, which systemd timers run."
+          },
+          "last_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the last run the Hub started ended. `null` for a `command`; see its Schedules."
+          },
+          "last_run_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How that run ended. `null` for a `command`."
           },
           "spec": {
             "$ref": "#/components/schemas/ProjectScheduleListSpec"
@@ -37662,6 +37854,12 @@
           "project_id",
           "name",
           "environments",
+          "target_kind",
+          "enabled",
+          "concurrency",
+          "next_run_at",
+          "last_run_at",
+          "last_run_status",
           "spec"
         ],
         "properties": {
@@ -37698,10 +37896,119 @@
               "development"
             ]
           },
+          "target_kind": {
+            "type": "string",
+            "enum": [
+              "command",
+              "operation",
+              "task",
+              "workflow"
+            ],
+            "description": "What the Project schedule starts: a shell `command` in each matching Instance. `operation`, `task` and `workflow` are reserved.",
+            "example": "command"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether new Instances and production releases receive the Schedule."
+          },
+          "concurrency": {
+            "type": "string",
+            "enum": [
+              "forbid",
+              "allow"
+            ],
+            "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs.",
+            "example": "forbid"
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub starts it next. `null` for a `command`, which systemd timers run."
+          },
+          "last_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the last run the Hub started ended. `null` for a `command`; see its Schedules."
+          },
+          "last_run_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How that run ended. `null` for a `command`."
+          },
           "spec": {
             "$ref": "#/components/schemas/ProjectScheduleSpec"
           }
         }
+      },
+      "ProjectScheduleTimer": {
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "instance_id",
+          "operation_id",
+          "skipped"
+        ],
+        "properties": {
+          "schedule_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Schedule recorded from the Project schedule."
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The Schedule's Instance."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The `schedule.enable` or `schedule.disable` Operation that sets the timer, or `null` when it was skipped."
+          },
+          "skipped": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the timer keeps its state: `schedule.target_inactive` (the Instance is asleep), `schedule.target_unavailable` (it is not active, or has no live release when enabling), or `operation.target_busy`. `null` when an Operation started.",
+            "example": null
+          }
+        }
+      },
+      "ProjectScheduleToggle": {
+        "description": "The Project schedule and what happened to the timers recorded from it.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ProjectSchedule"
+          },
+          {
+            "type": "object",
+            "required": [
+              "timers"
+            ],
+            "properties": {
+              "timers": {
+                "type": "array",
+                "description": "One entry per `active` Schedule recorded from the Project schedule. A timer that is already off is left out when disabling.",
+                "items": {
+                  "$ref": "#/components/schemas/ProjectScheduleTimer"
+                }
+              }
+            }
+          }
+        ]
       },
       "DevDeployStep": {
         "type": "object",

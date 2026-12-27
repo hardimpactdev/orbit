@@ -5,7 +5,7 @@ use crate::realtime::{self, Record};
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
-use serde::Serialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{Encrypted, Result, encrypt, json, opt_time, secret_map, sql, time, ts};
@@ -156,6 +156,35 @@ pub struct Filter {
     pub after: Option<(String, String)>,
 }
 
+/// The Schedules a release of the Instance installs, by name: every one that stays, except those recorded from a
+/// Project schedule that is now disabled.
+pub async fn for_release(instance_id: i64) -> Result<Vec<Schedule>> {
+    sql(select!(
+        "WHERE instance_id = ?1 AND status != 'removing' AND (project_schedule_id IS NULL OR project_schedule_id IN
+            (SELECT id FROM project_schedules WHERE enabled = 1 AND target_kind = 'command'))
+         ORDER BY name"
+    ))?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
+/// The Schedules recorded from Project schedule `id`, by Instance.
+pub async fn for_project_schedule(id: &str) -> Result<Vec<Schedule>> {
+    sql(select!(
+        "WHERE project_schedule_id = ?1 ORDER BY instance_id"
+    ))?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
 /// Schedules ordered by name, then id, as Orbit lists them.
 pub async fn list(f: &Filter, limit: usize) -> Result<Vec<Schedule>> {
     let (name, id) = f.after.clone().unzip();
@@ -287,6 +316,40 @@ pub async fn delete(id: &str) -> Result<()> {
 
 // ---- Project schedules ----
 
+/// What a Project schedule starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    /// A shell command in each matching Instance, from a systemd timer.
+    #[default]
+    Command,
+    Operation,
+    Task,
+    Workflow,
+}
+
+/// Whether a run may start while an earlier one of the same Project schedule goes on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Concurrency {
+    #[default]
+    Forbid,
+    Allow,
+}
+
+/// A stored word of `T`, as serde names it.
+fn word<T: DeserializeOwned>(r: &Row, i: usize) -> Result<T> {
+    serde_json::from_value(Value::String(r.try_get(i)?))
+        .map_err(|e| laravel::Error::msg(format!("stored word in column {i}: {e}")))
+}
+
+fn stored_word<T: Serialize>(value: T) -> String {
+    match json!(value) {
+        Value::String(word) => word,
+        other => other.to_string(),
+    }
+}
+
 /// A Project schedule: one Schedule each matching Instance gets when it is created.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectSchedule {
@@ -294,8 +357,21 @@ pub struct ProjectSchedule {
     pub project_id: i64,
     pub name: String,
     pub environments: Vec<String>,
+    pub target_kind: TargetKind,
+    pub enabled: bool,
+    pub concurrency: Concurrency,
     /// `{command, calendar, timeout_seconds}`. The command is a secret.
     pub spec: ProjectScheduleSpec,
+    /// When the Hub starts it next and how it last ended. Always empty for a `command`, which systemd timers run.
+    /// [`save_project_schedule`] never writes them.
+    pub runs: ProjectScheduleRuns,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectScheduleRuns {
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_run_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -331,6 +407,17 @@ impl ProjectScheduleSpec {
     }
 }
 
+/// `SELECT <every column> FROM project_schedules <rest>`.
+macro_rules! select_project_schedule {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, project_id, name, environments, spec, target_kind, enabled, concurrency, ",
+            "next_run_at, last_run_at, last_run_status FROM project_schedules ",
+            $rest
+        )
+    };
+}
+
 fn project_schedule_row(r: &Row) -> Result<ProjectSchedule> {
     Ok(ProjectSchedule {
         id: r.try_get(0)?,
@@ -338,18 +425,28 @@ fn project_schedule_row(r: &Row) -> Result<ProjectSchedule> {
         name: r.try_get(2)?,
         environments: json(r, 3)?,
         spec: ProjectScheduleSpec::from_map(&secret_map(r, 4)?)?,
+        target_kind: word(r, 5)?,
+        enabled: r.try_get(6)?,
+        concurrency: word(r, 7)?,
+        runs: ProjectScheduleRuns {
+            next_run_at: opt_time(r, 8)?,
+            last_run_at: opt_time(r, 9)?,
+            last_run_status: r.try_get(10)?,
+        },
     })
 }
 
 pub async fn get_project_schedule(project_id: i64, name: &str) -> Result<Option<ProjectSchedule>> {
-    sql("SELECT id, project_id, name, environments, spec FROM project_schedules WHERE project_id = ?1 AND name = ?2")?
-        .bind(project_id)
-        .bind(name)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(project_schedule_row)
-        .transpose()
+    sql(select_project_schedule!(
+        "WHERE project_id = ?1 AND name = ?2"
+    ))?
+    .bind(project_id)
+    .bind(name)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(project_schedule_row)
+    .transpose()
 }
 
 /// The Project's schedules ordered by name, after `after`.
@@ -358,10 +455,9 @@ pub async fn list_project_schedules(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<ProjectSchedule>> {
-    sql(
-        "SELECT id, project_id, name, environments, spec FROM project_schedules
-         WHERE project_id = ?1 AND (?2 IS NULL OR name > ?2) ORDER BY name LIMIT ?3",
-    )?
+    sql(select_project_schedule!(
+        "WHERE project_id = ?1 AND (?2 IS NULL OR name > ?2) ORDER BY name LIMIT ?3"
+    ))?
     .bind(project_id)
     .bind(after)
     .bind(limit as i64)
@@ -373,19 +469,46 @@ pub async fn list_project_schedules(
 }
 
 pub async fn save_project_schedule(d: &ProjectSchedule, now: DateTime<Utc>) -> Result<()> {
-    sql("INSERT INTO project_schedules (id, project_id, name, environments, spec, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+    sql("INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, enabled, concurrency,
+             created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, environments = excluded.environments,
-             spec = excluded.spec, updated_at = excluded.updated_at")?
+             spec = excluded.spec, target_kind = excluded.target_kind, enabled = excluded.enabled,
+             concurrency = excluded.concurrency, updated_at = excluded.updated_at")?
     .bind(&d.id)
     .bind(d.project_id)
     .bind(&d.name)
     .bind(serde_json::to_string(&d.environments).expect("list of strings"))
     .bind(&encrypt(d.spec.to_value()).await?)
+    .bind(stored_word(d.target_kind))
+    .bind(d.enabled)
+    .bind(stored_word(d.concurrency))
     .bind(ts(now))
     .update()
     .await?;
     Ok(())
+}
+
+pub async fn set_project_schedule_enabled(
+    id: &str,
+    enabled: bool,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE project_schedules SET enabled = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(enabled)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Whether Project schedule `id` is enabled; `None` when it is gone.
+pub async fn project_schedule_enabled(id: &str) -> Result<Option<bool>> {
+    sql("SELECT enabled FROM project_schedules WHERE id = ?1")?
+        .bind(id)
+        .scalar()
+        .await
 }
 
 pub async fn delete_project_schedule(id: &str) -> Result<()> {
@@ -394,6 +517,101 @@ pub async fn delete_project_schedule(id: &str) -> Result<()> {
         .delete()
         .await?;
     Ok(())
+}
+
+// ---- Project schedule runs ----
+
+/// What started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTrigger {
+    /// The calendar.
+    Scheduled,
+    /// A request.
+    Manual,
+}
+
+/// One run of a Project schedule, with links to what it started. A run the Hub starts has no `schedule_id`; a `command`
+/// has one run per Instance's Schedule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectScheduleRun {
+    pub id: String,
+    pub project_schedule_id: String,
+    pub trigger: RunTrigger,
+    /// The calendar time a Hub-started run is for.
+    pub scheduled_for: Option<DateTime<Utc>>,
+    pub idempotency_key: Option<String>,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub schedule_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub task_id: Option<i64>,
+    pub workflow_run_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Records a new run. Answers `false`, and records nothing, when the run is already there: the same calendar time of a
+/// Hub-started run, the same key for the same Schedule, or the same start of a Schedule's timer run.
+pub async fn insert_project_schedule_run(run: &ProjectScheduleRun) -> Result<bool> {
+    let inserted = sql(
+        "INSERT INTO project_schedule_runs (id, project_schedule_id, trigger, scheduled_for, idempotency_key, status,
+             error_code, schedule_id, operation_id, task_id, workflow_run_id, created_at, started_at, finished_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT DO NOTHING",
+    )?
+    .bind(&run.id)
+    .bind(&run.project_schedule_id)
+    .bind(stored_word(run.trigger))
+    .bind(run.scheduled_for.map(ts))
+    .bind(&run.idempotency_key)
+    .bind(&run.status)
+    .bind(&run.error_code)
+    .bind(&run.schedule_id)
+    .bind(&run.operation_id)
+    .bind(run.task_id)
+    .bind(&run.workflow_run_id)
+    .bind(ts(run.created_at))
+    .bind(run.started_at.map(ts))
+    .bind(run.finished_at.map(ts))
+    .update()
+    .await?;
+    Ok(inserted > 0)
+}
+
+/// The newest runs of Project schedule `id`, newest first.
+pub async fn list_project_schedule_runs(id: &str, limit: usize) -> Result<Vec<ProjectScheduleRun>> {
+    sql(
+        "SELECT id, project_schedule_id, trigger, scheduled_for, idempotency_key, status, error_code, schedule_id,
+             operation_id, task_id, workflow_run_id, created_at, started_at, finished_at
+         FROM project_schedule_runs WHERE project_schedule_id = ?1
+         ORDER BY julianday(created_at) DESC, id DESC LIMIT ?2",
+    )?
+    .bind(id)
+    .bind(limit as i64)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(ProjectScheduleRun {
+            id: r.try_get(0)?,
+            project_schedule_id: r.try_get(1)?,
+            trigger: word(r, 2)?,
+            scheduled_for: opt_time(r, 3)?,
+            idempotency_key: r.try_get(4)?,
+            status: r.try_get(5)?,
+            error_code: r.try_get(6)?,
+            schedule_id: r.try_get(7)?,
+            operation_id: r.try_get(8)?,
+            task_id: r.try_get(9)?,
+            workflow_run_id: r.try_get(10)?,
+            created_at: time(r, 11)?,
+            started_at: opt_time(r, 12)?,
+            finished_at: opt_time(r, 13)?,
+        })
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -561,11 +779,15 @@ pub mod tests {
             project_id: p,
             name: "scheduler".into(),
             environments: vec!["development".into()],
+            target_kind: TargetKind::Command,
+            enabled: false,
+            concurrency: Concurrency::Allow,
             spec: ProjectScheduleSpec {
                 command: "php artisan schedule:run --token=s3cret".into(),
                 calendar: "minutely".into(),
                 timeout_seconds: 60,
             },
+            runs: ProjectScheduleRuns::default(),
         };
         save_project_schedule(&d, Utc::now()).await.unwrap();
         assert_eq!(
@@ -587,5 +809,165 @@ pub mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A Hub that ran before keeps its Project schedules as enabled commands.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn earlier_project_schedules_become_enabled_commands() {
+        const MIGRATION: &str = "2026_12_27_120000_project_schedule_targets";
+        let p = project("shop").await;
+        for statement in [
+            "DROP TABLE project_schedule_runs",
+            "ALTER TABLE project_schedules DROP COLUMN target_kind",
+            "ALTER TABLE project_schedules DROP COLUMN enabled",
+            "ALTER TABLE project_schedules DROP COLUMN concurrency",
+            "ALTER TABLE project_schedules DROP COLUMN next_run_at",
+            "ALTER TABLE project_schedules DROP COLUMN last_run_at",
+            "ALTER TABLE project_schedules DROP COLUMN last_run_status",
+        ] {
+            sql(statement).unwrap().statement().await.unwrap();
+        }
+        assert_eq!(
+            sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .delete()
+                .await
+                .unwrap(),
+            1
+        );
+        let spec = ProjectScheduleSpec {
+            command: "php artisan schedule:run --no-interaction".into(),
+            calendar: "minutely".into(),
+            timeout_seconds: 60,
+        };
+        sql("INSERT INTO project_schedules (id, project_id, name, environments, spec, created_at, updated_at)
+             VALUES ('old', ?1, 'laravel-scheduler', '[\"production\"]', ?2, ?3, ?3)")
+        .unwrap()
+        .bind(p)
+        .bind(encrypt(spec.to_value()).await.unwrap())
+        .bind(ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+
+        crate::app::migrate().await.unwrap();
+
+        assert_eq!(
+            list_project_schedules(p, None, 10).await.unwrap(),
+            [ProjectSchedule {
+                id: "old".into(),
+                project_id: p,
+                name: "laravel-scheduler".into(),
+                environments: vec!["production".into()],
+                target_kind: TargetKind::Command,
+                enabled: true,
+                concurrency: Concurrency::Forbid,
+                spec,
+                runs: ProjectScheduleRuns::default(),
+            }]
+        );
+        assert!(
+            list_project_schedule_runs("old", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn project_schedule_runs_are_recorded_once() {
+        let p = project("shop").await;
+        for id in ["a", "b"] {
+            let d = ProjectSchedule {
+                id: id.into(),
+                project_id: p,
+                name: id.into(),
+                environments: vec!["development".into()],
+                target_kind: TargetKind::Command,
+                enabled: true,
+                concurrency: Concurrency::Forbid,
+                spec: ProjectScheduleSpec {
+                    command: "true".into(),
+                    calendar: "minutely".into(),
+                    timeout_seconds: 60,
+                },
+                runs: ProjectScheduleRuns::default(),
+            };
+            save_project_schedule(&d, Utc::now()).await.unwrap();
+        }
+        let at = ended("2026-12-27T10:00:00Z", "success", None).last_run_at;
+        let record = async |project_schedule: &str, change: &dyn Fn(&mut ProjectScheduleRun)| {
+            let mut run = ProjectScheduleRun {
+                id: uuid::Uuid::new_v4().to_string(),
+                project_schedule_id: project_schedule.into(),
+                trigger: RunTrigger::Manual,
+                scheduled_for: None,
+                idempotency_key: None,
+                status: "running".into(),
+                error_code: None,
+                schedule_id: None,
+                operation_id: Some("op".into()),
+                task_id: Some(7),
+                workflow_run_id: Some("wf".into()),
+                created_at: at.unwrap(),
+                started_at: at,
+                finished_at: None,
+            };
+            change(&mut run);
+            let inserted = insert_project_schedule_run(&run).await.unwrap();
+            let stored = list_project_schedule_runs(project_schedule, 50)
+                .await
+                .unwrap();
+            assert_eq!(stored.contains(&run), inserted);
+            inserted
+        };
+
+        // One Hub-started run per calendar time and Project schedule.
+        let due = |run: &mut ProjectScheduleRun| {
+            run.trigger = RunTrigger::Scheduled;
+            run.scheduled_for = at;
+        };
+        assert!(record("a", &due).await);
+        assert!(!record("a", &due).await);
+        assert!(record("b", &due).await);
+
+        // One request fans out to a run per Schedule, and a repeat adds none.
+        let keyed = |schedule: Option<&'static str>| {
+            move |run: &mut ProjectScheduleRun| {
+                run.idempotency_key = Some("k".into());
+                run.schedule_id = schedule.map(str::to_owned);
+            }
+        };
+        assert!(record("a", &keyed(Some("s1"))).await);
+        assert!(record("a", &keyed(Some("s2"))).await);
+        assert!(!record("a", &keyed(Some("s1"))).await);
+        assert!(record("a", &keyed(None)).await);
+        assert!(!record("a", &keyed(None)).await);
+        assert!(record("b", &keyed(Some("s1"))).await);
+
+        // A timer run a node reports twice is one run; another Schedule's at the same time is its own.
+        let reported = |schedule: &'static str| {
+            move |run: &mut ProjectScheduleRun| {
+                due(run);
+                run.schedule_id = Some(schedule.into());
+            }
+        };
+        assert!(record("a", &reported("s1")).await);
+        assert!(record("a", &reported("s2")).await);
+        assert!(!record("a", &reported("s1")).await);
+        // Without a key or a calendar time, every run counts.
+        assert!(record("a", &|_| ()).await);
+        assert!(record("a", &|_| ()).await);
+
+        // Runs go with their Project schedule only.
+        delete_project_schedule("a").await.unwrap();
+        assert!(
+            list_project_schedule_runs("a", 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(list_project_schedule_runs("b", 50).await.unwrap().len(), 2);
     }
 }

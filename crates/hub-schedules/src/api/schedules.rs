@@ -12,7 +12,7 @@ use axum::{
 use chrono::Utc;
 use laravel::container::Inject;
 use orbit_proto::rpc::{ScheduleLogs, ScheduleLogsReply};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use crate::validation::schedule::{MAX_COMMAND_BYTES, MAX_TIMEOUT, check_spec, valid_name};
@@ -369,6 +369,17 @@ fn require_awake(i: &crate::db::instances::Instance) -> ApiResult<()> {
     Ok(())
 }
 
+/// A production Instance's units live in its live release.
+fn require_release(i: &crate::db::instances::Instance) -> ApiResult<()> {
+    if i.is_production() && i.release_live.is_none() {
+        return Err(ApiError::conflict(
+            "schedule.target_unavailable",
+            format!("production Instance {} has no live release yet", i.id),
+        ));
+    }
+    Ok(())
+}
+
 /// A change of a Schedule (create, enable, disable, run) needs an `active`, awake Instance
 /// (Orbit's `ScheduleTargetResolver` with `requireActive`). Logs and destroy follow Orbit's
 /// `forInspection` and `forRemoval` and check only [`require_awake`].
@@ -480,6 +491,110 @@ async fn run(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Respo
     spawn_op(&state, ops::RUN, &s, op)
 }
 
+// ---- the timers of a Project schedule ----
+
+/// What enabling or disabling a Project schedule did with one Schedule recorded from it.
+#[derive(Debug, Serialize)]
+pub struct ProjectTimer {
+    pub schedule_id: String,
+    pub instance_id: Option<i64>,
+    /// The `schedule.enable` or `schedule.disable` Operation it started.
+    pub operation_id: Option<uuid::Uuid>,
+    /// Why the timer keeps its state instead: the code [`enable`] and [`disable`] refuse with.
+    pub skipped: Option<&'static str>,
+}
+
+/// Brings the timers of every `active` Schedule recorded from Project schedule `id` to the state just stored for it. An
+/// Instance that cannot take the change now (asleep, busy past the admission wait, without a live release when enabling)
+/// is skipped and holds up no other. A timer that is already off needs no `disable` and is left out.
+pub async fn set_project_timers(
+    state: &AppState,
+    id: &str,
+    enable: bool,
+) -> ApiResult<Vec<ProjectTimer>> {
+    let schedules = sdb::for_project_schedule(id).await?;
+    let changes = schedules
+        .into_iter()
+        .filter(|s| s.status == status::ACTIVE)
+        .map(|s| set_project_timer(state, id, s, enable));
+    // Every admission runs to its end: one that fails must not drop another between its record and its job.
+    futures::future::join_all(changes)
+        .await
+        .into_iter()
+        .filter_map(Result::transpose)
+        .collect()
+}
+
+async fn set_project_timer(
+    state: &AppState,
+    project_schedule_id: &str,
+    s: Schedule,
+    enable: bool,
+) -> ApiResult<Option<ProjectTimer>> {
+    let outcome = |operation_id, skipped| {
+        Ok(Some(ProjectTimer {
+            schedule_id: s.id.clone(),
+            instance_id: s.instance_id,
+            operation_id,
+            skipped,
+        }))
+    };
+    match admit_project_timer(state, project_schedule_id, &s.id, enable).await {
+        Ok(None) => Ok(None),
+        Ok(Some((admitted, production, op))) => {
+            let id = op.id;
+            if enable && production {
+                let job = ops::enable_in_release(state.clone(), admitted.id);
+                operations::run(state, op, |_| job);
+            } else {
+                let job = ops::set_timer(state.clone(), admitted.id, enable);
+                operations::run(state, op, |_| job);
+            }
+            outcome(Some(id), None)
+        }
+        Err(refused) if refused.status().is_client_error() => outcome(None, Some(refused.code)),
+        Err(failed) => Err(failed),
+    }
+}
+
+/// Admits the change of one timer as [`admit_active`] does. `None` when nothing is left to change.
+async fn admit_project_timer(
+    state: &AppState,
+    project_schedule_id: &str,
+    id: &str,
+    enable: bool,
+) -> ApiResult<Option<(Schedule, bool, crate::db::Operation)>> {
+    if let Some(instance) = find(id).await?.instance_id {
+        wait_for_instance(state, instance).await?;
+    }
+    super::transaction(async || {
+        let s = find(id).await?;
+        // A later change of the Project schedule sets the timer itself, also when it was admitted first.
+        if s.status != status::ACTIVE
+            || sdb::project_schedule_enabled(project_schedule_id).await? != Some(enable)
+        {
+            return Ok(None);
+        }
+        require_schedule_free(state, &s)?;
+        if !enable && s.desired_timer_state == desired::DISABLED {
+            return Ok(None);
+        }
+        let node = admit_placement(state, &s, false).await?;
+        let mut production = false;
+        if let Some(id) = s.instance_id {
+            let i = schedule_instance(id).await?;
+            production = i.is_production();
+            if enable {
+                require_release(&i)?;
+            }
+        }
+        let kind = if enable { ops::ENABLE } else { ops::DISABLE };
+        let op = record_op(&node, kind, &s).await?;
+        Ok(Some((s, production, op)))
+    })
+    .await
+}
+
 /// Starts schedule.destroy. The Schedule is `removing` until the node has removed its files.
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let held = find(&id).await?;
@@ -532,12 +647,7 @@ async fn logs(
     let (node, instance_id, production, mut values) = if let Some(id) = s.instance_id {
         let i = schedule_instance(id).await?;
         require_awake(&i)?;
-        if i.is_production() && i.release_live.is_none() {
-            return Err(ApiError::conflict(
-                "schedule.target_unavailable",
-                format!("production Instance {} has no live release yet", i.id),
-            ));
-        }
+        require_release(&i)?;
         let production = i.is_production();
         (
             i.effective_worker_node().to_owned(),

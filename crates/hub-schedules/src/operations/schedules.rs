@@ -3,7 +3,8 @@
 //!
 //! - `schedule.create`: installs the Schedule and sets its timer to its desired state; the Schedule becomes `active`, or
 //!   `failed` with the agent's code.
-//! - `schedule.enable` and `schedule.disable`: set the timer and record the new desired state.
+//! - `schedule.enable` and `schedule.disable`: set the timer and record the new desired state. Enabling a Project
+//!   schedule again also installs it in a production release that was made without it ([`enable_in_release`]).
 //! - `schedule.run`: starts one run now.
 //! - `schedule.destroy`: removes the Schedule's files, then the record goes; a failure leaves it `failed`.
 //!
@@ -27,7 +28,7 @@ use crate::{
     db::{
         instances::{self as idb, Instance},
         projects::{self as pdb, Project},
-        schedules::{self as sdb, Schedule, desired, status},
+        schedules::{self as sdb, Schedule, TargetKind, desired, status},
     },
     operations::instances::{WORKSPACE, application},
 };
@@ -53,18 +54,17 @@ fn pending() -> Value {
     json!({"release": "pending"})
 }
 
-/// Every Schedule of `i` that a release installs, as `schedule.install_instance_definitions` takes it. Holds the
-/// commands: secrets.
+/// Every Schedule of `i` that a release installs, as `schedule.install_instance_definitions` takes it: none whose
+/// Project schedule is disabled. Holds the commands: secrets.
 pub async fn release_definitions(
     i: &Instance,
     p: &Project,
 ) -> Result<Vec<ScheduleDefinition>, JobError> {
     let dir = working_directory(i, p);
-    sdb::for_instance(i.id)
+    sdb::for_release(i.id)
         .await
         .map_err(db_err)?
         .iter()
-        .filter(|s| s.status != status::REMOVING)
         .map(|s| definition(s, &dir))
         .collect()
 }
@@ -175,34 +175,35 @@ pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
     })
 }
 
+/// Installs the Schedule's units where it runs, with its timer in the desired state.
+async fn install(state: &AppState, s: &Schedule) -> JobResult {
+    let i = instance_of(s).await?;
+    let directory = if let Some(i) = &i {
+        let p = pdb::get_project_by_id(i.project_id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("project {} was removed", i.project_id))?;
+        working_directory(i, &p)
+    } else {
+        s.working_directory
+            .clone()
+            .ok_or_else(|| format!("schedule {} has no working directory", s.id))?
+    };
+    let params = json!(CreateOrder {
+        instance_id: s.instance_id,
+        user: s.user.clone(),
+        definition: definition(s, &directory)?,
+    });
+    let Some((node, params)) = place(s, i.as_ref(), params)? else {
+        return Ok(pending());
+    };
+    require_online(state, &node).await?;
+    send_action(state, &node, action::SCHEDULE_CREATE, params).await
+}
+
 /// schedule.create: installs the Schedule with its full values; `active` on success, `failed` with the agent's code.
 pub async fn create(state: AppState, id: String) -> JobResult {
-    let res = async {
-        let s = load(&id).await?;
-        let i = instance_of(&s).await?;
-        let directory = if let Some(i) = &i {
-            let p = pdb::get_project_by_id(i.project_id)
-                .await
-                .map_err(db_err)?
-                .ok_or_else(|| format!("project {} was removed", i.project_id))?;
-            working_directory(i, &p)
-        } else {
-            s.working_directory
-                .clone()
-                .ok_or_else(|| format!("schedule {id} has no working directory"))?
-        };
-        let params = json!(CreateOrder {
-            instance_id: s.instance_id,
-            user: s.user.clone(),
-            definition: definition(&s, &directory)?,
-        });
-        let Some((node, params)) = place(&s, i.as_ref(), params)? else {
-            return Ok(pending());
-        };
-        require_online(&state, &node).await?;
-        send_action(&state, &node, action::SCHEDULE_CREATE, params).await
-    }
-    .await;
+    let res = async { install(&state, &load(&id).await?).await }.await;
     let (next, error) = match &res {
         Ok(_) => (status::ACTIVE, None),
         Err(e) => (
@@ -219,12 +220,36 @@ pub async fn create(state: AppState, id: String) -> JobResult {
 /// schedule.enable and schedule.disable: set the timer, then record the desired state. A failure keeps the Schedule
 /// `active` with the agent's code.
 pub async fn set_timer(state: AppState, id: String, enable: bool) -> JobResult {
-    let (kind, verb, want) = if enable {
-        (action::SCHEDULE_ENABLE, "enable", desired::ENABLED)
+    let kind = if enable {
+        action::SCHEDULE_ENABLE
     } else {
-        (action::SCHEDULE_DISABLE, "disable", desired::DISABLED)
+        action::SCHEDULE_DISABLE
     };
     let res = control(&state, &id, kind).await;
+    record_timer(id, enable, res).await
+}
+
+/// schedule.enable of a production Instance's Schedule whose Project schedule was enabled again. A release made while
+/// that was disabled has no units of the Schedule, so this installs them with the timer enabled; where they are in place
+/// the install only sets the timer.
+pub async fn enable_in_release(state: AppState, id: String) -> JobResult {
+    let res = async {
+        let enabled = Schedule {
+            desired_timer_state: desired::ENABLED.into(),
+            ..load(&id).await?
+        };
+        install(&state, &enabled).await
+    }
+    .await;
+    record_timer(id, true, res).await
+}
+
+async fn record_timer(id: String, enable: bool, res: JobResult) -> JobResult {
+    let (verb, want) = if enable {
+        ("enable", desired::ENABLED)
+    } else {
+        ("disable", desired::DISABLED)
+    };
     match &res {
         Ok(_) => sdb::set_desired(&id, want, Utc::now()).await,
         Err(e) => {
@@ -290,10 +315,10 @@ pub async fn destroy(state: AppState, id: String) -> JobResult {
     res.map(|out| json!({"schedule_id": id, "removed": out["removed"]}))
 }
 
-/// Records the Instance's Schedules from the Project schedules that name its environment (`development`, or
-/// `production` for a production Instance), each with its timer `disabled` (Orbit's `captureSchedule`), and adopts the
-/// ones an earlier try of the same create recorded. A name the Instance already holds for something else refuses
-/// `schedule.retry_conflict`.
+/// Records the Instance's Schedules from the enabled `command` Project schedules that name its environment
+/// (`development`, or `production` for a production Instance), each with its timer `disabled` (Orbit's
+/// `captureSchedule`), and adopts the ones an earlier try of the same create recorded. A name the Instance already holds
+/// for something else refuses `schedule.retry_conflict`.
 pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedule>, JobError> {
     let environment = if i.is_production() {
         PRODUCTION
@@ -303,10 +328,11 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
     let definitions = sdb::list_project_schedules(p.id, None, 10_000)
         .await
         .map_err(db_err)?;
-    for d in definitions
-        .into_iter()
-        .filter(|d| d.environments.iter().any(|e| e == environment))
-    {
+    for d in definitions.into_iter().filter(|d| {
+        d.enabled
+            && d.target_kind == TargetKind::Command
+            && d.environments.iter().any(|e| e == environment)
+    }) {
         let now = Utc::now();
         let s = match sdb::by_name(i.id, &d.name).await.map_err(db_err)? {
             Some(s) if s.project_schedule_id.as_deref() == Some(d.id.as_str()) => Schedule {
@@ -472,11 +498,15 @@ mod tests {
             project_id,
             name: name.into(),
             environments: environments.iter().map(|e| (*e).to_owned()).collect(),
+            target_kind: TargetKind::Command,
+            enabled: true,
+            concurrency: Default::default(),
             spec: ProjectScheduleSpec {
-                command: "php artisan schedule:run".into(),
+                command: "php artisan schedule:run --no-interaction".into(),
                 calendar: "minutely".into(),
                 timeout_seconds: 60,
             },
+            runs: Default::default(),
         }
     }
 
@@ -489,6 +519,19 @@ mod tests {
         let prod = definition_named(pid, "report", &["production"]);
         sdb::save_project_schedule(&dev, Utc::now()).await.unwrap();
         sdb::save_project_schedule(&prod, Utc::now()).await.unwrap();
+        let disabled = ProjectSchedule {
+            enabled: false,
+            ..definition_named(pid, "disabled", &["development"])
+        };
+        let task = ProjectSchedule {
+            target_kind: TargetKind::Task,
+            ..definition_named(pid, "task", &["development"])
+        };
+        for skipped in [&disabled, &task] {
+            sdb::save_project_schedule(skipped, Utc::now())
+                .await
+                .unwrap();
+        }
         let p = pdb::get_project_by_id(pid).await.unwrap().unwrap();
         let recorded = record_for_instance(&i, &p).await.unwrap();
         assert_eq!(recorded.len(), 1);
@@ -496,11 +539,28 @@ mod tests {
         assert_eq!(s.name, "scheduler");
         assert_eq!(s.desired_timer_state, desired::DISABLED);
         assert_eq!(s.project_schedule_id.as_deref(), Some(dev.id.as_str()));
-        assert_eq!(s.command, "php artisan schedule:run");
+        assert_eq!(s.command, "php artisan schedule:run --no-interaction");
         // A resumed create adopts what it recorded before.
         let again = record_for_instance(&i, &p).await.unwrap();
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].id, s.id);
+        // A release installs it until its Project schedule is disabled, and always one of the Instance's own.
+        let mut own = s.clone();
+        own.id = uuid::Uuid::new_v4().to_string();
+        own.name = "own".into();
+        own.project_schedule_id = None;
+        sdb::save(&own).await.unwrap();
+        for (enabled, installed) in [(true, vec![&own.id, &s.id]), (false, vec![&own.id])] {
+            sdb::set_project_schedule_enabled(&dev.id, enabled, Utc::now())
+                .await
+                .unwrap();
+            let definitions = release_definitions(&i, &p).await.unwrap();
+            let ids: Vec<_> = definitions.iter().map(|d| &d.schedule_id).collect();
+            assert_eq!(ids, installed, "enabled: {enabled}");
+        }
+        sdb::set_project_schedule_enabled(&dev.id, true, Utc::now())
+            .await
+            .unwrap();
         // A name the Instance holds for something else refuses.
         let mut other = s.clone();
         other.project_schedule_id = None;

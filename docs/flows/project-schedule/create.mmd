@@ -12,11 +12,13 @@ sequenceDiagram
   %%> Request:
   %%> - `POST /api/v1/projects/{project}/schedules`
   %%> - body: `name`, `environments` (`production`, `development`), and `spec` (`command`, `calendar`, `timeout_seconds`)
+  %%> - optional: `target_kind` (default `command`), `enabled` (default `true`), `concurrency` (`forbid` or `allow`, default `forbid`)
   %%> - MCP: `tools/call project-schedule-create`
   Note over G: Authenticate and validate body<br/>WireGuard peer · name · environments · spec
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
-  %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions) (`422 validation_failed`)
+  %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions; systemd on the node judges the calendar) (`422 validation_failed`)
+  %%> - refuses `target_kind` `operation`, `task` and `workflow` (`422 validation_failed`): Orbit does not run them yet
   G->>D: Load Project and check name<br/>projects · project_schedules
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and checks `name` is free in the Project (`409 project_schedule.name_taken`) in one transaction
@@ -25,7 +27,7 @@ sequenceDiagram
     %%> What it does:
     %%> - generates a UUID, encrypts `spec` at rest with `APP_KEY`, and inserts the row
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order; `instance:create` installs matching `development` Project schedules with timers disabled
+    %%> - no node contact, no Operation, no JetStream order; `instance:create` installs matching enabled `development` Project schedules with timers disabled
     D-->>G: Saved Project schedule
     G-->>C: 201 Created<br/>data (includes spec.command)
   else refused

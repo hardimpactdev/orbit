@@ -639,3 +639,139 @@ async fn split_production_instance_schedules_route_to_worker_node(app: Applicati
         "expected every schedule order on worker, got {runs:?}"
     );
 }
+
+fn timer_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent =
+            crate::bus::fake::Agent::new(|_, _| Ok(json!({"enabled": true, "active": true})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+        state.process_admission_wait = std::time::Duration::from_millis(20);
+    })
+}
+
+/// A Project schedule's change reaches a live release, which may lack the units, and only records a `disable` where
+/// no release is live yet. A busy Instance is skipped.
+#[laravel::test(app = timer_agent)]
+async fn project_schedule_timers_follow_a_production_release(app: Application) {
+    use super::set_project_timers;
+    let s = state(&app).await;
+    let now = Utc::now();
+    let agent = s.bus.agent().unwrap().clone();
+    db::insert_node("dev", "h", &["app-prod".into()], now)
+        .await
+        .unwrap();
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", now)
+        .await
+        .unwrap();
+    let i = instance_on("dev", "shop", "laravel-app", instance_status::ACTIVE).await;
+    db::instances::set_production(i, i, "main", &"a".repeat(40), now)
+        .await
+        .unwrap();
+    let definition = sdb::ProjectSchedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        project_id: db::instances::get(i).await.unwrap().unwrap().project_id,
+        name: "laravel-scheduler".into(),
+        environments: vec!["production".into()],
+        target_kind: sdb::TargetKind::Command,
+        enabled: false,
+        concurrency: Default::default(),
+        spec: sdb::ProjectScheduleSpec {
+            command: format!("php artisan schedule:run --no-interaction --token={SECRET}"),
+            calendar: "minutely".into(),
+            timeout_seconds: 60,
+        },
+        runs: Default::default(),
+    };
+    sdb::save_project_schedule(&definition, now).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    sdb::save(&sdb::Schedule {
+        id: id.clone(),
+        instance_id: Some(i),
+        node: None,
+        working_directory: None,
+        user: None,
+        project_schedule_id: Some(definition.id.clone()),
+        name: definition.name.clone(),
+        calendar: definition.spec.calendar.clone(),
+        command: definition.spec.command.clone(),
+        timeout_seconds: 60,
+        desired_timer_state: sdb::desired::ENABLED.into(),
+        status: status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        created_at: now,
+        updated_at: now,
+        last_run: Default::default(),
+    })
+    .await
+    .unwrap();
+    let change = async |enable: bool| {
+        sdb::set_project_schedule_enabled(&definition.id, enable, Utc::now())
+            .await
+            .unwrap();
+        let timers = set_project_timers(&s, &definition.id, enable)
+            .await
+            .unwrap();
+        for op in timers.iter().filter_map(|t| t.operation_id) {
+            settle(&s, &json!({"id": op})).await;
+        }
+        timers.iter().map(|t| t.skipped).collect::<Vec<_>>()
+    };
+    let desired = async || {
+        let schedule = sdb::get(&id).await.unwrap().unwrap();
+        assert_eq!(schedule.error_code, None);
+        schedule.desired_timer_state
+    };
+
+    // No release yet: a disable is only recorded, an enable is skipped.
+    assert_eq!(change(false).await, [None]);
+    assert_eq!(desired().await, sdb::desired::DISABLED);
+    assert_eq!(change(true).await, [Some("schedule.target_unavailable")]);
+    assert_eq!(desired().await, sdb::desired::DISABLED);
+    assert!(agent.runs().is_empty());
+
+    db::instances::set_release(
+        i,
+        &db::instances::Release {
+            container: Some("instance-shop-bbbbbbbbbbbb"),
+            address: Some("10.253.0.40"),
+            live: Some(&"b".repeat(40)),
+            old: None,
+            artifact: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(change(true).await, [None]);
+    assert_eq!(desired().await, sdb::desired::ENABLED);
+    assert_eq!(change(false).await, [None]);
+    assert_eq!(desired().await, sdb::desired::DISABLED);
+    assert_eq!(change(false).await, [], "the timer is off already");
+    let runs = agent.runs();
+    let kinds: Vec<_> = runs.iter().map(|run| run.kind.as_str()).collect();
+    assert_eq!(kinds, ["schedule.create", "schedule.disable"]);
+    assert_eq!(runs[0].params["schedule_id"], json!(id));
+    assert_eq!(runs[0].params["desired"], "enabled");
+    assert_eq!(runs[0].params["flavor"], "production");
+
+    // A change overtaken by a later one leaves the timer to it.
+    assert!(
+        set_project_timers(&s, &definition.id, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut deploy = crate::operations::record("dev", "instance.deploy", json!({"instance_id": i}))
+        .await
+        .unwrap();
+    assert_eq!(change(true).await, [Some("operation.target_busy")]);
+    crate::operations::conclude(&mut deploy, Ok(json!({})));
+    db::finish_operation(&deploy).await.unwrap();
+    assert_operations_hold_none_of(&[SECRET]).await;
+}

@@ -192,7 +192,7 @@ sequenceDiagram
       G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
       %%> What it does:
       %%> - a macOS Instance runs no Project schedules, so this step and its order are skipped for it
-      %%> - records one Schedule per Project schedule that names `development` (timers disabled), sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.create.schedules` under the parent, with a separate child Operation; also when empty, removing any inherited seed Schedules), and checkpoints `create.schedules` in `operation_steps`
+      %%> - records one Schedule per enabled Project schedule that names `development` (timers disabled), sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.create.schedules` under the parent, with a separate child Operation; also when empty, removing any inherited seed Schedules), and checkpoints `create.schedules` in `operation_steps`
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt

@@ -689,11 +689,15 @@ async fn a_clone_records_the_production_schedules(app: Application) {
                 project_id: project,
                 name: name.into(),
                 environments: environments.into_iter().map(str::to_owned).collect(),
+                target_kind: Default::default(),
+                enabled: true,
+                concurrency: Default::default(),
                 spec: sdb::ProjectScheduleSpec {
                     command: "php artisan report".into(),
                     calendar: "daily".into(),
                     timeout_seconds: 600,
                 },
+                runs: Default::default(),
             },
             Utc::now(),
         )

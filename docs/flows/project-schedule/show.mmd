@@ -19,7 +19,8 @@ sequenceDiagram
   G->>D: Load Project and Project schedule<br/>projects · project_schedules
   %%> What it does:
   %%> - looks up the Project by `slug` and the Project schedule by `name` (`404 not_found` if either is absent)
-  %%> - decrypts `spec` including `command`
+  %%> - decrypts `spec` including `command`; an MCP result leaves `command` out
+  %%> - answers `target_kind`, `enabled`, `concurrency`, and `next_run_at`, `last_run_at`, `last_run_status` (`null` for a `command`, which systemd timers run)
   %%> Not included:
   %%> - no node contact, no Operation, no JetStream order
   alt found

@@ -9,7 +9,11 @@ Manage Schedules with [`schedule:list`](/api/schedule/list), [`schedule:show`](/
 
 ## Project schedules
 
-A **Project schedule** gives each new Instance in a matching environment its own Schedule with the timer disabled. Before a development copy starts for the first time, Orbit removes the Schedules it inherited from the seed. Orbit then installs the copy’s own Schedules. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), and [`project:schedule:destroy`](/api/project-schedule/destroy); a change reaches only Instances created afterwards. All five MCP tools omit `spec.command` from their results.
+While it is enabled, a **Project schedule** gives each new Instance in a matching environment its own Schedule with the timer disabled. Before a development copy starts for the first time, Orbit removes the Schedules it inherited from the seed. Orbit then installs the copy’s own Schedules. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), [`project:schedule:enable`](/api/project-schedule/enable), [`project:schedule:disable`](/api/project-schedule/disable), and [`project:schedule:destroy`](/api/project-schedule/destroy). A create, update or destroy reaches only Instances created afterwards. All seven MCP tools omit `spec.command` from their results.
+
+Enabling or disabling a Project schedule also sets the timers already recorded from it. An Instance that is asleep or busy is skipped and named in the answer; repeat the request to reach it. A production release leaves out the Schedules of a disabled Project schedule, and enabling it installs them again in the live release.
+
+A Project schedule's `target_kind` is `command`. The kinds `operation`, `task` and `workflow` are reserved for runs that the Hub will start itself.
 
 ## What a Schedule holds
 

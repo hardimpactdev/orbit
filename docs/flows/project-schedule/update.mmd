@@ -12,6 +12,7 @@ sequenceDiagram
   %%> Request:
   %%> - `PUT /api/v1/projects/{project}/schedules/{schedule}`
   %%> - body: `name`, `environments`, and `spec` (`command`, `calendar`, `timeout_seconds`)
+  %%> - optional: `target_kind`, `enabled` and `concurrency`; one left out keeps its stored value
   %%> - MCP: `tools/call project-schedule-update`
   Note over G: Authenticate and validate body<br/>WireGuard peer · name · environments · spec
   %%> Guards:
@@ -21,12 +22,13 @@ sequenceDiagram
   %%> What it does:
   %%> - looks up the Project by `slug` and the Project schedule by `schedule` name (`404 not_found`) in one transaction
   %%> - if `name` changed, checks the new name is free in the Project (`409 project_schedule.name_taken`)
+  %%> - refuses another `target_kind` than the stored one, and any but `command` (`422 validation_failed`)
   alt valid and name free
     G->>D: Replace Project schedule<br/>project_schedules (spec encrypted)
     %%> What it does:
-    %%> - keeps the existing UUID and replaces `name`, `environments`, and encrypted `spec`
+    %%> - keeps the existing UUID and replaces `name`, `environments`, encrypted `spec`, and the optional fields it was sent
     %%> Not included:
-    %%> - no node contact, no Operation; existing Instance Schedules keep their values
+    %%> - no node contact, no Operation; existing Instance Schedules keep their values and timers, also when `enabled` changes (`project:schedule:enable` and `project:schedule:disable` set timers)
     D-->>G: Updated Project schedule
     G-->>C: 200 OK<br/>data (includes spec.command)
   else refused

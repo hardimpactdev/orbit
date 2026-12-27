@@ -83,6 +83,11 @@ test(
           expect(ok("GET", own + "/nightly-b").data.spec).toMatchObject({ command: "echo " + digest, calendar: "daily", timeout_seconds: 300 });
           const changed = ok("PUT", own + "/hourly-a", { name: "hourly-a", environments: ["production"], spec: spec("echo updated", "weekly", 600) }).data;
           expect(changed.spec).toMatchObject({ command: "echo updated", calendar: "weekly", timeout_seconds: 600 });
+          expect(changed).toMatchObject({ target_kind: "command", enabled: true, concurrency: "forbid" });
+          // An edit does not turn a disabled one on.
+          expect(ok("POST", own + "/hourly-a/disable").data).toMatchObject({ enabled: false, timers: [] });
+          expect(ok("PUT", own + "/hourly-a", { name: "hourly-a", environments: ["production"], spec: changed.spec }).data.enabled).toBe(false);
+          expect(ok("POST", own + "/hourly-a/enable").data).toMatchObject({ enabled: true, timers: [] });
         });
         const good = { name: "other", environments: ["development"], spec: spec("true") };
         refuse(
@@ -91,9 +96,10 @@ test(
             [409, "project_schedule.name_taken", "PUT", own + "/hourly-a", { ...good, name: "nightly-b" }],
             [404, "not_found", "PUT", own + "/none", good],
             [404, "not_found", "GET", own + "/none"],
+            [404, "not_found", "POST", own + "/none/enable"],
             [404, "not_found", "GET", "/projects/no-such-project/schedules"],
             [404, "not_found", "POST", "/projects/no-such-project/schedules", good],
-            ...[{ environments: [] }, { environments: ["staging"] }, { environments: ["development", "development"] }, { name: "Bad_Name" }, { spec: spec("true", "0 3 * * *") }, { spec: spec("true", "daily", 0) }].map(
+            ...[{ environments: [] }, { environments: ["staging"] }, { environments: ["development", "development"] }, { name: "Bad_Name" }, { spec: spec("true", "0 3 * * *") }, { spec: spec("true", "daily", 0) }, { target_kind: "task" }].map(
               (bad) => [422, "validation.failed", "POST", own, { ...good, ...bad }] as [number, string, string, string, object],
             ),
           ],
@@ -120,6 +126,13 @@ test(
         expect(own).toMatchObject({ name: "nightly-b", status: "active", desired_timer_state: "disabled", instance_id: instance.id });
         expect(own.project_schedule_id).toBeTruthy();
         expect(units(inInstance, own.id)).toMatchObject({ enabled: "disabled", active: "inactive", files: 3 });
+        // Its Project schedule turns the timer on and off again.
+        for (const [verb, enabled, active] of [["enable", "enabled", "active"], ["disable", "disabled", "inactive"]]) {
+          const { timers } = ok("POST", `/projects/${slug}/schedules/nightly-b/${verb}`).data;
+          expect(timers).toMatchObject([{ schedule_id: own.id, instance_id: instance.id, skipped: null }]);
+          await until(`the timer to ${verb}`, 30, () => show(own.id).desired_timer_state === enabled);
+          expect(units(inInstance, own.id)).toMatchObject({ enabled, active });
+        }
         await run("DELETE", `${path}/${own.id}`, undefined, { kind: "schedule.destroy", node });
         expect(units(inInstance, own.id).files).toBe(0);
         script(w, node, "useradd --system --create-home proof-runner");
