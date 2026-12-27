@@ -473,7 +473,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(changed_paths(repo, "HEAD^"), {"old file", "new file", "gone"})
 
     def test_rust_and_nats_shards_cover_every_package_and_doctest_without_gaps(self):
-        # Full workspace: the Hub splits 4-way with only hub-1 saving cache; agent, ext & crates separate.
+        # Full workspace: the Hub splits HUB_SHARDS ways with only hub-1 saving cache; agent, ext & crates separate.
         pkgs = [
             "orbit-agent", "orbit-firewall", "orbit-ext-tasks", "orbit-hub",
             "orbit-hub-core", "orbit-new-crate",
@@ -482,12 +482,13 @@ class PlannerTests(unittest.TestCase):
         shards = rust_shards(pkgs, docs, nightly=True)
         self.assertEqual(
             [s["id"] for s in shards],
-            ["hub-1", "hub-2", "hub-3", "hub-4", "agent", "ext", "crates"],
+            [*(f"hub-{idx}" for idx in range(1, planner.HUB_SHARDS + 1)), "agent", "ext", "crates"],
         )
         by_id = {s["id"]: s for s in shards}
-        for idx in range(1, 5):
+        self.assertEqual(planner.HUB_SHARDS, 4)
+        for idx in range(1, planner.HUB_SHARDS + 1):
             shard = by_id[f"hub-{idx}"]
-            self.assertEqual(shard["partition"], f"hash:{idx}/4")
+            self.assertEqual(shard["partition"], f"slice:{idx}/{planner.HUB_SHARDS}")
             self.assertEqual(shard["save_cache"], idx == 1)
             self.assertEqual(shard["cache_key"], "hub")
             self.assertEqual(shard["doctests"], "orbit-hub" if idx == 1 else "")

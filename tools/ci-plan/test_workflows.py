@@ -3006,6 +3006,27 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(steps[command], {"run": command})
             self.assertTrue((ROOT / command.split()[-1]).exists(), command)
         self.assertNotIn("continue-on-error", lint)
+        # Right after the checkout, so a refused name fails in seconds.
+        self.assertTrue(lint["steps"][0]["uses"].startswith("actions/checkout@"))
+        self.assertEqual([step.get("run") for step in lint["steps"][1:3]],
+                         ["python3 -m unittest contracts/test_check_naming_audit.py",
+                          "python3 -I contracts/check_naming_audit.py"])
+
+    def test_only_the_plan_jobs_planners_use_the_images_cargo(self):
+        """Each planner run can fall back to the pinned toolchains (test_ci_resilience.py); no other job may skip them."""
+        planners = re.compile(r"python3 tools/(?:ci-plan/(?:plan|apple_signing_plan)\.py|main_deploy_ready\.py)")
+        plan = "\n".join(step.get("run", "") for step in self.ci["jobs"]["plan"]["steps"])
+        found = [line for line in plan.splitlines() if planners.search(line)]
+        self.assertEqual(len(found), 5)
+        for line in found:
+            self.assertRegex(line.strip(), r'^("\$planner"|tools/ci-plan/image-cargo\.sh) python3 ')
+        self.assertIn("planner=tools/ci-plan/image-cargo.sh\n", plan)
+        self.assertTrue(os.access(ROOT / "tools/ci-plan/image-cargo.sh", os.X_OK))
+        self.assertNotIn("RUSTUP_TOOLCHAIN", (WORKFLOWS / "ci.yml").read_text())
+        for path in WORKFLOWS.glob("*.yml"):
+            for name, job in (load(path.name).get("jobs") or {}).items():
+                if (path.name, name) != ("ci.yml", "plan"):
+                    self.assertNotIn("image-cargo.sh", str(job), (path.name, name))
 
     def test_the_typescript_contract_runs_in_the_panels_lane(self):
         document = load("conn-checks.yml")
@@ -5308,7 +5329,10 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             'git() { return 0; }\n'
             'python3() { [ "$1" = "tools/main_deploy_ready.py" ] && [ "$2" = "--supplement-plan" ] && printf "%s" "$SUPP"; }\n'
         )
-        status, outputs, _, log = run_step(stubs + script, env | {"SUPP": expected})
+        # image-cargo.sh is a process of its own, so it needs the stub exported.
+        with tempfile.TemporaryDirectory() as folder:
+            status, outputs, _, log = run_step(stubs + "export -f python3\n" + script,
+                                               env | {"SUPP": expected, "RUNNER_TEMP": folder}, cwd=ROOT)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, expected)
 

@@ -63,6 +63,10 @@ IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
 # Orbit's compiling cargo: dev/cargo.sh on Linux build hosts (AGENTS.md: Beast and Shark, flock build slots),
 # native cargo elsewhere (a Mac runs Orbit's checks natively), with the root rust-toolchain.toml either way.
+# The group of the steps no selection skips. They are no evidence that the selected checks ran.
+ALWAYS = "every-change"
+
+
 def orbit_cargo() -> tuple[str, ...]:
     return ("dev/cargo.sh",) if IS_LINUX else ("cargo",)
 
@@ -277,6 +281,14 @@ def release_tools_step() -> Step:
                 needs="" if tests else "release-tool tests in conn/apps/server/tools/release")
 
 
+def always_steps() -> list[Step]:
+    """What CI's lint job runs on every change, whatever its paths select. The naming audit reads every tracked file."""
+    return [
+        Step(ALWAYS, "naming audit unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_naming_audit.py"]),
+        Step(ALWAYS, "naming audit", ".", [sys.executable, "-I", "contracts/check_naming_audit.py"]),
+    ]
+
+
 def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], dict]:
     orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
@@ -383,9 +395,6 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
             Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
-            # CI's lint job runs these two on every change, whatever its paths select.
-            Step("contracts", "naming audit unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_naming_audit.py"]),
-            Step("contracts", "naming audit", ".", [sys.executable, "-I", "contracts/check_naming_audit.py"]),
         ]
     if sel.typescript:
         steps += typescript_steps()
@@ -650,7 +659,7 @@ def static_step(s: Step) -> bool:
         return False
     if s.argv[:2] == ["cargo", "fmt"]:
         return "--check" in s.argv
-    return (s.group, s.label) in {
+    return s.group == ALWAYS or (s.group, s.label) in {
         ("api-contract", "operations against docs/openapi.json"),
         ("orbit-docs", "flows check"),
         ("hub-inventory", "callers"), ("hub-inventory", "inventory (no catalogue)"),
@@ -667,7 +676,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
     the contract above; each result carries `failure` ("check", "setup" or None) and, when its program ran,
     `exit_code`, the program's own status (negative: the signal that ended it)."""
     results = []
-    if strict and not steps:
+    if strict and all(s.group == ALWAYS for s in steps):
         print("FAIL  the selection has no check step")
         results.append(setup_failure("task-check", "selection", message="the selection has no check step"))
         return write_report(report, results)
@@ -752,11 +761,12 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         results.append(setup_failure("lockfiles", "unchanged", files=changed))
     failed = [r for r in results if r["result"] == "failed"]
     passed = sum(r["result"] == "passed" for r in results)
-    if task_check and IS_MAC and not passed and not failed and mac_all_deferred(results):
+    selected_passed = sum(r["result"] == "passed" and r["group"] != ALWAYS for r in results)
+    if task_check and IS_MAC and not selected_passed and not failed and mac_all_deferred(results):
         # Nothing here applies to macOS: hosted Linux CI runs every selected step. A pass that claims no step passed.
         deferred = sum("reason" in r for r in results)
-        print(f"0 steps ran locally: no macOS-only check applies; {deferred} deferred to hosted Linux CI")
-    elif (strict or task_check) and not passed and not failed:
+        print(f"0 selected steps ran locally: no macOS-only check applies; {deferred} deferred to hosted Linux CI")
+    elif (strict or task_check) and not selected_passed and not failed:
         print("FAIL  no check step ran: every selected step is inapplicable, skipped or deferred here")
         results.append(setup_failure("task-check", "executed", message="no check step ran"))
         failed = [results[-1]]
@@ -1455,6 +1465,7 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
                 add_direct_tests(paths, steps, info)
             steps = task_check_profile(steps)
             info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
+        steps = always_steps() + steps
     except FileNotFoundError as error:
         return early_failure(report, "plan", f"cannot plan the checks: missing {error.filename}")
     except subprocess.CalledProcessError as error:

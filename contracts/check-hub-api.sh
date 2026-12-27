@@ -102,6 +102,11 @@
 # Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
 # dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_HUB_API_CARGO=<command>
 # overrides either.
+#
+# Steps 3 and 4 build in four separate target folders and read only the checkout and step 1's files, so
+# they run as lanes. With CI=true the lanes run side by side; otherwise one at a time, so one check does not
+# take every build slot of a shared host. CHECK_HUB_API_PARALLEL=1 or 0 overrides either. Each lane's output is
+# printed whole, in a fixed order, and any lane that fails fails the script after all have ended.
 set -euo pipefail
 # shellcheck source=contracts/check-hub-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/check-hub-lib.sh"
@@ -122,7 +127,11 @@ while [ $# -gt 0 ]; do
 done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-api.XXXXXX")
-trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
+trap 'stop_lanes; [ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
+parallel=0
+[ "${CI:-}" != "true" ] || parallel=1
+parallel="${CHECK_HUB_API_PARALLEL:-$parallel}"
+case "$parallel" in 0 | 1) ;; *) fail "CHECK_HUB_API_PARALLEL must be 0 or 1: $parallel" ;; esac
 
 gen() { # gen <crate dir> <target> [generator args...]
   local dir=$1 tgt=$2
@@ -292,9 +301,12 @@ core_tests=(
   api::operations::tests::the_shared_record_answers_the_accepted_view_for_every_stored_shape
   api::operations::tests::operation_show_answers_the_shared_node_action_fixtures
 )
-run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
-  >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
-expect_ran "$work/core.log" "${core_tests[@]##*::}"
+lane_hub_core() {
+  say "3. hub-core: replay answers and Operation records"
+  run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
+    >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
+  expect_ran "$work/core.log" "${core_tests[@]##*::}"
+}
 # The shared definitions read every stored shape the Hub answers, the wake's synthetic
 # answers and conn-me.json.
 operations_tests=(
@@ -305,71 +317,77 @@ operations_tests=(
   conn_me_reads_the_shared_fixture
   conn_me_refuses_broken_answers
 )
-CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" test --locked "${jobs[@]}" \
-  -p orbit-hub-shared-operations --test session_contract --test write_extension_contract -- --exact \
-  "${operations_tests[@]}" >"$work/operations.log" 2>&1 ||
-  { cat "$work/operations.log"; fail "orbit-hub-shared-operations' fixture tests failed"; }
-expect_ran "$work/operations.log" "${operations_tests[@]}"
+lane_shared_operations() {
+  say "3. orbit-hub-shared-operations reads the fixtures"
+  CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" test --locked "${jobs[@]}" \
+    -p orbit-hub-shared-operations --test session_contract --test write_extension_contract -- --exact \
+    "${operations_tests[@]}" >"$work/operations.log" 2>&1 ||
+    { cat "$work/operations.log"; fail "orbit-hub-shared-operations' fixture tests failed"; }
+  expect_ran "$work/operations.log" "${operations_tests[@]}"
+}
 
-say "4. Conn decodes them: generated types from the served copy, and the hand-written clients"
-gen "$crate" "$target" --check --document "$served"
-echo "   conn-hub-api src/ is generated from the served document"
-crate_tests "$crate" "$target" >"$work/hub-api.log" 2>&1 ||
-  { cat "$work/hub-api.log"; fail "conn-hub-api's tests failed"; }
-expect_ran "$work/hub-api.log" \
-  every_release_2214_operation_is_generated_or_unsupported \
-  builds_requests \
-  every_route_authenticates_the_wireguard_peer \
-  conn_me_get_decodes_the_unbound_contract \
-  conn_me_get_decodes_the_bound_contract \
-  conn_me_profile_put_decodes_the_bound_and_unbound_contract \
-  conn_me_types_refuse_broken_contract_answers \
-  profile_operations_decode_the_shared_contract \
-  realtime_auth_asks_for_replay_and_decodes_the_grant \
-  realtime_show_decodes_the_discovery_answer \
-  conn_environment_session_decodes_the_held_and_operation_contract \
-  conn_environment_session_decodes_every_documented_failure \
-  published_conn_environment_session_matches_its_rust_definition \
-  published_operation_show_matches_its_rust_definition \
-  published_instance_wake_matches_its_rust_definition \
-  published_conn_me_matches_its_rust_definition \
-  every_contract_operation_is_checked_against_the_document \
-  published_session_schemas_match_the_rust_wire_types \
-  published_conn_me_schema_matches_the_rust_wire_type \
-  instance_wake_decodes_the_running_operation_and_its_refusals \
-  request_shapes_come_from_the_rust_definitions \
-  held_200_returns_the_validated_session \
-  pending_202_follows_the_operation_then_reads_again \
-  session_pending_409_retries_within_one_deadline \
-  session_pending_forever_times_out_at_the_overall_deadline \
-  caller_limit_shortens_the_deadline_and_bounds_every_request \
-  a_slow_request_times_out_against_the_deadline_with_the_operation_id \
-  repeated_operations_are_paced_and_bounded_only_by_the_deadline \
-  a_202_repeating_the_succeeded_operation_is_malformed \
-  failed_and_cancelled_operations_end_the_read \
-  refusals_are_terminal_and_kept_apart \
-  session_failed_502_ends_the_read_as_upstream_failed \
-  unlisted_codes_end_the_read_by_their_status \
-  unknown_operation_states_end_the_read \
-  identity_checks_hold_for_operation_and_environment \
-  malformed_answers_are_refused_without_their_content \
-  secrets_never_reach_debug_display_or_errors \
-  the_machine_refuses_calls_out_of_order \
-  a_hold_with_a_non_object_input_or_result_ends_the_read
-generated=$(grep -Evc '^(#|$|contract |unsupported )' "$crate/operations.txt")
-defined=$(grep -c '^contract ' "$crate/operations.txt")
-unsupported=$(grep -c '^unsupported ' "$crate/operations.txt")
-echo "   operations.txt: $generated generated, $defined defined in Rust (contract), $unsupported unsupported"
-contract_ids=$(sed -n 's/^contract \([^ ]*\).*/\1/p' "$crate/operations.txt" | sort | tr '\n' ' ')
-[ "$contract_ids" = "conn-environment-session conn-me instance-wake operation-show " ] ||
-  fail "operations.txt reads [${contract_ids% }] with the Rust definitions, not the four migrated operations"
-# Release 2214's ids are a frozen regression fixture (tests/release-2214.txt), which
-# every_release_2214_operation_is_generated_or_unsupported checks above; the active coverage is
-# step 2b's inventory, so no count is fixed here. The release 2214 ids that Conn code still calls
-# (GAP; each owner and call site is in 2b's caller lines):
-gaps=$(sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/operations.txt")
-echo "   historical GAP (release 2214 ids Conn code still calls, not coverage): $(grep -c . <<<"$gaps")"
-printf '%s\n' "$gaps"
+# 4. Conn decodes them: generated types from the served copy, and the hand-written clients.
+lane_conn_hub_api() {
+  say "4. conn-hub-api: generated types from the served copy"
+  gen "$crate" "$target" --check --document "$served"
+  echo "   conn-hub-api src/ is generated from the served document"
+  crate_tests "$crate" "$target" >"$work/hub-api.log" 2>&1 ||
+    { cat "$work/hub-api.log"; fail "conn-hub-api's tests failed"; }
+  expect_ran "$work/hub-api.log" \
+    every_release_2214_operation_is_generated_or_unsupported \
+    builds_requests \
+    every_route_authenticates_the_wireguard_peer \
+    conn_me_get_decodes_the_unbound_contract \
+    conn_me_get_decodes_the_bound_contract \
+    conn_me_profile_put_decodes_the_bound_and_unbound_contract \
+    conn_me_types_refuse_broken_contract_answers \
+    profile_operations_decode_the_shared_contract \
+    realtime_auth_asks_for_replay_and_decodes_the_grant \
+    realtime_show_decodes_the_discovery_answer \
+    conn_environment_session_decodes_the_held_and_operation_contract \
+    conn_environment_session_decodes_every_documented_failure \
+    published_conn_environment_session_matches_its_rust_definition \
+    published_operation_show_matches_its_rust_definition \
+    published_instance_wake_matches_its_rust_definition \
+    published_conn_me_matches_its_rust_definition \
+    every_contract_operation_is_checked_against_the_document \
+    published_session_schemas_match_the_rust_wire_types \
+    published_conn_me_schema_matches_the_rust_wire_type \
+    instance_wake_decodes_the_running_operation_and_its_refusals \
+    request_shapes_come_from_the_rust_definitions \
+    held_200_returns_the_validated_session \
+    pending_202_follows_the_operation_then_reads_again \
+    session_pending_409_retries_within_one_deadline \
+    session_pending_forever_times_out_at_the_overall_deadline \
+    caller_limit_shortens_the_deadline_and_bounds_every_request \
+    a_slow_request_times_out_against_the_deadline_with_the_operation_id \
+    repeated_operations_are_paced_and_bounded_only_by_the_deadline \
+    a_202_repeating_the_succeeded_operation_is_malformed \
+    failed_and_cancelled_operations_end_the_read \
+    refusals_are_terminal_and_kept_apart \
+    session_failed_502_ends_the_read_as_upstream_failed \
+    unlisted_codes_end_the_read_by_their_status \
+    unknown_operation_states_end_the_read \
+    identity_checks_hold_for_operation_and_environment \
+    malformed_answers_are_refused_without_their_content \
+    secrets_never_reach_debug_display_or_errors \
+    the_machine_refuses_calls_out_of_order \
+    a_hold_with_a_non_object_input_or_result_ends_the_read
+  generated=$(grep -Evc '^(#|$|contract |unsupported )' "$crate/operations.txt")
+  defined=$(grep -c '^contract ' "$crate/operations.txt")
+  unsupported=$(grep -c '^unsupported ' "$crate/operations.txt")
+  echo "   operations.txt: $generated generated, $defined defined in Rust (contract), $unsupported unsupported"
+  contract_ids=$(sed -n 's/^contract \([^ ]*\).*/\1/p' "$crate/operations.txt" | sort | tr '\n' ' ')
+  [ "$contract_ids" = "conn-environment-session conn-me instance-wake operation-show " ] ||
+    fail "operations.txt reads [${contract_ids% }] with the Rust definitions, not the four migrated operations"
+  # Release 2214's ids are a frozen regression fixture (tests/release-2214.txt), which
+  # every_release_2214_operation_is_generated_or_unsupported checks above; the active coverage is
+  # step 2b's inventory, so no count is fixed here. The release 2214 ids that Conn code still calls
+  # (GAP; each owner and call site is in 2b's caller lines):
+  gaps=$(sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/operations.txt")
+  echo "   historical GAP (release 2214 ids Conn code still calls, not coverage): $(grep -c . <<<"$gaps")"
+  printf '%s\n' "$gaps"
+}
 
 conn_orbit_tests=(
   profile::tests::me_and_bind_decode_the_shared_conn_me_contract
@@ -389,23 +407,31 @@ conn_orbit_tests=(
   held_session::tests::failed_and_cancelled_operations_are_distinct_ends
   held_session::tests::refusals_keep_their_status_and_code_and_are_not_retried
 )
-CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -p conn-orbit --lib -- \
-  --exact "${conn_orbit_tests[@]}" >"$work/conn-orbit.log" 2>&1 ||
-  { cat "$work/conn-orbit.log"; fail "conn-orbit's contract tests failed"; }
-expect_ran "$work/conn-orbit.log" "${conn_orbit_tests[@]##*::}"
+lane_conn_orbit() {
+  say "4. conn-orbit: the hand-written clients"
+  CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -p conn-orbit --lib -- \
+    --exact "${conn_orbit_tests[@]}" >"$work/conn-orbit.log" 2>&1 ||
+    { cat "$work/conn-orbit.log"; fail "conn-orbit's contract tests failed"; }
+  expect_ran "$work/conn-orbit.log" "${conn_orbit_tests[@]##*::}"
+}
 
 # The iPhone app's Hub mock answers conn-session.json too. Only its comparison test runs here,
 # so a fixture-only change proves the mock without the iOS checks; those run the whole file.
 ios_test=apps/ios/scripts/thread-inventory-hub.test.mjs
 ios_name='held-session answers match the shared contract fixture (contracts/conn-session.json)'
-command -v node >/dev/null || fail "node is required for $ios_test"
-(cd "$repo/conn" && node --test --test-reporter=tap \
-  --test-name-pattern='^held-session answers match the shared contract fixture ' "$ios_test") \
-  >"$work/ios-hub.log" 2>&1 || { cat "$work/ios-hub.log"; fail "the iOS Hub mock's contract test failed"; }
-grep -qxF "ok 1 - $ios_name" "$work/ios-hub.log" && grep -qx '# pass 1' "$work/ios-hub.log" &&
-  grep -qx '# fail 0' "$work/ios-hub.log" ||
-  { cat "$work/ios-hub.log"; fail "$ios_name did not run and pass alone"; }
-echo "   ok  $ios_name"
+lane_ios_mock() {
+  say "4. the iPhone app's Hub mock"
+  command -v node >/dev/null || fail "node is required for $ios_test"
+  (cd "$repo/conn" && node --test --test-reporter=tap \
+    --test-name-pattern='^held-session answers match the shared contract fixture ' "$ios_test") \
+    >"$work/ios-hub.log" 2>&1 || { cat "$work/ios-hub.log"; fail "the iOS Hub mock's contract test failed"; }
+  grep -qxF "ok 1 - $ios_name" "$work/ios-hub.log" && grep -qx '# pass 1' "$work/ios-hub.log" &&
+    grep -qx '# fail 0' "$work/ios-hub.log" ||
+    { cat "$work/ios-hub.log"; fail "$ios_name did not run and pass alone"; }
+  echo "   ok  $ios_name"
+}
+
+run_lanes "$parallel" "$work" lane_hub_core lane_shared_operations lane_conn_hub_api lane_conn_orbit lane_ios_mock
 
 [ "$negative" = 1 ] || {
   say "negative proofs skipped (--no-negative): 5j-5o run on their own with contracts/check-hub-negative.sh --routes <--keep-routes FILE>"

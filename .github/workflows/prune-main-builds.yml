@@ -1,0 +1,48 @@
+name: Prune main builds
+
+# Retention of the Hub, agent and DNS builds on builds-main, after ci.yml's main push run has completed. It is a
+# workflow of its own because the Hub signs and activates a commit only once that whole run has completed: a slow
+# deletion in ci.yml would hold a release back even from a job that nothing needs. Nothing waits for this one, and
+# what it leaves, the next run prunes. The Linux Conn Server has its own retention (conn-server-linux.yml).
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# One pass at a time. A newer pass replaces a waiting one and covers it.
+concurrency:
+  group: prune-main-builds
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prune:
+    name: Prune main builds
+    if: >-
+      github.repository == 'hardimpactdev/orbit'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      # main's own code, never the triggering run's: a workflow_run job checks out the default branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: Keep the newest 20 complete pairs of each build
+        # A failure is a warning here, never a red check on main.
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED: ${{ github.event.workflow_run.head_sha }}
+        run: python3 tools/ci-plan/github.py prune "$PUBLISHED"

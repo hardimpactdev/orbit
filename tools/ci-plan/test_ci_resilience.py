@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -138,6 +140,111 @@ class CiResilienceTests(unittest.TestCase):
         self.assertIn("ORBIT_TEST_RELEASE_GRAPH=1", run)
         self.assertIn("test_release_selection.py", run)
         self.assertIn("test_apple_signing_plan.py", run)
+
+    def test_a_failed_or_slow_retention_pass_is_no_red_check(self):
+        workflow = load("prune-main-builds.yml")
+        self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(workflow["concurrency"], {"group": "prune-main-builds", "cancel-in-progress": False})
+        (job,) = workflow["jobs"].values()
+        self.assertEqual((job["permissions"], job["continue-on-error"]), ({"contents": "write"}, True))
+        checkout, prune = job["steps"]
+        for step in (checkout, prune):
+            # On the job alone GitHub still shows a failed check on main's commit.
+            self.assertIs(step["continue-on-error"], True)
+        self.assertLess(prune["timeout-minutes"], job["timeout-minutes"])
+        # A write token runs main's code only, and event text reaches the script as data.
+        self.assertEqual(checkout["with"], {"persist-credentials": False})
+        self.assertEqual(prune["env"]["PUBLISHED"], "${{ github.event.workflow_run.head_sha }}")
+        self.assertEqual(prune["run"], 'python3 tools/ci-plan/github.py prune "$PUBLISHED"')
+
+    def image_cargo(self, folder, *command):
+        return subprocess.run([str(ROOT / "tools/ci-plan/image-cargo.sh"), *command], capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"], "RUNNER_TEMP": folder, "LOG": f"{folder}/log"})
+
+    def test_a_planner_that_fails_with_the_image_cargo_runs_again_with_the_pins(self):
+        planner = 'echo "${RUSTUP_TOOLCHAIN:-pins} $RUSTUP_AUTO_INSTALL" >> "$LOG"; echo "by=${RUSTUP_TOOLCHAIN:-pins}"; '
+        only_pins = planner + '[ -z "${RUSTUP_TOOLCHAIN:-}" ]'
+        for label, script, code, output, attempts in (
+            ("the image's Cargo serves", planner, 0, "by=stable\n", ["stable 0"]),
+            ("only the pins serve", only_pins, 0, "by=pins\n", ["stable 0", "pins 1"]),
+            ("neither serves", planner + "exit 7", 7, "", ["stable 0", "pins 1"]),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as folder:
+                done = self.image_cargo(folder, "sh", "-c", script)
+                # Nothing of a failed attempt reaches GITHUB_OUTPUT.
+                self.assertEqual((done.returncode, done.stdout), (code, output), done.stderr)
+                self.assertEqual(Path(folder, "log").read_text().splitlines(), attempts)
+                self.assertEqual("::notice::" in done.stderr, len(attempts) == 2)
+                self.assertEqual(list(Path(folder).glob("image-cargo.*")), [])
+                # The job's next planner starts with whichever one served.
+                Path(folder, "log").unlink()
+                self.assertEqual(self.image_cargo(folder, "sh", "-c", planner).returncode, 0)
+                self.assertEqual(Path(folder, "log").read_text().splitlines(), [attempts[-1]])
+
+    def lanes(self, script, parallel):
+        with tempfile.TemporaryDirectory() as folder:
+            return subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n. contracts/check-hub-lib.sh\nwork=$1\ntrap stop_lanes EXIT\n"
+                 + script.replace("RUN", f'run_lanes {parallel} "$work"'), "lanes", folder],
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+
+    def test_hub_api_lanes_overlap_and_print_in_order(self):
+        # Each lane waits for the other's file, so they pass only side by side.
+        script = """
+        meet() { touch "$work/$1"; for _ in $(seq 100); do [ ! -e "$work/$2" ] || return 0; sleep 0.05; done; return 1; }
+        one() { meet a b; sleep 0.2; echo first; }
+        two() { meet b a; echo second; }
+        RUN one two; echo after"""
+        done = self.lanes(script, 1)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertLess(done.stdout.index("first"), done.stdout.index("second"))
+        self.assertIn("after", done.stdout)
+
+    def test_a_failed_hub_api_lane_fails_the_script_with_its_output(self):
+        # `false` ends its lane under `set -e`, and the other lanes still run to their end.
+        script = """
+        good() { echo good ran; }
+        bad() { echo bad says why; false; echo never; }
+        worse() { fail "worse refused"; }
+        RUN bad good worse; echo after"""
+        for parallel in (0, 1):
+            with self.subTest(parallel=parallel):
+                done = self.lanes(script, parallel)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                for line in ("bad says why", "good ran", "worse refused", "== FAILED bad (exit 1)", "== FAILED worse (exit 1)"):
+                    self.assertIn(line, done.stdout)
+                self.assertNotIn("never", done.stdout)
+                self.assertNotIn("after", done.stdout)
+                self.assertIn("failed: bad worse", done.stderr)
+
+    def test_an_interrupted_script_stops_its_lanes(self):
+        script = """
+        long() { sleep 300 & echo $! > "$work/child"; wait; }
+        stop() { while [ ! -s "$work/child" ]; do sleep 0.05; done; kill -TERM $$; }
+        trap 'cat "$work/child" >&2; exit 143' TERM
+        RUN long stop"""
+        done = self.lanes(script, 1)
+        self.assertEqual(done.returncode, 143, done.stdout + done.stderr)
+        child = Path("/proc") / done.stderr.split()[0] / "stat"
+        for _ in range(100):
+            # Gone, or a zombie that nothing has reaped yet.
+            if not child.exists() or child.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the lane's child outlived the script")
+
+    def test_hub_api_lanes_build_in_folders_of_their_own(self):
+        script = (ROOT / "contracts/check-hub-api.sh").read_text()
+        bodies = dict(re.findall(r"^(lane_\w+)\(\) \{\n(.*?)^\}", script, re.M | re.S))
+        run = re.search(r'^run_lanes "\$parallel" "\$work" (.*)$', script, re.M)[1].split()
+        self.assertEqual(sorted(run), sorted(bodies))
+        targets = {name: tuple(sorted(set(re.findall(r'"\$(\w*target)"', body)))) for name, body in bodies.items()}
+        self.assertEqual(targets, {
+            "lane_hub_core": (),  # Orbit's own target/, as step 1, which has ended
+            "lane_shared_operations": ("contracts_target",), "lane_conn_hub_api": ("target",),
+            "lane_conn_orbit": ("conn_target",), "lane_ios_mock": ()})
+        self.assertNotIn("cargo", bodies["lane_ios_mock"])
 
 
 if __name__ == "__main__":

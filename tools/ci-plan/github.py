@@ -3,6 +3,7 @@
 import argparse
 import calendar
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -105,7 +106,8 @@ PROOF_VERSION = "v3"
 # The agent also builds for Apple silicon Macs, whose pre-signing
 # `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
 # rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
-HUB_NAMES = ("orbit-hub", "orbit-gateway")
+FORMER_HUB_NAME = "orbit-gateway"
+HUB_NAMES = ("orbit-hub", FORMER_HUB_NAME)
 ASSET = re.compile(
     r"(?!orbit-(?:hub|gateway|dns)-[0-9a-f]{40}-darwin)"
     r"(?P<binary>orbit-hub|orbit-gateway|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
@@ -117,12 +119,41 @@ ORPHAN_STARTER_SECONDS = 60 * 60
 _UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
-def gh(*args, input_text=None):
-    return subprocess.run(["gh", *args], check=True, text=True, capture_output=True, input=input_text).stdout
+# A `gh` call that hangs must not hold its job until the job's own timeout.
+API_SECONDS = 60
+# One more look at a proof GitHub could not show yet, or could not answer for.
+PROOF_RETRY_SECONDS = 2.5
+# A 154 MB Hub usually uploads in 5 to 30 seconds.
+UPLOAD_SECONDS = 120
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_SECONDS = 3
+PUBLISH_WORKERS = 4
+DELETE_SECONDS = 30
+# No old build's deletion starts after this. The next pass prunes what is left.
+PRUNE_SECONDS = 120
+TRANSIENT = re.compile(
+    r"HTTP (?:408|429|5[0-9]{2})\b|connection re(?:set|fused)|broken pipe|time(?:d )?out|\bEOF\b"
+    r"|temporary failure|server closed", re.I)
+
+
+def gh(*args, input_text=None, timeout=None):
+    return subprocess.run(["gh", *args], check=True, text=True, capture_output=True, input=input_text,
+                          timeout=timeout).stdout
 
 
 def api(path, *args):
-    return json.loads(gh("api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}", *args))
+    return json.loads(gh("api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}", *args, timeout=API_SECONDS))
+
+
+def transient(error):
+    """Whether a failed `gh` call may pass when repeated: a timeout, a server error or a lost connection."""
+    return isinstance(error, subprocess.TimeoutExpired) or bool(TRANSIENT.search(getattr(error, "stderr", None) or ""))
+
+
+def describe(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"timed out after {error.timeout:g}s"
+    return (getattr(error, "stderr", None) or str(error)).strip()
 
 
 def pages(path):
@@ -238,9 +269,15 @@ def carries(tree, trusted):
     return bool(tree) and all(trusted_value(tree, path, entries) == expected for path, expected in trusted.items())
 
 
-def runs_mains_ci(run, trusted):
-    """The run's commit carries main's CI definition, so its artifact name and Required checks are main's own."""
-    return carries(commit_tree(text(run, "head_sha")), trusted)
+def drifted(tree, trusted):
+    """The trusted inputs of which `tree` does not hold main's own copy."""
+    entries = {}
+    return [path for path, expected in trusted.items() if trusted_value(tree, path, entries) != expected]
+
+
+def refused(reason, **detail):
+    """One log line per rejected proof: `proof refused: {"reason": ..., "run": ...}`, on stderr."""
+    print(f"proof refused: {json.dumps({'reason': reason, **detail})}", file=sys.stderr)
 
 
 # Events that move a pull request to another base (issue events API; the timeline API omits them).
@@ -312,47 +349,76 @@ def tested_merge_group(branch, head, tree, base_tree):
     return field(parent, "sha") == first and field(parent, "tree", "sha") == base_tree
 
 
-def tested_for_main(run, tree, base_tree, repo, trusted):
-    """Whether the run tested `tree` against `base_tree`, with main's CI, on a pull request that only ever targeted main."""
+def main_refusal(run, tree, base_tree, repo):
+    """Why the run is no test of `tree` against `base_tree` for main, or None when it is one."""
     event, branch, head = text(run, "event"), text(run, "head_branch"), text(run, "head_sha")
     if event == "merge_group":
-        return tested_merge_group(branch, head, tree, base_tree)
-    if (event != "pull_request" or field(run, "head_repository", "full_name") != repo or not branch
-            or not COMMIT.fullmatch(head)):
-        return False
+        return None if tested_merge_group(branch, head, tree, base_tree) else "merge-group-tested-other-trees"
+    if event != "pull_request":
+        return "event-proves-nothing"
+    if field(run, "head_repository", "full_name") != repo:
+        return "head-in-another-repository"
+    if not branch or not COMMIT.fullmatch(head):
+        return "run-names-no-branch-or-head"
     if not (recorded := tested_merge(run, repo)):
-        return False
+        return "no-single-recorded-merge"
     number, merge = recorded
     if any(field(listing, "number") != number for listing in nullable_list(run, "pull_requests")):
-        return False
+        return "run-lists-another-pull-request"
     # The run's branch has exactly one pull request ever, and it is the one GitHub recorded.
     owner = repo.split("/")[0]
     pulls = [pull for page in listed(pages(f"pulls?state=all&head={quote(f'{owner}:{branch}', safe='')}&per_page=100"))
              for pull in listed(page)]
     if len(pulls) != 1 or field(pulls[0], "number") != number:
-        return False
+        return "branch-has-other-pull-requests"
     pull = api(f"pulls/{number}")
     # A null or missing field (a base or head repository GitHub no longer has) matches nothing.
-    landed = text(pull, "merge_commit_sha")
     if not (field(pull, "number") == number and field(pull, "base", "ref") == BRANCH
             and field(pull, "base", "repo", "full_name") == repo
-            and field(pull, "head", "ref") == branch and field(pull, "head", "repo", "full_name") == repo
-            and field(pull, "head", "sha") == head and landed and commit_tree(landed) == tree):
-        return False
+            and field(pull, "head", "ref") == branch and field(pull, "head", "repo", "full_name") == repo):
+        return "pull-request-not-from-this-branch-into-main"
+    if field(pull, "head", "sha") != head:
+        return "pull-request-head-moved"
+    landed = text(pull, "merge_commit_sha")
+    if not (landed and commit_tree(landed) == tree):
+        return "pull-request-merges-to-another-tree"
     # Its base never changed, so the merge the run tested was into main.
     if any(event_name(event) in RETARGETS
            for page in listed(pages(f"issues/{number}/events?per_page=100")) for event in listed(page)):
-        return False
-    # The recorded merge is main's base and this head, with exactly the tree, base tree and CI the proof names.
+        return "pull-request-was-retargeted"
+    # The recorded merge is main's base and this head, with exactly the tree and base tree the proof names.
     commit = api(f"git/commits/{merge}")
     parents = [field(parent, "sha") for parent in listed(field(commit, "parents") or [])]
-    return (field(commit, "tree", "sha") == tree and len(parents) == 2 and parents[1] == head
-            and commit_tree(parents[0]) == base_tree and carries(tree, trusted))
+    if field(commit, "tree", "sha") != tree:
+        return "recorded-merge-has-another-tree"
+    if not (len(parents) == 2 and parents[1] == head and commit_tree(parents[0]) == base_tree):
+        return "recorded-merge-has-other-parents"
+    return None
 
 
-def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False):
+def tested_for_main(run, tree, base_tree, repo, trusted):
+    """Whether the run tested `tree` against `base_tree`, with main's CI, on a merge group or a pull request
+    that only ever targeted main.
+
+    GitHub takes a run's workflow and checkout from the commit it tests: the merge group's own commit, or
+    refs/pull/N/merge, never the branch tip. main_refusal ties that commit to `tree`, so `tree` is what must
+    carry main's CI. A branch tip behind main's CI proves its merge; a merge that changes main's CI could name
+    and pass any proof it likes, and proves nothing."""
+    where = {"run": field(run, "id"), "event": text(run, "event"), "branch": text(run, "head_branch")}
+    if reason := main_refusal(run, tree, base_tree, repo):
+        refused(reason, **where)
+        return False
+    if not carries(tree, trusted):
+        refused("tested-tree-changes-trusted-inputs", **where, paths=drifted(tree, trusted))
+        return False
+    return True
+
+
+def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False, pending=None):
     """Each (run id, its latest attempt) of a pull request or merge group run that recorded the proof
-    of `tree` against `base_tree` with this plan, tested it for main and ran main's own CI definition."""
+    of `tree` against `base_tree` with this plan, tested it for main and ran main's own CI definition.
+
+    `pending` collects why another look could find more: GitHub lists a new artifact with a delay."""
     repo = os.environ["GITHUB_REPOSITORY"]
     name = proof_name(tree, base_tree, plan_digest)
     trusted = None
@@ -360,44 +426,34 @@ def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False):
     # lookup unproved instead of going unread behind an earlier proof.
     artifacts = [artifact for page in listed(pages(f"actions/artifacts?name={name}&per_page=100"))
                  for artifact in listed(field(page, "artifacts"))]
+    if not artifacts:
+        refused("no-artifact", name=name)
+        if pending is not None:
+            pending.append("no-artifact")
     for artifact in artifacts:
-        if field(artifact, "expired") is not False or field(artifact, "name") != name:
-            continue
         run_id = field(artifact, "workflow_run", "id")
+        if field(artifact, "expired") is not False or field(artifact, "name") != name:
+            refused("artifact-expired-or-misnamed", run=run_id)
+            continue
         if type(run_id) is not int:
+            refused("artifact-names-no-run")
             continue
         run = api(f"actions/runs/{run_id}")
         attempt = field(run, "run_attempt")
         if field(run, "path") != WORKFLOW or field(run, "id") != run_id or type(attempt) is not int or attempt < 1:
+            refused("not-a-run-of-ci", run=run_id)
             continue
         if merge_group_only and text(run, "event") != "merge_group":
+            refused("not-a-merge-group-run", run=run_id, event=text(run, "event"))
             continue
-        # A run whose commit changes the CI definition could name and pass any proof it likes.
         if trusted is None:
             entries = {}
             trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}
         if None in trusted.values():
-            missing = [path for path, val in trusted.items() if val is None]
-            print(f"proved: refused run {run_id} (missing trusted input at base_tree: {missing})", file=sys.stderr)
+            refused("base-lacks-trusted-inputs", run=run_id,
+                    paths=[path for path, value in trusted.items() if value is None])
             continue
         if not tested_for_main(run, tree, base_tree, repo, trusted):
-            print(
-                f"proved: refused run {run_id} (event={text(run, 'event')} head_branch={text(run, 'head_branch')} "
-                f"failed tested_for_main)",
-                file=sys.stderr,
-            )
-            continue
-        if not runs_mains_ci(run, trusted):
-            head_tree = commit_tree(text(run, "head_sha"))
-            diff_entries = {}
-            drifted = [
-                path for path, expected in trusted.items()
-                if trusted_value(head_tree, path, diff_entries) != expected
-            ]
-            print(
-                f"proved: refused run {run_id} (trusted CI inputs drifted from base_tree: {drifted})",
-                file=sys.stderr,
-            )
             continue
         yield run_id, attempt
 
@@ -412,11 +468,29 @@ def attempt_jobs(run_id, attempt):
 
 
 def proved(tree, base_tree, plan_digest, *, merge_group_only=False):
-    """Whether a run that tested `tree` against `base_tree` with the same plan passed Required checks with main's own CI definition."""
-    for run_id, attempt in proof_runs(tree, base_tree, plan_digest, merge_group_only=merge_group_only):
-        if "success" in attempt_jobs(run_id, attempt).get(CHECK, []):
-            return True
-    return False
+    """Whether a run that tested `tree` against `base_tree` with the same plan passed Required checks with main's own CI definition.
+
+    Looks once more when GitHub failed in passing, lists no such artifact yet or has not concluded the run's
+    Required checks. A refused proof is final."""
+    for last in (False, True):
+        pending = []
+        try:
+            for run_id, attempt in proof_runs(tree, base_tree, plan_digest, merge_group_only=merge_group_only,
+                                              pending=pending):
+                conclusions = attempt_jobs(run_id, attempt).get(CHECK, [])
+                if "success" in conclusions:
+                    return True
+                refused("required-checks-not-passed", run=run_id, attempt=attempt, conclusions=conclusions)
+                if None in conclusions:
+                    pending.append("required-checks-pending")
+        except subprocess.SubprocessError as error:
+            if last or not transient(error):
+                raise
+            pending.append(describe(error))
+        if last or not pending:
+            return False
+        print(f"proof lookup: looking again in {PROOF_RETRY_SECONDS}s ({'; '.join(pending)})", file=sys.stderr)
+        time.sleep(PROOF_RETRY_SECONDS)
 
 
 # Maximum number of batched merge-group commits chained on a single main push.
@@ -639,10 +713,68 @@ def rolling_release(repo, sha, channel=MAIN):
 
 
 # The trusted release baseline: the manifest of the last successful Hub promotion.
+def delete_asset(repo, asset):
+    """Delete one release asset. One that is already gone counts as deleted."""
+    try:
+        # A DELETE has no response body.
+        gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}", timeout=DELETE_SECONDS)
+    except subprocess.CalledProcessError as error:
+        if "(HTTP 404)" not in error.stderr:
+            raise
+
+
 def upload(repo, file, old, channel=MAIN):
-    if old is not None and old["state"] == "starter":
-        gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{old['id']}")
-    gh("release", "upload", channel.tag, "--repo", repo, str(file))
+    """Upload one asset, each attempt within UPLOAD_SECONDS, and repeat a timeout or transient failure.
+
+    A repeat first reads what the failed attempt left: GitHub may have finished it. An uploaded asset is
+    immutable, so it is accepted with these bytes and refused with others; only a `starter` is replaced."""
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            if attempt > 1:
+                old = next((asset for asset in assets(_release_id(channel)) if asset["name"] == file.name), None)
+                if old is not None and old["state"] == "uploaded":
+                    if old.get("digest") != f"sha256:{file_sha256(file)}":
+                        raise ValueError(f"the interrupted upload left other bytes: {file.name}")
+                    return
+            if old is not None and old["state"] == "starter":
+                delete_asset(repo, old)
+            gh("release", "upload", channel.tag, "--repo", repo, str(file), timeout=UPLOAD_SECONDS)
+            return
+        except subprocess.SubprocessError as error:
+            print(f"upload of {file.name} failed (attempt {attempt} of {UPLOAD_ATTEMPTS}): {describe(error)}",
+                  file=sys.stderr)
+            if attempt == UPLOAD_ATTEMPTS or not transient(error):
+                raise
+            time.sleep(UPLOAD_RETRY_SECONDS)
+
+
+def prune(repo, groups):
+    """Delete each group of old assets, several at a time and within PRUNE_SECONDS. What a slow or passing failure
+    leaves waits for the next pass."""
+    deadline = time.monotonic() + PRUNE_SECONDS
+
+    def remove(group):
+        if time.monotonic() >= deadline:
+            return [asset["name"] for asset in group]
+        # Drop checksums first so an asset being pruned stops looking deployable.
+        ordered = sorted(group, key=lambda asset: not asset["name"].endswith(".sha256"))
+        for index, asset in enumerate(ordered):
+            for last in (False, True):
+                try:
+                    delete_asset(repo, asset)
+                    break
+                except subprocess.SubprocessError as error:
+                    if not transient(error):
+                        raise
+                    if last:
+                        print(f"could not prune {asset['name']}: {describe(error)}", file=sys.stderr)
+                        return [left["name"] for left in ordered[index:]]
+        return []
+
+    with ThreadPoolExecutor(max_workers=PUBLISH_WORKERS) as pool:
+        left = [name for names in pool.map(remove, groups) for name in names]
+    if left:
+        print(f"::warning::{len(left)} old build assets were not pruned: {', '.join(left)}", file=sys.stderr)
 
 
 def published_hub_bytes(repo, files, existing, channel):
@@ -713,7 +845,9 @@ def publish(directory, sha, packages, *, channel=MAIN):
     existing = {asset["name"]: asset for asset in assets(release_id)}
     if hub_files:
         published_hub_bytes(repo, hub_files, existing, channel)
-    for binary in public_binaries:
+
+    def publish_pair(binary):
+        # The checksum goes last: with it, the pair looks deployable.
         file = next(file for file in files if file.name == binary)
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
         old = existing.get(binary)
@@ -734,15 +868,23 @@ def publish(directory, sha, packages, *, channel=MAIN):
         else:
             upload(repo, checksum, old_checksum, channel=channel)
 
-    for group in prunable_builds(assets(release_id), sha):
-        # Drop checksums first so an asset being pruned stops looking deployable.
-        for asset in sorted(group, key=lambda a: not a["name"].endswith(".sha256")):
-            try:
-                # A DELETE has no response body.
-                gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}")
-            except subprocess.CalledProcessError as error:
-                if "(HTTP 404)" not in error.stderr:
-                    raise
+    # The current names first, side by side, so nothing the older Hub name needs can delay them.
+    former = [binary for binary in public_binaries if ASSET.fullmatch(binary)["binary"] == FORMER_HUB_NAME]
+    for wave in ([binary for binary in public_binaries if binary not in former], former):
+        with ThreadPoolExecutor(max_workers=PUBLISH_WORKERS) as pool:
+            pairs = [pool.submit(publish_pair, binary) for binary in wave]
+        for pair in pairs:  # Every pair has ended; the first failure in name order is raised.
+            pair.result()
+
+
+def prune_builds(sha, *, channel=MAIN):
+    """Retention, apart from publish(): prune-main-builds.yml runs it once the run that published `sha` has completed.
+
+    `sha` is kept whatever its age, so anything but a full commit ID is refused before the first deletion."""
+    require_channel(channel)
+    if not COMMIT.fullmatch(sha or ""):
+        raise ValueError(f"retention needs the full ID of the published commit it keeps, not {sha!r}")
+    prune(os.environ["GITHUB_REPOSITORY"], prunable_builds(assets(_release_id(channel)), sha))
 
 
 # ---------------------------------------------------------------- the Linux Conn Server
@@ -1205,13 +1347,15 @@ def main():
     delivery.add_argument("directory", type=Path)
     delivery.add_argument("sha")
     delivery.add_argument("packages", type=json.loads)
+    builds = commands.add_parser("prune")
+    builds.add_argument("sha")
     conn_server = commands.add_parser("conn-server-publish")
     conn_server.add_argument("directory", type=Path)
     conn_server.add_argument("sha")
     conn_server.add_argument("--sha256")
     retention = commands.add_parser("conn-server-prune")
     retention.add_argument("sha")
-    for writer in (delivery, conn_server, retention):
+    for writer in (delivery, builds, conn_server, retention):
         # Off by default: production keeps builds-main. A rehearsal writes only builds-rehearsal,
         # behind its own builds-rehearsal switch.
         writer.add_argument("--rehearsal", action="store_true")
@@ -1241,7 +1385,7 @@ def main():
     if args.command == "proof":
         try:
             result = proved(args.tree, args.base_tree, args.plan_digest)
-        except (subprocess.CalledProcessError, KeyError, ValueError) as error:
+        except (subprocess.SubprocessError, KeyError, ValueError) as error:
             print(f"Could not verify an earlier Required checks result: {error}", file=sys.stderr)
             result = False
         if not result and args.head and args.base:
@@ -1253,12 +1397,15 @@ def main():
         print(f"proved={json.dumps(result)}")
     else:
         try:
-            publish(args.directory.resolve(), args.sha, args.packages, channel=channel_for(args.rehearsal))
+            if args.command == "prune":
+                prune_builds(args.sha, channel=channel_for(args.rehearsal))
+            else:
+                publish(args.directory.resolve(), args.sha, args.packages, channel=channel_for(args.rehearsal))
         except publishing.PublishingError as error:
             print(f"::error::{error}", file=sys.stderr)
             sys.exit(1)
-        except subprocess.CalledProcessError as error:
-            print(error.stderr, file=sys.stderr)
+        except subprocess.SubprocessError as error:
+            print(describe(error), file=sys.stderr)
             raise
 
 

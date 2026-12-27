@@ -184,6 +184,25 @@ class WorkflowPublicationTests(unittest.TestCase):
         env = next(step for step in workflow["required"]["steps"] if step.get("name") == "Verify every stage")["env"]
         self.assertEqual(env["PUBLISH"], "${{ needs.plan.outputs.publish }}")
 
+    def test_retention_runs_after_a_successful_main_push_run_and_nothing_waits_for_it(self):
+        workflow = load_workflow("prune-main-builds.yml")
+        trigger = workflow.get("on", workflow.get(True))  # YAML 1.1 reads a bare `on` as true.
+        self.assertEqual(trigger, {"workflow_run": {"workflows": [load_workflow("ci.yml")["name"]],
+                                                    "types": ["completed"], "branches": ["main"]}})
+        (job,) = workflow["jobs"].values()
+        run = "github.event.workflow_run"
+        good = {"github.repository": "hardimpactdev/orbit", f"{run}.event": "push", f"{run}.head_branch": "main",
+                f"{run}.head_repository.full_name": "hardimpactdev/orbit", f"{run}.conclusion": "success"}
+        self.assertTrue(evaluate(job["if"], good))
+        for change in ({"github.repository": "fork/orbit"}, {f"{run}.event": "pull_request"}, {f"{run}.event": "merge_group"},
+                       {f"{run}.head_branch": "topic"}, {f"{run}.head_repository.full_name": "fork/orbit"},
+                       {f"{run}.conclusion": "failure"}, {f"{run}.conclusion": "cancelled"}):
+            self.assertFalse(evaluate(job["if"], good | change), change)
+        # ci.yml, whose completion the Hub waits for, deletes no build.
+        for name, ci_job in jobs("ci.yml").items():
+            for step in ci_job.get("steps") or []:
+                self.assertNotRegex(str(step.get("run", "")), r"github\.py (conn-server-)?prune", name)
+
     def switch_job(self, workflow, name):
         job = jobs(workflow)["publishing"]
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
