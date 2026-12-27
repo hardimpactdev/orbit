@@ -121,6 +121,11 @@ pub(crate) fn require(
         .ok_or_else(|| crate::validation("objectives: provide at least one verifiable objective"))
 }
 
+/// Whether the pull request needs verified GitHub Actions results on its head before it can become Ready.
+pub(crate) fn needs_hosted_ci(items: &[TaskObjective]) -> bool {
+    items.iter().any(|item| item.requires_hosted_ci)
+}
+
 pub(crate) fn review(id: &str, note: &str) -> TaskObjective {
     TaskObjective {
         id: id.into(),

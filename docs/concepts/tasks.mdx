@@ -85,7 +85,7 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 ### Review rounds have a limit
 
-Orbit starts a fresh read-only review alongside hosted checks for each published automated candidate. If any objective sets `requires_hosted_ci`, the reviewer waits for all checks to settle, even on failure. The Hub supplies Actions conclusions and bounded, redacted job log excerpts from the current attempt for that commit. Objective commands still run locally.
+Orbit starts a fresh read-only review alongside hosted checks for each published automated candidate. If any objective sets `requires_hosted_ci`, the review still starts at once, but the pull request becomes Ready only after Orbit verifies green GitHub Actions jobs on that commit. A commit status or a missing check never counts for them. Objective commands still run locally.
 
 The first review covers the whole change and numbers each blocker (`F1`, `F2`), with a condition that shows when it is resolved. Each later review gets only the unresolved findings and the changes since the last reviewed commit. It decides every listed finding and can add only regressions that the repair introduced or exposed. Changes that a merge brought in from the base branch alone are left out.
 

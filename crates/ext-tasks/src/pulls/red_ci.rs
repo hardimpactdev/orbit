@@ -320,23 +320,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             true
         }
     };
-    let evidence = if draft.as_ref().is_some_and(|d| d.needs_evidence) {
-        let id = red.repository_id.ok_or_else(super::outside_task)?;
-        Some(
-            host.github_review_evidence(
-                red.repository.project,
-                id,
-                red.head.clone(),
-                red.ci.action_checks()?,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    if let Some(repository_id) = red.repository_id
-        && evidence.is_none()
-    {
+    if let Some(repository_id) = red.repository_id {
         logs(
             &*host,
             red.repository.project,
@@ -348,17 +332,16 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     }
     let round = if draft.is_some() {
         let lock = host.lock(TASKS, &red.task.to_string()).await?;
-        let Some(current) = crate::workflow::draft(red.task)
+        if !crate::workflow::draft(red.task)
             .await?
-            .filter(|d| d.head == *red.head && !d.ready && !d.return_findings())
-        else {
+            .is_some_and(|d| d.head == *red.head && !d.ready && !d.return_findings())
+        {
             return Ok(Red::Not);
-        };
+        }
         let group = crate::tasks::find(red.task).await?;
         if group.attention.is_some()
             || group.ended_at.is_some()
             || group.merged_at.is_some()
-            || (current.needs_evidence && evidence.is_none())
             // Carried since the check above.
             || (!hosted && crate::workflow::carry::hosted_pending(red.task, red.head).await?)
         {
@@ -373,7 +356,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         {
             return Ok(Red::Not);
         }
-        // Evidence can take long enough for the base to move again.
+        // Reading the logs can take long enough for the base to move again.
         if live.mergeable == Some(false) {
             drop(lock);
             let started = reviews
@@ -381,16 +364,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
                 .await?;
             return Ok(Red::Round(matches!(started, ConflictCheck::Started)));
         }
-        crate::workflow::observe_ci(
-            red.task,
-            red.head,
-            crate::workflow::CiOutcome::Red,
-            evidence.as_deref(),
-        )
-        .await?;
-        if current.needs_evidence {
-            crate::workflow::dispatch_with_host(&host, red.task).await?;
-        }
+        crate::workflow::observe_ci(red.task, red.head, crate::workflow::CiOutcome::Red, None)
+            .await?;
         let brief = orbit_redact::redact_tail_bytes(&feedback.body, MAX_BODY_BYTES);
         let acted =
             crate::tasks::transaction(crate::workflow::join(red.task, red.head, Some(&brief)))

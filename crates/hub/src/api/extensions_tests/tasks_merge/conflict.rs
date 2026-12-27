@@ -783,8 +783,8 @@ fn repeated_conflict_node(kind: &str, params: &Value) -> Result<Value, ActionErr
     }
 }
 
-/// A is waiting for hosted evidence. Its checked repair B conflicts with the
-/// next tip before GitHub starts any checks on B either.
+/// A is reviewed and waits for hosted CI. Its checked repair B conflicts with the
+/// next tip before GitHub starts any checks on B either. B's running review settles first.
 #[tokio::test]
 async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
     let github = MockGitHub::default();
@@ -799,7 +799,7 @@ async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
             .unwrap().bind(task).bind(json!({
                 "step":{"Agent":{"id":task,"candidate":HEAD,"nudged":false,
                     "turn":{"Pending":{"request_id":uuid::Uuid::now_v7(),"prompt":"Review","event_id":null}}}},
-                "review":{"draft":{"head":HEAD,"needs_evidence":true,"reviewed":false,"ci":null}}
+                "review":{"draft":{"head":HEAD,"needs_evidence":true,"reviewed":true,"ci":null}}
             }).to_string()).statement().await.unwrap();
         {
             let mut gh = github.lock().unwrap();
@@ -855,6 +855,14 @@ async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
         assert_eq!(settled(&app, retry, task).await.result.unwrap()["outcome"], "already_published");
         crate::extensions::settle_background().await;
         crate::api::tests::task_settled(&app, task).await;
+        assert_eq!(round_bases(task).await, [BASE]);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 2);
+        observe(&s, instance, "mcp:review:reviewer", json!({
+            "commit":MOVED, "verdict":"approved", "blocking_findings":[], "title":"Merge main", "body":"Reviewed",
+            "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]
+        })).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, task).await;
         assert_eq!(round_bases(task).await, [BASE, TIP]);
         assert_eq!(github.lock().unwrap().ci_reads, 0);
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
@@ -867,7 +875,7 @@ async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
         assert_eq!(result["head"], MOVED);
         assert_eq!(result["base"], TIP);
         assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 2);
-        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 2);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 3);
         assert_eq!(github.lock().unwrap().ready_calls, 0);
         let prior = db::sql("SELECT published FROM task_conflict_rounds WHERE task_id=?1 AND completed_at IS NOT NULL")
             .unwrap().bind(task).scalar::<String>().await.unwrap();

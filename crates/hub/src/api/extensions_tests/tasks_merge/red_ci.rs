@@ -1493,7 +1493,7 @@ async fn hosted_draft_holds_jobless_startup_failure_and_shared_base_before_evide
         .await
         .unwrap()
         .unwrap();
-        assert!(waits, "the reviewer gets no evidence of a failure that is not the task's");
+        assert!(waits, "a failure that is not the task's verifies nothing");
         assert_eq!(requested(&github), 0);
         assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
     })
