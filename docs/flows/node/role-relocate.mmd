@@ -145,6 +145,7 @@ sequenceDiagram
         G->>T: Leave the source's bus, connect here and give it the list of who may connect
         Note over S: Nodes and apps see the Hub go, ask it over HTTP where the bus is, and follow. Nothing restarts
         S->>T: The source's Orbit Agent connects here
+        Note over G: Both count only once the destination's bus took the list over the Hub's present connection and reports a live connection of each. What the source's bus said counts for nothing
         alt destination and source do not both connect within 120 s
           G-->>C: Operation fails bus.not_followed with no rollback
           Note over T: The destination keeps the bus, and a new request continues forward

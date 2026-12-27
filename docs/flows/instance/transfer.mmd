@@ -49,6 +49,7 @@ sequenceDiagram
     %% outcome: same-node | GW | 409 | instance.same_node | Source and destination are the same Node.
     %% outcome: offline | GW | 409 | instance.node_inactive | A required Node is offline.
     %% outcome: no-environment | GW | 409 | env.configuration_missing | The Instance lacks stored environment configuration.
+    %% outcome: egress-too-large | GW | 422 | egress.policy_too_large | The outbound lists of the destination would not fit in one answer over the message bus.
     %% outcome: database-unreachable | GW | 422 | database.network_unavailable | A database cannot be reached.
     %% outcome: database-busy | GW | 409 | database.server_busy | A database server is moving.
     %% outcome: websocket-unavailable | GW | 409 | websocket.runtime_unavailable | A WebSocket app cannot be reached.

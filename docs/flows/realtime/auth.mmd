@@ -21,8 +21,9 @@ sequenceDiagram
     %%> Result:
     %%> - the standard error envelope and no ticket. A body that is no JSON object is `422`
   else allowed
-    Note over G: Sign a 15-minute ticket<br/>Ed25519 · ticket ID · the caller's node
+    Note over G: Sign a 15-minute ticket<br/>Ed25519 · ticket ID · the caller's node and its generation
     %%> What it does:
+    %%> - the generation stands for the machine behind the node's name: its WireGuard key, its address and its record. The bus lets in only the one in the Hub's list, so another machine under the name ends the tickets and connections of the one before
     %%> - records `realtime:auth` in Activity with `input: null` and never logs the ticket
     G-->>C: 200 Ticket (Cache-Control: no-store)<br/>ticket · expires_at
     C->>B: Connect over QUIC with the ticket

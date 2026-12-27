@@ -14,7 +14,7 @@ sequenceDiagram
   alt admitted
     Note over G: Require egress_allow_domains, up to 256 lowercase hosts of at most 253 characters<br/>Allow a leading *. and keep first occurrences in order
     alt invalid body
-      G--xC: 422 validation.failed
+      G--xC: 422 validation.failed · egress.policy_too_large
     else valid
       G->>D: Replace the Hub list in a transaction
       D-->>G: Committed list

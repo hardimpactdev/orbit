@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   participant N as Node agent<br/>orbit-agent
   participant G as Hub<br/>orbit-hub
-  participant D as SQLite<br/>nodes · certificates
+  participant D as SQLite<br/>nodes
   participant B as orbit-bus<br/>message bus
   Note over N: Make a new TLS key and sign the request<br/>with the node's own key
   %%> When:
@@ -30,14 +30,19 @@ sequenceDiagram
   else no certificate can be made, or nobody runs the message bus
     G--xN: 503 bus.unavailable
   else certified
-    G->>D: Record the certificate's digest under the node's key
+    G->>D: Note the certificate, if the node still has that key and address
     %%> Why:
-    %%> - it is recorded before it is handed out, so a new key, a rename or a removal of the node revokes every certificate it got
-    G-->>N: 200 Certificate (Cache-Control: no-store)<br/>certificate · root · endpoints
+    %%> - a node that got another key or address meanwhile gets nothing (`403 node.certificate_refused`)
+    %%> - the certificate names the generation of the node's key. The bus lets in only the generation the Hub's list has, so a new key ends every certificate before it, also one that expired
+    G-->>N: 200 Certificate, signed by the Hub (Cache-Control: no-store)<br/>certificate · root · endpoints · expires_at · signature
     %%> What you get:
     %%> - `certificate`: PEM under the Fleet Root CA, good for 24 hours
     %%> - `root`: the Fleet Root CA certificate, PEM
     %%> - `endpoints`: where the message bus is now, such as `quic://10.6.0.1:4470`
+    %%> - `expires_at`: when the certificate ends, in Unix seconds
+    %%> - `signature`: the Hub key's Ed25519 signature over all of it and over the node and public key of the request, hexadecimal
+    Note over N: Check the signature with the pinned Hub key
+    %%> - the request goes over plain HTTP, so nothing in the answer counts before that, and an answer the Hub did not sign for this request is thrown away
     Note over N: Keep the answer in a private file
     %%> - an agent that starts while the Hub is away still connects with it
     N->>B: Connect with the certificate

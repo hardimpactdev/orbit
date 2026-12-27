@@ -38,7 +38,7 @@ sequenceDiagram
       %% path: rotated
       Note over GW: Cut off the old key<br/>message bus · presence
       %%> What it does:
-      %%> - forgets in-memory presence and node state, revokes the certificates the old key got, and has the message bus end their connections, so only the agent holding the new seed reconnects
+      %%> - forgets in-memory presence and node state, revokes the certificates the old key got, and has the message bus end their connections, so only the agent holding the new seed reconnects. A bus that does not confirm it returns `502 node_access.revoke_failed` and no seed; the Hub goes on telling it, and a repeated request makes the next key
     end
     GW-->>C: 200 OK<br/>node identity · credentials.node_seed
     %%> What you get:

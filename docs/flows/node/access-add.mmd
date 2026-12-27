@@ -23,12 +23,18 @@ sequenceDiagram
     %%> - verifies both nodes exist (`404 not_found`) and inserts the `node_access` grant if missing in one transaction
     %%> Not included:
     %%> - no node contact, no Operation, no order
+    opt the serving node is the Hub's own
+      G->>G: Give the message bus the new list and wait until it has it
+      %%> What it does:
+      %%> - the app of the consumer's person can connect once the request answers. A repeated grant does this too
+      %%> - a bus that does not confirm it returns `503 bus.unavailable`. The grant stays recorded, and the Hub goes on telling the bus
+    end
     %% deviation: uses node names and returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Grant<br/>data
     %%> Result:
     %%> - returns `consumer_node` (`{name}`), `serving_node` (`{name}`), and `already_exists`
   else refused
-    G--xC: Error reply<br/>403 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500 · 503
     %%> Result:
-    %%> - returns `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`, `not_found`, or `internal`
+    %%> - returns `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`, `not_found`, `internal`, or `bus.unavailable`
   end

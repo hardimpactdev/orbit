@@ -243,5 +243,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 429 · 500
     %%> Errors:
-    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`, `operation.target_busy`, `instance.no_eligible_task_node` and, for `vm_template` on a node that is not macOS, `instance.host_unavailable`), `422 validation.failed` (including a missing or invalid `vm_template`) or `database.network_unavailable`, `429 instance.task_capacity_reached` (retryable Linux task capacity wait), or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`, `operation.target_busy`, `instance.no_eligible_task_node` and, for `vm_template` on a node that is not macOS, `instance.host_unavailable`), `422 validation.failed` (including a missing or invalid `vm_template`) or `database.network_unavailable` or `egress.policy_too_large` (the outbound lists of the node would not fit in one answer over the message bus), `429 instance.task_capacity_reached` (retryable Linux task capacity wait), or `500 internal`
   end

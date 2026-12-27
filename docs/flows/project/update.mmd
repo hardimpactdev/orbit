@@ -70,5 +70,5 @@ sequenceDiagram
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`
     %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, `project.nested_fleet_in_use`, or `extension.disabled`
-    %%> - `422 project.update_required`, `project.code_update_separate`, `validation.failed`
+    %%> - `422 project.update_required`, `project.code_update_separate`, `validation.failed`, `egress.policy_too_large` when the outbound lists of a node would no longer fit in one answer over the message bus
   end

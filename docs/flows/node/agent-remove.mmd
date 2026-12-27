@@ -38,14 +38,18 @@ sequenceDiagram
     %%> - fails with `node.unreachable` when the serving host's agent is no longer online
     GW->>B: Call with the node.remove order<br/>node.{node}.order · remove_firewall: true
     %%> What it does:
-    %%> - calls the node with a signed order (`node.remove`, params `{"remove_firewall": true}`, 30-second timeout) with order ID `<operation>.node.remove.0`
+    %%> - calls the node with a signed order (`node.remove`, params `{"remove_firewall": true}`, 30-second timeout) with order ID `<operation>.node.remove.agent`
     B->>N: Pass the node.remove order on
     Note over N: Validate & answer first<br/>keep state intact
     %%> What it does:
     %%> - checks preconditions without deleting any agent state (refuses with `node.busy` if an agent update is running under systemd)
-    %%> - journals the result (`unit`, `systemd`, `stopping`, `remove_firewall`), answers the call, and gives the answer time to leave before stopping itself
+    %%> - journals the result (`unit`, `systemd`, `stopping`, `remove_firewall`), answers the call, and goes on running until the Hub confirms that it recorded the answer
     N-->>B: Answer the call<br/>journaled result
     B-->>GW: Pass the answer on
+    Note over GW: Record the answer with the Operation
+    GW->>N: Confirm the removal over orbit-bus<br/>node.remove_confirmed
+    %%> What it does:
+    %%> - the agent leaves only now, so an answer that was lost is still at the node when the Hub asks again. The Hub repeats the confirmation for up to 60 seconds; `agent.leaves` says whether the agent took it
     Note over N: Short-lived removal unit<br/>stop · delete orbit_firewall · clean agent files
     %%> What it does:
     %%> - under systemd, launches a short-lived unit (`orbit-agent-remove`) outside the agent's cgroup to stop `orbit-agent.service` and verify its state is `inactive` or `failed`
@@ -57,7 +61,7 @@ sequenceDiagram
       Note over GW: Return record to agentless<br/>agent: false · clear node key & Tools
       %%> Result:
       %%> - sets `agent = 0`, clears `node_key`, `seal_key`, and `version`, deletes the node's Tool rows, and keeps the node's WireGuard address, WireGuard public key, roles, and access grants
-      %%> - forgets in-memory presence and node state and has the message bus cut the node off
+      %%> - forgets in-memory presence and node state and has the message bus cut the node off (`node_access.revoke_failed` fails the Operation when the bus does not confirm it; the Hub goes on telling it)
       %%> - marks `node.agent_remove` as `succeeded` with `agent` output
     else agent fails or times out
       B--xGW: Error, or no answer in time

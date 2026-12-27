@@ -13,8 +13,9 @@ description: "Grant one node access to act on another node through the Hub."
   1. Serializes concurrent grant and removal requests for the same `(consumer, serving)` edge so a re-grant stays behind any in-flight revoke.
   2. Verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`).
   3. Inserts the `node_access` grant in the Hub database in one transaction.
-  4. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), and `already_exists`.
-- **Idempotency**: Repeating a grant that already exists returns HTTP `200 OK` with `already_exists: true` and makes no change.
+  4. For a grant to the Hub's own node, gives the message bus the new list and waits until it has it, so the app of the consumer's person can connect at once.
+  5. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), and `already_exists`.
+- **Idempotency**: Repeating a grant that already exists returns HTTP `200 OK` with `already_exists: true`. It changes no record, and finishes step 4 if an earlier request could not.
 - **Scope**: Contacts no node and starts no Operation, so it succeeds even when either node is offline.
 
 ## Flow
@@ -33,3 +34,4 @@ description: "Grant one node access to act on another node through the Hub."
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or caller lacks Hub authority. |
 | `404` | `not_found` | Either `serving_node_id` or `consumer_node_id` does not exist. |
 | `500` | `internal` | Internal database error. |
+| `503` | `bus.unavailable` | The grant is recorded, and the message bus did not confirm it. The Hub goes on telling it. Repeat the request. |

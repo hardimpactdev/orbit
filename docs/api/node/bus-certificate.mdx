@@ -16,8 +16,9 @@ description: "Give the calling node's agent a certificate for the message bus an
   - `public_key`: the PEM public key to certify. The agent makes a new key for each request and keeps the private half.
   - `issued_at`: when the node asked, in Unix seconds, at most 120 seconds from the Hub's time.
   - `signature`: the node key's Ed25519 signature over the other three, in hexadecimal.
-- **Response**: HTTP `200 OK` with `Cache-Control: no-store` and `data` holding `certificate` (PEM, good for 24 hours), `root` (the Fleet Root CA certificate) and `endpoints` (such as `quic://10.6.0.1:4470`).
-- **When a certificate ends early**: it counts only while the node keeps the key and the name it was issued for. A new key, a rename or a removal revokes it, and the bus ends its connections.
+- **Response**: HTTP `200 OK` with `Cache-Control: no-store` and `data` holding `certificate` (PEM, good for 24 hours), `root` (the Fleet Root CA certificate), `endpoints` (such as `quic://10.6.0.1:4470`), `expires_at` (Unix seconds) and `signature`.
+- **The Hub signs the answer** with the key the agent pinned at enrollment (`ORBIT_HUB_PUBLIC_KEY`), over all of it and the node and key of the request. The request goes over plain HTTP, so the agent uses and keeps nothing of an answer without that signature.
+- **When a certificate ends early**: it counts only while the node keeps the key and the name it was issued for. A new key, a rename or a removal revokes it, expired or not, and the bus ends its connections. A node whose key or address changes while the Hub makes the certificate gets none.
 - **Scope**: Contacts no node and starts no Operation.
 
 ## Flow
