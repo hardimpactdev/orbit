@@ -8,6 +8,65 @@ use orbit_proto::instance_check::Commit;
 
 use crate::{Host, HostResult, OperationFacts, TaskPullRequest};
 
+/// A pull request head that moved since its approval, for the Hub to prove from Git objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseUpdate {
+    /// The commit the approved work started from.
+    pub approved_base: Commit,
+    /// The head an independent reviewer approved.
+    pub approved: Commit,
+    /// The published head the candidate must build on, for one Orbit pushed: it never rewrites a branch.
+    pub onto: Option<Commit>,
+    /// The head now on the pull request.
+    pub candidate: Commit,
+    /// The branch the pull request targets.
+    pub target_branch: String,
+}
+
+/// How a proven update brought its target in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BaseUpdateKind {
+    /// Clean merges of the target on top of the approved head itself.
+    Merge,
+    /// The approved commits replayed on the target, with or without clean merges on top.
+    Rebase,
+}
+
+impl BaseUpdateKind {
+    /// The kind as it is recorded.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+/// What the Hub proved an update from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseUpdateProof {
+    /// How the update brought the target in.
+    pub kind: BaseUpdateKind,
+    /// The merge base of the approved head and the target.
+    pub approved_base: Commit,
+    /// The merge base of the new head and the target.
+    pub candidate_base: Commit,
+    /// The target's tip the proof was made against.
+    pub target: Commit,
+}
+
+/// Whether a head changed only by a clean update from its target. Only [`Self::Proven`] carries an approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BaseUpdateVerdict {
+    /// The head holds the approved patch, integrated without a conflict, and nothing else.
+    Proven(BaseUpdateProof),
+    /// The update holds or may hold something else, for this fixed reason.
+    Unproven(&'static str),
+}
+
 /// GitHub's live view of a task pull request, read for a conflict round. The reader has already checked that the pull
 /// request is in the Project's repository and that the Orbit GitHub App opened it.
 #[derive(Debug, Clone)]

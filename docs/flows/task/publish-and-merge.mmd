@@ -6,6 +6,7 @@ sequenceDiagram
   %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
   %% internal: pulls/reactive.rs refreshes live state on relevant deliveries, publication and the ten-minute reconciliation. Overlapping ticks skip and a failed read leaves the pull request for a later refresh.
   %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it, and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself
+  %% internal: `task_approval_carries` keeps each compared pair of an approved and a later head: the original review handoff, a digest of the objectives it assessed, task, pull request, exact heads, both merge bases, target tip and the proof kind or refusal. The proof reads only Git objects the Hub fetches from GitHub into a private bare repository. The public contract is unchanged: the revision's `review` stage on `task:show` is `passed` with the origin in `detail`
   autonumber
   %% lane I icon=server pill=instance tone=amber
   %% lane G icon=gateway pill=reacts tone=blue
@@ -58,7 +59,18 @@ sequenceDiagram
         %%> - With no required contexts, use all check runs and commit statuses.
       end
       opt automated task on its own open draft without a confirmed conflict
-        G->>I: Start fresh independent review alongside hosted checks
+        opt delivery repairs only red CI on a head with the latest independent approval
+          G->>GH: Fetch both heads and the target · prove a clean update before asking a reviewer
+          %%> Checks:
+          %%> - The published head is an ancestor. A rewritten delivery already fails to publish and never carries.
+          %%> - Each side has one merge base with the target, and the base advanced. The patch against its own base is byte for byte the same apart from line positions, section headings and blob names, including whitespace, modes and binary content.
+          %%> - The Hub replays every added merge of the target without a conflict and gets exactly the same tree. For a rebased series it also compares and replays each commit, with its author and message.
+          %%> - Start-time guidance, trusted feedback, a correction, a conflict round, changed objectives, a later or rejecting review, an unsupported history, a missing object or a failed fetch goes to the reviewer.
+          G->>D: Carry the approval once to this exact head · no reviewer turn, review receipt or round
+          %%> - Bind the original receipt, objectives, task, pull request, bases and both heads. Check them again in the same transaction. A retry or restart finds the saved result.
+          %%> - Hosted CI still runs on this head. Join it as for any approved draft below.
+        end
+        G->>I: Otherwise start fresh independent review alongside hosted checks
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.
         alt changes requested and the refreshed head conflicts
           G->>I: Include blocking findings in the single conflict turn pinned to the live head and base tip
@@ -79,7 +91,7 @@ sequenceDiagram
       opt Project has auto_merge on
         G->>GH: Verify independent approval and CI on the live head<br/>including dependency groups
         %%> Checks:
-        %%> - Tasks admits only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose exact head has an approved receipt from the task reviewer as the latest review (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`). Pending feedback or a repair blocks admission. A new head needs its own review, hold and CI checks
+        %%> - Tasks admits only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose exact head has an approved receipt from the task reviewer as the latest review, or one carried to that published head by a proven clean update (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`). Pending feedback or a repair blocks admission. A new head needs its own or a carried approval, and its own hold and CI checks
         %%> - a red check on the head keeps it out only while live CI is red: a rerun that turns its checks green admits the same head without a fixup round; a head GitHub evicted from the merge queue for `CI_FAILURE` or `CI_TIMEOUT` stays out until a new commit (`tasks.pr_merge.failed_check`), and a `MANUAL` dequeue keeps that head out until a new commit (`tasks.pr_merge.manually_dequeued`); a merge group GitHub destroyed with reason `dequeued` before the pull request's own `dequeued` event arrives keeps the head out (`tasks.pr_merge.dequeue_pending`) until that event names the reason, which then decides alone
         %%> - Each selected run must finish with `success`, `neutral` or `skipped`, each selected status must succeed and at least one result must be `success`. The `Required checks` aggregate needs a successful GitHub Actions run (App 15368). Orbit also requires that aggregate when no contexts are configured.
         %%> - a task of a dependency group waits for the earlier pull requests of its group (`tasks.pr_merge.dependency_waiting`)
@@ -117,6 +129,19 @@ sequenceDiagram
     G->>GH: Refresh on relevant signed events and every ten minutes<br/>also with auto_merge off
     %%> - Check, status, pull request and merge queue events identify affected publications. A push to the default branch concerns all task publications in the Project. With auto_merge on, reconciliation also checks open pull requests outside tasks.
     %%> - Recheck conflicts before CI. Repeat admission on the live head when auto_merge is enabled. Reuse CI only for that same SHA.
+    opt GitHub shows another head on the task's own pull request while the task only waits on it
+      G->>GH: Fetch both heads and the target · prove a clean merge or rebase of the approved head
+      %%> Checks:
+      %%> - The App opened the pull request from the task's branch to the default branch. It is open, the approval is the task's latest review and no hold, feedback, round or publication is pending.
+      %%> - The proof is the one for a delivery, except that a rebase may replace the published head. Orbit never pushes here.
+      alt proven
+        G->>GH: Read the pull request again under the task lock
+        G->>D: Carry the approval and the publication to this exact head once · keep draft status
+      else anything else
+        G->>D: Keep the publication and approval on the earlier head · remember a refusal
+        %%> - Admission refuses the new head with `tasks.pr_merge.review_required`. A fetch that failed is tried again on the next refresh.
+      end
+    end
     alt trusted review feedback
       GH-)G: Changes requested · /fix comment<br/>pull_request_review · review comment · issue_comment
       %%> Checks:

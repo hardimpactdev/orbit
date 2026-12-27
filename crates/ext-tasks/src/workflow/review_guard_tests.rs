@@ -2,7 +2,9 @@
 //! stops the task with `review_limit` until `task:start`.
 
 use laravel::Application;
-use orbit_extension::task_merge::FeedbackSource;
+use orbit_extension::task_merge::{
+    BaseUpdate, BaseUpdateKind, BaseUpdateProof, BaseUpdateVerdict, FeedbackSource,
+};
 
 use super::tests::{
     accept, app, finished, insert_task, observation, observe_receipt, project, recovery_of, settled,
@@ -1482,5 +1484,418 @@ async fn a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not(_ap
         &format!("- Repair diff: {}..{}\n", sha(3).as_str(), sha(4).as_str()),
     ] {
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+}
+
+/// What stands between a red CI repair and the approval it would carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Obstacle {
+    None,
+    /// The proof found something else in the delivery.
+    Unproven,
+    /// The Git objects could not be read.
+    Unavailable,
+    /// The objectives changed after the review.
+    Objectives,
+    /// The review is from before Orbit recorded what it assessed.
+    Unrecorded,
+    /// A later review of another commit asked for changes.
+    Superseded,
+    /// The implementer received guidance the reviewer must judge.
+    Guidance,
+    /// The delivery resolves a merge conflict.
+    Conflict,
+    /// The round answers a person's request, not red CI.
+    Feedback,
+}
+
+const REVIEWS: &str = "SELECT count(*) FROM task_handoffs WHERE task_id = ?1 AND kind = 'review'";
+const CARRIES: &str =
+    "SELECT count(*) FROM task_approval_carries WHERE task_id = ?1 AND kind IS NOT NULL";
+
+async fn count(query: &'static str, task: i64) -> i64 {
+    tasks_store::sql(query)
+        .unwrap()
+        .bind(task)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn change(query: &'static str, task: i64, value: String) {
+    tasks_store::sql(query)
+        .unwrap()
+        .bind(task)
+        .bind(value)
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// Checks and publishes the delivered candidate, as the Hub does once the check passed.
+async fn release_checked(task: i64, host: &Arc<dyn Host>) {
+    assert!(run_check(task).await.is_none());
+    publish::release(host, task).await.unwrap();
+}
+
+/// CI turns green on the reviewed draft `head`, and the review counts.
+async fn green(task: i64, head: &Commit) {
+    observe_ci(task, head, CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, head, None)).await.unwrap(),
+        "the review joins green CI"
+    );
+}
+
+fn merged_onto(base: &Commit, tip: &Commit) -> BaseUpdateVerdict {
+    BaseUpdateVerdict::Proven(BaseUpdateProof {
+        kind: BaseUpdateKind::Merge,
+        approved_base: base.clone(),
+        candidate_base: tip.clone(),
+        target: tip.clone(),
+    })
+}
+
+/// `sha(1)` was approved, published and turned red. The implementer then delivered `sha(2)`, which is published.
+async fn repaired(obstacle: Obstacle) -> (i64, Arc<super::wake_tests::Fake>) {
+    let task = super::wake_tests::task_with_instance().await.id;
+    change(
+        "INSERT INTO instances (id, project_id, branch, starting_commit) SELECT 41, project_id, 'task', ?2 FROM tasks WHERE id = ?1",
+        task,
+        sha(9).as_str().to_owned(),
+    )
+    .await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let first = queue(
+        &tasks::find(task).await.unwrap(),
+        Role::Implementer,
+        None,
+        "Go",
+    )
+    .await
+    .unwrap();
+    store::save(task, &first).await.unwrap();
+    let (approved, update) = (sha(1), sha(2));
+    deliver(task, "deliver-1", &approved).await;
+    assert!(run_check(task).await.is_none());
+    // The reviewer answers before the publication is dispatched, so no turn of the fake Conn is involved.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.review.delivery = None;
+    workflow.review.draft = Some(Draft {
+        head: approved.clone(),
+        needs_evidence: false,
+        ci: None,
+        reviewed: false,
+        rejection: None,
+        ready: false,
+    });
+    store::save(task, &workflow).await.unwrap();
+    publish::moved(
+        task,
+        &orbit_extension::TaskPullRequest {
+            number: 7,
+            url: "https://github.com/acme/shop/pull/7".into(),
+            commit: approved.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    review(task, "review-1", &approval_of(&approved)).await;
+    green(task, &approved).await;
+
+    let source = if obstacle == Obstacle::Feedback {
+        FeedbackSource::Review(5)
+    } else {
+        FeedbackSource::Checks(approved.clone())
+    };
+    let recorded = record_feedback(
+        task,
+        GitHubFeedback {
+            repository: "acme/shop".into(),
+            source,
+            reviewer: 7,
+            url: "https://github.com/acme/shop/pull/7".into(),
+            body: "lint (failure)".into(),
+            location: None,
+            commit: Some(approved.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded, FeedbackAdmission::Recorded);
+    match obstacle {
+        Obstacle::Objectives => {
+            change(
+                "UPDATE tasks SET objectives = json_set(objectives, '$[0].verify_note', ?2) WHERE id = ?1",
+                task,
+                "Check payment too".into(),
+            )
+            .await;
+        }
+        Obstacle::Unrecorded => {
+            change(
+                "UPDATE task_handoffs SET objectives_sha256 = nullif(?2, '') WHERE task_id = ?1",
+                task,
+                String::new(),
+            )
+            .await;
+        }
+        Obstacle::Superseded => {
+            let reviewer = store::agent_for(task, Role::Reviewer).await.unwrap();
+            let verdict: Review = serde_json::from_value(changes_on(&sha(8), "Broken.")).unwrap();
+            store::handoff(task, task, reviewer, "later", Receipt::Review(&verdict))
+                .await
+                .unwrap();
+        }
+        Obstacle::Guidance | Obstacle::Conflict => {
+            let mut workflow = store::workflow(task).await.unwrap().unwrap();
+            if obstacle == Obstacle::Guidance {
+                workflow.review.guide("Keep the old name.");
+            } else {
+                workflow.merge_round = Some(MergeRound {
+                    head: approved.clone(),
+                    base: sha(3),
+                    base_branch: "main".into(),
+                });
+            }
+            store::save(task, &workflow).await.unwrap();
+        }
+        _ => {}
+    }
+    *fake.base_update.lock().unwrap() = match obstacle {
+        Obstacle::Unavailable => None,
+        Obstacle::Unproven => Some(BaseUpdateVerdict::Unproven("the patch changed")),
+        _ => Some(merged_onto(&sha(9), &sha(3))),
+    };
+    deliver(task, "deliver-2", &update).await;
+    release_checked(task, &host).await;
+    (task, fake)
+}
+
+async fn admits(task: i64, head: &Commit) -> bool {
+    use orbit_extension::task_merge::TaskReviews as _;
+    crate::merge::Reviews.approved(task, head).await.unwrap()
+}
+
+/// A delivery that only merges the target into the approved head takes that head's approval once, before any reviewer
+/// turn, and again for the next such update, always from the one original receipt.
+#[laravel::test(app = super::wake_tests::app)]
+async fn clean_update_carries_once(_app: Application) {
+    let (task, fake) = repaired(Obstacle::None).await;
+    let host = fake.host();
+    let (approved, update, tip) = (sha(1), sha(2), sha(3));
+    let expected = |candidate: &Commit, onto: &Commit| BaseUpdate {
+        approved_base: sha(9),
+        approved: approved.clone(),
+        onto: Some(onto.clone()),
+        candidate: candidate.clone(),
+        target_branch: "main".into(),
+    };
+    assert_eq!(
+        *fake.base_updates.lock().unwrap(),
+        [expected(&update, &approved)]
+    );
+    // Published, and no reviewer asked.
+    assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+    assert!(publish::already_published(task, &update).await.unwrap());
+    assert_eq!(
+        (count(REVIEWS, task).await, count(CARRIES, task).await),
+        (1, 1)
+    );
+    let draft = draft(task).await.unwrap().unwrap();
+    assert!(draft.reviewed && !draft.ready && draft.ci.is_none());
+    // The new head still waits for its own CI.
+    assert!(!admits(task, &update).await);
+
+    // A replay, a retry and a Hub restart change nothing.
+    dispatch_with_host(&host, task).await.unwrap();
+    assert!(!dispatch_pending(task).await.unwrap());
+    assert_eq!(recovery_of(task).await, Recovery::None);
+    reconcile(&host).await.unwrap();
+    assert_eq!(count(CARRIES, task).await, 1);
+    assert_eq!(fake.base_updates.lock().unwrap().len(), 1);
+    // A conflict on the carried draft is still found: nobody works on it.
+    assert_eq!(
+        conflict_view(task).await.unwrap().unwrap().draft.as_ref(),
+        Some(&update)
+    );
+
+    green(task, &update).await;
+    assert!(admits(task, &update).await);
+    assert!(!admits(task, &approved).await, "a stale head");
+    let binding: String = tasks_store::sql(
+        "SELECT json_array(c.pull_request, c.approved_head, c.previous_head, c.candidate_head, c.approved_base,
+                c.candidate_base, c.target_head, c.kind, c.source, c.objectives_sha256 = h.objectives_sha256, h.commit_sha)
+         FROM task_approval_carries c JOIN task_handoffs h ON h.id = c.review_handoff_id WHERE c.task_id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&binding).unwrap(),
+        json!([
+            7,
+            approved,
+            approved,
+            update,
+            sha(9),
+            tip,
+            tip,
+            "merge",
+            "delivery",
+            1,
+            approved
+        ])
+    );
+
+    // CI is red on the carried head too. The next clean update rests on the same receipt, not on the carry.
+    let red = GitHubFeedback {
+        repository: "acme/shop".into(),
+        source: FeedbackSource::Checks(update.clone()),
+        reviewer: 7,
+        url: "https://github.com/acme/shop/pull/7".into(),
+        body: "lint (failure)".into(),
+        location: None,
+        commit: Some(update.clone()),
+    };
+    assert_eq!(
+        record_feedback(task, red).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    let next = sha(4);
+    *fake.base_update.lock().unwrap() = Some(merged_onto(&sha(9), &sha(5)));
+    deliver(task, "deliver-3", &next).await;
+    release_checked(task, &host).await;
+    assert_eq!(
+        fake.base_updates.lock().unwrap().last(),
+        Some(&expected(&next, &update))
+    );
+    green(task, &next).await;
+    assert!(admits(task, &next).await);
+    assert_eq!(
+        (count(REVIEWS, task).await, count(CARRIES, task).await),
+        (1, 2)
+    );
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    // Someone updates the branch on GitHub: the approval and the publication move once, and only under an equal plan.
+    let pushed = sha(6);
+    let plan = carry::pushed(&*host, task, 7, &pushed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::pushed(&*host, task, 8, &pushed)
+            .await
+            .unwrap()
+            .is_none(),
+        "another pull request"
+    );
+    let verdict = merged_onto(&sha(9), &sha(7));
+    // A person's request arrives while the proof runs. The write checks again and changes nothing.
+    feedback::append(task, "review:9", "Rename it.")
+        .await
+        .unwrap();
+    assert!(
+        carry::settle_pushed(&*host, task, &plan, Some(&verdict))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count(CARRIES, task).await, 2);
+    feedback::complete(task, "review:9").await.unwrap();
+    let moved = carry::settle_pushed(&*host, task, &plan, Some(&verdict))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((moved.number, &moved.commit), (7, &pushed));
+    assert!(
+        carry::settle_pushed(&*host, task, &plan, Some(&verdict))
+            .await
+            .unwrap()
+            .is_none(),
+        "a replay"
+    );
+    assert!(admits(task, &pushed).await && !admits(task, &next).await);
+    assert_eq!(
+        (count(REVIEWS, task).await, count(CARRIES, task).await),
+        (1, 3)
+    );
+    // The task Instance still holds its own last delivery, which its teardown takes for saved.
+    assert_eq!(
+        carry::delivered_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    assert_eq!(
+        carry::delivered_head(task, next.clone()).await.unwrap(),
+        next
+    );
+
+    // The binding ends with what it rests on.
+    change(
+        "UPDATE tasks SET objectives = json_set(objectives, '$[0].title', ?2) WHERE id = ?1",
+        task,
+        "Another outcome".into(),
+    )
+    .await;
+    assert!(!admits(task, &pushed).await, "other objectives");
+}
+
+/// Everything short of a proven clean update of the latest valid approval goes to a fresh reviewer, exactly once.
+#[tokio::test]
+async fn clean_update_carries_nothing_past_an_obstacle() {
+    for obstacle in [
+        Obstacle::Unproven,
+        Obstacle::Unavailable,
+        Obstacle::Objectives,
+        Obstacle::Unrecorded,
+        Obstacle::Superseded,
+        Obstacle::Guidance,
+        Obstacle::Conflict,
+        Obstacle::Feedback,
+    ] {
+        super::wake_tests::app()
+            .scope(async || {
+                let (task, fake) = repaired(obstacle).await;
+                let turns = || {
+                    fake.calls()
+                        .iter()
+                        .filter(|call| **call == "task_turn")
+                        .count()
+                };
+                assert_eq!(turns(), 1, "{obstacle:?}");
+                assert_eq!(count(CARRIES, task).await, 0, "{obstacle:?}");
+                assert!(
+                    !draft(task).await.unwrap().unwrap().reviewed,
+                    "{obstacle:?}"
+                );
+                assert!(!admits(task, &sha(2)).await, "{obstacle:?}");
+                let asked = usize::from(matches!(
+                    obstacle,
+                    Obstacle::Unproven | Obstacle::Unavailable
+                ));
+                assert_eq!(
+                    fake.base_updates.lock().unwrap().len(),
+                    asked,
+                    "{obstacle:?}"
+                );
+
+                // The reviewer works now: a proof that would succeed later never takes its turn.
+                *fake.base_update.lock().unwrap() = Some(merged_onto(&sha(9), &sha(3)));
+                dispatch_with_host(&fake.host(), task).await.unwrap();
+                assert_eq!(
+                    (turns(), count(CARRIES, task).await),
+                    (1, 0),
+                    "{obstacle:?}"
+                );
+            })
+            .await;
     }
 }

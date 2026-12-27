@@ -363,8 +363,13 @@ pub(super) async fn handoff(
     }
     .map_err(invalid_record)?;
     let (kind, commit, json) = receipt.encoded()?;
-    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id")?
+    // What a review assessed, so its approval is never carried to a head of a task with other objectives.
+    let assessed = match receipt {
+        Receipt::Review(_) => Some(super::carry::digest(items)?),
+        Receipt::Delivery(_) => None,
+    };
+    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at, objectives_sha256)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id")?
         .bind(task)
         .bind(work)
         .bind(agent)
@@ -373,6 +378,7 @@ pub(super) async fn handoff(
         .bind(commit.as_str())
         .bind(json)
         .bind(ts(Utc::now()))
+        .bind(assessed)
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
         .ok_or_else(|| invalid_record("missing handoff ID"))?;
@@ -392,7 +398,7 @@ pub(super) async fn handoff(
 }
 
 /// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no
-/// verdict on the commit, so it is skipped.
+/// verdict on the commit, so it is skipped. A head without its own review answers the approval carried to it, if any.
 pub(super) async fn review(task: i64, commit: &Commit) -> HostResult<Review> {
     review_at(task, commit, None).await
 }
@@ -414,9 +420,14 @@ pub(super) async fn review_at(
     .bind(handoff)
     .scalar::<String>()
     .await
-    .map_err(crate::database_error)?
-    .ok_or_else(|| invalid_record("missing review receipt for the checked commit"))?;
-    serde_json::from_str(&text).map_err(invalid_record)
+    .map_err(crate::database_error)?;
+    match text {
+        Some(text) => serde_json::from_str(&text).map_err(invalid_record),
+        None if handoff.is_none() => super::carry::verdict(task, commit)
+            .await?
+            .ok_or_else(missing_review),
+        None => Err(missing_review()),
+    }
 }
 
 /// A bound task keeps its actual runner even if its Project changes placement.
@@ -456,6 +467,10 @@ pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Che
 
 pub(crate) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
+}
+
+fn missing_review() -> Refusal {
+    invalid_record("missing review receipt for the checked commit")
 }
 
 fn missing_agent() -> Refusal {

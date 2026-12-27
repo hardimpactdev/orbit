@@ -42,6 +42,8 @@ struct PullState {
 #[derive(Debug, Clone)]
 struct ReviewFact {
     verdict: Option<String>,
+    /// Which earlier approval counts for the commit, when it has no review of its own.
+    carried: Option<String>,
     at: String,
 }
 
@@ -188,6 +190,7 @@ fn stages(
                 _ => State::NotApplicable,
             };
             DeliveryStage {
+                detail: fact.carried.clone(),
                 at: (state != State::NotApplicable).then(|| rfc3339(&fact.at)),
                 ..stage(state)
             }
@@ -401,14 +404,20 @@ async fn review(group: i64, commit: &str) -> HostResult<Option<ReviewFact>> {
     .select()
     .await
     .map_err(db)?;
-    rows.first()
-        .map(|row| {
-            Ok(ReviewFact {
-                verdict: row.try_get(0).map_err(db)?,
-                at: row.try_get(1).map_err(db)?,
-            })
-        })
-        .transpose()
+    if let Some(row) = rows.first() {
+        return Ok(Some(ReviewFact {
+            verdict: row.try_get(0).map_err(db)?,
+            carried: None,
+            at: row.try_get(1).map_err(db)?,
+        }));
+    }
+    Ok(crate::workflow::carry::evidence(group, commit)
+        .await?
+        .map(|(carried, at)| ReviewFact {
+            verdict: Some("approved".into()),
+            carried: Some(carried),
+            at,
+        }))
 }
 
 async fn check(group: i64, commit: &str) -> HostResult<Option<CheckFact>> {
@@ -657,6 +666,7 @@ mod tests {
     #[test]
     fn review_and_checks_read_their_records() {
         let review = |verdict: &str| ReviewFact {
+            carried: None,
             verdict: Some(verdict.into()),
             at: "2026-12-20 10:00:00+00:00".into(),
         };
@@ -732,6 +742,7 @@ mod tests {
     #[test]
     fn an_earlier_revision_is_superseded_and_keeps_its_review_and_checks() {
         let review = ReviewFact {
+            carried: None,
             verdict: Some("approved".into()),
             at: "2026-12-20 10:00:00+00:00".into(),
         };
@@ -830,6 +841,25 @@ mod tests {
                  (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, safe_summary, created_at)
                  VALUES (1, 1, ?1, 'op-' || ?3, 'command', ?2, ?3, 's', '2026-12-20 10:00:00+00:00')", &[handoff, &upper, status]).await;
         }
+
+        // A head without a review of its own shows the approval that was carried to it, and where it comes from.
+        let carried = "d".repeat(40);
+        assert!(review(task, &carried).await.unwrap().is_none());
+        run("INSERT INTO task_approval_carries (task_id, pull_request, review_handoff_id, objectives_sha256, source,
+                 approved_head, previous_head, candidate_head, target_branch, kind, approved_base, candidate_base,
+                 target_head, created_at)
+             VALUES (1, 7, 3, 'x', 'push', ?1, ?1, ?2, 'main', 'merge', 'old', 'new', 'tip', '2026-12-20 11:00:00+00:00')",
+            &[A, &carried]).await;
+        let fact = review(task, &carried).await.unwrap().unwrap();
+        let shown = stages(&revision(), true, &auto(), None, Some(&fact), None).review;
+        assert_eq!(shown.state, Passed);
+        assert_eq!(shown.at.as_deref(), Some("2026-12-20T11:00:00+00:00"));
+        assert_eq!(
+            shown.detail.unwrap(),
+            format!(
+                "Approval of {A} (review handoff 3) carried from {A} over a clean merge of main at new"
+            )
+        );
 
         let fact = review(task, A).await.unwrap().unwrap();
         assert_eq!(fact.verdict.as_deref(), Some("approved"));

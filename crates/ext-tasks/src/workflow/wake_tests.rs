@@ -19,7 +19,10 @@ use orbit_extension::{
     PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
     Secret, StartProcess, TaskPullRequest, TaskTurnStatus, Transactions,
     live::PendingEvent,
-    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
+    task_merge::{
+        BaseUpdate, BaseUpdateVerdict, FeedbackAdmission, FeedbackSource, GitHubFeedback,
+        TaskMergeQueue,
+    },
     testing::TestTransactions,
 };
 use orbit_proto::instance_check::{Checked, Commit, MergeRound};
@@ -115,6 +118,9 @@ pub(crate) struct Fake {
     operations: Mutex<Vec<Run>>,
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
+    /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
+    pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
+    pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next Instance destroys, while set.
@@ -996,6 +1002,19 @@ impl Host for Fake {
             self.push_heads.lock().unwrap().push(expected_head);
             self.called("push_task_branch");
             Ok(())
+        })
+    }
+
+    fn prove_base_update(
+        &self,
+        _project: i64,
+        update: BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<BaseUpdateVerdict>> {
+        Box::pin(async move {
+            self.base_updates.lock().unwrap().push(update);
+            self.base_update.lock().unwrap().clone().ok_or_else(|| {
+                Refusal::conflict("tasks.base_update_unavailable", "No Git objects.")
+            })
         })
     }
 

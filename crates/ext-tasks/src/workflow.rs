@@ -1,5 +1,6 @@
 //! Receipt-driven transitions. A task group has one active step and one Wave 2 lock.
 
+pub(crate) mod carry;
 mod context;
 pub(crate) mod store;
 
@@ -1846,8 +1847,8 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         _ => None,
     };
     // A draft is installed only by published(), after checking its delivery.
-    // Pending sends can already be in Conn. Only the hosted-evidence wait
-    // guarantees that the reviewer hasn't been sent.
+    // Pending sends can already be in Conn. Only the hosted-evidence wait and a
+    // carried approval guarantee that the reviewer hasn't been sent.
     let draft = workflow.review.draft.as_ref().filter(|draft| {
         !draft.ready
             && !workflow.review.held
@@ -1856,7 +1857,7 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
                 Step::Approved(commit) => draft.reviewed && *commit == draft.head,
                 Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
                     match &active.turn {
-                        Turn::Pending { .. } => draft.needs_evidence,
+                        Turn::Pending { .. } => draft.needs_evidence || draft.reviewed,
                         Turn::Accepted { terminal, .. } => *terminal && draft.reviewed,
                     }
                 }
@@ -2109,6 +2110,14 @@ fn dispatch_inner<'a>(
             let Step::Agent(active) = &workflow.step else {
                 return Ok(Ok(first_accepted));
             };
+            // A delivery that only updates an approved head from its target takes that approval, without a reviewer.
+            if carry::delivered(host, task, &workflow).await? {
+                // CI may have settled on the head already, and no verdict will come to look at it.
+                if let Some(arc) = arc_host {
+                    publish::follow_up(Arc::clone(arc), task, &Ok(())).await;
+                }
+                return Ok(Ok(first_accepted));
+            }
             // A turn the review round guard holds (`review_limit`) waits for `task:start`.
             if workflow.review.held || workflow.review.waiting() {
                 return Ok(Ok(first_accepted));
