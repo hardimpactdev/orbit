@@ -115,7 +115,11 @@ sequenceDiagram
       %%> What it does:
       %%> - an Operation that holds the task instance (a deploy, another wake, a sleep) ends first: the wake waits for it on the lock map, up to two hours, instead of refusing `instance.lifecycle_busy`; then it wakes the task instance only if it sleeps, so a step that comes while an operator's `instance.sleep` still runs (the power reads awake until the sleep ends) waits for the sleep and then wakes it
       alt parked macOS VM
-        I->>T: vmpal start on the pinned host<br/>same VM and disk
+        I->>T: vmpal start on the pinned host<br/>same VM and disk · review tools brought up to date
+        %%> What it does:
+        %%> - a VM keeps the receipt helper and Conn Server it was created with, so the wake replaces whichever is out of date before any turn is sent (see `instance/wake`). The candidate, its checks, the open findings and the review count stay as they are
+        %%> - when a part cannot be updated the wake fails and stops the VM. No reviewer is dispatched, and the `wake_failed` flag names the part
+        %%> - the safety wake of a teardown sends no turn and updates nothing
       else sleeping Linux container
         I->>T: Thaw or boot the container
       end

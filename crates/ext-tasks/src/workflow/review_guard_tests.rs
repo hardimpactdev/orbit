@@ -841,6 +841,86 @@ async fn an_approval_without_decisions_never_closes_a_legacy_finding(_app: Appli
     assert_eq!(count(REVIEWS, task).await, 1);
 }
 
+/// A parked Mac task waits for the review of its published repair, on tools older than the finding outcomes. A wake that cannot
+/// update them dispatches no reviewer and keeps the candidate, its check, F1 and the review count. The next wake sends
+/// that review, and only a verdict that decides F1 counts.
+#[laravel::test(app = super::wake_tests::app)]
+async fn a_wake_that_cannot_refresh_the_review_tools_dispatches_no_reviewer(_app: Application) {
+    let task = dispatchable().await;
+    checked(task, "1", &sha(1)).await;
+    publish(task, &sha(1)).await;
+    let found = blocked(&sha(1), &[], &[blocker("F1", "Totals are wrong.")]);
+    review(task, "review-1", &found).await;
+    assert!(
+        tasks::transaction(return_findings(task, &sha(1), None))
+            .await
+            .unwrap()
+    );
+    checked(task, "2", &sha(2)).await;
+    publish(task, &sha(2)).await;
+    let saved = async || {
+        let workflow = store::workflow(task).await.unwrap().unwrap();
+        let checks = count(
+            "SELECT count(*) FROM task_handoffs WHERE task_id = ?1 AND kind = 'delivery'",
+            task,
+        )
+        .await;
+        (json!(workflow.review), checks, count(REVIEWS, task).await)
+    };
+    let before = saved().await;
+
+    let fake = super::wake_tests::fake("asleep").await;
+    let host = fake.host();
+    let outdated = "conn.unready: the review tool is out of date: cannot replace Conn Server.";
+    fake.fail_wakes(Some(outdated));
+    start_claimed(&host, task).await.unwrap();
+    super::wake_tests::woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let (reason, message) = flagged(task).await.unwrap();
+    assert_eq!(reason, "wake_failed");
+    assert!(message.contains(outdated), "{message}");
+    assert!(message.contains("task:start"), "{message}");
+    assert_eq!(reviewer_turn(task).await.1, sha(2));
+    assert_eq!(saved().await, before);
+
+    fake.fail_wakes(None);
+    start_claimed(&host, task).await.unwrap();
+    super::wake_tests::woken(&fake).await;
+    assert_eq!(
+        fake.calls(),
+        ["instance_wake", "instance_wake", "task_turn"]
+    );
+    for files in fake.wake_files.lock().unwrap().iter() {
+        assert_eq!(*files, crate::lifecycle::receipt_files());
+    }
+    assert!(flagged(task).await.is_none());
+    assert_eq!(saved().await, before);
+    assert_eq!(
+        fake.review_scopes.lock().unwrap().last().unwrap().repair,
+        Some(sha(1))
+    );
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains("F1 [regression] Totals are wrong."),
+        "{prompt}"
+    );
+
+    answer(task, &approval_of(&sha(2))).await;
+    let nudge = reviewer_turn(task).await.2;
+    assert!(
+        nudge.contains("finding_outcomes needs one entry for each of F1"),
+        "{nudge}"
+    );
+    assert!(!draft(task).await.unwrap().unwrap().reviewed);
+    assert_eq!(count(REVIEWS, task).await, 1);
+    review(task, "review-2", &approve_resolved(&sha(2), &["F1"])).await;
+    // The approval stands and now waits for hosted CI, as any published draft's does.
+    let approved = draft(task).await.unwrap().unwrap();
+    assert!(approved.reviewed && approved.rejection.is_none());
+    assert_eq!(approved.head, sha(2));
+    assert_eq!(count(REVIEWS, task).await, 2);
+}
+
 /// The Hub is upgraded while a rejected draft waits for CI, a conflict or its return. Its raw receipt names one finding
 /// and decides none of the three before it: they stay open and the loop stops, whichever path takes it.
 #[tokio::test]

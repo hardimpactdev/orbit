@@ -896,6 +896,8 @@ async fn task_teardown_safety_merged_parked_mac_with_teardown_steps_still_wakes(
     woken(&fake).await;
     ended(group.id, TaskStatus::Completed).await;
     assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    // It sends no turn, so outdated review tools cannot fail it.
+    assert_eq!(*fake.wake_files.lock().unwrap(), [Vec::new()]);
     assert_eq!(calls_of(&fake, "task_work"), 1);
 }
 

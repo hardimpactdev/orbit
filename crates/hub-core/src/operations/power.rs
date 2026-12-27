@@ -6,7 +6,7 @@
 //! ([`crate::power_notices`]). Both actions are safe to repeat: the agent holds one lock per Instance.
 
 use chrono::Utc;
-use orbit_proto::{PowerState, action};
+use orbit_proto::{PowerState, action, instance::AgentHomeFile};
 use serde_json::{Map, Value, json};
 
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
@@ -376,10 +376,12 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
     Err(error)
 }
 
-/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `conn`, for a
+/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `task`, for a
 /// task step that talks to the Instance's Conn Server next, the wake also waits until that server answers
-/// (`conn.unready` when it does not). The Hub records it awake after pending Conn revocations have completed.
-pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
+/// (`conn.unready` when it does not). `task` holds the current agent home files: a macOS VM keeps those it was created
+/// with, so its order carries them and the agent brings them and Conn Server up to date. The Hub records it awake after
+/// pending Conn revocations have completed.
+pub async fn wake(state: AppState, id: i64, task: Option<Vec<AgentHomeFile>>) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
     let mut params = wake_params(
@@ -389,8 +391,11 @@ pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
         i.address.as_deref(),
     )
     .await?;
-    if conn {
+    if let Some(files) = task {
         params["conn"] = json!(true);
+        if !files.is_empty() && idb::vm_template(id).await.map_err(db_err)?.is_some() {
+            params["agent_home_files"] = json!(files);
+        }
     }
     let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await?;
     record_awake(&state, &i).await?;

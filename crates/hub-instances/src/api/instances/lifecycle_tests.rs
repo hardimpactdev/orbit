@@ -4,7 +4,7 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_proto::{ActionError, action};
+use orbit_proto::{ActionError, action, instance::AgentHomeFile};
 use serde_json::{Value, json};
 
 use super::tests::instance_on;
@@ -2321,7 +2321,7 @@ async fn a_task_wake_waits_for_the_operation_that_holds_the_instance_and_for_con
     };
 
     // An awake Instance needs no wake.
-    super::wake_for_task(&s, id).await.unwrap();
+    super::wake_for_task(&s, id, Vec::new()).await.unwrap();
     assert!(wakes().is_empty());
 
     // A deploy holds the sleeping Instance: the task step's wake waits for it instead of refusing.
@@ -2336,7 +2336,13 @@ async fn a_task_wake_waits_for_the_operation_that_holds_the_instance_and_for_con
     );
     let waiting = {
         let s = s.clone();
-        laravel::task::spawn(async move { super::wake_for_task(&s, id).await })
+        // A container's files are not refreshed by a wake: its order names none.
+        let files = vec![AgentHomeFile {
+            path: ".orbit/orbit-receipt".into(),
+            content: "current".into(),
+            executable: true,
+        }];
+        laravel::task::spawn(async move { super::wake_for_task(&s, id, files).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!waiting.is_finished());
@@ -2348,6 +2354,7 @@ async fn a_task_wake_waits_for_the_operation_that_holds_the_instance_and_for_con
     let sent = wakes();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].params["conn"], true);
+    assert!(sent[0].params.get("agent_home_files").is_none());
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
 }
 
@@ -2360,7 +2367,7 @@ async fn a_task_wake_that_fails_answers_the_wakes_error(app: Application) {
     idb::set_power(id, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    let error = super::wake_for_task(&s, id).await.unwrap_err();
+    let error = super::wake_for_task(&s, id, Vec::new()).await.unwrap_err();
     assert_eq!(error.code, "instance.wake_failed");
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "asleep");
 }
@@ -2383,7 +2390,7 @@ async fn a_task_wake_during_a_running_sleep_waits_for_it_then_wakes(app: Applica
     );
     let waiting = {
         let s = s.clone();
-        laravel::task::spawn(async move { super::wake_for_task(&s, id).await })
+        laravel::task::spawn(async move { super::wake_for_task(&s, id, Vec::new()).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!waiting.is_finished());

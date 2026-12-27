@@ -16,6 +16,7 @@ use orbit_extension::{
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
     TaskTurnStatus, Transactions, live::PendingEvent,
 };
+use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
 
@@ -443,7 +444,7 @@ pub trait Resources: Send + Sync + 'static {
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
 
     fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
@@ -1274,8 +1275,8 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.instance_destroy(id)
     }
 
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
-        self.resources.instance_wake(id)
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.instance_wake(id, files)
     }
 
     fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {

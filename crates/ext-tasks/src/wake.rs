@@ -633,16 +633,19 @@ async fn wake_and_resume(
         return replaced(host, task).await;
     }
     // The one safety wake of a teardown has its own short deadline: its end must not wait long for a task instance that
-    // cannot wake (`crate::teardown`).
+    // cannot wake (`crate::teardown`). It sends no turn, so it leaves the review tools alone.
     let teardown = store::teardown(task).await?.is_some();
     let woken = match instance {
         Some(instance) if teardown => tokio::time::timeout(
             crate::teardown::safety_wake_timeout(),
-            host.instance_wake(instance),
+            host.instance_wake(instance, Vec::new()),
         )
         .await
         .unwrap_or_else(|_| Err(crate::teardown::timed_out())),
-        Some(instance) => host.instance_wake(instance).await,
+        Some(instance) => {
+            host.instance_wake(instance, lifecycle::receipt_files())
+                .await
+        }
         None => Ok(()),
     };
     let had_slot = slot.is_some();

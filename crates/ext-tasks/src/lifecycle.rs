@@ -3172,7 +3172,8 @@ async fn wait(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
     Err(failed(operation))
 }
 
-fn receipt_files() -> Vec<AgentHomeFile> {
+/// The receipt helper and its skill, installed in every task instance and brought up to date when a macOS one wakes.
+pub(crate) fn receipt_files() -> Vec<AgentHomeFile> {
     [
         (
             ".orbit/receipt/SKILL.md",

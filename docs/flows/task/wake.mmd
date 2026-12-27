@@ -91,7 +91,7 @@ sequenceDiagram
         else the binding still names it
           G->>I: Wake the task instance<br/>instance.wake · without the task lock
           alt parked macOS VM
-            I->>T: vmpal start on the pinned host<br/>same VM and checkout
+            I->>T: vmpal start on the pinned host<br/>same VM and checkout · review tools brought up to date
           else sleeping Linux container
             I->>T: Thaw or boot the container<br/>sites back · Conn Server started
           end

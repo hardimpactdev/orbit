@@ -1070,7 +1070,10 @@ pub trait Host: Transactions {
     /// Wakes sleeping restricted Instance `id` for a step that needs it, as an `instance.wake` Operation. Waits first
     /// for any Operation that holds the Instance, then for the wake, and answers once the Instance is awake and its
     /// Conn Server answers. An Instance that is not asleep needs no wake. Refuses with the wake's error when it fails.
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    ///
+    /// `files` are the current [`RestrictedClone::files`]: a macOS VM's wake brings them and its Conn Server up to date
+    /// before it answers. Empty updates neither.
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
     /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
     /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is
     /// never stopped. Answers the running Operation, which holds the Instance until it ends ([`Host::wait_operation`]),
