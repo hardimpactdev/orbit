@@ -758,6 +758,84 @@ async fn secret_inputs_stay_encrypted_at_rest_and_still_detect_changes(app: Appl
     assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
 }
 
+/// A retried `instance:exec` replays its Operation, also once it ended: the command runs once.
+#[laravel::test(app = answering_agent)]
+async fn instance_exec_replays_without_running_the_command_again(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let active = crate::db::instances::status::ACTIVE;
+    let task = orbit_hub_test_support::instance_on("dev", "shop", "laravel-app", active).await;
+    db::sql("UPDATE instances SET name = 'task-1-fix' WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    crate::db::instances::restrict_guest(task).await.unwrap();
+
+    let uri = format!("/api/v1/instances/{task}/exec");
+    let secret = "synthetic-command-secret";
+    let send = async |key: &str, command: &str| {
+        keyed(
+            &s,
+            Method::POST,
+            &uri,
+            key,
+            Some(json!({"command": command})),
+        )
+        .await
+    };
+    let (status, first) = send("exec-1", secret).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let id = first["data"]["id"].as_str().unwrap();
+    finished(&s, id).await;
+    let (status, replay) = send("exec-1", secret).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], id);
+    assert_eq!(agent.runs().len(), 1, "the command ran again");
+
+    let (status, conflict) = send("exec-1", "another command").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+    let stored: String = db::sql(
+        "SELECT fingerprint || secret_verifier FROM operation_idempotency_keys WHERE key = 'exec-1'",
+    )
+    .unwrap()
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!stored.contains(secret));
+
+    // Each request is an activity, and none holds the command.
+    let (_, activity) = call(
+        &s,
+        Method::GET,
+        "/api/v1/activities?command=instance:exec",
+        None,
+    )
+    .await;
+    assert!(
+        !activity["data"].as_array().unwrap().is_empty(),
+        "{activity}"
+    );
+    assert!(!activity.to_string().contains(secret), "{activity}");
+
+    // Another key is another run.
+    let (_, second) = send("exec-2", secret).await;
+    finished(&s, second["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(agent.runs().len(), 2);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn duplicate_top_level_json_keys_conflict_with_valid_replay(app: Application) {
     let s = state(&app).await;

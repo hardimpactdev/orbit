@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% source: none (new endpoint POST /api/v1/instances/{instance}/exec)
+  %% command: instance:exec
+  %% kind: instance.exec
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=agent tone=amber
+  %% lane I icon=server pill=guest tone=green
+  participant C as HTTP<br/>API client
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant A as Agent<br/>orbit-agent (app-dev)
+  participant I as Task Instance<br/>restricted container
+  C->>G: Run a command<br/>POST /api/v1/instances/{instance}/exec
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/exec` with optional `Idempotency-Key`
+  %%> - `command` (at most 16 KiB), `cwd` inside the workspace, `timeout_seconds` from 1 to 3600 (600 by default)
+  Note over G: Check Hub access, input & Instance<br/>403 · 404 · 409 · 422
+  %%> Checks:
+  %%> - Hub access: a node grant alone (`403 node_access.required`) and a call vouched for a guest (`403 instance_caller.refused`) are refused
+  %%> - request bounds (`422 validation.failed`)
+  %%> - a restricted Linux task copy, never production, a default or a macOS VM (`409 instance.restricted_required`)
+  %%> - active and awake (`409 instance.exec_unavailable`), not held by another Operation (`409 operation.target_busy`), node online (`409 node.offline`)
+  alt admitted
+    G->>D: Record instance.exec Operation<br/>command digest and length only
+    G-->>C: 202 Accepted<br/>Operation (running)
+    G->>A: Sealed instance.exec order<br/>orbit.agent.{node}.orders
+    Note over A: Check the container's restricted mark<br/>and resolve the working folder
+    %%> What it checks:
+    %%> - the journal: a finished order is answered from it, an interrupted one fails as `instance.exec_interrupted`; neither runs again
+    %%> - Incus holds `user.orbit.restricted_guest` for the container (`instance.restricted_required`)
+    %%> - the working folder is in the workspace once its links are resolved (`instance.exec_failed`)
+    A->>I: Incus exec as agent<br/>command on standard input
+    %%> What it does:
+    %%> - runs the command with `agent`'s non-secret environment under an in-guest time limit
+    %%> - ends its process group when its time is up or a cancel arrives
+    I-->>A: Exit status and output
+    Note over A: Keep the last 32 KiB of each output<br/>and redact them
+    A-->>G: Journaled receipt<br/>orbit.agent.{node}.receipts
+    alt command ended
+      G->>D: Mark Operation succeeded<br/>exit_code, stdout, stderr
+    else out of time
+      G->>D: Mark Operation failed<br/>instance.exec_timeout with its output
+    else cancelled or not run
+      G->>D: Mark Operation cancelled or failed
+    end
+  else refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+  end

@@ -265,6 +265,7 @@
               "api/instance/rename",
               "api/instance/logs",
               "api/instance/setup",
+              "api/instance/exec",
               "api/instance/mailpit-setup",
               "api/instance/node-service-list",
               "api/instance/node-service-attach",

@@ -41,6 +41,12 @@ const ENDPOINTS: &[(&str, &str, &str, &str)] = &[
         "/api/v1/instances/1/environment/APP_KEY",
         "value",
     ),
+    (
+        "instance-exec",
+        "POST",
+        "/api/v1/instances/1/exec",
+        "command",
+    ),
     ("process-create", "POST", "/api/v1/processes", "env"),
     ("process-update", "PATCH", "/api/v1/processes/1", "env"),
     (

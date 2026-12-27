@@ -491,6 +491,11 @@ async fn vouched_non_annotation_route_is_refused(app: Application) {
     let mut call = f.vouched(f.shop);
     call.json = Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     refused(&send(&app, Method::POST, "/mcp", call).await);
+    // A guest cannot run commands, in its own Instance either.
+    let mut call = f.vouched(f.shop);
+    call.json = Some(json!({"command": "true"}));
+    let uri = format!("/api/v1/instances/{}/exec", f.shop);
+    refused(&send(&app, Method::POST, &uri, call).await);
     // The same routes without the header answer as before.
     let answer = send(&app, Method::GET, "/api/v1/projects", Call::default()).await;
     assert_ne!(answer.1["error"]["code"], "instance_caller.refused");

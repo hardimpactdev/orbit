@@ -40,7 +40,8 @@ pub enum Recall {
 /// the write twice. A `ci.scaleset_run` consumes a one-use GitHub Actions JIT configuration and runs an ephemeral job.
 /// A `macos.app_sign` order publishes signed artifact chunks under one single-use output object key: when the agent
 /// stopped mid-signing or mid-upload, re-running the same order would risk ambiguous or corrupted output; the caller
-/// must issue a fresh order with a new output key.
+/// must issue a fresh order with a new output key. An `instance.exec` runs a caller's command, which may have any effect:
+/// its caller decides whether to send another.
 pub fn at_most_once(kind: &str) -> bool {
     matches!(
         kind,
@@ -48,6 +49,7 @@ pub fn at_most_once(kind: &str) -> bool {
             | action::CI_SCALESET_RUN
             | action::MACOS_APP_SIGN
             | action::MACOS_IOS_DELIVERY
+            | action::INSTANCE_EXEC
     )
 }
 
@@ -69,6 +71,10 @@ fn interrupted(kind: &str) -> ActionError {
         action::MACOS_IOS_DELIVERY => ActionError::coded(
             "operation.interrupted",
             "macos.ios_delivery was interrupted before completion; inspect state or send a fresh order with a new id",
+        ),
+        action::INSTANCE_EXEC => ActionError::coded(
+            orbit_proto::instance_exec::error_code::INTERRUPTED,
+            "the agent stopped while the command ran; it may have finished, and it is not run again",
         ),
         _ => ActionError::coded(
             "operation.interrupted",
@@ -435,6 +441,58 @@ mod tests {
             journal.recall(done_id, action::MACOS_IOS_DELIVERY).unwrap(),
             Recall::Answer(receipt)
         );
+    }
+
+    /// The Hub recalls a finished order with an expired probe that holds no params: the journal answers it, and an
+    /// interrupted or unknown one never runs.
+    #[tokio::test]
+    async fn an_instance_exec_is_recalled_or_answered_interrupted_and_never_runs_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let key = SealKey::generate();
+        let probe = |id: &str| {
+            Order::sealed(
+                id.into(),
+                action::INSTANCE_EXEC.into(),
+                "n",
+                &json!({}),
+                chrono::Utc::now() - chrono::TimeDelta::minutes(1),
+                &key.public(),
+            )
+            .unwrap()
+        };
+        let never = |_: ActionRequest| async { panic!("the command ran again") };
+        let recalled = async |order: Order| {
+            let recall = journal.recall(&order.id, &order.kind).unwrap();
+            answer::<(), _, _>(&journal, "n", &key, &order, recall, never)
+                .await
+                .unwrap()
+                .result
+        };
+
+        let done = ActionResult::success(uuid::Uuid::new_v4(), json!({"exit_code": 3}));
+        journal
+            .start("op.instance.exec.0", action::INSTANCE_EXEC)
+            .unwrap();
+        journal
+            .put("op.instance.exec.0", action::INSTANCE_EXEC, &done)
+            .unwrap();
+        assert_eq!(recalled(probe("op.instance.exec.0")).await, done);
+
+        journal
+            .start("op.instance.exec.1", action::INSTANCE_EXEC)
+            .unwrap();
+        for _ in 0..2 {
+            let interrupted = recalled(probe("op.instance.exec.1")).await;
+            assert_eq!(
+                interrupted.error_code.as_deref(),
+                Some("instance.exec_interrupted")
+            );
+        }
+
+        let unknown = recalled(probe("op.instance.exec.2")).await;
+        assert!(!unknown.ok);
+        assert!(journal.get("op.instance.exec.2").unwrap().is_none());
     }
 
     #[test]

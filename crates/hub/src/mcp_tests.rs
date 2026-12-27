@@ -1083,6 +1083,7 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         "conn-environment-unregister",
         "realtime-auth",
         "node-credentials",
+        "instance-exec",
     ] {
         let op = api::catalogue()
             .iter()

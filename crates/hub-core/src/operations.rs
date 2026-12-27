@@ -16,7 +16,7 @@ pub mod progress;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::Utc;
-use orbit_proto::{Order, action, rpc};
+use orbit_proto::{Order, action, instance_exec::Exec, rpc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -135,6 +135,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_SETUP
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
         action::INSTANCE_CHECK => orbit_proto::instance_check::CHECK_BUDGET,
+        action::INSTANCE_EXEC => {
+            Exec::budget(orbit_proto::instance_exec::MAX_TIMEOUT_SECONDS) + ACTION_TIMEOUT
+        }
         // mini downloads the input ZIP (TRANSFER_TIMEOUT), signs and verifies (ACTION_TIMEOUT),
         // and uploads the signed ZIP (TRANSFER_TIMEOUT), plus Hub delivery margin.
         action::MACOS_APP_SIGN => {
@@ -287,6 +290,12 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
         action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
         action::CI_SCALESET_RUN => ci_scaleset_run_timeout(params),
         action::MACOS_IOS_DELIVERY => ios_delivery_timeout(params),
+        action::INSTANCE_EXEC => {
+            let seconds = params.get("timeout_seconds").and_then(Value::as_u64);
+            let seconds = seconds.and_then(|seconds| u32::try_from(seconds).ok());
+            Exec::budget(seconds.unwrap_or(orbit_proto::instance_exec::MAX_TIMEOUT_SECONDS))
+                + ACTION_TIMEOUT
+        }
         _ => action_timeout(kind),
     }
 }
@@ -633,6 +642,7 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
         | kinds::INSTANCE_ROLLBACK
         | kinds::ENV_SYNC
         | kinds::INSTANCE_SETUP
+        | kinds::INSTANCE_EXEC
         | kinds::INSTANCE_SLEEP
         | kinds::INSTANCE_WAKE
         | kinds::INSTANCE_ENVIRONMENT
@@ -1592,6 +1602,20 @@ mod tests {
             ]
         );
         assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
+
+    #[test]
+    fn instance_exec_holds_its_instance_and_waits_as_long_as_its_command_may_run() {
+        let kind = action::INSTANCE_EXEC;
+        let input = json!({"instance_id": 4, "timeout_seconds": 5});
+        assert_eq!(held_keys(kind, &input), [kinds::instances::instance_key(4)]);
+        assert_eq!(
+            order_timeout(kind, &input),
+            Duration::from_secs(5) + orbit_proto::instance_exec::MARGIN + ACTION_TIMEOUT
+        );
+        assert_eq!(order_timeout(kind, &json!({})), action_timeout(kind));
+        // A restart ends it: only the node's journal may answer it, and nothing sends the command twice.
+        assert!(!DURABLE.contains(&kind));
     }
 
     #[test]

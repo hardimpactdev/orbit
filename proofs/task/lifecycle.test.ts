@@ -119,6 +119,18 @@ test(
         expect([kinds("tasks.check"), kinds("tasks.publish"), kinds("tasks.sync")]).toEqual([[], [], []]);
       });
 
+      await section(observations, "a command in the copy", async () => {
+        const at = `/instances/${copy.id}/exec`, of = { kind: "instance.exec", seconds: 60 };
+        const done = await run("POST", at, { command: "pwd; id -un; echo API_SECRET=proof-value >&2; exit 7" }, of);
+        matches(done.result, { exit_code: 7, timed_out: false, truncated: false, stdout: "/srv/workspace\nagent\n", stderr: "API_SECRET=[REDACTED]\n" });
+        expect(JSON.stringify(done)).not.toContain("proof-value");
+        // Out of time, the command and what it started are gone from the copy, also when it ignores SIGTERM.
+        const late = steps.admit("POST", at, { command: "trap '' TERM; echo begun; sleep 4242", timeout_seconds: 1 }, of);
+        matches(await wait(late.id, 60), { status: "failed", error_code: "instance.exec_timeout", result: { exit_code: null, timed_out: true, stdout: "begun\n" } });
+        expect(inside(w, node, copy.container, "pgrep -xfc 'sleep 4242' || true").trim()).toBe("0");
+        refuse([[409, "instance.restricted_required", "POST", `/instances/${copy.home.id}/exec`, { command: "true" }]]);
+      });
+
       await section(observations, "asleep and restarted", async () => {
         const before = task(web).interactive;
         // A sleeping copy gives up its place. The Node takes no new task meanwhile, so the next one keeps waiting.
