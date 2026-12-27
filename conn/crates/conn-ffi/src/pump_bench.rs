@@ -793,8 +793,87 @@ fn assert_app_is_authoritative(state: &PumpState, recorder: &Recorder, when: &st
     assert_eq!(app, &now, "{when}");
 }
 
-/// The same reply streamed under 8 and under 462 entries costs the same to publish: entries read,
-/// bytes allocated by the pump and bytes serialized for the app, over both ways text arrives.
+/// The assistant message of [`STREAM_ITEM`], which providers send just before its turn item.
+fn message(run: &str, sequence: i64, text: &str) -> ClientEvent {
+    thread(
+        LONG,
+        json!({"kind": "event", "sequence": sequence, "event": {
+            "id": format!("event:bench-message:{sequence}"), "type": "message.updated",
+            "threadId": LONG, "runId": run, "occurredAt": "2026-11-13T13:37:17.953Z",
+            "payload": {
+                "createdBy": "agent", "creationSource": "provider", "id": "message:bench-stream",
+                "threadId": LONG, "runId": run, "nodeId": null, "role": "assistant", "text": text,
+                "attachments": [], "streaming": true, "createdAt": "2026-11-13T13:37:17.951Z",
+                "updatedAt": "2026-11-13T13:37:17.952Z"
+            }
+        }}),
+    )
+}
+
+/// The user's follow-up waiting behind the running turn: its message with `text`, and its run
+/// with `status`.
+fn follow_up(long: &Value, sequence: i64, text: &str, status: &str) -> [ClientEvent; 2] {
+    let event = |sequence: i64, kind: &str, payload: Value| {
+        thread(
+            LONG,
+            json!({"kind": "event", "sequence": sequence, "event": {
+                "id": format!("event:follow-up:{sequence}"), "type": kind, "threadId": LONG,
+                "occurredAt": "2026-11-13T13:37:17.953Z", "payload": payload
+            }}),
+        )
+    };
+    let mut run = long["projection"]["runs"][0].clone();
+    run["id"] = json!("run:follow-up");
+    run["threadId"] = json!(LONG);
+    run["status"] = json!(status);
+    run["userMessageId"] = json!("message:follow-up");
+    run["ordinal"] = json!(run["ordinal"].as_i64().unwrap_or(0) + 1);
+    run["queuePosition"] = json!(1);
+    run["completedAt"] = Value::Null;
+    [
+        event(
+            sequence,
+            "message.updated",
+            json!({
+                "createdBy": "user", "creationSource": "web", "id": "message:follow-up",
+                "threadId": LONG, "runId": "run:follow-up", "nodeId": null, "role": "user",
+                "text": text, "attachments": [], "streaming": false,
+                "createdAt": "2026-11-13T13:37:17.951Z", "updatedAt": "2026-11-13T13:37:17.952Z"
+            }),
+        ),
+        event(sequence + 1, "run.updated", run),
+    ]
+}
+
+/// The follow-up's rows as the app shows them.
+fn follow_ups(recorder: &Recorder) -> Vec<String> {
+    let seen = recorder.0.lock().expect("recorder");
+    let app = seen.app.as_ref().expect("published");
+    app.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            FfiTimelineEntry::QueuedUser { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How a reply's text reaches the phone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Text {
+    /// `livePreview` appends.
+    Previews,
+    /// The turn item with its whole text.
+    Items,
+    /// A paragraph as Claude and ACP commit it: the message, then its turn item.
+    Paragraphs,
+    /// What a phone in the foreground gets: a preview each time, and every fifth a paragraph.
+    Both,
+}
+
+/// The same reply streamed under 8 and under 462 entries costs the same, from each event's
+/// arrival through its publication: entries gone over anywhere, bytes the pump allocates and
+/// bytes serialized for the app. So it does with a follow-up waiting in the queue.
 #[test]
 fn append_publication_cost_ignores_unchanged_history() {
     const APPENDS: usize = 100;
@@ -804,22 +883,39 @@ fn append_publication_cost_ignores_unchanged_history() {
         appended: u64,
         projections: u64,
         entries: u64,
+        visited: u64,
         serialized: u64,
         allocated: u64,
     }
-    let run_stream = |entries: usize, live: bool| -> Cost {
+    let run_stream = |entries: usize, how: Text, queued: bool| -> Cost {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let _rt = rt.enter();
         let dir = tempfile::tempdir().expect("dir");
         let (mut state, recorder, mut ctrl) = bare_pump(&rt, dir.path());
         let t0 = Instant::now();
-        let (_, run, sequence) = open_window(&rt, &mut state, &mut ctrl, entries, t0);
+        let window = entries - usize::from(queued);
+        let (long, run, first) = open_window(&rt, &mut state, &mut ctrl, window, t0);
+        let mut sequence = first;
+        let mut next = || {
+            sequence += 1;
+            sequence
+        };
+        if queued {
+            for event in follow_up(&long, next(), "And then?", "queued") {
+                state.handle_event(event);
+            }
+            next();
+        }
         let mut text = chunk.to_owned();
-        state.handle_event(if live {
-            preview(&run, None, &text)
-        } else {
-            durable(&run, sequence + 1, &text, true)
-        });
+        if matches!(how, Text::Paragraphs | Text::Both) {
+            state.handle_event(message(&run, next(), &text));
+        }
+        if how != Text::Previews {
+            state.handle_event(durable(&run, next(), &text, true));
+        }
+        if matches!(how, Text::Previews | Text::Both) {
+            state.handle_event(preview(&run, None, &text));
+        }
         state.flush_due_at(t0 + Duration::from_secs(1));
         let bytes = || recorder.0.lock().map(|s| s.bytes).unwrap_or_default();
         assert_eq!(
@@ -829,49 +925,57 @@ fn append_publication_cost_ignores_unchanged_history() {
         );
         let base = state.stats;
         let (serialized, allocated) = (bytes(), ALLOCATED.get());
-        // What the recorder itself copies is not the pump's.
-        let mut recorded = 0;
+        let visited = conn_state::visits::entries_so_far();
         for i in 0..APPENDS {
-            let event = if live {
-                preview(&run, Some(text.len()), chunk)
-            } else {
-                durable(
-                    &run,
-                    sequence + 2 + i as i64,
-                    &format!("{text}{chunk}"),
-                    true,
-                )
-            };
+            let shown = text.len();
             text.push_str(chunk);
-            state.handle_event(event);
-            let before = ALLOCATED.get();
+            if matches!(how, Text::Previews | Text::Both) {
+                state.handle_event(preview(&run, Some(shown), chunk));
+            }
+            if how == Text::Paragraphs || (how == Text::Both && i % 5 == 0) {
+                state.handle_event(message(&run, next(), &text));
+            }
+            if matches!(how, Text::Items | Text::Paragraphs) || (how == Text::Both && i % 5 == 0) {
+                state.handle_event(durable(&run, next(), &text, true));
+            }
             state.flush_due_at(t0 + Duration::from_secs(2 + i as u64));
-            recorded += ALLOCATED.get() - before;
         }
         let cost = Cost {
             appended: state.stats.appended - base.appended,
             projections: state.stats.projections - base.projections,
             entries: state.stats.entries - base.entries,
+            visited: conn_state::visits::entries_so_far() - visited,
             serialized: bytes() - serialized,
             allocated: ALLOCATED.get() - allocated,
         };
         println!(
-            "APPENDPROOF live={live} entries={entries}: publications={} snapshots={} entries_read={} \
-             serialized={} ({}/publication) allocated={} (publishing {recorded}, {}/publication)",
+            "APPENDPROOF {how:?} queued={queued} entries={entries}: publications={} snapshots={} \
+             entries_published={} entries_visited={} serialized={} ({}/publication) allocated={}",
             cost.appended,
             cost.projections,
             cost.entries,
+            cost.visited,
             cost.serialized,
             cost.serialized / APPENDS as u64,
             cost.allocated,
-            recorded / APPENDS as u64,
         );
         assert_app_is_authoritative(&state, &recorder, "after the stream");
+        let waiting: &[&str] = if queued { &["And then?"] } else { &[] };
+        assert_eq!(follow_ups(&recorder), waiting, "the queue stays as it was");
+        assert_eq!(
+            state.thread(LONG).and_then(|thread| thread.sequence),
+            (how != Text::Previews || queued)
+                .then_some(sequence)
+                .or(Some(first)),
+            "every durable event moves the resume point"
+        );
 
         // A rewrite is not an append: the whole window goes out again.
         let base = state.stats;
-        state.handle_event(durable(&run, sequence + 500, "Rewritten", true));
-        if live {
+        let visited = conn_state::visits::entries_so_far();
+        state.handle_event(message(&run, first + 500, "Rewritten"));
+        state.handle_event(durable(&run, first + 501, "Rewritten", true));
+        if matches!(how, Text::Previews | Text::Both) {
             state.handle_event(thread(
                 LONG,
                 json!({"kind": "livePreview", "action": "clear", "itemId": STREAM_ITEM, "epoch": 1}),
@@ -884,29 +988,102 @@ fn append_publication_cost_ignores_unchanged_history() {
         );
         assert_eq!(state.stats.projections - base.projections, 1);
         assert_eq!(state.stats.entries - base.entries, entries as u64);
+        // The counter does see a walk of the window.
+        assert!(conn_state::visits::entries_so_far() - visited >= entries as u64);
         assert_app_is_authoritative(&state, &recorder, "after the rewrite");
         cost
     };
-    for live in [true, false] {
-        let short = run_stream(8, live);
-        let long = run_stream(462, live);
-        assert_eq!(short.appended, APPENDS as u64, "one append per publication");
-        assert_eq!(short.projections, 0, "no snapshot is built");
-        assert_eq!(short.entries, APPENDS as u64, "one entry per publication");
-        assert_eq!(short.serialized, long.serialized);
+    for (how, queued) in [
+        (Text::Previews, false),
+        (Text::Items, false),
+        (Text::Paragraphs, false),
+        (Text::Paragraphs, true),
+        (Text::Both, false),
+        (Text::Both, true),
+    ] {
+        let short = run_stream(8, how, queued);
+        let long = run_stream(462, how, queued);
+        let when = format!("{how:?} queued={queued}");
+        assert_eq!(short.appended, APPENDS as u64, "{when}: one append each");
+        assert_eq!(short.projections, 0, "{when}: no snapshot is built");
+        assert_eq!(short.entries, APPENDS as u64, "{when}: one entry each");
+        // The reply is looked up from the end a few times per event, past the queued rows.
+        assert!(short.visited <= 20 * APPENDS as u64, "{when}: {short:?}");
         assert_eq!(
-            (short.appended, short.projections, short.entries),
-            (long.appended, long.projections, long.entries)
+            Cost {
+                allocated: 0,
+                ..short
+            },
+            Cost {
+                allocated: 0,
+                ..long
+            },
+            "{when}"
         );
-        // Allocation also counts map growth and the device write, never the window: one snapshot
-        // of 462 entries alone is over 300 kB.
+        // Allocation also counts map growth and the device write, never the window: moving 462
+        // entries once per paragraph is several times the whole stream.
         assert!(
             long.allocated.abs_diff(short.allocated) < short.allocated / 20,
-            "live={live}: {} under 8 entries, {} under 462",
+            "{when}: {} under 8 entries, {} under 462",
             short.allocated,
             long.allocated
         );
     }
+}
+
+/// Paragraphs that only grow the reply leave the queue to the events that change it, and reach
+/// the device as before.
+#[test]
+fn streamed_paragraphs_keep_the_queue_and_the_device_copy_right() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, recorder, mut ctrl) = bare_pump(&rt, dir.path());
+    let mut at = Instant::now();
+    let (long, run, first) = open_window(&rt, &mut state, &mut ctrl, 8, at);
+    let mut text = String::from("One.");
+    let mut sequence = first + 100;
+    let mut step = |state: &mut PumpState, when: &str, events: Vec<ClientEvent>| {
+        text.push_str("\n\nMore.");
+        for event in events {
+            state.handle_event(event);
+        }
+        state.handle_event(message(&run, sequence, &text));
+        state.handle_event(durable(&run, sequence + 1, &text, true));
+        sequence += 2;
+        at += Duration::from_secs(1);
+        state.flush_due_at(at);
+        assert_app_is_authoritative(state, &recorder, when);
+        follow_ups(&recorder)
+    };
+    assert!(step(&mut state, "alone", vec![]).is_empty());
+    assert!(step(&mut state, "alone again", vec![]).is_empty());
+    let asked = follow_up(&long, first + 1, "And then?", "queued").into();
+    assert_eq!(step(&mut state, "queued", asked), ["And then?"]);
+    assert_eq!(step(&mut state, "still queued", vec![]), ["And then?"]);
+    let edited = follow_up(&long, first + 3, "And after that?", "queued").into();
+    assert_eq!(step(&mut state, "edited", edited), ["And after that?"]);
+    assert_eq!(step(&mut state, "waiting", vec![]), ["And after that?"]);
+    let cancelled = follow_up(&long, first + 5, "And after that?", "cancelled").into();
+    assert!(step(&mut state, "taken back", cancelled).is_empty());
+    assert!(step(&mut state, "after it", vec![]).is_empty());
+    let shown = stream_text_len(state.published.get(LONG).expect("published"));
+    let resumes_from = state.thread(LONG).and_then(|thread| thread.sequence);
+
+    // The next launch, with no server, has the last paragraph and resumes after it.
+    if let Some(engine) = &state.engine {
+        rt.block_on(engine.flush());
+    }
+    drop(state);
+    let (mut restarted, _, mut ctrl) = bare_pump(&rt, dir.path());
+    open(&rt, &mut restarted, &mut ctrl, LONG);
+    restarted.flush_due_at(Instant::now() + Duration::from_secs(1));
+    let saved = restarted.published.get(LONG).expect("the device copy");
+    assert_eq!(stream_text_len(saved), shown);
+    assert_eq!(
+        restarted.thread(LONG).and_then(|thread| thread.sequence),
+        resumes_from
+    );
 }
 
 /// Everything that is not a clean append takes the full snapshot, and the app's copy is the

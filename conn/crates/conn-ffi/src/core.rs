@@ -3332,7 +3332,10 @@ impl PumpState {
         let mut grown = Vec::with_capacity(growth.items.len());
         for id in &growth.items {
             // Streaming entries are at the end of the window.
-            let Some(index) = published.entries.iter().rposition(|entry| entry.id() == id) else {
+            let Some(index) = published.entries.iter().rposition(|entry| {
+                conn_state::visits::entries(1);
+                entry.id() == id
+            }) else {
                 return false;
             };
             let (shown, shown_at) = match &published.entries[index] {

@@ -1992,8 +1992,7 @@ final class CoreStore {
         if let shown = publishedThread, shown.threadId == snapshot.threadId, snapshot.revision < shown.revision { return }
         guard acceptHistory(snapshot, connectionId: connectionId) else { return }
         resyncing = false
-        publishedThread?.revision = snapshot.revision
-        if publishedThread != snapshot {
+        if publishedThread?.takeRevision(of: snapshot) != true {
             logFirstSnapshot(snapshot, source: "core")
             BodyCount.tick("store.thread")
             openThread = snapshot
@@ -2056,6 +2055,20 @@ final class CoreStore {
 }
 
 extension FfiThreadSnapshot {
+    /// Becomes `next` when only the revision differs. False, unchanged, when anything else does,
+    /// down to the spelling of equal text: a revision names exact content, which appends extend.
+    mutating func takeRevision(of next: Self) -> Bool {
+        var renamed = self
+        renamed.revision = next.revision
+        guard renamed == next else { return false }
+        var (bytes, nextBytes): ([UInt8], [UInt8]) = ([], [])
+        FfiConverterTypeFfiThreadSnapshot.write(renamed, into: &bytes)
+        FfiConverterTypeFfiThreadSnapshot.write(next, into: &nextBytes)
+        guard bytes == nextBytes else { return false }
+        self = renamed
+        return true
+    }
+
     /// Adds `append` to its entry in place and returns the entry, or changes nothing and returns
     /// nil when it was made for another thread, revision or text.
     mutating func apply(_ append: FfiThreadAppend) -> FfiTimelineEntry? {

@@ -1362,6 +1362,7 @@ pub(crate) fn build_thread_snapshot(
 ) -> FfiThreadSnapshot {
     let displayed = thread.displayed_entries();
     let window = displayed.as_ref();
+    conn_state::visits::entries(window.len());
     let mut entries = Vec::with_capacity(window.len() + thread.turn_checkpoints.len());
     let mut emitted_checkpoints: HashSet<&str> = HashSet::new();
     let mut queued_count: u32 = 0;

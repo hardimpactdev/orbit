@@ -23,7 +23,7 @@ struct MarkdownView: View, Equatable {
     @Environment(\.threadLinkProject) private var threadLinkProject
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.source == rhs.source && lhs.fillsWidth == rhs.fillsWidth && lhs.muted == rhs.muted
+        ExactText(lhs.source) == ExactText(rhs.source) && lhs.fillsWidth == rhs.fillsWidth && lhs.muted == rhs.muted
             && lhs.recordStyle == rhs.recordStyle && lhs.messageStyle == rhs.messageStyle
             && lhs.cacheID == rhs.cacheID && (lhs.onTemplate == nil) == (rhs.onTemplate == nil)
             && lhs.pieceIsFirst == rhs.pieceIsFirst && lhs.piece == rhs.piece
@@ -271,7 +271,7 @@ struct MarkdownView: View, Equatable {
 
     private func inlineText(_ raw: String) -> InlineText {
         let key = InlineKey(
-            raw: raw, size: bodySize, muted: muted, style: messageStyle.map { $0 == .assistant ? 1 : 2 } ?? 0,
+            raw: ExactText(raw), size: bodySize, muted: muted, style: messageStyle.map { $0 == .assistant ? 1 : 2 } ?? 0,
             code: muted ? theme.mutedForeground : theme.codeForeground, strong: theme.foreground,
             linkProjects: linkProjects(in: raw), dark: appearance == .dark
         )
@@ -426,16 +426,17 @@ enum MarkdownBlock {
 
 extension MarkdownBlock: Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
-        switch (lhs, rhs) {
-        case let (.heading(level, text), .heading(otherLevel, otherText)): level == otherLevel && text == otherText
-        case let (.paragraph(text), .paragraph(other)), let (.quote(text), .quote(other)): text == other
-        case let (.table(rows), .table(other)): rows == other
+        func same(_ a: String, _ b: String) -> Bool { ExactText(a) == ExactText(b) }
+        return switch (lhs, rhs) {
+        case let (.heading(level, text), .heading(otherLevel, otherText)): level == otherLevel && same(text, otherText)
+        case let (.paragraph(text), .paragraph(other)), let (.quote(text), .quote(other)): same(text, other)
+        case let (.table(rows), .table(other)): rows.map { $0.map(ExactText.init) } == other.map { $0.map(ExactText.init) }
         case let (.template(template, raw), .template(otherTemplate, otherRaw)):
-            raw == otherRaw && template.name == otherTemplate.name && template.prompt == otherTemplate.prompt
+            same(raw, otherRaw) && template.name == otherTemplate.name && same(template.prompt, otherTemplate.prompt)
         case let (.codeBlock(language, code), .codeBlock(otherLanguage, otherCode)):
-            language == otherLanguage && code == otherCode
+            language == otherLanguage && same(code, otherCode)
         case let (.list(items), .list(other)):
-            items.count == other.count && zip(items, other).allSatisfy { $0.marker == $1.marker && $0.text == $1.text }
+            items.count == other.count && zip(items, other).allSatisfy { $0.marker == $1.marker && same($0.text, $1.text) }
         default: false
         }
     }
@@ -444,7 +445,7 @@ extension MarkdownBlock: Equatable {
 typealias InlineText = (text: Text, hasChip: Bool, padX: CGFloat, padY: CGFloat)
 
 struct InlineKey: Hashable {
-    let raw: String
+    let raw: ExactText
     let size: CGFloat
     let muted: Bool
     let style: Int
@@ -496,7 +497,7 @@ enum MarkdownCache {
     }
 
     private static var byID: [String: Parsed] = [:]
-    private static var bySource: [String: Parsed] = [:]
+    private static var bySource: [ExactText: Parsed] = [:]
     private static var inlines: [InlineKey: InlineText] = [:]
     private static var inlineOrder: [InlineKey] = []
     private static let limit = 2000
@@ -504,16 +505,17 @@ enum MarkdownCache {
     static func blocks(_ source: String, id: String?) -> [MarkdownBlock] {
         if let id {
             let previous = byID[id]
-            if let previous, previous.source == source { return previous.blocks }
+            if let previous, ExactText(previous.source) == ExactText(source) { return previous.blocks }
             let parsed = reparse(source, after: previous)
             if byID.count >= limit { byID.removeAll(keepingCapacity: true) }
             byID[id] = parsed
             return parsed.blocks
         }
-        if let cached = bySource[source] { return cached.blocks }
+        let key = ExactText(source)
+        if let cached = bySource[key] { return cached.blocks }
         let parsed = reparse(source, after: nil)
         if bySource.count >= limit { bySource.removeAll(keepingCapacity: true) }
-        bySource[source] = parsed
+        bySource[key] = parsed
         return parsed.blocks
     }
 
@@ -521,7 +523,8 @@ enum MarkdownCache {
     /// a partial line (`-` becoming `- b` continues a list); the blocks before those are kept.
     private static func reparse(_ source: String, after previous: Parsed?) -> Parsed {
         let kept = max(0, (previous?.starts.count ?? 0) - 2)
-        guard let previous, kept > 0, source.hasPrefix(previous.source) else {
+        // By bytes, as the offsets are: `hasPrefix` also takes another spelling of the same text.
+        guard let previous, kept > 0, source.utf8.starts(with: previous.source.utf8) else {
             let parsed = parseBlocks(source)
             return Parsed(source: source, blocks: parsed.map(\.block), starts: parsed.map(\.start))
         }

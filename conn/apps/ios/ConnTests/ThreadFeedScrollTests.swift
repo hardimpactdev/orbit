@@ -666,6 +666,72 @@ extension ThreadFeedScrollTests {
     }
 }
 
+extension ThreadFeedScrollTests {
+    /// What the reply's own Copy action puts on the pasteboard, from the view on screen.
+    private func copied(_ feed: ThreadFeedController) throws -> String {
+        func actions(_ element: UIMenuElement) -> [UIAction] {
+            (element as? UIMenu)?.children.flatMap(actions) ?? [element as? UIAction].compactMap { $0 }
+        }
+        func tree(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(tree) }
+        typealias Provider = @convention(block) ([UIMenuElement]) -> UIMenu?
+        func find() -> UIAction? {
+            for view in feed.scrollViewForTest.visibleCells.flatMap(tree) {
+                for case let menu as UIContextMenuInteraction in view.interactions {
+                    // On the first letters: beside short text there is no menu.
+                    let start = CGPoint(x: 24, y: view.bounds.midY)
+                    guard let shown = menu.delegate?.contextMenuInteraction(menu, configurationForMenuAtLocation: start),
+                          let provider = shown.value(forKey: "actionProvider") else { continue }
+                    let make = unsafeBitCast(provider as AnyObject, to: Provider.self)
+                    if let copy = make([]).map(actions)?.first(where: { $0.title == "Copy" }) { return copy }
+                }
+            }
+            return nil
+        }
+        let copy = try XCTUnwrap(find(), "a Copy action")
+        UIPasteboard.general.string = nil
+        copy.performWithSender(nil, target: nil)
+        return try XCTUnwrap(UIPasteboard.general.string)
+    }
+
+    /// Text replaced by another spelling of itself, and nothing else in the thread changed: Swift
+    /// calls the two equal, but the store, the row and Copy take the new one, and appends extend it.
+    func testStreamingReplacementKeepsTheExactSpelling() throws {
+        for (first, second) in [
+            // Both three bytes long, then of two lengths.
+            ("The unit \u{212b}", "The unit A\u{30a}"), ("The unit A\u{30a}", "The unit \u{212b}"),
+            ("At the caf\u{e9}", "At the cafe\u{301}"), ("At the cafe\u{301}", "At the caf\u{e9}"),
+        ] {
+            let id = "thread-" + UUID().uuidString
+            let start = String(first.prefix(4))
+            let screen = try openScreen(thread([reply(start)], revision: 1, id: id))
+            defer { screen.window.isHidden = true }
+            let (store, feed) = (screen.store, screen.feed)
+            func check(_ text: String, _ message: String, line: UInt = #line) throws {
+                runFrames(0.05)
+                XCTAssertEqual(scalars(store.openThread?.entries), scalars([reply(text)]), "\(message): the store", line: line)
+                XCTAssertTrue(feed.isCurrentInViewForTest("e:reply"), "\(message): the row", line: line)
+                XCTAssertEqual(Array(try copied(feed).unicodeScalars), Array(text.unicodeScalars), "\(message): Copy", line: line)
+            }
+            XCTAssertEqual(first, second, "equal as String")
+            store.handleThreadAppend(append(String(first.dropFirst(4)), to: start, base: 1, revision: 2, thread: id), connectionId: 1)
+            try check(first, "first")
+            let drawn = feed.cellsDrawnForTest
+            store.handleThread(thread([reply(second)], revision: 3, id: id), connectionId: 1)
+            try check(second, "replaced")
+            XCTAssertEqual(feed.cellsDrawnForTest, drawn + 1, "the row is drawn again")
+            store.handleThreadAppend(append(" and on", to: second, base: 3, revision: 4, thread: id), connectionId: 1)
+            try check(second + " and on", "appended")
+            // The same thread again, byte for byte: only its revision counts.
+            store.handleThread(thread([reply(second + " and on")], revision: 5, id: id), connectionId: 1)
+            runFrames(0.05)
+            XCTAssertEqual(feed.cellsDrawnForTest, drawn + 2, "nothing is drawn for an equal snapshot")
+            store.handleThreadAppend(append(".", to: second + " and on", base: 5, revision: 6, thread: id), connectionId: 1)
+            try check(second + " and on.", "appended to the equal snapshot")
+            XCTAssertEqual(screen.session.client.resyncs, 0)
+        }
+    }
+}
+
 private final class StreamSession: ConnSession, @unchecked Sendable {
     let client = StreamCore(noHandle: .init())
     private(set) var connection: UInt64 = 1

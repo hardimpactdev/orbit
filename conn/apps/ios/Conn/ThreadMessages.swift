@@ -425,6 +425,6 @@ private struct SelectableTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        if view.text != text { view.text = text }
+        if ExactText(view.text) != ExactText(text) { view.text = text }
     }
 }

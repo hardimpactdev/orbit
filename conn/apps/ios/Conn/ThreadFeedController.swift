@@ -9,6 +9,8 @@ struct FeedRow {
     var signature: Int = 0
     /// Timeline ids covered by this row. A fold can change its first member across pages.
     var itemIds: [String] = []
+    /// The text the row draws and copies, to see when it is replaced (`ExactText.mayRespell`).
+    var texts: [String] = []
     let content: @MainActor () -> AnyView
 }
 
@@ -850,8 +852,12 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             return
         }
         cellsDrawnForTest += 1
-        cell.show(AnyView(content(row).id(id)))
+        // Replaced text can equal the old one to SwiftUI, which then keeps the old in the views
+        // under the row: a new identity makes them all from the exact text.
+        if cell.shown?.id == id, ExactText.mayRespell(cell.texts, row.texts) { cell.spelling += 1 }
+        cell.show(AnyView(content(row).id(FeedCell.Identity(id: id, spelling: cell.spelling))))
         cell.shown = (id, row.signature)
+        cell.texts = row.texts
     }
 
     /// The collection view may prepare a cell before it is in view, and a row out of view is not
@@ -1398,6 +1404,14 @@ final class FeedCell: UICollectionViewCell {
     private let host = UIHostingController(rootView: AnyView(EmptyView()))
     /// The row this cell draws, and the signature it was drawn from.
     var shown: (id: String, signature: Int)?
+    var texts: [String] = []
+    /// Grows when the row's text is replaced, and is part of its SwiftUI identity.
+    var spelling = 0
+
+    struct Identity: Hashable {
+        let id: String
+        let spelling: Int
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
