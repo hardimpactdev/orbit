@@ -230,9 +230,9 @@ sequenceDiagram
       %%> - No tasks.complete Operation starts while the wake is pending. A failed wake holds unknown work. On success resume under the task lock.
     end
     Note over G: Start tasks.complete under the task lock and recheck the Instance
-    alt parked without a running wake or unaccepted handoff, except a Mac with Project teardown steps
+    alt parked without a running wake at the published commit, except a Mac with Project teardown steps
       G->>D: Keep the last park capture<br/>skip the task wake, slot claim and work read
-    else awake, busy, unaccepted handoff or a Mac with teardown steps
+    else awake, busy, unpublished work or a Mac with teardown steps
       G->>I: Read unsaved work before removal<br/>task.work · see task/complete
       %%> What it does:
       %%> - wait for a running wake or request one safety wake if needed. Retry a failed read after wake for up to 30 seconds

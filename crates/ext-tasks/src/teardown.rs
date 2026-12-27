@@ -1,5 +1,6 @@
 //! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps or
-//! its implementer's last handoff was not accepted, as after a failed fixup on a published pull request.
+//! the commit it stopped at is not the published one, as after a fixup on a published pull request that failed or was not
+//! published yet.
 //! Otherwise, before completing or cancelling a task, Hub reads Conn Server's unsaved-work
 //! snapshot (`GET /api/orbit/work`, the Orbit Agent's `task.work`) and removes it only when every checkout Hub expects is
 //! there and explicitly clean, and no other checkout holds work.
@@ -176,8 +177,8 @@ fn unread(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
 fn unreadable(row: &WorkCheckout) -> String {
     format!(
         "{} could not be read ({})",
-        row.path,
-        row.reason.as_deref().unwrap_or("no work reported")
+        shown(&row.path),
+        shown(row.reason.as_deref().unwrap_or("no work reported"))
     )
 }
 
@@ -228,7 +229,7 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
             found.push("unsaved work".to_owned());
         }
         rows_dirty = true;
-        out.push(format!("{path} holds {}", found.join(", ")));
+        out.push(format!("{} holds {}", shown(path), found.join(", ")));
     }
     match work.state {
         WorkSummary::Unknown => out.push("Conn Server reported the work as unknown".to_owned()),
@@ -240,12 +241,28 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
     out
 }
 
-/// At most five of `paths`, for the message.
+/// What stands for a name that looks like a credential in a message.
+const WITHHELD: &str = "a name that looks like a credential";
+
+/// A checkout path or reason for a message: as it is when it is plain, else [`quoted`], and never a credential.
+fn shown(text: &str) -> String {
+    match quoted(text) {
+        Some(quoted) if quoted.trim_matches('"') == text => text.to_owned(),
+        Some(quoted) => quoted,
+        None => WITHHELD.to_owned(),
+    }
+}
+
+/// At most five of `paths`, each [`quoted`], for the message.
 fn listed(paths: &[String]) -> String {
     if paths.is_empty() {
         return String::new();
     }
-    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let shown: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|path| quoted(path).unwrap_or_else(|| WITHHELD.to_owned()))
+        .collect();
     let more = if paths.len() > shown.len() {
         ", …"
     } else {
@@ -311,7 +328,7 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
         if checkout.state == CheckoutState::Unknown
             || (checkout.state == CheckoutState::Dirty && !work_listed)
         {
-            unknown.push(format!("{} has an unknown work state", row.path));
+            unknown.push(format!("{} has an unknown work state", shown(&row.path)));
         }
         let task_checkout = expected
             .iter()
@@ -339,7 +356,8 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
         if changed.truncated || u64::try_from(changed.paths.len()) != Ok(changed.files) {
             unsafe_work.push(format!(
                 "{} holds {} uncommitted or untracked path(s), more than Conn Server names",
-                row.path, changed.files
+                shown(&row.path),
+                changed.files
             ));
             continue;
         }
@@ -353,12 +371,12 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
                 // Git names a folder only when it cannot list its files, such as another repository inside this one.
                 Some(name) if path.ends_with('/') => unsafe_work.push(format!(
                     "{} holds the untracked folder {name}, whose files are not listed",
-                    row.path
+                    shown(&row.path)
                 )),
                 Some(name) => pending.push(name),
                 None => unsafe_work.push(format!(
                     "{} holds an uncommitted path whose name looks like a credential",
-                    row.path
+                    shown(&row.path)
                 )),
             }
         }
@@ -501,8 +519,8 @@ async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool
     {
         return Ok(false);
     }
-    // The work of an unaccepted handoff is on no published commit: it is read before anything is removed.
-    if workflow::handoff_unresolved(task.id).await? {
+    // Work that is not known to be published may exist nowhere else: it is read before anything is removed.
+    if !workflow::parked_work_published(task.id).await? {
         return Ok(false);
     }
     Ok(facts.vm_template.is_none() || !store::has_teardown_steps(task.project_id).await?)

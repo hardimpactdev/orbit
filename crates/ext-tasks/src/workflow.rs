@@ -4170,13 +4170,23 @@ pub(crate) async fn parkable_attention(
     }
 }
 
-/// Whether the task's implementer has a turn whose handoff was not accepted: it may have left work that is neither
-/// delivered nor published. A turn the review limit holds was never sent and left none.
-pub(crate) async fn handoff_unresolved(task: i64) -> HostResult<bool> {
-    Ok(store::workflow(task).await?.is_some_and(|workflow| {
-        !workflow.review.held
-            && matches!(&workflow.step, Step::Agent(active) if active.candidate.is_none())
-    }))
+/// Whether the commit a parked task stopped at is the one Orbit published, so its Instance holds no newer work of the
+/// task: neither a delivery that was checked or approved but not published, nor what a turn without an accepted handoff
+/// left. A turn the review limit holds was never sent, so the rejected commit is the last one. Anything else is no proof.
+pub(crate) async fn parked_work_published(task: i64) -> HostResult<bool> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let last = match &workflow.step {
+        Step::Checking { commit, .. } | Step::Approved(commit) => Some(commit),
+        Step::Agent(active) if active.candidate.is_some() => active.candidate.as_ref(),
+        Step::Agent(_) if workflow.review.held => workflow.review.rejected.as_ref(),
+        Step::Agent(_) | Step::InteractiveIdle { .. } => None,
+    };
+    match last {
+        Some(commit) => publish::already_published(task, commit).await,
+        None => Ok(false),
+    }
 }
 
 /// Whether `task` is currently flagged with a parkable attention reason (used after state

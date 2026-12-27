@@ -77,7 +77,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         (
             "dirty",
             conn_server_work("dirty", &[checkout_row(WORKSPACE, &["src/lib.rs"], 0, 0)]),
-            "1 uncommitted or untracked file(s) (src/lib.rs)",
+            "1 uncommitted or untracked file(s) (\"src/lib.rs\")",
         ),
         (
             "untracked",
@@ -85,7 +85,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
                 "dirty",
                 &[checkout_row(WORKSPACE, &["notes.txt", "new/"], 0, 0)],
             ),
-            "2 uncommitted or untracked file(s) (notes.txt, new/)",
+            "2 uncommitted or untracked file(s) (\"notes.txt\", \"new/\")",
         ),
         (
             "unpushed",
@@ -659,7 +659,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
                     row["work"]["uncommitted"]["paths"] = json!(["wip.rs"]);
                 })],
             ),
-            "1 uncommitted or untracked file(s) (wip.rs)",
+            "1 uncommitted or untracked file(s) (\"wip.rs\")",
         ),
         (
             "uncommitted files beyond the list",
@@ -1207,6 +1207,158 @@ async fn task_teardown_safety_completion_keeps_the_unpublished_commit_of_a_parke
     woken(&fake).await;
     kept_after_merge(&fake, task, "1 unpushed commit(s)").await;
     assert_eq!(complete().await.unwrap_err().code, teardown::HELD);
+}
+
+/// A fix-up whose delivery was accepted on commit [`OTHER`], and whose check never reached the node: it parks with
+/// `check_failed`, and its commit is only in the Instance. Then the published head merges.
+async fn parked_check_merged() -> (i64, Arc<Fake>) {
+    let (group, fake) = waiting("awake").await;
+    feedback_round(&fake.host(), &group).await;
+    let handoff = handoff_in(&fake.prompts.lock().unwrap()[0]);
+    let thread = thread_of(group.id).await;
+    let committed = handed(&|work| work["headCommit"] = json!(OTHER));
+    *fake.work_reply.lock().unwrap() = Some(Ok(committed));
+    fake.check_results
+        .lock()
+        .unwrap()
+        .push_back(Err(Refusal::new(
+            502,
+            "instance.check_failed",
+            "The node did not answer.",
+        )));
+    let delivery = super::super::review_guard_tests::delivery_of(&commit(OTHER));
+    let files = [(handoff.as_str(), ReceiptFile::Present(delivery.to_string()))];
+    Box::pin(end_turn(&fake, &thread, "run-1", &files)).await;
+    fake.settle(fake.check_operations()[0]).await;
+    let row = tasks::find(group.id).await.unwrap();
+    assert_eq!(row.attention.unwrap().reason, AttentionReason::CheckFailed);
+    let saved = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(matches!(&saved.step, Step::Checking { commit: at, .. } if *at == commit(OTHER)));
+    // The check's end parks it, or the next look does.
+    crate::park::consider(&fake.host(), group.id).await.unwrap();
+    super::park_tests::parked(&fake).await;
+    crate::park::settled().await;
+    merge(group.id).await;
+    (group.id, fake)
+}
+
+/// An accepted delivery is not a published one: the merge of the earlier head keeps the only copy of its commit.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merge_keeps_an_accepted_commit_parked_on_a_check_error(
+    _app: Application,
+) {
+    let (task, fake) = Box::pin(parked_check_merged()).await;
+    for _ in 0..2 {
+        crate::merged::run_for_test(task).await.unwrap();
+        woken(&fake).await;
+        kept_after_merge(&fake, task, "1 unpushed commit(s)").await;
+    }
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_completion_keeps_an_accepted_commit_parked_on_a_check_error(
+    _app: Application,
+) {
+    let (task, fake) = Box::pin(parked_check_merged()).await;
+    let refused = lifecycle::close(
+        &fake.host(),
+        task,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    woken(&fake).await;
+    kept_after_merge(&fake, task, "1 unpushed commit(s)").await;
+}
+
+/// Only a parked task whose last commit is the published one may end unread, whatever step it stopped at.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_only_the_published_commit_skips_the_work_read(_app: Application) {
+    let (group, _fake) = waiting("asleep").await;
+    let checking = |sha: &str| Step::Checking {
+        handoff: 1,
+        commit: commit(sha),
+        operation: None,
+    };
+    let reviewing = |sha: &str| Step::Agent(super::super::tests::active(Some(commit(sha))));
+    for (step, published) in [
+        (Step::Approved(commit(HEAD)), true),
+        (checking(HEAD), true),
+        (reviewing(HEAD), true),
+        (Step::Approved(commit(OTHER)), false),
+        (checking(OTHER), false),
+        (reviewing(OTHER), false),
+        (Step::Agent(super::super::tests::active(None)), false),
+        (
+            Step::InteractiveIdle {
+                agent_id: 1,
+                candidate: None,
+            },
+            false,
+        ),
+    ] {
+        let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+        workflow.step = step;
+        store::save(group.id, &workflow).await.unwrap();
+        assert_eq!(
+            parked_work_published(group.id).await.unwrap(),
+            published,
+            "{:?}",
+            workflow.step
+        );
+    }
+    // A turn the review limit holds was never sent: the rejected commit is what the Instance has.
+    for (rejected, published) in [(HEAD, true), (OTHER, false)] {
+        let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+        workflow.step = Step::Agent(super::super::tests::active(None));
+        workflow.review.held = true;
+        workflow.review.rejected = Some(commit(rejected));
+        store::save(group.id, &workflow).await.unwrap();
+        assert_eq!(parked_work_published(group.id).await.unwrap(), published);
+    }
+    store::stop(group.id).await.unwrap();
+    assert!(!parked_work_published(group.id).await.unwrap());
+}
+
+/// A held end names files as quoted data and never one that looks like a credential, in the saved message and in the
+/// refusal alike.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_diagnostics_withhold_credentials_and_quote_names(_app: Application) {
+    let secret = "synthetic-private-value";
+    let nested = format!("public/TOKEN={secret}");
+    let worktree = format!("/srv/TOKEN={secret}");
+    let (group, fake) = waiting("awake").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
+        "dirty",
+        &[
+            checkout_row(WORKSPACE, &["a.rs", &nested, "b\nc.rs"], 0, 0),
+            checkout_row(&worktree, &["d.rs"], 0, 0),
+            json!({"path": worktree, "work": null, "reason": "git_failed"}),
+        ],
+    )));
+    let host = fake.host();
+    let mut messages = Vec::new();
+    for end in [lifecycle::End::Cancel, lifecycle::End::Complete] {
+        if matches!(end, lifecycle::End::Complete) {
+            merge(group.id).await;
+        }
+        let refused = lifecycle::close(&host, group.id, end, teardown::Check::Work)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, teardown::HELD);
+        messages.push(refused.message);
+        messages.push(held(&fake, group.id, "3 uncommitted").await);
+    }
+    for message in messages {
+        assert!(!message.contains(secret), "{message}");
+        assert!(
+            message.contains("(\"a.rs\", a name that looks like a credential, \"b\\nc.rs\")"),
+            "{message}"
+        );
+        assert!(!message.contains('\n'), "{message}");
+    }
 }
 
 /// A failed fix-up that left nothing behind ends once its work was read.

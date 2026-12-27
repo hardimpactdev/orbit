@@ -14,7 +14,7 @@ use conn_contract::{
 
 use crate::{
     error::{VcsError, VcsResult},
-    process::{OnLimit, ProcessError},
+    process::{GitOutput, OnLimit, ProcessError},
     repo::{self, git},
     review::{self, METADATA_MAX_BYTES, UNTRACKED_TOTALS_MAX_BYTES},
 };
@@ -98,20 +98,43 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
     status
 }
 
+/// How [`local_status_inner`] reads file names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// For a person: a new folder stands for its files, and text that is not UTF-8 is replaced.
+    Shown,
+    /// For a caller that acts on each name.
+    Exact,
+}
+
+impl Names {
+    fn text(self, out: GitOutput, cwd: &Path) -> VcsResult<String> {
+        match self {
+            Names::Shown => Ok(out.stdout_text()),
+            // The name itself stays out of the error.
+            Names::Exact => String::from_utf8(out.stdout).map_err(|_| {
+                VcsError::invalid(
+                    "GitVcsDriver.statusDetails.names",
+                    &cwd.to_string_lossy(),
+                    "A changed file has a name that is not UTF-8, so it cannot be named exactly.",
+                )
+            }),
+        }
+    }
+}
+
 pub async fn local_status(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
-    Box::pin(local_status_inner(cwd, None)).await
+    Box::pin(local_status_inner(cwd, Names::Shown)).await
 }
 
-/// [`local_status`] with each untracked file named, never only its new folder. Git still names
-/// a nested repository as a folder, with a trailing `/`. The output keeps the same byte limit.
+/// [`local_status`] with exact names: each untracked file, never only its new folder, and an
+/// error when a name is not UTF-8, as its replacement text would name no file or merge two. Git
+/// still names a nested repository as a folder, with a trailing `/`. The byte limit is the same.
 pub(crate) async fn local_status_every_file(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
-    Box::pin(local_status_inner(cwd, Some("--untracked-files=all"))).await
+    Box::pin(local_status_inner(cwd, Names::Exact)).await
 }
 
-async fn local_status_inner(
-    cwd: &Path,
-    untracked: Option<&str>,
-) -> VcsResult<VcsStatusLocalResult> {
+async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<VcsStatusLocalResult> {
     if !cwd.is_dir() {
         return Ok(non_repo_local());
     }
@@ -146,7 +169,7 @@ async fn local_status_inner(
             "--no-ahead-behind",
         ]
         .into_iter()
-        .chain(untracked),
+        .chain((names == Names::Exact).then_some("--untracked-files=all")),
     )
     .max_stdout(METADATA_MAX_BYTES, OnLimit::Fail)
     .run();
@@ -165,14 +188,14 @@ async fn local_status_inner(
         repo::Remotes::load(cwd)
     );
     let status = match status {
-        Ok(out) => parse_porcelain(&out.stdout_text()),
+        Ok(out) => parse_porcelain(&names.text(out, cwd)?),
         Err(ProcessError::Exit { stderr, .. }) if is_non_repo_stderr(&stderr) => {
             return Ok(non_repo_local());
         }
         Err(e) => return Err(e.into()),
     };
     let numstat = match numstat {
-        Ok(out) => review::parse_numstat(&out.stdout_text()),
+        Ok(out) => review::parse_numstat(&names.text(out, cwd)?),
         // No commit yet: one net diff against the empty tree, as upstream does. Staged and unstaged
         // diffs summed would count a line replaced before the first commit twice.
         Err(ProcessError::Exit { stderr, .. }) if is_unborn_stderr(&stderr) => {

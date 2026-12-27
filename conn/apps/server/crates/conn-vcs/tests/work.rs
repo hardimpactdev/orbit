@@ -120,6 +120,47 @@ async fn each_untracked_file_of_a_new_folder_is_named() {
     assert!(work.uncommitted.paths.contains(&"a-nested/".to_owned()));
 }
 
+/// Linux file names are bytes. Two that are not UTF-8 would read as one invented name, so the
+/// work is an error, which names neither, instead of a list that looks complete.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_file_name_that_is_not_utf8_is_never_replaced() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fixture::new("work-bytes");
+    write(&fx.work, "public/page.html", "<p>page</p>\n");
+    assert!(unpushed_work(&fx.work).await.is_ok());
+    let odd = |bytes: &'static [u8]| {
+        let path = fx
+            .work
+            .join("public")
+            .join(std::ffi::OsStr::from_bytes(bytes));
+        std::fs::write(path, "x\n").unwrap();
+    };
+    odd(b"odd-\xfe");
+    odd(b"odd-\xff");
+    let error = unpushed_work(&fx.work).await.unwrap_err().to_string();
+    assert!(
+        error.contains("not UTF-8") && !error.contains("odd-"),
+        "{error}"
+    );
+    // A tracked one counts the same once it changes. Unchanged, it is no work.
+    git(&fx.work, &["add", "-A"]);
+    commit_all(&fx.work, "odd names");
+    assert_eq!(
+        unpushed_work(&fx.work)
+            .await
+            .unwrap()
+            .unwrap()
+            .uncommitted
+            .files,
+        0
+    );
+    odd(b"odd-\xff\xff");
+    assert!(unpushed_work(&fx.work).await.is_err());
+    // The status of the apps still shows what it can.
+    assert!(conn_vcs::status::local_status(&fx.work).await.is_ok());
+}
+
 #[tokio::test]
 async fn a_repository_without_a_remote_counts_every_commit() {
     let dir = TempDir::new("work-local");
