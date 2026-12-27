@@ -14,7 +14,7 @@
 //!   upstream back to the container.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use orbit_power::{Paths, Power, WebProbe};
@@ -112,6 +112,40 @@ struct SleepParams {
     respect_recent_activity: bool,
 }
 
+fn timed<T>(ms: &mut u128, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    *ms = start.elapsed().as_millis();
+    result
+}
+
+#[derive(Default)]
+struct SleepTiming {
+    target: u128,
+    autostart: u128,
+    pin: u128,
+    caddy: u128,
+    power_sleep: u128,
+    owner: u128,
+}
+
+impl SleepTiming {
+    fn log(&self, instance_id: u64, frozen_only: bool, started: Instant) {
+        tracing::info!(
+            instance_id,
+            frozen_only,
+            target_ms = self.target,
+            autostart_ms = self.autostart,
+            pin_ms = self.pin,
+            caddy_ms = self.caddy,
+            power_sleep_ms = self.power_sleep,
+            owner_ms = self.owner,
+            total_ms = started.elapsed().as_millis(),
+            "instance sleep"
+        );
+    }
+}
+
 /// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
 pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     let p: SleepParams = parse(params)?;
@@ -130,23 +164,34 @@ pub fn sleep_frozen(ctx: &Context, params: &Value) -> Result<Value, orbit_proto:
             "A freeze-only sleep puts a development Instance to sleep on request only.",
         ));
     }
+    let started = Instant::now();
+    let mut timing = SleepTiming::default();
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
-    locked(power, &id, || {
+    let result = locked(power, &id, || {
         if !power.target_exists(&id) {
             return Err(format!("container {} not found", container_name(p.instance_id)).into());
         }
+        timing.target = started.elapsed().as_millis();
         if let Some(ip) = &p.address {
             let project = project_of(&ctx.roles, p.instance_id)?;
-            super::pin_address(&project, &container_name(p.instance_id), ip)?;
+            timed(&mut timing.pin, || {
+                super::pin_address(&project, &container_name(p.instance_id), ip)
+            })?;
         }
         sleep_with(
-            || swap(&ctx.roles, p.instance_id, true),
-            || power.sleep_frozen(&id, orbit_proto::action::INSTANCE_SLEEP_FROZEN),
+            || timed(&mut timing.caddy, || swap(&ctx.roles, p.instance_id, true)),
+            || {
+                timed(&mut timing.power_sleep, || {
+                    power.sleep_frozen(&id, orbit_proto::action::INSTANCE_SLEEP_FROZEN)
+                })
+            },
             || power.target_running(&id),
             || swap(&ctx.roles, p.instance_id, false),
         )
-    })
+    });
+    timing.log(p.instance_id, true, started);
+    result
 }
 
 fn sleep_instance(
@@ -154,8 +199,13 @@ fn sleep_instance(
     p: &SleepParams,
     idle: bool,
 ) -> Result<Value, orbit_proto::ActionError> {
-    let result = sleep_inner(ctx, p, idle);
-    crate::executor::roles::egress::owners::refresh(&ctx.roles);
+    let started = Instant::now();
+    let mut timing = SleepTiming::default();
+    let result = sleep_inner(ctx, p, idle, &mut timing);
+    timed(&mut timing.owner, || {
+        crate::executor::roles::egress::owners::refresh(&ctx.roles)
+    });
+    timing.log(p.instance_id, false, started);
     result
 }
 
@@ -163,10 +213,12 @@ fn sleep_inner(
     ctx: &Context,
     p: &SleepParams,
     idle: bool,
+    timing: &mut SleepTiming,
 ) -> Result<Value, orbit_proto::ActionError> {
     if p.production {
-        return sleep_live(ctx, p.instance_id);
+        return sleep_live(ctx, p.instance_id, timing);
     }
+    let target = Instant::now();
     let agent_exempt = ctx.hibernation.never_sleep.contains(&p.instance_id);
     if p.automatic {
         if agent_exempt {
@@ -212,22 +264,36 @@ fn sleep_inner(
         }
         let project = project_of(&ctx.roles, p.instance_id)?;
         let container = container_name(p.instance_id);
+        timing.target = target.elapsed().as_millis();
         if p.disable_autostart && !agent_exempt {
-            let _ = super::incus::set_boot_autostart(&project, &container, Some(false))?;
+            let _ = timed(&mut timing.autostart, || {
+                super::incus::set_boot_autostart(&project, &container, Some(false))
+            })?;
         }
         if let Some(ip) = &p.address {
-            super::pin_address(&project, &container, ip)?;
+            timed(&mut timing.pin, || {
+                super::pin_address(&project, &container, ip)
+            })?;
         }
         sleep_with(
-            || swap(&ctx.roles, p.instance_id, true),
-            || power.sleep(&id, orbit_proto::action::INSTANCE_SLEEP),
+            || timed(&mut timing.caddy, || swap(&ctx.roles, p.instance_id, true)),
+            || {
+                timed(&mut timing.power_sleep, || {
+                    power.sleep(&id, orbit_proto::action::INSTANCE_SLEEP)
+                })
+            },
             || power.target_running(&id),
             || swap(&ctx.roles, p.instance_id, false),
         )
     })
 }
 
-fn sleep_live(ctx: &Context, instance_id: u64) -> Result<Value, orbit_proto::ActionError> {
+fn sleep_live(
+    ctx: &Context,
+    instance_id: u64,
+    timing: &mut SleepTiming,
+) -> Result<Value, orbit_proto::ActionError> {
+    let target = Instant::now();
     let live = super::live(ctx, instance_id)?.ok_or("instance has no live release")?;
     let id = live_power_id(&live.name)?;
     let power = power(&ctx.roles)?;
@@ -251,18 +317,25 @@ fn sleep_live(ctx: &Context, instance_id: u64) -> Result<Value, orbit_proto::Act
                 Ok(state.wake_at.get(&instance_id).copied())
             })??
         };
+        timing.target = target.elapsed().as_millis();
         sleep_with(
             || {
-                caddy::block_on(
-                    crate::executor::roles::caddy::node(&ctx.roles).swap_upstream(
-                        instance_id,
-                        Some(Dial::unix(&wake_socket(&ctx.roles))),
-                        at,
-                    ),
-                )?
-                .map(drop)
+                timed(&mut timing.caddy, || {
+                    caddy::block_on(
+                        crate::executor::roles::caddy::node(&ctx.roles).swap_upstream(
+                            instance_id,
+                            Some(Dial::unix(&wake_socket(&ctx.roles))),
+                            at,
+                        ),
+                    )?
+                    .map(drop)
+                })
             },
-            || power.sleep(id, orbit_proto::action::INSTANCE_SLEEP),
+            || {
+                timed(&mut timing.power_sleep, || {
+                    power.sleep(id, orbit_proto::action::INSTANCE_SLEEP)
+                })
+            },
             || power.target_running(id),
             || swap(&ctx.roles, instance_id, false),
         )
@@ -767,6 +840,7 @@ impl WakeParams {
             websocket_env: self.websocket_env.as_ref(),
             // With `conn`, `ensure_ready` follows the wake and reconciles Conn Server itself.
             conn: !self.conn,
+            ensure_conn: self.conn,
             ..Wake::headless(Visitors::Release)
         }
     }
@@ -832,14 +906,26 @@ fn wake_container_with_ready(
     wake: Wake<'_>,
     on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    let started = Instant::now();
+    let mut power_lock_ms = 0;
+    let mut wake_ms = 0;
+    let mut owner_ms = 0;
+    let mut systemd_ms = 0;
+    let mut env_ms = 0;
+    let mut php_bridge_ms = 0;
+    let mut second_resume_ms = 0;
+    let mut runtime_env_ms = 0;
+    let mut model_sync_ms = 0;
+    let mut conn_ms = 0;
+    let mut provider_refresh_ms = 0;
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
     let project = project_of(&ctx.roles, instance_id)?;
     let name = container_name(instance_id);
-    let wait = std::time::Instant::now();
-    let result = locked(power, &id, || {
-        let power_lock_ms = wait.elapsed().as_millis();
-        let wake_start = std::time::Instant::now();
+    let wait = Instant::now();
+    let mut result = locked(power, &id, || {
+        power_lock_ms = wait.elapsed().as_millis();
+        let wake_start = Instant::now();
         let env = wake_env(wake.env, pending::read(&ctx.roles, instance_id)?);
         let staged = super::environment::pending_websocket(&ctx.roles, instance_id)?;
         let websocket_env = match (wake.websocket_env, staged.as_ref()) {
@@ -912,20 +998,15 @@ fn wake_container_with_ready(
                 }
             },
         );
-        let wake_ms = wake_start.elapsed().as_millis();
-        let owners = std::time::Instant::now();
+        wake_ms = wake_start.elapsed().as_millis();
+        let owners = Instant::now();
         crate::executor::roles::egress::owners::refresh(&ctx.roles);
-        tracing::info!(
-            instance_id,
-            power_lock_ms,
-            wake_ms,
-            owner_ms = owners.elapsed().as_millis(),
-            "wake refreshed"
-        );
+        owner_ms = owners.elapsed().as_millis();
         let woke = woke.and_then(|(how, outcome)| {
             if how != "booted" && (env.is_some() || websocket_env.is_some()) {
-                wait_systemd(&project, &name)?;
+                timed(&mut systemd_ms, || wait_systemd(&project, &name))?;
             }
+            let env_start = Instant::now();
             if let Some(websocket_env) = websocket_env {
                 super::environment::apply_websocket(ctx, instance_id, websocket_env)?;
             }
@@ -933,11 +1014,14 @@ fn wake_container_with_ready(
                 // The file and the dev servers follow the domain before any visitor reaches the app.
                 apply_dev_env(ctx, instance_id, &project, &name, env)?;
             }
+            env_ms = env_start.elapsed().as_millis();
             // A frozen Instance was skipped by app-dev. Reconcile before releasing held visits.
             let bridge_changed = wake.probe != WebProbe::NotConfigured
-                && super::php_bridge::existing(&ctx.roles.prefix, &project, &name, true)?;
+                && timed(&mut php_bridge_ms, || {
+                    super::php_bridge::existing(&ctx.roles.prefix, &project, &name, true)
+                })?;
             if env.is_some() || websocket_env.is_some() || bridge_changed {
-                resume(strict_probe)?;
+                timed(&mut second_resume_ms, || resume(strict_probe))?;
             }
             Ok((how, outcome.receipt))
         });
@@ -966,11 +1050,22 @@ fn wake_container_with_ready(
                         Ok(())
                     },
                 )?;
-                refresh_resumed(how, instance_id, || {
-                    super::rebind::refresh_running_runtime_env(ctx, &project, &name)
+                timed(&mut runtime_env_ms, || {
+                    refresh_resumed(how, instance_id, || {
+                        super::rebind::refresh_running_runtime_env(ctx, &project, &name)
+                    })
                 });
                 if how == "resumed"
-                    && let Err(error) = super::rebind::sync_running_model_env(ctx, &project, &name)
+                    && let Err(error) = timed(&mut model_sync_ms, || {
+                        super::rebind::sync_running_model_env_changed(ctx, &project, &name)
+                    })
+                    .map(|restarted| {
+                        if !restarted {
+                            timed(&mut provider_refresh_ms, || {
+                                refresh_providers(ctx, &project, &name, instance_id)
+                            });
+                        }
+                    })
                 {
                     if released_early {
                         // Visits are already serving and Caddy is swapped; do not suppress the Awake notice.
@@ -998,6 +1093,7 @@ fn wake_container_with_ready(
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
     if let Ok((how, _)) = &result {
+        let conn_start = Instant::now();
         wake.reconcile_conn(how, instance_id, || {
             super::conn::reconcile_resumed(
                 &ctx.roles.effective(),
@@ -1007,8 +1103,55 @@ fn wake_container_with_ready(
                 &ctx.deferred_conn_servers,
             )
         });
+        if wake.ensure_conn {
+            result = result.and_then(|out| {
+                let project = project_of(&ctx.roles, instance_id)?;
+                super::conn::ensure_ready(
+                    &ctx.roles.effective(),
+                    &project,
+                    &name,
+                    instance_id,
+                    &ctx.deferred_conn_servers,
+                )?;
+                Ok(out)
+            });
+        }
+        conn_ms = conn_start.elapsed().as_millis();
     }
+    let (how, restore) = result
+        .as_ref()
+        .map(|(how, receipt)| (*how, receipt.restore.as_str()))
+        .unwrap_or(("failed", ""));
+    tracing::info!(
+        instance_id,
+        how,
+        restore,
+        power_lock_ms,
+        wake_ms,
+        owner_ms,
+        systemd_ms,
+        env_ms,
+        php_bridge_ms,
+        second_resume_ms,
+        runtime_env_ms,
+        model_sync_ms,
+        conn_ms,
+        provider_refresh_ms,
+        total_ms = started.elapsed().as_millis(),
+        "wake refreshed"
+    );
     result
+}
+
+fn refresh_providers(ctx: &Context, project: &str, name: &str, id: u64) {
+    let s = ctx.roles.effective();
+    let available = super::super::roles::runtime::installed_agent_drivers(&s);
+    if !available.is_empty()
+        && let Err(error) =
+            super::conn::refresh_providers_if_needed(&s, project, name, id, &available, false)
+    {
+        tracing::warn!(instance = id, %error, "Conn provider discovery refresh failed during model sync");
+    }
 }
 
 /// Releases the visits a wake held, after `mail` brought the container's mail path up to date: a switch may have removed
@@ -1081,6 +1224,8 @@ pub(super) struct Wake<'a> {
     mail: bool,
     /// Whether the wake reconciles the Conn Server of a container it resumed.
     conn: bool,
+    /// A task wake also requires an answer on the published address.
+    ensure_conn: bool,
 }
 
 impl Wake<'_> {
@@ -1128,6 +1273,7 @@ impl Wake<'_> {
             visitors,
             mail: true,
             conn: true,
+            ensure_conn: false,
         }
     }
 }
@@ -1240,16 +1386,6 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
     let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, p.wake())?;
-    if !p.production && p.conn {
-        let project = project_of(&ctx.roles, p.instance_id)?;
-        super::conn::ensure_ready(
-            &ctx.roles.effective(),
-            &project,
-            &container_name(p.instance_id),
-            p.instance_id,
-            &ctx.deferred_conn_servers,
-        )?;
-    }
     if !p.production && p.restore_autostart {
         let project = project_of(&ctx.roles, p.instance_id)?;
         let _ = super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None)?;
