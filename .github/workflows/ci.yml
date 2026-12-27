@@ -1176,10 +1176,6 @@ jobs:
                 cp "$target_dir/release/orbit-hub" assets/orbit-hub
                 ./assets/orbit-hub --version | grep -Fx "orbit-hub $GITHUB_SHA"
                 mv assets/orbit-hub "assets/$asset"
-                # The same bytes under the name Hubs, Agents and rollbacks from before the rename resolve.
-                former="orbit-gateway-$GITHUB_SHA-linux-x86_64"
-                cp "assets/$asset" "assets/$former"
-                (cd assets && sha256sum "$former" > "$former.sha256")
                 ;;
               orbit-dns)
                 cp "$target_dir/release/orbit-dns" assets/orbit-dns
@@ -1540,7 +1536,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BINARIES: ${{ needs.plan.outputs.releases }}
-        run: python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
+        run: |
+          set -euo pipefail
+          # github.py publishes the Hub under both of its HUB_NAMES. Copy the former name here, so the build hands
+          # over one binary instead of two.
+          hub=$(find assets -type f -name "orbit-hub-$GITHUB_SHA-linux-x86_64")
+          if [[ -n "$hub" ]]; then
+            former="orbit-gateway-$GITHUB_SHA-linux-x86_64"
+            cp "$hub" "${hub%/*}/$former"
+            (cd "${hub%/*}" && sha256sum "$former" > "$former.sha256")
+          fi
+          python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
 
   apple-signing-inputs:
     name: Apple signing inputs
@@ -1675,6 +1681,46 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+
+  # The Hub releases the Linux Hub and Agent once this passes (`LINUX_CHECK` in
+  # crates/hub-projects/src/github/release.rs). It proves every selected check and the compatible Linux
+  # pairs on builds-main, and never waits for the Apple signing inputs: those keep Required checks for macOS.
+  linux-deploy-ready:
+    name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'Linux deploy ready' || 'Linux deployment gate inactive' }}
+    needs: [plan, verdict, publish]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require successful main checks and publication
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          VERDICT_RESULT: ${{ needs.verdict.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLISH_WANTED: ${{ needs.plan.outputs.publish == 'true' && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true') }}
+        run: |
+          set -euo pipefail
+          echo "plan=$PLAN_RESULT verdict=$VERDICT_RESULT publish=$PUBLISH_RESULT wanted=$PUBLISH_WANTED"
+          [[ "$PLAN_RESULT" == "success" ]]
+          [[ "$VERDICT_RESULT" == "success" ]]
+          if [[ "$PUBLISH_WANTED" == "true" ]]; then
+            [[ "$PUBLISH_RESULT" == "success" ]]
+          else
+            [[ "$PUBLISH_RESULT" == "skipped" ]]
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          persist-credentials: false
+      - name: Require compatible builds-main runtime pairs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSTUP_AUTO_INSTALL: "1"
+        run: python3 tools/main_deploy_ready.py
 
   # Orbit requires every matching check on a SHA to pass. Give skipped runs on other events
   # a different name so a merge group sharing the main commit cannot block deployment.

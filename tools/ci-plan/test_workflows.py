@@ -412,22 +412,48 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (tmp / "assets").iterdir()), [asset, f"{asset}.sha256"])
         self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{asset}.sha256"],
                                         cwd=tmp / "assets", capture_output=True).returncode, 0)
-        # The Hub and orbit-dns in one build: the Hub's one binary under both of its names, each with its checksum.
+        # The Hub and orbit-dns in one build: each binary once, with its checksum.
         run, tmp, sha = self.run_linux_release_build(["orbit-hub", "orbit-dns"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((tmp / "cargo.log").read_text(),
                          "build --locked --release -p orbit-hub --bin orbit-hub -p orbit-dns --bin orbit-dns\n")
-        hub, former = (f"{name}-{sha}-linux-x86_64" for name in ("orbit-hub", "orbit-gateway"))
+        hub = f"orbit-hub-{sha}-linux-x86_64"
         self.assertEqual({p.name for p in (tmp / "assets").iterdir()},
-                         {name + ext for name in (hub, former, asset) for ext in ("", ".sha256")})
-        self.assertEqual((tmp / "assets" / hub).read_bytes(), (tmp / "assets" / former).read_bytes())
-        self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{hub}.sha256", f"{former}.sha256"],
+                         {name + ext for name in (hub, asset) for ext in ("", ".sha256")})
+        self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{hub}.sha256"],
                                         cwd=tmp / "assets", capture_output=True).returncode, 0)
         run, _, _ = self.run_linux_release_build(["orbit-hub"], embed=False)
         self.assertNotEqual(run.returncode, 0)
         # A binary without the commit embedded fails the smoke check.
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
+
+    def test_publish_hands_github_py_the_hub_under_every_name_it_requires(self):
+        step = next(s for s in self.jobs["publish"]["steps"]
+                    if s.get("name") == "Upload the commit assets to builds-main")
+        sha = "a" * 40
+        for binary, names in [("orbit-hub", github.HUB_NAMES), ("orbit-dns", ("orbit-dns",))]:
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
+                tmp = Path(folder)
+                built = tmp / "assets" / "release-linux-attempt-1"
+                built.mkdir(parents=True)
+                (built / f"{binary}-{sha}-linux-x86_64").write_bytes(b"binary")
+                (tmp / "bin").mkdir()
+                fake = tmp / "bin" / "python3"
+                fake.write_text('#!/bin/sh\necho "$@" > "$PUBLISHED"\n')
+                fake.chmod(0o755)
+                env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "GITHUB_SHA": sha,
+                       "BINARIES": json.dumps([binary]), "PUBLISHED": str(tmp / "published")}
+                run = subprocess.run([linux_bash(), "-c", step["run"]], cwd=tmp, env=env, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual((tmp / "published").read_text(),
+                                 f'tools/ci-plan/github.py publish assets {sha} ["{binary}"]\n')
+                found = {p.name: p.read_bytes() for p in built.iterdir() if p.suffix != ".sha256"}
+                self.assertEqual(found, {f"{name}-{sha}-linux-x86_64": b"binary" for name in names})
+                for name in names[1:]:
+                    self.assertEqual(subprocess.run(
+                        ["sha256sum", "--check", "--strict", f"{name}-{sha}-linux-x86_64.sha256"],
+                        cwd=built, capture_output=True).returncode, 0)
 
     def test_a_dns_only_main_push_builds_and_publishes_linux_only(self):
         from test_publishing import required, simulate_ci
@@ -450,17 +476,53 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.ci["on"]["push"], {"branches": ["main"]})
         self.assertNotIn("paths", str(self.ci["on"]))
 
-    def test_main_deploy_ready_name_and_condition(self):
-        job = self.jobs["main-deploy-ready"]
-        self.assertIn("always()", job["if"])
-        for event, ref in product(("push", "pull_request", "merge_group", "workflow_dispatch"),
-                                  ("refs/heads/main", "refs/heads/topic")):
-            with self.subTest(event=event, ref=ref):
-                context = {"github.event_name": event, "github.ref": ref}
-                active = event == "push" and ref == "refs/heads/main"
-                self.assertEqual(eval_github_expression(job["if"], context), active)
-                self.assertEqual(str(eval_github_expression(job["name"], context)),
-                                 "Main deploy ready" if active else "Deployment gate inactive")
+    def test_deploy_ready_names_and_conditions(self):
+        for key, ready, inactive in [
+            ("main-deploy-ready", "Main deploy ready", "Deployment gate inactive"),
+            ("linux-deploy-ready", "Linux deploy ready", "Linux deployment gate inactive"),
+        ]:
+            job = self.jobs[key]
+            self.assertIn("always()", job["if"])
+            for event, ref in product(("push", "pull_request", "merge_group", "workflow_dispatch"),
+                                      ("refs/heads/main", "refs/heads/topic")):
+                with self.subTest(job=key, event=event, ref=ref):
+                    context = {"github.event_name": event, "github.ref": ref}
+                    active = event == "push" and ref == "refs/heads/main"
+                    self.assertEqual(eval_github_expression(job["if"], context), active)
+                    self.assertEqual(str(eval_github_expression(job["name"], context)),
+                                     ready if active else inactive)
+
+    def test_linux_deploy_ready_waits_for_checks_and_publication_but_never_for_apple_signing(self):
+        job = self.jobs["linux-deploy-ready"]
+        self.assertEqual(set(job["needs"]), {"plan", "verdict", "publish"})
+        upstream, queue = set(), list(job["needs"])
+        while queue:
+            name = queue.pop()
+            if name not in upstream:
+                upstream.add(name)
+                needs = self.jobs[name].get("needs", [])
+                queue += [needs] if isinstance(needs, str) else needs
+        self.assertNotIn("apple-signing-inputs", upstream)
+        self.assertNotIn("required", upstream)
+        # The Hub waits for exactly this name.
+        source = (ROOT / "crates/hub-projects/src/github/release.rs").read_text()
+        self.assertIn('pub const LINUX_CHECK: &str = "Linux deploy ready";', source)
+        step, checkout, assets = job["steps"]
+        self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
+        self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
+        results = ("success", "failure", "cancelled", "skipped")
+        for plan, verdict, publish, wanted in product(results, results, results, ("true", "false")):
+            with self.subTest(plan=plan, verdict=verdict, publish=publish, wanted=wanted):
+                env = {"PLAN_RESULT": plan, "VERDICT_RESULT": verdict, "PUBLISH_RESULT": publish,
+                       "PUBLISH_WANTED": wanted, "PATH": os.environ["PATH"]}
+                run = subprocess.run([linux_bash(), "-c", step["run"]], env=env, capture_output=True, text=True)
+                ready = plan == verdict == "success" and publish == ("success" if wanted == "true" else "skipped")
+                self.assertEqual(run.returncode == 0, ready, run.stderr)
+        for changed, switch in product((True, False), (True, False)):
+            context = {"needs.plan.outputs.publish": str(switch).lower(),
+                       "needs.plan.outputs.hub_changed": str(changed).lower(),
+                       "needs.plan.outputs.agent_changed": "false", "needs.plan.outputs.dns_changed": "false"}
+            self.assertEqual(bool(eval_github_expression(step["env"]["PUBLISH_WANTED"], context)), changed and switch)
 
     def test_main_deploy_ready_results(self):
         job = self.jobs["main-deploy-ready"]
@@ -480,16 +542,19 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(run.returncode == 0, ready, run.stderr)
 
     def test_main_deploy_ready_is_downstream_only(self):
-        self.assertEqual(self.jobs["main-deploy-ready"]["permissions"],
-                         {"contents": "read", "actions": "read"})
+        gates = {"main-deploy-ready", "linux-deploy-ready"}
+        for gate_job in gates:
+            self.assertEqual(self.jobs[gate_job]["permissions"], {"contents": "read", "actions": "read"})
         graph = TopologicalSorter()
         for name, job in self.jobs.items():
             needs = job.get("needs", [])
             graph.add(name, *([needs] if isinstance(needs, str) else needs))
-        self.assertEqual(list(graph.static_order())[-1], "main-deploy-ready")
+        self.assertEqual(len(list(graph.static_order())), len(self.jobs))
+        for name, job in self.jobs.items():
+            self.assertTrue(gates.isdisjoint(job.get("needs", [])), name)
 
     def test_every_check_job_runs_exactly_when_selected(self):
-        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready",
+        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", "linux-deploy-ready",
                                            gate.VERDICT_JOB},
                          set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
@@ -503,7 +568,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(required["name"], github.CHECK)
         self.assertEqual(required["if"], "always()")
         self.assertEqual(set(required["needs"]),
-                         set(self.jobs) - {"required", "main-deploy-ready"})
+                         set(self.jobs) - {"required", "main-deploy-ready", "linux-deploy-ready"})
         steps = {step.get("name"): step for step in required["steps"]}
         verify = steps["Verify every stage"]
         self.assertEqual(verify["run"], "python3 tools/ci-plan/gate.py")

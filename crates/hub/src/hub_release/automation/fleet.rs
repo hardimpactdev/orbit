@@ -99,7 +99,7 @@ const REPLICA_TRANSFER_RETRY_DELAYS: [Duration; 3] = [
 ];
 
 /// Allow a full `instance.check` plus ten minutes for the order to finish draining.
-const ACTIVE_ORDER_RETRY_DELAY: Duration = Duration::from_secs(60);
+const ACTIVE_ORDER_RETRY_DELAY: Duration = Duration::from_secs(15);
 const ACTIVE_ORDER_RETRIES: usize = (orbit_proto::instance_check::CHECK_BUDGET.as_secs() + 10 * 60)
     .div_ceil(ACTIVE_ORDER_RETRY_DELAY.as_secs()) as usize;
 
@@ -258,6 +258,16 @@ fn show_latest<S: serde::Serializer>(
 impl State {
     pub(super) fn hub_changed(&self, sha: &str) -> bool {
         self.last_rolled_out_hub_sha.as_deref() != Some(sha)
+    }
+
+    /// Whether the rollout of Hub `sha` only waits for nodes that other work holds: a busy agent swap waits for its
+    /// retry, or admission waits for a lock. A rollout that failed in any other way keeps its turn, so its retries
+    /// still end in a pause.
+    pub(super) fn waits_for_nodes(&self, sha: &str) -> bool {
+        self.latest.as_ref().is_some_and(|latest| {
+            latest.hub_sha == sha
+                && (latest.status == Status::Busy || latest.is_busy_swap_deferred())
+        })
     }
 
     /// Whether the last fleet converge that succeeded for this Hub and agent target reached every one of
@@ -431,6 +441,17 @@ async fn save(rollout: &Rollout) -> Result<()> {
         super::pause_fleet(&rollout.hub_sha, rollout.error_code.as_deref()).await?;
     }
     Ok(())
+}
+
+/// Whether any `node.converge` is queued or running, the rollout's own or another.
+pub(super) async fn converge_open() -> Result<bool> {
+    Ok(db::sql(
+        "SELECT 1 FROM operations WHERE kind = ?1 AND status IN ('queued', 'running') LIMIT 1",
+    )?
+    .bind(orbit_proto::action::NODE_CONVERGE)
+    .select_one()
+    .await?
+    .is_some())
 }
 
 /// Reconcile a recorded Operation even when automation was disabled while it ran.
@@ -696,7 +717,7 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
         return None;
     }
     // A resent duplicate can remain unacknowledged for up to ACK_WAIT (30 s)
-    // after the check finishes, adding at most one extra poll.
+    // after the check finishes, adding at most two extra polls.
     let counts = futures::future::join_all(
         last.nodes
             .keys()

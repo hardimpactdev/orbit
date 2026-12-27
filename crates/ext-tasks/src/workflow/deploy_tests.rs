@@ -855,3 +855,44 @@ async fn clock_skew_never_reorders_a_rollback_and_a_verified_release(_app: Appli
     assert_eq!(state.release_id.as_deref(), Some("deployment:4"));
     assert!(state.deployed_at.is_some());
 }
+
+/// The serving Hub release, reported again at a later main commit that needed no build of its own, verifies the merges
+/// up to that commit, and only those.
+#[laravel::test(app = app)]
+async fn a_hub_release_reported_at_a_later_commit_verifies_merges_without_a_build(
+    _app: Application,
+) {
+    const HEAD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const SERVING: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let docs_only = merged_task(Some(MERGE)).await;
+    let later = merged_task(Some(OLDER)).await;
+    *fake.release_projects.lock().unwrap() = vec![1];
+    knows(
+        &fake,
+        &[
+            (MERGE, SERVING, false),
+            (OLDER, SERVING, false),
+            (MERGE, HEAD, true),
+            (OLDER, HEAD, false),
+        ],
+    );
+    let verified = |target| {
+        event(
+            DeploymentSource::HubRelease,
+            "hub_release:7",
+            DeploymentOutcome::Verified,
+            Some(target),
+            None,
+        )
+    };
+    settle(&host, &verified(SERVING)).await;
+    assert_eq!(deploy_state(docs_only).await.outcome, None);
+    settle(&host, &verified(HEAD)).await;
+    let state = deploy_state(docs_only).await;
+    assert_eq!(state.outcome.as_deref(), Some("verified"));
+    assert_eq!(state.commit.as_deref(), Some(HEAD));
+    assert_eq!(state.release_id.as_deref(), Some("hub_release:7"));
+    assert_eq!(deploy_state(later).await.outcome, None);
+}

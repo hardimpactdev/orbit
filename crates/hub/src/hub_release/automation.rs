@@ -38,6 +38,7 @@ use orbit_hub_core::{
 };
 use orbit_proto::macos_signing::is_valid_source_commit;
 
+mod deployed_head;
 pub(super) mod fleet;
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
@@ -84,6 +85,23 @@ fn resolve_source_retry(
         backoff.reset();
         Work::Idle
     }
+}
+
+/// When the next Hub release may start after its last downloads broke off, on the [`SOURCE_RETRY_BACKOFFS`] schedule.
+/// Read from the release records, so neither a webhook nor a Hub restart shortens the wait.
+async fn download_retry() -> Result<Option<Instant>> {
+    let Some((failures, last)) =
+        records::unavailable_downloads(SOURCE_RETRY_BACKOFFS.len()).await?
+    else {
+        return Ok(None);
+    };
+    let due = last
+        + chrono::TimeDelta::from_std(SOURCE_RETRY_BACKOFFS[failures - 1])
+            .map_err(|err| laravel::Error::msg(err.to_string()))?;
+    Ok((due - Utc::now())
+        .to_std()
+        .ok()
+        .map(|wait| Instant::now() + wait))
 }
 
 fn source_error_work(error: &github::GitHubError) -> Work {
@@ -393,7 +411,8 @@ async fn clear_fleet_pause(expected_revision: i64) -> Result<bool> {
 }
 
 pub(crate) async fn settled(node: &str, record: &Record) -> Result<()> {
-    if matches!(record.outcome, Outcome::SwitchedBack | Outcome::Failed) {
+    let download_unavailable = record.download_unavailable();
+    if matches!(record.outcome, Outcome::SwitchedBack | Outcome::Failed) && !download_unavailable {
         pause(node, record, PauseReason::ReleaseFailed).await?;
     }
     if record.trigger == Trigger::Auto
@@ -402,6 +421,8 @@ pub(crate) async fn settled(node: &str, record: &Record) -> Result<()> {
     {
         tick.result = if record.outcome == Outcome::Verified {
             TickResult::Released
+        } else if download_unavailable {
+            TickResult::SourceUnavailable
         } else {
             TickResult::Failed
         };
@@ -488,7 +509,7 @@ pub(crate) async fn webhook(
                 ..
             } => {
                 conclusion == "success"
-                    && name == &release.source.check
+                    && release.source.releases_on(name)
                     && branch.as_deref() == Some(BRANCH)
             }
             Event::Release { tag } => tag == BUILDS_TAG,
@@ -1315,6 +1336,7 @@ pub(crate) async fn run(app_state: AppState, release: super::Service) {
         // non-blocking, single-flight coalesced, error-isolated background task on every webhook
         // wakeup and periodic tick so Conn Server sync never delays Hub/Agent/Signing rollouts.
         conn_server_auto::spawn_reconcile(app_state.clone(), release.clone());
+        deployed_head::spawn(app_state.clone(), release.clone());
         let handover_sha = pending_auto_handover_sha(&release).await;
         let webhook_configured =
             match db::github::webhook_events_ready(db::github::RELEASE_EVENTS).await {
@@ -1900,6 +1922,9 @@ where
     };
 
     let agent_sha = if let Some(pause) = fleet_pause {
+        if let Some(due) = download_retry().await? {
+            return Ok(Work::RetrySource(due));
+        }
         let inspection = match inspect(sha.clone(), records::failed_commits().await?).await {
             Ok(inspection) => inspection,
             Err(error) => {
@@ -1992,7 +2017,8 @@ where
         gate.revision = before.revision + 1;
         Some(new_agent)
     } else {
-        // Finish a verified automatic handover before admitting another Hub release.
+        // Finish a verified automatic handover before admitting another Hub release, unless that handover only waits
+        // for busy nodes: the newer release then brings its own.
         let handover = before.fleet.hub_changed(sha)
             && records::verified(sha)
                 .await?
@@ -2001,11 +2027,20 @@ where
                 .await?
                 .iter()
                 .any(|node| fleet::eligible(app_state, node) && fleet::converges(node));
-        if !handover {
+        let waiting = handover && before.fleet.waits_for_nodes(sha);
+        let download_retry = download_retry().await?;
+        if !handover && let Some(due) = download_retry {
+            return Ok(Work::RetrySource(due));
+        }
+        if download_retry.is_none() && (!handover || waiting) {
             let inspection = inspect(sha.clone(), records::failed_commits().await?).await;
             let work = db::transaction(async |_| {
                 if !gate.open().await? {
                     return Ok(Some(Work::Idle));
+                }
+                // Never restart the Hub under a converge that runs.
+                if waiting && fleet::converge_open().await? {
+                    return Ok(None);
                 }
                 match inspection {
                     Ok(inspection) => {
@@ -2622,6 +2657,100 @@ mod tests {
         .unwrap();
         assert!(matches!(work, Work::Hub(_)));
         assert!(!is_paused().await.unwrap());
+    }
+
+    /// Settles the admitted release of [`GREEN`] as failed with `code`, `ago` seconds in the past.
+    async fn fail_release(op: &mut Operation, code: &str, ago: i64) {
+        let failed = super::super::ResultRecord::failed(code, "test".into());
+        super::super::finish_hub_release(op, Ok(json!(failed)))
+            .await
+            .unwrap();
+        db::sql("UPDATE hub_releases SET updated_at = ?2 WHERE operation_id = ?1")
+            .unwrap()
+            .bind(op.id.to_string())
+            .bind(db::ts(Utc::now() - chrono::TimeDelta::seconds(ago)))
+            .update()
+            .await
+            .unwrap();
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_broken_off_download_retries_the_same_commit_and_only_a_bad_build_pauses(
+        app: Application,
+    ) {
+        use super::super::{HUB_DOWNLOAD_UNAVAILABLE, prepare_error};
+        use anyhow::Context as _;
+        use github::GitHubError;
+
+        // The code follows the download's own error, through the context that names it.
+        for (error, code) in [
+            (GitHubError::Unavailable, HUB_DOWNLOAD_UNAVAILABLE),
+            (
+                GitHubError::Invalid("release asset checksum"),
+                "hub.release_prepare_failed",
+            ),
+            (GitHubError::Missing, "hub.release_prepare_failed"),
+        ] {
+            let failed = Err::<(), _>(error).context("download").unwrap_err();
+            assert_eq!(prepare_error(&failed), code);
+        }
+
+        record_serving().await;
+        let app_state = crate::api::tests::state(&app).await;
+        change(Change::Enable).await.unwrap();
+        let admit = async || {
+            tick(
+                &app_state,
+                || Some(CURRENT.into()),
+                async |_, failed: HashSet<String>| {
+                    assert!(failed.is_empty(), "the commit stays a candidate");
+                    Ok(Inspection {
+                        head: GREEN.into(),
+                        green: Some(GREEN.into()),
+                    })
+                },
+                async |_| panic!("the Hub release comes first"),
+                async |_, _| panic!("unexpected pin lookup"),
+            )
+            .await
+            .unwrap()
+        };
+        for wait in [60_u64, 120, 300, 900, 900] {
+            let Work::Hub(mut op) = admit().await else {
+                panic!("the commit is released again once its wait is over");
+            };
+            fail_release(&mut op, HUB_DOWNLOAD_UNAVAILABLE, 0).await;
+            let after = state().await.unwrap();
+            assert!(after.pause.is_none());
+            assert_eq!(
+                after.last_tick.unwrap().result,
+                TickResult::SourceUnavailable
+            );
+            let Work::RetrySource(due) = admit().await else {
+                panic!("the retry waits");
+            };
+            let left = due - Instant::now();
+            assert!(
+                left <= Duration::from_secs(wait) && left > Duration::from_secs(wait - 30),
+                "{left:?} of {wait}"
+            );
+            fail_release(&mut op, HUB_DOWNLOAD_UNAVAILABLE, wait as i64 + 1).await;
+        }
+
+        // A build that is itself bad still pauses, and is no candidate again.
+        let Work::Hub(mut op) = admit().await else {
+            panic!("released again");
+        };
+        fail_release(&mut op, "hub.release_prepare_failed", 0).await;
+        assert_eq!(
+            state().await.unwrap().pause.unwrap().reason,
+            PauseReason::ReleaseFailed
+        );
+        assert_eq!(
+            records::failed_commits().await.unwrap(),
+            HashSet::from([GREEN.to_owned()])
+        );
+        assert!(download_retry().await.unwrap().is_none());
     }
 
     #[laravel::test(app = crate::app::testing)]

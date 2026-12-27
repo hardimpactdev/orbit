@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +15,22 @@ use super::{BUILDS_TAG, GitHubError, Result, Settings, token, valid_sha};
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
+/// A download may be slow but never silent: a connection that sends nothing for this long is dropped.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The cap on one whole download, however steadily it trickles.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Waits before the second, third and fourth attempt of a download that GitHub or the network broke off.
+const DOWNLOAD_RETRIES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+/// The one file in the Hub's `.tar.gz` asset.
+const HUB_MEMBER: &str = "orbit-hub";
+const CHECKSUM_MISMATCH: GitHubError = GitHubError::Invalid("release asset checksum");
+const INVALID_ARCHIVE: GitHubError = GitHubError::Invalid("release asset archive");
+/// The Hub's own disk failed. Another download would meet the same disk, so this is never retried.
+const STORAGE_FAILED: GitHubError = GitHubError::Invalid("release asset storage");
 
 pub use orbit_hub_core::release_assets::Platform;
 
@@ -42,13 +59,14 @@ impl Binary {
         }
     }
 
-    /// Every name the build may be published under, preferred first. A Hub build from before
-    /// `orbit-hub-<sha>` was published has only its `orbit-gateway-<sha>` name, and a Conn Server build
-    /// from before `conn-server-<sha>` only its `orbit-station-<sha>` one.
+    /// Every name the build may be published under, preferred first. The Hub's compressed archive comes before the
+    /// bare binary. A Hub build from before `orbit-hub-<sha>` was published has only its `orbit-gateway-<sha>` name,
+    /// and a Conn Server build from before `conn-server-<sha>` only its `orbit-station-<sha>` one.
     fn published_names(self, sha: &str) -> Vec<String> {
         let name = self.asset(sha);
         match self {
             Self::Hub => vec![
+                format!("{name}.tar.gz"),
                 name,
                 format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
             ],
@@ -89,8 +107,8 @@ impl Builds {
             repository: settings.repository.path(),
             token: Zeroizing::new(token),
             // Refuses redirects: `follow_download` makes the storage request itself, without the token.
-            client: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(30))
-                .timeout(Duration::from_secs(120))
+            client: orbit_http::hardened_client(Duration::from_secs(5), IDLE_TIMEOUT)
+                .timeout(DOWNLOAD_TIMEOUT)
                 .build()
                 .map_err(|_| GitHubError::Unavailable)?,
             assets: HashMap::new(),
@@ -196,7 +214,11 @@ impl Builds {
                 .priority(Priority::Background)
                 .cache(CachePolicy::Bypass)
                 .body_limit(max_inline)
-                .timeout(Duration::from_secs(120)),
+                .timeout(if max_inline > MAX_CHECKSUM as usize {
+                    DOWNLOAD_TIMEOUT
+                } else {
+                    IDLE_TIMEOUT
+                }),
             )
             .await
             .map_err(|_| GitHubError::Unavailable)?;
@@ -268,16 +290,16 @@ fn storage_request(
 
 fn parse_checksum(bytes: &[u8], name: &str) -> Result<String> {
     let line = std::str::from_utf8(bytes)
-        .map_err(|_| GitHubError::Unavailable)?
+        .map_err(|_| CHECKSUM_MISMATCH)?
         .trim_end_matches(['\r', '\n']);
-    let (digest, file) = line.split_once("  ").ok_or(GitHubError::Unavailable)?;
+    let (digest, file) = line.split_once("  ").ok_or(CHECKSUM_MISMATCH)?;
     if file != name
         || digest.len() != 64
         || !digest
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(GitHubError::Unavailable);
+        return Err(CHECKSUM_MISMATCH);
     }
     Ok(digest.into())
 }
@@ -310,8 +332,22 @@ impl Settings {
         builds.checksum(asset, checksum).await.map(Some)
     }
 
-    /// Download into a private temporary file and verify before making the file available.
+    /// Download into a private temporary file and verify before making the file available. A download that GitHub or
+    /// the network broke off starts over up to three times; anything else, such as a wrong checksum, fails at once.
+    ///
+    /// The Hub's compressed archive is verified against its published checksum, then unpacked: the file and the digest
+    /// returned are always those of the bare Hub binary.
     pub async fn download(
+        &self,
+        api: &str,
+        binary: Binary,
+        sha: &str,
+        directory: &Path,
+    ) -> Result<Option<Download>> {
+        retry_unavailable(|| self.download_once(api, binary, sha, directory)).await
+    }
+
+    async fn download_once(
         &self,
         api: &str,
         binary: Binary,
@@ -323,23 +359,16 @@ impl Settings {
             return Ok(None);
         };
         let sha256 = builds.checksum(asset, checksum).await?;
-        let file =
-            tempfile::NamedTempFile::new_in(directory).map_err(|_| GitHubError::Unavailable)?;
-        let mut out =
-            tokio::fs::File::from_std(file.reopen().map_err(|_| GitHubError::Unavailable)?);
+        let file = tempfile::NamedTempFile::new_in(directory).map_err(|_| STORAGE_FAILED)?;
+        let mut out = tokio::fs::File::from_std(file.reopen().map_err(|_| STORAGE_FAILED)?);
         let max_inline = usize::try_from(asset.size.min(MAX_ASSET)).unwrap_or(usize::MAX);
         let mut digest = Sha256::new();
         let mut size = 0u64;
         match builds.download_asset(asset, max_inline).await? {
             AssetDownload::Inline(bytes) => {
                 size = bytes.len() as u64;
-                if size > asset.size {
-                    return Err(GitHubError::Unavailable);
-                }
                 digest.update(&bytes);
-                out.write_all(&bytes)
-                    .await
-                    .map_err(|_| GitHubError::Unavailable)?;
+                out.write_all(&bytes).await.map_err(|_| STORAGE_FAILED)?;
             }
             AssetDownload::Stream(mut response) => {
                 while let Some(chunk) = response
@@ -349,21 +378,86 @@ impl Settings {
                 {
                     size += chunk.len() as u64;
                     if size > asset.size {
-                        return Err(GitHubError::Unavailable);
+                        return Err(CHECKSUM_MISMATCH);
                     }
                     digest.update(&chunk);
-                    out.write_all(&chunk)
-                        .await
-                        .map_err(|_| GitHubError::Unavailable)?;
+                    out.write_all(&chunk).await.map_err(|_| STORAGE_FAILED)?;
                 }
             }
         }
-        out.flush().await.map_err(|_| GitHubError::Unavailable)?;
+        out.flush().await.map_err(|_| STORAGE_FAILED)?;
         if size != asset.size || format!("{:x}", digest.finalize()) != sha256 {
-            return Err(GitHubError::Invalid("release asset checksum"));
+            return Err(CHECKSUM_MISMATCH);
         }
-        Ok(Some(Download { file, sha256 }))
+        let download = Download { file, sha256 };
+        if binary != Binary::Hub || !asset.name.ends_with(".tar.gz") {
+            return Ok(Some(download));
+        }
+        let directory = directory.to_owned();
+        tokio::task::spawn_blocking(move || unpack_hub(&download, &directory, MAX_ASSET))
+            .await
+            .map_err(|_| STORAGE_FAILED)?
+            .map(Some)
     }
+}
+
+/// Runs `attempt` again after each of [`DOWNLOAD_RETRIES`] while it ends in [`GitHubError::Unavailable`].
+async fn retry_unavailable<T, F>(mut attempt: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    for delay in DOWNLOAD_RETRIES {
+        match attempt().await {
+            Err(GitHubError::Unavailable) => {
+                tracing::warn!(
+                    retry_in_secs = delay.as_secs(),
+                    "a release download was broken off; starting it over"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
+/// Unpacks the Hub binary, at most `max` bytes, from its verified archive, which holds nothing else.
+fn unpack_hub(archive: &Download, directory: &Path, max: u64) -> Result<Download> {
+    let packed = archive.file.reopen().map_err(|_| STORAGE_FAILED)?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(packed));
+    let mut entries = archive.entries().map_err(|_| INVALID_ARCHIVE)?.raw(true);
+    let mut entry = entries
+        .next()
+        .ok_or(INVALID_ARCHIVE)?
+        .map_err(|_| INVALID_ARCHIVE)?;
+    if entry.path_bytes() != HUB_MEMBER.as_bytes()
+        || !entry.header().entry_type().is_file()
+        || !(1..=max).contains(&entry.size())
+    {
+        return Err(INVALID_ARCHIVE);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|_| STORAGE_FAILED)?;
+    let mut digest = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = entry.read(&mut buffer).map_err(|_| INVALID_ARCHIVE)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        digest.update(&buffer[..read]);
+        file.write_all(&buffer[..read])
+            .map_err(|_| STORAGE_FAILED)?;
+    }
+    if size != entry.size() || entries.next().is_some() {
+        return Err(INVALID_ARCHIVE);
+    }
+    file.flush().map_err(|_| STORAGE_FAILED)?;
+    Ok(Download {
+        file,
+        sha256: format!("{:x}", digest.finalize()),
+    })
 }
 
 #[cfg(test)]
@@ -434,6 +528,96 @@ mod tests {
         ] {
             assert_renamed_pairs(binary, new, old, suffix);
         }
+    }
+
+    #[test]
+    fn a_compressed_hub_is_preferred_and_the_bare_binary_still_counts() {
+        let sha = "a".repeat(40);
+        let bare = Binary::Hub.asset(&sha);
+        assert_eq!(
+            Binary::Hub.published_names(&sha)[..2],
+            [format!("{bare}.tar.gz"), bare]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_off_download_starts_over_three_times_and_a_bad_one_never_does() {
+        let attempts = std::cell::Cell::new(0);
+        let run = |fail: usize, error: GitHubError| {
+            attempts.set(0);
+            let attempts = &attempts;
+            retry_unavailable(move || {
+                attempts.set(attempts.get() + 1);
+                let result = if attempts.get() <= fail {
+                    Err(error)
+                } else {
+                    Ok(())
+                };
+                async move { result }
+            })
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(run(3, GitHubError::Unavailable).await, Ok(()));
+        assert_eq!(attempts.get(), 4);
+        assert_eq!(started.elapsed(), Duration::from_secs(17));
+        assert_eq!(
+            run(9, GitHubError::Unavailable).await,
+            Err(GitHubError::Unavailable)
+        );
+        assert_eq!(attempts.get(), 4);
+        for terminal in [CHECKSUM_MISMATCH, INVALID_ARCHIVE, STORAGE_FAILED] {
+            assert_eq!(run(9, terminal).await, Err(terminal));
+            assert_eq!(attempts.get(), 1);
+        }
+    }
+
+    fn hub_archive(members: &[(&str, &[u8])]) -> Download {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+            &mut file,
+            flate2::Compression::fast(),
+        ));
+        for (name, bytes) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            archive.append_data(&mut header, name, *bytes).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+        Download {
+            file,
+            sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_hub_archive_yields_the_binary_with_its_own_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let unpack = |members: &[(&str, &[u8])], max| {
+            unpack_hub(&hub_archive(members), directory.path(), max)
+        };
+        let hub = unpack(&[("orbit-hub", b"hub bytes")], 9).unwrap();
+        assert_eq!(std::fs::read(hub.file.path()).unwrap(), b"hub bytes");
+        assert_eq!(hub.sha256, format!("{:x}", Sha256::digest(b"hub bytes")));
+        for members in [
+            &[][..],
+            &[("other", &b"hub bytes"[..])],
+            &[("orbit-hub", b"")],
+            &[("orbit-hub", b"over the limit")],
+            &[("orbit-hub", b"hub bytes"), ("other", b"x")],
+        ] {
+            assert_eq!(unpack(members, 9).unwrap_err(), INVALID_ARCHIVE);
+        }
+        let mut broken = tempfile::NamedTempFile::new().unwrap();
+        broken.write_all(b"not gzip").unwrap();
+        let broken = Download {
+            file: broken,
+            sha256: String::new(),
+        };
+        assert_eq!(
+            unpack_hub(&broken, directory.path(), 9).unwrap_err(),
+            INVALID_ARCHIVE
+        );
     }
 
     fn assert_renamed_pairs(binary: Binary, new: &str, old: &str, suffix: &str) {

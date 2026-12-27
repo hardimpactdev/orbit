@@ -528,6 +528,88 @@ mod tests {
             .assert_json_path("data.pause.record", record.id);
     }
 
+    /// The compressed Hub wins over the bare one, GitHub's first failure to serve it is retried, and the release gets
+    /// the unpacked binary with that binary's own digest.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_compressed_hub_downloads_after_a_broken_first_attempt(app: laravel::Application) {
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use sha2::Digest as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut packed = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(9);
+        header.set_mode(0o755);
+        packed
+            .append_data(&mut header, "orbit-hub", &b"hub bytes"[..])
+            .unwrap();
+        let packed = packed.into_inner().unwrap().finish().unwrap();
+        let checksum = format!(
+            "{:x}  orbit-hub-{SHA}-linux-x86_64.tar.gz\n",
+            sha2::Sha256::digest(&packed)
+        );
+        let bare = format!("orbit-hub-{SHA}-linux-x86_64");
+        let assets = json!([
+            {"id": 1, "name": bare, "size": 3, "state": "uploaded"},
+            {"id": 2, "name": format!("{bare}.sha256"), "size": 140, "state": "uploaded"},
+            {"id": 3, "name": format!("{bare}.tar.gz"), "size": packed.len(), "state": "uploaded"},
+            {"id": 4, "name": format!("{bare}.tar.gz.sha256"), "size": checksum.len(), "state": "uploaded"},
+        ]);
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&downloads);
+        let repository = "/repos/hardimpactdev/orbit";
+        let routes = Router::new()
+            .route(&format!("{repository}/installation"), get(async || Json(json!({"id": 5}))))
+            .route("/app/installations/5/access_tokens", post(async || Json(json!({
+                "token": "fixture",
+                "permissions": {"contents": "read"},
+                "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+            }))))
+            .route(&format!("{repository}/releases/tags/builds-main"), get(async || Json(json!({"id": 1}))))
+            .route(&format!("{repository}/releases/1/assets"), get(async move || Json(assets)))
+            .route(&format!("{repository}/releases/assets/3"), get(async move || {
+                if served.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(StatusCode::BAD_GATEWAY)
+                } else {
+                    Ok(packed)
+                }
+            }))
+            .route(&format!("{repository}/releases/assets/4"), get(async move || checksum));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        store_app(TEST_KEY).await;
+        let release = app.resolve::<release::Service>().await;
+        let directory = tempfile::tempdir().unwrap();
+        let hub = release
+            .source
+            .download(
+                &api,
+                crate::github::release::Binary::Hub,
+                SHA,
+                directory.path(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(hub.file.path()).unwrap(), b"hub bytes");
+        assert_eq!(
+            hub.sha256,
+            format!("{:x}", sha2::Sha256::digest(b"hub bytes"))
+        );
+        assert_eq!(downloads.load(Ordering::Relaxed), 2);
+    }
+
     /// The Hub serving `SHA`, deployed over `PREVIOUS` with the backup `snapshot`.
     async fn deployed(snapshot: std::path::PathBuf) {
         let (mut op, _) = crate::db::transaction(async |_| {

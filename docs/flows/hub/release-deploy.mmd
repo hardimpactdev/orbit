@@ -34,7 +34,7 @@ sequenceDiagram
     else Deploy without a staged pair or retained version
       G->>H: Look up both uploads for this SHA on builds-main
       %%> Requirements:
-      %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64`, else `orbit-gateway-<sha>-linux-x86_64`
+      %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64.tar.gz`, else `orbit-hub-<sha>-linux-x86_64`, else `orbit-gateway-<sha>-linux-x86_64`
       alt Binary or checksum missing
         %% outcome: not-ready | G | 409 | hub.release_not_ready | A published artifact is missing.
         G--xC: 409 hub.release_not_ready
@@ -56,11 +56,21 @@ sequenceDiagram
       Note over G: Skip missing pairs and excluded Hub commits
       G->>H: Check the exact SHA of each published candidate, newest first
       Note over G: Skip unsuccessful checks and require strict descent from the previous SHA
+      %%> Checks:
+      %%> - `Required checks`, or `Linux deploy ready` for a Linux Hub, Agent or `orbit-dns` build. The latter proves every selected check and the Linux pairs without waiting for the Apple signing inputs
+      %%> - a check set with `ORBIT_HUB_RELEASE_CHECK` stands alone
     end
     alt Source read failed
       G->>D: Record hub.release_source_unavailable
+    else The last Hub downloads broke off
+      Note over G: Wait 60, 120, 300, then 900 s after the last one ended, counted from the release records
+      %%> - a hand-over that already started goes on meanwhile
     else New Hub
       G->>D: Recheck controls, current commit and active release before admission
+      %%> Requirements:
+      %%> - an unfinished automatic hand-over goes first, unless it only waits for busy Nodes (status `busy`, or `deferred` by a busy swap) and no `node.converge` is queued or running
+      %%> - a hand-over deferred by any other failure keeps its turn, so its retries still end in a pause
+      %%> - the newer Hub then brings its own hand-over to every Node, canary first
     else No Hub change or verified handover
       G->>G: Select the Agent by the same history and check rules
       G->>D: Verify Linux Agent pin and commit pins with fleet converge when needed
@@ -87,7 +97,7 @@ sequenceDiagram
           %%> - held by a busy Node: `node.converge_held` whose `held_by` names a Node of this same Operation whose own outcome is that busy swap
           %%> - at least one Node is busy; Nodes that converged or stayed `unchanged` are already current and count for nothing
           %%> - any other code, a missing or other `busy_reason` (`swap_pending`), a generic hold, a hold whose `held_by` is not busy, or an unreadable result is a failure; text and timestamps are never read
-          %%> - each Node and Agent commit has separate retry limits for each cause. For `replica_transfer`, retry after 30, 60 and 120 s. For `active_orders`, allow 71 retries at 60 s intervals (the check budget plus 10 minutes, rounded up). When several Nodes are busy, wait for the longest delay
+          %%> - each Node and Agent commit has separate retry limits for each cause. For `replica_transfer`, retry after 30, 60 and 120 s. For `active_orders`, allow 282 retries at 15 s intervals (the check budget plus 10 minutes, rounded up). When several Nodes are busy, wait for the longest delay
           %%> - the record survives a Hub restart; the timer resumes from `next_retry_at`, at once if that passed
           %%> - pins, watermarks and the pause stay unchanged; the failed Operation keeps its error in history
         else Busy swap with no retry left, or any other failure
@@ -125,7 +135,7 @@ sequenceDiagram
       %%> - the attempt number and the Operation are recorded in one transaction with `Idempotency-Key` `auto-release:<hub_sha>:<agent_sha>:retry-<n>`, so webhooks, periodic checks and restarts admit at most one Operation per attempt
       %%> - the retry converges only the busy and held Nodes of the deferred attempt, in canary order: a deferred canary still goes first and its wave waits behind it; Nodes that succeeded are never admitted again, and a waiting Node that already runs the target finds nothing to swap
       %%> - a waiting Node that left the fleet or lost the target pin starts a fresh attempt for the same release instead, keeping its used retries
-      %%> - if every retry target reported `active_orders` and JetStream still shows a taken, unacknowledged order on each, recheck within 60 s without opening an Operation or spending another retry. Stop this wait one check budget (60 min 30 s) after the first recorded failure, even across Hub restarts or consecutive checks.
+      %%> - if every retry target reported `active_orders` and JetStream still shows a taken, unacknowledged order on each, recheck within 15 s without opening an Operation or spending another retry. Stop this wait one check budget (60 min 30 s) after the first recorded failure, even across Hub restarts or consecutive checks.
       %%> - queued orders alone, missing broker evidence or a ready peer leave the batch together for normal admission. The Agent still makes the final swap decision.
       %%> - the Operation settles as above; a busy target at admission defers without using the attempt
     end
@@ -139,7 +149,13 @@ sequenceDiagram
     %%> - a backup holds the database as `hub.db`. It restores from `hub.db` or `gateway.db`, and never when it holds both
     %%> - a restored backup keeps the names its release knows: `gateway_releases`, `gateway_release_automation`, `gateway_fleet_rollout` and the kind `gateway.release` in one from before the rename, the `hub_*` names and `hub.release` since. The live release history, automation settings and fleet rollout are copied into it under those names
     %%> - a release from before the rename does not find the `hub_*` and `task_*` tables. Preparation reads from the target's binary whether it knows them, and fails before switching when it does not and `restore_database` gives it no backup from before the rename
-    alt Preparation or journal failure
+    %%> - a download may take 10 minutes but is dropped after 30 s without data. When GitHub or the network breaks it off, it starts over after 2, 5 and 10 s
+    %%> - a `.tar.gz` is verified against its checksum, then unpacked; it holds `orbit-hub` alone
+    alt Download broken off four times
+      %% outcome: download-unavailable | G | failed | hub.release_download_unavailable | GitHub or the network did not deliver the binary; nothing was switched.
+      G->>D: Fail without a pause · hub.release_download_unavailable
+      %%> - automation releases the same commit, or a newer one, again after its wait; the release settles nothing for merged tasks
+    else Preparation or journal failure
       %% outcome: prepare-failed | G | failed | hub.release_prepare_failed | Preparation failed before switching.
       %% outcome: invalid-journal | G | failed | hub.release_journal_invalid | The release journal is invalid.
       G->>D: Fail and pause · hub.release_prepare_failed · hub.release_journal_invalid

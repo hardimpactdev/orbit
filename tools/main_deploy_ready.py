@@ -22,6 +22,12 @@ KEYED_LOOKUPS = 5
 # first. A Hub build from before its rename has only its orbit-gateway pair.
 BINARIES = {"orbit-hub": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
 SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",)}
+# The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
+SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",)}
+VERDICT_JOB = "Checks verdict"
+BUILD_JOB = "Build Linux release binaries"
+# These may not have started yet, but none may have failed. Only a run without a new Agent skips the macOS build.
+LATER_JOBS = {"Build orbit-agent for macOS": (None, "success", "skipped"), "Publish main builds": (None, "success")}
 
 
 def released(tokens, binaries):
@@ -97,21 +103,27 @@ def releases(base, deadline):
 
 
 @cache
-def all_releases(base, deadline):
-    """Run the current planner against HEAD for all builds-main binaries including orbit-dns."""
+def current_releases(base, deadline):
+    """What the current planner says changed since `base`, or None when it cannot tell."""
     remaining = time_left(deadline, f"planner at {base}")
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "ci-plan" / "plan.py"), "--releases-only", base],
         capture_output=True, text=True, timeout=remaining,
     )
     if completed.returncode != 0:
-        return list(SUPPLEMENT_BINARIES)
+        return None
     for line in completed.stdout.splitlines():
         if line.startswith("releases="):
             changed = json.loads(line.removeprefix("releases="))
             if isinstance(changed, list) and all(isinstance(name, str) for name in changed):
                 return released(changed, SUPPLEMENT_BINARIES)
-    return list(SUPPLEMENT_BINARIES)
+    return None
+
+
+def all_releases(base, deadline):
+    """`current_releases` for all builds-main binaries including orbit-dns: all of them when it cannot tell."""
+    changed = current_releases(base, deadline)
+    return list(SUPPLEMENT_BINARIES) if changed is None else changed
 
 
 def github_read(read, arg):
@@ -165,13 +177,45 @@ def has_active_ancestor(candidates, recent, keyed_cache):
     return False
 
 
+def will_publish(run):
+    """Whether an active push run passed its checks and is building or publishing its release binaries."""
+    jobs = github.attempt_jobs(run["id"], run["run_attempt"])
+    return (jobs.get(VERDICT_JOB) == ["success"]
+            and jobs.get(BUILD_JOB) in ([None], ["success"])
+            and all(result in allowed for name, allowed in LATER_JOBS.items() for result in jobs.get(name, ())))
+
+
+def upstream_builds(chain, missing, deadline):
+    """The Hub and Agent of `missing` that an earlier push is already about to publish for this commit.
+
+    Without this, every push that lands while a build runs would repeat that build. A push counts only when its own
+    change needed the binary, so its plan always builds it and never left it to another push in turn; when nothing
+    changed that binary since; and when its checks passed and no release job failed. Anything less, or anything that
+    cannot be read, leaves the binary with this push, so the newest commit never waits for a build that may not come.
+    """
+    wanted = {binary: limit for binary, limit in missing.items() if binary in BINARIES}
+    covered = set()
+    recent = recent_push_runs() if any(limit > 1 for limit in wanted.values()) else {}
+    for index, sha in enumerate(chain[:-1]):
+        active = [run for run in recent.get(sha, ()) if index and is_active_run(run)]
+        left = {binary for binary, limit in wanted.items() if index < limit} - covered
+        if not active or not left:
+            continue
+        left &= set(current_releases(chain[index + 1], deadline) or ())
+        if left:
+            left -= set(releases(sha, deadline))
+        if left and any(will_publish(run) for run in active):
+            covered |= left
+    return covered
+
+
 def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     sizes = {a["name"]: a["size"] for a in assets if a["state"] == "uploaded"}
     missing = {}
     for binary in binaries:
-        suffix = ".tar.gz" if binary == "orbit-agent" else ""
         for index, sha in enumerate(chain):
-            names = [f"{name}-{sha}-linux-x86_64{suffix}" for name in SUPPLEMENT_BINARIES[binary]]
+            names = [f"{name}-{sha}-linux-x86_64{suffix}"
+                     for name in SUPPLEMENT_BINARIES[binary] for suffix in SUFFIXES[binary]]
             if any(0 < sizes.get(name, 0) <= 256 * 1024 * 1024
                    and 0 < sizes.get(name + ".sha256", 0) <= 512 for name in names):
                 # The runtime stops at the newest complete pair, even on a revert.
@@ -186,9 +230,20 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
 
 
 def supplement_plan(chain, assets, plan_releases, plan_packages,
-                    hub_changed, agent_changed, dns_changed, deadline):
-    """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale."""
+                    hub_changed, agent_changed, dns_changed, deadline, upstream=None):
+    """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale, except those
+    `upstream` (see `upstream_builds`) finds on their way. What this push changed itself is always built."""
     missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
+    if upstream and set(missing) - set(plan_releases):
+        try:
+            covered = upstream(chain, missing, deadline)
+        except (Exception, SystemExit) as error:
+            print(f"builds-main: could not read earlier builds ({error}); building every missing binary",
+                  file=sys.stderr)
+        else:
+            for binary in sorted(covered - set(plan_releases)):
+                print(f"builds-main: an earlier push is publishing {binary}", file=sys.stderr)
+                del missing[binary]
     selected = set(plan_releases) | set(missing)
     ordered = [b for b in SUPPLEMENT_BINARIES if b in selected]
     packages = dict(plan_packages)
@@ -283,7 +338,8 @@ def emit_supplement_plan():
             gw, ag = True, True
         else:
             ordered, packages, gw, ag, dns, agent_base = supplement_plan(
-                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180
+                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180,
+                upstream=upstream_builds,
             )
     else:
         ordered, packages = plan_releases, plan_packages

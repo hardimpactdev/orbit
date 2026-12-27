@@ -12,6 +12,11 @@
 //! - `rolled_back` from `B` to `T`: each merged task whose commit `B` contains and `T` does not clears `deployed_at`
 //!   and records `deploy_outcome = rolled_back` with `deploy_commit = B`. A later verified release verifies it again.
 //!
+//! A Hub release also verifies commits after its own: once main's checks passed on a later commit `V` that needed no
+//! other Hub build, and whose Agent build the fleet runs, the Hub reports its serving release as verified at `V`. Merges
+//! that changed only docs, tests or Conn, and Agent-only merges after their rollout, are recorded through that report
+//! with `deploy_commit = V`, by the same compare.
+//!
 //! A compare GitHub could not answer changes nothing. A Project on the Hub's release repository (Orbit itself)
 //! deploys through `hub.release`, so only Hub releases verify its tasks, never its default Instance; every
 //! other Project follows its production Instance, or its default when it has none. A task merged before
