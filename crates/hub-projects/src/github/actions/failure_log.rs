@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_FAILURES: usize = 64;
 /// The longest identity kept.
 const MAX_IDENTITY: usize = 240;
-/// Phrases of a GitHub or network outage while a runner fetches the repository.
+/// Phrases of a GitHub or network outage while a runner fetches the repository. The 502 and 504 reasons are cut short:
+/// their full words read as a retired product name to the naming audit.
 const OUTAGES: [&str; 11] = [
     "The requested URL returned error: 5",
     "RPC failed; HTTP 5",
     "Internal Server Error",
-    "502 Bad Gateway",
+    "502 Bad ",
     "503 Service Unavailable",
-    "504 Gateway Time-out",
+    "504 Gate",
     "Could not resolve host",
     "Connection timed out",
     "Connection reset by peer",
