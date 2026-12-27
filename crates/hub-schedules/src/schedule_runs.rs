@@ -3,10 +3,15 @@
 //!
 //! Orbit's rules: only the Schedule's host node may report its runs, and a Schedule being removed takes none. A run is
 //! recorded once: the node keeps its record until the Hub answers `ok`, so a run can arrive again.
+//!
+//! A run that the timer of a Schedule recorded from a Project schedule started also joins that Project schedule's history,
+//! as `scheduled`. The end of a run started by hand adds none: `project:schedule:run` recorded it, and its `schedule.run`
+//! Operation ends it. Nor does a report without a start and what started it, from an agent or a service that does not
+//! record them yet.
 
 use chrono::Utc;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
-use orbit_proto::{ScheduleRun, ScheduleRunReply, subject};
+use orbit_proto::{ScheduleRun, ScheduleRunReply, ScheduleRunStatus, ScheduleRunTrigger, subject};
 
 use crate::{
     AppState,
@@ -92,13 +97,31 @@ async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
         timer_state: run.timer_state.map(|state| state.as_str().to_owned()),
     };
     sdb::record_run(&s.id, &last, Utc::now()).await?;
-    Ok(())
+    let (Some(started_at), Some(ScheduleRunTrigger::Timer)) = (run.started_at, run.trigger) else {
+        return Ok(());
+    };
+    if s.status == sdb::status::REMOVING {
+        return Ok(());
+    }
+    // Also a run older than the last one: runs kept while the Hub was away can arrive in any order.
+    let succeeded = run.status == ScheduleRunStatus::Success;
+    sdb::record_timer_run(&s, started_at, run.finished_at, succeeded, &summary(run)).await
+}
+
+/// How the command ended, in words.
+fn summary(run: &ScheduleRun) -> String {
+    match run.exit_code {
+        Some(code) => format!(
+            "The command ended with exit status {code} ({}).",
+            run.result
+        ),
+        None => format!("The command ended without an exit status ({}).", run.result),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
-    use orbit_proto::ScheduleRunStatus;
 
     use super::*;
 
@@ -131,9 +154,21 @@ mod tests {
     }
 
     fn report(s: &sdb::Schedule, at: i64, exit: Option<i32>) -> Vec<u8> {
-        serde_json::to_vec(&ScheduleRun {
+        serde_json::to_vec(&run(s, None, at, exit)).unwrap()
+    }
+
+    /// A run that ended at `at`, with what started it and when, if the node says.
+    fn run(
+        s: &sdb::Schedule,
+        started: Option<(ScheduleRunTrigger, i64)>,
+        at: i64,
+        exit: Option<i32>,
+    ) -> ScheduleRun {
+        ScheduleRun {
             instance_id: s.instance_id.map(i64::unsigned_abs),
             schedule_id: s.id.clone(),
+            started_at: started.map(|(_, at)| DateTime::from_timestamp(at, 0).unwrap()),
+            trigger: started.map(|(trigger, _)| trigger),
             finished_at: DateTime::from_timestamp(at, 0).unwrap(),
             status: if exit == Some(0) {
                 ScheduleRunStatus::Success
@@ -148,8 +183,7 @@ mod tests {
             .into(),
             exit_code: exit,
             timer_state: Some(orbit_proto::ScheduleTimerState::Enabled),
-        })
-        .unwrap()
+        }
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -202,6 +236,127 @@ mod tests {
         // A report that does not parse stays with the node.
         assert!(!answer("n1", b"{}").await.ok);
     }
+
+    /// The timer runs of a linked Schedule join its Project schedule's history once each, in any order, with their start and
+    /// end. A run by hand keeps the one row its request made, however its report arrives, and a Schedule of the Instance's
+    /// own adds none. Every report moves the Schedule's last run.
+    #[laravel::test(app = crate::app::testing)]
+    async fn timer_runs_of_a_linked_schedule_join_the_project_history_once() {
+        use ScheduleRunTrigger::{Manual, Timer};
+        let own = schedule().await;
+        let i = idb::get(own.instance_id.unwrap()).await.unwrap().unwrap();
+        let definition = sdb::ProjectSchedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_id: i.project_id,
+            name: "report".into(),
+            environments: vec!["development".into()],
+            target_kind: Default::default(),
+            enabled: true,
+            concurrency: Default::default(),
+            spec: sdb::ProjectScheduleSpec {
+                command: own.command.clone(),
+                calendar: own.calendar.clone(),
+                timeout_seconds: 60,
+            },
+            runs: Default::default(),
+        };
+        sdb::save_project_schedule(&definition, Utc::now())
+            .await
+            .unwrap();
+        let linked = sdb::Schedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_schedule_id: Some(definition.id.clone()),
+            name: "report".into(),
+            ..own.clone()
+        };
+        sdb::save(&linked).await.unwrap();
+        let at = 1_765_000_000;
+        let time = |at| DateTime::from_timestamp(at, 0).unwrap();
+        let manual = sdb::ProjectScheduleRun {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_schedule_id: definition.id.clone(),
+            trigger: sdb::RunTrigger::Manual,
+            scheduled_for: None,
+            idempotency_key: None,
+            status: "running".into(),
+            summary: None,
+            error: None,
+            error_code: None,
+            schedule_id: Some(linked.id.clone()),
+            operation_id: Some("op".into()),
+            task_id: None,
+            workflow_run_id: None,
+            created_at: time(at),
+            started_at: Some(time(at)),
+            finished_at: None,
+        };
+        assert!(sdb::insert_project_schedule_run(&manual).await.unwrap());
+
+        // Every report arrives twice and the oldest last. The timer fired again as the first run by hand ended.
+        let send = async |s: &sdb::Schedule, started, end, exit| {
+            let payload = serde_json::to_vec(&run(s, started, end, exit)).unwrap();
+            for _ in 0..2 {
+                assert!(answer("n1", &payload).await.ok);
+            }
+        };
+        for (started, end, exit) in [
+            (Some((Manual, at)), at + 60, Some(0)),
+            (Some((Timer, at + 60)), at + 360, Some(2)),
+            (Some((Timer, at - 600)), at - 300, Some(0)),
+            (Some((Manual, at + 400)), at + 420, Some(1)),
+            (None, at + 430, Some(0)),
+        ] {
+            send(&linked, started, end, exit).await;
+        }
+        send(&own, Some((Timer, at)), at + 90, Some(0)).await;
+        let foreign = run(&linked, Some((Timer, at + 80)), at + 90, Some(0));
+        let foreign = serde_json::to_vec(&foreign).unwrap();
+        assert!(answer("n2", &foreign).await.ok);
+
+        let runs = sdb::list_project_schedule_runs(&definition.id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert_eq!(runs[1], manual, "the run by hand is its Operation's to end");
+        for (run, started, ended, status) in [
+            (&runs[0], at + 60, at + 360, "failed"),
+            (&runs[2], at - 600, at - 300, "succeeded"),
+        ] {
+            assert_eq!(run.trigger, sdb::RunTrigger::Scheduled);
+            assert_eq!(run.schedule_id.as_ref(), Some(&linked.id));
+            assert_eq!(run.operation_id, None);
+            assert_eq!(run.started_at, Some(time(started)));
+            assert_eq!(run.finished_at, Some(time(ended)));
+            assert_eq!(run.status, status);
+        }
+        let text = "The command ended with exit status 2 (exit-code).";
+        assert_eq!(runs[0].error.as_deref(), Some(text));
+        assert_eq!(runs[2].error, None);
+
+        // The Schedule keeps the newest end of any run, the Project schedule that of its own history.
+        let last = sdb::get(&linked.id).await.unwrap().unwrap().last_run;
+        assert_eq!(last.last_run_at, Some(time(at + 430)));
+        let shown = sdb::get_project_schedule(i.project_id, "report")
+            .await
+            .unwrap()
+            .unwrap()
+            .runs;
+        assert_eq!(shown.last_run_at, Some(time(at + 360)));
+        assert_eq!(shown.last_run_status.as_deref(), Some("failed"));
+        let own = sdb::get(&own.id).await.unwrap().unwrap().last_run;
+        assert_eq!(own.last_run_at, Some(time(at + 90)));
+
+        // A Schedule being removed takes no run here either.
+        sdb::set_state(&linked.id, sdb::status::REMOVING, None, Utc::now())
+            .await
+            .unwrap();
+        send(&linked, Some((Timer, at + 500)), at + 520, Some(0)).await;
+        let after = sdb::list_project_schedule_runs(&definition.id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(after, runs);
+    }
+
     #[laravel::test(app = crate::app::testing)]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_schedule_run_reaches_the_database_before_the_ack(app: laravel::Application) {

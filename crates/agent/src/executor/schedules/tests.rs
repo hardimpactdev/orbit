@@ -4,6 +4,7 @@
 
 use super::guest::{Guest, Meta};
 use super::*;
+use orbit_proto::ScheduleRunTrigger;
 use std::{
     fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
@@ -741,19 +742,21 @@ fn the_stop_hook_records_how_the_run_ended() {
         .unwrap()
         .replace("$$", "$")
         .replace("%%", "%");
-    // systemd's split: `/bin/sh -c '<script>' sh <runs> <id>`.
+    // systemd's split: `/bin/sh -c '<script>' sh <runs> <id> <starts>`.
     let (head, rest) = line.split_once(" '").unwrap();
     let (script, tail) = rest.rsplit_once("' ").unwrap();
     let tail: Vec<&str> = tail.split(' ').collect();
     assert_eq!(head, "/bin/sh -c");
-    assert_eq!(tail, ["sh", paths.runs.as_str(), ID]);
+    assert_eq!(tail, ["sh", paths.runs.as_str(), ID, paths.starts.as_str()]);
     let runs = fixture.root().join("runs");
+    let starts = fixture.root().join("starts");
     for (result, code, status, exit) in [
         ("exit-code", "exited", "3", Some(3)),
         ("timeout", "killed", "TERM", None),
     ] {
         let out = Command::new("/bin/sh")
             .args(["-c", script, "sh", runs.to_str().unwrap(), ID])
+            .arg(&starts)
             .env("SERVICE_RESULT", result)
             .env("EXIT_CODE", code)
             .env("EXIT_STATUS", status)
@@ -769,12 +772,152 @@ fn the_stop_hook_records_how_the_run_ended() {
     // A value systemd did not set is `-`.
     let out = Command::new("/bin/sh")
         .args(["-c", script, "sh", runs.to_str().unwrap(), ID])
+        .arg(&starts)
         .env("SERVICE_RESULT", "success")
         .output()
         .unwrap();
     assert!(out.status.success());
     let record = fs::read_to_string(runs.join(ID)).unwrap();
-    assert!(record.ends_with(" success - -\n"), "{record}");
+    assert!(record.ends_with(" success - - - -\n"), "{record}");
+}
+
+/// The start hook tells a run of the timer from one by hand, and the stop hook takes the start over once.
+#[test]
+fn the_start_hook_records_when_and_by_what_a_run_started() {
+    let fixture = Fixture::new();
+    let folder = |name: &str| fixture.root().join(name).display().to_string();
+    let (runs, starts) = (folder("runs"), folder("starts"));
+    let hook = |script: &str, args: &[&str], timer: Option<&str>| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script, "sh"]).args(args);
+        command.env_remove("TRIGGER_UNIT");
+        if let Some(timer) = timer {
+            command.env("TRIGGER_UNIT", timer);
+        }
+        assert!(command.status().unwrap().success());
+    };
+    let stop = || {
+        hook(spec::STOP_POST, &[&runs, ID, &starts], None);
+        let record = fs::read_to_string(format!("{runs}/{ID}")).unwrap();
+        let line = format!("{ID} {} enabled active", record.trim_end());
+        runs::parse(1, &line).unwrap().run
+    };
+    for (timer, trigger) in [
+        (Some("orbit-schedule.timer"), ScheduleRunTrigger::Timer),
+        (None, ScheduleRunTrigger::Manual),
+    ] {
+        hook(spec::START_PRE, &[&starts, ID], timer);
+        let start = fs::read_to_string(format!("{starts}/{ID}")).unwrap();
+        // As after a run of some minutes.
+        let (at, by) = start.trim_end().split_once(' ').unwrap();
+        let at = at.parse::<i64>().unwrap() - 300;
+        fs::write(format!("{starts}/{ID}"), format!("{at} {by}\n")).unwrap();
+        let run = stop();
+        assert_eq!(run.trigger, Some(trigger));
+        assert_eq!(run.started_at.unwrap().timestamp(), at);
+        assert!((run.finished_at - run.started_at.unwrap()).num_seconds() >= 300);
+    }
+    let unknown = stop();
+    assert_eq!((unknown.started_at, unknown.trigger), (None, None));
+}
+
+/// A converge gives a service installed by an earlier agent the current hooks and changes nothing else. A failed reload
+/// leaves it to the next converge.
+#[test]
+fn a_converge_refreshes_the_run_hooks_of_installed_services() {
+    let mut fixture = Fixture::new();
+    fixture.install().unwrap();
+    let current = fixture.files();
+    let service = fixture.t.guest.at(&fixture.paths().service);
+    assert_eq!(fixture.t.refresh_hooks(), Ok(false));
+    let text = fs::read_to_string(&service).unwrap();
+    let earlier: String = text
+        .lines()
+        .filter(|line| !line.starts_with("ExecStartPre="))
+        .map(|line| match line.strip_prefix("ExecStopPost=") {
+            Some(_) => "ExecStopPost=+/bin/true\n".to_owned(),
+            None => format!("{line}\n"),
+        })
+        .collect();
+    fs::write(&service, &earlier).unwrap();
+    fixture.fail("reload");
+    assert_eq!(fixture.t.refresh_hooks(), Err(failed("run-hooks")));
+    assert_eq!(fs::read_to_string(&service).unwrap(), earlier);
+    fixture.pass("reload");
+    assert_eq!(fixture.t.refresh_hooks(), Ok(true));
+    assert_eq!(fixture.files(), current);
+    assert_eq!(fixture.state("is-active"), "active");
+    // A file that is not Orbit's stays.
+    fs::write(&service, "foreign").unwrap();
+    assert_eq!(fixture.t.refresh_hooks(), Ok(false));
+    assert_eq!(fs::read_to_string(&service).unwrap(), "foreign");
+}
+
+/// systemd itself: a run by hand stays one also when its timer fires meanwhile, and the timer's own run is the timer's.
+#[test]
+#[ignore = "requires ORBIT_TEST_SYSTEMD=1 and a systemd user manager"]
+fn systemd_tells_a_timer_run_from_one_by_hand() {
+    assert_eq!(std::env::var("ORBIT_TEST_SYSTEMD").as_deref(), Ok("1"));
+    let mut fixture = Fixture::new();
+    fixture.input.calendar = "*:*:0/5".into();
+    fixture.input.command = "sleep 7".into();
+    let paths = fixture.paths();
+    let rendered = spec::render(&fixture.input, &paths).unwrap();
+    let root = fixture.root().display().to_string();
+    fs::write(fixture.root().join("script.sh"), &rendered.script).unwrap();
+    // The user manager changes no account and has its own folders.
+    let service: String = rendered
+        .service
+        .lines()
+        .filter(|line| !line.starts_with("User=") && !line.starts_with("Group="))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>()
+        .replace(&paths.script, &format!("{root}/script.sh"))
+        .replace(&paths.runs, &format!("{root}/runs"))
+        .replace(&paths.starts, &format!("{root}/starts"))
+        .replace("WorkingDirectory=/srv/workspace", "WorkingDirectory=/");
+    let units = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap()).join("systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    let (service_unit, timer_unit) = (paths.service_unit.as_str(), paths.timer_unit.as_str());
+    fs::write(units.join(service_unit), service).unwrap();
+    let timer = rendered
+        .timer
+        .replace("[Timer]\n", "[Timer]\nAccuracySec=50ms\n");
+    fs::write(units.join(timer_unit), timer).unwrap();
+    let systemctl = |args: &[&str]| {
+        let mut command = Command::new("systemctl");
+        command.arg("--user").args(args).status().unwrap().success()
+    };
+    let record = fixture.root().join("runs").join(ID);
+    let ended = || {
+        for _ in 0..300 {
+            if let Ok(text) = fs::read_to_string(&record) {
+                fs::remove_file(&record).unwrap();
+                let line = format!("{ID} {} enabled active", text.trim_end());
+                return Some(runs::parse(1, &line).unwrap().run);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    };
+    let started = systemctl(&["daemon-reload"])
+        && systemctl(&["start", "--no-block", service_unit])
+        && systemctl(&["start", timer_unit]);
+    let seen = [ended(), ended()];
+    systemctl(&["stop", timer_unit, service_unit]);
+    for unit in [service_unit, timer_unit] {
+        fs::remove_file(units.join(unit)).unwrap();
+    }
+    systemctl(&["daemon-reload"]);
+    assert!(started);
+    let [by_hand, timed] = seen.map(|run| run.expect("the run ended"));
+    assert_eq!(by_hand.trigger, Some(ScheduleRunTrigger::Manual));
+    assert_eq!(timed.trigger, Some(ScheduleRunTrigger::Timer));
+    for run in [&by_hand, &timed] {
+        let took = run.finished_at - run.started_at.unwrap();
+        assert!((6..=9).contains(&took.num_seconds()), "{run:?}");
+    }
+    assert!(timed.started_at.unwrap() >= by_hand.finished_at);
 }
 
 fn definition(id: &str, desired: Desired) -> Definition {

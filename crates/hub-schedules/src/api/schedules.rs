@@ -22,7 +22,10 @@ use crate::{
     AppState,
     db::{
         instances::{self as idb, status as instance_status},
-        schedules::{self as sdb, Schedule, desired, status},
+        schedules::{
+            self as sdb, Concurrency, ProjectSchedule, ProjectScheduleRun, RunTrigger, Schedule,
+            desired, run_status, status,
+        },
     },
     operations::{self, schedules as ops},
     redact,
@@ -605,6 +608,192 @@ async fn admit_project_timer(
         Ok(Some(record_op(&node, kind, &s).await?))
     })
     .await
+}
+
+// ---- the runs of a Project schedule ----
+
+/// What a run of a Project schedule by hand did.
+#[derive(Debug, Serialize)]
+pub struct ProjectRuns {
+    /// One run per Instance's Schedule it reached: started now, `skipped`, or recorded before under the same key.
+    pub runs: Vec<ProjectScheduleRun>,
+    pub unavailable: Vec<UnavailableTarget>,
+}
+
+/// A Schedule that cannot run now. No run is recorded for it, so the same key reaches it later.
+#[derive(Debug, Serialize)]
+pub struct UnavailableTarget {
+    pub schedule_id: String,
+    pub instance_id: Option<i64>,
+    /// The code [`run`] refuses with, or `schedule.node_unreachable`.
+    pub error_code: &'static str,
+}
+
+/// Starts one run on each Schedule recorded from `definition`, also while it is disabled: that stops its timers only. An
+/// Instance that cannot run it now holds up no other. With `concurrency` `forbid`, a Schedule whose earlier run by hand
+/// is still open gets a `skipped` run that links it. A Schedule with a run under `key` starts nothing.
+pub async fn run_project_schedule(
+    state: &AppState,
+    definition: &ProjectSchedule,
+    key: Option<&str>,
+) -> ApiResult<ProjectRuns> {
+    let mut runs = match key {
+        Some(key) => sdb::project_schedule_runs_for_key(&definition.id, key).await?,
+        None => Vec::new(),
+    };
+    let targets: Vec<Schedule> = sdb::for_project_schedule(&definition.id)
+        .await?
+        .into_iter()
+        .filter(|s| {
+            !runs
+                .iter()
+                .any(|run| run.schedule_id.as_ref() == Some(&s.id))
+        })
+        .collect();
+    let admissions = targets
+        .iter()
+        .map(|s| run_project_target(state, definition, s, key));
+    // Every admission runs to its end: one that fails must not drop another between its record and its job.
+    let outcomes = futures::future::join_all(admissions).await;
+    let mut unavailable = Vec::new();
+    for (s, outcome) in targets.iter().zip(outcomes) {
+        match outcome {
+            Ok(run) => runs.push(run),
+            Err(refused) if refused.status().is_client_error() => {
+                unavailable.push(UnavailableTarget {
+                    schedule_id: s.id.clone(),
+                    instance_id: s.instance_id,
+                    error_code: refused.code,
+                });
+            }
+            Err(failed) => return Err(failed),
+        }
+    }
+    Ok(ProjectRuns { runs, unavailable })
+}
+
+async fn run_project_target(
+    state: &AppState,
+    definition: &ProjectSchedule,
+    s: &Schedule,
+    key: Option<&str>,
+) -> ApiResult<ProjectScheduleRun> {
+    // An open run by hand holds the Instance. When it forbids another, waiting for it would only start that one late.
+    let open = open_run(definition, &s.id).await?;
+    if open.is_none()
+        && let Some(id) = s.instance_id
+    {
+        wait_for_instance(state, id).await?;
+    }
+    let (run, op) =
+        super::transaction(async || admit_project_run(state, definition, &s.id, key).await).await?;
+    if let Some(op) = op {
+        let job = ops::run(state.clone(), s.id.clone());
+        operations::run(state, op, |_| job);
+    }
+    Ok(run)
+}
+
+/// The run that keeps `definition` from starting another on Schedule `id`.
+async fn open_run(definition: &ProjectSchedule, id: &str) -> ApiResult<Option<ProjectScheduleRun>> {
+    Ok(match definition.concurrency {
+        Concurrency::Forbid => sdb::open_manual_run(id).await?,
+        Concurrency::Allow => None,
+    })
+}
+
+/// Records the run and its Operation together, or a `skipped` run without one. Answers the recorded run when a request
+/// with the same key came first.
+async fn admit_project_run(
+    state: &AppState,
+    definition: &ProjectSchedule,
+    id: &str,
+    key: Option<&str>,
+) -> ApiResult<(ProjectScheduleRun, Option<crate::db::Operation>)> {
+    if let Some(key) = key
+        && let Some(run) = sdb::project_schedule_runs_for_key(&definition.id, key)
+            .await?
+            .into_iter()
+            .find(|run| run.schedule_id.as_deref() == Some(id))
+    {
+        return Ok((run, None));
+    }
+    let s = find(id).await?;
+    if s.status != status::ACTIVE {
+        return Err(state_invalid(
+            "The Schedule cannot run in its current state.",
+        ));
+    }
+    let now = Utc::now();
+    let mut run = ProjectScheduleRun {
+        id: uuid::Uuid::new_v4().to_string(),
+        project_schedule_id: definition.id.clone(),
+        trigger: RunTrigger::Manual,
+        scheduled_for: None,
+        idempotency_key: key.map(str::to_owned),
+        status: run_status::SKIPPED.into(),
+        summary: None,
+        error: None,
+        error_code: None,
+        schedule_id: Some(s.id.clone()),
+        operation_id: None,
+        task_id: None,
+        workflow_run_id: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    let op = if let Some(open) = open_run(definition, id).await? {
+        run.operation_id = open.operation_id;
+        run.summary = Some("An earlier run by hand has not ended.".into());
+        run.error_code = Some("schedule.run_active".into());
+        run.finished_at = Some(now);
+        None
+    } else {
+        let node = admit_placement(state, &s, false).await?;
+        if let Some(instance) = s.instance_id {
+            let i = schedule_instance(instance).await?;
+            require_release(&i)?;
+            require_named(definition, &s, &i)?;
+        }
+        // The Operation would only fail, and its run would use up the key. `schedule:run` records that Operation.
+        if !state.presence.is_online(&node) {
+            return Err(ApiError::conflict(
+                "schedule.node_unreachable",
+                format!("node {node} is offline"),
+            ));
+        }
+        let op = record_op(&node, ops::RUN, &s).await?;
+        run.operation_id = Some(op.id.to_string());
+        run.status = op.status.as_str().into();
+        run.started_at = (op.status == crate::db::Status::Running).then_some(op.created_at);
+        Some(op)
+    };
+    if !sdb::insert_project_schedule_run(&run).await? {
+        return Err(laravel::Error::msg("the run is already recorded").into());
+    }
+    Ok((run, op))
+}
+
+/// `definition` still names the environment of `i`, and `s` is still its Schedule.
+fn require_named(
+    definition: &ProjectSchedule,
+    s: &Schedule,
+    i: &crate::db::instances::Instance,
+) -> ApiResult<()> {
+    let environment = ops::environment(i);
+    if s.project_schedule_id.as_ref() == Some(&definition.id)
+        && definition.environments.iter().any(|e| e == environment)
+    {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "schedule.project_schedule_inactive",
+        format!(
+            "the Project schedule of {} does not name {environment}",
+            s.id
+        ),
+    ))
 }
 
 /// Starts schedule.destroy. The Schedule is `removing` until the node has removed its files.

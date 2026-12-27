@@ -276,6 +276,8 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 sdb::set_state(id, sdb::status::FAILED, Some((CODE, "interrupted")), now).await?;
             }
         }
+        // A database restore ends the Operation without `finish_operation`.
+        schedules::RUN => sdb::finish_operation_run(op).await?,
         firewall::ALLOW | firewall::DENY | firewall::REMOVE => {
             if let Some(id) = int("rule_id") {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;

@@ -281,6 +281,344 @@ fn timer_agent() -> Application {
     })
 }
 
+/// The `active` Schedule that Instance `instance` recorded from Project schedule `id`.
+async fn link(id: &str, instance: i64) -> String {
+    use crate::db::schedules::{self as sdb, desired};
+    let schedule = uuid::Uuid::new_v4().to_string();
+    sdb::save(&sdb::Schedule {
+        id: schedule.clone(),
+        instance_id: Some(instance),
+        node: None,
+        working_directory: None,
+        user: None,
+        project_schedule_id: Some(id.into()),
+        name: "scheduler".into(),
+        calendar: "minutely".into(),
+        command: format!("run --token={SECRET}"),
+        timeout_seconds: 60,
+        desired_timer_state: desired::ENABLED.into(),
+        status: sdb::status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        last_run: Default::default(),
+    })
+    .await
+    .unwrap();
+    schedule
+}
+
+const SCHEDULES: &str = "/api/v1/projects/shop/schedules";
+const RUN: &str = "/api/v1/projects/shop/schedules/scheduler/run";
+const RUNS: &str = "/api/v1/projects/shop/schedules/scheduler/runs";
+
+/// Two awake Instances on online nodes, each with its Schedule from the Project schedule `scheduler`. Answers the Project
+/// schedule's id and the Instances with their Schedules.
+async fn fan_out(s: &TestState) -> (String, [(i64, String); 2]) {
+    let agent = s.bus.agent().unwrap().clone();
+    for node in ["dev", "prod"] {
+        orbit_hub_test_support::online_node(&agent, node, &["app-dev"]).await;
+    }
+    let first = instance_on("dev", "shop", "laravel-app", instance_status::ACTIVE).await;
+    let project = db::instances::get(first).await.unwrap().unwrap().project_id;
+    let second =
+        orbit_hub_test_support::routes::second_dev_instance(project, "second", "10.0.0.9").await;
+    let (status, created) = post(
+        s,
+        SCHEDULES,
+        Some(json!({"name": "scheduler", "environments": ["development"],
+            "spec": {"command": format!("run --token={SECRET}"), "calendar": "minutely", "timeout_seconds": 60}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["data"]["id"].as_str().unwrap().to_owned();
+    let schedules = [
+        (first, link(&id, first).await),
+        (second, link(&id, second).await),
+    ];
+    (id, schedules)
+}
+
+async fn power(instance: i64, power: &str) {
+    db::instances::set_power(instance, power, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// The orders the nodes carried out.
+fn started(s: &TestState) -> usize {
+    let runs = s.bus.agent().unwrap().runs();
+    assert!(runs.iter().all(|run| run.kind == "schedule.run"));
+    runs.len()
+}
+
+async fn settle_runs(s: &TestState, answer: &Value) {
+    for run in answer["data"]["runs"].as_array().unwrap() {
+        orbit_hub_test_support::settle(s, &json!({"id": run["operation_id"]})).await;
+    }
+}
+
+fn of<'a>(answer: &'a Value, schedule: &str) -> &'a Value {
+    let runs = answer["data"]["runs"].as_array().unwrap();
+    let mut found = runs.iter().filter(|run| run["schedule_id"] == schedule);
+    let run = found.next().unwrap_or_else(|| panic!("{answer}"));
+    assert!(found.next().is_none(), "{answer}");
+    run
+}
+
+/// One key fans out to a run per Instance. The same key again answers them and starts nothing; another key starts more.
+#[laravel::test(app = timer_agent)]
+async fn a_manual_run_fans_out_once_per_key(app: Application) {
+    let s = state(&app).await;
+    let (id, [(_, first), (_, second)]) = fan_out(&s).await;
+    let body = |key: &str| Some(json!({"idempotency_key": key}));
+
+    let (status, res) = post(&s, RUN, body("deploy-1")).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["unavailable"], json!([]));
+    assert_eq!(res["data"]["runs"].as_array().unwrap().len(), 2);
+    for schedule in [&first, &second] {
+        let run = of(&res, schedule);
+        assert_eq!(run["project_schedule_id"], id.as_str());
+        assert_eq!(run["trigger"], "manual");
+        assert_eq!(run["status"], "running");
+        assert_eq!(run["idempotency_key"], "deploy-1");
+        assert!(run["started_at"].is_string(), "{run}");
+    }
+    assert_ne!(
+        of(&res, &first)["operation_id"],
+        of(&res, &second)["operation_id"]
+    );
+    settle_runs(&s, &res).await;
+    assert_eq!(started(&s), 2);
+
+    let (status, again) = post(&s, RUN, body("deploy-1")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["data"]["runs"].as_array().unwrap().len(), 2);
+    for schedule in [&first, &second] {
+        let run = of(&again, schedule);
+        for field in ["id", "operation_id"] {
+            assert_eq!(run[field], of(&res, schedule)[field], "{field}");
+        }
+        assert_eq!(run["status"], "succeeded");
+        assert_eq!(run["error"], Value::Null);
+    }
+    assert_eq!(started(&s), 2);
+
+    let (_, other) = post(&s, RUN, body("deploy-2")).await;
+    settle_runs(&s, &other).await;
+    let (_, unkeyed) = post(&s, RUN, None).await;
+    settle_runs(&s, &unkeyed).await;
+    assert_eq!(started(&s), 6);
+
+    // The Project schedule shows the last end, and the history pages through all six, newest first.
+    let (_, shown) = call(&s, Method::GET, &format!("{SCHEDULES}/scheduler"), None).await;
+    let (_, all) = call(&s, Method::GET, RUNS, None).await;
+    let all = all["data"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 6);
+    assert_eq!(shown["data"]["last_run_status"], "succeeded");
+    let ends = all.iter().map(|run| run["finished_at"].as_str().unwrap());
+    assert_eq!(shown["data"]["last_run_at"], ends.max().unwrap());
+    let created: Vec<_> = all
+        .iter()
+        .map(|run| run["created_at"].as_str().unwrap())
+        .collect();
+    assert!(created.windows(2).all(|pair| pair[0] >= pair[1]));
+    let (mut paged, mut cursor) = (Vec::new(), String::new());
+    for size in [4, 2] {
+        let (status, page) = call(&s, Method::GET, &format!("{RUNS}?limit=4{cursor}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["data"].as_array().unwrap().len(), size);
+        paged.extend(page["data"].as_array().unwrap().clone());
+        cursor = match page["meta"]["next_cursor"].as_str() {
+            Some(next) => format!("&cursor={next}"),
+            None => String::new(),
+        };
+    }
+    assert_eq!((paged, cursor), (all, String::new()));
+
+    for (uri, body) in [
+        (RUN, body("no spaces")),
+        (RUN, body("")),
+        (RUN, body(&"k".repeat(129))),
+        (RUN, Some(json!({"key": "k"}))),
+    ] {
+        let (status, res) = post(&s, uri, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(code(&res), "validation.failed");
+    }
+    for query in ["limit=0", "cursor=zz", "cursor=6162", "status=failed"] {
+        let (status, res) = call(&s, Method::GET, &format!("{RUNS}?{query}"), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {res}");
+    }
+    for (method, verb) in [(Method::POST, "run"), (Method::GET, "runs")] {
+        let (status, res) = call(&s, method, &format!("{SCHEDULES}/none/{verb}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {res}");
+    }
+    assert_eq!(started(&s), 6);
+    crate::api::tests::assert_operations_hold_none_of(&[SECRET]).await;
+}
+
+/// The awake Instance runs, the sleeping one is named, and the same key reaches it once it wakes. Without an Instance that
+/// can run, the request is refused and records nothing.
+#[laravel::test(app = timer_agent)]
+async fn a_manual_run_reaches_the_instances_that_can_take_it(app: Application) {
+    use crate::db::instances::power::{ASLEEP, AWAKE};
+    let s = state(&app).await;
+    let (_, [(awake, first), (asleep, second)]) = fan_out(&s).await;
+    for instance in [awake, asleep] {
+        power(instance, ASLEEP).await;
+    }
+    let key = || Some(json!({"idempotency_key": "nightly"}));
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "schedule.target_unavailable");
+    let (_, runs) = call(&s, Method::GET, RUNS, None).await;
+    assert_eq!(runs["data"], json!([]));
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+
+    power(awake, AWAKE).await;
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(of(&res, &first)["status"], "running");
+    assert_eq!(
+        res["data"]["unavailable"],
+        json!([{"schedule_id": second, "instance_id": asleep, "error_code": "schedule.target_inactive"}])
+    );
+    settle_runs(&s, &res).await;
+
+    power(asleep, AWAKE).await;
+    let (_, again) = post(&s, RUN, key()).await;
+    assert_eq!(of(&again, &first)["id"], of(&res, &first)["id"]);
+    assert_eq!(of(&again, &second)["status"], "running");
+    assert_eq!(again["data"]["unavailable"], json!([]));
+    settle_runs(&s, &again).await;
+    assert_eq!(started(&s), 2);
+
+    // Nothing is linked to it.
+    db::sql("DELETE FROM schedules")
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    let (status, res) = post(&s, RUN, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "schedule.target_unavailable");
+}
+
+/// An Instance on an offline node takes no run and no key: alone it refuses the request, next to an online one it is
+/// named, and the same key reaches it once the node is back.
+#[laravel::test(app = timer_agent)]
+async fn a_manual_run_leaves_out_an_offline_node(app: Application) {
+    let s = state(&app).await;
+    let (_, [(_, first), (offline, second)]) = fan_out(&s).await;
+    let connect = async |node: &str, online: bool| {
+        let silent = chrono::TimeDelta::minutes(if online { 0 } else { 5 });
+        crate::presence::test_seen(node, "0.1.0", Utc::now() - silent)
+            .await
+            .unwrap();
+    };
+    let key = || Some(json!({"idempotency_key": "outage"}));
+    for node in ["dev", "prod"] {
+        connect(node, false).await;
+    }
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "schedule.target_unavailable");
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+    let (_, runs) = call(&s, Method::GET, RUNS, None).await;
+    assert_eq!(runs["data"], json!([]));
+
+    connect("dev", true).await;
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        res["data"]["unavailable"],
+        json!([{"schedule_id": second, "instance_id": offline, "error_code": "schedule.node_unreachable"}])
+    );
+    settle_runs(&s, &res).await;
+
+    connect("prod", true).await;
+    let (_, again) = post(&s, RUN, key()).await;
+    assert_eq!(of(&again, &first)["id"], of(&res, &first)["id"]);
+    assert_eq!(of(&again, &second)["status"], "running");
+    settle_runs(&s, &again).await;
+    assert_eq!(started(&s), 2);
+}
+
+/// `forbid` skips an Instance whose run by hand is still open and links that run's Operation. A Hub restart ends the open
+/// runs, so nothing stays blocked.
+#[laravel::test(app = timer_agent)]
+async fn forbid_skips_an_instance_whose_manual_run_is_open(app: Application) {
+    let s = state(&app).await;
+    let (_, [(_, first), (asleep, second)]) = fan_out(&s).await;
+    power(asleep, db::instances::power::ASLEEP).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.hold_kind("schedule.run");
+    let (_, open) = post(&s, RUN, None).await;
+    agent.wait_for_held_receipt().await;
+    power(asleep, db::instances::power::AWAKE).await;
+
+    let key = || Some(json!({"idempotency_key": "again"}));
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let skipped = of(&res, &first);
+    assert_eq!(skipped["status"], "skipped");
+    assert_eq!(skipped["error_code"], "schedule.run_active");
+    assert_eq!(skipped["operation_id"], of(&open, &first)["operation_id"]);
+    assert_eq!(skipped["started_at"], Value::Null);
+    assert_eq!(of(&res, &second)["status"], "running");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(started(&s), 2);
+
+    s.bus.release_held();
+    agent.hold(false);
+    settle_runs(&s, &open).await;
+    settle_runs(&s, &res).await;
+    let (_, runs) = call(&s, Method::GET, RUNS, None).await;
+    let statuses: Vec<_> = runs["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|run| run["schedule_id"] == first.as_str())
+        .map(|run| run["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["skipped", "succeeded"]);
+
+    // As a Hub that stopped between the record and the order leaves it.
+    let op = crate::operations::record("dev", "schedule.run", json!({"schedule_id": first}))
+        .await
+        .unwrap();
+    db::sql(
+        "UPDATE project_schedule_runs SET status = 'running', operation_id = ?2, finished_at = NULL
+         WHERE schedule_id = ?1 AND status = 'succeeded'",
+    )
+    .unwrap()
+    .bind(&first)
+    .bind(op.id.to_string())
+    .update()
+    .await
+    .unwrap();
+    crate::operations::resume(&s, |_, _| None).await.unwrap();
+    let ended = db::schedules::open_manual_run(&first).await.unwrap();
+    assert_eq!(ended, None);
+    let (_, runs) = call(&s, Method::GET, RUNS, None).await;
+    let interrupted = runs["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["operation_id"] == op.id.to_string())
+        .unwrap();
+    assert_eq!(interrupted["status"], "failed");
+    assert_eq!(interrupted["error_code"], "operation.interrupted");
+    let (_, res) = post(&s, RUN, None).await;
+    assert_eq!(of(&res, &first)["status"], "running", "{res}");
+    settle_runs(&s, &res).await;
+}
+
 /// Disabling and enabling a Project schedule sets the timer of the awake Instance; the sleeping one is skipped.
 #[laravel::test(app = timer_agent)]
 async fn project_schedules_set_the_timers_recorded_from_them(app: Application) {
@@ -308,27 +646,7 @@ async fn project_schedules_set_the_timers_recorded_from_them(app: Application) {
     .await;
     let id = created["data"]["id"].as_str().unwrap();
     for instance in [awake, asleep] {
-        sdb::save(&sdb::Schedule {
-            id: uuid::Uuid::new_v4().to_string(),
-            instance_id: Some(instance),
-            node: None,
-            working_directory: None,
-            user: None,
-            project_schedule_id: Some(id.into()),
-            name: "scheduler".into(),
-            calendar: "minutely".into(),
-            command: format!("run --token={SECRET}"),
-            timeout_seconds: 60,
-            desired_timer_state: desired::ENABLED.into(),
-            status: sdb::status::ACTIVE.into(),
-            failed_step: None,
-            error_code: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            last_run: Default::default(),
-        })
-        .await
-        .unwrap();
+        link(id, instance).await;
     }
     for (verb, enabled, want) in [
         ("disable", false, desired::DISABLED),
