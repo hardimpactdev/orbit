@@ -171,7 +171,7 @@ pub(crate) struct Fake {
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
     /// While set, the next receipt read answers only once it is notified, as a slow node does.
     receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    work_failure: Mutex<Option<Refusal>>,
+    pub(super) work_failure: Mutex<Option<Refusal>>,
     /// What Conn Server's unsaved-work read answers, while set; otherwise the task checkout is clean.
     pub(super) work_reply: Mutex<Option<HostResult<orbit_proto::conn::Work>>>,
     /// How many unsaved-work reads were made, and the power of the task instance at each.
@@ -219,7 +219,7 @@ pub(super) fn checkout_row(
     json!({
         "path": path, "projectId": "p1", "threadIds": [], "reason": null,
         "work": {
-            "state": if dirty { "dirty" } else { "clean" }, "branch": "task-1", "headCommit": HEAD,
+            "state": if dirty { "dirty" } else { "clean" }, "branch": NAME, "headCommit": HEAD,
             "hasRemote": true, "hasUpstream": true, "aheadOfUpstream": unpushed, "behindUpstream": 0,
             "stashes": stashes,
             "unpushed": {"count": unpushed, "head": unpushed, "branches": [], "commits": [], "truncated": false},
@@ -384,6 +384,26 @@ impl Fake {
             run.facts.error = result.err().map(|error| error.message);
         }
         self.find(id)
+    }
+
+    /// A clean task checkout at the commit of the newest delivery receipt, as an agent that committed its work leaves it.
+    fn delivered_work(&self) -> orbit_proto::conn::Work {
+        let receipts = self.receipts.lock().unwrap();
+        let newest = receipts
+            .iter()
+            .filter_map(|(id, file)| match file {
+                ReceiptFile::Present(text) => {
+                    let receipt: Value = serde_json::from_str(text).ok()?;
+                    Some((id, receipt["candidate_commit"].as_str()?.to_owned()))
+                }
+                _ => None,
+            })
+            .max();
+        let mut work = clean_work();
+        if let Some((_, commit)) = newest {
+            work.checkouts[0].work.as_mut().unwrap().head_commit = Some(commit);
+        }
+        work
     }
 
     pub(crate) fn host(self: &Arc<Self>) -> Arc<dyn Host> {
@@ -922,7 +942,7 @@ impl Host for Fake {
                 .lock()
                 .unwrap()
                 .clone()
-                .unwrap_or_else(|| Ok(clean_work()))
+                .unwrap_or_else(|| Ok(self.delivered_work()))
         })
     }
 
@@ -3206,7 +3226,7 @@ fn activity(
 }
 
 /// Marks the accepted turn ended (`TurnFinished` seen) at `ended_at`, with progress last seen then.
-async fn mark_turn_ended(task: i64, at: DateTime<Utc>) {
+pub(super) async fn mark_turn_ended(task: i64, at: DateTime<Utc>) {
     let mut wf = store::workflow(task).await.unwrap().unwrap();
     if let Step::Agent(active) = &mut wf.step
         && let Turn::Accepted {
@@ -4506,7 +4526,7 @@ async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) 
 }
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.
-fn handoff_in(prompt: &str) -> String {
+pub(super) fn handoff_in(prompt: &str) -> String {
     assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
     assert_eq!(prompt.matches("~/.orbit/orbit-receipt ").count(), 1);
     let id = prompt
@@ -4523,7 +4543,7 @@ fn handoff_in(prompt: &str) -> String {
 }
 
 /// The active agent's Conn thread now.
-async fn thread_of(task: i64) -> String {
+pub(super) async fn thread_of(task: i64) -> String {
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected an active agent")
@@ -4536,7 +4556,12 @@ async fn thread_of(task: i64) -> String {
 }
 
 /// The agent writes `receipts` into the task checkout, then Conn reports `run` ended on `thread` and the work settled.
-async fn end_turn(fake: &Arc<Fake>, thread: &str, run: &str, receipts: &[(&str, ReceiptFile)]) {
+pub(super) async fn end_turn(
+    fake: &Arc<Fake>,
+    thread: &str,
+    run: &str,
+    receipts: &[(&str, ReceiptFile)],
+) {
     fake.receipts.lock().unwrap().extend(
         receipts
             .iter()
@@ -5081,7 +5106,7 @@ async fn missed_settle(
     (group.id, fake, handoff)
 }
 
-fn valid_delivery() -> ReceiptFile {
+pub(super) fn valid_delivery() -> ReceiptFile {
     ReceiptFile::Present(
         json!({"candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": "Checked."})
             .to_string(),

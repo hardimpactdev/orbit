@@ -849,6 +849,8 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
             Ok(json!({"exit_code": 0, "output": ""}))
         }
         rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+        // `{}` is no `task.work` reply, so the fake answers the clean checkout the delivery left.
+        rpc::kind::TASK_WORK => Ok(json!({})),
         rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
             let prompt = params["prompt"].as_str().unwrap();

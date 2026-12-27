@@ -140,7 +140,7 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 | [websocket/lifecycle](websocket/lifecycle.test.ts) | Reverb, its applications in the broker, and what a visitor and an application say through it | 64 s |
 | [metrics/lifecycle](metrics/lifecycle.test.ts) | Prometheus, Grafana, the exporters, and an earlier release's cAdvisor replaced in place | 136 s |
 | [conn/session-events](conn/session-events.test.ts) | sessions, thread filings and annotations by grant, and every request of a turn, once and in order | 115 s |
-| [task/lifecycle](task/lifecycle.test.ts) | a task from the queue to its review: copy, preview, turns, check, wake and a turn sent again | 109 s |
+| [task/lifecycle](task/lifecycle.test.ts) | a task from the queue to its review: copy, preview, turns, check, wake, a turn sent again and a handoff corrected once | 109 s |
 | [ai-router/provider-rollout](ai-router/provider-rollout.test.ts) | the agents' CLIs through the forwarder, a rollout that goes back and one that goes through | 351 s |
 | [storage/integrations](storage/integrations.test.ts) | documents in a bucket and database credentials in a vault | 39 s |
 

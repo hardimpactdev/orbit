@@ -55,7 +55,7 @@ Orbit accepts it only when the start gives the implementer a turn that was never
 | --- | --- |
 | `review_limit` | The held turn, after its saved findings. |
 | `check_failed` | The new repair turn, with the check failure. A start that only runs the check again takes no guidance. |
-| `turn_failed`, `missing_receipt` | The new implementer turn that retries the ended one. It does not render earlier findings again. |
+| `turn_failed`, `missing_receipt`, `unsaved_work` | The new implementer turn that retries the ended one. It does not render earlier findings again. |
 
 Any other startable task refuses it with `409 tasks.guidance_unused`: a `todo` task, a publication retry, a check that runs again without an agent turn, an unacknowledged prompt that is sent again under its request ID, and a failed reviewer turn. The refusal changes, wakes and sends nothing. Start again without `guidance` to resume that step.
 

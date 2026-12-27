@@ -158,9 +158,11 @@ pub enum AttentionReason {
     /// The Conn agent of the task instance's node did not answer repeated probes of the running turn; `task:start`
     /// resumes the task once the node is back.
     NodeOffline,
-    /// `task:cancel`, `task:complete` or the end of a merged pull request kept the task Instance: its checkouts hold
-    /// uncommitted, untracked, unpushed or unknown work, or could not be read. Saving the work and repeating the end, or
-    /// repeating it with `force: true`, removes it.
+    /// The task Instance is kept for work that could be lost. An implementer's settled handoff left uncommitted,
+    /// misplaced or unknown work that its one correction did not settle or could not safely ask for: `task:start`
+    /// continues it. Or `task:cancel`, `task:complete` or the end of a merged pull request found uncommitted, untracked,
+    /// unpushed or unknown work, or could not read it. Saving the work and repeating the end, or repeating it with
+    /// `force: true`, removes the Instance.
     UnsavedWork,
     /// A task in `blocked_by` ended `cancelled` or `failed`, or is gone with its Project: the task keeps waiting until
     /// the blocker is removed from `blocked_by`.

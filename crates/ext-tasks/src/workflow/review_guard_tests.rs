@@ -5,7 +5,8 @@ use laravel::Application;
 use orbit_extension::task_merge::FeedbackSource;
 
 use super::tests::{
-    accept, app, finished, insert_task, observation, observe_receipt, project, recovery_of, settled,
+    accept, app, evidence, finished, insert_task, observation, observe_receipt, project,
+    recovery_of, settled,
 };
 use super::*;
 
@@ -826,7 +827,7 @@ async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Applic
         super::tests::observation("old", "late", super::tests::settled("unrestricted", &[]).0);
     assert!(!buffer_pending_observation(task, &old).await.unwrap());
     assert!(
-        prepare(task, &old, SettleReceipts::Read(&Vec::new()))
+        prepare(task, &old, SettleSource::Read(&evidence(&[])))
             .await
             .unwrap()
             .is_none()

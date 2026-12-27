@@ -8,8 +8,8 @@
 //! rows forward ([`tick_for_node`]).
 //!
 //! Intentional holds and judgment calls never retry: `agent_question`, `approval`, `review_limit`,
-//! `missing_receipt`, `pull_request_merged`, `check_failed`, an expired `node_offline` and a start refused for a reason
-//! no wait fixes (a `4xx` configuration or validation refusal).
+//! `missing_receipt`, `unsaved_work`, `pull_request_merged`, `check_failed`, an expired `node_offline` and a start
+//! refused for a reason no wait fixes (a `4xx` configuration or validation refusal).
 
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
