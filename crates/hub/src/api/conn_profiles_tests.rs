@@ -851,8 +851,22 @@ async fn thread_tabs_settings_round_trip(app: Application) {
         (0..100).map(|n| json!({"id": format!("{n:080}"), "kind": "browser", "title": "x".repeat(200),
             "destination": null})).collect::<Vec<_>>()
     }]});
+    let mut numbered_key = tabs.clone();
+    numbered_key["threads"][0]["tabs"][0]["destination"]["url"] =
+        json!("https://app.example.test/console?api%4Bey1=synthetic-marker");
+    let mut joined_name = tabs.clone();
+    joined_name["threads"][1]["tabs"][5]["destination"]["route"] =
+        json!("/sign-in?codeverifier=synthetic-marker");
+    let mut unsafe_title = tabs.clone();
+    unsafe_title["threads"][0]["tabs"][0]["title"] = json!("Console apiKey1=synthetic-marker");
+    let mut labelled_thread = tabs.clone();
+    labelled_thread["threads"][0]["threadId"] = json!("apiKey1:synthetic-marker");
     for (value, at) in [
         (unsafe_tabs, "threads.0"),
+        (numbered_key, "threads.0"),
+        (joined_name, "threads.1"),
+        (unsafe_title, "threads.0"),
+        (labelled_thread, "threads.0"),
         (unsafe_link, "threads.0"),
         (unsafe_query, "threads.0"),
         (unsafe_thread, "threads.0"),

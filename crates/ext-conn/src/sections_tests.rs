@@ -255,6 +255,10 @@ fn thread_tabs_reject_unsafe_values() {
         "https://app.example.test/?access_token=synthetic-marker",
         "https://app.example.test/reset?reset_key=synthetic-marker",
         "https://app.example.test/reset?reset%5Fkey=synthetic-marker",
+        "https://app.example.test/console?apiKey1=synthetic-marker",
+        "https://app.example.test/console?api%4Bey1=synthetic-marker",
+        "https://app.example.test/sign-in?codeverifier=synthetic-marker",
+        "https://app.example.test/sign-in?%63odeverifier=synthetic-marker",
         "http://localhost:5173/?bridge=synthetic-marker",
         "http://localhost:5173/?bridge_hub=synthetic-marker",
         "https://app.example.test/run?query=SELECT%20synthetic-marker",
@@ -291,7 +295,17 @@ fn thread_tabs_reject_unsafe_values() {
             "/threads/0/tabs/3/destination/host",
             json!("sam:synthetic-marker@example.test"),
         ),
+        (
+            "/threads/0/tabs/0/title",
+            json!("Console apiKey1=synthetic-marker"),
+        ),
+        (
+            "/threads/0/tabs/5/destination/route",
+            json!("/sign-in?codeverifier=synthetic-marker"),
+        ),
         ("/threads/0/environmentId", json!("token=synthetic-marker")),
+        ("/threads/0/threadId", json!("apiKey1:synthetic-marker")),
+        ("/threads/0/tabs/0/id", json!("password:synthetic-marker")),
         (
             "/threads/0/threadId",
             json!("https://sam:synthetic-marker@example.test/"),

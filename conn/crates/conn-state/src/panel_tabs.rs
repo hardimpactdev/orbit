@@ -1731,6 +1731,8 @@ mod tests {
         opened.open(RightPanelTab::Files);
         for unsafe_owner in [
             PanelOwner::new("token=synthetic-marker", "t1"),
+            PanelOwner::new("env", "apiKey1:synthetic-marker"),
+            PanelOwner::new("env", "token%3Asynthetic-marker"),
             PanelOwner::new("env", "https://sam:synthetic-marker@example.test/"),
         ] {
             assert_eq!(opened.share(&unsafe_owner), None);
@@ -1764,6 +1766,9 @@ mod tests {
         for url in [
             "https://example.test/?access_token=synthetic-marker",
             "https://example.test/reset?reset%5Fkey=synthetic-marker",
+            "https://example.test/console?apiKey1=synthetic-marker",
+            "https://example.test/console?api%4Bey1=synthetic-marker",
+            "https://example.test/sign-in?codeverifier=synthetic-marker",
             "http://localhost:5173/?bridge_hub=synthetic-marker",
             "https://example.test/run?query=SELECT%20synthetic-marker",
             "https://sam:synthetic-marker@example.test/",
@@ -1772,6 +1777,11 @@ mod tests {
             assert!(tabs.navigate(&id, Destination::url(url)));
             assert!(tabs.rename(&id, &format!("Sign in: {url}")));
             assert_eq!((tabs.title(&id), tabs.destination(&id)), (None, None));
+            tabs.close_id(&id);
+            // A route an add-on shows is held to the same rules.
+            let route = url.trim_start_matches("https://example.test");
+            let route = route.trim_start_matches("http://localhost:5173");
+            assert_eq!(Destination::route(route), None, "{route}");
         }
         let document = OrbitDocumentRef::new("orbit", 341).expect("a document");
         for surface in RightPanelTab::MENU_ORDER
@@ -1822,11 +1832,6 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                "browser",
-                "browser",
-                "browser",
-                "browser",
-                "browser",
                 "browser",
                 "browser",
                 "database",

@@ -89,7 +89,7 @@ The optional `threadTabs` value shares the right-panel tabs of each thread betwe
 
 | Field | Rule |
 | --- | --- |
-| `environmentId`, `threadId` | Required. Together they name each thread once. An id has no parameters, address or credential. |
+| `environmentId`, `threadId` | Required. Together they name each thread once. An id has at most 255 ASCII characters and no parameters, address or credential, such as `token:…`. |
 | `tabs` | Required. The open tabs in order, at most 100. |
 | `selected` | Optional. The `id` of an open tab. |
 | `closed` | Optional. The `id`s of closed tabs, the latest first, at most 128. A tab or thread that is only missing was not closed. |
@@ -105,7 +105,7 @@ A thread takes at most 32 KiB as compact JSON, exactly as sent. A tab has a uniq
 | `route` | `addon:<id>` | `route`, a path with an optional query. |
 | `terminal` | `terminal` | `terminalId`, a terminal's name. It grants no access. |
 
-The Hub refuses userinfo, sensitive parameters such as `token`, `reset_key` or `query`, database statements, text that looks like a credential, and any other field. The refusal names the place and never repeats the value. Send such a tab without its `title` or `destination`.
+The Hub refuses userinfo, sensitive parameters such as `token`, `reset_key`, `apiKey1` or `query` in any spelling or encoding, database statements, malformed percent encoding, text that looks like a credential, and any other field. The refusal names the place and never repeats the value. Send such a tab without its `title` or `destination`.
 
 The section is a display choice. It opens no thread, and every device bound to the profile reads all of it, as it does `sidebarHiddenThreads`.
 

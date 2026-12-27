@@ -94,7 +94,7 @@ checked_string!(
 checked_string!(
     /// A tab's stable identity within its thread, the same on every device.
     TabId,
-    |v| is_name(v, MAX_ID_BYTES, "-_.:") && !names_secret_segment(v)
+    |v| is_name(v, MAX_ID_BYTES, "-_.:") && !labels_secret(v)
 );
 checked_string!(
     /// A terminal's name within its thread, such as `term-1`. It opens nothing by itself: the
@@ -576,12 +576,15 @@ fn encoded_size(value: &impl Serialize) -> usize {
 /// An id is opaque text that may join other ids with colons and percent encoding. It has no
 /// parameters, userinfo or address, so a value with their marks is no id.
 fn is_owner_id(value: &str) -> bool {
-    (1..=255).contains(&value.chars().count())
-        && !value.chars().any(|c| c.is_whitespace() || is_hidden(c))
+    !value.is_empty()
+        && is_plain_address(value, 255)
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:%~/+!'()*".contains(c))
         && !at_any_layer(value, |text| {
             text.contains(['=', '@', '?', '&', '#', ';'])
                 || text.contains("://")
-                || names_secret_segment(text)
+                || labels_secret(text)
                 || holds_credential(text)
         })
 }
@@ -607,9 +610,17 @@ fn is_title(value: &str) -> bool {
         && !leaks(value)
 }
 
-/// Printable ASCII without spaces or backslashes, which browsers read as slashes.
+/// Printable ASCII without spaces or backslashes, which browsers read as slashes, and with every
+/// percent sign part of an encoding.
 fn is_plain_address(value: &str, max: usize) -> bool {
-    value.len() <= max && value.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+    value.len() <= max
+        && value.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+        && value.split('%').skip(1).all(|rest| {
+            let mut digits = rest.bytes();
+            [digits.next(), digits.next()]
+                .iter()
+                .all(|digit| digit.is_some_and(|digit| digit.is_ascii_hexdigit()))
+        })
 }
 
 fn is_web_url(value: &str) -> bool {
@@ -655,12 +666,12 @@ fn is_authority(value: &str) -> bool {
 fn is_repository(value: &str) -> bool {
     let decoded = percent_decoded(value).unwrap_or_else(|| value.to_owned());
     let segments = |path: &str| path.split('/').count();
-    value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-_.~%/".contains(&b))
+    is_plain_address(value, MAX_PATH_BYTES)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~%/".contains(&b))
         && segments(value) >= 2
         && segments(&decoded) == segments(value)
-        && value.len() <= MAX_PATH_BYTES
         && is_project_path(&decoded)
 }
 
@@ -702,11 +713,21 @@ fn leaks(text: &str) -> bool {
     })
 }
 
-/// Whether `found` holds for `text` at any layer of its percent encoding, or it has too many.
+/// Whether `found` holds for `text` at any layer of its percent encoding. So does text that has too
+/// many layers or decodes to no text. Characters that do not show cannot split a name.
 fn at_any_layer(text: &str, found: impl Fn(&str) -> bool) -> bool {
+    let shown = |c: &char| {
+        c.is_whitespace()
+            || !(is_hidden(*c)
+                || matches!(
+                    c,
+                    '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+                ))
+    };
     let mut text = Cow::Borrowed(text);
     for _ in 0..MAX_ENCODING_LAYERS {
-        if found(&text) {
+        let read: String = text.chars().filter(shown).collect();
+        if read.contains(char::REPLACEMENT_CHARACTER) || found(&read) {
             return true;
         }
         match percent_decoded(&text) {
@@ -741,24 +762,24 @@ fn percent_decoded(text: &str) -> Option<String> {
     (decoded.len() < bytes.len()).then(|| String::from_utf8_lossy(&decoded).into_owned())
 }
 
-/// Whether a sensitive name is given a value, `token=…` or `"password": "…"`, or any parameter a
-/// database statement.
+/// Whether a sensitive name is given a value, `token=…` or `"password": "…"`, or a parameter is
+/// given a database statement.
 fn names_secret(text: &str) -> bool {
-    text.match_indices(['=', ':']).any(|(at, mark)| {
-        let before =
-            text[..at].trim_end_matches(|c: char| c.is_whitespace() || "\"'])}".contains(c));
-        let start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "_-.+$[".contains(c)))
-            .map_or(0, |index| {
-                index + before[index..].chars().next().map_or(1, char::len_utf8)
-            });
-        let value = &text[at + 1..];
-        is_sensitive_name(&before[start..], value) || (mark == "=" && is_statement(value))
-    })
+    text.match_indices(['=', ':', '\u{ff1d}', '\u{ff1a}'])
+        .any(|(at, mark)| {
+            let before = text[..at].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            let name = before
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_-.+$[".contains(c)))
+                .next()
+                .unwrap_or_default();
+            let value = &text[at + mark.len()..];
+            is_sensitive_name(name, value) || (mark == "=" && is_statement(value))
+        })
 }
 
-/// Any name that holds one of these is sensitive, whatever it is joined with.
-const SENSITIVE_PARTS: [&str; 18] = [
+/// A name that holds one of these names a credential, however it is joined, cased or numbered:
+/// `reset_key`, `apiKey1`, `codeverifier`. `xamz` and `xgoog` sign storage addresses.
+const CREDENTIALS: [&str; 20] = [
     "token",
     "secret",
     "password",
@@ -774,65 +795,83 @@ const SENSITIVE_PARTS: [&str; 18] = [
     "xsrf",
     "saml",
     "jwt",
-    "invite",
-    "sql",
-    "graphql",
-];
-/// A name with one of these words is sensitive: `reset_key`, `loginCode`, and the `bridge` and
-/// `bridge_hub` that Conn adds to a panel's address.
-const SENSITIVE_WORDS: [&str; 14] = [
-    "key",
-    "keys",
-    "code",
-    "sig",
-    "sid",
-    "pass",
-    "pw",
-    "pin",
-    "otp",
-    "ticket",
     "nonce",
     "assertion",
     "verifier",
-    "bridge",
+    "xamz",
+    "xgoog",
 ];
-/// Names that, alone, carry a query, a command or unsaved text.
-const PAYLOAD_NAMES: [&str; 11] = [
+/// Credentials too short to look for inside other words: a word of the name, or its end.
+const SHORT_CREDENTIALS: [&str; 6] = ["sig", "sid", "pass", "pw", "pin", "otp"];
+/// What a parameter may not carry besides: one-time codes and invitations, and the `bridge` and
+/// `bridge_hub` that Conn adds to a panel's address.
+const PRIVATE: [&str; 6] = ["code", "invite", "ticket", "bridge", "sql", "graphql"];
+/// Names of a query, a command or unsaved text, at the start or end of a parameter's name.
+const PAYLOADS: [&str; 11] = [
     "query",
+    "queries",
     "statement",
     "payload",
     "command",
     "cmd",
     "body",
     "content",
-    "contents",
     "draft",
     "prompt",
     "script",
 ];
+/// Ordinary words that only contain a sensitive one. Each counts as a whole word and nothing else:
+/// `author_id` names a person, and `author_secret` and `code_credential` a credential.
+const ORDINARY: [&str; 6] = [
+    "author", "keyword", "keyboard", "codebase", "codec", "unicode",
+];
 
 fn is_sensitive_name(name: &str, value: &str) -> bool {
     let joined = joined_name(name);
-    if joined == "state" {
-        // `state=open` filters a list. An OAuth `state` is an opaque value.
+    let stem = stem(&joined);
+    // `state=open` filters a list. An OAuth `state` is an opaque value.
+    let is_opaque = || {
         let value = value.split(['&', '#', ';']).next().unwrap_or_default();
-        return value.len() > 16 || value.bytes().any(|b| b.is_ascii_digit() || b == b'%');
-    }
-    // `author` names a person; `authorization` does not.
-    let auth = joined.replace("authoriz", "auth-").replace("author", "");
-    auth.contains("auth")
-        // Signed storage addresses.
-        || joined.starts_with("xamz")
-        || joined.starts_with("xgoog")
-        || joined.ends_with("key")
-        || SENSITIVE_PARTS.iter().any(|part| joined.contains(part))
-        || PAYLOAD_NAMES.contains(&joined.as_str())
-        || words(name).any(|word| SENSITIVE_WORDS.contains(&word.as_str()))
+        value.len() > 16 || value.bytes().any(|b| b.is_ascii_digit() || b == b'%')
+    };
+    joined.contains("auth")
+        || joined.contains("key")
+        || CREDENTIALS.iter().any(|part| joined.contains(part))
+        || PRIVATE.iter().any(|part| joined.contains(part))
+        || SHORT_CREDENTIALS
+            .iter()
+            .any(|name| ends_with_name(stem, name))
+        || words(name).any(|word| {
+            let mut names = SHORT_CREDENTIALS.iter().chain(&PAYLOADS);
+            names.any(|name| is_name_or_plural(self::stem(&word), name))
+        })
+        || PAYLOADS
+            .iter()
+            .any(|name| joined.starts_with(name) || ends_with_name(stem, name))
+        || (stem.ends_with("state") && is_opaque())
 }
 
-/// `name` in lowercase without its separators.
+/// `name` without the number at its end.
+fn stem(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+fn is_name_or_plural(word: &str, name: &str) -> bool {
+    word == name || word.strip_suffix('s') == Some(name)
+}
+
+fn ends_with_name(stem: &str, name: &str) -> bool {
+    stem.ends_with(name)
+        || stem
+            .strip_suffix('s')
+            .is_some_and(|one| one.ends_with(name))
+}
+
+/// `name` in lowercase without its separators and ordinary words.
 fn joined_name(name: &str) -> String {
-    words(name).collect()
+    words(name)
+        .filter(|word| !ORDINARY.iter().any(|name| is_name_or_plural(word, name)))
+        .collect()
 }
 
 /// The words of a `snake_case`, `kebab-case` or `camelCase` name, in lowercase.
@@ -853,36 +892,46 @@ fn words(name: &str) -> impl Iterator<Item = String> {
     words.into_iter().filter(|word| !word.is_empty())
 }
 
-/// Whether a parameter's value starts a database statement, such as `SELECT 1`.
+/// Whether a parameter's value starts a database statement, such as `SELECT 1` or `(select*from`.
 fn is_statement(value: &str) -> bool {
-    const VERBS: [&str; 8] = [
-        "select", "insert", "update", "delete", "create", "alter", "drop", "truncate",
+    const VERBS: [&str; 11] = [
+        "select", "insert", "update", "delete", "create", "alter", "drop", "truncate", "with",
+        "explain", "pragma",
     ];
-    value
-        .split_once(|c: char| c.is_whitespace() || c == '+')
-        .is_some_and(|(verb, _)| VERBS.iter().any(|known| verb.eq_ignore_ascii_case(known)))
+    let value = value.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '&');
+    let end = value
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(value.len());
+    let (verb, rest) = value.split_at(end);
+    VERBS.iter().any(|known| verb.eq_ignore_ascii_case(known))
+        && rest.starts_with(|c: char| c.is_whitespace() || "+*(/\"'`[".contains(c))
 }
 
-/// Whether a colon-joined id has a segment that names a secret and one that could be it, as in
-/// `password:…`. Other sensitive names are ordinary there: `thread:command_output:…`.
-fn names_secret_segment(id: &str) -> bool {
-    const SECRETS: [&str; 11] = [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "passphrase",
-        "credential",
-        "credentials",
-        "key",
-        "authorization",
-        "bearer",
-        "cookie",
-    ];
-    id.split_once(':').is_some_and(|(name, rest)| {
-        let name = joined_name(name);
-        SECRETS.iter().any(|secret| name.ends_with(secret)) || names_secret_segment(rest)
-    })
+/// Whether a part of a joined id labels the next one as a secret: `password:…`, `apiKey1/…`. Only
+/// the end of a label counts, so ids of projects such as `auth-service` or `token-tools` pass. A
+/// mark that is still percent encoded joins nothing yet: the next layer reads it.
+fn labels_secret(id: &str) -> bool {
+    let mut parts = id
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c.is_whitespace() || "_-.%".contains(c)))
+        .filter(|part| !part.is_empty())
+        .peekable();
+    while let Some(part) = parts.next() {
+        let label = joined_name(part);
+        let stem = stem(&label);
+        let names_one = |stem: &str| {
+            ["key", "auth", "authorization"]
+                .iter()
+                .chain(&CREDENTIALS)
+                .chain(&SHORT_CREDENTIALS)
+                .any(|name| ends_with_name(stem, name))
+        };
+        if parts.peek().is_some()
+            && (names_one(stem) || stem.strip_suffix("id").is_some_and(names_one))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether an address in `text` has userinfo: `://user@host`, or `user:password@host`.
@@ -1075,15 +1124,237 @@ mod tests {
         assert_eq!(title(&hidden_past_the_cut), None);
     }
 
+    /// Every name that was ever protected stays protected, in every spelling a page may use.
+    #[test]
+    fn a_protected_name_is_refused_in_every_spelling() {
+        let names = [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "passphrase",
+            "pwd",
+            "credential",
+            "credentials",
+            "signature",
+            "session",
+            "sessionid",
+            "cookie",
+            "bearer",
+            "csrf",
+            "xsrf",
+            "saml",
+            "jwt",
+            "nonce",
+            "assertion",
+            "verifier",
+            "codeverifier",
+            "auth",
+            "authorization",
+            "key",
+            "apikey",
+            "accesskey",
+            "privatekey",
+            "accountkey",
+            "resetkey",
+            "customkey",
+            "keyid",
+            "code",
+            "invite",
+            "ticket",
+            "bridge",
+            "bridgehub",
+            "sig",
+            "sid",
+            "pass",
+            "pw",
+            "pin",
+            "otp",
+            "sql",
+            "query",
+            "graphql",
+            "statement",
+            "payload",
+            "command",
+            "cmd",
+            "body",
+            "content",
+            "contents",
+            "draft",
+            "prompt",
+            "script",
+            "xamzexpires",
+            "xgoogdate",
+        ];
+        let encoded =
+            |text: &str| -> String { text.bytes().map(|byte| format!("%{byte:02X}")).collect() };
+        for name in names {
+            let mut capital = name.to_owned();
+            capital[..1].make_ascii_uppercase();
+            let spellings = [
+                name.to_owned(),
+                name.to_ascii_uppercase(),
+                format!("{name}1"),
+                format!("{name}_2"),
+                format!("{name}s"),
+                format!("my_{name}"),
+                format!("my-{name}"),
+                format!("my.{name}"),
+                format!("my{name}"),
+                format!("my{capital}"),
+                format!("{name}[]"),
+                format!("user[{name}]"),
+                format!("{name}*"),
+                format!("{}%C2%AD{}", &name[..1], &name[1..]),
+                format!("{}%00{}", &name[..1], &name[1..]),
+                encoded(name),
+                encoded(&format!("my_{name}1")),
+                encoded(&encoded(name)),
+            ];
+            for name in spellings {
+                for parameter in [
+                    format!("?{name}=synthetic"),
+                    format!("?page=2&{name}=synthetic"),
+                    format!("#/a?{name}=synthetic"),
+                    format!("?to={}", encoded(&format!("/a?{name}=synthetic"))),
+                    format!(
+                        "?data={}",
+                        encoded(&format!("{{\"{name}\":\"synthetic\"}}"))
+                    ),
+                ] {
+                    let url = format!("https://example.test/a{parameter}");
+                    assert_eq!(WebUrl::new(&url), None, "{url}");
+                    assert_eq!(Title::from_text(&url), None, "{url}");
+                    let route = format!("/a{parameter}");
+                    assert_eq!(PanelRoute::new(&route), None, "{route}");
+                }
+                for title in [
+                    format!("{name}=synthetic"),
+                    format!("Sign in ({name} : synthetic)"),
+                ] {
+                    assert_eq!(Title::from_text(&title), None, "{title}");
+                }
+            }
+        }
+    }
+
+    /// Parts that only spell an ordinary word together hide nothing.
+    #[test]
+    fn joined_names_hide_no_credential() {
+        for name in [
+            "author_secret",
+            "authorSecret",
+            "authorsecret",
+            "author-signature",
+            "code_credential",
+            "codecredential",
+            "access_key_board",
+            "accesskey-board",
+            "key_word",
+            "1graphqlid",
+        ] {
+            assert_eq!(
+                PanelRoute::new(&format!("/a?{name}=synthetic")),
+                None,
+                "{name}"
+            );
+            assert_eq!(
+                Title::from_text(&format!("{name}=synthetic")),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_parameters_and_values_are_kept() {
+        for name in [
+            "page",
+            "view",
+            "filter",
+            "filters",
+            "sort",
+            "order",
+            "tab",
+            "q",
+            "limit",
+            "offset",
+            "from",
+            "to",
+            "type",
+            "status",
+            "state",
+            "label",
+            "lang",
+            "assignee",
+            "author",
+            "authors",
+            "author_id",
+            "milestone",
+            "group",
+            "date",
+            "keyword",
+            "keywords",
+            "keyboard",
+            "columns",
+            "id",
+            "project",
+            "branch",
+            "version",
+            "pinned",
+            "signed",
+            "codec",
+            "search",
+            "since",
+            "design",
+            "option",
+            "description",
+            "per_page",
+            "sortBy",
+            "filter[status]",
+        ] {
+            for value in ["open", "with-tabs", "selected", "updates"] {
+                let route = format!("/a?{name}={value}");
+                assert!(PanelRoute::new(&route).is_some(), "{route}");
+                assert!(WebUrl::new(&format!("https://example.test{route}")).is_some());
+            }
+        }
+        for statement in [
+            "SELECT%201",
+            "select*from%20t",
+            "(SELECT%201)",
+            "%22select%22",
+            "with+t+as+(1)",
+            "SELECT%0A1",
+            "SELECT/**/1",
+            "explain%20select%201",
+            "update%20t",
+        ] {
+            let route = format!("/a?q={statement}");
+            assert_eq!(PanelRoute::new(&route), None, "{route}");
+        }
+        // An encoding browsers would guess at could hide a name.
+        for route in [
+            "/a?to%ken=synthetic",
+            "/a?to%FFken=synthetic",
+            "/a%",
+            "/a?b=%4",
+        ] {
+            assert_eq!(PanelRoute::new(route), None, "{route}");
+        }
+    }
+
     #[test]
     fn owners_and_tabs_have_ids_not_secrets() {
         for id in [
             "thread-1",
             "0f2eb5a3-17c3-45d8-831a-e78b17f6c3d7",
             "thread:subagent:c6f9b9caff4a69b0",
+            "thread:auth-service:token-tools:keyboard:claude-code:7",
+            "thread:project:project%3AMy%20key%20project%3Aa",
             "thread:fixture:command_output:project:project%3Afixture%3Atodo%3Af2604e9d:0f2eb5a3",
         ] {
-            assert_eq!(ThreadId::new(id).unwrap().as_str(), id);
+            assert_eq!(ThreadId::new(id).as_ref().map(ThreadId::as_str), Some(id));
             assert_eq!(EnvironmentId::new(id).is_some(), !id.contains(':'), "{id}");
         }
         for id in [
@@ -1096,6 +1367,23 @@ mod tests {
             "https://sam:synthetic@example.test/",
             "https://example.test/",
             "a?reset_key",
+            "password:synthetic",
+            "passwords:synthetic",
+            "pwd:synthetic",
+            "apiKey1:synthetic",
+            "codeverifier:synthetic",
+            "thread:jwt:synthetic",
+            "thread:session:synthetic",
+            "thread:session_id:synthetic",
+            "authorization:synthetic",
+            "token/synthetic",
+            "token%2Fsynthetic",
+            "to%C2%ADken%3Asynthetic",
+            "token|synthetic",
+            "token%synthetic",
+            "token,synthetic",
+            "token\u{ff1d}synthetic",
+            "{\"token\":\"synthetic\"}",
             "ghp_syntheticsyntheticsynthetic",
         ] {
             assert_eq!(ThreadId::new(id), None, "{id}");
