@@ -5,6 +5,7 @@
 //!   ([`crate::orbit_events`]).
 //! - `GET /api/orbit/threads/{threadId}/usage`: tokens by provider and model.
 //! - `GET /api/orbit/threads/{threadId}/line-diff`: lines added and removed by the thread.
+//! - `GET /api/orbit/threads/{threadId}/runs/{runId}`: one run's status and why it failed.
 //! - `GET /api/orbit/work`: unpushed work in every checkout this server knows.
 //! - `GET /api/orbit/threads/{threadId}/export`: the task history export, one redacted page
 //!   of the thread's own conversation ([`conn_engine::task_history`]).
@@ -77,6 +78,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/orbit/events", get(events))
         .route("/api/orbit/threads/{thread_id}/usage", get(usage))
         .route("/api/orbit/threads/{thread_id}/line-diff", get(line_diff))
+        .route("/api/orbit/threads/{thread_id}/runs/{run_id}", get(run))
         .route("/api/orbit/work", get(work))
         .route("/api/orbit/threads/{thread_id}/export", get(export))
         .route("/api/orbit/threads/{thread_id}/children", get(children))
@@ -162,6 +164,31 @@ async fn usage(
         Ok(Some(usage)) => Json(usage).into_response(),
         Ok(None) => thread_not_found(),
         Err(error) => failed("orbit_usage_failed", &error),
+    }
+}
+
+/// `GET /api/orbit/threads/{threadId}/runs/{runId}`: the state of exactly that run.
+async fn run(
+    State(state): State<AppState>,
+    Path((thread_id, run_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let engine = match engine(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    match engine.thread_run(&thread_id, &run_id).await {
+        Ok(Some(run)) => Json(run).into_response(),
+        Ok(None) => crate::http::error(
+            StatusCode::NOT_FOUND,
+            "OrbitRunNotFoundError",
+            "not_found",
+            "run_not_found",
+        ),
+        Err(error) => failed("orbit_run_failed", &error),
     }
 }
 

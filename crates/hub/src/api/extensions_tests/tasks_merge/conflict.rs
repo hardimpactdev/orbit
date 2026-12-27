@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::Method;
 
+use super::base_updates::Remote;
 use super::webhook::{
     conflict_node_order, conflict_task, flagged_publication, operations, park_refused,
 };
@@ -1068,4 +1069,443 @@ async fn a_human_redraft_of_a_blocked_pull_request_is_no_problem() {
         assert!(operations(KIND).await.is_empty());
     })
     .await;
+}
+
+/// Someone updates the approved pull request's own branch from `main` on GitHub: "Update branch" merges it, and a rebase
+/// rewrites it. The next read proves the update from the remote's Git objects and moves the approval and the publication
+/// to that exact head, once, without a reviewer turn or a push of its own.
+#[tokio::test]
+async fn clean_update_carries_once() {
+    for rebase in [false, true] {
+        let remote = Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            node_order,
+            None,
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = base_updates::approved(&s, &github, &remote).await;
+            assert_eq!(
+                patch_project(&s, json!({"auto_merge": "off"})).await.0,
+                StatusCode::OK
+            );
+            let receipts = base_updates::reviews(task).await;
+            let update = || {
+                if rebase {
+                    remote.rebase()
+                } else {
+                    remote.merge()
+                }
+            };
+            let kind = if rebase { "rebase" } else { "merge" };
+            let before = (remote.approved.to_owned(), remote.approved.to_owned());
+
+            // Only the task's own pull request, opened by the App from its branch to the default branch, may move.
+            let head = update();
+            base_updates::show(&github, head, "pending");
+            let pull = github.lock().unwrap().pulls[&61].clone();
+            let foreign: [fn(&mut Value); 3] = [
+                |pull| pull["user"] = json!({"id": 19, "login": "alice", "type": "User"}),
+                |pull| pull["base"]["ref"] = json!("release"),
+                |pull| pull["head"]["ref"] = json!("other-branch"),
+            ];
+            for change in foreign {
+                change(github.lock().unwrap().pulls.get_mut(&61).unwrap());
+                reconcile::tick().await;
+                assert_eq!(base_updates::standing(task).await, before);
+                github.lock().unwrap().pulls.insert(61, pull.clone());
+            }
+            // An operator's hold and a pending request of a person keep the task as it is.
+            attention(task, Some("agent_question")).await;
+            reconcile::tick().await;
+            attention(task, None).await;
+            db::sql("INSERT INTO task_feedback_fixups (task_id, source) VALUES (?1, 'review:17')")
+                .unwrap()
+                .bind(task)
+                .statement()
+                .await
+                .unwrap();
+            reconcile::tick().await;
+            assert_eq!(base_updates::standing(task).await, before);
+            assert!(base_updates::carries(task).await.is_empty());
+            db::sql("DELETE FROM task_feedback_fixups WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .statement()
+                .await
+                .unwrap();
+
+            // A signed event carries it; the event again, a tick and a publication callback find nothing to do.
+            signed_sync(&s, &github).await;
+            let mut expected = vec![(head.to_owned(), kind.to_owned())];
+            for _ in 0..2 {
+                assert_eq!(
+                    base_updates::standing(task).await,
+                    (head.to_owned(), head.to_owned())
+                );
+                assert_eq!(base_updates::carries(task).await, expected);
+                signed_sync(&s, &github).await;
+                reconcile::tick().await;
+                let queue = app.resolve::<dyn TaskMergeQueue>().await;
+                queue.task_published(task).await.unwrap();
+            }
+
+            // The original receipt is the only review, and the revision says where its approval comes from.
+            assert_eq!(base_updates::reviews(task).await, receipts);
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            let shown = &shown["data"];
+            let revision = shown["delivery_revisions"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap();
+            assert_eq!(
+                (&revision["commit"], &revision["current"]),
+                (&json!(head), &json!(true))
+            );
+            assert_eq!(revision["stages"]["review"]["state"], "passed");
+            let detail = revision["stages"]["review"]["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(remote.approved)
+                    && detail.contains(&format!("clean {kind} of main")),
+                "{detail}"
+            );
+            assert_eq!(shown["pull_request"]["commit"], head);
+            assert_eq!(shown["status"], "waiting_for_review");
+            assert_eq!(shown["hub"]["head_sha"], head, "{}", shown["hub"]);
+            // The board reads the same approval for its whole page at once.
+            let (_, page) = call(&s, Method::GET, "/api/v1/tasks?view=summary", None).await;
+            let row = page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == task)
+                .unwrap();
+            assert_eq!(row["hub"]["head_sha"], head, "{}", row["hub"]);
+
+            // The next clean update is proven from the same receipt.
+            remote.advance("second\nfirst\n");
+            let next = update();
+            base_updates::show(&github, next, "pending");
+            reconcile::tick().await;
+            expected.push((next.to_owned(), kind.to_owned()));
+            assert_eq!(base_updates::carries(task).await, expected);
+            assert_eq!(base_updates::standing(task).await.0, next);
+
+            // The branch goes back to the update before, whose own CI is green, and then to a new update from the older
+            // main. Neither moves past what is published, so the approval and the publication stay.
+            base_updates::show(&github, head, "success");
+            reconcile::tick().await;
+            assert_eq!(base_updates::carries(task).await, expected);
+            assert_eq!(
+                base_updates::standing(task).await,
+                (next.to_owned(), next.to_owned())
+            );
+            remote.git(&["checkout", "-qB", BRANCH, remote.approved]);
+            if rebase {
+                remote.git(&["rebase", "-q", "main~1"]);
+                remote.git(&[
+                    "commit",
+                    "-q",
+                    "--amend",
+                    "--no-edit",
+                    "--date=2026-01-01T00:00:00Z",
+                ]);
+            } else {
+                remote.git(&["merge", "-q", "-m", "Update again", "main~1"]);
+            }
+            let stale = remote.head();
+            base_updates::show(&github, stale, "success");
+            reconcile::tick().await;
+            expected.push((stale.to_owned(), "the base did not advance".to_owned()));
+            assert_eq!(base_updates::carries(task).await, expected);
+            assert_eq!(base_updates::standing(task).await.0, next);
+            remote.git(&["checkout", "-qB", BRANCH, next]);
+
+            // An edit hidden in an update is compared once and stays unapproved.
+            remote.advance("third\nsecond\nfirst\n");
+            update();
+            std::fs::write(remote.path().join("added"), "added \n").unwrap();
+            remote.git(&["commit", "-qa", "--amend", "--no-edit"]);
+            let edited = remote.head();
+            base_updates::show(&github, edited, "success");
+            for _ in 0..2 {
+                reconcile::tick().await;
+                let compared = base_updates::carries(task).await;
+                assert_eq!(compared.len(), 4);
+                assert_eq!(
+                    compared[3],
+                    (
+                        edited.to_owned(),
+                        "the pull request's patch changed".to_owned()
+                    )
+                );
+                assert_eq!(base_updates::standing(task).await.0, next);
+            }
+
+            // Hub only read: no push, no order to the task Instance and no draft change.
+            assert_eq!(remote.git(&["rev-parse", BRANCH]), edited);
+            assert!(s.bus.agent().unwrap().runs().is_empty());
+            let gh = github.lock().unwrap();
+            assert_eq!(gh.ready_calls, 0);
+            assert!(gh.queued.is_empty() && gh.merges.is_empty());
+        })
+        .await;
+    }
+}
+
+/// A checked delivery that repairs red CI by merging `main` into the approved head: once published, the approval carries
+/// before any reviewer turn, and green CI on that head makes the draft Ready. A delivery that rewrote the published head
+/// never carries, whatever its patch.
+#[tokio::test]
+async fn clean_update_of_a_delivery_carries_only_onto_the_published_head() {
+    for rebase in [false, true] {
+        let remote = Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            node_order,
+            None,
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = base_updates::approved(&s, &github, &remote).await;
+            assert_eq!(
+                patch_project(&s, json!({"auto_merge": "off"})).await.0,
+                StatusCode::OK
+            );
+            let head = if rebase { remote.rebase() } else { remote.merge() };
+            base_updates::show(&github, head, "pending");
+            base_updates::delivered(&github, &remote, task, head).await;
+            let reviewed = async || {
+                db::sql("SELECT json_extract(state, '$.review.draft.reviewed') FROM task_workflows WHERE task_id = ?1")
+                    .unwrap().bind(task).scalar::<bool>().await.unwrap().unwrap()
+            };
+            reconcile::tick().await;
+            crate::extensions::settle_background().await;
+            if rebase {
+                assert_eq!(
+                    base_updates::carries(task).await,
+                    [(
+                        head.to_owned(),
+                        "the update does not build on the published head".to_owned()
+                    )]
+                );
+                assert!(!reviewed().await);
+                return;
+            }
+            assert_eq!(base_updates::carries(task).await, [(head.to_owned(), "merge".to_owned())]);
+            assert!(reviewed().await);
+            // Pending CI on the new head keeps the draft; green CI joins the carried review.
+            assert_eq!(github.lock().unwrap().ready_calls, 0);
+            base_updates::show(&github, head, "success");
+            reconcile::tick().await;
+            crate::extensions::settle_background().await;
+            assert_eq!(
+                base_updates::standing(task).await,
+                (head.to_owned(), head.to_owned())
+            );
+            assert_eq!(github.lock().unwrap().ready_calls, 1);
+            assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+            assert_eq!(base_updates::carries(task).await.len(), 1);
+        })
+        .await;
+    }
+}
+
+/// An objective that needs hosted CI keeps needing it after a carry: no reviewer reads the results, so the Hub verifies
+/// the Actions jobs of the new head itself. No check at all, or a green commit status alone, makes nothing Ready.
+#[tokio::test]
+async fn carried_draft_waits_for_verified_hosted_ci_on_its_own_head() {
+    let remote = Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        base_updates::needs_hosted_ci(task, &remote).await;
+        let head = remote.merge();
+        base_updates::show(&github, head, "success");
+        base_updates::delivered(&github, &remote, task, head).await;
+        let answer = |statuses: Value| {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = Some(json!({"total_count": 0, "check_runs": []}));
+            gh.status_page = Some(json!({
+                "sha": head, "total_count": statuses.as_array().unwrap().len(), "statuses": statuses
+            }));
+        };
+        let refresh = async || {
+            reconcile::tick().await;
+            crate::extensions::settle_background().await;
+        };
+        // Actions has not posted its first job yet.
+        answer(json!([]));
+        for _ in 0..2 {
+            refresh().await;
+            assert_eq!(
+                base_updates::carries(task).await,
+                [(head.to_owned(), "merge".to_owned())]
+            );
+            assert_eq!(base_updates::hosted(task).await.as_deref(), Some("pending"));
+            assert_eq!(github.lock().unwrap().ready_calls, 0);
+        }
+        // A status anyone can set.
+        answer(json!([{"context": "test", "state": "success"}]));
+        refresh().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        assert_eq!(
+            webhook::admission_refusal(&s, task).await,
+            "tasks.pr_merge.ci_not_green"
+        );
+        // A green Actions check whose run belongs to another head.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = None;
+            gh.status_page = None;
+            gh.actions = vec![("verify", "completed", Some("success"))];
+            gh.logs.insert("verify", Ok("verified".into()));
+        }
+        refresh().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        assert_eq!(base_updates::hosted(task).await.as_deref(), Some("pending"));
+        // The job of this head.
+        github.lock().unwrap().run_head = Some(head);
+        refresh().await;
+        assert_eq!(
+            base_updates::hosted(task).await.as_deref(),
+            Some("verified")
+        );
+        assert_eq!(github.lock().unwrap().ready_calls, 1);
+        assert_eq!(
+            base_updates::standing(task).await,
+            (head.to_owned(), head.to_owned())
+        );
+        assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+    })
+    .await;
+}
+
+/// Another provider reports a failure before Actions posts its first job, on a project without required contexts and with
+/// a green base. That starts no repair, spends or exhausts no round and asks nobody. Once Actions jobs of this head are
+/// verified, a person is asked about it, since no job says what failed. A failed job that the change can have caused joins
+/// the carried review once.
+#[tokio::test]
+async fn carried_draft_joins_red_ci_only_beside_verified_hosted_jobs() {
+    for exhausted in [false, true] {
+        let remote = Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            node_order,
+            None,
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = base_updates::approved(&s, &github, &remote).await;
+            assert_eq!(
+                patch_project(&s, json!({"auto_merge": "off"})).await.0,
+                StatusCode::OK
+            );
+            base_updates::needs_hosted_ci(task, &remote).await;
+            let head = remote.merge();
+            base_updates::show(&github, head, "failure");
+            base_updates::delivered(&github, &remote, task, head).await;
+            if exhausted {
+                // With the round that delivered this head, both repairs ran: the next red join holds the task.
+                db::sql("INSERT INTO task_feedback_fixups (task_id, source, completed_at) VALUES (?1, 'checks:earlier', ?2)")
+                    .unwrap().bind(task).bind(db::ts(Utc::now())).statement().await.unwrap();
+            }
+            let refresh = async || {
+                reconcile::tick().await;
+                crate::extensions::settle_background().await;
+            };
+            let repair = format!("checks:{head}");
+            let repaired = async || {
+                db::sql("SELECT count(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2")
+                    .unwrap().bind(task).bind(repair.as_str()).scalar::<i64>().await.unwrap().unwrap()
+            };
+            // The carried review still waits: no join consumed it, nothing holds the task and nobody was asked.
+            let waits = async || {
+                let row = db::sql(
+                    "SELECT json_extract(w.state, '$.step.Agent.candidate'), json_extract(w.state, '$.review.draft.reviewed'),
+                            json_extract(w.state, '$.review.draft.ci'), t.attention_reason
+                     FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ?1",
+                )
+                .unwrap().bind(task).select_one().await.unwrap().unwrap();
+                assert_eq!(row.try_get::<Option<String>>(0).unwrap().as_deref(), Some(head));
+                assert_eq!(row.try_get::<Option<bool>>(1).unwrap(), Some(true));
+                assert_eq!(row.try_get::<Option<String>>(2).unwrap(), None);
+                assert_eq!(row.try_get::<Option<String>>(3).unwrap(), None);
+                assert_eq!(repaired().await, 0);
+                assert_eq!(base_updates::hosted(task).await.as_deref(), Some("pending"));
+                assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+                assert_eq!(github.lock().unwrap().ready_calls, 0);
+            };
+
+            github.lock().unwrap().check_page = Some(json!({"total_count": 0, "check_runs": []}));
+            for _ in 0..2 {
+                refresh().await;
+                assert_eq!(base_updates::carries(task).await, [(head.to_owned(), "merge".to_owned())]);
+                waits().await;
+                assert_eq!(
+                    webhook::admission_refusal(&s, task).await,
+                    "tasks.pr_merge.ci_not_green"
+                );
+            }
+            // A finished Actions job that ran on another head proves nothing either.
+            {
+                let mut gh = github.lock().unwrap();
+                gh.check_page = None;
+                gh.actions = vec![("verify", "completed", Some("success"))];
+                gh.logs.insert("verify", Ok("verified".into()));
+            }
+            refresh().await;
+            waits().await;
+
+            github.lock().unwrap().run_head = Some(head);
+            let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            queue.task_published(task).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert_eq!(base_updates::hosted(task).await.as_deref(), Some("red"));
+            assert_eq!(repaired().await, 0);
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
+
+            {
+                let mut gh = github.lock().unwrap();
+                gh.known.insert(head, "success");
+                gh.actions = vec![("verify", "completed", Some("failure"))];
+            }
+            queue.task_published(task).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert_eq!(base_updates::hosted(task).await.as_deref(), Some("red"));
+            assert_eq!(repaired().await, i64::from(!exhausted));
+            let state = db::sql(
+                "SELECT json_extract(state, '$.review.rejected'), coalesce(json_extract(state, '$.review.held'), 0)
+                 FROM task_workflows WHERE task_id = ?1",
+            )
+            .unwrap().bind(task).select_one().await.unwrap().unwrap();
+            assert_eq!(state.try_get::<Option<String>>(0).unwrap().as_deref(), Some(head));
+            assert_eq!(state.try_get::<bool>(1).unwrap(), exhausted);
+            // The join happened once.
+            refresh().await;
+            assert_eq!(repaired().await, i64::from(!exhausted));
+            assert_eq!(github.lock().unwrap().ready_calls, 0);
+        })
+        .await;
+    }
 }

@@ -182,6 +182,9 @@ pub struct FailureHistory {
     pub complete: bool,
     /// The matches, newest first.
     pub peers: Vec<FailurePeer>,
+    /// The failed jobs of the base branch whose logs were compared in full, whatever else was left unread. A failure
+    /// that has no match in one of these is not that job's.
+    pub base_jobs: Vec<u64>,
 }
 
 /// The failed jobs of one attempt to run once more.

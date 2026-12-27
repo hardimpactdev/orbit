@@ -80,6 +80,8 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
         || data.work.turn
         || data.work.running
         || data.wake.requested
+        // A failed run waits for its automatic retry.
+        || data.retries.contains(&retries::RetryKind::TurnFailure)
     {
         return None;
     }

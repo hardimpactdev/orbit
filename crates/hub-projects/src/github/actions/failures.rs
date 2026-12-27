@@ -312,6 +312,7 @@ pub async fn history(
         attempts: 0,
         logs: 0,
         peers: Vec::new(),
+        base_jobs: Vec::new(),
     };
     let mut complete = listed;
     for run in runs {
@@ -332,6 +333,7 @@ pub async fn history(
     Ok(FailureHistory {
         complete,
         peers: search.peers,
+        base_jobs: search.base_jobs,
     })
 }
 
@@ -380,6 +382,7 @@ struct Search<'a> {
     attempts: usize,
     logs: usize,
     peers: Vec<FailurePeer>,
+    base_jobs: Vec<u64>,
 }
 
 impl Search<'_> {
@@ -444,6 +447,9 @@ impl Search<'_> {
         }
         self.logs += 1;
         let read = failed_job(self.client, run.workflow_id, job).await.ok()?;
+        if pull_request.is_none() && read.complete {
+            self.base_jobs.push(read.id);
+        }
         let found: Vec<_> = read
             .failures
             .into_iter()

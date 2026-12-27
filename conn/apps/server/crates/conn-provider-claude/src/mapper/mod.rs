@@ -22,6 +22,7 @@ use conn_provider::{
     ThreadDisposition, TurnInput, TurnStatus, TurnTerminal,
 };
 
+use conn_provider_support::turn_failure::TurnFailureReason;
 use notices::{LimitState, RetryState, TaskEntry};
 use serde_json::{Map, Value, json};
 pub use subagents::subagent_thread_id;
@@ -1142,6 +1143,7 @@ impl<E: Env> Mapper<E> {
         if msg.error.as_deref() == Some("authentication_failed") {
             turn.auth_failed = true;
         }
+        turn.limits.assistant_window = rejected_window(&msg).is_some();
         turn.limits.assistant = blocked_assistant_limit(&msg);
         if let Some(usage) = msg.message.usage.filter(|_| model != "<synthetic>") {
             let same = turn
@@ -1634,6 +1636,12 @@ impl<E: Env> Mapper<E> {
             let failure = (status == TurnStatus::Failed).then(|| {
                 let mut failure = notices::result_failure(&msg, hint.as_deref(), usage_limited)
                     .unwrap_or_else(|| notices::failure("provider_error", "", None, None));
+                failure["reason"] = json!(notices::result_reason(
+                    &msg,
+                    turn.auth_failed,
+                    usage_limited && turn.limits.window_spent(),
+                    turn.retry.as_ref(),
+                ));
                 // Upstream's `ClaudeConversationNotFoundError`, not the CLI's text.
                 if msg.conversation_not_found() {
                     failure["message"] = json!(crate::protocol::CONVERSATION_NOT_FOUND_DETAIL);
@@ -1870,6 +1878,8 @@ impl<E: Env> Mapper<E> {
             "message":"Claude sent nothing for 10 minutes. The API or its gateway is not responding."
         }));
         failure["retryable"] = json!(false);
+        // Claude already tried until it gave up, so whatever it waited for did not pass.
+        failure["reason"] = json!(TurnFailureReason::Unknown);
         self.finalize(TurnStatus::Failed, Some(failure), None, &mut out);
         out
     }
@@ -1905,6 +1915,7 @@ impl<E: Env> Mapper<E> {
                 "message": detail,
                 "code": "claude_process_exited",
                 "retryable": true,
+                "reason": TurnFailureReason::ProcessExited,
             });
             self.finalize(TurnStatus::Failed, Some(failure), None, &mut out);
         }
@@ -3614,8 +3625,8 @@ fn complete_retry(turn: &mut Turn, now: &str, out: &mut Vec<Out>) {
     }
 }
 
-/// `isClaudeBlockedAssistantRateLimit`.
-fn blocked_assistant_limit(msg: &AssistantMsg) -> Option<(String, Option<String>)> {
+/// The usage window a root assistant response names as rejected: (type, reset).
+fn rejected_window(msg: &AssistantMsg) -> Option<(String, Option<String>)> {
     if msg.parent_tool_use_id.is_some() {
         return None;
     }
@@ -3632,6 +3643,17 @@ fn blocked_assistant_limit(msg: &AssistantMsg) -> Option<(String, Option<String>
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         return Some((kind.to_string(), notices::reset_at(info.get("resetsAt"))));
+    }
+    None
+}
+
+/// `isClaudeBlockedAssistantRateLimit`.
+fn blocked_assistant_limit(msg: &AssistantMsg) -> Option<(String, Option<String>)> {
+    if msg.parent_tool_use_id.is_some() {
+        return None;
+    }
+    if let Some(window) = rejected_window(msg) {
+        return Some(window);
     }
     (msg.error.as_deref() == Some("rate_limit")).then(|| ("unknown".to_string(), None))
 }

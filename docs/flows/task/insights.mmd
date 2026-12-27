@@ -32,6 +32,10 @@ sequenceDiagram
         end
         Note over G: failed_deploy_share = failed_deploys / settled_deploys<br/>maintenance_share = maintenance_tasks / tasks<br/>Zero denominator gives null, measured zero gives 0
       end
-      G-->>C: 200 OK · summaries and trends<br/>weekly · model · Projects · open work · attention causes
+      G-->>C: 200 OK · summaries and trends<br/>weekly · model · Projects · open work · attention causes · turn failures
+      %%> Result:
+      %%> - `turn_failures` splits the unchanged `turn_failed` count by typed reason, one per flag: `active`, `cleared` and `total` add up to it. A flag no typed run raised is `unknown`
+      %%> - `retried` and `recovered` count failed runs instead. A run counts as retried once its retry was claimed, never while it waits. Orbit raised no flag for it, so it is no attention cause
+      %%> - `runs` names the newest 100 failed runs with their reason, retries spent, outcome and times. A later message on the same flag never changes them
     end
   end

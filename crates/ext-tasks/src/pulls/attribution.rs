@@ -65,7 +65,7 @@ pub(super) struct Finding {
     pub history: String,
     /// The jobs of the base branch's recent pushes that failed the same way.
     pub base: BTreeSet<u64>,
-    /// Whether the recent runs were read in full.
+    /// Whether every recent run of the base branch and other work was listed and read.
     pub compared: bool,
 }
 
@@ -113,6 +113,8 @@ pub(super) struct Attribution {
     pub findings: Vec<Finding>,
     /// The checks a required context reports or is known to sum up, by name and job.
     pub required: BTreeSet<(String, Option<u64>)>,
+    /// The failed jobs of the base branch that every identified failure was compared with in full.
+    pub base_jobs: BTreeSet<u64>,
 }
 
 impl Attribution {
@@ -141,9 +143,12 @@ impl Attribution {
             .collect()
     }
 
-    /// Whether what check `name` shares with other work could not be told.
-    pub(super) fn uncompared(&self, name: &str) -> bool {
-        self.of(name).any(|finding| !finding.compared)
+    /// Whether it cannot be told if check `name` fails the same way in `jobs`, the jobs that fail it on the base branch
+    /// now. Those jobs alone decide: a scan of older or other work that stopped early leaves nothing open here.
+    pub(super) fn uncompared(&self, name: &str, jobs: &BTreeSet<u64>) -> bool {
+        let read = !jobs.is_empty() && jobs.is_subset(&self.base_jobs);
+        self.of(name)
+            .any(|finding| !finding.compared && (!read || finding.signature.is_none()))
     }
 
     /// The jobs whose every failure is known not to be the task's.
@@ -355,6 +360,9 @@ async fn compare(
             }
         )
     };
+    if let Some(history) = &history {
+        result.base_jobs.extend(&history.base_jobs);
+    }
     let listed = if history.as_ref().is_some_and(|history| history.complete) {
         Compared::InFull
     } else {
@@ -394,7 +402,7 @@ async fn compare(
                 scope: format!("{}{note}", relation.reason()),
                 history,
                 base,
-                compared: compared == Compared::InFull,
+                compared: listed == Compared::InFull,
             });
         }
         if !job.complete {

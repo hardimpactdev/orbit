@@ -135,11 +135,17 @@ pub(super) fn scope(paths: &[&str], direct: &[&str], related: &[&str]) -> Value 
 }
 
 fn head(github: &GitHub) -> String {
-    github
+    let live = github
         .pulls
         .get(&61)
-        .map_or(HEAD, |pull| pull["head"]["sha"].as_str().unwrap())
-        .to_owned()
+        .map_or(HEAD, |pull| pull["head"]["sha"].as_str().unwrap());
+    // Run 7 ran on a real commit of a test's Git repository only once the test says so.
+    let ran = if github.known.contains_key(live) {
+        MOVED
+    } else {
+        live
+    };
+    github.run_head.unwrap_or(ran).to_owned()
 }
 
 /// The job the fixture's red or logged run `name` reports on the head.
@@ -264,18 +270,19 @@ pub(super) fn base_job(github: &GitHub, sha: &str, name: &str) -> Option<(u64, u
 }
 
 /// Runs 7 and 8 as the review evidence tests need them while no test set the head's own runs.
-fn settled_run(id: u64) -> Value {
+fn settled_run(github: &GitHub, id: u64) -> Value {
     let done = id == 7;
     json!({
-        "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2, "head_sha": MOVED,
-        "event": "pull_request", "status": if done { "completed" } else { "in_progress" },
+        "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2,
+        "head_sha": github.run_head.unwrap_or(MOVED), "event": "pull_request", "status": if done { "completed" } else { "in_progress" },
         "conclusion": done.then_some("success"),
         "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:01:00Z"
     })
 }
 
-fn settled_jobs(id: u64) -> Vec<Value> {
-    let verify = job_json(id, 1, JOB, "verify", MOVED, "completed", Some("success"));
+fn settled_jobs(github: &GitHub, id: u64) -> Vec<Value> {
+    let ran_on = github.run_head.unwrap_or(MOVED);
+    let verify = job_json(id, 1, JOB, "verify", ran_on, "completed", Some("success"));
     let optional = job_json(id, 1, JOB + 1, "optional", MOVED, "in_progress", None);
     if id == 7 {
         vec![verify]
@@ -299,7 +306,7 @@ async fn run(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Valu
     let github = github.lock().unwrap();
     Json(match peer(&github, id) {
         Some(peer) => peer_json(id, &peer),
-        None if github.actions.is_empty() => settled_run(id),
+        None if github.actions.is_empty() => settled_run(&github, id),
         None => run_json(&github, id),
     })
 }
@@ -333,7 +340,7 @@ async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32
         job["completed_at"] = json!(Utc::now() - TimeDelta::hours(peer.hours_ago));
         vec![job]
     } else if github.actions.is_empty() {
-        settled_jobs(id)
+        settled_jobs(&github, id)
     } else if read != attempt(&github) {
         return StatusCode::NOT_FOUND.into_response();
     } else {

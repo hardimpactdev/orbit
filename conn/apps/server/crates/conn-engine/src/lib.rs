@@ -87,6 +87,7 @@ mod time;
 mod titles;
 pub mod tool_tiering;
 mod transcript;
+mod turn_failure;
 pub mod turn_store;
 pub use conn_provider::tool_output;
 mod visibility;
@@ -686,6 +687,18 @@ pub trait Engine: Send + Sync {
     fn thread_usage(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
         Box::pin(std::future::ready(Err(
             "this engine keeps no thread usage".to_owned()
+        )))
+    }
+
+    /// The state of exactly one run (`turn_failure.rs`): its status and, once it failed, the
+    /// error class, code and typed reason. `None` for an unknown or deleted thread or run.
+    fn thread_run(
+        &self,
+        _thread_id: &str,
+        _run_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no runs".to_owned()
         )))
     }
 

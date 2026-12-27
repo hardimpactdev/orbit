@@ -278,13 +278,15 @@ pub(super) async fn repeat_again(
 
 /// Whether task `task`'s delivery of exactly `candidate`, made after the failure came back, names the repeat and says
 /// something about it in its `verification_summary`. A delivery that failed its check or its review was of another
-/// commit, whatever it said.
+/// commit, whatever it said. A head that only updates a delivered commit from the base branch, as proven for its carried
+/// approval, holds that delivery's work.
 pub(super) async fn documented(
     pull: Pull,
     task: i64,
     held: &Retry,
     candidate: &Commit,
 ) -> HostResult<bool> {
+    let delivered = crate::workflow::carry::delivered_head(task, candidate.clone()).await?;
     let rows = sql(
         "SELECT json_extract(h.receipt, '$.verification_summary')
          FROM task_ci_retries r JOIN task_handoffs h ON h.task_id = r.task_id AND h.kind = 'delivery'
@@ -295,7 +297,7 @@ pub(super) async fn documented(
     .bind(id(pull.number)?)
     .bind(held.head.as_str())
     .bind(task)
-    .bind(candidate.as_str())
+    .bind(delivered.as_str())
     .select()
     .await
     .map_err(error)?;

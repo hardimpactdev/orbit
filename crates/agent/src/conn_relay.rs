@@ -14,7 +14,9 @@ use anyhow::Context as _;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, Work};
+use orbit_proto::conn::{
+    self, Event, Inventory, Observation, ReceiptFile, TurnFailureReason, Work,
+};
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply, TaskHistory,
     TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply,
@@ -219,6 +221,9 @@ impl<I: Instances> Relay<I> {
         if !file_id(&call.thread_id) {
             return Err("conn.invalid_thread: the thread ID is invalid".into());
         }
+        if call.run_id.as_deref().is_some_and(|run| !file_id(run)) {
+            return Err("conn.invalid_run: the run ID is invalid".into());
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let session = tokio::time::timeout_at(
             deadline,
@@ -230,6 +235,7 @@ impl<I: Instances> Relay<I> {
             .metrics(
                 &self.http,
                 &call.thread_id,
+                call.run_id.as_deref(),
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await)
@@ -965,6 +971,9 @@ enum WireKind {
         run_id: String,
         error_class: Option<String>,
         error_code: Option<String>,
+        /// Missing from an older Conn Server.
+        #[serde(default)]
+        error_reason: Option<TurnFailureReason>,
     },
     /// Not relayed; the relay only notes that the run ended.
     TurnInterrupted {
@@ -1009,10 +1018,12 @@ impl WireThread {
                 run_id,
                 error_class,
                 error_code,
+                error_reason,
             } => Event::TurnFailed {
                 run_id,
                 error_class,
                 error_code,
+                error_reason,
             },
             // A wait names the run it belongs to. Conn announces it once the run is known, so
             // a wait without a valid run is dropped; its request is announced again later.
@@ -1767,6 +1778,50 @@ mod tests {
         task.abort();
     }
 
+    /// The typed reason passes through with its run; an older Conn Server sends none, and a newer one's word is unknown.
+    #[tokio::test]
+    async fn turn_failure_roundtrip_relays_the_typed_reason() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _relay) = relay(&conn, MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        for (n, reason, want) in [
+            (
+                1,
+                json!("rate_limited"),
+                Some(TurnFailureReason::RateLimited),
+            ),
+            (2, json!("a_later_reason"), Some(TurnFailureReason::Unknown)),
+            (3, json!(null), None),
+        ] {
+            let run = format!("run:t1:{n}");
+            let mut data =
+                json!({"runId": run, "errorClass": "usage_limit", "errorCode": "api_error_429"});
+            if !reason.is_null() {
+                data["errorReason"] = reason;
+            }
+            frame(
+                &stream,
+                &format!("t1:turn_failed:{run}"),
+                "turn_failed",
+                "t1",
+                data,
+            );
+            let Event::TurnFailed {
+                run_id,
+                error_code,
+                error_reason,
+                ..
+            } = next(&mut seen).await.event
+            else {
+                panic!("expected a failure")
+            };
+            assert_eq!((run_id, error_reason), (run, want));
+            assert_eq!(error_code.as_deref(), Some("api_error_429"));
+        }
+        task.abort();
+    }
+
     /// With every wait slot taken, a turn end waits for a free slot: never dropped.
     #[tokio::test]
     async fn a_turn_end_past_the_wait_limit_waits_for_a_slot() {
@@ -1930,7 +1985,7 @@ mod tests {
                 (_, Some("conn_thread_read")) => {
                     assert_eq!(request["params"]["arguments"]["limit"], 1);
                     let mut read = json!({"thread": {"threadId": "t1", "status": "running",
-                        "activeRunId": "run:t1:1", "runCount": 1, "itemCount": 193,
+                        "activeRunId": "run:t1:1", "latestRunId": "run:t1:1", "runCount": 1, "itemCount": 193,
                         "updatedAt": "2026-12-17T22:57:00.000Z", "pendingBackgroundTasks": []},
                         "items": []});
                     if let Some(at) = progress {
@@ -1954,6 +2009,23 @@ mod tests {
         let router = Router::new()
             .route("/api/orbit/threads/t1/usage", get(usage))
             .route("/api/orbit/threads/t1/line-diff", get(diff))
+            // Conn answers about the run the path names; `run:t1:9` stands for a mixed-up answer.
+            .route(
+                "/api/orbit/threads/t1/runs/{run}",
+                get(
+                    |axum::extract::Path(run): axum::extract::Path<String>| async move {
+                        match run.as_str() {
+                            "run:t1:1" | "run:t1:9" => Json(json!({
+                                "threadId": "t1", "runId": "run:t1:1", "status": "failed", "completedAt": null,
+                                "errorClass": "transport_error", "errorCode": "connection_lost",
+                                "errorReason": "transport_lost"
+                            }))
+                            .into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
+                ),
+            )
             .route(
                 "/mcp",
                 axum::routing::post(tools).delete(|| async { StatusCode::NO_CONTENT }),
@@ -1971,6 +2043,7 @@ mod tests {
         let call = || TaskMetrics {
             instance_id: 7,
             thread_id: "t1".into(),
+            run_id: Some("run:t1:1".into()),
         };
         let progress = Some("2026-12-17T22:58:00.123Z");
         let relay = Relay::new(
@@ -2002,6 +2075,25 @@ mod tests {
         let activity = relay.task_metrics(call()).await.unwrap().activity.unwrap();
         assert_eq!(activity.last_work_progress_at, None);
         assert_eq!(activity.work_settled, Some(true));
+
+        // `turn_failure_roundtrip`: the state is of exactly the run that was asked about. A run Conn does not know, an
+        // older Conn Server's missing route and an answer about another run are no state.
+        assert_eq!(activity.latest_run_id.as_deref(), Some("run:t1:1"));
+        let run = activity.run.unwrap();
+        assert_eq!(
+            (run.run_id.as_str(), run.status.as_str()),
+            ("run:t1:1", "failed")
+        );
+        assert_eq!(run.error_reason, Some(TurnFailureReason::TransportLost));
+        for other in [None, Some("run:t1:2"), Some("run:t1:9")] {
+            let mut asked = call();
+            asked.run_id = other.map(str::to_owned);
+            let activity = relay.task_metrics(asked).await.unwrap().activity.unwrap();
+            assert_eq!(activity.run, None, "{other:?}");
+        }
+        let mut invalid = call();
+        invalid.run_id = Some("../usage".into());
+        assert!(relay.task_metrics(invalid).await.is_err());
 
         // A Conn without the tools still answers the metrics, without activity.
         let relay = Relay::new(

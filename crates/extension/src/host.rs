@@ -1019,6 +1019,21 @@ pub trait Host: Transactions {
         expected_head: Option<orbit_proto::instance_check::Commit>,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
+    /// Proves from Git objects the Hub fetches from the Project's GitHub App repository whether a pull request head
+    /// differs from its approved one only by a clean update from its target branch. An error means the objects could not
+    /// be read, which proves nothing.
+    fn prove_base_update(
+        &self,
+        _project: i64,
+        _update: crate::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<crate::task_merge::BaseUpdateVerdict>> {
+        Box::pin(async {
+            Err(Refusal::conflict(
+                "tasks.base_update_unavailable",
+                "The Hub cannot read the pull request update.",
+            ))
+        })
+    }
     /// Opens a ready pull request or updates its text without changing draft status.
     fn ready_task_pull_request(
         &self,

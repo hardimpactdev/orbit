@@ -535,6 +535,17 @@ impl Resources for HubResources {
         })
     }
 
+    fn prove_base_update(
+        &self,
+        project: i64,
+        update: orbit_extension::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::BaseUpdateVerdict>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::prove_base_update(&self.state, project, update).await
+        })
+    }
+
     fn ready_task_pull_request(
         &self,
         id: i64,

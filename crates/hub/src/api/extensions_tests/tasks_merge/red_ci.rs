@@ -2511,6 +2511,54 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
     .await;
 }
 
+/// A pull request that waits for main is released once main's own job is seen to fail another way, even when the search
+/// for other matches stopped at the first one it found.
+#[tokio::test]
+async fn a_newer_attempt_that_fails_another_test_on_main_ends_the_wait() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        let shared = failed("conn-panel-device", "tests::reconnects");
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint"), failure("Required checks")];
+            github.commits.insert(BASE, vec![failure("lint")]);
+            github.ci.raw_logs = HashMap::from([("lint", shared.clone())]);
+            github.ci.base_log = Some(shared.clone());
+            // An older run of main in the window, which the search never reaches once it has a match.
+            github.ci.peers = vec![Peer {
+                hours_ago: 9,
+                ..Peer::main("docs", &failed("probe", "tests::docs"))
+            }];
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert_eq!((shared_repairs().await.len(), requested(&github)), (1, 0));
+
+        // Main's log cannot be read in full: whether its failure is still the same is open, so the wait stays.
+        {
+            let mut github = github.lock().unwrap();
+            github.ci.base_earlier = Some(shared);
+            github.ci.base_log = Some("##[error]Process completed with exit code 1.\n".into());
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert_eq!(requested(&github), 0);
+
+        // The newer attempt fails another test. The wait ends at the next read, and the failure gets its one rerun.
+        github.lock().unwrap().ci.base_log = Some(failed("probe", "tests::another"));
+        read_once(&app, task).await;
+        assert_eq!(requested(&github), 1);
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_retry");
+        assert_eq!(reruns().await, [(HEAD.to_owned(), "pending".to_owned())]);
+        assert!(repairs(&s, task).await.is_empty() && question(&s, task).await.is_empty());
+        assert_eq!(shared_repairs().await.len(), 1);
+    })
+    .await;
+}
+
 /// A rerun of `HEAD` that was claimed when the Hub stopped.
 async fn claimed_before_restart(task: i64) {
     db::sql(

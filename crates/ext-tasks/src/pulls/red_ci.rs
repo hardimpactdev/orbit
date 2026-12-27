@@ -268,6 +268,23 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
             .await?;
     }
+    // No reviewer read the hosted results of a carried head, so a failure counts only beside verified Actions jobs of that
+    // head. Another provider can report first: that starts no repair or rerun, spends no round and asks nobody.
+    let hosted = head
+        && !matches!(shared, Shared::Held(_) | Shared::Settling)
+        && crate::workflow::carry::hosted_pending(red.task, red.head).await?;
+    if hosted
+        && let Err(refusal) =
+            super::verify_hosted(red.task, red.repository, red.repository_id, red.ci).await
+    {
+        if refusal.code != super::ci_not_green().code {
+            return Err(refusal);
+        }
+        reviews
+            .set_admission_refusal(red.task, Some(refusal.code.to_owned()))
+            .await?;
+        return Ok(Red::Not);
+    }
     if let (Shared::Own | Shared::Released(_), Some(elsewhere)) = (&shared, elsewhere) {
         // A repaired base branch makes nothing the task's: the same decision goes on, with what the wait found.
         let released = match &shared {
@@ -342,6 +359,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             || group.ended_at.is_some()
             || group.merged_at.is_some()
             || (current.needs_evidence && evidence.is_none())
+            // Carried since the check above.
+            || (!hosted && crate::workflow::carry::hosted_pending(red.task, red.head).await?)
         {
             return Ok(Red::Not);
         }

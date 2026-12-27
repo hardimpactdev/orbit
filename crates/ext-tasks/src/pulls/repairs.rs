@@ -225,7 +225,7 @@ pub(super) async fn hold(
         states.push(if state != Base::Red || same {
             state
         } else if refusal == Some(MAIN_RED)
-            && attribution.is_some_and(|found| found.uncompared(check))
+            && attribution.is_some_and(|found| found.uncompared(check, &failed))
         {
             // Whether the failure it waits for is gone is not known yet.
             Base::Pending

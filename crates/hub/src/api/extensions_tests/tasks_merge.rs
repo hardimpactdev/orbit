@@ -50,6 +50,9 @@ mod red_ci;
 #[path = "tasks_merge/merge_queue.rs"]
 mod merge_queue;
 
+#[path = "tasks_merge/base_updates.rs"]
+mod base_updates;
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -124,6 +127,10 @@ struct GitHub {
     /// The base branch has no GitHub merge queue while set: GitHub refuses each enqueue.
     no_merge_queue: bool,
     merges: Vec<(u64, String)>,
+    /// Real commits of a [`base_updates::Remote`], each with its CI state: `success`, `pending` or `failure`.
+    known: HashMap<&'static str, &'static str>,
+    /// The head Actions run 7 and its job ran on, when it is not [`MOVED`].
+    run_head: Option<&'static str>,
     merge_status: StatusCode,
     break_merge_response: bool,
     enqueue_error: Option<Value>,
@@ -145,6 +152,16 @@ fn merge_app_with(
     github: MockGitHub,
     node_order: fn(&str, &Value) -> Result<Value, ActionError>,
     reviewers: Option<&'static str>,
+) -> Application {
+    merge_app_on(github, node_order, reviewers, None)
+}
+
+/// [`merge_app_with`] whose Hub fetches and pushes at the Git repository `remote` in place of GitHub's.
+fn merge_app_on(
+    github: MockGitHub,
+    node_order: fn(&str, &Value) -> Result<Value, ActionError>,
+    reviewers: Option<&'static str>,
+    remote: Option<std::path::PathBuf>,
 ) -> Application {
     let repo = Router::new()
         .route(
@@ -206,6 +223,7 @@ fn merge_app_with(
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let builder = crate::app::testing_builder(move |state| {
         state.github_api = api.clone().into();
+        state.task_git_remote.clone_from(&remote);
         state.bus = Arc::new(
             bus::Bus::new(state.nats.clone(), &state.subject_prefix)
                 .with_agent(bus::fake::Agent::new(node_order)),
@@ -499,6 +517,7 @@ async fn checks(
             .cloned()
             .unwrap_or_default(),
         HEAD | MOVED | PENDING | WRONG_CHECK => github.actions.clone(),
+        sha if github.known.contains_key(sha) => github.actions.clone(),
         _ => panic!("unexpected commit {sha}"),
     };
     let checked = if sha == WRONG_CHECK { HEAD } else { &sha };
@@ -537,16 +556,22 @@ async fn statuses(
     headers: HeaderMap,
 ) -> Json<Value> {
     token_auth(&headers);
-    assert!(matches!(
-        sha.as_str(),
-        HEAD | MOVED | PENDING | WRONG_CHECK | BASE | GROUP
-    ));
     let mut github = github.lock().unwrap();
+    let known = github.known.get(sha.as_str()).copied();
+    assert!(
+        known.is_some()
+            || matches!(
+                sha.as_str(),
+                HEAD | MOVED | PENDING | WRONG_CHECK | BASE | GROUP
+            )
+    );
     github.ci_reads += 1;
     if let Some(page) = &github.status_page {
         return Json(page.clone());
     }
-    let status = if matches!(sha.as_str(), BASE | GROUP) {
+    let status = if let Some(known) = known {
+        known
+    } else if matches!(sha.as_str(), BASE | GROUP) {
         "success"
     } else if github.failing_ci {
         "failure"

@@ -45,7 +45,7 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
 | `missing_receipt` | The agent's work settled twice, once after a nudge, without a valid receipt. The message gives the receipt ID and the reason. Retry with `task:start`. |
-| `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
+| `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. `attention.failure` gives the [reason a run failed](#when-an-agent-run-fails). Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
 | `check_failed` | Inspect [check evidence](/api/task/show). A message that starts with "Hosted CI needs a person" is about [a failed check on the pull request](#whose-a-failed-check-is). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
@@ -56,6 +56,22 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `unsaved_work` | Teardown found work at risk or could not verify it. Preserve it before retrying [cancel](/api/task/cancel#unsaved-work) or [complete](/api/task/complete#unsaved-work). |
 | `pull_request_merged` | Orbit [held an early merge](#the-task-instance-lives-until-the-pull-request-merges). Wait for the round to finish or use `task:complete`. |
 | `blocker_ended` | A blocker ended without completing or was deleted. [Update the dependencies](#wait-for-other-tasks) or cancel the waiting task. |
+
+### When an agent run fails
+
+Conn Server gives each failed run one reason, taken from the provider's structured error and never from its text.
+
+| Reason | What Orbit does |
+| --- | --- |
+| `rate_limited`, `server_error`, `transport_lost` | Continues the same conversation after 15, 60 and 180 seconds, at most three times in a row. |
+| `quota_exhausted`, `auth_failed`, `context_exhausted`, `fatal` | Flags `turn_failed`. |
+| `process_exited`, `instance_unavailable`, `unknown` | Flags `turn_failed`, because the cause is not known to pass. |
+
+Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. A receipt the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
+
+A run that Conn stopped, such as one a Conn Server restart cut off and continued in another run, is never sent again. Its receipt advances an automated task. Otherwise Orbit flags `turn_failed`.
+
+A task that waits for a retry stays in its status, keeps its Instance and does not need attention. After the third retry fails, Orbit flags `turn_failed` and the idle task can park. Use [task:start](/api/task/start) to continue. Only a turn that ends well gives the task new automatic retries: a start or a wake alone does not. [task:insights](/api/task/task-insights#turn-failures) reports the reasons, retries and recoveries.
 
 ### Wait for other tasks
 
@@ -74,6 +90,21 @@ Orbit starts a fresh read-only review alongside hosted checks for each published
 Orbit waits for both results before sending the implementer one repair request with CI failures and blocking findings. The implementer must deliver a different commit. Orbit checks it and updates the same draft before starting another independent review. When the repaired head was already approved and only CI failed, that review covers the changes since the approval, including any weakened or skipped test, and leaves the approved code alone. Two such repairs are available across the task. If another repair is needed, the draft stays open with the findings and `review_limit`. A restart preserves the count.
 
 Interactive tasks start review after [Finish](/api/task/finish) and publish after approval. Three change requests on the same work hold the next interactive repair until `task:start`.
+
+#### Updates from the default branch
+
+A clean update from the default branch keeps the approval. Orbit carries it to the new commit without another review in two cases:
+
+- The implementer repairs red CI on an approved head only by merging the default branch.
+- Someone merges the default branch into the task's pull request on GitHub, or rebases it, while the task waits on that pull request.
+
+Orbit fetches both commits from GitHub and proves the update itself. The pull request's patch must be the same against its own base, including whitespace, file modes and binary files. Replaying the merge or each rebased commit without a conflict must give exactly the files of the new commit. An edit, a resolved conflict, a changed commit message, changed objectives, a later review or an object Orbit cannot read means the approval stays where it was, and a delivery goes to a fresh reviewer.
+
+The update must move forward: the new commit builds on a later commit of the default branch than the published one. Going back to an earlier commit, even one that was approved, carries nothing. The approved commit must also still have the base its review compared it with. If the implementer merged the default branch before that review, or the default branch has since taken in some of the approved commits, the update needs a review.
+
+The new commit still needs its own green CI, and the pull request keeps its draft status and merge rules. When an objective sets `requires_hosted_ci`, Orbit checks the GitHub Actions jobs of the new commit itself, so a commit status or a missing check never counts. A failure that another provider reports before those jobs finish starts no repair yet. If the pull request targets another branch later, the carried approval does not admit it. On [task:show](/api/task/show), the `review` stage of that revision in `delivery_revisions` names the approval it carries.
+
+A commit someone pushed on GitHub does not reach the task Instance. A later repair in that Instance starts from its own last delivery, and Orbit refuses to publish one that does not contain the pull request's head.
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
@@ -105,7 +136,7 @@ Publication and relevant signed GitHub events trigger a live refresh. Every ten 
 - **A confirmed merge conflict with the default branch**: only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, whether or not `auto_merge` is on. See [Resolve merge conflicts](#resolve-merge-conflicts).
 - **Red CI.** Once checks and statuses settle, Orbit works out [whose each failure is](#whose-a-failed-check-is). Only failures the change can have caused start a fixup, at most one per head. An eviction for failed or timed-out merge group CI can also trigger a repair. Infrastructure-only failures and shared base branch repairs can hold the task without spending a round. A CI repair uses the same [two rounds](#review-rounds-have-a-limit) as a review repair.
 
-Orbit rechecks each repair locally, then publishes the new head to the same draft for hosted checks and a fresh review.
+Orbit rechecks each repair locally, then publishes the new head to the same draft for hosted checks and a fresh review, unless it is only a [clean update from the default branch](#updates-from-the-default-branch).
 
 ### Whose a failed check is
 
@@ -118,7 +149,7 @@ A job's name does not say whose failure it is: one job can test a whole workspac
 | **Infrastructure.** The job stopped before any repository code ran, and its log names a GitHub or network outage. | Uses the same single rerun. |
 | **Uncertain.** Evidence is missing or contradicts itself. | Flags `check_failed` with the failures, job links and both reasons. |
 
-Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request stays held with `check_failed`, and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. Green CI on that head does not end the hold. It ends when a newer approved head is green and the delivery of that exact commit documents the repair: the `verification_summary` names the repeat, as in `ci-repeat-0123456789ab`, with its cause and repair. The attention message and the implementer's instructions show the name to use.
+Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request stays held with `check_failed`, and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. Green CI on that head does not end the hold. It ends when a newer approved head is green and the delivery of that commit documents the repair (a clean update from the base branch keeps its delivery): the `verification_summary` names the repeat, as in `ci-repeat-0123456789ab`, with its cause and repair. The attention message and the implementer's instructions show the name to use.
 
 When Orbit asks, look at the linked jobs. Run them again on GitHub, or use [`task:start`](/api/task/start) to give the failure to the implementer. Green CI clears the question by itself unless the failure is held. A pull request in the merge queue leaves it before Orbit asks, waits or repairs. Review findings never wait for a decision about CI.
 
@@ -126,9 +157,9 @@ The scope of a change comes from the repository's own planner. A repository whos
 
 #### Merge admission
 
-With [`auto_merge`](/concepts/factory) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it. A brief verdict cannot qualify.
+With [`auto_merge`](/concepts/factory) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it, or a [clean update](#updates-from-the-default-branch) must have carried the task's latest approval to it. A brief verdict cannot qualify.
 
-CI must pass on **that same SHA**. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must succeed. In `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, the `Required checks` run must succeed from GitHub Actions (App 15368). A matching status or another App’s job cannot substitute. If the head moves, neither approval nor green CI from the previous commit admits it.
+CI must pass on **that same SHA**. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must succeed. In `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, the `Required checks` run must succeed from GitHub Actions (App 15368). A matching status or another App’s job cannot substitute. If the head moves, green CI from the previous commit never admits it, and neither does its approval unless Orbit carried it.
 
 Orbit sends the reviewed SHA to the base branch’s merge queue. Only when the default branch has no queue and GitHub confirms the head is mergeable can Orbit squash-merge it directly. A queue error stops admission. With `auto_merge` off, a person merges.
 
@@ -154,7 +185,7 @@ The round invalidates the old head's approval for merging at once, and the new h
 
 Orbit parks an automated task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. The task stays `waiting_for_review` and keeps its checkout, branch and receipts.
 
-An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt` or `turn_failed`. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic stall retry, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
+An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt` or `turn_failed`. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic retry of a stalled or failed turn, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
 
 Orbit checks whether a task can park after work finishes, at Hub startup and when the node's agent returns. An operator can also request [`instance:sleep`](/api/instance/sleep). A failed park leaves the slot held and adds no attention flag. A successful park frees capacity for other tasks.
 
