@@ -77,8 +77,8 @@ pub fn environment(at: SocketAddrV4) -> Result<Environment, String> {
 /// # Errors
 /// `conn.unready` when it does not answer or is no Conn Server.
 pub fn answers(at: SocketAddrV4) -> Result<(), String> {
-    let (status, body) =
-        http(at, "GET", "/health", None, None).map_err(|e| format!("conn.unready: {e}"))?;
+    let (status, body) = http(at, "GET", "/health", None, None)
+        .map_err(|_| "conn.unready: health request failed")?;
     let conn_server = status == 200
         && serde_json::from_str::<Value>(&body)
             .is_ok_and(|v| v["status"] == "ok" && v["server"] == "conn-server");
@@ -87,15 +87,33 @@ pub fn answers(at: SocketAddrV4) -> Result<(), String> {
         .ok_or_else(|| format!("conn.unready: the server answered {status}"))
 }
 
-/// The environment id the server at `at` gives a session of its own (`GET /api/orbit/config`). Unlike
-/// [`environment`], it identifies the running server before and after a release that moves the public document. A
-/// server the session was not issued on refuses it.
+const CONFIG_PATH: &str = "/api/orbit/config";
+
+/// Identify the running server with a session issued from its state folder. Only a missing config
+/// route permits reading the public document, and only after the server accepts the session.
 ///
 /// # Errors
-/// `conn.unready` when it cannot be reached, refuses the session, or names no environment.
+/// Fixed reasons and HTTP statuses only, safe to log during adoption.
 pub fn session_environment(at: SocketAddrV4, bearer: &str) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let config = server_config(at, bearer, Some(deadline))?;
+    let get = |path: &'static str, token: Option<&str>| {
+        http_until(at, "GET", path, token, &[], None, Some(deadline))
+            .map_err(|_| format!("conn.unready: request failed for {path}"))
+    };
+    let (status, body) = get(CONFIG_PATH, Some(bearer))?;
+    if status == 404 {
+        // Older servers answer 200 even for an unknown or expired bearer.
+        const SESSION: &str = "/api/auth/session";
+        let (status, body) = get(SESSION, Some(bearer))?;
+        if route_json(SESSION, status, &body)?["authenticated"] != true {
+            return Err("conn.unready: session not authenticated".into());
+        }
+        let (status, body) = get(ENVIRONMENT_PATH, None)?;
+        return parse_environment(status, &body)
+            .map(|environment| environment.id)
+            .map_err(|_| format!("conn.unready: invalid environment response ({status})"));
+    }
+    let config = route_json(CONFIG_PATH, status, &body)?;
     config["environment"]["environmentId"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -103,31 +121,26 @@ pub fn session_environment(at: SocketAddrV4, bearer: &str) -> Result<String, Str
         .ok_or_else(|| "conn.unready: the server names no environment".into())
 }
 
-/// The server's config: its environment, providers and redacted settings.
-fn server_config(
-    at: SocketAddrV4,
-    bearer: &str,
-    deadline: Option<Instant>,
-) -> Result<Value, String> {
-    orbit_route(at, "GET", "/api/orbit/config", bearer, deadline)
-}
-
-/// The JSON one of the server's `/api/orbit/*` routes answers. An error names a refusal's status, never its body.
+/// Provider operations require the actual config and refresh routes.
 fn orbit_route(
     at: SocketAddrV4,
     method: &str,
-    path: &str,
+    path: &'static str,
     bearer: &str,
-    deadline: Option<Instant>,
 ) -> Result<Value, String> {
-    let (status, body) = http_until(at, method, path, Some(bearer), &[], None, deadline)
-        .map_err(|e| format!("conn.unready: {e}"))?;
+    let (status, body) =
+        http(at, method, path, Some(bearer), None).map_err(|e| format!("conn.unready: {e}"))?;
+    route_json(path, status, &body)
+}
+
+/// An error names a refusal's status, never its body.
+fn route_json(path: &'static str, status: u16, body: &str) -> Result<Value, String> {
     if status != 200 {
         return Err(format!(
             "conn.unready: the server answered {status} to {path}"
         ));
     }
-    serde_json::from_str(&body)
+    serde_json::from_str(body)
         .map_err(|_| format!("conn.unready: the server answered no JSON to {path}"))
 }
 
@@ -231,7 +244,7 @@ fn limits(path: &str) -> (u64, u64) {
     match path.split('?').next().unwrap_or(path) {
         "/api/orchestration/shell" => (MAX_ACTIVITY_ANSWER, 45),
         path if path.starts_with("/api/orchestration/threads/") => (MAX_ACTIVITY_ANSWER, 45),
-        "/api/orbit/config" | "/api/orbit/providers/refresh" => (MAX_ANSWER, 45),
+        CONFIG_PATH | "/api/orbit/providers/refresh" => (MAX_ANSWER, 45),
         _ => (MAX_ANSWER, 15),
     }
 }
@@ -971,7 +984,7 @@ pub fn read_missing_cli(
     active: &[Driver],
     provider: &str,
 ) -> Result<Option<crate::provider_cli::AgentCli>, String> {
-    let config = server_config(at, bearer, None)?;
+    let config = orbit_route(at, "GET", CONFIG_PATH, bearer)?;
     Ok(missing_cli(&config, active, provider))
 }
 
@@ -1007,7 +1020,7 @@ fn refresh_providers(
     force: bool,
     require_all: bool,
 ) -> Result<bool, String> {
-    let config = server_config(at, bearer, None)?;
+    let config = orbit_route(at, "GET", CONFIG_PATH, bearer)?;
     let providers = config["providers"]
         .as_array()
         .ok_or("conn.provider_refresh_invalid")?;
@@ -1017,7 +1030,7 @@ fn refresh_providers(
         return Ok(false);
     }
     for last in [false, true] {
-        let refreshed = orbit_route(at, "POST", "/api/orbit/providers/refresh", bearer, None)?;
+        let refreshed = orbit_route(at, "POST", "/api/orbit/providers/refresh", bearer)?;
         let after = refreshed["providers"]
             .as_array()
             .ok_or("conn.provider_refresh_invalid")?;
@@ -2012,6 +2025,10 @@ mod tests {
                 let (status, body) = answer(&request);
                 let line = request.split(" HTTP/").next().unwrap().to_owned();
                 seen.lock().unwrap().push(line);
+                if status == 0 {
+                    // Simulate a connection closed before any HTTP response.
+                    continue;
+                }
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
                     body.len()
@@ -2035,6 +2052,60 @@ mod tests {
 
     const CONFIG: &str = "GET /api/orbit/config";
     const REFRESH: &str = "POST /api/orbit/providers/refresh";
+
+    #[test]
+    fn session_environment_only_checks_the_session_after_a_config_404() {
+        for (status, body) in [
+            (200, "synthetic-private"),
+            (200, "{}"),
+            (401, "synthetic-private"),
+            (403, "synthetic-private"),
+            (500, "synthetic-private"),
+            (0, ""),
+        ] {
+            let (at, requests) = serve_http(move |_| (status, body.into()));
+            let error = session_environment(at, "synthetic-token").unwrap_err();
+            assert!(!error.contains("synthetic") && !error.contains("127.0.0.1"));
+            assert_eq!(*requests.lock().unwrap(), [CONFIG]);
+        }
+    }
+
+    #[test]
+    fn session_environment_requires_a_valid_bearer_before_reading_the_public_document() {
+        const SESSION: &str = "GET /api/auth/session";
+        const DOCUMENT: &str = "GET /.well-known/conn/environment";
+        for (status, body, accepted) in [
+            (200, r#"{"authenticated":true}"#, true),
+            (200, r#"{"authenticated":false}"#, false),
+            (200, r#"{"authenticated":"true"}"#, false),
+            (200, "{}", false),
+            (200, "synthetic-private", false),
+            (401, r#"{"authenticated":true}"#, false),
+            (201, r#"{"authenticated":true}"#, false),
+        ] {
+            let (at, requests) = serve_http(move |request| {
+                let route = request.split(" HTTP/").next().unwrap();
+                if route == DOCUMENT {
+                    assert!(!request.contains("Authorization"));
+                    return (200, r#"{"environmentId":"fixture"}"#.into());
+                }
+                assert!(request.contains("\r\nAuthorization: Bearer synthetic-token\r\n"));
+                match route {
+                    CONFIG => (404, "missing".into()),
+                    SESSION => (status, body.into()),
+                    _ => panic!("unexpected route"),
+                }
+            });
+            let result = session_environment(at, "synthetic-token");
+            if accepted {
+                assert_eq!(result, Ok("fixture".into()));
+                assert_eq!(*requests.lock().unwrap(), [CONFIG, SESSION, DOCUMENT]);
+            } else {
+                assert!(!result.unwrap_err().contains("synthetic"));
+                assert_eq!(*requests.lock().unwrap(), [CONFIG, SESSION]);
+            }
+        }
+    }
 
     #[test]
     fn refresh_providers_if_needed_calls_http_and_skips_when_already_ready() {
@@ -2112,6 +2183,7 @@ mod tests {
         ]);
         let token = "synthetic-token";
         assert_eq!(session_environment(at, token), Ok("fixture".into()));
+        assert_eq!(*requests.lock().unwrap(), [CONFIG]);
         assert_eq!(
             read_missing_cli(at, token, &[], "codex"),
             Ok(Some(AgentCli::Codex))

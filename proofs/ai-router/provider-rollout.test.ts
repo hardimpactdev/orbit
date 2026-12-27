@@ -208,8 +208,11 @@ WorkingDirectory=/var/lib/rollout-proof
 Environment=PATH=/usr/bin:/bin SHELL=/bin/bash
 ExecStart=/opt/rollout-proof/conn-server serve --host 127.0.0.2 --port 3773 --state-dir /var/lib/rollout-proof/state
 UNIT
+# Start with the older HTTP routes. The first restart picks up the current ones.
+touch no-config
 systemctl daemon-reload; systemctl start conn-server
 curl -qfsS --noproxy '*' --retry 5 --retry-connrefused http://127.0.0.2:3773/health >/dev/null
+rm no-config
 systemctl restart orbit-agent`,
           60,
         );
@@ -235,6 +238,7 @@ systemctl restart orbit-agent`,
         const op = await rollout(1);
         matches(op, { node: "*", status: "failed", error_code: "provider.message_failed", error: expect.stringContaining("synthetic refusal") });
         expect(phases(op)).toMatchObject({ "ai-router": "done", "first-machine": "done", messages: "failed", restore: "done" });
+        script(w, node, "test -f /var/lib/rollout-proof/state/session-checked");
         expect(installed()).toMatchObject({ status: "installed", installed_version: earlier.router.version });
         await current();
         // What a Node reports and what it runs, together, so that a difference names the Node.

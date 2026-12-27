@@ -19,7 +19,9 @@ fn verified(process: &Process, id: &str) -> bool {
 }
 
 fn reports_health(at: SocketAddrV4) -> bool {
-    conn_guest::answers(at).is_ok()
+    conn_guest::answers(at)
+        .inspect_err(|reason| tracing::warn!(reason, "host Conn Server health check failed"))
+        .is_ok()
 }
 
 fn replace_link(current: &Path, target: &Path) -> Result<(), &'static str> {
@@ -35,7 +37,14 @@ impl Host<'_> {
     /// Whether `process`, which runs the service's own program, holds the port and answers there as a healthy Conn
     /// Server. This costs no session, so every observation can ask it.
     fn healthy(&self, process: &Process, at: SocketAddrV4) -> bool {
-        self.listens(process) && reports_health(at)
+        if !self.listens(process) {
+            tracing::warn!(
+                reason = "port ownership unverified",
+                "host Conn Server health check failed"
+            );
+            return false;
+        }
+        reports_health(at)
     }
 
     fn standalone(&self) -> Result<Option<ConnServer>, &'static str> {

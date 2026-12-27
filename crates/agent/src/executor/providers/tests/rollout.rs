@@ -682,6 +682,50 @@ fn host_conn_server_safety_logs_why_an_idle_check_proved_nothing() {
 }
 
 #[test]
+fn host_conn_server_without_config_defers_busy_then_upgrades_before_provider_refresh() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    unit.unmanaged();
+    let busy = unit.converge(Some(&pin), &["health", "old-env", "active", "logout"]);
+    assert!(busy.to_string().contains(BUSY));
+    unit.unchanged();
+    assert!(unit.host().pending.exists());
+
+    let idle = &["health", "old-env", "shell", "stopped", "shell", "logout"][..];
+    let done = unit.converge(
+        Some(&pin),
+        &[idle, READY, &["env", "refresh", "logout"]].concat(),
+    );
+    assert!(done["provider_cli_problem"].is_null());
+    assert!(!unit.host().pending.exists());
+    assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+    assert_eq!(
+        fs::read_link(unit.current()).unwrap(),
+        Path::new(&pin.identity.sha256)
+    );
+}
+
+#[test]
+fn host_conn_server_rejects_failed_health_session_and_identity_without_logging_values() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    for (steps, reason) in [
+        (&["unhealthy"][..], "health check failed"),
+        (&["health", "wrong-session"], "session not authenticated"),
+        (&["health", "old-foreign"], "environment ID mismatch"),
+        (&["health", "refused", "logout"], "answered 403"),
+    ] {
+        let (result, events) = unit.logged(|| unit.adopt(&pin, steps));
+        assert_eq!(result, Err(UNAVAILABLE));
+        assert!(events.contains(reason), "{events}");
+        for private in ["synthetic-private", "127.0.0.1", "another"] {
+            assert!(!events.contains(private));
+        }
+        unit.unchanged();
+    }
+}
+
+#[test]
 fn host_conn_server_safety_defers_archived_invalid_busy_and_stale_then_retries() {
     let unit = Unit::new();
     let pin = unit.pin(true);
