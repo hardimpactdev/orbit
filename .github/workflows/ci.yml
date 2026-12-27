@@ -1119,9 +1119,18 @@ jobs:
           CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           umask 077
-          slot="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
-          [[ -n "$slot" && "$slot" != "." && "$slot" != ".." ]] || slot="local"
+          if command -v sha256sum >/dev/null 2>&1; then
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | sha256sum | awk '{print $1}')"
+          else
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | shasum -a 256 | awk '{print $1}')"
+          fi
+          [[ "$slot_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Failed to compute release target cache slot digest" >&2; exit 1; }
+          slot_prefix="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
+          slot_prefix="${slot_prefix:0:24}"
+          [[ "$slot_prefix" =~ ^[A-Za-z0-9] ]] || slot_prefix="local"
+          slot="${slot_prefix}-${slot_hash}"
           cache_root="${HOME:?}/.cache/orbit-release-target"
           target_dir="$cache_root/linux/${slot}"
           mkdir -p "$cache_root/linux"
@@ -1393,9 +1402,18 @@ jobs:
           CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           umask 077
-          slot="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
-          [[ -n "$slot" && "$slot" != "." && "$slot" != ".." ]] || slot="local"
+          if command -v sha256sum >/dev/null 2>&1; then
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | sha256sum | awk '{print $1}')"
+          else
+            slot_hash="$(printf '%s\000%s' "${RUNNER_NAME:-}" "${RUNNER_WORKSPACE:-}" | shasum -a 256 | awk '{print $1}')"
+          fi
+          [[ "$slot_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Failed to compute release target cache slot digest" >&2; exit 1; }
+          slot_prefix="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
+          slot_prefix="${slot_prefix:0:24}"
+          [[ "$slot_prefix" =~ ^[A-Za-z0-9] ]] || slot_prefix="local"
+          slot="${slot_prefix}-${slot_hash}"
           cache_root="${HOME:?}/.cache/orbit-ci-release-agent"
           target_dir="$cache_root/${slot}"
           mkdir -p "$cache_root"
