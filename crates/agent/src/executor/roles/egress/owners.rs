@@ -274,11 +274,12 @@ impl Publisher {
         container: &ContainerId,
         full: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let read = |gateway, subnet| {
+        let read = |bridge_gateway, subnet| {
             let deadline = Instant::now() + INCUS_READ_TIMEOUT;
             let present = Container::read(client, container, deadline)?;
             // The caller refuses this path while an image build runs, so no container is a builder.
-            Ok(present.map(|present| ContainerEntry::new(&present, cfg, None, gateway, subnet)))
+            Ok(present
+                .map(|present| ContainerEntry::new(&present, cfg, None, bridge_gateway, subnet)))
         };
         if self.publish_instance(&cfg.bridge, container, read)? {
             return Ok(());
@@ -305,10 +306,10 @@ impl Publisher {
             .session()
             .as_ref()
             .and_then(|session| session.base(bridge, container));
-        let Some((token, gateway, subnet)) = base else {
+        let Some((token, bridge_gateway, subnet)) = base else {
             return Ok(false);
         };
-        let entry = read(gateway, subnet);
+        let entry = read(bridge_gateway, subnet);
         let build = self.build();
         let mut guard = self.session();
         let result = entry.and_then(|entry| {
@@ -336,14 +337,20 @@ impl Publisher {
 }
 
 impl Session {
-    /// The token, gateway and subnet to re-read only `container` under. `None` when the usable revision is missing,
-    /// is for another bridge, or lacks a change that a read of this container does not account for.
+    /// The token, bridge address and subnet to re-read only `container` under. `None` when the usable revision is
+    /// missing, is for another bridge, or lacks a change that a read of this container does not account for.
     fn base(&self, bridge: &str, container: &ContainerId) -> Option<(Arc<()>, Ipv4Addr, Ipv4Cidr)> {
         let (Snapshot { owners, .. }, _) = self.current.as_ref()?;
         let accounted = !self.pending_full_refresh
             && self.pending_changes.iter().all(|held| held == container)
             && owners.bridge == bridge;
-        accounted.then(|| (Arc::clone(&self.token), owners.gateway, owners.subnet))
+        accounted.then(|| {
+            (
+                Arc::clone(&self.token),
+                owners.bridge_gateway,
+                owners.subnet,
+            )
+        })
     }
 }
 
@@ -843,7 +850,7 @@ impl ContainerEntry {
         container: &Container,
         cfg: &Config,
         build: Option<&Build>,
-        gateway: Ipv4Addr,
+        bridge_gateway: Ipv4Addr,
         subnet: Ipv4Cidr,
     ) -> Self {
         let ours = cfg.projects.contains(&container.project);
@@ -854,7 +861,7 @@ impl ContainerEntry {
                 .filter(|_| ours)
                 .map(Owner::Instance)
         };
-        let addresses = container.addresses(gateway, subnet, |_| true);
+        let addresses = container.addresses(bridge_gateway, subnet, |_| true);
         let awaiting_address =
             owner.is_some() && container.status == "Running" && addresses.is_empty();
         // A guest can put any address on an interface of its own. A build is admitted only at the one address
@@ -862,7 +869,7 @@ impl ContainerEntry {
         if owner == Some(Owner::Builder)
             && (addresses.len() != 1
                 || addresses
-                    != container.addresses(gateway, subnet, |name| {
+                    != container.addresses(bridge_gateway, subnet, |name| {
                         container.on_bridge(name, &cfg.bridge)
                     }))
         {
@@ -882,7 +889,7 @@ impl ContainerEntry {
 #[derive(Clone)]
 struct Owners {
     bridge: String,
-    gateway: Ipv4Addr,
+    bridge_gateway: Ipv4Addr,
     subnet: Ipv4Cidr,
     entries: HashMap<ContainerId, ContainerEntry>,
 }
@@ -924,13 +931,13 @@ impl Owners {
         present: &[Container],
         cfg: &Config,
         build: Option<&Build>,
-        gateway: Ipv4Addr,
+        bridge_gateway: Ipv4Addr,
         subnet: Ipv4Cidr,
     ) -> Self {
-        let entry = |container| ContainerEntry::new(container, cfg, build, gateway, subnet);
+        let entry = |container| ContainerEntry::new(container, cfg, build, bridge_gateway, subnet);
         Self {
             bridge: cfg.bridge.clone(),
-            gateway,
+            bridge_gateway,
             subnet,
             entries: present
                 .iter()
@@ -1705,11 +1712,11 @@ pub(in crate::executor::roles) mod tests {
         let publisher = &host.proxy.publisher;
         let target: ContainerId = ("orbit-instances".into(), "instance-8".into());
         let overtaken = |change: &dyn Fn()| {
-            let read = |gateway, subnet| {
+            let read = |bridge_gateway, subnet| {
                 let deadline = Instant::now() + INCUS_READ_TIMEOUT;
                 let sampled = Container::read(&host.client(), &target, deadline)?.unwrap();
                 change();
-                let entry = ContainerEntry::new(&sampled, &cfg(), None, gateway, subnet);
+                let entry = ContainerEntry::new(&sampled, &cfg(), None, bridge_gateway, subnet);
                 Ok(Some(entry))
             };
             let published = publisher.publish_instance(&cfg().bridge, &target, read);
