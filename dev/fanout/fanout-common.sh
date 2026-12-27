@@ -102,7 +102,7 @@ BASE="${FANOUT_BASE:-orbit-base}"
 BASE_MEMORY=32GiB
 BASE_SWAP=12GiB
 BASE_ROOT_SIZE="${FANOUT_BASE_ROOT_SIZE:-50GiB}"
-INNER_VOLUME_SIZE="${FANOUT_INNER_VOLUME_SIZE:-30GiB}"
+INNER_VOLUME_SIZE="${FANOUT_INNER_VOLUME_SIZE:-60GiB}"
 # The install prefix, domain suffix, inner proxy address and no-proxy list of the inner fleet (inner-setup.sh).
 # Inner guests always use the container's oe-nested gateway ($INNER_PROXY:3128), DNATed to the host bridge proxy, so
 # inner guests never collide with any host's orbitinst0 subnet (including Beast and Sabre sharing 10.253.2.1/24).
@@ -371,6 +371,25 @@ fi
 if systemctl is-failed --quiet orbit-hub; then systemctl reset-failed orbit-hub; systemctl start orbit-hub; echo "restarted"; fi'
 hub_unit_fix() { ig "$1" "$INNER_HUB" sh -c "$HUB_UNIT_FIX" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
+# Every inner guest keeps its journal under 100 MiB. The guests share the inner volume, and an unbounded journal fills
+# it: below 512 MiB free NATS JetStream stops and the inner Hub cannot start. inner-setup.sh writes the same drop-in for
+# a new guest. journald restarts only when the file changed, and then trims the journal to the cap.
+# shellcheck disable=SC2016 # expanded in the inner guest
+JOURNALD_CAP_SH='set -e; d=$1; f=$d/10-orbit-size.conf
+want=$(printf "[Journal]\nSystemMaxUse=100M\n")
+mkdir -p "$d"
+if [ ! -f "$f" ] || [ "$(cat "$f")" != "$want" ]; then
+  printf "%s\n" "$want" > "$f"
+  systemctl restart systemd-journald
+  echo "journal capped at 100M"
+fi'
+journald_cap() { # journald_cap <ct>
+  local ct=$1 guest
+  for guest in "${INNER_GUESTS[@]}"; do
+    ig "$ct" "$guest" sh -c "$JOURNALD_CAP_SH" journald /etc/systemd/journald.conf.d | sed "s/^/[$PROG] $ct inner $guest: /"
+  done
+}
+
 # Waits for the container's systemd, the inner guests and a healthy inner Hub.
 wait_outer_systemd() {
   local ct=$1 i
@@ -392,6 +411,7 @@ wait_fleet() {
       hub_db_ready "$ct" || true
       nats_auth_ensure "$ct" || true
       hub_unit_fix "$ct" || true
+      journald_cap "$ct" || true
       fixed=1
     fi
     sleep 3

@@ -127,7 +127,9 @@ pub struct Identity {
     conflicting_hubs: bool,
 }
 
-/// Prints one `<name> <value>` line per [`Identity`] member; a missing file or process prints nothing for it.
+/// Prints one `<name> <value>` line per [`Identity`] member; a missing file or process prints nothing for it. A unit
+/// runs a binary only once its main process's executable is `.../bin/<unit>`: read mid-restart it is still
+/// `systemd-executor`, which is no running binary, so the unit counts as starting ([`Identity::starting`]).
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
@@ -152,8 +154,10 @@ for u in orbit-gateway orbit-hub nats-server; do
   pid=$(systemctl show --value -p MainPID "$u.service" 2>/dev/null)
   [ "${pid:-0}" -gt 0 ] || continue
   exe=/proc/$pid/exe
-  if [ -n "$key" ] && [ -n "$digest" ] &&
-     link=$(readlink "$exe") && [ "$link" = "${link% (deleted)}" ] &&
+  # Between fork and exec the main process is still systemd's own executor: the unit runs no binary of its own yet.
+  link=$(readlink "$exe" 2>/dev/null) || continue
+  case "${link% (deleted)}" in */bin/"$u") ;; *) continue ;; esac
+  if [ -n "$key" ] && [ -n "$digest" ] && [ "$link" = "${link% (deleted)}" ] &&
      live=$(stat -Lc '%d:%i' "$exe" 2>/dev/null) && [ "$live" = "$key" ] &&
      current=$(stat -Lc '%d:%i' "$disk" 2>/dev/null) && [ "$current" = "$key" ]; then
     echo "running_$u $digest"
@@ -957,12 +961,14 @@ mod tests {
         symlink(".", root.join("current")).unwrap();
         fs::write(root.join("bin/nats-server"), "nats").unwrap();
         fs::write(root.join("agent"), "agent").unwrap();
+        // As `/proc/<pid>/exe`, a unit's executable is a link to the binary it runs: the read of its main PID makes it.
+        fs::create_dir(root.join("exe")).unwrap();
         let script = format!(
             r#"
 systemctl() {{
   case "$1:$4:$5" in
     is-system-running:*) echo running ;;
-    *:MainPID:*) echo 42 ;;
+    *:MainPID:*) ln -sfn "../bin/${{5%.service}}" "exe/${{5%.service}}"; echo 42 ;;
     *:ActiveState:*) case "$5" in nats-server.service|"$active.service") echo active ;; *) echo inactive ;; esac ;;
     *:LoadState:*) echo not-found ;;
   esac
@@ -972,7 +978,7 @@ systemctl() {{
             IDENTITY
                 .replace("/opt/orbit-runtime/current", "current")
                 .replace("/opt/orbit-agent/current/bin/orbit-agent", "agent")
-                .replace("/proc/$pid/exe", "$disk")
+                .replace("/proc/$pid/exe", "exe/$u")
         );
         let probe = |active| {
             let out = Command::new("sh")

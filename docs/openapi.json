@@ -41510,7 +41510,7 @@
           "inner_size": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
-            "default": "30GiB",
+            "default": "60GiB",
             "description": "The inner volume's size where the pool needs one (ZFS)."
           },
           "memory": {
