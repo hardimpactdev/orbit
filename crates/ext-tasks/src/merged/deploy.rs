@@ -14,12 +14,13 @@
 //!
 //! A Hub release verifies a merge only once everything the merge changed is live. The new Hub serves before the fleet
 //! takes the new Agent, so a merge that needs an Agent, alone or beside a Hub change, waits for the fleet converge that
-//! covers it ([`Host::hub_release_rolled_out`]); one whose needs cannot be read waits as well. This holds for a release
-//! that settles, for its replay, and for the reports below.
+//! covers it ([`Host::hub_release_rolled_out`]). A merge that changed a shipped runtime the Hub does not deploy, such as
+//! the Conn Server or an Apple app, alone or beside a Hub or Agent, is never recorded as deployed, and neither is one
+//! whose needs cannot be read. This holds for a release that settles, for its replay, and for the reports below.
 //!
 //! The Hub reports its serving release as verified again when the fleet converged, and at a later main commit `V` once
 //! main's checks passed there and no push up to `V` needs another Hub. Agent merges are recorded through the first,
-//! merges that changed only docs, tests or Conn through the second, with `deploy_commit = V`.
+//! merges that changed no shipped runtime, such as docs or tests, through the second, with `deploy_commit = V`.
 //!
 //! A compare GitHub could not answer changes nothing. A Project on the Hub's release repository (Orbit itself)
 //! deploys through `hub.release`, so only Hub releases verify its tasks, never its default Instance; every
@@ -236,8 +237,10 @@ async fn apply_to(
         for task in tasks {
             match (event.outcome, target, displaced) {
                 (DeploymentOutcome::Verified, Some(target), _) => {
-                    if compare.contains(&task.commit, target).await == Some(true)
-                        && compare.rolled_out(event, &task.commit).await
+                    // First what the Hub mostly knows already: merges that need another runtime stay here for good, and
+                    // must not cost a compare each time.
+                    if compare.rolled_out(event, &task.commit).await
+                        && compare.contains(&task.commit, target).await == Some(true)
                     {
                         record(task.id, Record::Verified, event, target).await?;
                     }

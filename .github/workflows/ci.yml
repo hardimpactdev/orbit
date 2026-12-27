@@ -94,6 +94,8 @@ jobs:
       proof: ${{ steps.plan.outputs.proof }}
       # What this push itself changed, before the release outputs below add what earlier pushes left unpublished.
       changed_releases: ${{ steps.plan.outputs.releases }}
+      # The shipped runtimes it changed that the Hub does not deploy, such as the Conn Server.
+      other_runtimes: ${{ steps.other_runtimes.outputs.other_runtimes }}
       # Release outputs: supplemented against builds-main on canonical main pushes (steps.release_plan).
       releases: ${{ steps.release_plan.outputs.releases }}
       release_packages: ${{ steps.release_plan.outputs.release_packages }}
@@ -272,6 +274,16 @@ jobs:
           else
             printf 'apple_sign_conn_server=false\napple_sign_agent=false\napple_sign_conn=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
+      # This push alone, like changed_releases. Not knowing is an answer of its own, never a failure.
+      - name: Plan other runtimes
+        id: other_runtimes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          RUSTUP_AUTO_INSTALL: "1"
+        run: |
+          set -euo pipefail
+          python3 tools/ci-plan/other_runtimes.py "$PUSH_BEFORE" | tee -a "$GITHUB_OUTPUT"
       - name: Save Cargo registry on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.plan-cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1707,14 +1719,17 @@ jobs:
         env:
           BASE: ${{ github.event.before }}
           RELEASES: ${{ needs.plan.outputs.changed_releases }}
+          OTHER_RUNTIMES: ${{ needs.plan.outputs.other_runtimes }}
         run: |
           set -euo pipefail
           [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || { echo "No previous main commit"; exit 0; }
           plan=$(python3 -c '
           import json, os
-          releases = json.loads(os.environ["RELEASES"])
-          assert isinstance(releases, list) and all(isinstance(name, str) for name in releases), "no release list"
-          print(json.dumps({"base": os.environ["BASE"], "releases": releases}))
+          plan = {"base": os.environ["BASE"]}
+          for key in ("releases", "other_runtimes"):
+              plan[key] = json.loads(os.environ[key.upper()])
+              assert isinstance(plan[key], list) and all(isinstance(name, str) for name in plan[key]), key
+          print(json.dumps(plan))
           ')
           echo "::notice title=Linux release plan::$plan"
       - name: Require successful main checks and publication

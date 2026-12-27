@@ -360,6 +360,7 @@ jobs:
           set -euo pipefail
           ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_release_selection.py'
           ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_apple_signing_plan.py'
+          ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_other_runtimes.py'
 
   docs:
     name: Conn docs

@@ -1001,6 +1001,22 @@ enum ExecError {
     },
 }
 
+/// How much of an answer with `status` is read, and what happens to the rest.
+///
+/// The caller's limit is about the answer it asked for. An error page says why there is none: its status and headers
+/// already decided that, so its body is cut short, never a reason to lose them. The start of it still shows a secondary
+/// rate limit ([`ledger::SECONDARY_LIMIT_BODY`]).
+fn body_limits(spec: &RequestSpec, status: StatusCode) -> (usize, BodyLimitMode) {
+    if status.is_success() {
+        (spec.body_limit, spec.body_limit_mode)
+    } else {
+        (
+            spec.body_limit.max(ledger::SECONDARY_LIMIT_BODY),
+            BodyLimitMode::Truncate,
+        )
+    }
+}
+
 #[cfg(feature = "laravel-client")]
 async fn execute_laravel(
     spec: &mut RequestSpec,
@@ -1054,12 +1070,13 @@ async fn execute_laravel(
     // When redirects were permitted, only trust rate-limit headers if GitHub's own headers are present
     // or no redirect occurred (redirects to blob storage do not carry `x-github-request-id`).
     let from_github_host = redirects == 0 || headers.contains_key("x-github-request-id");
-    let body = match spec.body_limit_mode {
+    let (body_limit, body_limit_mode) = body_limits(spec, status);
+    let body = match body_limit_mode {
         BodyLimitMode::Reject => {
             let length = response
                 .header("content-length")
                 .and_then(|v| v.parse().ok());
-            orbit_http::read_bounded_stream(length, response.chunks(), spec.body_limit)
+            orbit_http::read_bounded_stream(length, response.chunks(), body_limit)
                 .await
                 .map_err(|err| {
                     let api_err = match err {
@@ -1092,13 +1109,13 @@ async fn execute_laravel(
                         timeout: err.is_timeout(),
                     },
                 })?;
-                let remaining = spec.body_limit.saturating_sub(buf.len());
+                let remaining = body_limit.saturating_sub(buf.len());
                 if remaining == 0 {
                     break;
                 }
                 let take = chunk.len().min(remaining);
                 buf.extend_from_slice(&chunk[..take]);
-                if buf.len() >= spec.body_limit {
+                if buf.len() >= body_limit {
                     break;
                 }
             }
@@ -1151,8 +1168,9 @@ async fn execute_standalone(
     let status = response.status();
     let headers = response.headers().clone();
     let from_github_host = response.url().host_str() == url.host_str();
-    let body = match spec.body_limit_mode {
-        BodyLimitMode::Reject => orbit_http::read_bounded_bytes(response, spec.body_limit)
+    let (body_limit, body_limit_mode) = body_limits(spec, status);
+    let body = match body_limit_mode {
+        BodyLimitMode::Reject => orbit_http::read_bounded_bytes(response, body_limit)
             .await
             .map_err(|err| {
                 let api_err = match err {
@@ -1185,13 +1203,13 @@ async fn execute_standalone(
                         },
                     })?
             {
-                let remaining = spec.body_limit.saturating_sub(buf.len());
+                let remaining = body_limit.saturating_sub(buf.len());
                 if remaining == 0 {
                     break;
                 }
                 let take = chunk.len().min(remaining);
                 buf.extend_from_slice(&chunk[..take]);
-                if buf.len() >= spec.body_limit {
+                if buf.len() >= body_limit {
                     break;
                 }
             }

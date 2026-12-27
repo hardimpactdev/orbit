@@ -1113,7 +1113,7 @@ mod tests {
                 &format!("{repo}/commits/{DNS_COMMIT}/check-runs"),
                 get(async || {
                     Json(json!({"total_count": 1, "check_runs": [{
-                        "name": crate::github::release::DEFAULT_CHECK,
+                        "name": crate::github::release::LINUX_CHECK,
                         "app": {"slug": "github-actions"},
                         "head_sha": DNS_COMMIT,
                         "status": "completed",

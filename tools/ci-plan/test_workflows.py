@@ -496,20 +496,23 @@ class WorkflowTests(unittest.TestCase):
         record = self.jobs["linux-deploy-ready"]["steps"][0]
         base = "b" * 40
 
-        def run(base, releases):
-            env = {"BASE": base, "RELEASES": releases, "PATH": os.environ["PATH"]}
+        def run(base, releases, other="[]"):
+            env = {"BASE": base, "RELEASES": releases, "OTHER_RUNTIMES": other, "PATH": os.environ["PATH"]}
             return subprocess.run([linux_bash(), "-c", record["run"]], env=env, capture_output=True, text=True)
 
-        for releases in ([], ["orbit-hub", "orbit-agent", "orbit-dns"]):
-            done = run(base, json.dumps(releases))
+        for releases, other in (([], []), (["orbit-hub", "orbit-agent", "orbit-dns"], ["conn-server-linux-x86_64"])):
+            done = run(base, json.dumps(releases), json.dumps(other))
             self.assertEqual(done.returncode, 0, done.stderr)
             title, message = "::notice title=Linux release plan::", done.stdout.strip()
             self.assertTrue(message.startswith(title), message)
-            self.assertEqual(json.loads(message.removeprefix(title)), {"base": base, "releases": releases})
+            self.assertEqual(json.loads(message.removeprefix(title)),
+                             {"base": base, "releases": releases, "other_runtimes": other})
         # Nothing that could pass for a plan without a base or a list.
-        for base, releases, code in [("0" * 40, "[]", True), ("", "[]", True), (base, "", False),
-                                     (base, "{}", False), (base, "[1]", False)]:
-            done = run(base, releases)
+        for base, releases, other, code in [("0" * 40, "[]", "[]", True), ("", "[]", "[]", True),
+                                            (base, "", "[]", False), (base, "{}", "[]", False),
+                                            (base, "[1]", "[]", False), (base, "[]", "", False),
+                                            (base, "[]", '"uncertain"', False)]:
+            done = run(base, releases, other)
             self.assertEqual(done.returncode == 0, code, done.stderr)
             self.assertNotIn("::notice", done.stdout)
 
@@ -532,7 +535,15 @@ class WorkflowTests(unittest.TestCase):
         # Nothing before it can fail, so a red push records its plan as well.
         self.assertEqual(record["if"], "needs.plan.result == 'success'")
         self.assertEqual(record["env"], {"BASE": "${{ github.event.before }}",
-                                         "RELEASES": "${{ needs.plan.outputs.changed_releases }}"})
+                                         "RELEASES": "${{ needs.plan.outputs.changed_releases }}",
+                                         "OTHER_RUNTIMES": "${{ needs.plan.outputs.other_runtimes }}"})
+        other = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "other_runtimes")
+        # From the commit main was at before, never from an older base that an unpublished build is supplemented from.
+        self.assertEqual(other["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+        self.assertIn('other_runtimes.py "$PUSH_BEFORE"', other["run"])
+        for event, ref in product(("push", "pull_request", "merge_group"), ("refs/heads/main", "refs/heads/topic")):
+            self.assertEqual(eval_github_expression(other["if"], {"github.event_name": event, "github.ref": ref}),
+                             (event, ref) == ("push", "refs/heads/main"))
         # What the push changed, not what the release plan adds for earlier pushes.
         self.assertEqual(self.jobs["plan"]["outputs"]["changed_releases"], "${{ steps.plan.outputs.releases }}")
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})

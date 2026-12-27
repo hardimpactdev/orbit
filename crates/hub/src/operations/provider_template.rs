@@ -104,6 +104,11 @@ async fn pool_check(
             ));
         };
         if turn {
+            // A queued refresh does not hold a Hub release back, so it waits in turn: it keeps its place until the
+            // release settled. Read in the claim's transaction, as the release reads for a running converge.
+            if crate::hub_release::records::active().await? {
+                return Ok(false);
+            }
             let claimed = status == Some(Status::Queued)
                 && pool.provider_template_turn(&nodes, &id.to_string()).await?
                 && db::claim_operation_in_tx(id).await?;

@@ -30,5 +30,6 @@ If either upload is missing, the Hub returns `409` with `error.details.retryable
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `hub.release_not_ready` | The binary or checksum is missing. Retry once both are published for this commit. |
 | `409` | `hub.release_in_progress`, `hub.release_not_adopted`, `hub.release_already_current` | A release is active, the Hub is unmanaged, or the requested commit is current. |
+| `409` | `operation.target_busy` | A node converge is queued or running. Retry once it ended. |
 | `422` | `hub.release_commit_invalid`, `validation.failed` | Invalid commit or request body. |
 | `503` | `hub.release_source_unavailable` | The Hub could not check publication. Retry when GitHub App access is available. |

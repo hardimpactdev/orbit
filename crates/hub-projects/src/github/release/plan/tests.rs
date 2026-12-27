@@ -14,7 +14,7 @@ fn sha(n: u64) -> String {
 /// A commit of the fake main: commit `n`'s first parent is `n - 1`.
 struct Pushed {
     commit: u64,
-    /// The recorded plan: the commit main was at before, and the releases.
+    /// The recorded plan: the commit main was at before, and the releases and other runtimes.
     plan: Option<(u64, &'static [&'static str])>,
     green: bool,
 }
@@ -54,7 +54,13 @@ fn github(main: &[Pushed]) -> client::HttpFake {
         let mut runs = vec![run(c.commit + 500, DEFAULT_CHECK, true)];
         if let Some((base, releases)) = c.plan {
             runs.push(run(c.commit, LINUX_CHECK, c.green));
-            let plan = json!({"base": sha(base), "releases": releases}).to_string();
+            // The test names every binary in one list, as [`Pushed::plan`].
+            let (releases, other): (Vec<&str>, Vec<&str>) = releases
+                .iter()
+                .copied()
+                .partition(|name| name.starts_with("orbit-") && !name.contains("darwin"));
+            let plan = json!({"base": sha(base), "releases": releases, "other_runtimes": other})
+                .to_string();
             http = http.with(
                 &format!("*/check-runs/{}/annotations?*", c.commit),
                 json!([
@@ -147,7 +153,7 @@ async fn a_merge_needs_what_its_own_push_planned() {
     let hub = Needs {
         hub: true,
         dns: true,
-        agent: false,
+        ..Needs::default()
     };
     assert_eq!(needs(2).await, Some(agent));
     assert_eq!(needs(2).await, Some(agent), "from memory");
@@ -157,12 +163,98 @@ async fn a_merge_needs_what_its_own_push_planned() {
     assert_eq!(needs(6).await, Some(Needs::default()));
 }
 
+/// Docs and tests change no runtime. The Conn Server and the Apple apps are runtimes nothing here deploys: a push that
+/// changed one, alone or beside a Hub or Agent, says so, and never holds back a later push that did not.
+#[laravel::test(app = crate::app::testing)]
+async fn another_runtime_marks_its_own_push_and_no_later_one() {
+    store_app(TEST_KEY).await;
+    let main = [
+        pushed(2, Some((1, &[]))),
+        pushed(3, Some((2, &["conn-server-linux-x86_64"]))),
+        pushed(
+            4,
+            Some((3, &["conn-darwin-arm64", "remote-control-darwin-arm64"])),
+        ),
+        pushed(5, Some((4, &["orbit-agent", "orbit-darwin-arm64"]))),
+        pushed(6, Some((5, &["uncertain"]))),
+        pushed(7, Some((6, &[]))),
+        pushed(8, Some((7, &["orbit-hub", "conn-server-linux-x86_64"]))),
+        pushed(9, Some((8, &["orbit-agent"]))),
+    ];
+    assert_eq!(deployed(&main[..6]).await, sha(7));
+    assert_eq!(deployed(&main).await, sha(7), "only the Hub ends the walk");
+
+    let _http = github(&main);
+    let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+    let none = Needs::default();
+    let other = Needs {
+        other: true,
+        ..none
+    };
+    for (commit, needs) in [
+        (2, none),
+        (3, other),
+        (4, other),
+        (
+            5,
+            Needs {
+                agent: true,
+                ..other
+            },
+        ),
+        (6, other),
+        (7, none),
+        (8, Needs { hub: true, ..other }),
+        // Its macOS build belongs to the Agent, so CI names no other runtime.
+        (
+            9,
+            Needs {
+                agent: true,
+                ..none
+            },
+        ),
+    ] {
+        let found = settings.needs(API, &sha(commit)).await.unwrap();
+        assert_eq!(found, Some(needs), "commit {commit}");
+    }
+}
+
+/// Undeployed merges are asked about in every report. Known ones cost nothing, unknown ones are left alone for a while,
+/// and the rest are learnt a few at a time.
+#[laravel::test(app = crate::app::testing)]
+async fn asking_again_never_spends_the_rate_limit() {
+    store_app(TEST_KEY).await;
+    let mut main = vec![
+        pushed(2, None),
+        pushed(3, Some((2, &["conn-server-linux-x86_64"]))),
+    ];
+    main.extend((4..=12).map(|n| pushed(n, Some((n - 1, &[])))));
+    let http = github(&main);
+    let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+    let needs = async |n| settings.needs(API, &sha(n)).await.unwrap();
+    assert!(needs(3).await.unwrap().other);
+    assert_eq!(needs(2).await, None);
+    let sent = http.recorded().len();
+    for _ in 0..100 {
+        assert!(needs(3).await.unwrap().other);
+        assert_eq!(needs(2).await, None);
+    }
+    assert_eq!(http.recorded().len(), sent);
+
+    // Two were looked up above. Past the limit the answer is "not known yet", until the next window.
+    settings.memory().lookups = Some((Instant::now(), LOOKUPS));
+    assert_eq!(needs(4).await, None);
+    assert_eq!(http.recorded().len(), sent);
+    settings.memory().lookups = Some((Instant::now() - LOOKUP_WINDOW, LOOKUPS));
+    assert_eq!(needs(4).await, Some(Needs::default()));
+}
+
 #[test]
 fn only_a_whole_plan_of_known_binaries_counts() {
     let base = sha(1);
     let plan = |message: Value| Plan::parse(&message.to_string());
     assert_eq!(
-        plan(json!({"base": base, "releases": ["orbit-agent"]}))
+        plan(json!({"base": base, "releases": ["orbit-agent"], "other_runtimes": []}))
             .unwrap()
             .needs,
         Needs {
@@ -171,11 +263,14 @@ fn only_a_whole_plan_of_known_binaries_counts() {
         }
     );
     for broken in [
-        json!({"base": base}),
-        json!({"releases": []}),
-        json!({"base": "main", "releases": []}),
-        json!({"base": base, "releases": ["orbit-new"]}),
-        json!({"base": base, "releases": "orbit-hub"}),
+        json!({"base": base, "other_runtimes": []}),
+        json!({"releases": [], "other_runtimes": []}),
+        json!({"base": "main", "releases": [], "other_runtimes": []}),
+        json!({"base": base, "releases": ["orbit-new"], "other_runtimes": []}),
+        json!({"base": base, "releases": "orbit-hub", "other_runtimes": []}),
+        // Without the list nobody said that no other runtime changed.
+        json!({"base": base, "releases": []}),
+        json!({"base": base, "releases": [], "other_runtimes": null}),
         json!([]),
     ] {
         assert_eq!(plan(broken.clone()), None, "{broken}");

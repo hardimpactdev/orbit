@@ -449,10 +449,10 @@ async fn save(rollout: &Rollout) -> Result<()> {
     Ok(())
 }
 
-/// The oldest open `node.converge`, the rollout's own or another. No automatic Hub release starts while there is one.
+/// The oldest open `node.converge`, the rollout's own or another. No Hub release starts while there is one.
 ///
 /// A queued refresh of a Mac's VM template does not count: it can wait for as long as its Mac is away, and it keeps its
-/// place across a Hub restart. Once it runs it counts like any other.
+/// place across a Hub restart. It takes no turn during a release either, and once it runs it counts like any other.
 pub(crate) async fn open_converge() -> Result<Option<Uuid>> {
     let id: Option<String> = db::sql(
         "SELECT id FROM operations

@@ -275,6 +275,14 @@ async fn admit(
         if matches!(&request, Request::Deploy(commit) if *commit == current.commit) {
             return Err(already_current());
         }
+        // The release would restart the Hub under the converge. The last guard runs in the admission's transaction, as
+        // the converge's own check for an open release does, so one of the two always sees the other.
+        if release::automation::open_converge().await?.is_some() {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "A node converge is in progress. Release again once it ended.",
+            ));
+        }
         Ok((current, serving))
     };
     // Never hold the write transaction over GitHub I/O. Repeat the guards at admission.
@@ -637,6 +645,30 @@ mod tests {
             .unwrap();
     }
 
+    /// `refused` answers what a release admission is refused with, while a converge is queued and while it runs. Once it
+    /// ended, the caller's own admissions show that nothing is left in the way.
+    async fn under_open_converges(refused: impl AsyncFn() -> ApiError) {
+        for status in ["queued", "running"] {
+            let converge = crate::operations::record("n1", "node.converge", json!({}))
+                .await
+                .unwrap();
+            let set = async |status: &str| {
+                crate::db::sql("UPDATE operations SET status = ?2 WHERE id = ?1")
+                    .unwrap()
+                    .bind(converge.id.to_string())
+                    .bind(status)
+                    .update()
+                    .await
+                    .unwrap();
+            };
+            set(status).await;
+            let error = refused().await;
+            assert_eq!(error.status(), StatusCode::CONFLICT, "{status}");
+            assert_eq!(error.code, "operation.target_busy", "{status}");
+            set("succeeded").await;
+        }
+    }
+
     fn serving_version() -> anyhow::Result<release::Version> {
         Ok(release::Version {
             commit: SHA.into(),
@@ -698,6 +730,14 @@ mod tests {
         assert_eq!(records::list().await.unwrap().len(), 1);
 
         std::fs::create_dir(&snapshot).unwrap();
+        for (service, restore_database) in [(&current, false), (&former, true)] {
+            under_open_converges(async || {
+                let error = refused(service, id, restore_database).await;
+                assert_eq!(records::list().await.unwrap().len(), 1);
+                error
+            })
+            .await;
+        }
         for (service, restore_from) in [(&current, None), (&former, Some(snapshot))] {
             let (mut op, record) = rollback(service, id, restore_from.is_some()).await.unwrap();
             assert_eq!(op.kind, release::KIND);
@@ -753,6 +793,12 @@ mod tests {
         assert_eq!(error.code, "hub.release_already_current");
         assert!(records::list().await.unwrap().is_empty());
 
+        under_open_converges(async || {
+            let error = deploy(PREVIOUS).await.err().unwrap();
+            assert!(records::list().await.unwrap().is_empty());
+            error
+        })
+        .await;
         let (op, record) = deploy(PREVIOUS).await.unwrap();
         assert_eq!(
             op.input,

@@ -2,16 +2,19 @@
 //!
 //! The job behind [`LINUX_CHECK`] writes the push's plan as an annotation on its own check run: the commit main was at
 //! before (`base`) and the binaries that changed since (`releases`), without those the push only builds because an earlier
-//! one left them unpublished: that earlier push names them itself. GitHub keeps it with the commit. builds-main is no such record: it keeps 20 builds per binary, so a build that is missing there says nothing
+//! one left them unpublished: that earlier push names them itself. It also names the shipped runtimes the push changed that
+//! no Hub release or fleet rollout deploys (`other_runtimes`), such as the Conn Server. GitHub keeps it with the commit. builds-main is no such record: it keeps 20 builds per binary, so a build that is missing there says nothing
 //! about whether a commit needed one, and nothing here looks at it.
 //!
 //! What cannot be read, such as a commit from before the plan was recorded, is unknown, and unknown is never deployed.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use laravel::http::client::reqwest::Method;
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use super::super::checks::{CHECK_APP, check_runs, valid_sha};
 use super::super::repository::{CANDIDATES, Commit};
@@ -30,6 +33,9 @@ pub struct Needs {
     pub hub: bool,
     pub agent: bool,
     pub dns: bool,
+    /// A runtime the Hub does not deploy, or one CI could not name. The Hub has no evidence that it ever shipped, so a
+    /// merge that needs one is never deployed as far as the Hub can tell.
+    pub other: bool,
 }
 
 /// One push's plan: it covers every commit after `base` up to the commit that carries it.
@@ -39,23 +45,64 @@ pub(super) struct Plan {
     needs: Needs,
 }
 
-/// The plans read so far. A recorded plan never changes; a missing one may still come and is not kept.
-pub(super) type Cache = Arc<Mutex<HashMap<String, Plan>>>;
+/// What was read so far.
+pub(super) type Cache = Arc<Mutex<Memory>>;
 
-/// How many plans stay in memory, far more than one deployment spans.
-const CACHED: usize = 1000;
+/// How many plans stay in memory. Merges that need another runtime stay undeployed and are asked about again and again,
+/// so this spans far more than one deployment.
+const CACHED: usize = 10_000;
+/// How long a commit without a plan is not looked up again, once enough later pushes finished to have named it.
+const UNKNOWN_FOR: Duration = Duration::from_secs(60 * 60);
+/// How many commits [`Settings::needs`] looks up at GitHub in each [`LOOKUP_WINDOW`]. A Hub that just started knows none
+/// of the undeployed merges; it learns them over several reports instead of spending the App's rate limit on one.
+const LOOKUPS: usize = 60;
+const LOOKUP_WINDOW: Duration = Duration::from_secs(10 * 60);
 
+#[derive(Debug, Default)]
+pub(super) struct Memory {
+    /// A recorded plan never changes. A missing one may still come and is not kept here.
+    plans: HashMap<String, Plan>,
+    /// The commits no plan covers, and when that was found.
+    unknown: HashMap<String, Instant>,
+    /// When the current window began, and its lookups.
+    lookups: Option<(Instant, usize)>,
+}
+
+impl Memory {
+    /// Whether another commit may be looked up now, counting it when so.
+    fn may_look_up(&mut self) -> bool {
+        let now = Instant::now();
+        let (began, count) = self
+            .lookups
+            .filter(|(began, _)| now.duration_since(*began) < LOOKUP_WINDOW)
+            .unwrap_or((now, 0));
+        self.lookups = Some((began, count + 1));
+        count < LOOKUPS
+    }
+
+    fn is_unknown(&mut self, sha: &str) -> bool {
+        self.unknown
+            .retain(|_, found| found.elapsed() < UNKNOWN_FOR);
+        self.unknown.contains_key(sha)
+    }
+}
+
+/// Every field is required: a plan without one was not written by the CI this Hub knows.
 #[derive(Deserialize)]
 struct Recorded {
     base: String,
     releases: Vec<String>,
+    other_runtimes: Vec<String>,
 }
 
 impl Plan {
     /// `None` for anything but exactly what CI writes, a binary this Hub does not know included.
     fn parse(message: &str) -> Option<Self> {
         let recorded: Recorded = serde_json::from_str(message).ok()?;
-        let mut needs = Needs::default();
+        let mut needs = Needs {
+            other: !recorded.other_runtimes.is_empty(),
+            ..Needs::default()
+        };
         for release in &recorded.releases {
             match release.as_str() {
                 "orbit-hub" => needs.hub = true,
@@ -74,7 +121,7 @@ impl Plan {
 impl Settings {
     /// The newest main commit whose Hub is deployed while the Hub serves `hub`: `hub` itself, or a later one that
     /// passed [`LINUX_CHECK`] and [`Self::check`] when no push since `hub` needs another Hub or `orbit-dns`. An Agent
-    /// that a push needs does not end the walk: [`Self::needs`] answers for each merge.
+    /// or another runtime that a push needs does not end the walk: [`Self::needs`] answers for each merge.
     pub async fn deployed_through(&self, api: &str, hub: &str) -> Result<String> {
         let source = Source::open(self, api).await?;
         let rows = source.commits(&format!("refs/heads/{BRANCH}")).await?;
@@ -108,10 +155,16 @@ impl Settings {
         Ok(hub.to_owned())
     }
 
-    /// What the push that brought `commit` to main needs deployed. `None` when its plan cannot be read.
+    /// What the push that brought `commit` to main needs deployed. `None` when its plan cannot be read, or not yet.
     pub async fn needs(&self, api: &str, commit: &str) -> Result<Option<Needs>> {
-        if let Some(plan) = self.cached(commit) {
-            return Ok(Some(plan.needs));
+        {
+            let mut memory = self.memory();
+            if let Some(plan) = memory.plans.get(commit) {
+                return Ok(Some(plan.needs));
+            }
+            if memory.is_unknown(commit) || !memory.may_look_up() {
+                return Ok(None);
+            }
         }
         let source = Source::open(self, api).await?;
         if let Some(plan) = source.plan(commit).await? {
@@ -120,24 +173,33 @@ impl Settings {
         // It may have landed in one push with later commits, whose plan then starts at or before its parent.
         let rows = source.commits(&format!("refs/heads/{BRANCH}")).await?;
         let Some(mut since) = first_parents(rows, commit) else {
+            self.remember_unknown(commit);
             return Ok(None);
         };
         since.reverse();
+        let settled = since.len() >= MAX_PUSH;
         for (index, sha) in since.iter().take(MAX_PUSH - 1).enumerate() {
             if let Some(plan) = source.plan(sha).await? {
                 let after = plan.base == commit || since[..index].contains(&plan.base);
-                return Ok((!after).then_some(plan.needs));
+                if !after {
+                    return Ok(Some(plan.needs));
+                }
+                break;
             }
+        }
+        // Close to main's head its own run may only be late.
+        if settled {
+            self.remember_unknown(commit);
         }
         Ok(None)
     }
 
-    fn cached(&self, sha: &str) -> Option<Plan> {
-        self.plans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(sha)
-            .cloned()
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.plans.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn remember_unknown(&self, sha: &str) {
+        self.memory().unknown.insert(sha.to_owned(), Instant::now());
     }
 }
 
@@ -161,8 +223,8 @@ impl Source<'_> {
     /// The plan recorded on `sha`. `None` unless exactly one finished GitHub Actions run of [`LINUX_CHECK`] on that
     /// commit carries exactly one: a failed run counts, as its push needs its binaries all the same.
     async fn plan(&self, sha: &str) -> Result<Option<Plan>> {
-        if let Some(plan) = self.settings.cached(sha) {
-            return Ok(Some(plan));
+        if let Some(plan) = self.settings.memory().plans.get(sha) {
+            return Ok(Some(plan.clone()));
         }
         let repository = &self.settings.repository;
         let runs = check_runs(self.api, &self.token, repository, sha, LINUX_CHECK).await?;
@@ -192,15 +254,11 @@ impl Source<'_> {
         let (Some(Some(plan)), None) = (plans.next(), plans.next()) else {
             return Ok(None);
         };
-        let mut cache = self
-            .settings
-            .plans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= CACHED {
-            cache.clear();
+        let mut memory = self.settings.memory();
+        if memory.plans.len() >= CACHED {
+            memory.plans.clear();
         }
-        cache.insert(sha.to_owned(), plan.clone());
+        memory.plans.insert(sha.to_owned(), plan.clone());
         Ok(Some(plan))
     }
 }

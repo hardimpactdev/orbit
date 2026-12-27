@@ -3,11 +3,12 @@
 //! A Hub release verifies merged tasks when it settles. Two kinds of merge are not deployed, or not in it, at that time:
 //!
 //! - one that needs a new Agent waits for the fleet, which converges only after the new Hub serves;
-//! - one that needs no build at all, such as docs, tests or Conn, lands after the release and never gets one.
+//! - one that changes no shipped runtime, such as docs or tests, lands after the release and never gets one.
 //!
 //! So the serving release is reported as verified again: whenever the fleet's rollout moved on, and at the newest main
 //! commit it covers ([`deployed_through`](crate::github::release::Settings::deployed_through)). The Tasks extension
-//! decides per merge, as it does for the release itself ([`awaited_rollouts`](super::awaited_rollouts)).
+//! decides per merge, and never credits one that changed a runtime the Hub does not deploy, such as the Conn Server or an
+//! Apple app, alone or beside a Hub or Agent. It does the same for the release itself ([`awaited_rollouts`](super::awaited_rollouts)).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +43,7 @@ pub(super) fn spawn(app_state: AppState, release: Service) {
     WANTED.store(true, Ordering::Release);
     laravel::task::spawn(async move {
         while WANTED.load(Ordering::Acquire) {
-            let Some(_running) = Running::start() else {
+            let Some(_running) = Running::start(&RUNNING) else {
                 return;
             };
             while WANTED.swap(false, Ordering::AcqRel) {
@@ -55,17 +56,19 @@ pub(super) fn spawn(app_state: AppState, release: Service) {
 }
 
 /// The one run at a time. Dropped, it lets the next one start, also when this one panicked.
-struct Running;
+struct Running(&'static AtomicBool);
 
 impl Running {
-    fn start() -> Option<Self> {
-        (!RUNNING.swap(true, Ordering::AcqRel)).then_some(Self)
+    /// `None` while another run holds `flag`. Only a run that took the flag may ever make the value: dropping one that
+    /// did not would let a third run in beside the first.
+    fn start(flag: &'static AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::AcqRel)).then(|| Self(flag))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -260,8 +263,28 @@ mod tests {
         assert!(deployed(Some(both), &[AGENT]).await);
         assert!(deployed(Some(dns), &[HUB]).await);
         assert!(!deployed(Some(dns), &[AGENT]).await);
-        assert!(!deployed(None, &[AGENT]).await, "it may need either");
-        assert!(deployed(None, &[AGENT, HUB]).await);
+        // No Hub or fleet rollout shows that another runtime shipped, and an unknown need may be one.
+        for needs in [Needs::default(), hub_only, agent, both] {
+            let mixed = Needs {
+                other: true,
+                ..needs
+            };
+            assert!(!deployed(Some(mixed), &[AGENT, HUB]).await, "{mixed:?}");
+        }
+        assert!(!deployed(None, &[AGENT, HUB]).await);
+    }
+
+    #[test]
+    fn a_refused_run_never_ends_the_one_that_holds_the_flag() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let first = Running::start(&FLAG).expect("nothing runs yet");
+        for attempt in ["second", "third"] {
+            assert!(Running::start(&FLAG).is_none(), "the {attempt} run");
+            assert!(FLAG.load(Ordering::Acquire), "after the {attempt} run");
+        }
+        drop(first);
+        assert!(!FLAG.load(Ordering::Acquire));
+        assert!(Running::start(&FLAG).is_some(), "the next run starts");
     }
 
     #[tokio::test(start_paused = true)]

@@ -483,20 +483,22 @@ pub(crate) async fn wake() {
     }
 }
 
-#[cfg(test)]
 pub(crate) use fleet::open_converge;
 
 /// The rolled-out commits that must contain a merge for the fleet to run what it `needs` besides the Hub: the last
-/// Agent, and the last Hub the fleet converged for. A merge with unknown needs waits for both. `None` while the fleet
-/// never converged on one of them.
+/// Agent, and the last Hub the fleet converged for. `None` when no rollout can show that: the fleet never converged on
+/// one of them, the merge needs a runtime the Hub does not deploy, or nothing says what it needs.
 pub(crate) async fn awaited_rollouts(
     needs: Option<github::release::Needs>,
 ) -> Result<Option<Vec<String>>> {
+    let Some(needs) = needs.filter(|needs| !needs.other) else {
+        return Ok(None);
+    };
     let (hub, agent) = fleet::state().await?.rolled_out();
     let awaited = [
-        needs.is_none_or(|needs| needs.agent).then_some(agent),
+        needs.agent.then_some(agent),
         // A node takes a new `orbit-dns` when it converges for the Hub that brings it.
-        needs.is_none_or(|needs| needs.dns).then_some(hub),
+        needs.dns.then_some(hub),
     ];
     Ok(awaited.into_iter().flatten().collect())
 }

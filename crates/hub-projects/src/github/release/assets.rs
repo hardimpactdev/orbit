@@ -827,6 +827,21 @@ mod tests {
                 );
             }
         }
+        // A proxy's error page is larger than any checksum, and than this asset. It is an outage all the same.
+        let page = "<html>".repeat(200);
+        assert!(page.len() > MAX_CHECKSUM as usize);
+        for step in [4, 5] {
+            for status in [502, 503] {
+                let _http = github(Some((step, status, &page)));
+                assert_eq!(
+                    download().await,
+                    Err(GitHubError::Unavailable),
+                    "{status} with a large page at step {step}"
+                );
+            }
+            let _http = github(Some((step, 404, &page)));
+            assert_eq!(download().await, Err(DOWNLOAD_REFUSED));
+        }
         // Last, as the shared client then holds further requests back.
         let _http = github(Some((5, 429, "")));
         assert_eq!(download().await, Err(GitHubError::Unavailable));
