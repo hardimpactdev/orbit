@@ -114,6 +114,7 @@ pub trait FfiTextFits: Send + Sync {
 /// order.
 pub(crate) fn pending_question(thread: &ThreadState) -> Option<FfiPendingQuestion> {
     thread.entries.iter().find_map(|entry| {
+        conn_state::visits::entries(1);
         let TimelineEntry::UserInputRequest {
             id,
             request_id,

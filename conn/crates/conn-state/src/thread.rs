@@ -985,6 +985,9 @@ pub struct ThreadState {
     compactions: Vec<TrackedCompaction>,
     runs: HashMap<String, TrackedRun>,
     messages: HashMap<String, TrackedMessage>,
+    /// The [`Self::revision`] at which the queue's rows were last reconciled with `runs` and
+    /// `messages`, moved along by text that only grew. At any other revision they may need it.
+    queue_settled: Option<u64>,
     /// Where each assistant message and question sits in its run, by item id.
     places: HashMap<String, ItemPlace>,
     /// The server's timeline place of each of the thread's own rows, by entry id: a row that
@@ -1153,6 +1156,7 @@ impl ThreadState {
         if self.live_previews.is_empty() || self.has_newer_history {
             return std::borrow::Cow::Borrowed(&self.entries);
         }
+        crate::visits::entries(self.entries.len());
         let mut entries = self.entries.clone();
         let mut matched: HashSet<&str> = HashSet::new();
         for entry in &mut entries {
@@ -1228,6 +1232,166 @@ impl ThreadState {
             upsert_entry(&mut entries, synthetic, ov.ordinal, &ordinals);
         }
         std::borrow::Cow::Owned(entries)
+    }
+
+    /// The item or message whose streaming text `item` only makes longer, when applying it can
+    /// change nothing else a client draws. Reads that one entry, never the rest of the window, and
+    /// `None` sends the caller down the authoritative path: a first text, a rewrite, a gap, a
+    /// completion.
+    #[must_use]
+    pub fn grown_text<'a>(&self, item: &'a ThreadStreamItem) -> Option<&'a str> {
+        match item {
+            ThreadStreamItem::LivePreview(preview) => {
+                let shown = self.live_previews.get(&preview.item_id)?;
+                let grows = preview.action == "append"
+                    && !self.has_newer_history
+                    && preview.delta.as_ref().is_some_and(|d| !d.is_empty())
+                    && !shown.text.is_empty()
+                    && shown.epoch == preview.epoch
+                    && preview.offset.and_then(|o| usize::try_from(o).ok())
+                        == Some(shown.text.len());
+                grows.then_some(preview.item_id.as_str())
+            }
+            ThreadStreamItem::Event(event) => {
+                let update = match &event.event {
+                    DomainEvent::TurnItemUpdated(update) => update,
+                    DomainEvent::MessageUpdated(update) => {
+                        return self
+                            .grows_message(&update.payload)
+                            .then_some(update.payload.id.as_str());
+                    }
+                    _ => return None,
+                };
+                let id = turn_item_id(&update.payload);
+                if self.ordinals.get(id) != Some(&turn_item_ordinal(&update.payload))
+                    || self.feed_details.contains_key(id)
+                {
+                    return None;
+                }
+                let longer =
+                    |next: &str, old: &str| next.len() > old.len() && next.starts_with(old);
+                let grows = match (&update.payload, self.newest_entry(id)?) {
+                    (
+                        TurnItem::AssistantMessage(next),
+                        TimelineEntry::Assistant {
+                            markdown,
+                            streaming: true,
+                            run_id,
+                            status,
+                            ..
+                        },
+                    ) => {
+                        next.streaming
+                            && next.run_id == *run_id
+                            && map_item_status(next.status) == *status
+                            && longer(&next.text, markdown)
+                    }
+                    // A thought's times also size its work group.
+                    (
+                        TurnItem::Reasoning(next),
+                        TimelineEntry::Thinking {
+                            text,
+                            streaming: true,
+                            ..
+                        },
+                    ) => {
+                        next.streaming
+                            && self.entry_timings.get(id)
+                                == Some(&extract_turn_item_timing(&update.payload))
+                            && longer(&next.text, text)
+                    }
+                    _ => false,
+                };
+                grows.then_some(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `next` is an assistant message the thread knows, streaming on. Providers send it
+    /// beside its turn item, which is what the timeline draws: only the queue reads messages, and
+    /// it has nothing to reconcile while it stands as last reconciled.
+    fn grows_message(&self, next: &ConversationMessage) -> bool {
+        next.streaming
+            && next.role == conn_contract::OrchestrationV2LatestVisibleMessageSummaryRole::Assistant
+            && next.creation_source != conn_contract::OrchestrationV2CreationSource::Server
+            && next.delegated_completion.is_none()
+            && next.notification.is_none()
+            && (self.has_newer_history || self.queue_settled == Some(self.revision))
+            && self.messages.get(&next.id).is_some_and(|known| {
+                !known.is_automatic
+                    && known.completion.is_none()
+                    && next.text.starts_with(&known.text)
+            })
+    }
+
+    /// The text and time shown for a streaming item, as [`Self::displayed_entries`] draws them.
+    #[must_use]
+    pub fn streaming_text(&self, item_id: &str) -> Option<(&str, Option<&str>)> {
+        // A preview without a durable row yet has no ordinal: nothing to look for.
+        let entry = self
+            .ordinals
+            .contains_key(item_id)
+            .then(|| self.newest_entry(item_id))
+            .flatten();
+        let (durable, created_at) = match entry {
+            Some(TimelineEntry::Assistant {
+                markdown,
+                created_at,
+                ..
+            }) => (markdown.as_str(), created_at.as_deref()),
+            Some(TimelineEntry::Thinking { text, .. }) => (text.as_str(), None),
+            Some(_) => return None,
+            None => ("", None),
+        };
+        if self.has_newer_history {
+            return entry.map(|_| (durable, created_at));
+        }
+        let text = self.displayed_text(item_id, durable);
+        (entry.is_some() || !text.is_empty()).then_some((text, created_at))
+    }
+
+    /// The entry `id`, looked for from the end, where streaming entries are.
+    fn newest_entry(&self, id: &str) -> Option<&TimelineEntry> {
+        self.entries.iter().rev().find(|entry| {
+            crate::visits::entries(1);
+            entry.id() == id
+        })
+    }
+
+    /// Applies what [`Self::grown_text`] accepted, touching only the entry that grew.
+    fn grow_text(&mut self, item: ThreadStreamItem) -> bool {
+        match item {
+            ThreadStreamItem::LivePreview(preview) => self.apply_live_preview(preview),
+            ThreadStreamItem::Event(event) => {
+                self.advance_sequence(event.sequence);
+                let update = match event.event {
+                    DomainEvent::TurnItemUpdated(update) => update,
+                    DomainEvent::MessageUpdated(update) => {
+                        self.record_message(&update.payload);
+                        return false;
+                    }
+                    _ => return false,
+                };
+                let timing = extract_turn_item_timing(&update.payload);
+                if let Some((id, place)) = place_of_turn_item(&update.payload) {
+                    self.places.insert(id, place);
+                }
+                let Some(next) = map_turn_item(update.payload) else {
+                    return false;
+                };
+                self.entry_timings.insert(next.id().to_owned(), timing);
+                let Some(entry) = self.entries.iter_mut().rev().find(|e| {
+                    crate::visits::entries(1);
+                    e.id() == next.id()
+                }) else {
+                    return false;
+                };
+                *entry = next;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Drops every ephemeral live preview (e.g. on reconnect or reset).
@@ -1477,6 +1641,7 @@ impl ThreadState {
     /// already answered, expired or cancelled is left out.
     #[must_use]
     pub fn pending_approvals(&self) -> Vec<PendingApproval> {
+        crate::visits::entries(self.entries.len());
         self.entries
             .iter()
             .filter_map(|entry| {
@@ -2258,6 +2423,35 @@ impl ThreadState {
     /// [`Self::pending_requests`], or tracked provider metadata (such as context usage or
     /// [`Self::goal`]) changed.
     pub fn apply(&mut self, item: ThreadStreamItem) -> bool {
+        let settled = self.queue_settled == Some(self.revision);
+        if self.grown_text(&item).is_some() {
+            let changed = self.grow_text(item);
+            if changed {
+                self.revision = next_revision();
+            }
+            self.queue_settled = settled.then_some(self.revision);
+            return changed;
+        }
+        // Each of these ends by reconciling the queue; a reply's or a thought's own row goes in
+        // above the queue and leaves it as it was.
+        let settles = match &item {
+            ThreadStreamItem::Event(event) => match &event.event {
+                DomainEvent::MessageUpdated(_)
+                | DomainEvent::RunCreated(_)
+                | DomainEvent::RunUpdated(_) => true,
+                DomainEvent::TurnItemUpdated(update) => {
+                    settled
+                        && matches!(
+                            update.payload,
+                            TurnItem::AssistantMessage(_) | TurnItem::Reasoning(_)
+                        )
+                }
+                _ => false,
+            },
+            ThreadStreamItem::LivePreview(_) => settled,
+            _ => false,
+        };
+        self.queue_settled = None;
         let changed = match item {
             ThreadStreamItem::Synchronized(_) => {
                 let cleared = self.clear_live_previews();
@@ -2305,6 +2499,7 @@ impl ThreadState {
         if changed {
             self.revision = next_revision();
         }
+        self.queue_settled = settles.then_some(self.revision);
         changed
     }
 
@@ -2464,6 +2659,7 @@ impl ThreadState {
         if self.has_newer_history {
             return false;
         }
+        crate::visits::entries(self.entries.len());
         let has_queued_runs = self
             .runs
             .values()
@@ -4881,6 +5077,75 @@ mod queued_user_tests {
             .collect()
     }
 
+    /// A streaming assistant message is applied without looking at the queue only while nothing
+    /// touched the queue since it was last reconciled, and ends in the same state either way.
+    #[test]
+    fn a_streaming_message_skips_only_a_settled_queue() {
+        let reply = |text: &str| {
+            event(
+                "message.updated",
+                json!({
+                    "id": "reply", "threadId": "t", "role": "assistant", "text": text,
+                    "attachments": [], "streaming": true, "createdAt": NOW, "updatedAt": NOW,
+                    "createdBy": "agent", "creationSource": "provider",
+                }),
+            )
+        };
+        let mut sequence = 0;
+        let mut item = |event: DomainEvent| {
+            sequence += 1;
+            serde_json::from_value::<ThreadStreamItem>(json!({
+                "kind": "event", "sequence": sequence, "event": event,
+            }))
+            .expect("stream item")
+        };
+        let mut quick = ThreadState::new("t");
+        // The same events with every pass over the queue made.
+        let mut thorough = ThreadState::new("t");
+        for (what, event, skips) in [
+            ("a first message", reply("a"), false),
+            ("more of it", reply("ab"), true),
+            ("the queued message", message("next"), false),
+            (
+                "its run",
+                run("run.created", "r", "next", "queued", 1),
+                false,
+            ),
+            ("more after a change that reconciled", reply("abc"), true),
+            ("a rewrite", reply("x"), false),
+            ("more after it", reply("xy"), true),
+            ("the row", item_event(), false),
+            (
+                "more after a change that did not reconcile",
+                reply("xyz"),
+                false,
+            ),
+            ("and more", reply("xyz!"), true),
+            (
+                "the run starts",
+                run("run.updated", "r", "next", "running", 1),
+                false,
+            ),
+            ("the end", reply("xyz!."), true),
+        ] {
+            let next = item(event);
+            assert_eq!(quick.grown_text(&next).is_some(), skips, "{what}");
+            thorough.queue_settled = None;
+            assert_eq!(quick.apply(next.clone()), thorough.apply(next), "{what}");
+            assert_eq!(quick.entries, thorough.entries, "{what}");
+            assert_eq!(quick.sequence, thorough.sequence, "{what}");
+            assert_eq!(
+                quick.messages.get("reply").map(|m| &m.text),
+                thorough.messages.get("reply").map(|m| &m.text),
+                "{what}"
+            );
+        }
+    }
+
+    fn item_event() -> DomainEvent {
+        item("turn-item:next", "r", "next", "queued_turn", "pending")
+    }
+
     #[test]
     fn pending_replays_preserve_distinct_runs_sharing_a_message() {
         let mut state = ThreadState::new("t");
@@ -6106,6 +6371,48 @@ mod live_preview_tests {
             text: text.map(str::to_owned),
             item: None,
         })
+    }
+
+    #[test]
+    fn only_a_clean_append_counts_as_grown_text() {
+        let mut state = ThreadState::new("thread-1");
+        let first = preview("replace", "i", 1, None, None, Some("zaż"));
+        assert_eq!(state.grown_text(&first), None, "a first text");
+        assert!(state.apply(first));
+        let at = Some("zaż".len() as u64);
+        let next = preview("append", "i", 1, at, Some("ółć"), None);
+        assert_eq!(state.grown_text(&next), Some("i"));
+        for (why, other) in [
+            ("a gap", preview("append", "i", 1, Some(9), Some("x"), None)),
+            (
+                "another epoch",
+                preview("append", "i", 2, at, Some("x"), None),
+            ),
+            (
+                "another item",
+                preview("append", "j", 1, at, Some("x"), None),
+            ),
+            (
+                "nothing added",
+                preview("append", "i", 1, at, Some(""), None),
+            ),
+            (
+                "a rewrite",
+                preview("replace", "i", 1, None, None, Some("zażół")),
+            ),
+        ] {
+            assert_eq!(state.grown_text(&other), None, "{why}");
+        }
+        let before = state.revision;
+        assert!(state.apply(next));
+        assert_ne!(state.revision, before);
+        assert_eq!(state.streaming_text("i"), Some(("zażółć", None)));
+        state.has_newer_history = true;
+        assert_eq!(
+            state.streaming_text("i"),
+            None,
+            "an older window shows no preview"
+        );
     }
 
     #[test]

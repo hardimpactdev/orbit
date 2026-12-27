@@ -651,6 +651,48 @@ pub struct FfiThreadSnapshot {
     /// draws these as given.
     #[serde(default)]
     pub open_state: crate::open_thread::FfiOpenThreadState,
+    /// Names this publication, higher than any earlier one in the process. A
+    /// [`FfiThreadAppend`] applies only to the revision it names. 0 for a copy the pump did not
+    /// publish (the launch view), and never saved: another process counts from 1 again.
+    #[serde(skip)]
+    #[uniffi(default = 0)]
+    pub revision: u64,
+}
+
+/// Text added to the end of one streaming entry since the thread's last publication: all that
+/// changed. It turns the snapshot at `base_revision` into the one at `revision`; on any other
+/// base, or another length, the app asks for the thread again ([`crate::ConnCore::resync_thread`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadAppend {
+    pub thread_id: String,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub entry_id: String,
+    /// The entry's text before this, in UTF-8 bytes.
+    pub base_length: u64,
+    pub text: String,
+    /// An assistant entry's `created_at` now; `None` for a thought.
+    pub created_at: Option<String>,
+}
+
+impl FfiTimelineEntry {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::User { id, .. }
+            | Self::QueuedUser { id, .. }
+            | Self::Assistant { id, .. }
+            | Self::Thinking { id, .. }
+            | Self::Tool { id, .. }
+            | Self::Approval { id, .. }
+            | Self::UserInputRequest { id, .. }
+            | Self::SecretRequest { id, .. }
+            | Self::ProposedPlan { id, .. }
+            | Self::Subagent { id, .. }
+            | Self::TurnCheckpoint { id, .. }
+            | Self::Notice { id, .. }
+            | Self::Other { id, .. } => id,
+        }
+    }
 }
 
 /// The agents capsule above the composer and its sheet.
@@ -1320,6 +1362,7 @@ pub(crate) fn build_thread_snapshot(
 ) -> FfiThreadSnapshot {
     let displayed = thread.displayed_entries();
     let window = displayed.as_ref();
+    conn_state::visits::entries(window.len());
     let mut entries = Vec::with_capacity(window.len() + thread.turn_checkpoints.len());
     let mut emitted_checkpoints: HashSet<&str> = HashSet::new();
     let mut queued_count: u32 = 0;
@@ -1410,6 +1453,7 @@ pub(crate) fn build_thread_snapshot(
     let turn_agents = build_turn_agents(thread, catalog);
 
     FfiThreadSnapshot {
+        revision: 0,
         has_earlier: thread.has_more_history,
         loading_earlier: thread.loading_earlier,
         has_newer: thread.has_newer_history,

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,8 @@ use crate::model_picker::{
 };
 use crate::types::{
     FfiApprovalDecision, FfiConnectionStatus, FfiCredential, FfiError, FfiSavedSession,
-    FfiSendMode, FfiShellSnapshot, FfiThreadSnapshot, FfiUserInputSubmission, ThreadSnapshotMeta,
-    build_shell_snapshot, build_thread_snapshot,
+    FfiSendMode, FfiShellSnapshot, FfiThreadAppend, FfiThreadSnapshot, FfiTimelineEntry,
+    FfiUserInputSubmission, ThreadSnapshotMeta, build_shell_snapshot, build_thread_snapshot,
 };
 use conn_state::thread_models::{
     WORKSPACE_SCAN_RETRY_COOLDOWN_MS, WorkspaceScanState, fail_workspace_scan, plan_workspace_scan,
@@ -59,6 +59,9 @@ pub trait CoreListener: Send + Sync {
     fn on_bearer_issued(&self, session: FfiSavedSession);
     fn on_shell(&self, snapshot: FfiShellSnapshot);
     fn on_thread(&self, snapshot: FfiThreadSnapshot);
+    /// Only a streaming entry's text grew since the thread's last publication. Same order and
+    /// cadence as [`Self::on_thread`].
+    fn on_thread_append(&self, append: FfiThreadAppend);
     fn on_error(&self, message: String);
     /// The server's providers or settings changed; re-read [`ConnCore::model_picker`].
     fn on_providers_changed(&self);
@@ -162,6 +165,8 @@ enum PumpControl {
         read_ms: f64,
     },
     CloseThread(String),
+    /// The app could not apply an append: it needs the open thread's full snapshot.
+    ResyncThread(String),
     LoadHistory(String, History),
     HistoryAnchor(String, Option<String>),
     FinishHistory {
@@ -1177,6 +1182,12 @@ impl ConnCore {
         let _ = self.ctrl_tx.send(PumpControl::CloseThread(thread_id));
     }
 
+    /// Publishes the open thread's full snapshot again, for an app that got an append it could
+    /// not apply.
+    pub fn resync_thread(&self, thread_id: String) {
+        let _ = self.ctrl_tx.send(PumpControl::ResyncThread(thread_id));
+    }
+
     /// Read one page before the current window.
     pub fn load_earlier(&self, thread_id: String) {
         let _ = self
@@ -1973,6 +1984,26 @@ pub(crate) struct PumpStats {
     pub published: u64,
     /// Thread snapshots built but not handed over, being equal to the last one.
     pub skipped_equal: u64,
+    /// Appends handed to the listener in place of a snapshot.
+    pub appended: u64,
+    /// Timeline entries read to publish: a snapshot reads its whole window, an append one.
+    pub entries: u64,
+}
+
+/// Source of [`FfiThreadSnapshot::revision`]: one order across every connection of the process.
+static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_publication() -> u64 {
+    NEXT_PUBLICATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What happened to an open thread since its last publication, while only streaming text grew.
+struct Growth {
+    /// The [`ThreadState::revision`] the last publication and `items` together account for. Any
+    /// other change moves the thread past it, and the next publication is a full snapshot.
+    state_revision: u64,
+    /// The streaming entries whose text grew.
+    items: Vec<String>,
 }
 
 struct PumpState {
@@ -2002,6 +2033,7 @@ struct PumpState {
     coalescer: SnapshotCoalescer,
     /// The last thread snapshot handed to the listener, per open thread.
     published: HashMap<String, FfiThreadSnapshot>,
+    growth: HashMap<String, Growth>,
     /// A close and rapid reopen may have the same thread id but different reads.
     next_ticket: u64,
     opening: HashMap<String, u64>,
@@ -2063,6 +2095,7 @@ impl PumpState {
             pending_older_page: None,
             coalescer: SnapshotCoalescer::default(),
             published: HashMap::new(),
+            growth: HashMap::new(),
             next_ticket: 0,
             opening: HashMap::new(),
             history: HashMap::new(),
@@ -2447,6 +2480,11 @@ impl PumpState {
                 }
                 true
             }
+            PumpControl::ResyncThread(thread_id) => {
+                self.published.remove(&thread_id);
+                self.show_if_open(&thread_id);
+                true
+            }
             PumpControl::CloseThread(thread_id) => {
                 self.open_threads.remove(&thread_id);
                 self.ended_threads.remove(&thread_id);
@@ -2456,6 +2494,7 @@ impl PumpState {
                 self.perf_drawn_pending.remove(&thread_id);
                 self.coalescer.cancel_thread(&thread_id);
                 self.published.remove(&thread_id);
+                self.growth.remove(&thread_id);
                 if let Some(engine) = &mut self.engine {
                     self.opening.remove(&thread_id);
                     engine.close_thread(&thread_id);
@@ -2783,6 +2822,14 @@ impl PumpState {
                 {
                     return;
                 }
+                if let Some(entry_id) = self
+                    .thread(&thread_id)
+                    .and_then(|state| state.grown_text(&item))
+                    .map(str::to_owned)
+                {
+                    self.grow_thread(&thread_id, entry_id, item, generation);
+                    return;
+                }
                 let force_emit = matches!(
                     item,
                     OrchestrationV2ThreadStreamItem::Snapshot(_)
@@ -2938,6 +2985,8 @@ impl PumpState {
                         false
                     };
                 let change = self.server_config.apply(*event);
+                // Snapshots name models from the catalog: the next publication reads it again.
+                self.growth.clear();
                 // Project-only enablement arrives as `settingsUpdated`; the open picker reloads too.
                 if change.providers_changed || change.settings_changed || limits_changed {
                     self.listener.on_providers_changed();
@@ -2946,6 +2995,42 @@ impl PumpState {
             // Only the desktop follows annotation lists.
             ClientEvent::Annotations { .. } => {}
             ClientEvent::PanelRequest(_) => {}
+        }
+    }
+
+    /// Applies text that only makes the streaming entry `entry_id` longer. It moves nothing the
+    /// header, the run state or the thread list reads, so none of those is worked out again.
+    fn grow_thread(
+        &mut self,
+        thread_id: &str,
+        entry_id: String,
+        item: OrchestrationV2ThreadStreamItem,
+        generation: Option<u64>,
+    ) {
+        let preview = matches!(item, OrchestrationV2ThreadStreamItem::LivePreview(_));
+        let before = self.thread(thread_id).map(|state| state.revision);
+        let changed = self
+            .engine
+            .as_mut()
+            .is_some_and(|engine| engine.handle_for(thread_id, generation, item));
+        let Some(after) = self.thread(thread_id).map(|state| state.revision) else {
+            return;
+        };
+        if !changed || !self.open_threads.contains(thread_id) {
+            return;
+        }
+        if let Some(growth) = self.growth.get_mut(thread_id)
+            && Some(growth.state_revision) == before
+        {
+            growth.state_revision = after;
+            if !growth.items.contains(&entry_id) {
+                growth.items.push(entry_id);
+            }
+        }
+        if preview {
+            self.coalescer.mark_thread_text(thread_id);
+        } else {
+            self.coalescer.mark_thread_grown(thread_id);
         }
     }
 
@@ -3226,6 +3311,97 @@ impl PumpState {
         self.coalescer.force_thread(id);
     }
 
+    /// Hands over only the text that grew since the last publication, and keeps the published
+    /// snapshot current with it. False, with nothing sent, when that is not all that changed or
+    /// the new text does not continue what was published: the caller then builds a snapshot.
+    fn publish_growth(&mut self, thread_id: &str) -> bool {
+        let Some(state) = self.engine.as_ref().and_then(|e| e.thread(thread_id)) else {
+            return false;
+        };
+        let (Some(growth), Some(published)) = (
+            self.growth.get_mut(thread_id),
+            self.published.get_mut(thread_id),
+        ) else {
+            return false;
+        };
+        // An open question quotes the reply before it.
+        if growth.state_revision != state.revision || published.pending_question.is_some() {
+            return false;
+        }
+        // Every item is checked before any is applied: a refusal leaves `published` whole.
+        let mut grown = Vec::with_capacity(growth.items.len());
+        for id in &growth.items {
+            // Streaming entries are at the end of the window.
+            let Some(index) = published.entries.iter().rposition(|entry| {
+                conn_state::visits::entries(1);
+                entry.id() == id
+            }) else {
+                return false;
+            };
+            let (shown, shown_at) = match &published.entries[index] {
+                FfiTimelineEntry::Assistant {
+                    markdown,
+                    streaming: true,
+                    created_at,
+                    ..
+                } => (markdown, created_at.as_deref()),
+                FfiTimelineEntry::Thinking {
+                    text,
+                    streaming: true,
+                    ..
+                } => (text, None),
+                _ => return false,
+            };
+            let Some((text, created_at)) = state.streaming_text(id) else {
+                return false;
+            };
+            let Some(added) = text.strip_prefix(shown.as_str()) else {
+                return false;
+            };
+            if !added.is_empty() || created_at != shown_at {
+                grown.push((
+                    index,
+                    shown.len(),
+                    added.to_owned(),
+                    created_at.map(str::to_owned),
+                ));
+            }
+        }
+        growth.items.clear();
+        if grown.is_empty() {
+            self.stats.skipped_equal += 1;
+        }
+        for (index, base_length, text, created_at) in grown {
+            let entry = &mut published.entries[index];
+            match entry {
+                FfiTimelineEntry::Assistant {
+                    markdown,
+                    created_at: at,
+                    ..
+                } => {
+                    markdown.push_str(&text);
+                    at.clone_from(&created_at);
+                }
+                FfiTimelineEntry::Thinking { text: shown, .. } => shown.push_str(&text),
+                _ => {}
+            }
+            let append = FfiThreadAppend {
+                thread_id: thread_id.to_owned(),
+                base_revision: published.revision,
+                revision: next_publication(),
+                entry_id: entry.id().to_owned(),
+                base_length: base_length as u64,
+                text,
+                created_at,
+            };
+            published.revision = append.revision;
+            self.stats.appended += 1;
+            self.stats.entries += 1;
+            self.listener.on_thread_append(append);
+        }
+        true
+    }
+
     /// Builds an open thread's snapshot of its window's turns, with its pending replies, and
     /// hands it over unless it equals the last one.
     fn publish_thread(&mut self, thread_id: &str) {
@@ -3242,7 +3418,15 @@ impl PumpState {
         let meta = self.resolve_thread_meta(thread_id);
         let mut snapshot =
             build_thread_snapshot(state, meta.as_ref(), self.server_config.catalog());
+        self.growth.insert(
+            thread_id.to_owned(),
+            Growth {
+                state_revision: state.revision,
+                items: Vec::new(),
+            },
+        );
         self.stats.projections += 1;
+        self.stats.entries += snapshot.entries.len() as u64;
         snapshot.server_clock_offset_ms = self.server_clock_offset_ms;
         snapshot.history_failed = self.history_failed.contains(thread_id);
         snapshot.history_request_id = self.completed_seek.get(thread_id).cloned();
@@ -3255,10 +3439,14 @@ impl PumpState {
                 let _ = tx.send((thread_id.to_owned(), echoed));
             }
         }
-        if self.published.get(thread_id) == Some(&snapshot) {
-            self.stats.skipped_equal += 1;
-            return;
+        if let Some(published) = self.published.get(thread_id) {
+            snapshot.revision = published.revision;
+            if *published == snapshot {
+                self.stats.skipped_equal += 1;
+                return;
+            }
         }
+        snapshot.revision = next_publication();
         self.published
             .insert(thread_id.to_owned(), snapshot.clone());
         self.stats.published += 1;
@@ -3279,7 +3467,10 @@ impl PumpState {
             self.publish_current_shell();
         }
         for thread_id in self.coalescer.drain_due_threads(now) {
-            self.publish_thread(&thread_id);
+            let rebuild = self.coalescer.take_rebuild(&thread_id);
+            if rebuild || !self.publish_growth(&thread_id) {
+                self.publish_thread(&thread_id);
+            }
         }
     }
 
@@ -3467,6 +3658,8 @@ mod tests {
             guard.shells.push(snapshot);
             self.notify.notify_all();
         }
+
+        fn on_thread_append(&self, _append: FfiThreadAppend) {}
 
         fn on_thread(&self, snapshot: FfiThreadSnapshot) {
             let mut guard = self.inner.lock().expect("listener mutex not poisoned");

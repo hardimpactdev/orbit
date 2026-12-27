@@ -54,6 +54,7 @@ pub mod thread_models;
 pub mod thread_search;
 mod timeline;
 mod turn_window;
+pub mod visits;
 
 pub use conn_contract::{
     AnnotationCapture, AnnotationRecord, AnnotationRecordSource, AnnotationStatus,

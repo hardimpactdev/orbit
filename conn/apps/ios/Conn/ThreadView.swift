@@ -32,6 +32,8 @@ struct ThreadView: View {
     @State private var afterDetails: (() -> Void)?
     /// The feed's scroll state (pinned, jump button), owned by the feed controller.
     @State private var chrome = FeedChrome()
+    /// The rows of entries whose text still grows, for the store to update one at a time.
+    @State private var streamingRows = StreamingRows()
     @State private var historyNotice: String?
     /// When this thread opened, for the first-frame log.
     @State private var openedAt = Date.distantPast
@@ -155,6 +157,7 @@ struct ThreadView: View {
             hasContent: snapshot != nil,
             scrollRequest: store.openThreadId == threadId ? store.feedScroll : nil,
             chrome: chrome,
+            streamingRows: streamingRows,
             composerKey: composerSignature,
             floatingKey: floatingSignature,
             composer: AnyView(composerArea),
@@ -323,9 +326,9 @@ struct ThreadView: View {
         // this changes, so updates elsewhere (a clock tick, another row streaming, inbox churn)
         // leave it alone.
         let shellStamp = feedSignature(store.linkDirectoryVersion, store.identityEpoch, store.status == .connected)
-        func add(_ id: String, itemIds: [String] = [], extra: CGFloat = 0, key: Int = 0,
-                 @ViewBuilder _ content: @escaping @MainActor () -> some View) {
-            rows.append(FeedRow(id: id, gap: ThreadFeed.spacing + extra, signature: key, itemIds: itemIds) {
+        func row(_ id: String, itemIds: [String] = [], extra: CGFloat = 0, key: Int = 0, texts: [String] = [],
+                 @ViewBuilder _ content: @escaping @MainActor () -> some View) -> FeedRow {
+            FeedRow(id: id, gap: ThreadFeed.spacing + extra, signature: key, itemIds: itemIds, texts: texts) {
                 AnyView(
                     content()
                         // Card edges line up with the composer's 12-point inset.
@@ -334,8 +337,14 @@ struct ThreadView: View {
                         .environment(\.threadLinkProject, linkProject)
                         .environment(\.openURL, openURL)
                 )
-            })
+            }
         }
+        func add(_ id: String, itemIds: [String] = [], extra: CGFloat = 0, key: Int = 0, texts: [String] = [],
+                 @ViewBuilder _ content: @escaping @MainActor () -> some View) {
+            rows.append(row(id, itemIds: itemIds, extra: extra, key: key, texts: texts, content))
+        }
+        streamingRows.begin(threadId)
+        if store.openThreadId == threadId { store.streamingRows = streamingRows }
 
         if let error = store.lastError, !error.isEmpty {
             add("notice:error", key: error.hashValue) { KitNotice(error, icon: .warning, tone: .error) }
@@ -391,7 +400,10 @@ struct ThreadView: View {
                     let start = snapshot.activeWorkStartedAtMs
                     let offset = snapshot.serverClockOffsetMs
                     lastItem = group.entryIds.last
-                    add(item.id, itemIds: group.entryIds, extra: extra, key: feedSignature(group, entries, start, offset)) {
+                    // A running group draws none of its steps.
+                    if group.hasActive { streamingRows.hide(entries.filter(\.isStreamingText)) }
+                    add(item.id, itemIds: group.entryIds, extra: extra, key: feedSignature(group, ExactEntries(entries), start, offset),
+                        texts: entries.flatMap(\.texts)) {
                         WorkGroupCard(group: group, entries: entries, workStartedAtMs: start, clockOffsetMs: offset)
                             .equatable()
                     }
@@ -412,19 +424,23 @@ struct ThreadView: View {
                             rowItemIds.append(baseId)
                         }
                     }
-                    add(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
-                        [store, threadId, onOpenThread, onTemplate] in
-                        TimelineEntryRow(
-                            threadId: threadId,
-                            entry: entry,
-                            store: store,
-                            detail: detail,
-                            interactive: interactive,
-                            onOpenThread: onOpenThread,
-                            onTemplate: onTemplate
-                        )
-                        .equatable()
+                    let entryRow: @MainActor (FfiTimelineEntry) -> FeedRow = { [store, threadId, onOpenThread, onTemplate, rowItemIds] entry in
+                        row(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(ExactEntries([entry]), ExactDetail(detail), interactive, shellStamp),
+                            texts: entry.texts + (detail?.texts ?? [])) {
+                            TimelineEntryRow(
+                                threadId: threadId,
+                                entry: entry,
+                                store: store,
+                                detail: detail,
+                                interactive: interactive,
+                                onOpenThread: onOpenThread,
+                                onTemplate: onTemplate
+                            )
+                            .equatable()
+                        }
                     }
+                    rows.append(entryRow(entry))
+                    if entry.isStreamingText { streamingRows.draw(entry, entryRow) }
                 }
             }
         }
@@ -451,7 +467,8 @@ struct ThreadView: View {
         if !readingHistory && !queued.isEmpty {
             let editBlocked = pendingQuestion != nil || !pendingApprovals.isEmpty
             let queuedEntries = snapshot.entries.filter { QueuedMessage($0) != nil }
-            add("queued-messages", key: feedSignature(queuedEntries, snapshot.outbox, editBlocked, shellStamp)) { [store, threadId] in
+            add("queued-messages", key: feedSignature(ExactEntries(queuedEntries), snapshot.outbox, snapshot.outbox.map { ExactText($0.text) }, editBlocked, shellStamp),
+                texts: queuedEntries.flatMap(\.texts) + snapshot.outbox.map(\.text)) { [store, threadId] in
                 QueuedMessagesSection(threadId: threadId, messages: queued, store: store, editBlocked: editBlocked)
             }
         }
