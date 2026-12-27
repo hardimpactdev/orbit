@@ -91,13 +91,6 @@ pub enum Query {
     /// Every path that differs between the merge base of two revisions and the second one, as a pull request shows it.
     /// A move is its old and its new path.
     ChangedPaths([String; 2]),
-    /// The text of `paths` in both commits. A path that a commit does not hold, or whose file is empty there, is left out.
-    Files {
-        /// Full object ids.
-        commits: [String; 2],
-        /// At most 200 files below the repository root.
-        paths: Vec<String>,
-    },
 }
 
 /// The answer to one query, in the same order as `queries`.
@@ -115,8 +108,6 @@ pub enum Answer {
     Bool(bool),
     /// For `changed_paths`. Bytes that are not UTF-8 are replaced.
     Paths(Vec<String>),
-    /// For `files`: each path with its text, once for each commit that holds it. Bytes that are not UTF-8 are replaced.
-    Files(Vec<(String, String)>),
 }
 
 /// What a history read answers.
@@ -177,15 +168,6 @@ fn check(query: &Query) -> Result<(), Failure> {
             reference,
             commit: wanted,
         } => operand(reference).and_then(|()| commit(wanted).map(|_| ())),
-        Query::Files { commits, paths } => {
-            for value in commits {
-                commit(value)?;
-            }
-            if paths.is_empty() || paths.len() > 200 || paths.iter().any(String::is_empty) {
-                return Err(invalid("paths names 1 to 200 files"));
-            }
-            Ok(())
-        }
     }
 }
 
@@ -240,62 +222,7 @@ fn answer(system: &NodeSystem, repository: &Path, query: &Query) -> Result<Answe
         Query::ChangedPaths([from, to]) => {
             Answer::Paths(changed_paths(system, repository, from, to)?)
         }
-        Query::Files { commits, paths } => {
-            Answer::Files(files(system, repository, commits, paths)?)
-        }
     })
-}
-
-/// One `git grep` for every line of every file, so any number of them costs one process.
-fn files(
-    system: &NodeSystem,
-    repository: &Path,
-    commits: &[String; 2],
-    paths: &[String],
-) -> Result<Vec<(String, String)>, Failure> {
-    let mut args = vec![
-        "--literal-pathspecs",
-        "grep",
-        "-z",
-        "-a",
-        "--full-name",
-        "--no-color",
-        "--no-column",
-        "--no-line-number",
-        "--no-textconv",
-        "--no-recurse-submodules",
-        "-e",
-        "",
-    ];
-    args.extend(commits.iter().map(String::as_str));
-    args.push("--");
-    args.extend(paths.iter().map(String::as_str));
-    let ran = system.git(crate::LOCAL_SECONDS, repository, &args)?;
-    // 1 says that neither commit holds a line of them.
-    if !matches!(ran.code, Some(0 | 1)) || !ran.stderr.trim().is_empty() {
-        return Err(Failure::new(CODE, format!("grep: {}", ran.stderr.trim())));
-    }
-    // Each line reads `<commit>:<path>`, NUL and the text.
-    let mut found: Vec<(&[u8], Vec<u8>)> = Vec::new();
-    for line in ran.stdout.split_inclusive(|byte| *byte == b'\n') {
-        let Some(at) = line.iter().position(|byte| *byte == 0) else {
-            return Err(Failure::new(CODE, "grep answered a line without its file"));
-        };
-        let (name, text) = (&line[..at], &line[at + 1..]);
-        match found.last_mut() {
-            Some((last, kept)) if *last == name => kept.extend_from_slice(text),
-            _ => found.push((name, text.to_vec())),
-        }
-    }
-    let readable = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    Ok(found
-        .into_iter()
-        .filter_map(|(name, text)| {
-            let name = readable(name);
-            let (_, path) = name.split_once(':')?;
-            Some((path.to_owned(), readable(&text)))
-        })
-        .collect())
 }
 
 fn changed_paths(
@@ -588,63 +515,6 @@ mod tests {
         }
         // An unknown base is a failure, never an empty diff.
         assert!(read("1111111111111111111111111111111111111111").is_err());
-    }
-
-    #[test]
-    fn files_are_read_whole_from_each_commit_that_holds_them() {
-        let dir = tempfile::tempdir().expect("scratch");
-        let repo = dir.path();
-        let commit = |files: &[(&str, &str)]| {
-            for (path, text) in files {
-                std::fs::write(repo.join(path), text).expect("write");
-            }
-            git(repo, &["add", "-A"]);
-            git(repo, &["commit", "--quiet", "-m", "c"]);
-            git(repo, &["rev-parse", "HEAD"])
-        };
-        git(repo, &["init", "--quiet", "-b", "main"]);
-        let base = commit(&[
-            ("gone.js", "a\n\n  b:c"),
-            ("both.js", "old\n"),
-            ("empty.js", ""),
-        ]);
-        std::fs::remove_file(repo.join("gone.js")).expect("remove");
-        let head = commit(&[
-            ("both.js", "new\r\n"),
-            ("[a].js", "x\n"),
-            ("other.js", "y\n"),
-        ]);
-        let read = |paths: &[&str]| {
-            git_fixture!(
-                history_read,
-                &NodeSystem::new(),
-                &json!({"repository": repo, "budget_ms": 5000, "queries": [
-                    {"files": {"commits": [base, head], "paths": paths}}
-                ]}),
-            )
-        };
-        let all = ["gone.js", "both.js", "empty.js", "[a].js", "absent.js"];
-        let [Answer::Files(files)] = &read(&all).expect("read").answers[..] else {
-            panic!("files")
-        };
-        let mut files: Vec<_> = files
-            .iter()
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect();
-        files.sort_unstable();
-        // Git ends a last line that has no end of its own.
-        let expected = [
-            ("[a].js", "x\n"),
-            ("both.js", "new\r\n"),
-            ("both.js", "old\n"),
-            ("gone.js", "a\n\n  b:c\n"),
-        ];
-        assert_eq!(files, expected);
-        assert_eq!(
-            read(&["absent.js"]).expect("read").answers,
-            [Answer::Files(Vec::new())]
-        );
-        assert!(read(&[]).is_err());
     }
 
     #[test]

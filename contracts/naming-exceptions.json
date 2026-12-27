@@ -88,12 +88,6 @@
       "conn/tools/design-labs/lab-gpui/src/mock/devicesFixture.ts": {"gatewayUrl": 2}
     }
   },
-  "packages": {
-    "reason": "The npm package commander, a third party's argument parser, which the agent knows by its import name.",
-    "files": {
-      "crates/agent/src/module_kind.rs": {"commander": 1}
-    }
-  },
   "fallbacks": {
     "reason": "Transition fallbacks and the callers that still need them. naming-handoff.md says when each goes.",
     "files": {

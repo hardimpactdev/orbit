@@ -14,8 +14,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::module_kind;
-
 use orbit_proto::ActionError;
 use orbit_proto::instance_check::{
     Check, CheckReport, Checked, Commit, MergeRound, OBJECTIVE_OUTPUT_BYTES, ObjectiveResult,
@@ -23,7 +21,7 @@ use orbit_proto::instance_check::{
 };
 
 use orbit_proto::instance_check::REPORTING_COMMANDS;
-use orbit_proto::preview::{self, Preview};
+use orbit_proto::preview::Preview;
 
 /// The most output an answer carries, from the end.
 pub const OUTPUT_BYTES: usize = 16 * 1024;
@@ -100,16 +98,6 @@ pub trait Steps {
     fn merged(&self, round: &MergeRound, candidate: &Commit) -> Result<bool, ActionError>;
     /// Every path the pull request `base`...`candidate` changes, or `None` when they cannot be read.
     fn changed_paths(&self, _base: &Commit, _candidate: &Commit) -> Option<Vec<String>> {
-        None
-    }
-    /// The text of the files `paths` in both commits, each with its path, or `None` when they cannot be read. Asked only
-    /// for a change whose paths alone do not tell whether a page loads it.
-    fn files(
-        &self,
-        _base: &Commit,
-        _candidate: &Commit,
-        _paths: &[&str],
-    ) -> Option<Vec<(String, String)>> {
         None
     }
     /// Runs `command` in `folder` as the task agent's account: its exit status and the end of its combined output. An
@@ -272,23 +260,10 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
     // The candidate is at HEAD and clean here. Read once, whatever the commands below answer.
     let preview = order.preview_base.as_ref().and_then(|base| {
         let paths = steps.changed_paths(base, &order.candidate_commit)?;
-        let ambiguous = preview::ambiguous(&paths);
-        // Without an answer about them they count as views: nothing proves that the change has no UI.
-        let files = (1..=preview::MAX_AMBIGUOUS)
-            .contains(&ambiguous.len())
-            .then(|| steps.files(base, &order.candidate_commit, &ambiguous))
-            .flatten()
-            .unwrap_or_default();
-        // A module that was a page's or becomes one changes the UI.
-        let is_tool = |path: &str| {
-            let mut texts = files.iter().filter(|(file, _)| file == path).peekable();
-            texts.peek().is_some() && texts.all(|(file, text)| module_kind::is_tool(file, text))
-        };
         Some(Preview::of(
             base,
             &order.candidate_commit,
             paths.iter().map(String::as_str),
-            is_tool,
         ))
     });
     steps.checkpoint()?;

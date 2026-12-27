@@ -51,9 +51,7 @@ fn image(fake: &Fake, png: Option<&[u8]>) -> CapturedImage {
 
 /// The classification of a pull request that changed `paths`.
 fn found(head: &str, paths: &[&str]) -> Preview {
-    Preview::of(&commit(START), &commit(head), paths.iter().copied(), |_| {
-        false
-    })
+    Preview::of(&commit(START), &commit(head), paths.iter().copied())
 }
 
 /// A capture of two views, one behind an invitation link. `arrived` says which screenshots reached the node's bucket.
@@ -276,7 +274,10 @@ async fn missing_proof_is_labelled_and_backend_work_takes_nothing(_app: Applicat
 async fn a_backend_delivery_takes_no_screenshot(_app: Application) {
     let (group, fake) = started().await;
     let shown = capture(&fake, HEAD, CaptureOutcome::Captured, [true, true]);
-    let backend = found(HEAD, &["src/lib.rs", "docs/app.html"]);
+    let backend = found(
+        HEAD,
+        &["src/lib.rs", "docs/app.html", "scripts/publish.mjs"],
+    );
     check(
         &fake,
         group.id,

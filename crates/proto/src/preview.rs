@@ -41,21 +41,15 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// The classification of the complete diff `base`..`commit`, which changed `paths`. `is_tool` tells of a path that
-    /// [`ambiguous`] named whether its module runs on the command line.
+    /// The classification of the complete diff `base`..`commit`, which changed `paths`.
     pub fn of<'a>(
         base: &Commit,
         commit: &Commit,
         paths: impl IntoIterator<Item = &'a str>,
-        is_tool: impl Fn(&str) -> bool,
     ) -> Self {
         let mut affected = 0_u32;
         let mut shown = Vec::new();
-        for path in paths.into_iter().filter(|path| match place(path) {
-            Place::View => true,
-            Place::Ambiguous => !is_tool(path),
-            Place::Elsewhere => false,
-        }) {
+        for path in paths.into_iter().filter(|path| is_view(path)) {
             affected = affected.saturating_add(1);
             if shown.len() < MAX_PATHS {
                 let mut end = path.len().min(MAX_PATH_BYTES);
@@ -379,15 +373,12 @@ const WEB_ROOTS: [&str; 10] = [
     "templates",
     "panel",
 ];
+/// Folders of command line tools. A web frontend inside one has a [`WEB_ROOTS`] folder of its own.
+const TOOLS: [&str; 3] = ["scripts", "tools", "bin"];
 /// Folders whose plain modules a server runs, never a page.
 const SERVERS: [&str; 2] = ["server", "migrations"];
-/// Folders that hold browser modules as well as command line tools. Only the module itself tells them apart, which
-/// the node's agent reads.
-const MIXED: [&str; 4] = ["scripts", "tools", "bin", "helpers"];
 /// Parts of this repository whose modules no page loads.
 const HEADLESS: [&str; 2] = ["conn/apps/server/", "contracts/typescript/"];
-/// The most modules worth a look. A larger change counts them all as views.
-pub const MAX_AMBIGUOUS: usize = 200;
 /// Conn's web panels. The rest of its Mac app is native.
 const PANELS: &str = "conn/apps/gpui/panels/";
 /// Native apps of this repository.
@@ -399,34 +390,15 @@ const NATIVE: [&str; 5] = [
     "apps/android/",
 ];
 
-/// The paths whose name does not tell whether a page loads them: plain modules in a folder that also holds command line
-/// tools. Empty for a change without any, which then needs no look at a file.
-pub fn ambiguous(paths: &[String]) -> Vec<&str> {
-    let paths = paths.iter().map(String::as_str);
-    paths
-        .filter(|path| place(path) == Place::Ambiguous)
-        .collect()
-}
-
-/// Where a changed file ends up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// A web view or panel renders it.
-    View,
-    /// A page or the command line: see [`ambiguous`].
-    Ambiguous,
-    Elsewhere,
-}
-
-/// Places the changed file `path`, relative to the repository root.
+/// Whether a web view or panel renders the changed file `path`, relative to the repository root.
 ///
-/// It errs towards a view: a file it cannot place keeps a delivery unverified, while a wrong no would claim that the change
-/// has no UI at all.
-fn place(path: &str) -> Place {
+/// Its path alone decides. A frontend file anywhere counts, except in a folder known to hold something else. So a browser
+/// file kept in a bare [`TOOLS`] folder does not count.
+fn is_view(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let mut folders: Vec<&str> = lower.split('/').collect();
     let Some(name) = folders.pop() else {
-        return Place::Elsewhere;
+        return false;
     };
     let is_docs = |folder: &&str| DOCS.contains(folder);
     let web_root = folders.iter().position(|f| WEB_ROOTS.contains(f));
@@ -439,43 +411,37 @@ fn place(path: &str) -> Place {
             .iter()
             .any(|part| name.contains(part))
     {
-        return Place::Elsewhere;
+        return false;
     }
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     if matches!(extension, "md" | "mdx") {
-        return Place::Elsewhere;
+        return false;
     }
     // Everything a Conn panel ships reaches its page, its manifest and dependencies included.
     if lower.starts_with(PANELS) {
-        return Place::View;
+        return true;
     }
     if NATIVE.iter().any(|root| lower.starts_with(root))
         || folders
             .iter()
             .any(|f| f.ends_with(".xcassets") || f.ends_with(".xcodeproj"))
+        || (web_root.is_none() && folders.iter().any(|f| TOOLS.contains(f)))
     {
-        return Place::Elsewhere;
+        return false;
     }
-    let view = match extension {
+    match extension {
         "jsx" | "tsx" | "vue" | "svelte" | "astro" | "css" | "scss" | "sass" | "less" | "pcss"
         | "styl" | "html" | "htm" | "twig" | "hbs" | "ejs" | "liquid" | "njk" | "webmanifest" => {
             true
         }
         "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => {
             let served = |folder: usize| web_root.is_none_or(|web| folder < web);
-            if name.ends_with(".d.ts")
+            !(name.ends_with(".d.ts")
                 || HEADLESS.iter().any(|root| lower.starts_with(root))
                 || folders
                     .iter()
                     .position(|f| SERVERS.contains(f))
-                    .is_some_and(served)
-            {
-                return Place::Elsewhere;
-            }
-            if folders.iter().any(|f| MIXED.contains(f)) {
-                return Place::Ambiguous;
-            }
-            true
+                    .is_some_and(served))
         }
         "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "woff" | "woff2"
         | "ttf" | "otf" | "webm" | "mp4" => {
@@ -497,8 +463,7 @@ fn place(path: &str) -> Place {
         _ => folders
             .windows(2)
             .any(|pair| pair == ["resources", "views"]),
-    };
-    if view { Place::View } else { Place::Elsewhere }
+    }
 }
 
 #[cfg(test)]
@@ -510,9 +475,7 @@ mod tests {
 
     fn affected(paths: &[&str]) -> Vec<String> {
         let (base, head) = (Commit::parse(BASE).unwrap(), Commit::parse(HEAD).unwrap());
-        let found = Preview::of(&base, &head, paths.iter().copied(), |path| {
-            path.contains("cli")
-        });
+        let found = Preview::of(&base, &head, paths.iter().copied());
         assert_eq!(found.affected as usize, found.paths.len());
         assert_eq!((found.base, found.commit), (base, head));
         found.paths
@@ -543,11 +506,14 @@ mod tests {
             "src/theme.css",
             "Main.svelte",
             "assets/icon.png",
-            // Its browser modules can live in any folder, also one that elsewhere holds tools.
-            "scripts/menu.js",
+            // Its browser modules can live in any folder that is not one of tools.
+            "menu.js",
+            "lib/ui.ts",
             "helpers/render.ts",
-            "tools/zoom.mjs",
+            // A web root makes a frontend also inside such a folder.
             "conn/tools/panel-starter/src/notes.ts",
+            "conn/tools/panel-starter/src/theme.css",
+            "src/scripts/menu.js",
         ] {
             assert_eq!(affected(&[path]), [path]);
         }
@@ -567,8 +533,13 @@ mod tests {
             "proofs/task/lifecycle.test.ts",
             "conn/apps/server/helpers/sdk-host/host.mjs",
             "contracts/typescript/src/index.ts",
-            "scripts/cli.ts",
-            "conn/tools/panel-starter/scripts/cli/create.ts",
+            // The path alone decides here, whatever the file holds.
+            "scripts/publish.mjs",
+            "scripts/menu.js",
+            "bin/start.js",
+            "tools/sequence-diagram/playground/index.html",
+            "conn/tools/panel-starter/scripts/create.ts",
+            "src/types.d.ts",
             "server/src/index.ts",
             "conn/apps/server/tools/bench/startup.mjs",
             "conn/apps/server/crates/conn-preview/src/injected.js",
@@ -586,25 +557,6 @@ mod tests {
             ["web/app.css"]
         );
         assert!(affected(&[]).is_empty());
-    }
-
-    #[test]
-    fn only_a_module_among_tools_needs_a_look() {
-        let paths = [
-            "src/main.rs",
-            "src/App.tsx",
-            "src/helpers/format.ts",
-            "tools/view.css",
-            "scripts/menu.js",
-            "scripts/menu.test.js",
-            "server/scripts/start.mjs",
-        ]
-        .map(str::to_owned);
-        assert_eq!(
-            ambiguous(&paths),
-            ["src/helpers/format.ts", "scripts/menu.js"]
-        );
-        assert!(ambiguous(&["src/lib.rs".into(), "docs/a.md".into()]).is_empty());
     }
 
     #[test]
@@ -649,7 +601,7 @@ mod tests {
             .map(|n| format!("src/{}{n}.css", "é".repeat(200)))
             .collect();
         let (base, head) = (Commit::parse(BASE).unwrap(), Commit::parse(HEAD).unwrap());
-        let found = Preview::of(&base, &head, paths.iter().map(String::as_str), |_| false);
+        let found = Preview::of(&base, &head, paths.iter().map(String::as_str));
         assert_eq!((found.affected, found.paths.len()), (80, MAX_PATHS));
         assert!(found.paths.iter().all(|path| path.len() <= MAX_PATH_BYTES));
     }

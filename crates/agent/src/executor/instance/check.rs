@@ -98,24 +98,6 @@ struct Instance<'a> {
     exec: &'a Exec<'a>,
 }
 
-impl Instance<'_> {
-    /// What Git answers `query` about the checkout's commits, or `None` when it cannot.
-    fn history(&self, query: HistoryQuery) -> Option<Answer> {
-        let read = HistoryInput::new(self.workspace, vec![query])
-            .and_then(|input| history_read(&NodeSystem::new(), &input.at(self.at.clone())));
-        match read {
-            Ok(history) => history.answers.into_iter().next(),
-            Err(failure) => {
-                tracing::warn!(
-                    code = failure.code,
-                    "Could not read the candidate's changed files"
-                );
-                None
-            }
-        }
-    }
-}
-
 impl Steps for Instance<'_> {
     fn resolve(&self, application: &str) -> Result<(String, String), ActionError> {
         let argv = agent_argv(
@@ -190,25 +172,18 @@ impl Steps for Instance<'_> {
 
     fn changed_paths(&self, base: &Commit, candidate: &Commit) -> Option<Vec<String>> {
         let range = [base, candidate].map(|commit| commit.as_str().to_owned());
-        match self.history(HistoryQuery::ChangedPaths(range))? {
-            Answer::Paths(paths) => Some(paths),
-            _ => None,
-        }
-    }
-
-    fn files(
-        &self,
-        base: &Commit,
-        candidate: &Commit,
-        paths: &[&str],
-    ) -> Option<Vec<(String, String)>> {
-        let query = HistoryQuery::Files {
-            commits: [base, candidate].map(|commit| commit.as_str().to_owned()),
-            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-        };
-        match self.history(query)? {
-            Answer::Files(files) => Some(files),
-            _ => None,
+        let read = HistoryInput::new(self.workspace, vec![HistoryQuery::ChangedPaths(range)])
+            .and_then(|input| history_read(&NodeSystem::new(), &input.at(self.at.clone())));
+        match read.map(|history| history.answers.into_iter().next()) {
+            Ok(Some(Answer::Paths(paths))) => Some(paths),
+            Ok(_) => None,
+            Err(failure) => {
+                tracing::warn!(
+                    code = failure.code,
+                    "Could not read the candidate's changed paths"
+                );
+                None
+            }
         }
     }
 
@@ -508,116 +483,6 @@ mod tests {
         let unread = checked(Some(&"1".repeat(40)), "true");
         assert_eq!((unread.exit_code, unread.preview), (0, None));
         assert_eq!(checked(None, "true").preview, None);
-    }
-
-    /// The name of a module in a tools folder does not say who runs it. The module does.
-    #[test]
-    fn command_line_modules_are_no_ui_and_browser_modules_beside_them_are() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        let base = repository(root);
-        let classify = |files: &[(&str, &str)]| {
-            git(root, &["checkout", "-q", "-B", "task", &base]);
-            for (path, text) in files {
-                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-                std::fs::write(root.join(path), text).unwrap();
-            }
-            git(root, &["add", "-A"]);
-            git(root, &["commit", "-qm", "change"]);
-            let mut order = order(
-                root,
-                &git(root, &["rev-parse", "HEAD"]),
-                Some("task"),
-                "true",
-            );
-            order.preview_base = Commit::parse(&base);
-            check_with(root, "/nonexistent", &order)
-                .unwrap()
-                .preview
-                .unwrap()
-                .paths
-        };
-        // As in this repository: a development server and a scaffolding command.
-        let server = "import { createServer } from \"node:http\";\ncreateServer().listen(4173);\n";
-        let create = "#!/usr/bin/env bun\nimport { cp } from \"node:fs/promises\";\n";
-        let tools = [
-            ("tools/sequence-diagram/playground/server.mjs", server),
-            ("conn/tools/panel-starter/scripts/create.ts", create),
-            (
-                "scripts/release-notes.js",
-                "const [, , tag] = process.argv;\n",
-            ),
-            ("helpers/pack.cjs", "const fs = require('fs');\n"),
-            (
-                "scripts/release.ts",
-                "import { execa } from 'execa'\nawait execa('npm', ['publish'])\n",
-            ),
-            (
-                "scripts/build-icons.mjs",
-                "import { icons } from '@acme/icons';\nawait icons.write('dist');\n",
-            ),
-            (
-                "tools/codegen.js",
-                "const { generate } = require('@acme/schema');\ngenerate();\n",
-            ),
-        ];
-        for tool in tools {
-            assert_eq!(classify(&[tool]), Vec::<String>::new(), "{}", tool.0);
-        }
-        let menu =
-            "import path from \"path\";\nif (process.env.NODE_ENV) document.title = path.sep;\n";
-        let views = [
-            ("scripts/menu.js", menu),
-            (
-                "scripts/build-status.js",
-                "export const status = () => document.body;\n",
-            ),
-            (
-                "helpers/render.ts",
-                "export const render = (at: Element) => at.remove();\n",
-            ),
-            (
-                "conn/tools/panel-starter/src/notes.ts",
-                "export const notes = [];\n",
-            ),
-            (
-                "helpers/exit-code.ts",
-                "export function render(process: {exitCode: number}) { document.body.textContent = String(process.exitCode) }\n",
-            ),
-            (
-                "helpers/file.ts",
-                "import type { Stats } from 'node:fs';\nexport const size = (file: Stats) => `${file.size} B`;\n",
-            ),
-        ];
-        for view in views {
-            assert_eq!(classify(&[view]), [view.0]);
-        }
-        let mixed: Vec<_> = tools.into_iter().chain(views).collect();
-        assert_eq!(classify(&mixed).len(), views.len());
-        // A page's module that becomes a tool leaves the page, and so does one that goes.
-        git(root, &["checkout", "-q", "-B", "task", &base]);
-        std::fs::create_dir_all(root.join("scripts")).unwrap();
-        for path in ["scripts/menu.js", "scripts/gone.js"] {
-            std::fs::write(root.join(path), menu).unwrap();
-        }
-        git(root, &["add", "-A"]);
-        git(root, &["commit", "-qm", "page"]);
-        let from = git(root, &["rev-parse", "HEAD"]);
-        std::fs::write(root.join("scripts/menu.js"), server).unwrap();
-        std::fs::remove_file(root.join("scripts/gone.js")).unwrap();
-        git(root, &["commit", "-qam", "tool"]);
-        let mut order = order(
-            root,
-            &git(root, &["rev-parse", "HEAD"]),
-            Some("task"),
-            "true",
-        );
-        order.preview_base = Commit::parse(&from);
-        let left = check_with(root, "/nonexistent", &order)
-            .unwrap()
-            .preview
-            .unwrap();
-        assert_eq!(left.paths, ["scripts/gone.js", "scripts/menu.js"]);
     }
 
     fn check(workspace: &Path, commit: &str, branch: Option<&str>, command: &str) -> Checked {
