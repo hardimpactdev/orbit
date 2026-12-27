@@ -147,7 +147,7 @@ const out = `// Exported from docs/openapi.json by contracts/typescript/export.m
 export const source = ${json({ document: "docs/openapi.json", openapi: doc.openapi, version: doc.info?.version ?? null })} as const;
 
 /** Operations a panel may and may not call through the \`api.send\` bridge. */
-export const scope = ${json({ origin: "https://gateway.orbit", eligible, denied })} as const;
+export const scope = ${json({ origin: "https://hub.orbit", eligible, denied })} as const;
 
 /** The eligible operations' path items and the components they reference, as published. */
 export const document = ${json({ paths, components })} as const;

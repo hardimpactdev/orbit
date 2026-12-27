@@ -25,7 +25,7 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 
 | # | Feature / Subsystem | Decision | Rationale / Driver | `conn-server` impact |
 | --- | --- | --- | --- | --- |
-| 1 | **Environments, Linking & Relay** | **`Orbit`** *(with one exception: linked environments in the thread list, see §2.1)* | All node/server discovery, auto-pairing, and environment switching come from Orbit Hub. | Drop Clerk/T3 Connect, manual peer-link UI, standalone relay & authorized-clients UI; keep bearer/scope auth Orbit & mobile need. |
+| 1 | **Environments, Linking & Relay** | **`Orbit`** *(with one exception: linked environments in the thread list, see §2.1)* | All node/server discovery, auto-pairing, and environment switching come from Orbit Hub. | Drop Clerk/upstream Connect, manual peer-link UI, standalone relay & authorized-clients UI; keep bearer/scope auth Orbit & mobile need. |
 | 2 | **Themes, Appearance & Profile Sync** | **`Orbit`** | Presets + custom palettes + workspaces + per-device settings sync through Orbit profiles (`PATCH /profiles/{id}/settings`). | Drop server theme publishing (`conn_theme_set` / theme store). |
 | 3 | **Provider Accounts, OAuth & Load Balancing** | **`Drop`** | Models run through **`ai-router` / proxy API / CLI**. Zero Codex multi-account, ChatGPT account picker, OAuth wizards, usage-limit sources, or load balancing. | Delete `limits/`, multi-account auth, ChatGPT OAuth, load-balancing config. |
 | 4 | **Provider Drivers** | **`Subset`** | Keep `claude`, `codex`, and `acp` drivers configured against `ai-router` / local CLI — no per-provider account setup wizards. | Keep `conn-provider-{claude,codex,acp}`, strip account/OAuth branches. |
@@ -43,7 +43,7 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 | 11 | **Command Palette (`⌘K`)** | **`Keep`** | Fuzzy threads, projects, Orbit workspaces, themes, shell actions. | None (client-side). |
 | 12 | **Worktrees & Git Branching** | **`Subset`** | Keep core worktree handoff/creation/branch display. **Drop:** custom branch-naming template UI & complex worktree settings pages. | Keep `git.*` / worktree core. |
 | 13 | **Settings Architecture** | **`Subset`** | Flat Orbit-synced profile + minimal per-project overrides (scripts, worktree default). **Drop:** Labs flags, Global/Env/Project multi-scope inheritance engine (`SettingsScopeContext`), custom keybindings editor, visual Theme Editor & Inspector spotlight. | Drop `keybindings.json` migration engine & scope-inheritance bloat; keep lean `settings` + `project` config. |
-| 14 | **Desktop Control Socket & `conn://` Links** | **`Subset`** | Keep `conn://workspace/...` and `open-thread` activation for Orbit / Rooms tooling. Drop legacy `t3code://` migration/safeStorage copy code. | None (desktop-only). |
+| 14 | **Desktop Control Socket & `conn://` Links** | **`Subset`** | Keep `conn://workspace/...` and `open-thread` activation for Orbit / Rooms tooling. Drop the upstream URL scheme's migration/safeStorage copy code. | None (desktop-only). |
 
 ### C. Right-Panel Surfaces & Agent Bridges
 
@@ -67,7 +67,7 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 | --- | --- | --- | --- |
 | 26 | **SnapShot (screen capture + shortcut recorder)** | **`Drop`** | macOS has native screenshots + Browser/Device panels capture directly. |
 | 27 | **Guest Share Links (`guestShare.*`)** | **`Drop`** | Solo workflow — zero need for public guest thread sharing. |
-| 28 | **Resource Monitor & Telemetry Export** | **`Drop`** | Drop `t3-resource-monitor`, `ResourceTelemetryDiagnostics`, `TelemetryExportSettings`. Keep simple connection status/logs only. |
+| 28 | **Resource Monitor & Telemetry Export** | **`Drop`** | Drop `resource-monitor`, `ResourceTelemetryDiagnostics`, `TelemetryExportSettings`. Keep simple connection status/logs only. |
 | 29 | **Side Chats right-panel tab** | **`Drop`** | Multi-window / normal threads already cover parallel chats without extra panel complexity. |
 | 30 | **Visual Theme Editor & Inspector Spotlight** | **`Drop`** | Orbit-synced themes + JSON theme files are plenty; skip maintaining a full visual color-role IDE. |
 | 31 | **Browser Profile Import Wizard & Multi-Profile Tabs** | **`Drop`** | Single CEF profile + Vault autofill + test logins keeps browser state simple and reliable. |
@@ -99,7 +99,7 @@ Not in this exception: Clerk / upstream Connect accounts, manual link UI and per
 > Check the iPhone app and its shared client core before removing a Conn Server RPC.
 
 - **Keep:** `conn-ws`, `conn-contract` (pruned), `conn-engine`, `conn-provider` + `conn-provider-{claude,codex,acp}` (simplified for `ai-router`/CLI), `conn-files`, `conn-vcs`, `conn-terminal`, `conn-mcp`, `conn-source-control` (GitHub only), `panels.*`, `preview.*` (automation broker + desktop relay), `credentials.*` / `secrets.*`, `annotations.*`, `scheduledTasks.*`, the `device_*` MCP tools, and the new **Operator voice bridge**.
-- **Cut / Prune:** `limits/` & usage-limit scrapers, Clerk / upstream Connect / cloud relay, manual `peerLinks.*` UI plumbing, `guestShare.*`, `t3-resource-monitor` & telemetry export, `keybindings.rs` migration machinery, upstream Whisper/voice engines, `model_manifest` account/pricing bloat, GitLab source-control provider, AI PR review guide runner (`write_pull_request_guides`), and EAS Cloud & Simlock host plumbing.
+- **Cut / Prune:** `limits/` & usage-limit scrapers, Clerk / upstream Connect / cloud relay, manual `peerLinks.*` UI plumbing, `guestShare.*`, `resource-monitor` & telemetry export, `keybindings.rs` migration machinery, upstream Whisper/voice engines, `model_manifest` account/pricing bloat, GitLab source-control provider, AI PR review guide runner (`write_pull_request_guides`), and EAS Cloud & Simlock host plumbing.
 
 ---
 

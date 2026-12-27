@@ -11,7 +11,7 @@ use super::*;
 const HUB_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 1));
 
 fn hub() -> HubIdentity {
-    HubIdentity::fixed(&["https://gateway.orbit", "https://[fd00::1]"], &[HUB_IP])
+    HubIdentity::fixed(&["https://hub.orbit", "https://[fd00::1]"], &[HUB_IP])
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn a_configured_hub_is_guarded_beside_the_default_one() {
     let hub = HubIdentity::configured(Some("https://hub.example.com"));
     assert_eq!(hub.display_name(), "hub.example.com");
     assert!(hub.is_name("Hub.Example.com.") && hub.is_name("hub.orbit"));
-    // Hosted panels and older pages still name the Hub `gateway.orbit`: it stays guarded, and stays the Hub.
+    // The Hub still answers at its former name, so that name stays guarded.
     assert!(hub.is_name("gateway.orbit"));
     let default = HubIdentity::configured(None);
     assert_eq!(default.display_name(), "hub.orbit");
@@ -96,7 +96,7 @@ fn bridge_guard_refuses_a_page_without_grant_source_route_or_origin() {
     let origin = "https://tasks.orbit";
     for capabilities in [
         json!([]),
-        json!(["conn.rpc.read", "orbit.gateway", "API.SEND"]),
+        json!(["conn.rpc.read", "orbit.retired", "API.SEND"]),
     ] {
         assert_eq!(
             check_binding(
@@ -192,9 +192,9 @@ fn bridge_guard_screens_the_hub_by_name_address_and_routing_header() {
     let hub = hub();
     let token = "/api/v1/github/token";
     for base in [
-        "https://gateway.orbit",
-        "https://GATEWAY.ORBIT.",
-        "http://gateway.orbit:8080",
+        "https://hub.orbit",
+        "https://HUB.ORBIT.",
+        "http://hub.orbit:8080",
         "https://10.44.0.1",
         "https://[::ffff:10.44.0.1]",
         "https://0x0a.44.0.1",
@@ -207,7 +207,7 @@ fn bridge_guard_screens_the_hub_by_name_address_and_routing_header() {
         );
     }
     assert_eq!(
-        screened(&hub, "https://gateway.orbit/api/v1/tasks", &[]),
+        screened(&hub, "https://hub.orbit/api/v1/tasks", &[]),
         Screening::Hub(Ok(()))
     );
     assert_eq!(
@@ -218,9 +218,9 @@ fn bridge_guard_screens_the_hub_by_name_address_and_routing_header() {
 
     let loopback = format!("http://127.0.0.1:9{token}");
     for (name, value) in [
-        ("Host", "gateway.orbit:443"),
-        (" X-Forwarded-Host ", "example.com, gateway.orbit"),
-        ("Forwarded", "for=10.0.0.1;host=\"gateway.orbit\""),
+        ("Host", "hub.orbit:443"),
+        (" X-Forwarded-Host ", "example.com, hub.orbit"),
+        ("Forwarded", "for=10.0.0.1;host=\"hub.orbit\""),
         ("Referer", "https://10.44.0.1/"),
     ] {
         assert_eq!(
@@ -233,7 +233,7 @@ fn bridge_guard_screens_the_hub_by_name_address_and_routing_header() {
         screened(
             &hub,
             &loopback,
-            &[("Host", "example.com"), ("Accept", "gateway.orbit")]
+            &[("Host", "example.com"), ("Accept", "hub.orbit")]
         ),
         Screening::Elsewhere
     );
@@ -254,8 +254,8 @@ fn bridge_guard_screens_the_hub_by_name_address_and_routing_header() {
 fn bridge_guard_resolver_refuses_another_name_for_a_hub_address() {
     let hub = Arc::new(hub());
     let guard = hub.address_guard();
-    assert!(guard("gateway.orbit", &[HUB_IP]).is_ok());
-    assert!(guard("Gateway.Orbit.", &[HUB_IP]).is_ok());
+    assert!(guard("hub.orbit", &[HUB_IP]).is_ok());
+    assert!(guard("Hub.Orbit.", &[HUB_IP]).is_ok());
     let refusal = guard("alias.test", &[HUB_IP]).expect_err("an alias");
     assert!(refusal.contains("resolves to the Orbit Hub"), "{refusal}");
     let mapped = IpAddr::V6(Ipv4Addr::new(10, 44, 0, 1).to_ipv6_mapped());

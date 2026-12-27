@@ -283,7 +283,7 @@ mod tests {
     fn sidebar_renders_shared_hub_project_icon_face() {
         for (name, slug) in [
             ("conn-gpui", "cg"),
-            ("", "t3code"),
+            ("", "web2app"),
             ("Ｃｏｎｎ", "conn"),
             ("   ", ""),
         ] {
@@ -294,10 +294,10 @@ mod tests {
             );
         }
         assert_eq!(
-            hub_project_face(&hub("", "t3code", None)),
+            hub_project_face(&hub("", "web2app", None)),
             ProjectIconFace::Monogram {
-                text: "T3".to_owned(),
-                color: conn_desktop::orbit::monogram::project_identity_color("t3code"),
+                text: "W2".to_owned(),
+                color: conn_desktop::orbit::monogram::project_identity_color("web2app"),
             },
             "an unnamed Project falls back to its slug"
         );

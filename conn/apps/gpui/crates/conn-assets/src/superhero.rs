@@ -257,7 +257,6 @@ mod file_icon_assets {
             let file = entry.expect("entry").file_name();
             let file = file.to_string_lossy();
             assert!(!file.starts_with("file-tree-builtin-"), "{file}");
-            assert!(!file.starts_with("t3-file-icon-"), "{file}");
         }
     }
 

@@ -1,7 +1,6 @@
 /target/
 /target-*/
 /.refs
-/.t3/
 /.plans/
 /.shots/
 Cargo.lock.bak

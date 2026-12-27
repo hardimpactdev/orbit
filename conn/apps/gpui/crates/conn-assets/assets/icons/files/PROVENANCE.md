@@ -28,5 +28,5 @@ Laravel mark, `#FF585B`) are Nick's own SVGs (2026-11-25), bare and centred in t
 
 ## Replaces
 
-The earlier `@pierre/trees` `file-tree-builtin-*` and Conn `t3-file-icon-*` sets were removed. Nothing
+The earlier `@pierre/trees` `file-tree-builtin-*` set and Conn's first icon set were removed. Nothing
 else referenced them.

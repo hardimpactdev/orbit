@@ -8,7 +8,7 @@ no wire shape is written by hand.
 
 A panel with the `api.send` capability posts `POST <bridge>/api/send` with its bearer. The
 desktop relays the request (`conn/apps/gpui/crates/conn-panel-browser/src/web_bridge.rs`) and
-drops routing headers when targeting `gateway.orbit`. This package adds no permission, route or
+drops routing headers when targeting `hub.orbit`. This package adds no permission, route or
 transport. It narrows what a caller may name:
 
 | Operation | Here | Why |

@@ -27,7 +27,7 @@ use conn_orbit::{
 
 use crate::orbit::OrbitCore;
 
-/// What a task-agent link names, as parsed from an `orbit://`, `conn://` or `t3://` link, a
+/// What a task-agent link names, as parsed from an `orbit://` or `conn://` link, a
 /// markdown link or a Tasks panel handoff.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiAgentLinkTarget {

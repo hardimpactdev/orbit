@@ -295,10 +295,10 @@ pub async fn create_worktree_claiming(
     })
 }
 
-/// `t3.json` at `rev` as upstream's project file parser reads it: lenient JSON that decodes as a whole,
+/// `conn.json` at `rev` as upstream's project file parser reads it: lenient JSON that decodes as a whole,
 /// else `None` (upstream then checks out every file and initializes submodules recursively).
 async fn project_file(cwd: &Path, rev: &str) -> Option<ProjectFile> {
-    let spec = format!("{rev}:t3.json");
+    let spec = format!("{rev}:conn.json");
     let text = repo::optional_text(git(OPERATION, cwd, ["show", spec.as_str()]))
         .await
         .ok()??;
@@ -385,7 +385,7 @@ fn scripts<'de, D: serde::Deserializer<'de>>(
     Ok(Some(scripts))
 }
 
-/// `readWorktreeSparsePatterns`: the non-cone patterns named by `t3.json`'s
+/// `readWorktreeSparsePatterns`: the non-cone patterns named by `conn.json`'s
 /// `worktreeSparsePatternsPath` at `rev`, or `None` for a full checkout. A named file that
 /// is not in `rev` fails the worktree, so it never checks out everything by mistake.
 async fn sparse_patterns(cwd: &Path, rev: &str, ref_name: &str) -> VcsResult<Option<Vec<u8>>> {
@@ -414,7 +414,7 @@ async fn sparse_patterns(cwd: &Path, rev: &str, ref_name: &str) -> VcsResult<Opt
         invalid(
             cwd,
             format!(
-                "t3.json names the sparse-checkout pattern file \"{named}\", which is not a file in {ref_name}."
+                "conn.json names the sparse-checkout pattern file \"{named}\", which is not a file in {ref_name}."
             ),
         )
     })
@@ -469,7 +469,7 @@ impl Origin {
     pub fn label(self) -> &'static str {
         match self {
             Origin::Settings => "settings",
-            Origin::ProjectFile => "t3.json",
+            Origin::ProjectFile => "conn.json",
         }
     }
 }
@@ -486,7 +486,7 @@ impl Submodules {
 }
 
 /// `resolveProjectFileBackedSetting("worktreeSubmodules", …)` for a new worktree: the setting
-/// (`None` inherits), else `t3.json` at `HEAD`, else recursive. `None` when `HEAD` has no
+/// (`None` inherits), else `conn.json` at `HEAD`, else recursive. `None` when `HEAD` has no
 /// `.gitmodules`. Both files are read from `HEAD`: sparse patterns can leave them out.
 pub async fn submodule_mode(
     worktree: &Path,

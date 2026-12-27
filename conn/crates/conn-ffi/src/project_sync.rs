@@ -824,7 +824,7 @@ mod tests {
         for (name, expected) in [
             ("conn", "CN"),
             ("conn-gpui", "CG"),
-            ("t3code", "T3"),
+            ("web2app", "W2"),
             ("orbit", "OT"),
             ("", "PR"),
             ("ＡＢＣ", "AC"),

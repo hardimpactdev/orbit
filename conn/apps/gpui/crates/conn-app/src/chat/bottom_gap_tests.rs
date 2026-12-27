@@ -439,8 +439,8 @@ fn live_turn_is_calm_and_ends_at_the_end_gap() {
     third.entries.push(assistant("a-3-interim", LONG, "run-3"));
     third
         .entries
-        .push(tool("t3-1", "scripts/check.sh", ItemStatus::Running));
-    timing(&mut third, "t3-1", 0, false);
+        .push(tool("turn3-1", "scripts/check.sh", ItemStatus::Running));
+    timing(&mut third, "turn3-1", 0, false);
     set_thread(&mut ctx, window, &app, third.clone());
     let a2_actions_bottom =
         f32::from(bounds_by_id(&mut ctx, window, "assistant-actions-a-2").bottom());
@@ -451,18 +451,18 @@ fn live_turn_is_calm_and_ends_at_the_end_gap() {
         "finished turn keeps exact 41.5px history spacing on next send",
     );
     assert_gap(
-        gap_below(&mut ctx, window, "live-tool-t3-1"),
+        gap_below(&mut ctx, window, "live-tool-turn3-1"),
         28.0,
         "multi-step live tool sits at 28px",
     );
 
     // Tool-only turn finishes: folds cleanly to `Worked for` at 28px with zero residual blank space.
     third.working = false;
-    *third.entries.last_mut().unwrap() = tool("t3-1", "scripts/check.sh", ItemStatus::Completed);
-    timing(&mut third, "t3-1", 0, true);
+    *third.entries.last_mut().unwrap() = tool("turn3-1", "scripts/check.sh", ItemStatus::Completed);
+    timing(&mut third, "turn3-1", 0, true);
     set_thread(&mut ctx, window, &app, third.clone());
     assert_gap(
-        gap_below(&mut ctx, window, "work-header-work-group-t3-1"),
+        gap_below(&mut ctx, window, "work-header-work-group-turn3-1"),
         28.0,
         "collapsed tool-only turn sits cleanly at 28px (no empty void)",
     );

@@ -81,7 +81,7 @@ scripts/dev-daily.sh --run </dev/null >> "$LOG" 2>&1 &
 
 `--run` ends in `exec`, so the supervisor's child PID is the app. The rest of the loop works
 unchanged: when the app exits the loop builds and starts it again, and touching
-`.t3/dev-hot.rebuild` stops the app and rebuilds. The two checks for `dx` log lines no longer
+its rebuild file stops the app and rebuilds. The two checks for `dx` log lines no longer
 match and can stay. To hot-patch for a while, stop the supervisor and run `scripts/dev-hot.sh`;
 start the supervisor again when you are done.
 

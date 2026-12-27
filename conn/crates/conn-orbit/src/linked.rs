@@ -1,6 +1,6 @@
 //! Which Orbit environments a client connects to beside its primary one.
 //!
-//! Conn's environment provider (`planEnvironmentProvider`, `orbitGateway/environmentProvider.ts`)
+//! Conn's environment provider (`planEnvironmentProvider`, `orbitHub/environmentProvider.ts`)
 //! keeps one connection per registered Orbit server: a Node is paired automatically, an Instance's
 //! server only after the user connected it once, and an asleep Instance's server cannot mint a
 //! pairing link. [`plan_linked_environments`] applies the same rules to a fleet listing and the

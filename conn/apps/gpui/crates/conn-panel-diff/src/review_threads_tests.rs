@@ -604,7 +604,7 @@ fn permission_and_scope_refusals_surface_and_keep_the_draft() {
             &anonymous,
             &file_of(&anonymous),
             &[thread_on(
-                "t3",
+                "thread3",
                 "src/lib.rs",
                 Some(5),
                 PullRequestDiffSide::Right
@@ -612,8 +612,11 @@ fn permission_and_scope_refusals_surface_and_keep_the_draft() {
             false,
         ))
     ));
-    state.set_draft("t3", "Hi".to_owned());
-    assert_eq!(state.begin_reply("t3"), Err(ReviewThreadError::NoAccount));
+    state.set_draft("thread3", "Hi".to_owned());
+    assert_eq!(
+        state.begin_reply("thread3"),
+        Err(ReviewThreadError::NoAccount)
+    );
 }
 
 #[test]

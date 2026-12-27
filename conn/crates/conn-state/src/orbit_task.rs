@@ -1,5 +1,5 @@
 //! The task an Orbit task-create tool call made, for the timeline's task card
-//! (`packages/client-runtime/src/orbitGateway/taskReceipt.ts`).
+//! (`packages/client-runtime/src/orbitHub/taskReceipt.ts`).
 //!
 //! The gate is the tool's own name, never its title or its output text: a friendly title, or a
 //! result that quotes a task, makes no card. Another tool's `orbitTask` (a task-show result keeps

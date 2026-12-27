@@ -291,7 +291,7 @@ mod tests {
             "xconn://document/orbit/1",
             "conn://document/orbit/0",
             "conn://document/orbit",
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
         ] {
             assert_eq!(
                 split_bare_links(text),
@@ -419,7 +419,7 @@ mod tests {
     fn bare_orbit_thread_links_split_out_of_prose_in_any_case() {
         assert_eq!(
             split_bare_links(
-                "See orbit://thread/e1/t1, ORBIT-DEV://Thread/e2/t2 and CONN://thread/e3/t3."
+                "See orbit://thread/e1/t1, ORBIT-DEV://Thread/e2/t2 and CONN://thread/e3/thr3."
             ),
             vec![
                 ProsePart::Text("See ".to_owned()),
@@ -427,7 +427,7 @@ mod tests {
                 ProsePart::Text(", ".to_owned()),
                 ProsePart::ThreadLink("ORBIT-DEV://Thread/e2/t2".to_owned()),
                 ProsePart::Text(" and ".to_owned()),
-                ProsePart::ThreadLink("CONN://thread/e3/t3".to_owned()),
+                ProsePart::ThreadLink("CONN://thread/e3/thr3".to_owned()),
                 ProsePart::Text(".".to_owned()),
             ]
         );

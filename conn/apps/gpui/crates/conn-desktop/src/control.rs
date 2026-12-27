@@ -54,7 +54,7 @@ pub enum DeepLink {
 /// numeric id (`^[A-Za-z0-9_-]{1,63}$`) and the entry a positive integer.
 ///
 /// The Hub's own URL of a document names it too ([`conn_orbit::document_of_url`]): stored messages
-/// hold `https://gateway.orbit/api/v1/projects/<project>/documents/<entry>/content`.
+/// hold `https://hub.orbit/api/v1/projects/<project>/documents/<entry>/content`.
 ///
 /// Only the exact host `document` counts, so the app's own `conn://document-start` and
 /// `conn://annotations` labels never read as one. A query or fragment is ignored for now, so a
@@ -928,10 +928,10 @@ mod tests {
             "conn://document/orbit/3 41",
             "see conn://document/orbit/341",
             "https://document/orbit/341",
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341/download",
-            "https://gateway.orbit/api/v1/projects/orbit/documents/0/content",
-            "https://gateway.orbit/api/v1/projects/or.bit/documents/341/content",
-            "https://gateway.example/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit/api/v1/projects/orbit/documents/341/download",
+            "https://hub.orbit/api/v1/projects/orbit/documents/0/content",
+            "https://hub.orbit/api/v1/projects/or.bit/documents/341/content",
+            "https://hub.example/api/v1/projects/orbit/documents/341/content",
             "orbit://task/42",
         ] {
             assert_eq!(parse_document_link(raw), None, "{raw}");
@@ -956,21 +956,24 @@ mod tests {
 
     #[test]
     fn a_stored_hub_document_url_opens_the_document_and_copies_as_written() {
-        for url in [
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
-            "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
-        ] {
-            assert_eq!(parse_document_link(url), doc("orbit", 341), "{url}");
-            assert!(
-                matches!(parse_deep_link(url), Some(DeepLink::Document(_))),
-                "{url}"
-            );
-            assert!(starts_document_link(url), "{url}");
-            for development in [false, true] {
-                assert_eq!(copied_link_in(url, development), url);
-            }
+        let url = "https://hub.orbit/api/v1/projects/orbit/documents/341/content";
+        assert_eq!(parse_document_link(url), doc("orbit", 341));
+        assert!(matches!(parse_deep_link(url), Some(DeepLink::Document(_))));
+        assert!(starts_document_link(url));
+        for development in [false, true] {
+            assert_eq!(copied_link_in(url, development), url);
         }
-        assert!(!starts_document_link("https://gateway.orbit/api/v1/nodes"));
+        assert!(!starts_document_link("https://hub.orbit/api/v1/nodes"));
+
+        // The Hub's former name is an ordinary web address.
+        let former = url.replace(
+            conn_orbit::DEFAULT_ORBIT_HUB_URL,
+            conn_orbit::LEGACY_ORBIT_HUB_URL,
+        );
+        assert_ne!(former, url);
+        assert_eq!(parse_document_link(&former), None);
+        assert_eq!(parse_deep_link(&former), None);
+        assert!(!starts_document_link(&former));
     }
 
     #[test]
@@ -1045,12 +1048,11 @@ mod tests {
     }
 
     #[test]
-    fn the_retired_upstream_schemes_are_not_conn_links() {
+    fn links_of_other_schemes_are_not_conn_links() {
         for raw in [
-            "t3-thread://v2/env-1/thr-9",
-            "t3-thread://v1/thr-9",
-            "t3code://thread/env-1/thr-9",
-            "t3code-dev://workspace/orbit",
+            "conn-thread://v2/env-1/thr-9",
+            "other://thread/env-1/thr-9",
+            "other-dev://workspace/orbit",
         ] {
             assert_eq!(parse_thread_link(raw), None, "{raw}");
             assert_eq!(parse_deep_link(raw), None, "{raw}");
@@ -1346,7 +1348,6 @@ mod tests {
             "xconn://thread/e/t",
             "orbitx://thread/e/t",
             "xorbit://thread/e/t",
-            "t3://x",
             "conn",
             "conn/thread/e/t",
             "",

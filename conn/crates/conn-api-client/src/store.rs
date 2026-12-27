@@ -24,7 +24,7 @@ pub const URL_PLACEHOLDER: &str = "https://app.test/api/users";
 /// The body field's placeholder.
 pub const BODY_PLACEHOLDER: &str = "{\n  \"name\": \"value\"\n}";
 /// Conn's `localStorage` key for the persisted store.
-pub const STORAGE_KEY: &str = "t3code:api-requests:v1";
+pub const STORAGE_KEY: &str = "conn:api-requests:v1";
 /// The persisted format's version.
 pub const STORAGE_VERSION: u32 = 1;
 

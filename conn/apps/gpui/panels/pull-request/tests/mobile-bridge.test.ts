@@ -168,7 +168,7 @@ describe("Hub reads over the iPhone handler", () => {
     const [req] = harness.posted;
     expect(req.method).toBe("GET");
     expect(pathOf(req)).toBe("/api/v1/pull-requests");
-    expect(new URL(req.url).origin).toBe("https://gateway.orbit");
+    expect(new URL(req.url).origin).toBe("https://hub.orbit");
     expect(new URL(req.url).searchParams.get("state")).toBe("open");
     expect(new URL(req.url).searchParams.get("q")).toBe("price");
     expect(fetchCalls).toHaveLength(0);
@@ -308,7 +308,7 @@ describe("denied and stale iPhone requests", () => {
 
   test("a missing handler is a no_connection error", async () => {
     delete (g.window as { webkit?: unknown }).webkit;
-    await expect(webkitSend({ method: "GET", url: "https://gateway.orbit/api/v1/pull-requests" }))
+    await expect(webkitSend({ method: "GET", url: "https://hub.orbit/api/v1/pull-requests" }))
       .rejects.toMatchObject({ kind: "no_connection" });
   });
 });
@@ -439,18 +439,18 @@ describe("desktop loopback transport is unchanged", () => {
     const sent = JSON.parse(String(fetchCalls[0].init?.body));
     expect(sent.method).toBe("GET");
     expect(sent.url).toBe(
-      "https://gateway.orbit/api/v1/pull-requests/lookup?repository=hardimpactdev%2Fhauzer&number=140",
+      "https://hub.orbit/api/v1/pull-requests/lookup?repository=hardimpactdev%2Fhauzer&number=140",
     );
   });
 
-  // The host resolves the settings (`hub_origin_from` in conn-orbit, `ORBIT_HUB_URL` first) and
+  // The host resolves the settings (`hub_origin_from` in conn-orbit) and
   // names the result with the bridge, in the page's address and in `setBridge`.
   test.each([
-    ["both settings", "https://hub.example.com"],
-    ["only the legacy setting", "http://10.44.0.1:8080"],
-    ["neither setting", undefined],
+    ["an HTTPS setting", "https://hub.example.com"],
+    ["an HTTP address setting", "http://10.44.0.1:8080"],
+    ["no setting", undefined],
   ])("reads and writes are relayed to the Hub of %s", async (_, hubUrl) => {
-    const expected = hubUrl ?? "https://gateway.orbit";
+    const expected = hubUrl ?? "https://hub.orbit";
     const query = new URLSearchParams({ bridge: LOOPBACK.url, token: LOOPBACK.token });
     if (hubUrl) query.set("bridge_hub", hubUrl);
     installWebKit(`?${query}`);

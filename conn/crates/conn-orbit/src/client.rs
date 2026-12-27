@@ -1,6 +1,6 @@
 //! Orbit's Conn Tasks reads over any Hub transport.
 //!
-//! Port of `packages/client-runtime/src/orbitGateway/tasksClient.ts` (plus the `environments`
+//! Port of `packages/client-runtime/src/orbitHub/tasksClient.ts` (plus the `environments`
 //! read of `client.ts`). Results carry Conn's error reasons and messages, so the panel can show
 //! the same notices.
 

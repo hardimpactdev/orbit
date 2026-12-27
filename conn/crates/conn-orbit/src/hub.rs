@@ -1,6 +1,6 @@
 //! The Orbit Hub call, with Conn's allowlist.
 //!
-//! Port of `apps/desktop/src/ipc/methods/orbitGateway.ts`. Conn runs this in the Electron main
+//! Port of `apps/desktop/src/ipc/methods/orbitHub.ts`. Conn runs this in the Electron main
 //! process because the Hub refuses requests that carry a page `Origin`, and only the main
 //! process trusts the Orbit root CA from the keychain. Here it is a plain `reqwest` client backed
 //! by `rustls-platform-verifier`, and it never sends `Origin`.
@@ -19,8 +19,8 @@ use url::Url;
 
 /// The Hub every call goes to.
 pub const DEFAULT_ORBIT_HUB_URL: &str = "https://hub.orbit";
-/// The Hub's address before [`DEFAULT_ORBIT_HUB_URL`]. The Hub still answers there: hosted panels, older clients and
-/// stored links use it.
+/// The Hub's address before [`DEFAULT_ORBIT_HUB_URL`]. The Hub still answers there for older clients, and saved
+/// accounts may name it.
 pub const LEGACY_ORBIT_HUB_URL: &str = "https://gateway.orbit";
 /// The settings that name another Hub, in the order they are read.
 pub const HUB_URL_VARS: [&str; 2] = ["ORBIT_HUB_URL", "ORBIT_GATEWAY_URL"];
@@ -69,7 +69,7 @@ impl HubMethod {
     }
 }
 
-/// One Hub call. Mirrors Conn's `OrbitGatewayRequest` IPC payload.
+/// One Hub call. Mirrors Conn's `OrbitHubRequest` IPC payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubRequest {
     pub method: HubMethod,
@@ -361,7 +361,7 @@ impl OrbitHub {
         &self.base_url
     }
 
-    /// Sends one allowed call and returns any HTTP answer. Port of `send` in `orbitGateway.ts`.
+    /// Sends one allowed call and returns any HTTP answer. Port of `send` in `orbitHub.ts`.
     pub async fn send(&self, request: &HubRequest) -> Result<HubResponse, HubError> {
         let mut url = checked_url_with_base(&self.base_url, request)?;
         if !request.query.is_empty() {

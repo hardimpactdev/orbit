@@ -84,7 +84,7 @@ static int control_socket(void) {
   struct sockaddr_un at = {.sun_family = AF_UNIX};
   char staged[sizeof at.sun_path];
   unsigned long hash = 5381;
-  for (const char *c = or_home("CONN_GPUI_CONTROL_STATE_DIR", ".t3/userdata"); *c; c++)
+  for (const char *c = or_home("CONN_GPUI_CONTROL_STATE_DIR", ".conn/userdata"); *c; c++)
     hash = hash * 33 + (unsigned char)*c;
   snprintf(staged, sizeof staged, "%s/ctl/%d.tmp", getenv("WORK"), getpid());
   strcpy(at.sun_path, staged);

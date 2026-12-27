@@ -22,7 +22,7 @@ use super::types::{
 };
 
 /// The persisted store's name in Conn's `localStorage`.
-pub const SERVER_STORE_NAME: &str = "t3code:mcp-servers:v1";
+pub const SERVER_STORE_NAME: &str = "conn:mcp-servers:v1";
 /// The most log rows a session keeps.
 pub const MAX_LOG_ENTRIES: usize = 1_000;
 

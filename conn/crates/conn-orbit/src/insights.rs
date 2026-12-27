@@ -1,7 +1,7 @@
 //! The board's insight numbers: values, changes against the period before, trend lines, the
 //! provider split, and their text.
 //!
-//! Port of `packages/client-runtime/src/orbitGateway/taskInsights.ts`, the change text of
+//! Port of `packages/client-runtime/src/orbitHub/taskInsights.ts`, the change text of
 //! `apps/web/src/orbit/tasks/TasksInsights.tsx`, and the scale helpers of `InsightCharts.tsx`.
 //! A number Orbit does not report is `None` and shows a dash, never zero.
 

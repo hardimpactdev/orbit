@@ -10,11 +10,11 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 | --- | --- | --- |
 | `orbit-nats-user:gateway` | `crates/hub-core/src/nats_auth.rs`, `crates/hub-core/src/db/nats_user.rs` | `orbit-hub hub-rename confirm` has succeeded on every Hub, nested fleets and their seeds included, so each stored phase is `Retired`. A Hub in an earlier phase connects as this user: without it, the Hub loses its broker. |
 | The `station` and `station_observation` copies of `NodeState`, and the `station` member of `node.converge` | `crates/proto/src/state.rs`, `crates/agent/src/executor/converge.rs`, `crates/hub-core/src/operations/former_names.rs` | Every Agent announces the capability `names.present`, offline Macs and VM templates included, and no Hub can roll back to a release that reads only the former names. |
-| `gateway.orbit` in the private zone | `crates/hub-core/src/vpn_zone.rs` (`LEGACY_HUB_NAME`) | No client asks for it. This tree still does: the pull request panel (`conn/apps/gpui/panels/pull-request/src/bridge.ts`), the nodes relay panel and the TypeScript bridge (`contracts/typescript/export.mjs`) use it, because installed Conn apps relay Hub requests to that name alone. Raise the oldest supported Conn app first, then move those three. |
+| `gateway.orbit` in the private zone | `crates/hub-core/src/vpn_zone.rs` (`LEGACY_HUB_NAME`) | No client asks for it. This tree's panels and TypeScript bridge ask for `hub.orbit`, so they need a Conn app that relays to it. An older installed app and `orbit-panel` still ask for the former name. Conn's own copy (`LEGACY_ORBIT_HUB_URL` in `conn/crates/conn-orbit/src/hub.rs`) keeps that name guarded and reads saved accounts; it goes with this row. |
 | `gateway.<suffix>` in `HubHosts` | `crates/hub-core/src/access.rs` | The row above is done, and no proxy, GitHub App callback or bookmark uses the name. |
 | The Hub's role recorded as `gateway` | `crates/proto/src/lib.rs` (`LEGACY_HUB_ROLE`) | No node of any fleet records the role under that name. |
 
-Stays for good: parsing saved `https://gateway.orbit/…/documents/…` links (`conn/crates/conn-orbit/src/documents.rs`), the reserved DNS label `gateway`, the iPhone app's bundle ID `com.nckrtl.conn.ios` (a new one would install a second app and leave the first one's state behind), the notice in `conn/LICENSE` and the recorded sessions.
+Stays for good: the reserved DNS label `gateway`, the iPhone app's bundle ID `com.nckrtl.conn.ios` (a new one would install a second app and leave the first one's state behind), the notice in `conn/LICENSE` and the recorded sessions.
 
 ## Update the documents outside this repository
 

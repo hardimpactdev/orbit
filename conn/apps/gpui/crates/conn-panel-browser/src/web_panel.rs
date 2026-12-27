@@ -4715,7 +4715,7 @@ mc.registerTool({{
         // Retired and older capability names never grant bridge credentials to a remote panel.
         let mut remote_with_retired_caps = config;
         remote_with_retired_caps.capabilities = vec![
-            "orbit.gateway".to_owned(),
+            "orbit.retired".to_owned(),
             "conn.host.actions".to_owned(),
             "mcp.call".to_owned(),
         ];
@@ -4751,7 +4751,7 @@ mc.registerTool({{
                 order: None,
                 capabilities: vec![
                     CAPABILITY_API_SEND.to_owned(),
-                    "orbit.gateway".to_owned(),
+                    "orbit.retired".to_owned(),
                     "conn.host.actions".to_owned(),
                     "mcp.call".to_owned(),
                 ],
@@ -5059,7 +5059,7 @@ mc.registerTool({{
             ),
             (
                 "older names only",
-                nodes_profile_panel(None, &["orbit.gateway"], Some(31), Some(502)),
+                nodes_profile_panel(None, &["orbit.retired"], Some(31), Some(502)),
             ),
             (
                 "wrong origin",

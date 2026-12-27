@@ -77,7 +77,7 @@
     },
     {
       "name": "orbit_refresh",
-      "description": "Refresh live fleet data from Orbit Gateway and return a structured health summary.",
+      "description": "Refresh live fleet data from Orbit Hub and return a structured health summary.",
       "inputSchema": {
         "type": "object",
         "properties": {}

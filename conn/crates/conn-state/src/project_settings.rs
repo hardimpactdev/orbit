@@ -1,6 +1,6 @@
 //! Settings → Projects → one project's page: its actions and where its new threads start
 //! (`ProjectActionsSettings.tsx`, `ProjectDefaultsSettings.tsx` workspace row,
-//! `useProjectScriptSettings.ts`, `projectScripts.ts`, `useT3ProjectFileScripts.ts`).
+//! `useProjectScriptSettings.ts`, `projectScripts.ts`).
 //!
 //! `docs/scope.md` §2 #13 keeps only these two per-project overrides. A project's name, icon,
 //! pin, archive, checkouts and removal belong to Orbit (§5.1), so they are not here.
@@ -13,10 +13,10 @@ use serde_json::{Map, Value, json};
 
 /// The longest action id (`MAX_SCRIPT_ID_LENGTH`).
 pub const MAX_SCRIPT_ID_CHARS: usize = 24;
-/// The most actions a `t3.json` may declare (`T3_PROJECT_FILE_MAX_SCRIPTS`).
+/// The most actions a `conn.json` may declare.
 pub const MAX_FILE_SCRIPTS: usize = 50;
 /// The file whose actions can be imported.
-pub const PROJECT_FILE_NAME: &str = "t3.json";
+pub const PROJECT_FILE_NAME: &str = "conn.json";
 
 const ENV_MODE_KEY: &str = "defaultThreadEnvMode";
 const SCRIPTS_KEY: &str = "defaultProjectScripts";
@@ -367,12 +367,12 @@ pub fn scripts_reset_request(settings: &ServerSettings, project_id: &str) -> Val
     override_request(settings, project_id, SCRIPTS_KEY, None)
 }
 
-// --- t3.json ----------------------------------------------------------------------------------
+// --- conn.json --------------------------------------------------------------------------------
 
-/// What a checkout's `t3.json` holds (`useT3ProjectFileState`).
+/// What a checkout's `conn.json` holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileState {
-    /// No `t3.json`, or one too large to read.
+    /// No `conn.json`, or one too large to read.
     Missing,
     /// It exists and fails to parse, so every action it declares is ignored.
     Invalid,
@@ -478,8 +478,7 @@ fn file_script(value: &Value) -> Option<Script> {
     })
 }
 
-/// `parseT3ProjectFile` of `contents`, as far as actions go. Any bad action makes the file
-/// invalid, as the schema does.
+/// Parses `contents`, as far as actions go. Any bad action makes the file invalid.
 #[must_use]
 pub fn parse_file(contents: &str) -> FileState {
     let Ok(Value::Object(file)) = serde_json::from_str::<Value>(&lenient_json(contents)) else {
@@ -689,10 +688,10 @@ mod tests {
     }
 
     #[test]
-    fn this_repositorys_upstream_json_declares_the_shared_core_and_server_checks() {
-        // Desktop reads `t3.json` at the opened root; this one serves a checkout opened at `conn/`.
-        let FileState::Valid(scripts) = parse_file(include_str!("../../../t3.json")) else {
-            panic!("conn/t3.json does not parse");
+    fn this_repositorys_conn_json_declares_the_shared_core_and_server_checks() {
+        // Desktop reads `conn.json` at the opened root; this one serves a checkout opened at `conn/`.
+        let FileState::Valid(scripts) = parse_file(include_str!("../../../conn.json")) else {
+            panic!("conn/conn.json does not parse");
         };
         let actions: Vec<_> = scripts
             .iter()
@@ -712,10 +711,10 @@ mod tests {
     }
 
     #[test]
-    fn a_upstream_json_is_read_leniently_and_a_bad_action_voids_it() {
+    fn a_conn_json_is_read_leniently_and_a_bad_action_voids_it() {
         let text = r#"{
             // shared actions
-            "$schema": "https://t3.codes/schema/t3.json",
+            "$schema": "https://conn.example/schema/conn.json",
             "scripts": [
                 { "name": " Dev ", "command": "npm run dev", "icon": "build",
                   "previewUrl": "http://localhost:5173", "autoOpenPreview": true, },

@@ -346,10 +346,10 @@ describe("inbox status badges and project marks (design lab #318)", () => {
     expect(prProjectMark("Conn - Dev")).toEqual({ known: "conn-dev", monogram: "CD" });
     expect(prProjectMark("No project")).toEqual({ known: "no-project", monogram: "GL" });
     expect(prProjectMark("Hauzer")).toEqual({ monogram: "HR", tone: 7 });
-    expect(prProjectMark("t3code")).toMatchObject({ monogram: "T3" });
+    expect(prProjectMark("web2app")).toMatchObject({ monogram: "W2" });
     expect(prProjectMark("hero-router")).toMatchObject({ monogram: "HR" });
     expect(prProjectMark("Hauzer")).toEqual(prProjectMark("Hauzer"));
-    for (const name of ["Hauzer", "t3code", "hero-router", "Café", "x"]) {
+    for (const name of ["Hauzer", "web2app", "hero-router", "Café", "x"]) {
       const tone = prProjectMark(name).tone ?? -1;
       expect(tone).toBeGreaterThanOrEqual(0);
       expect(tone).toBeLessThan(MONOGRAM_TONE_COUNT);

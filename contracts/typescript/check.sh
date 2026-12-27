@@ -9,7 +9,7 @@
 #    allowlist, not through that flag.
 # 2. tsc: the derived types accept the document's examples and reject the shapes tests/types.ts
 #    marks with @ts-expect-error, including calling the denied held session.
-# 3. node --test: calls go through the bridge's /api/send to https://gateway.orbit; the shared
+# 3. node --test: calls go through the bridge's /api/send to https://hub.orbit; the shared
 #    contracts/conn-session.json Operation answers decode; denied and unknown operations never
 #    send; incompatible answers are refused without echoing them.
 # 4. Negative, in temp copies (never in the checkout):

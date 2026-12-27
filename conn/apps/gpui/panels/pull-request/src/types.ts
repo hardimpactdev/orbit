@@ -9,7 +9,7 @@ export interface ConnPanelBridgeConfig {
    */
   transport?: "loopback" | "webkit";
   /**
-   * The Hub this Mac is configured for (`ORBIT_HUB_URL`, else `ORBIT_GATEWAY_URL`), as an origin.
+   * The Hub this Mac is configured for (`ORBIT_HUB_URL`), as an origin.
    * Absent when neither is set, on iPhone and from an older host: the default Hub then.
    */
   hubUrl?: string;

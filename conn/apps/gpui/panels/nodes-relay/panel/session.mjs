@@ -26,7 +26,7 @@ export async function readNodes(bridge, signal) {
     signal,
     body: JSON.stringify({
       method: "GET",
-      url: "https://gateway.orbit/api/v1/nodes",
+      url: "https://hub.orbit/api/v1/nodes",
       headers: [{ name: "Accept", value: "application/json" }],
       body: null,
       timeoutMs: 15000,

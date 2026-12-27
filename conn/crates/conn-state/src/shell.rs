@@ -2434,7 +2434,7 @@ mod tests {
         let threads = vec![
             filed_by_conn_server("t1", 40),
             filed_by_conn_server("t2", 41),
-            filed_by_conn_server("t3", 85),
+            filed_by_conn_server("thread3", 85),
         ];
         let mut state = snapshot(threads, None);
         state.set_hub_environment_ids(vec!["env-a".to_owned()]);
@@ -2469,7 +2469,7 @@ mod tests {
             "cached Unfiled blocks Conn Server's 41"
         );
         assert_eq!(
-            key(&state, "t3"),
+            key(&state, "thread3"),
             "p",
             "Conn Server naming a Hub Project files nothing"
         );
@@ -2488,7 +2488,7 @@ mod tests {
         ))));
         assert!(state.hub_filings().is_some_and(|h| !h.is_cached()));
         assert_eq!(key(&state, "t1"), "orbit-project:86");
-        assert_eq!(key(&state, "t3"), "p");
+        assert_eq!(key(&state, "thread3"), "p");
 
         // Sign-out or an account switch drops the index: only then does Conn Server speak again.
         state.set_hub_filings(None);

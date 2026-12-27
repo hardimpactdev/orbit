@@ -559,7 +559,7 @@ mod tests {
             None
         );
         assert_eq!(
-            displaced.withdraw("thread:t3", "req:q1", "first try", prompt),
+            displaced.withdraw("thread:other", "req:q1", "first try", prompt),
             None
         );
         // The copy is found by its draft, question and text; later copies stay.

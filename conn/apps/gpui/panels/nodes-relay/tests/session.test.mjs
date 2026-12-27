@@ -48,7 +48,7 @@ NodeTest.test(
       NodeAssert.equal(opts.redirect, "error");
       const q = JSON.parse(opts.body);
       NodeAssert.equal(q.method, "GET");
-      NodeAssert.equal(q.url, "https://gateway.orbit/api/v1/nodes");
+      NodeAssert.equal(q.url, "https://hub.orbit/api/v1/nodes");
       return Response.json({
         status: denied ? 403 : 200,
         body: JSON.stringify({

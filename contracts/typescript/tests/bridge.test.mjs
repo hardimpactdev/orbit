@@ -57,7 +57,7 @@ test("operation-show goes through /api/send to the Hub URL with the bridge beare
   assert.equal(sent[0].init.credentials, "omit");
   assert.deepEqual(sent[0].request, {
     method: "GET",
-    url: `https://gateway.orbit/api/v1/operations/${id}`,
+    url: `https://hub.orbit/api/v1/operations/${id}`,
     headers: [{ name: "Accept", value: "application/json" }],
     body: null,
     timeoutMs: 15000,
@@ -123,7 +123,7 @@ test("the export holds no schema or example of a denied operation", () => {
 test("path parameters are encoded into one segment and must be non-empty strings", async () => {
   const { fetch, sent } = fakeBridge(404, { error: { code: "not_found", message: "x" } });
   await call(bridge, "operation-show", { id: "../../conn/me" }, { fetch });
-  assert.equal(sent[0].request.url, "https://gateway.orbit/api/v1/operations/..%2F..%2Fconn%2Fme");
+  assert.equal(sent[0].request.url, "https://hub.orbit/api/v1/operations/..%2F..%2Fconn%2Fme");
   await rejectsWith(call(bridge, "operation-show", { id: "" }, { fetch }), "invalid_parameter");
   await rejectsWith(call(bridge, "operation-show", {}, { fetch }), "invalid_parameter");
 });

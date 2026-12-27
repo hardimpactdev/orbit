@@ -15,7 +15,7 @@ final class ThreadLinkTests: XCTestCase {
 
     func testOtherURLsAreRefused() {
         for text in ["conn://thread/env-1", "conn://thread/env-1/thread-2/extra", "conn://other/env-1/thread-2",
-                     "https://thread/env-1/thread-2", "t3-thread://v2/env-1/thread-2", "conn://thread//thread-2",
+                     "https://thread/env-1/thread-2", "conn-thread://v2/env-1/thread-2", "conn://thread//thread-2",
                      "orbit://thread/env-1", "orbit://thread/env-1/thread-2/extra", "orbit://other/env-1/thread-2",
                      "orbit://thread//thread-2", "orbit-dev://thread/env-1/thread-2"] {
             XCTAssertNil(ThreadLink(url: URL(string: text)!), text)

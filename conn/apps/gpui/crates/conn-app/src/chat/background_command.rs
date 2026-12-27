@@ -277,7 +277,7 @@ mod tests {
         assert!(is_command_text("make"));
         assert!(is_command_text("Run"), "one word is not a sentence");
         assert!(is_command_text(
-            "L=~/apps/conn-gpui-dev/apps/conn-gpui/.t3/dev-hot.log; N=$(( $(wc -l < $L) + 1 …"
+            "L=~/apps/conn-gpui-dev/apps/conn-gpui/.dev/dx-hot.log; N=$(( $(wc -l < $L) + 1 …"
         ));
         assert!(is_command_text("Check the build (fast)"), "shell syntax");
     }
@@ -291,7 +291,7 @@ mod render_tests {
 
     use super::super::WORK_ROW_MIN_HEIGHT_PX;
 
-    const LONG_COMMAND: &str = "L=~/apps/conn-gpui-dev/apps/conn-gpui/.t3/dev-hot.log; N=$(( $(wc -l < $L) + 1 )); until tail -n +$N $L | grep -q 'build finished'; do sleep 2; done";
+    const LONG_COMMAND: &str = "L=~/apps/conn-gpui-dev/apps/conn-gpui/.dev/dx-hot.log; N=$(( $(wc -l < $L) + 1 )); until tail -n +$N $L | grep -q 'build finished'; do sleep 2; done";
 
     fn card(
         id: &str,

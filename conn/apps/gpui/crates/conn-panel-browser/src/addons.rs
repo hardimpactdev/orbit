@@ -552,7 +552,7 @@ fn load_addon_dir(addon_dir: &Path, bundled: bool) -> Result<PanelAddon, String>
     }
     manifest.name = trimmed_name.to_owned();
 
-    // Older local-only panels (including gateway-migration) declare just a loopback devUrl.
+    // Local-only panels may declare just a loopback devUrl.
     // It may supply their sole route, but never overrides an entry or a profile URL.
     if !bundled
         && manifest.entry.is_none()
@@ -2220,11 +2220,11 @@ mod tests {
 
         // A loopback URL the user configured keeps recognized declared capabilities at that origin
         // only, ignoring retired/unknown capability strings.
-        let dev = local_panel(Some("http://127.0.0.1:5181"), &[api_send, "orbit.gateway"]);
+        let dev = local_panel(Some("http://127.0.0.1:5181"), &[api_send, "orbit.retired"]);
         assert_eq!(
             bridge_caps(&routed(&dev, None).1),
             HashSet::from([api_send.to_owned()]),
-            "configured loopback origin keeps api.send and ignores retired orbit.gateway"
+            "configured loopback origin keeps api.send and ignores retired orbit.retired"
         );
         let (_, other_port) = routed(&dev, Some("http://127.0.0.1:5182"));
         assert!(bridge_caps(&other_port).is_empty());
@@ -2294,7 +2294,7 @@ mod tests {
         ] {
             let mut row = profile_api_panel("https://orbit-panel.test", Some(route));
             row.capabilities.extend([
-                "orbit.gateway".into(),
+                "orbit.retired".into(),
                 "conn.host.actions".into(),
                 "conn.rpc.linked_items".into(),
                 "mcp.call".into(),
@@ -2321,7 +2321,7 @@ mod tests {
                 } else {
                     HashSet::new()
                 },
-                "{route}: profile panel keeps api.send only at registered origins, never conn.*/mcp.*/orbit.gateway"
+                "{route}: profile panel keeps api.send only at registered origins, never conn.*/mcp.*/orbit.retired"
             );
             assert_eq!(
                 config.credential_origin(Some("http://127.0.0.1:54321")),
@@ -2341,7 +2341,7 @@ mod tests {
                 "{route}: agent scripts allowed only when panel has zero bridge capabilities"
             );
 
-            // Dropping api.send (leaving retired orbit.gateway + conn.* + mcp.*) grants nothing.
+            // Dropping api.send (leaving retired orbit.retired + conn.* + mcp.*) grants nothing.
             row.capabilities.retain(|cap| cap != api_send);
             let denied_addon = addon_from_orbit_panel(&row).unwrap();
             let denied_config = crate::web_panel::WebPanelConfig::for_addon(&denied_addon);
@@ -2659,7 +2659,7 @@ mod tests {
             "broken",
             "api-addon",
             "mcp-addon",
-            "gateway-migration",
+            "local-tool",
         ] {
             write_file(
                 &user.join(id).join(MANIFEST_FILENAME),
@@ -2701,7 +2701,7 @@ mod tests {
                 // Unsupported rows customize nothing, not even the order: unordered places sort
                 // by id.
                 ("api-addon", "orbit"),
-                ("gateway-migration", "local"),
+                ("local-tool", "local"),
                 ("mcp-addon", "orbit")
             ]
         );

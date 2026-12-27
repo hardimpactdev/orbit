@@ -1,6 +1,6 @@
 //! The tasks Orbit tracks, as Conn reads them (Orbit's Conn Tasks read contract v1).
 //!
-//! Port of `packages/client-runtime/src/orbitGateway/tasks.ts` and `tasksWire.ts`. Field names
+//! Port of `packages/client-runtime/src/orbitHub/tasks.ts` and `tasksWire.ts`. Field names
 //! match the Hub's snake_case JSON. Orbit owns tasks; Conn Server owns conversations.
 //!
 //! Decoding is forgiving the way Conn's is: a list row off the contract hides that task, not the

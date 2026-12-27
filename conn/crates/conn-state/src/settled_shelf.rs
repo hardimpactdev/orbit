@@ -145,8 +145,7 @@ pub fn more_label(state: MoreState, hidden: usize) -> String {
 }
 
 /// What the sidebar remembers between launches (`SETTLED_SHELF_EXPANDED_KEY`, and the widths
-/// Conn keeps under `chat_thread_sidebar_width` and `t3code:preview-panel-width`). Conn keeps
-/// them in local storage; this client keeps a small file.
+/// of the thread sidebar and the right panel), in a small file.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SidebarPrefs {
     pub settled_expanded: bool,

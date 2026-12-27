@@ -1,6 +1,6 @@
 //! The custom model editor of Settings → Providers → Models: rename a custom model and set
 //! the options the composer shows for it (`CustomModelEditor.tsx`, `customModelEditor.logic.ts`,
-//! `customModelSaves.logic.ts`, `@t3tools/shared/model` `toCustomModelSetting`).
+//! `customModelSaves.logic.ts`, `toCustomModelSetting`).
 //!
 //! Pure and GPUI-free. A [`Draft`] holds the text of every field, so a view keeps one input per
 //! field, writes each change here, and renders from it. [`Draft::entry`] is the value the

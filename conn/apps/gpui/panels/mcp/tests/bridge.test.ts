@@ -2777,9 +2777,9 @@ describe("review 4361 invariants", () => {
       const req = await live.fake.next(action);
       // Host opens replacement, then Hub drops the response with HTTP 502.
       live.handlers[action]!(req.body);
-      req.reply({ status: 502, body: { error: "bad gateway" } });
+      req.reply({ status: 502, body: { error: "Bad Gateway" } });
       if (action === "connect") await reconnect;
-      else await expect(reconnect).rejects.toThrow("bad gateway");
+      else await expect(reconnect).rejects.toThrow("Bad Gateway");
 
       // Even after a Reload seeing the replacement, same-root calls to B (or any named target) stop.
       await store.getState().loadServers();

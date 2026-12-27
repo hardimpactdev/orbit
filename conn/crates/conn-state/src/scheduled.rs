@@ -14,7 +14,7 @@ use conn_contract::{
     ScheduledTaskWebhookSignatureEncoding, lit,
 };
 
-/// Maximum allowed webhook delivery age limit in minutes (matches `@t3tools/contracts`).
+/// Maximum allowed webhook delivery age limit in minutes (the server's own limit).
 pub const MAX_WEBHOOK_DELIVERY_AGE_MINUTES: i64 = 1_440;
 /// Minimum allowed webhook coalesce window in seconds.
 pub const MIN_WEBHOOK_COALESCE_WINDOW_SECONDS: i64 = 10;

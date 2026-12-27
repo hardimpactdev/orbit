@@ -7382,7 +7382,7 @@ public func FfiConverterTypeFfiAgentLinkRevocation_lower(_ value: FfiAgentLinkRe
 
 
 /**
- * What a task-agent link names, as parsed from an `orbit://`, `conn://` or `t3://` link, a
+ * What a task-agent link names, as parsed from an `orbit://` or `conn://` link, a
  * markdown link or a Tasks panel handoff.
  */
 public struct FfiAgentLinkTarget: Equatable, Hashable {
@@ -11376,7 +11376,7 @@ public func FfiConverterTypeFfiOrbitProfileSettings_lower(_ value: FfiOrbitProfi
 
 
 /**
- * First-party Orbit Project from `GET /api/v1/conn/projects` (mirrors `OrbitGatewayProjectListing`).
+ * First-party Orbit Project from `GET /api/v1/conn/projects` (mirrors `OrbitHubProjectListing`).
  */
 public struct FfiOrbitProject: Equatable, Hashable {
     public var id: Int64
