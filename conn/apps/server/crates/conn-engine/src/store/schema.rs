@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use super::search::{index_message, refold_message_search_once};
-use super::{Draft, Store, StoreResult, err};
+use super::{Draft, Store, StoreResult, err, write_tx};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mcp_app_model_context (
@@ -173,7 +173,7 @@ CREATE TABLE IF NOT EXISTS legacy_cleanup (
 /// Triggers cover imports, replacements and deletes in the same writer transaction.
 pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
     const MESSAGE_META_KEY: &str = "history_message_descriptors_v1";
-    let tx = conn.unchecked_transaction().map_err(err)?;
+    let tx = write_tx(conn)?;
     let has_table = tx
         .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_rows'")
         .and_then(|mut stmt| stmt.exists([]))
@@ -402,7 +402,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     // `message_keys.search_text`. The index holds that text now, so the column goes and the
     // store is 5 again, and step 6 runs on it. The refold below rebuilds its index.
     let version = if version == 6 && has_column(conn, "message_keys", "search_text")? {
-        let tx = conn.unchecked_transaction().map_err(err)?;
+        let tx = write_tx(conn)?;
         tx.execute_batch(
             "ALTER TABLE message_keys DROP COLUMN search_text;
              PRAGMA user_version = 5;",
@@ -419,7 +419,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         // refused rather than replayed for a thread nothing proves. A store a pre-merge build
         // wrote may lack them at 5, so each column is added where it is missing. One
         // transaction: the columns and the version land together or not at all.
-        let tx = conn.unchecked_transaction().map_err(err)?;
+        let tx = write_tx(conn)?;
         for column in ["owner_kind", "owner_id", "error"] {
             if !has_column(&tx, "receipts", column)? {
                 tx.execute_batch(&format!("ALTER TABLE receipts ADD COLUMN {column} TEXT"))
@@ -435,7 +435,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         // 6: a model name now runs as it is, so the threads and runs from before say what theirs
         // stood for. Claude Opus 4.6 ran with its 1M window unless the thread chose 200k. And
         // Grok's placeholder kept the session's own model, whatever it was.
-        let tx = conn.unchecked_transaction().map_err(err)?;
+        let tx = write_tx(conn)?;
         let session_model = conn_provider::SESSION_MODEL_OPTION;
         let placeholder = conn_provider::GROK_PLACEHOLDER_MODEL;
         for (model, option, value) in [
