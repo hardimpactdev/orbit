@@ -2193,12 +2193,16 @@ mod start_failover_respects_placement {
         let phase = |phase: &str, text: &str| ActionError::from(text).in_phase(phase);
         Some(match slug {
             "pool-gone" if node == "beast" => ActionError::coded("incus.pool_missing", "no pool"),
-            "no-boot" if node == "beast" => phase(
-                "container",
-                "systemd in c did not come up within 90s: offline",
-            ),
+            "copy-failed" if node == "beast" => {
+                phase("container", "incus.operation_failed: no space left")
+            }
             "everywhere" => phase("container", "incus.operation_failed: no space left"),
             "generic" => "the node said no".into(),
+            "refused" => phase("container", "incus.api_failed: /1.0/instances: Error(500)"),
+            "slow-boot" => phase(
+                "container",
+                "systemd in c did not come up within 90s: systemctl did not finish within 90s",
+            ),
             "timeout" => ActionError::coded("operation.timed_out", "the node did not answer"),
             "config" => ActionError::coded("params.steps", "a step is not valid"),
             "setup" => ActionError::coded("instance.setup_step_failed", "exit 1").in_phase("steps"),
@@ -2280,7 +2284,7 @@ mod start_failover_respects_placement {
     #[laravel::test(app = failing_app)]
     async fn a_confirmed_failure_takes_the_other_healthy_node(app: Application) {
         let s = pool(&app, 2).await;
-        for (round, slug) in ["pool-gone", "no-boot"].into_iter().enumerate() {
+        for (round, slug) in ["pool-gone", "copy-failed"].into_iter().enumerate() {
             let (project, _) = project(&s, slug).await;
             let task = todo_task(&s, project).await;
             let first = begin_start(&app, &s, &task).await;
@@ -2312,12 +2316,22 @@ mod start_failover_respects_placement {
         }
     }
 
-    #[laravel::test(app = failing_app)]
-    async fn a_full_other_node_is_waited_for_in_fifo_order(app: Application) {
-        let s = pool(&app, 1).await;
-        let (failing, _) = project(&s, "pool-gone").await;
-        let (healthy, default) = project(&s, "healthy").await;
-        let held = add_active_task_copy(healthy, default, "shark", "held-shark").await;
+    /// Every slot taken: `task` left `beast`, whose only slot an older start of `healthy` took as `older`, and waits for
+    /// `shark`, whose only slot `held` has.
+    struct Full {
+        s: TestState,
+        failing: i64,
+        default: i64,
+        task: Value,
+        older: i64,
+        held: i64,
+    }
+
+    async fn full_fleet(app: &Application) -> Full {
+        let s = pool(app, 1).await;
+        let (failing, default) = project(&s, "pool-gone").await;
+        let (healthy, other) = project(&s, "healthy").await;
+        let held = add_active_task_copy(healthy, other, "shark", "held-shark").await;
 
         // The older waiter queues while the failing copy still holds beast's only slot.
         let agent = Arc::clone(s.bus.agent().unwrap());
@@ -2327,14 +2341,36 @@ mod start_failover_respects_placement {
         assert_eq!(st, StatusCode::ACCEPTED, "{body}");
         agent.wait_for_held_receipt().await;
         let older = todo_task(&s, healthy).await;
-        begin_start(&app, &s, &older).await;
+        begin_start(app, &s, &older).await;
         s.bus.release_held();
-        lifecycle_done(&app, &body["data"], "tasks.provision").await;
-        settle_linux_wakeups(&app).await;
+        lifecycle_done(app, &body["data"], "tasks.provision").await;
+        settle_linux_wakeups(app).await;
         let first = wait_task_copy(healthy, &older).await;
         assert_eq!(first.node, "beast", "the older start took the freed slot");
         wait_create_for(&s, first.id).await;
+        settle_linux_wakeups(app).await;
+        assert_eq!(awake().await, (1, 1));
         assert_eq!(show(&s, &task).await["start_waiting"]["position"], 1);
+        Full {
+            s,
+            failing,
+            default,
+            task,
+            older: first.id,
+            held,
+        }
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn a_full_other_node_is_waited_for_in_fifo_order(app: Application) {
+        let Full {
+            s,
+            failing,
+            task,
+            older,
+            held,
+            ..
+        } = full_fleet(&app).await;
 
         // A free slot on the node it left is none for it, and starts no Operation.
         let provisions = || async {
@@ -2345,7 +2381,7 @@ mod start_failover_respects_placement {
                 .unwrap()
         };
         let before = provisions().await;
-        idb::set_power(first.id, idb::power::ASLEEP, Utc::now())
+        idb::set_power(older, idb::power::ASLEEP, Utc::now())
             .await
             .unwrap();
         settle_linux_wakeups(&app).await;
@@ -2431,7 +2467,14 @@ mod start_failover_respects_placement {
     #[laravel::test(app = failing_app)]
     async fn any_other_failure_keeps_the_copy_on_its_node(app: Application) {
         let s = pool(&app, 1).await;
-        for slug in ["generic", "timeout", "config", "setup"] {
+        for slug in [
+            "generic",
+            "refused",
+            "slow-boot",
+            "timeout",
+            "config",
+            "setup",
+        ] {
             let (project, _) = project(&s, slug).await;
             let task = todo_task(&s, project).await;
             let op = begin_start(&app, &s, &task).await;
@@ -2450,7 +2493,7 @@ mod start_failover_respects_placement {
                 "{slug}"
             );
         }
-        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast"; 4]);
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast"; 6]);
         assert_eq!(orders(&s, action::INSTANCE_DESTROY, 0), [""; 0]);
     }
 
@@ -2500,5 +2543,85 @@ mod start_failover_respects_placement {
             mac::count("SELECT COUNT(*) FROM task_start_failovers").await,
             0
         );
+    }
+
+    /// The start has no node left to wait for, although no slot of the fleet is free.
+    async fn ends_without_a_free_slot(app: &Application, full: &Full) {
+        settle_linux_wakeups(app).await;
+        assert_eq!(awake().await, (1, 1), "no slot was freed");
+        let evidence = ["node beast", "No other Linux task node took"];
+        needs_attention(&full.s, &full.task, &evidence).await;
+        assert!(task_copy(full.failing, &full.task).await.is_none());
+        assert_eq!(orders(&full.s, action::INSTANCE_CREATE, 0), ["beast"; 2]);
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn opting_out_the_only_other_node_ends_the_wait_on_a_full_fleet(app: Application) {
+        let full = full_fleet(&app).await;
+        // A replica of the default's next seed on its way is no loss: every deployment of the default passes through it.
+        let next = "2".repeat(40);
+        idb::set_seed(full.default, &format!("seed-{next}"), &next, Utc::now())
+            .await
+            .unwrap();
+        orbit_hub_core::extensions::linux_task_capacity_changed()
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        let shown = show(&full.s, &full.task).await;
+        assert_eq!(shown["start_waiting"]["position"], 1, "{shown}");
+        assert_eq!(shown["needs_attention"], false, "{shown}");
+
+        patch_task_settings(&full.s, "shark", json!(false), json!(null)).await;
+        ends_without_a_free_slot(&app, &full).await;
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn a_disconnect_of_the_only_other_node_ends_the_wait_on_a_full_fleet(app: Application) {
+        let full = full_fleet(&app).await;
+        crate::presence::test_go_offline(&full.s, "shark", Utc::now()).await;
+        ends_without_a_free_slot(&app, &full).await;
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn disabling_the_only_other_replica_ends_the_wait_on_a_full_fleet(app: Application) {
+        let full = full_fleet(&app).await;
+        let (st, body) = call(
+            &full.s,
+            Method::POST,
+            &format!("/api/v1/instances/{}/replicas", full.default),
+            Some(json!({"destination": "shark", "enabled": false})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        ends_without_a_free_slot(&app, &full).await;
+    }
+
+    /// A deployment of the default queues behind the copy that fails. It says nothing about other nodes: with none, the
+    /// failed copy stays and the task needs attention at once.
+    #[laravel::test(app = failing_app)]
+    async fn a_queued_seed_refresh_on_one_node_keeps_the_failed_copy(app: Application) {
+        let (s, _) = ready(&app).await;
+        add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+        patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+        let project = create_project(&s, "pool-gone").await;
+        let default = add_default(project, "beast").await;
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(action::INSTANCE_CREATE);
+        let task = todo_task(&s, project).await;
+        let (st, body) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        agent.wait_for_held_receipt().await;
+        let deploy = format!("/api/v1/instances/{default}/deploy");
+        let (st, deploy) = call(&s, Method::POST, &deploy, None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{deploy}");
+        assert_eq!(deploy["data"]["status"], "queued", "{deploy}");
+
+        s.bus.release_held();
+        let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+        assert_eq!(done.status, orbit_extension::OperationStatus::Failed);
+        needs_attention(&s, &task, &["No other healthy Linux task node"]).await;
+        let copy = task_copy(project, &task).await.unwrap();
+        assert_eq!(copy.status, idb::status::FAILED);
+        assert_eq!(orders(&s, action::INSTANCE_DESTROY, 0), [""; 0]);
     }
 }

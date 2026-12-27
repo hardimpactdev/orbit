@@ -6558,7 +6558,7 @@ async fn live_nats_interrupted_start_replays_after_default_promotion() {
                 files: files.clone(),
                 runner: None,
                 preview: false,
-                excluded_node: None,
+                elsewhere: None,
             })
             .await
             .unwrap();

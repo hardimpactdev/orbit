@@ -19,7 +19,7 @@ use futures::future::BoxFuture;
 use orbit_extension::{Host, HostResult, LinuxTaskNode, NodeFacts};
 use tokio::sync::{Notify, watch};
 
-use crate::{SLUG, lifecycle, store, tasks};
+use crate::{SLUG, failover, lifecycle, store, tasks};
 
 /// One queue's wake permit, and how many wakes it has had and how many its worker has handled.
 struct HostQueue {
@@ -310,12 +310,13 @@ async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
     }
     // Avoid creating doomed `tasks.provision` Operations when every eligible Linux task node is
     // already at or above `task_slots` (including in-flight wakes).
-    if !has_free_linux_task_slot(&**host).await? {
-        return Ok(());
-    }
+    let mut free = true;
     for task in queued {
-        if !has_free_linux_task_slot(&**host).await? {
-            break;
+        free = free && has_free_linux_task_slot(&**host).await?;
+        // A start that left a node waits for the others only. Losing the last of them ends it, whatever the slots say; its
+        // own read-only check decides that and starts no Operation while one is left.
+        if !free && failover::excluded_node(task).await?.is_none() {
+            continue;
         }
         if let Err(error) = lifecycle::start_linux_queued(host, task).await {
             tracing::warn!(

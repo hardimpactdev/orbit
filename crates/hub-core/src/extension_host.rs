@@ -458,6 +458,12 @@ pub trait Resources: Send + Sync + 'static {
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>>;
 
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+
     fn instance_clone(
         &self,
         clone: RestrictedClone,
@@ -1275,6 +1281,14 @@ impl<S: Resources> Host for HubHost<S> {
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>> {
         self.resources.check_linux_task_placement(project, excluded)
+    }
+
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.other_linux_task_node(project, node)
     }
 
     fn instance_clone(

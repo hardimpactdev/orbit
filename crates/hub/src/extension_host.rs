@@ -471,6 +471,16 @@ impl Resources for HubResources {
         })
     }
 
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            Ok(api::instances::other_linux_task_node(&self.state, project, node).await?)
+        })
+    }
+
     fn instance_clone(
         &self,
         clone: RestrictedClone,

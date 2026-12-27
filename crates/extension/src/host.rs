@@ -362,8 +362,30 @@ pub struct RestrictedClone {
     /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
     /// Project.
     pub preview: bool,
-    /// A Linux node core must not place a fresh copy on, because this start already failed there.
-    pub excluded_node: Option<String>,
+    /// Set for the one other copy of a start that failed on a Linux node.
+    pub elsewhere: Option<Elsewhere>,
+}
+
+/// Commits, inside the transaction that records a fresh copy, what the caller spends on it. A refusal rolls the copy
+/// back: core then never admitted it.
+pub type AdmitCopy =
+    std::sync::Arc<dyn Fn() -> BoxFuture<'static, HostResult<()>> + Send + Sync + 'static>;
+
+/// A fresh copy that must not go back to the Linux node its start failed on.
+#[derive(Clone)]
+pub struct Elsewhere {
+    /// The node placement passes over.
+    pub node: String,
+    /// Runs once, as core admits the copy. A replay of an admitted copy does not run it.
+    pub admitted: AdmitCopy,
+}
+
+impl fmt::Debug for Elsewhere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Elsewhere")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.
@@ -1013,13 +1035,21 @@ pub trait Host: Transactions {
         name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>>;
     /// Read-only placement check for a fresh Linux task copy. Only the clone can claim a slot. With `excluded`, that
-    /// node is no candidate, and `instance.task_capacity_reached` means another node is healthy but full; no healthy
-    /// other node is `instance.no_eligible_task_node`.
+    /// node is no candidate, and a fleet without another node that can still take the copy is
+    /// `instance.no_eligible_task_node`, also while the default's seed is in flight. A full node can, and so can one
+    /// whose replica is being refreshed: `instance.task_capacity_reached` waits for either.
     fn check_linux_task_placement<'a>(
         &'a self,
         project: i64,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>>;
+    /// Whether an opted-in Linux task node other than `node` is healthy now and holds the Project's current seed,
+    /// whatever its free slots and whether a deployment of the default waits or runs.
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
     /// Uses core Instance admission to clone a Project's development seed on the same node.
     fn instance_clone(
         &self,

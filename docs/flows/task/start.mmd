@@ -254,11 +254,11 @@ sequenceDiagram
           opt Linux task capacity or readiness changed
             I-)G: Linux task capacity changed<br/>post-commit · event-driven Notify · zero timers
             %%> What it does:
-            %%> - fired strictly post-commit when a task Instance is destroyed (`idb::delete`), sleeps (`awake` to `asleep` via explicit, auto, or agent-reported sleep), transitions from a counted state (`creating`, `active`, or `destroying`) to an uncounted state such as `failed` (failed or interrupted create or destroy), or when any Instance transfers to another node (`instance:transfer`); a feature Instance's create, wake, sleep, or destroy never fires it and never changes task capacity; when a replica verification publishes; when a Linux `app-dev` node comes online; when `task_instances` or `task_slots` changes; when default admission reopens; or on Hub startup (`reconcile_runtime`)
+            %%> - fired strictly post-commit when a task Instance is destroyed (`idb::delete`), sleeps (`awake` to `asleep` via explicit, auto, or agent-reported sleep), transitions from a counted state (`creating`, `active`, or `destroying`) to an uncounted state such as `failed` (failed or interrupted create or destroy), or when any Instance transfers to another node (`instance:transfer`); a feature Instance's create, wake, sleep, or destroy never fires it and never changes task capacity; when a replica verification publishes; when a Linux `app-dev` node comes online; when `task_instances` or `task_slots` changes; when a Linux `app-dev` node goes offline, its approved provider CLIs fail or recover, or a replica is disabled or fails its refresh, because a start that left a failed node may lose its last other one; when default admission reopens; or on Hub startup (`reconcile_runtime`)
             G->>D: Drain waiting Linux starts in FIFO order<br/>queued_at ASC · task_id ASC · no head-of-line blocking
             %%> What it does:
             %%> - one `tokio::sync::Notify` worker drains queued Linux starts sequentially across admission so FIFO order holds without waiting on container builds; a task whose Project still hits `instance.task_capacity_reached` or `instance.default_seed_in_flight` keeps its `queued_at` and lets later tasks for other Projects admit in the same pass
-            opt unreserved start still targeting Linux
+            opt unreserved start still targeting Linux, and a free slot or a start that left a failed node
               G->>I: Check this Project's placement under the task lock<br/>read only · no slot claimed
             end
             alt same capacity wait and start still valid
@@ -276,13 +276,13 @@ sequenceDiagram
             opt confirmed node or provisioning failure, first in this start request
               G->>D: Keep the failed node<br/>node · instance.create Operation · cause
               %%> What it does:
-              %%> - core confirms the failure from the create's typed error, once the create's rollback ended: a node or Incus code such as `incus.pool_missing`, or a failure to make, boot or address the container before the checkout. A bare `409` or `5xx`, a timeout, a configuration refusal, a setup step or any later phase confirms nothing, and the start fails as below. No route or MCP tool has a field for the cause; only the text of the wait and of the attention names it
+              %%> - core confirms the failure from the create's typed error, once the create's rollback ended. The failure site must have read a definite answer: Incus ended the operation as failed (`incus.operation_failed`), the pool, project, seed or runtime is not there, the replica does not match, or the node is offline. Everything else confirms nothing and the start fails as below: a bare `409` or `5xx`, `incus.api_failed` (a refused request or a lost wait, whose operation may still finish), a timeout, a container that boots too slowly, a configuration refusal, and any phase from the checkout on. No route or MCP tool has a field for the cause; only the text of the wait and of the attention names it
               %%> - a start whose copy failed while the Hub was away does the same when it resumes, without another create on that node. A failure from before this start request retries in place
-              G->>I: Look for another healthy eligible node<br/>read only · failed node excluded
+              G->>I: Look for another node that is ready now<br/>read only · failed node excluded · before anything is removed
               alt no other healthy node
                 G->>D: Keep the failed copy and flag start_failed<br/>failed node · cause · Operation
                 G--xC: Operation failed<br/>tasks.instance_operation_failed
-                %%> - healthy means opted in, online and with a ready replica. The default's node alone serves a fleet that opted no node in, so nothing else is eligible there
+                %%> - ready means opted in, online and with a verified replica of the current seed. Free slots do not count, and neither does a deployment of the default that waits or runs, so a one-node Project keeps its failed copy also then. The default's node alone serves a fleet that opted no node in, so nothing else is eligible there
               else another node is healthy, also when it is full
                 G->>I: Remove the failed copy<br/>instance.destroy · wait for the node
                 alt removal not confirmed
@@ -293,8 +293,8 @@ sequenceDiagram
                   G->>D: Queue the start in Linux FIFO order<br/>failed node excluded · reservation given back · one transaction
                   G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
                   %%> - the start joins the queue behind the starts that already wait, and the worker above admits it like any other. Core passes over the failed node in the same clone transaction that checks slots and readiness
-                  %%> - it takes its one other copy when it asks core for it. A wait for a slot or a seed gives that attempt back
-                  %%> - when that copy fails for any reason, core refuses it or no other node is healthy by then, the start ends with `start_failed`, both failures in its message and no automatic retry. The second failed copy stays
+                  %%> - core spends the start's one other copy in the transaction that admits it, only while the attempt still owns the start. A wait for a slot or a seed, or a restart before the admission, spends nothing. An admitted copy counts even when it is gone later: a copy whose base lacks a blocker's merge is removed as below, and the start then ends instead of waiting to clone again
+                  %%> - while it waits, a full node and one whose replica is being refreshed can still take it. When the last such node opts out, goes offline, loses its replica or fails its refresh, the start ends, also while no slot of the fleet is free. It ends as well when that copy fails for any reason or core refuses it: `start_failed`, with the failures in its message and no automatic retry. A second failed copy stays
                   %%> - every step is recorded before the next, behind the attempt's fence: a restart goes on from it, and a cancel or a newer attempt stops it. An automatic retry of a transient refusal is the same start request and gets no further copy; `task:start` after the start ended is a new one
                 end
               end

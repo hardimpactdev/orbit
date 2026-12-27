@@ -176,7 +176,7 @@ fn clone(project: i64, node: &str, template: &str) -> RestrictedClone {
             },
         }),
         preview: false,
-        excluded_node: None,
+        elsewhere: None,
     }
 }
 

@@ -1356,7 +1356,11 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     {
         crate::extensions::vm_capacity_raised(&op.node).await?;
     }
-    if released_incoming_task_slot {
+    // A refresh that ended without a verified replica leaves its node out of placement: a task start that waits for that
+    // node only checks again.
+    let lost_replica =
+        op.kind == orbit_proto::action::INSTANCE_REPLICA && op.status != Status::Succeeded;
+    if released_incoming_task_slot || lost_replica {
         crate::extensions::linux_task_capacity_changed().await?;
     }
     realtime::updated(Record::Operation(op.id)).await?;

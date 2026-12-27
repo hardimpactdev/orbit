@@ -112,9 +112,9 @@ use serde_json::{Map, Value, json};
 
 pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
 pub use host::{
-    AcceptedTaskTurn, ActionCheck, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
+    AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
-    DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume,
+    DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
     GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock, HostResult,
     InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts, OperationOutput,
     OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, PublishedPullRequest,

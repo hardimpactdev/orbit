@@ -63,8 +63,10 @@ pub(super) struct Placed {
     pub(super) ends: std::collections::VecDeque<CreateEnd>,
     /// The node of each create, in order.
     pub(super) created: Vec<String>,
-    /// How core refuses a placement that excludes a node.
-    pub(super) elsewhere: Option<Refusal>,
+    /// How core refuses to say whether another node is ready, or that none is.
+    pub(super) elsewhere: Option<Result<bool, Refusal>>,
+    /// How core refuses a queued start that excludes a node.
+    pub(super) lost: Option<Refusal>,
 }
 
 impl Placed {
@@ -74,7 +76,7 @@ impl Placed {
         let mut copy = self.copy.take().unwrap_or_else(|| InstanceFacts {
             id: INSTANCE + copies,
             project_id: clone.project,
-            node: if clone.excluded_node.as_deref() == Some("dev") {
+            node: if clone.elsewhere.as_ref().is_some_and(|e| e.node == "dev") {
                 "other".into()
             } else {
                 "dev".into()
@@ -1131,9 +1133,21 @@ impl Host for Fake {
     ) -> BoxFuture<'a, HostResult<()>> {
         let refusal = excluded.and_then(|_| {
             let placed = self.placed.lock().unwrap();
-            placed.as_ref().and_then(|placed| placed.elsewhere.clone())
+            placed.as_ref().and_then(|placed| placed.lost.clone())
         });
         Box::pin(async move { refusal.map_or(Ok(()), Err) })
+    }
+
+    fn other_linux_task_node<'a>(
+        &'a self,
+        _project: i64,
+        _node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        let answer = {
+            let placed = self.placed.lock().unwrap();
+            placed.as_ref().and_then(|placed| placed.elsewhere.clone())
+        };
+        Box::pin(async move { answer.unwrap_or(Ok(true)) })
     }
 
     fn instance_clone(
@@ -1153,6 +1167,17 @@ impl Host for Fake {
             if let Some(gate) = gate {
                 entered.notify_one();
                 gate.notified().await;
+            }
+            // Core commits the caller's claim with a fresh copy, and never for a copy it already holds.
+            let fresh = {
+                let placed = self.placed.lock().unwrap();
+                placed.as_ref().is_some_and(|placed| placed.copy.is_none())
+            };
+            if refusal.is_none()
+                && fresh
+                && let Some(elsewhere) = &clone.elsewhere
+            {
+                tasks::transaction((elsewhere.admitted)()).await?;
             }
             if refusal.is_none()
                 && let Some(placed) = self.placed.lock().unwrap().as_mut()

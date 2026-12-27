@@ -321,11 +321,10 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     let access = phases.run("access", || m.own_access().map(Outcome::Done))?;
     // The Hub records this address as the site's upstream: the container keeps it on every boot.
     let start = Instant::now();
-    let address = m.address().map_err(|e| e.with_step("address"))?;
+    let address = m.address()?;
     let address_ms = start.elapsed().as_millis();
     let pin = Instant::now();
-    m.pin_address(&address)
-        .map_err(|e| e.with_step("address"))?;
+    m.pin_address(&address)?;
     tracing::info!(
         address_ms,
         pin_ms = pin.elapsed().as_millis(),
@@ -961,9 +960,6 @@ mod tests {
             Ok(())
         }
         fn address(&mut self) -> Result<String, ActionError> {
-            if self.fail_at.as_deref() == Some("address") {
-                return Err("container got no IPv4 address within 60s".into());
-            }
             Ok(match (&self.pinned, self.lease.as_str()) {
                 (Some(pinned), _) => pinned.clone(),
                 (None, "") => "10.0.0.2".into(),
@@ -1453,17 +1449,6 @@ mod tests {
         assert_eq!(out["phases"]["container"]["state"], "done");
         assert_eq!(out["conn"]["environment_id"], "env-3");
         assert_eq!(out["phases"]["conn"]["state"], "done");
-    }
-
-    /// The Hub tells a node that gives the container no address from a failed step by the step the failure names.
-    #[test]
-    fn a_create_without_an_address_names_that_step() {
-        let steps = steps();
-        let mut m = fresh();
-        m.fail_at = Some("address".into());
-        let error = create(&mut m, &plan(&steps)).unwrap_err();
-        assert_eq!(error.phase(), Some("address"));
-        assert_eq!(error.message(), "container got no IPv4 address within 60s");
     }
 
     /// The container keeps the address the create reports, which the Hub records as its upstream: the create

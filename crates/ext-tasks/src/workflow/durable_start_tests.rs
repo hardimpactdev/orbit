@@ -1192,6 +1192,20 @@ mod start_failover_is_durable {
         assert_eq!((created(&fake), destroys(&fake)), (vec!["dev".into()], 1));
         queued_elsewhere(id).await;
 
+        // A deployment of the default holds the seed: the start keeps its place, where it hears of a lost node too.
+        let refuse = |code, message| {
+            let refusal = Some(Refusal::conflict(code, message));
+            placed(&fake, |placed| placed.lost = refusal);
+        };
+        let before = fake.operation_inputs().len();
+        refuse("instance.default_seed_in_flight", "The default deploys.");
+        lifecycle::start_linux_queued(&fake.host(), id)
+            .await
+            .unwrap();
+        assert_eq!(fake.operation_inputs().len(), before);
+        queued_elsewhere(id).await;
+        placed(&fake, |placed| placed.lost = None);
+
         // Core finds the other node full after all: the start waits again and still has its attempt.
         *fake.clone_refusal.lock().unwrap() = Some(Refusal::new(
             429,
@@ -1254,7 +1268,7 @@ mod start_failover_is_durable {
     ) {
         let (fake, id) = begin(&[BROKEN, BROKEN]).await;
         placed(&fake, |placed| {
-            placed.elsewhere = Some(Refusal::conflict("instance.no_eligible_task_node", "None."));
+            placed.elsewhere = Some(Ok(false));
         });
         resume(&fake).await;
         stopped(&fake, id, &["No other healthy Linux task node"]).await;
@@ -1323,8 +1337,7 @@ mod start_failover_is_durable {
         assert_eq!((created(&fake).len(), destroys(&fake)), (0, 1));
         queued_elsewhere(id).await;
 
-        // It stopped again after the claim, before core heard of the copy: that attempt is still the start's one.
-        failover::claim(id).await.unwrap();
+        // It stopped again before core admitted the other copy. Nothing was spent, so the start still takes it.
         drain(&fake, id).await;
         assert_eq!(created(&fake), ["other"]);
         binds(&fake, id, INSTANCE).await;
@@ -1411,7 +1424,7 @@ mod start_failover_is_durable {
     async fn a_transient_refusal_before_the_other_copy_keeps_the_one_attempt(_app: Application) {
         let (fake, id) = begin(&[BROKEN, BROKEN]).await;
         placed(&fake, |placed| {
-            placed.elsewhere = Some(Refusal::new(503, "internal", "Try again."));
+            placed.elsewhere = Some(Err(Refusal::new(503, "internal", "Try again.")));
         });
         resume(&fake).await;
         assert!(start_retry(id).await);
@@ -1428,5 +1441,81 @@ mod start_failover_is_durable {
         drain(&fake, id).await;
         stopped(&fake, id, &["node other, failed too"]).await;
         assert_eq!(created(&fake).len(), 2);
+    }
+
+    #[laravel::test(app = app)]
+    async fn an_admitted_other_copy_that_goes_away_is_not_made_again(_app: Application) {
+        // Its base lacks the merge of a blocker, as when the seed is behind. An ordinary start waits for a newer seed and
+        // clones again; this one already had its other copy.
+        let (fake, id) = begin(&[BROKEN, CreateEnd::Active]).await;
+        let blocker = task("completed", "task-blocker").await;
+        tasks_store::sql("UPDATE tasks SET merge_commit_sha = ?2, merged_at = 'now' WHERE id = ?1")
+            .unwrap()
+            .bind(blocker)
+            .bind(wake_tests::HEAD)
+            .statement()
+            .await
+            .unwrap();
+        tasks_store::sql(
+            "INSERT INTO task_dependencies (task_id, blocker_id, position) VALUES (?1, ?2, 0)",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(blocker)
+        .statement()
+        .await
+        .unwrap();
+        *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+            facts.starting_commit = Some(wake_tests::BASE.into());
+        }));
+        let pair = (wake_tests::HEAD.to_owned(), wake_tests::BASE.to_owned());
+        fake.ancestry.lock().unwrap().insert(pair, false);
+        resume(&fake).await;
+        queued_elsewhere(id).await;
+        drain(&fake, id).await;
+        stopped(
+            &fake,
+            id,
+            &[
+                "one other copy cannot run the task",
+                "does not contain the merge",
+            ],
+        )
+        .await;
+        assert_eq!((created(&fake).len(), destroys(&fake)), (2, 2));
+
+        // The same after a restart that came between the removal and the end of the start.
+        tasks_store::request_start(id, Utc::now()).await.unwrap();
+        crate::store::clear(id, Utc::now()).await.unwrap();
+        resume(&fake).await;
+        stopped(&fake, id, &["one other copy was removed"]).await;
+        assert_eq!(created(&fake).len(), 2);
+    }
+
+    #[laravel::test(app = app)]
+    async fn an_attempt_is_spent_only_with_the_admission_it_owns(_app: Application) {
+        let (fake, id) = begin(&[BROKEN]).await;
+        resume(&fake).await;
+        tasks_store::reserve_queued(id).await.unwrap();
+        // The attempt that asked core lost the start meanwhile: core admits nothing and nothing is spent.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.clone_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        tasks_store::clear_wait(id).await.unwrap();
+        let host = fake.host();
+        let resumed = laravel::task::spawn(async move {
+            lifecycle::resume_waiting(&host, None, lifecycle::Claim::Wait).await
+        });
+        fake.clone_entered.notified().await;
+        lifecycle::claim_for_test(id).await;
+        gate.notify_one();
+        resumed.await.unwrap().unwrap();
+        let done = last(&fake).await;
+        assert_eq!(
+            done.error_code.as_deref(),
+            Some(lifecycle::ATTEMPT_SUPERSEDED)
+        );
+        assert_eq!(created(&fake), ["dev"]);
+        assert!(!claimed(id).await);
+        assert!(tasks::find(id).await.unwrap().attention.is_none());
     }
 }

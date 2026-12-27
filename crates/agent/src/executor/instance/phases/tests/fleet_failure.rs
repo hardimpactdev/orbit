@@ -328,3 +328,53 @@ fn fleet_failure_preserves_existing_copies() {
         );
     }
 }
+
+/// What the Hub may read from a create that failed at its container, through the real Incus client and the text it
+/// wraps: only an answer that settles the matter lets a task start leave the node.
+#[test]
+fn only_a_definite_incus_answer_confirms_a_failed_container() {
+    use orbit_incus::fake::Fault;
+    use orbit_proto::create_failure::confirmed_cause;
+
+    const COPY: &str = "/1.0/instances";
+    const START: &str = "/1.0/instances/instance-3/state";
+    let failed = || Fault::Failed("no space left".into());
+    for (method, path, fault, code, confirmed) in [
+        ("POST", COPY, Fault::Refused(409), "incus.api_failed", false),
+        ("POST", COPY, Fault::Refused(500), "incus.api_failed", false),
+        ("POST", COPY, Fault::LostWait, "incus.api_failed", false),
+        ("POST", COPY, failed(), "incus.operation_failed", true),
+        ("PUT", START, Fault::Refused(503), "incus.api_failed", false),
+        ("PUT", START, Fault::LostWait, "incus.api_failed", false),
+        ("PUT", START, failed(), "incus.operation_failed", true),
+    ] {
+        let copy = ReplicaCopy::new();
+        copy.io.fail_next(method, path, fault.clone());
+        let (_, _, result) = provision(copy, false);
+        let error = result.unwrap_err();
+        assert_eq!(error.phase(), Some("container"), "{method} {fault:?}");
+        let text = error.message();
+        assert!(text.starts_with(&format!("container: {code}: ")), "{text}");
+        let cause = confirmed.then_some(code);
+        assert_eq!(confirmed_cause(&error), cause, "{method} {fault:?}: {text}");
+    }
+
+    // A busy host: the boot check's command times out or fails, and the wait for systemd wraps its text.
+    for code in [
+        "incus.operation_timeout",
+        "incus.api_failed",
+        "incus.operation_failed",
+    ] {
+        let read = || {
+            let detail = "exec".to_owned();
+            Err(super::super::super::incus::run_error(
+                "systemctl",
+                90,
+                orbit_incus::Failure { code, detail },
+            ))
+        };
+        let text = super::super::super::wait_systemd_with("c", Duration::ZERO, read).unwrap_err();
+        let error = ActionError::from(text).in_phase("container");
+        assert_eq!(confirmed_cause(&error), None, "{error}");
+    }
+}
