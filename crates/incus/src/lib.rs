@@ -93,7 +93,7 @@ pub use create::instance_create;
 pub use create::{Input as CreateRequest, Root as RootDisk};
 pub use device::device_ensure;
 pub use device::Input as DeviceRequest;
-pub use exec::{plain_path, Executed, Inner, Session};
+pub use exec::{encoded, plain_path, Executed, Inner, Session};
 pub use files::{FileInfo, FileKind, FileOwner, FilePath, FILE_NOT_REGULAR};
 pub use image::{AliasTarget, Builder, Power, RemoteImage};
 pub use instance::instance_ensure;
