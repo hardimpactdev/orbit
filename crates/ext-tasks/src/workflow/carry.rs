@@ -201,7 +201,8 @@ pub(crate) struct Binding {
     pub hosted_pending: bool,
 }
 
-/// The binding of `head`, or `None` for a head with a review of its own, whose reviewer saw its hosted results.
+/// The binding of `head`, or `None` for a head with a review of its own, whose draft
+/// verifies its hosted results before the review counts ([`Draft::needs_evidence`]).
 pub(crate) async fn binding(task: i64, head: &Commit) -> HostResult<Option<Binding>> {
     sql(
         "SELECT k.target_branch, coalesce(k.hosted_ci IN ('pending', 'red'), 0) FROM task_approval_carries k
@@ -335,9 +336,8 @@ async fn plan(host: &dyn Host, group: &Row, step: Move) -> HostResult<Option<Pla
         source: step.source,
         hosted: group
             .objectives
-            .iter()
-            .flatten()
-            .any(|item| item.requires_hosted_ci),
+            .as_deref()
+            .is_some_and(crate::objective::needs_hosted_ci),
         update: BaseUpdate {
             approved_base: original.base.clone(),
             approved: original.head.clone(),
@@ -508,7 +508,7 @@ pub(super) async fn delivered(host: &dyn Host, task: i64, workflow: &Workflow) -
         {
             return Ok(false);
         }
-        // The reviewer that would have waited for hosted results is not asked. `hosted_ci` keeps the requirement.
+        // No reviewer is asked. `hosted_ci` of the carry keeps the requirement for hosted results.
         if let Some(draft) = &mut current.review.draft {
             draft.reviewed = true;
             draft.needs_evidence = false;

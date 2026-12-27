@@ -680,15 +680,15 @@ async fn eligible_with(
     Ok(head)
 }
 
-/// Verifies the GitHub Actions jobs behind the settled `ci` of a carried head, green or red, against their latest
-/// attempts, for an objective that needs hosted CI, and records it. No reviewer sees these results, so a commit status or
-/// another App's check never stands in for them, and neither does a head without any check.
+/// Verifies the GitHub Actions jobs behind the settled `ci` of a head, green or red, against their latest attempts, for an
+/// objective that needs hosted CI. It records them for a carried head and answers their results. No reviewer sees these, so
+/// a commit status or another App's check never stands in for them, and neither does a head without any check.
 async fn verify_hosted(
     task: i64,
     repository: &Repository,
     repository_id: Option<u64>,
     ci: &Ci,
-) -> HostResult<()> {
+) -> HostResult<String> {
     let id = repository_id.ok_or_else(outside_task)?;
     let (host, _) = resolve_services().await?;
     let evidence = host
@@ -702,7 +702,8 @@ async fn verify_hosted(
     } else {
         crate::workflow::CiOutcome::Red
     };
-    crate::workflow::carry::hosted_verified(task, &ci.head, outcome).await
+    crate::workflow::carry::hosted_verified(task, &ci.head, outcome).await?;
+    Ok(evidence)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

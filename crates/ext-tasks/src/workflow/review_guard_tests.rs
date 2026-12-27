@@ -1640,43 +1640,114 @@ pub(super) async fn publish(task: i64, head: &Commit) {
     assert!(!should_publish(task).await.unwrap());
 }
 
-#[laravel::test(app = super::wake_tests::app)]
-async fn task_objective_hosted_review_waits_for_exact_evidence_even_when_red(_app: Application) {
+/// A task with an objective that needs hosted CI.
+async fn hosted_task() -> i64 {
     let mut group = group_task().await;
     group.objectives.as_mut().unwrap()[0].requires_hosted_ci = true;
     tasks_store::save(&group, Utc::now()).await.unwrap();
-    let task = group.id;
+    group.id
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn hosted_objective_review_runs_beside_ci_and_joins_only_verified_green(_app: Application) {
+    let task = hosted_task().await;
     let head = publish_checked(task, 1).await;
+    assert!(draft(task).await.unwrap().unwrap().needs_evidence);
+    assert!(dispatch_pending(task).await.unwrap());
+    let prompt = reviewer_turn(task).await.2;
+    assert!(prompt.contains(HOSTED_CI_INSTRUCTION), "{prompt}");
+
+    // The approval stands and waits for CI. Results of another head, or green ones nobody verified, never join it.
+    review(task, "approved", &approval_of(&head)).await;
+    assert!(!dispatch_pending(task).await.unwrap());
+    assert!(waits_on_hosted_ci(task).await.unwrap());
     observe_ci(task, &sha(2), CiOutcome::Green, Some("stale"))
         .await
         .unwrap();
-    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
-    assert!(!dispatch_pending(task).await.unwrap());
-    for _ in 0..2 {
-        observe_ci(task, &head, CiOutcome::Red, Some("tests failed in job 42"))
+    for unverified in [None, Some(" ")] {
+        observe_ci(task, &head, CiOutcome::Green, unverified)
             .await
             .unwrap();
+        assert!(!join(task, &head, None).await.unwrap());
+        assert!(ready(task, &head).await.is_err());
     }
-    let prompt = reviewer_turn(task).await.2;
-    assert_eq!(prompt.matches("tests failed in job 42").count(), 1);
-    assert!(!prompt.contains("stale"));
-    assert!(dispatch_pending(task).await.unwrap());
-    review(task, "red", &approval_of(&head)).await;
-    assert!(join(task, &head, Some("tests failed")).await.unwrap());
-    let next = publish_checked(task, 2).await;
-    assert!(!dispatch_pending(task).await.unwrap());
-    observe_ci(
-        task,
-        &next,
-        CiOutcome::Green,
-        Some("tests passed in job 43"),
-    )
-    .await
-    .unwrap();
-    review(task, "green", &approval_of(&next)).await;
-    assert!(join(task, &next, None).await.unwrap());
+    assert!(approved_review(task).await.unwrap().is_none());
+
+    observe_ci(task, &head, CiOutcome::Green, Some("tests passed"))
+        .await
+        .unwrap();
+    assert!(join(task, &head, None).await.unwrap());
+    assert_eq!(approved_review(task).await.unwrap().unwrap().commit, head);
+    assert!(!dispatch_pending(task).await.unwrap(), "no second review");
+    ready(task, &head).await.unwrap();
     assert!(flagged(task).await.is_none());
-    assert_eq!(approved_review(task).await.unwrap().unwrap().commit, next);
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn hosted_objective_joins_red_ci_as_any_draft_and_verifies_a_later_green_again(
+    _app: Application,
+) {
+    let task = hosted_task().await;
+    let head = publish_checked(task, 1).await;
+    observe_ci(task, &head, CiOutcome::Green, Some("passed"))
+        .await
+        .unwrap();
+    // CI fails while the reviewer works. The repair waits for its verdict.
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    assert!(!join(task, &head, Some("tests failed")).await.unwrap());
+    assert!(dispatch_pending(task).await.unwrap());
+    // A green rerun counts only once its own jobs are verified.
+    observe_ci(task, &head, CiOutcome::Green, None)
+        .await
+        .unwrap();
+    let waiting = draft(task).await.unwrap().unwrap();
+    assert!(waiting.needs_evidence && waiting.ci == Some(CiOutcome::Red));
+    review(task, "red", &changes_on(&head, "missing validation")).await;
+    assert!(join(task, &head, Some("tests failed")).await.unwrap());
+    let prompt = implementer_prompt(task).await;
+    assert!(prompt.contains("tests failed") && prompt.contains("missing validation"));
+
+    // The repaired head needs hosted CI again, and its review starts at once.
+    let next = publish_checked(task, 2).await;
+    assert!(draft(task).await.unwrap().unwrap().needs_evidence);
+    assert!(dispatch_pending(task).await.unwrap());
+    review(task, "changes", &changes_on(&next, "missing validation")).await;
+    let rejected = draft(task).await.unwrap().unwrap();
+    assert!(rejected.return_findings() && rejected.ci.is_none());
+    assert!(
+        tasks::transaction(return_findings(task, &next, None))
+            .await
+            .unwrap()
+            || flagged(task).await.is_some()
+    );
+    assert!(draft(task).await.unwrap().is_none());
+}
+
+/// Before reviews ran beside hosted CI, a draft was saved with `needs_evidence` and an unsent reviewer.
+#[laravel::test(app = super::wake_tests::app)]
+async fn hosted_draft_saved_by_an_earlier_hub_dispatches_its_review(_app: Application) {
+    let task = hosted_task().await;
+    let head = publish_checked(task, 1).await;
+    change(
+        "UPDATE task_workflows SET state = json_set(state, '$.review.draft', json(?2)) WHERE task_id = ?1",
+        task,
+        json!({"head": head, "needs_evidence": true, "ci": null, "reviewed": false, "ready": false})
+            .to_string(),
+    )
+    .await;
+    assert!(dispatch_pending(task).await.unwrap());
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let group = tasks::find(task).await.unwrap();
+    assert!(matches!(
+        recovery(task, &workflow, &group).await.unwrap(),
+        Recovery::Dispatch
+    ));
+    // It still cannot count green CI that was not verified.
+    review(task, "approved", &approval_of(&head)).await;
+    observe_ci(task, &head, CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(!join(task, &head, None).await.unwrap());
 }
 
 #[laravel::test(app = super::wake_tests::app)]

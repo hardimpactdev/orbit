@@ -824,14 +824,15 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
         let recovered = settled(&app, id, task).await;
         assert_eq!(recovered.result.unwrap()["outcome"], "already_published");
-        assert_eq!(runs(&s,rpc::kind::TASK_TURN).len(),1);
+        crate::extensions::settle_background().await;
+        // The review starts while hosted CI still runs.
+        assert_eq!(runs(&s,rpc::kind::TASK_TURN).len(),2);
         github.lock().unwrap().moved_green=true;
         let queue=app.resolve::<dyn TaskMergeQueue>().await;
         queue.task_published(task).await.unwrap();
         let review = runs(&s, rpc::kind::TASK_TURN).pop().unwrap();
         let prompt=review["prompt"].as_str().unwrap();
-        assert!(prompt.contains("verified checkout") && prompt.contains("attempt 1"));
-        assert!(!prompt.contains("syntheticprivatevalue"));
+        assert!(prompt.contains("runs alongside this review"));
         assert!(
             review["prompt"]
                 .as_str()
@@ -2079,6 +2080,87 @@ pub(super) async fn checked_publication(
     );
     flagged_publication(app, s, task).await;
     park_refused(app, task, instance).await;
+}
+
+/// An objective that needs hosted CI: the review of a published draft starts while CI is pending, also on a draft an
+/// earlier Hub saved with an unsent reviewer. Its verdict waits for verified green jobs to make the draft Ready, or
+/// returns its findings at once.
+async fn hosted_draft_reviewed_beside_ci(approves: bool) {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), fixup_conflict_node, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
+        db::sql("UPDATE tasks SET objectives=json_set(objectives,'$[0].requires_hosted_ci',json('true')) WHERE id=?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        accepted(&s, "issue_comment", &fix_comment(70, &format!("/fix {REQUEST}")), "scheduled").await;
+        crate::api::tests::task_settled(&app, task).await;
+        checked_publication(&app, &s, task, instance, MOVED).await;
+        landed_draft(task, &github).await;
+        db::sql("UPDATE task_workflows SET state=json_set(state,'$.review.draft.needs_evidence',json('true')) WHERE task_id=?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        // Actions still runs on the head.
+        reconcile::tick().await;
+        crate::extensions::settle_background().await;
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["target"]["commit"], MOVED);
+        let verdict = if approves {
+            json!({"commit":MOVED, "verdict":"approved", "blocking_findings":[], "title":"Fix", "body":"Reviewed",
+                "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]})
+        } else {
+            json!({"commit":MOVED, "verdict":"changes_requested",
+                "blocking_findings":[{"category":"regression","description":"Handle empty checkout paths."}]})
+        };
+        observe(&s, instance, "mcp:review:reviewer", verdict).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, task).await;
+        reconcile::tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        if !approves {
+            assert_eq!(turns.len(), 3, "the findings do not wait for CI");
+            assert!(turns[2]["prompt"].as_str().unwrap().contains("Handle empty checkout paths."));
+            return;
+        }
+        assert_eq!(turns.len(), 2);
+        // Green without an Actions job of this head keeps the draft.
+        let refresh = async || {
+            reconcile::tick().await;
+            crate::extensions::settle_background().await;
+        };
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = Some(json!({"total_count":0,"check_runs":[]}));
+            gh.status_page = Some(json!({"sha":MOVED,"total_count":1,"statuses":[{"context":"test","state":"success"}]}));
+        }
+        refresh().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = None;
+            gh.status_page = None;
+            gh.moved_green = true;
+            gh.actions = vec![("verify","completed",Some("success"))];
+            gh.logs.insert("verify", Ok("verified".into()));
+        }
+        refresh().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 1);
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 2, "no second review");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hosted_draft_approved_before_ci_becomes_ready_on_verified_green_without_a_second_review() {
+    hosted_draft_reviewed_beside_ci(true).await;
+}
+
+#[tokio::test]
+async fn hosted_draft_rejected_before_ci_returns_findings_at_once() {
+    hosted_draft_reviewed_beside_ci(false).await;
 }
 
 async fn conflicted_fixup(correction: bool) {

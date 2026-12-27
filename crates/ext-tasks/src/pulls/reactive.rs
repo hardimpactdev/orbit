@@ -603,9 +603,9 @@ async fn candidate(
             return Ok(None);
         }
     }
-    // A reviewer that needs no hosted evidence may already be in Conn after an interrupted
+    // The review runs alongside CI. A reviewer may already be in Conn after an interrupted
     // dispatch. Reconcile that request ID so its receipt can settle.
-    if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
+    if !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
         if crate::workflow::draft(task).await?.as_ref() == Some(draft)
             && !super::blocked(&crate::tasks::find(task).await?)
@@ -613,8 +613,8 @@ async fn candidate(
             crate::workflow::dispatch_with_host(host, task).await?;
         }
     }
-    // A carried approval of an objective that needs hosted CI counts only with verified jobs of this very head.
-    let hosted = crate::workflow::carry::hosted_pending(task, head).await?;
+    // An approval of an objective that needs hosted CI, carried or not, counts only with verified jobs of this very head.
+    let hosted = draft.needs_evidence || crate::workflow::carry::hosted_pending(task, head).await?;
     // GitHub may suppress all pull_request runs on a conflicted head.
     // Hand it to conflict_event for a second read under the task lock.
     if pull.mergeable == Some(false) {
@@ -655,31 +655,18 @@ async fn candidate(
         }
         (Some(ci), super::red_ci::Early::default())
     };
-    // Red CI must clear the infrastructure and shared-base holds before
-    // red_ci::checks can fetch evidence for a waiting reviewer.
-    let evidence = if let Some(ci) = ci.as_ref().filter(|ci| ci.green && draft.needs_evidence) {
-        let id = pull
-            .base
-            .repo
-            .as_ref()
-            .map(|repo| repo.id)
-            .ok_or_else(outside_task)?;
-        Some(
-            host.github_review_evidence(project, id, head.clone(), ci.action_checks()?)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
-    if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green)
-        && let Err(refusal) = super::verify_hosted(task, repository, repository_id, ci).await
-    {
-        if RECORDED.contains(&refusal.code) {
-            refuse(reviews, task, refusal.code).await?;
-            return Ok(None);
+    // Red CI must clear the infrastructure and shared-base holds before red_ci::checks verifies it.
+    let mut evidence = None;
+    if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green) {
+        let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
+        match super::verify_hosted(task, repository, repository_id, ci).await {
+            Ok(verified) => evidence = Some(verified),
+            Err(refusal) if RECORDED.contains(&refusal.code) => {
+                refuse(reviews, task, refusal.code).await?;
+                return Ok(None);
+            }
+            Err(refusal) => return Err(refusal),
         }
-        return Err(refusal);
     }
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
@@ -766,9 +753,6 @@ async fn candidate(
         evidence.as_deref(),
     )
     .await?;
-    if draft.needs_evidence {
-        crate::workflow::dispatch_with_host(host, task).await?;
-    }
     if ci.green {
         state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
         problem::settle(task, Decision::BaseRepair, None).await?;
@@ -944,10 +928,15 @@ async fn reconcile_task(
             && !recorded.evicted_for_ci(&head)
     }) {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        // A carried head that needs hosted CI has shown none to a reviewer, so its rerun must be verified first.
+        // No reviewer saw the results of a head that needs hosted CI, so its rerun must be verified first.
+        let hosted = crate::tasks::find(task)
+            .await?
+            .objectives
+            .as_deref()
+            .is_some_and(crate::objective::needs_hosted_ci);
         let verified = ci.settled()
             && ci.green
-            && (!crate::workflow::carry::hosted_pending(task, &head).await?
+            && (!hosted
                 || super::verify_hosted(
                     task,
                     repository,
