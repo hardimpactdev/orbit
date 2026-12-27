@@ -415,7 +415,13 @@ async fn resume(task: i64, retry: &Retry, now: DateTime<Utc>) -> HostResult<bool
         turn_failures::retried(task, run).await?;
     }
     if active.correcting {
-        remind(task, active, RESUME_CORRECTION_INSTRUCTION).await?;
+        remind(
+            task,
+            active,
+            RESUME_CORRECTION_INSTRUCTION,
+            &workflow.review.history.inventory(),
+        )
+        .await?;
     } else {
         active.queue_prompt(CONTINUE_PROMPT.to_owned());
     }

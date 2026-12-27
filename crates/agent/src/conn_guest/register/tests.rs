@@ -12,7 +12,7 @@ const SID: &str = "0b6f1f0e-3c2a-4b8e-9d4f-2a1b3c4d5e6f";
 const ENV: &str = "8d2c7a51-6f0e-4c1b-a9e3-5b7d1f2e4c60";
 const TOKEN: &str = "admin-secret-token-7f3a";
 const BIN: &str = "/usr/local/bin/conn-server";
-const STATE: &str = "/home/nick/.t3/userdata";
+const STATE: &str = "/home/nick/.conn/userdata";
 const WG: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 
 #[derive(Default)]

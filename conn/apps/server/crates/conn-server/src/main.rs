@@ -61,7 +61,7 @@ fn main() -> ExitCode {
         };
         if has_flag_before_separator(&raw_args, &["--version", "-V"]) {
             println!(
-                "conn-server {} (T3 server {} contract, contract digest {})",
+                "conn-server {} (upstream server {} contract, contract digest {})",
                 env!("CARGO_PKG_VERSION"),
                 conn_server::environment::CONTRACT_SERVER_VERSION,
                 conn_contract::contract_digest()

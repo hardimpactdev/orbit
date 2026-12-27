@@ -150,9 +150,9 @@ fn is_internal_checkpoint_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains("conn-checkpoint-index-")
         || s.contains("/.git/refs/conn")
-        || s.contains("\\.git\\refs\\t3")
+        || s.contains("\\.git\\refs\\conn")
         || s.contains("/.git/logs/refs/conn")
-        || s.contains("\\.git\\logs\\refs\\t3")
+        || s.contains("\\.git\\logs\\refs\\conn")
         || s.contains("/.git/objects")
         || s.contains("\\.git\\objects")
         || s.ends_with("/.git")

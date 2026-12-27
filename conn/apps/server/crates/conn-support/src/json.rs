@@ -1,4 +1,4 @@
-//! JSON helpers ported from `@t3tools/shared/schemaJson`.
+//! JSON helpers ported from upstream's shared `schemaJson`.
 
 /// `fromLenientJson`: comments and trailing commas outside strings are dropped first.
 pub fn parse_lenient<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {

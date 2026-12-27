@@ -27,7 +27,7 @@ pub struct PairCommand {
     #[arg(long = "ttl", value_parser = parse_ttl_arg)]
     pub ttl: Option<u64>,
     /// Human-readable label for the pairing credential.
-    #[arg(long = "label", default_value = "t3 pair")]
+    #[arg(long = "label", default_value = "conn-server pair")]
     pub label: String,
 }
 
@@ -57,7 +57,7 @@ impl PairCommand {
         .map_err(|e| laravel::Error::msg(e.to_string()))?
         .map_err(laravel::Error::msg)?;
 
-        let label = issued.label.as_deref().unwrap_or("t3 pair");
+        let label = issued.label.as_deref().unwrap_or("conn-server pair");
         let url = format!("{origin}/pair#token={}", issued.code);
         console.line(format!("Pairing with {label} ({origin})."));
         console.line("");

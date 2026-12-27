@@ -686,8 +686,12 @@ async fn prompt(
             base,
             round,
             repair,
+            target_branch,
             supersedes,
-        } => (*target, Some((commit, base, round, repair, supersedes))),
+        } => (
+            *target,
+            Some((commit, base, round, repair, target_branch, supersedes)),
+        ),
         target => (target, None),
     };
     let restricted = review.is_some();
@@ -749,7 +753,7 @@ async fn prompt(
         "mode": "queue",
         "clientRequestId": call.request_id
     });
-    let send = if let Some((commit, base, round, repair, supersedes)) = review {
+    let send = if let Some((commit, base, round, repair, target_branch, supersedes)) = review {
         let ready: serde_json::Value = tool(
             mcp,
             "orbit_review_ready",
@@ -763,6 +767,7 @@ async fn prompt(
         args["base"] = json!(base);
         args["round"] = json!(round);
         args["repair"] = json!(repair);
+        args["targetBranch"] = json!(target_branch);
         "orbit_review_send"
     } else {
         "conn_thread_send"
@@ -1019,6 +1024,7 @@ fn task_refusal(content: &serde_json::value::RawValue) -> Option<String> {
     let code = match marker.code.as_str() {
         "model_refused" => orbit_proto::rpc::TASK_MODEL_REFUSED,
         "effort_refused" => orbit_proto::rpc::TASK_EFFORT_REFUSED,
+        "repair_scope_refused" => orbit_proto::rpc::REVIEW_UNAVAILABLE,
         _ => return None,
     };
     safe_refusal(&marker.message).then(|| {
@@ -1197,6 +1203,7 @@ mod tests {
                 base: Commit::parse(&"2".repeat(40)),
                 round: Commit::parse(&"3".repeat(40)),
                 repair: Commit::parse(&"4".repeat(40)),
+                target_branch: Some("main".into()),
                 supersedes: Some("old".into()),
             },
             prompt: "Review".into(),
@@ -1267,6 +1274,7 @@ mod tests {
                     assert_eq!(args["base"], "2".repeat(40));
                     assert_eq!(args["round"], "3".repeat(40));
                     assert_eq!(args["repair"], "4".repeat(40));
+                    assert_eq!(args["targetBranch"], "main");
                     assert_eq!(args["clientRequestId"], request_id.to_string());
                 }
                 "orbit_review_launch" => assert_eq!(args["runtimeMode"], "approval-required"),

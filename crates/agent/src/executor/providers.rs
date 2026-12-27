@@ -482,15 +482,11 @@ fn read_process(
             })
             .transpose()
     };
-    // `CONN_*` first; a Conn Server from before the rename still runs with the `T3CODE_*` names.
-    let either = |name, legacy| match value(name)?.filter(|v| !v.is_empty()) {
-        Some(found) => Ok(Some(found)),
-        None => value(legacy),
-    };
+    let named = |name| Ok::<_, Unready>(value(name)?.filter(|v| !v.is_empty()));
     let listener = Listener::parse(
         &args,
-        either("CONN_HOST", "T3CODE_HOST")?.as_deref(),
-        either("CONN_PORT", "T3CODE_PORT")?.as_deref(),
+        named("CONN_HOST")?.as_deref(),
+        named("CONN_PORT")?.as_deref(),
     )
     .map_err(|_| Unready::unavailable("listener"))?;
     Ok(Process {

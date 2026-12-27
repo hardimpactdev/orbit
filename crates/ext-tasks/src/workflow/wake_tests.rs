@@ -2410,11 +2410,10 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     _app: Application,
 ) {
     let group = task_with_instance().await;
-    // The reviewer requested changes three times: the implementer's next turn is held for task:start.
+    // The reviews stopped with unresolved blockers: the implementer's next turn is held for task:start.
     let mut workflow = queue(&group, Role::Implementer, None, "Fix the findings.")
         .await
         .unwrap();
-    workflow.review.count = REVIEW_LIMIT;
     workflow.review.held = true;
     store::save(group.id, &workflow).await.unwrap();
     tasks_store::flag(
@@ -2449,7 +2448,6 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
     assert!(!workflow.review.held);
-    assert_eq!(workflow.review.count, REVIEW_LIMIT);
     assert!(turn_accepted(&workflow));
 }
 
@@ -5814,6 +5812,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
                 context::ConflictScope::Draft,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap(),
@@ -6353,7 +6352,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
             round: true,
             merge_base: Some(&incoming_base),
             conflict_scope: context::ConflictScope::Draft,
-            rejected: Some(&rejected),
+            history: None,
             prior_approved: None,
             check: None,
         },
@@ -6380,7 +6379,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
             round: true,
             merge_base: Some(&incoming_base),
             conflict_scope: context::ConflictScope::Draft,
-            rejected: None,
+            history: None,
             prior_approved: None,
             check: None,
         },

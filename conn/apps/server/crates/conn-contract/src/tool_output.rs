@@ -991,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn the_retired_names_do_not_resolve() {
+    fn only_conns_own_names_resolve() {
         for name in [
             "mcp__conn__html_render",
             "conn.html_render",
@@ -1005,16 +1005,16 @@ mod tests {
             );
         }
         for name in [
-            "mcp__t3-code__html_render",
-            "mcp__t3_code_direct__html_render",
-            "t3-code.html_render",
-            "t3code:html_render",
-            "mcp_t3_code_html_render",
-            "t3-code-thread_1_html_render",
-            "t3_thread_send",
-            "mcp__conn__t3_thread_send",
-            "conn.t3_thread_send",
-            "conn-thread_1_t3_thread_send",
+            "mcp__other-app__html_render",
+            "mcp__other_app_direct__html_render",
+            "other-app.html_render",
+            "otherapp:html_render",
+            "mcp_other_app_html_render",
+            "other-app-thread_1_html_render",
+            "other_thread_send",
+            "mcp__conn__other_thread_send",
+            "conn.other_thread_send",
+            "conn-thread_1_other_thread_send",
         ] {
             assert_eq!(resolve_conn_mcp_tool_id(name), None, "{name}");
         }

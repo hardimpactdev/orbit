@@ -2,7 +2,7 @@
 
 use conn_provider::DesktopAccess;
 
-/// `T3_CODE_ORCHESTRATION_SECTIONS` (`orchestrationInstructions.ts`).
+/// The orchestration sections (`orchestrationInstructions.ts`).
 pub const ORCHESTRATION: &str = r#"## Conn orchestration
 
 Ordinary coding tasks need no Conn tools.
@@ -51,7 +51,7 @@ pub(crate) fn visual_instructions(desktop: DesktopAccess) -> String {
     }
 }
 
-/// `T3_CODE_BROWSER_TOOL_INSTRUCTIONS`.
+/// The browser tools' text.
 pub const BROWSER_TOOLS: &str = r#"
 
 ## Conn browser
@@ -59,7 +59,7 @@ pub const BROWSER_TOOLS: &str = r#"
 When browser work was asked, `preview_*` is the browser you share with the user: for multi-step goals (searching, filtering, navigating, form flows), prefer `preview_run` first (pass `url` and known text values in `inputs`); otherwise `preview_status` first, then `preview_open` if no tab can be automated. Prefer `preview_snapshot` (`compact: true`) and snapshot locators over coordinates. Use `submit: true` on `preview_act` type only when you intend to press Enter. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
 "#;
 
-/// `T3_CODE_DEVICE_TOOL_INSTRUCTIONS`.
+/// The device tools' text.
 pub const DEVICE_TOOLS: &str = r#"## Conn devices
 
 When a task needs an iOS Simulator or Android Emulator, use the device tools. They reach the Macs whose devices the user lets agents use.

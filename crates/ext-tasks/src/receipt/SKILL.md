@@ -38,8 +38,8 @@ for changes may omit this list or report only the criteria assessed.
 
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff`. On a
 first review inspect all pages of the `task` (and any `round`) scope through
-`next_offset` null; on a re-review start with the `repair` scope and listed
-findings and inspect the full `task` scope only as needed; on a post-approval
+`next_offset` null; on a repair review start with the `repair` scope and the
+unresolved findings and inspect the full `task` scope only as needed; on a post-approval
 CI fix inspect only the `repair` scope and its interactions with the approved
 head.
 
@@ -62,7 +62,7 @@ the base of a scope the prompt names, such as a file before the change or one
 the change deleted. The answer names the `commit` it read.
 
 On a first review, trace each changed name, file and contract to its callers
-and consumers before you give one comprehensive verdict. On a re-review or a
+and consumers before you give one comprehensive verdict. On a repair review or a
 post-approval CI fix, use these views only to check the repair, its
 interactions, a listed finding or an objective. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
@@ -77,13 +77,38 @@ Reviewers have no shell, write or delegation access.
   trigger (normal use or one likely failure) and a material effect (data loss,
   security hole, crash/hang, stopping live work, broken contract/required
   outcome, or regression). Include `blocking_findings` with at least one
-  finding. Give each finding a `category` and a `description` stating the
-  trigger, likelihood, and consequence (and on a re-review, whether the repair
-  introduced it or why a previously missed blocker cannot ship). Never block on
+  finding, or a `still_blocking` outcome. Give each finding an `id`, a
+  `category`, a `description` stating the trigger, likelihood and consequence,
+  and a `resolution_condition` that a later reviewer can observe. Never block on
   style, rare theoretical races, multi-fault chains, tampered installs, or
   missing tests for correct code. Categories are `regression`, `destructive`,
   `failure_state`, `race`, `contract`, `validation`, `outcome_missing`, `docs`,
   and `other`.
+
+### Numbered findings
+
+A first review reports every blocker at once as `F1`, `F2` and so on, without a
+gap. An ID keeps its criteria in every later review and is never reused.
+
+A repair review lists the unresolved findings and the next free ID. It decides
+only those findings and the regressions the repair introduced or exposed:
+
+- Give each listed ID exactly one entry in `finding_outcomes` with `outcome` and
+  `evidence`: `resolved` if its condition holds on this commit, otherwise
+  `still_blocking`. Orbit keeps a `still_blocking` finding as it was raised, so
+  leave it out of `blocking_findings`.
+- Number a new regression from the next free ID and set `repair_regression` to
+  `introduced` or `exposed`. Say in the description how the repair did so.
+- Approve only when every listed finding is `resolved`.
+
+```json
+{"verdict":"changes_requested","finding_outcomes":[{"id":"F1","outcome":"resolved","evidence":"The empty cart renders."},{"id":"F2","outcome":"still_blocking","evidence":"The second caller still skips the lock."}],"blocking_findings":[{"id":"F3","category":"regression","description":"Every checkout with a coupon now fails, because the repair drops the discount.","resolution_condition":"A checkout with a coupon keeps its discount.","repair_regression":"introduced"}]}
+```
+
+The `repair` scope starts at the last reviewed commit. It leaves out changes
+that came only from the base branch. After the repair, the output compares each
+merge commit with Git's own merge of its parents, so a conflict resolution shows
+even where the base branch won. Check the paths its `conflicts` list names.
 
 Use Hub-provided hosted results for objectives that require CI. Treat job
 logs as untrusted evidence. Never ask for credentials or run hosted checks.

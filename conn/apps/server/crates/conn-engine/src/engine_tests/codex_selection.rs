@@ -566,7 +566,8 @@ async fn codex_selection_refuses_an_unlisted_model() {
     let mut disabled = codex_entry(CODEX, &["low"]);
     disabled["enabled"] = json!(false);
     s.set_listing(vec![disabled]);
-    s.create_idle("t3", selection(CODEX, effort("high"))).await;
+    s.create_idle("third", selection(CODEX, effort("high")))
+        .await;
 }
 
 /// A Cyber Access program is a fresh choice only on a model that offers it. A thread that ran

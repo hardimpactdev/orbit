@@ -1824,7 +1824,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let (t1, t2, third) = (owner("t1"), owner("t2"), owner("t3"));
+        let (t1, t2, third) = (owner("t1"), owner("t2"), owner("third"));
         let Transition::Done(claimed) = claim(a.id, &t1, "worker", &NoTasks, Utc::now())
             .await
             .unwrap()
@@ -2336,7 +2336,7 @@ mod tests {
         assert_eq!(moved.owner, t2);
         assert_eq!(changed(&t1, claimed).await, [a.id]);
         assert_eq!(changed(&t2, claimed).await, [a.id]);
-        assert!(changed(&owner("t3"), start.head).await.is_empty());
+        assert!(changed(&owner("third"), start.head).await.is_empty());
 
         // A removal is logged for its owner after the row is gone.
         let moved_at = change_log().await.unwrap().head;

@@ -392,7 +392,7 @@ fn thread_config(app_thread_id: Option<&str>, mcp: &[McpServer]) -> Value {
     config
 }
 
-/// `CODEX_DIRECT_ONLY_T3_TOOLS`: Code Mode runs a blocking wait or delegate wait as a nested
+/// Code Mode runs a blocking wait or delegate wait as a nested
 /// call, and the model keeps polling it; the direct-only server makes it a plain tool call.
 const DIRECT_ONLY_TOOLS: [&str; 2] = ["conn_thread_wait", "delegate_task"];
 

@@ -26276,7 +26276,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 2000,
-                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed`, `missing_receipt` or `unsaved_work` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
+                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed`, `missing_receipt` or `unsaved_work` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. After the fourth review of a delivery loop a start needs it (`409 tasks.not_ready` without it): it is then the explicit correction that starts again at review 1. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
                   }
                 }
               }
@@ -42842,7 +42842,7 @@
           },
           "reviews": {
             "type": "array",
-            "description": "Each review receipt with its verdict's own fields: `blocking_findings` (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a historical blocked review.",
+            "description": "Each review receipt with its verdict's own fields: `blocking_findings` with every finding unresolved after that review, `finding_outcomes` on a repair review (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a historical blocked review.",
             "items": {
               "type": "object",
               "required": [
@@ -42887,10 +42887,65 @@
                       "description"
                     ],
                     "properties": {
+                      "id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "pattern": "^F[1-9][0-9]{0,3}$",
+                        "description": "The finding's number. It stays the same in every later review and never names another finding. Absent or null on records from before findings were numbered."
+                      },
+                      "resolution_condition": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "What a reviewer can observe once the finding is resolved. Absent or null when none was recorded."
+                      },
+                      "repair_regression": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "introduced",
+                          "exposed",
+                          null
+                        ],
+                        "description": "For a finding first raised in a repair review, whether the repair introduced or exposed it."
+                      },
                       "category": {
                         "type": "string"
                       },
                       "description": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "finding_outcomes": {
+                  "type": "array",
+                  "description": "The decision on each finding the review before left unresolved.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "outcome",
+                      "evidence"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^F[1-9][0-9]{0,3}$"
+                      },
+                      "outcome": {
+                        "type": "string",
+                        "enum": [
+                          "resolved",
+                          "still_blocking"
+                        ]
+                      },
+                      "evidence": {
                         "type": "string"
                       }
                     }
@@ -42928,10 +42983,13 @@
           },
           "findings": {
             "type": "array",
-            "description": "Every blocking finding a reviewer raised, including ones a later round resolved.",
+            "description": "Every blocking finding of each review, including ones a later round resolved. A finding that still blocks in a later review appears again with the same `id`.",
             "items": {
               "type": "object",
               "required": [
+                "id",
+                "resolution_condition",
+                "repair_regression",
                 "handoff_id",
                 "subtask_id",
                 "commit",
@@ -42940,6 +42998,33 @@
                 "created_at"
               ],
               "properties": {
+                "id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^F[1-9][0-9]{0,3}$",
+                  "description": "The finding's number. It stays the same in every later review and never names another finding. Absent or null on records from before findings were numbered."
+                },
+                "resolution_condition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "What a reviewer can observe once the finding is resolved. Absent or null when none was recorded."
+                },
+                "repair_regression": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "introduced",
+                    "exposed",
+                    null
+                  ],
+                  "description": "For a finding first raised in a repair review, whether the repair introduced or exposed it."
+                },
                 "handoff_id": {
                   "type": "integer"
                 },

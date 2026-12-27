@@ -74,11 +74,9 @@ pub struct ClaudeConfig {
     /// query alive. Upstream: 4 hours.
     pub idle_max_hold: Duration,
     /// Text appended to the system prompt when the session has a `conn` MCP server
-    /// (`T3_CODE_ORCHESTRATION_INSTRUCTIONS` and the adapter's own texts in TS;
-    /// `conn_mcp::CLAUDE_INSTRUCTIONS`).
+    /// (`conn_mcp::CLAUDE_INSTRUCTIONS`).
     pub mcp_instructions: Option<String>,
-    /// `T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH` (`conn_mcp::DEVICE_INSTRUCTIONS`), for
-    /// a session with the device tools.
+    /// `conn_mcp::DEVICE_INSTRUCTIONS`, for a session with the device tools.
     pub device_instructions: Option<String>,
     /// The SDK helper. Default: [`HelperCommand::discover`].
     pub helper: HelperCommand,
@@ -102,7 +100,7 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_IDLE_MAX_HOLD: Duration = Duration::from_secs(4 * 60 * 60);
 /// The MCP server name whose tools are allowed without asking.
 pub const CONN_MCP_SERVER: &str = "conn";
-/// `CLAUDE_T3_MCP_TOOL_WILDCARD`.
+/// Every tool of that server.
 pub const CONN_MCP_WILDCARD: &str = "mcp__conn__*";
 pub const REVIEW_TOOLS: [&str; 2] = [
     "mcp__conn__orbit_review_receipt",
@@ -110,7 +108,7 @@ pub const REVIEW_TOOLS: [&str; 2] = [
 ];
 /// `CLAUDE_READ_ONLY_ALLOWED_TOOLS`.
 pub const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
-/// `CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS`: the `conn` tools annotated read-only.
+/// The `conn` tools annotated read-only.
 pub const READ_ONLY_CONN_MCP_TOOLS: &[&str] = &[
     "mcp__conn__orchestrator_capabilities",
     "mcp__conn__list_scheduled_tasks",

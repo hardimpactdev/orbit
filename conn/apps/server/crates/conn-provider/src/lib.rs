@@ -68,8 +68,8 @@ use serde::{Deserialize, Serialize};
 pub use set::ProviderSet;
 use tokio::sync::mpsc;
 
-/// What upstream appends to an agent's system prompt when it has the `conn` server
-/// (`T3_CODE_ORCHESTRATION_INSTRUCTIONS`), hand-owned.
+/// What upstream appends to an agent's system prompt when it has the `conn` server,
+/// hand-owned.
 pub const AGENT_INSTRUCTIONS: &str = include_str!("instructions.txt");
 
 /// What upstream's Claude adapter appends after [`AGENT_INSTRUCTIONS`]: its own texts, in its order
@@ -77,7 +77,7 @@ pub const AGENT_INSTRUCTIONS: &str = include_str!("instructions.txt");
 /// without the device-tool text. Hand-owned.
 pub const CLAUDE_INSTRUCTIONS: &str = include_str!("claude-instructions.txt");
 
-/// `T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH`: Claude's device text, after
+/// Claude's device text, after
 /// [`CLAUDE_INSTRUCTIONS`] when the main session has the device tools.
 pub const DEVICE_INSTRUCTIONS: &str = include_str!("device-instructions.txt");
 

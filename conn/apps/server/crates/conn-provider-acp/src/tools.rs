@@ -176,7 +176,7 @@ fn sanitize_content(content: &[Value]) -> (Option<String>, Vec<Value>) {
             }
             Some("terminal") => json!({"type": "terminal", "terminalId": entry["terminalId"]}),
             other => json!({
-                "type": "_t3_unknown",
+                "type": "_conn_unknown",
                 "originalType": other.unwrap_or("unknown").chars().take(128).collect::<String>(),
                 "raw": null,
             }),

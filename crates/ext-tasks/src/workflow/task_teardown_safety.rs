@@ -272,14 +272,19 @@ fn settle_again(
         &super::super::tests::finished(run),
         ObserveMode::Automated,
         &none,
-        &[],
+        Contract::default(),
     );
     let (event, receipts) = super::super::tests::settled(run, files);
     let evidence = SettleEvidence {
         receipts,
         checkout: Some(reconciled(work)),
     };
-    agent.settle(&event, ObserveMode::Automated, &evidence, &[])
+    agent.settle(
+        &event,
+        ObserveMode::Automated,
+        &evidence,
+        Contract::default(),
+    )
 }
 
 fn receipt_for(commit: &str) -> ReceiptFile {
@@ -439,7 +444,7 @@ fn handoff_snapshot_covers_dirty_and_missing() {
         &super::super::tests::finished("run-1"),
         ObserveMode::Automated,
         &SettleEvidence::default(),
-        &[],
+        Contract::default(),
     );
     let (event, receipts) = super::super::tests::settled("run-1", &[("run-1", receipt_for(HEAD))]);
     let unread = SettleEvidence {
@@ -447,7 +452,7 @@ fn handoff_snapshot_covers_dirty_and_missing() {
         checkout: None,
     };
     assert!(matches!(
-        agent.settle(&event, ObserveMode::Automated, &unread, &[]),
+        agent.settle(&event, ObserveMode::Automated, &unread, Contract::default()),
         Transition::UnsavedWork(_)
     ));
 }
@@ -557,17 +562,27 @@ fn handoff_snapshot_leaves_interactive_turns_and_reviews_alone() {
     let mut agent = super::super::tests::active(None);
     let mode = ObserveMode::InteractiveEditing;
     let none = SettleEvidence::default();
-    agent.settle(&super::super::tests::finished("run-1"), mode, &none, &[]);
+    agent.settle(
+        &super::super::tests::finished("run-1"),
+        mode,
+        &none,
+        Contract::default(),
+    );
     let (event, _) = super::super::tests::settled("run-1", &[]);
     assert!(matches!(
-        agent.settle(&event, mode, &none, &[]),
+        agent.settle(&event, mode, &none, Contract::default()),
         Transition::InteractiveEnded(None)
     ));
     let mut reviewer = super::super::tests::active(Some(commit(HEAD)));
     let mode = ObserveMode::Automated;
-    reviewer.settle(&super::super::tests::finished("run-1"), mode, &none, &[]);
+    reviewer.settle(
+        &super::super::tests::finished("run-1"),
+        mode,
+        &none,
+        Contract::default(),
+    );
     assert!(matches!(
-        reviewer.settle(&event, mode, &none, &[]),
+        reviewer.settle(&event, mode, &none, Contract::default()),
         Transition::Nudge(_)
     ));
 }
@@ -1607,6 +1622,14 @@ async fn task_teardown_safety_only_the_published_commit_skips_the_work_read(_app
         store::save(group.id, &workflow).await.unwrap();
         assert_eq!(parked_work_published(group.id).await.unwrap(), published);
     }
+    // A loop out of reviews holds a delivery newer than the commit its last review rejected: that one is not published.
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.step = Step::Agent(super::super::tests::active(None));
+    workflow.review.held = true;
+    workflow.review.rejected = Some(commit(HEAD));
+    workflow.only_work = Some(commit(OTHER));
+    store::save(group.id, &workflow).await.unwrap();
+    assert!(!parked_work_published(group.id).await.unwrap());
     // Without the handoff's own proof, or with that of an earlier commit, the published commit proves nothing.
     for proof in [None, Some(commit(OTHER))] {
         let mut workflow = store::workflow(group.id).await.unwrap().unwrap();

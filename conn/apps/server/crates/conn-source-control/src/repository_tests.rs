@@ -79,10 +79,10 @@ impl Scratch {
         let env = vec![
             ("HOME", root.join("home").into_os_string()),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
-            ("GIT_AUTHOR_NAME", "T3".into()),
-            ("GIT_AUTHOR_EMAIL", "t3@example.invalid".into()),
-            ("GIT_COMMITTER_NAME", "T3".into()),
-            ("GIT_COMMITTER_EMAIL", "t3@example.invalid".into()),
+            ("GIT_AUTHOR_NAME", "Conn".into()),
+            ("GIT_AUTHOR_EMAIL", "conn@example.invalid".into()),
+            ("GIT_COMMITTER_NAME", "Conn".into()),
+            ("GIT_COMMITTER_EMAIL", "conn@example.invalid".into()),
         ];
         Self { root, env }
     }
@@ -149,7 +149,7 @@ fn uuid_like() -> u64 {
 
 fn urls(url: &str, ssh_url: &str) -> CloneUrls {
     CloneUrls {
-        name_with_owner: "octocat/t3code".into(),
+        name_with_owner: "octocat/example".into(),
         url: url.into(),
         ssh_url: ssh_url.into(),
     }
@@ -223,10 +223,10 @@ async fn clones_a_looked_up_repository_after_creating_missing_parents() {
     let scratch = Scratch::new("clone");
     let bare = scratch.bare_with_commit("origin");
     let hosts = FakeHosts::answering(urls(&bare.to_string_lossy(), "git@example.invalid:o/r.git"));
-    let destination = scratch.path("nested/deeper/t3code");
+    let destination = scratch.path("nested/deeper/example");
     let input = SourceControlCloneRepositoryInput {
         provider: Some("github".into()),
-        repository: Some("octocat/t3code".into()),
+        repository: Some("octocat/example".into()),
         protocol: Some(Protocol::Https),
         ..clone_input(&destination)
     };
@@ -235,13 +235,13 @@ async fn clones_a_looked_up_repository_after_creating_missing_parents() {
     assert_eq!(result.remote_url, bare.to_string_lossy());
     let repository = result.repository.expect("repository");
     assert_eq!(repository.provider, "github");
-    assert_eq!(repository.name_with_owner, "octocat/t3code");
+    assert_eq!(repository.name_with_owner, "octocat/example");
     assert!(destination.join("README.md").is_file(), "checked out");
     let calls = hosts.calls.lock().map(|c| c.clone()).unwrap_or_default();
     assert_eq!(
         calls,
         [format!(
-            "lookup github octocat/t3code in {}",
+            "lookup github octocat/example in {}",
             scratch.path("nested/deeper").display()
         )],
         "looked up in the destination's parent"
@@ -359,19 +359,19 @@ async fn retries_a_clone_over_https_when_the_ssh_login_is_refused() {
         ..scratch.ctx()
     };
     let hosts = FakeHosts::answering(urls(
-        "https://github.com/octocat/t3code",
-        "git@github.com:octocat/t3code.git",
+        "https://github.com/octocat/example",
+        "git@github.com:octocat/example.git",
     ));
     let input = SourceControlCloneRepositoryInput {
         provider: Some("github".into()),
-        repository: Some("octocat/t3code".into()),
-        ..clone_input(&scratch.path("t3code"))
+        repository: Some("octocat/example".into()),
+        ..clone_input(&scratch.path("example"))
     };
     let result = clone(&hosts, ctx, &input).await.expect("https clone");
-    assert_eq!(result.remote_url, "https://github.com/octocat/t3code");
+    assert_eq!(result.remote_url, "https://github.com/octocat/example");
     assert_eq!(
         stubs.log("git"),
-        "argv clone --progress -- git@github.com:octocat/t3code.git t3code\n  env GIT_TERMINAL_PROMPT=0\n  env LANGUAGE=C\n  env GIT_PROGRESS_DELAY=0\n  env LC_ALL=en_US.UTF-8\nargv clone --progress -- https://github.com/octocat/t3code t3code\n  env GIT_TERMINAL_PROMPT=0\n  env LANGUAGE=C\n  env GIT_PROGRESS_DELAY=0\n  env LC_ALL=en_US.UTF-8\n",
+        "argv clone --progress -- git@github.com:octocat/example.git example\n  env GIT_TERMINAL_PROMPT=0\n  env LANGUAGE=C\n  env GIT_PROGRESS_DELAY=0\n  env LC_ALL=en_US.UTF-8\nargv clone --progress -- https://github.com/octocat/example example\n  env GIT_TERMINAL_PROMPT=0\n  env LANGUAGE=C\n  env GIT_PROGRESS_DELAY=0\n  env LC_ALL=en_US.UTF-8\n",
         "argv and CLONE_ENV as upstream runs them; the locale is left alone"
     );
 
@@ -385,13 +385,13 @@ async fn retries_a_clone_over_https_when_the_ssh_login_is_refused() {
     };
     let input = SourceControlCloneRepositoryInput {
         provider: Some("github".into()),
-        repository: Some("octocat/t3code".into()),
+        repository: Some("octocat/example".into()),
         ..clone_input(&scratch.path("again"))
     };
     let error = clone(&hosts, ctx, &input).await.expect_err("both fail");
     assert_eq!(
         error.detail,
-        "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository. Cloning over HTTPS instead also failed: fatal: unable to access 'https://github.com/octocat/t3code': The requested URL returned error: 403",
+        "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository. Cloning over HTTPS instead also failed: fatal: unable to access 'https://github.com/octocat/example': The requested URL returned error: 403",
         "both texts, the query token redacted"
     );
 
@@ -399,7 +399,7 @@ async fn retries_a_clone_over_https_when_the_ssh_login_is_refused() {
     let input = SourceControlCloneRepositoryInput {
         protocol: Some(Protocol::Ssh),
         provider: Some("github".into()),
-        repository: Some("octocat/t3code".into()),
+        repository: Some("octocat/example".into()),
         ..clone_input(&scratch.path("ssh-only"))
     };
     let error = clone(&hosts, ctx, &input).await.expect_err("ssh only");
@@ -454,7 +454,7 @@ async fn publishes_and_records_the_upstream() {
     let input = SourceControlPublishRepositoryInput {
         cwd: work.to_string_lossy().into_owned(),
         provider: "github".into(),
-        repository: "octocat/t3code".into(),
+        repository: "octocat/example".into(),
         visibility: SourceControlRepositoryVisibility::Private,
         remote_name: None,
         protocol: None,
@@ -564,7 +564,7 @@ async fn explains_or_recovers_from_a_rejected_ssh_push() {
     let explicit = SourceControlPublishRepositoryInput {
         cwd: work.to_string_lossy().into_owned(),
         provider: "github".into(),
-        repository: "octocat/t3code".into(),
+        repository: "octocat/example".into(),
         visibility: SourceControlRepositoryVisibility::Private,
         remote_name: None,
         protocol: Some(Protocol::Ssh),
@@ -573,7 +573,7 @@ async fn explains_or_recovers_from_a_rejected_ssh_push() {
     assert_eq!(
         error.detail,
         format!(
-            "Created octocat/t3code and added it as remote \"origin\", but the push failed because SSH authentication was rejected. Add an SSH key to your account, or switch the remote to HTTPS with \"git remote set-url origin {}\", then push again.",
+            "Created octocat/example and added it as remote \"origin\", but the push failed because SSH authentication was rejected. Add an SSH key to your account, or switch the remote to HTTPS with \"git remote set-url origin {}\", then push again.",
             target.display()
         )
     );
@@ -617,7 +617,7 @@ async fn says_the_repository_exists_when_an_unclassified_push_fails() {
     let input = SourceControlPublishRepositoryInput {
         cwd: work.to_string_lossy().into_owned(),
         provider: "github".into(),
-        repository: "octocat/t3code".into(),
+        repository: "octocat/example".into(),
         visibility: SourceControlRepositoryVisibility::Private,
         remote_name: None,
         protocol: None,
@@ -627,7 +627,7 @@ async fn says_the_repository_exists_when_an_unclassified_push_fails() {
         .expect_err("fails");
     assert_eq!(
         error.detail,
-        "Created octocat/t3code and added it as remote \"origin\", but the push failed. Fix the problem, then push again."
+        "Created octocat/example and added it as remote \"origin\", but the push failed. Fix the problem, then push again."
     );
 }
 

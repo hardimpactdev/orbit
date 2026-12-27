@@ -964,6 +964,7 @@ async fn task_review_boundary_agent_restart_retries_readiness_before_one_prompt(
                 base: Commit::parse(BASE),
                 round: Commit::parse(HEAD),
                 repair: Commit::parse(PENDING),
+                target_branch: Some("main".into()),
                 supersedes: None,
             },
             prompt: format!("Independently review {MOVED}"),

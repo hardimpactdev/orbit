@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use conn_proto::{
     ClientFrame, LENGTH_PREFIX_BYTES, MAX_WIRE_FRAME_BYTES, PROTOCOL_VERSION_V3, QUIC_ALPN,
-    RpcExit, ServerFrame, decode_frame_with_limit, encode_frame, parse_length_prefix,
+    QuicEndpointInfo, RpcExit, ServerFrame, decode_frame_with_limit, encode_frame,
+    parse_length_prefix,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::json;
@@ -47,6 +48,8 @@ struct Seen {
 
 pub(crate) struct QuicServer {
     pub(crate) url: url::Url,
+    /// What the descriptor says about QUIC.
+    pub(crate) quic: QuicEndpointInfo,
     seen: Arc<Seen>,
 }
 
@@ -67,14 +70,15 @@ impl QuicServer {
         let published = tcp.local_addr().expect("tcp addr");
         assert_ne!(published.port(), bound.port(), "the port is translated");
 
+        let quic = QuicEndpointInfo {
+            port: bound.port(),
+            cert_sha256: pin.unwrap_or(cert_sha256),
+            alpn: "conn-v3".to_owned(),
+        };
         let descriptor = json!({
             "environmentId": "env-forwarded",
             "binaryProtocolVersion": 2,
-            "quic": {
-                "port": bound.port(),
-                "certSha256": pin.unwrap_or(cert_sha256),
-                "alpn": "conn-v3",
-            },
+            "quic": quic,
         })
         .to_string();
         tokio::spawn(serve_tcp(tcp, descriptor, Arc::clone(&seen)));
@@ -87,6 +91,7 @@ impl QuicServer {
         });
         Self {
             url: url::Url::parse(&format!("http://{published}")).expect("url"),
+            quic,
             seen,
         }
     }

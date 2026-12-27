@@ -107,15 +107,15 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-negative.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
-# What the shared core and conn-hub-api build from: the conn/ workspace's manifests and crates,
-# the server crates it reaches by path, contracts/hub-shared-operations, the fixtures and the
+# What the shared core and conn-hub-api build from: the conn/ workspace's manifests, crates and
+# vendored crates, the server crates it reaches by path, contracts/hub-shared-operations, the fixtures and the
 # document, and the rest of the contracts workspace's members (contracts/hub-operations among them),
 # which the exporter builds. No dependency, target or app beyond those.
 common_paths=(
   docs/openapi.json contracts/conn-me.json contracts/conn-profiles.json contracts/conn-session.json
   contracts/realtime-auth.json contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml
   contracts/github-pr contracts/hub-operations contracts/screen-transport contracts/target-notices
-  conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
+  conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates conn/vendor
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-contract conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws
 )

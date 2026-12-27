@@ -82,7 +82,7 @@ async fn rowless_pr_links_two_bound_folders_with_one_branch_are_looked_up_apart(
     shell.snapshot.lock().expect("snapshot")["threads"] = json!([
         bound_thread("t1", "p1", Some("feature"), &one),
         bound_thread("t2", "p1", Some("feature"), &two),
-        branch_thread("t3", "feature"),
+        branch_thread("third", "feature"),
     ]);
     let panel = panel(shell.clone(), &dir, &base);
     let mut links = links::Links::new(panel, links::Settles::default());
@@ -101,7 +101,11 @@ async fn rowless_pr_links_two_bound_folders_with_one_branch_are_looked_up_apart(
             .clone()
     };
     assert_eq!(written.len(), 3, "{written:?}");
-    for (id, folder) in [("t1", json!(one)), ("t2", json!(two)), ("t3", Value::Null)] {
+    for (id, folder) in [
+        ("t1", json!(one)),
+        ("t2", json!(two)),
+        ("third", Value::Null),
+    ] {
         let command = by_thread(id);
         assert_eq!(command["type"], "thread.pull-request.sync");
         assert_eq!(command["projectId"], "p1");
