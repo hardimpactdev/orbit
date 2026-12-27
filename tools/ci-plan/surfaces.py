@@ -395,12 +395,12 @@ def conn_chart(path: str) -> bool:
 
 # The Conn site's adapter, its chart data and its generated copy of the shared renderer: the Orbit
 # docs job checks the copy against a fresh build and runs the adapter on the shared bundle.
-CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/flows-data.js",
-                       "conn/docs/sequence-diagram.js", "conn/docs/flow.css")
+CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/sequence-diagram.js", "conn/docs/flow.css")
+CONN_CHART_DATA = "conn/docs/flows-data/"
 
 
 def conn_renderer_input(path: str) -> bool:
-    return conn_chart(path) or path in CONN_RENDERER_FILES
+    return conn_chart(path) or path.startswith(CONN_CHART_DATA) or path in CONN_RENDERER_FILES
 
 
 def remote_control_input(path: str) -> bool:
