@@ -538,9 +538,8 @@ impl Uploads {
             .spawn(async move {
                 let outcome = transfer(&weak, &task_id, generation, task_file, codec, limits).await;
                 if let Some(shared) = weak.upgrade() {
-                    Uploads(shared).finish(&task_id, generation, &outcome);
+                    Uploads(shared).finish(&task_id, generation, outcome, &tx);
                 }
-                let _ = tx.send(Some(outcome));
             })
             .abort_handle();
         let status = UploadStatus::Uploading { progress: 0.0 };
@@ -557,14 +556,17 @@ impl Uploads {
         (id.to_owned(), Some(status))
     }
 
-    fn update(&self, id: &str, generation: u64, status: UploadStatus) {
+    /// Reports the share sent. The connection may still read the body of an attempt that ended,
+    /// so only a running attempt takes it.
+    fn progress(&self, id: &str, generation: u64, progress: f32) {
+        let status = UploadStatus::Uploading { progress };
         {
             let mut state = self.state();
-            let Some(entry) = state
-                .entries
-                .get_mut(id)
-                .filter(|entry| entry.generation == generation && entry.status != status)
-            else {
+            let Some(entry) = state.entries.get_mut(id).filter(|entry| {
+                entry.generation == generation
+                    && matches!(entry.status, UploadStatus::Uploading { .. })
+                    && entry.status != status
+            }) else {
                 return;
             };
             entry.status = status.clone();
@@ -572,19 +574,34 @@ impl Uploads {
         self.notify(vec![(id.to_owned(), Some(status))]);
     }
 
+    /// Ends the attempt: publishes its outcome together with its status, so whoever sees `Ready`
+    /// can read the upload. A removed or superseded attempt publishes nothing.
     fn finish(
         &self,
         id: &str,
         generation: u64,
-        outcome: &Result<(ReadyUpload, SystemTime), String>,
+        outcome: Result<(ReadyUpload, SystemTime), String>,
+        done: &watch::Sender<Outcome>,
     ) {
-        let status = match outcome {
+        let status = match &outcome {
             Ok(_) => UploadStatus::Ready,
             Err(reason) => UploadStatus::Failed {
                 reason: reason.clone(),
             },
         };
-        self.update(id, generation, status);
+        {
+            let mut state = self.state();
+            let Some(entry) = state
+                .entries
+                .get_mut(id)
+                .filter(|entry| entry.generation == generation)
+            else {
+                return;
+            };
+            done.send_replace(Some(outcome));
+            entry.status = status.clone();
+        }
+        self.notify(vec![(id.to_owned(), Some(status))]);
     }
 }
 
@@ -614,11 +631,7 @@ async fn transfer(
     let progress = Arc::new(move |share: f32| {
         if let Some(shared) = progress_weak.upgrade() {
             let progress = (share.clamp(0.0, 1.0) * 20.0).floor() / 20.0;
-            Uploads(shared).update(
-                &progress_id,
-                generation,
-                UploadStatus::Uploading { progress },
-            );
+            Uploads(shared).progress(&progress_id, generation, progress);
         }
     });
     let attachment = connection
@@ -683,7 +696,14 @@ impl Body for ProgressBody {
 
 #[cfg(test)]
 mod tests {
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream},
+        sync::{mpsc, oneshot},
+    };
+
     use super::*;
+    use crate::{ClientError, UPLOAD_URL_DEADLINE, driver::Command, upload_post_deadline};
 
     #[test]
     fn upload_age_uses_wall_clock_time() {
@@ -887,5 +907,403 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert!(seen.windows(2).all(|w| w[0] < w[1]) && seen[0] == 0.0);
+    }
+
+    const TOKEN: &str = "synthetic-upload-token";
+    const BEARER: &str = "synthetic-bearer";
+
+    /// A connection whose RPCs the test answers, over a loopback listener for the upload `POST`s,
+    /// which the test answers too. Nothing else runs on it, so the only timers are the uploads'.
+    struct Server {
+        uploads: Uploads,
+        calls: mpsc::UnboundedReceiver<Command>,
+        listener: TcpListener,
+        /// One message per listener call.
+        changes: mpsc::UnboundedReceiver<()>,
+    }
+
+    /// An `attachments.createUploadUrl` call the server has not answered yet.
+    struct UrlCall {
+        name: String,
+        reply: oneshot::Sender<Result<serde_json::Value, ClientError>>,
+    }
+
+    impl UrlCall {
+        /// Answers with attachment `id`. False when nobody waits for the answer any more.
+        fn answer(self, id: &str) -> bool {
+            self.reply
+                .send(Ok(serde_json::json!({
+                    "attachmentId": id,
+                    "relativeUrl": format!("/api/attachments/upload/{TOKEN}"),
+                    "expiresAt": 1_900_000_000_000_i64,
+                })))
+                .is_ok()
+        }
+    }
+
+    impl Server {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let (cmd_tx, calls) = mpsc::unbounded_channel();
+            let connection = Connection {
+                cmd_tx,
+                next_stream_id: Arc::default(),
+                http_base_url: url::Url::parse(&format!("http://{address}/")).expect("url"),
+                bearer: Arc::new(std::sync::RwLock::new(Some(BEARER.to_owned()))),
+                http: reqwest::Client::new(),
+                no_redirect_http: Arc::default(),
+                rt: tokio::runtime::Handle::current(),
+                auth_rejected: Arc::default(),
+                trust_rejected: Arc::default(),
+                identity_mismatch: Arc::default(),
+                expected_environment: Arc::default(),
+                active_transport: Arc::default(),
+                panels: Arc::default(),
+            };
+            let uploads = Uploads::new(connection);
+            let (tx, changes) = mpsc::unbounded_channel();
+            uploads.set_listener(Arc::new(move |_, _| {
+                let _ = tx.send(());
+            }));
+            Self {
+                uploads,
+                calls,
+                listener,
+                changes,
+            }
+        }
+
+        fn add(&self, id: &str) {
+            self.uploads.add(
+                id,
+                LocalFile {
+                    source: FileSource::Bytes(Arc::new(id.as_bytes().to_vec())),
+                    name: format!("{id}.jpg"),
+                    mime_type: "image/jpeg".to_owned(),
+                },
+            );
+        }
+
+        async fn url_call(&mut self) -> UrlCall {
+            loop {
+                let command = tokio::time::timeout(WAIT, self.calls.recv())
+                    .await
+                    .expect("no upload asked for its URL")
+                    .expect("the connection closed");
+                if let Command::Call {
+                    tag,
+                    payload,
+                    reply,
+                } = command
+                    && tag == "attachments.createUploadUrl"
+                {
+                    let name = payload["name"].as_str().expect("a name").to_owned();
+                    return UrlCall { name, reply };
+                }
+            }
+        }
+
+        /// Reads one whole upload `POST` and returns its socket, unanswered, with its body.
+        async fn post(&self) -> (TcpStream, Vec<u8>) {
+            let (mut socket, _) = tokio::time::timeout(WAIT, self.listener.accept())
+                .await
+                .expect("no upload was posted")
+                .expect("accept");
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read");
+                assert_ne!(read, 0, "the upload ended early");
+                request.extend_from_slice(&chunk[..read]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+                    .expect("a content length");
+                if request.len() == end + 4 + length {
+                    return (socket, request.split_off(end + 4));
+                }
+            }
+        }
+
+        /// Serves the next upload in full, as attachment `attachment`.
+        async fn serve(&mut self, id: &str, attachment: &str) {
+            let call = self.url_call().await;
+            assert_eq!(call.name, format!("{id}.jpg"));
+            assert!(call.answer(attachment));
+            let (socket, body) = self.post().await;
+            assert_eq!(body, id.as_bytes());
+            respond(socket, "200 OK", "").await;
+            self.until(id, |status| *status == UploadStatus::Ready)
+                .await;
+            assert_eq!(self.uploaded(id).as_deref(), Some(attachment));
+        }
+
+        /// Waits until `id` has a status `want` accepts, and returns that status.
+        async fn until(&mut self, id: &str, want: impl Fn(&UploadStatus) -> bool) -> UploadStatus {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    if let Some(status) = self.uploads.status(id).filter(&want) {
+                        return status;
+                    }
+                    self.changes.recv().await.expect("the queue is gone");
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{id} is stuck at {:?}", self.uploads.status(id)))
+        }
+
+        async fn until_timed_out(&mut self, id: &str) {
+            let failed = |status: &UploadStatus| matches!(status, UploadStatus::Failed { .. });
+            let UploadStatus::Failed { reason } = self.until(id, failed).await else {
+                unreachable!("only a failure passes");
+            };
+            assert!(reason.contains("timed out"), "{reason}");
+            assert_no_secret(&reason);
+        }
+
+        fn uploading(&self, id: &str) -> bool {
+            matches!(
+                self.uploads.status(id),
+                Some(UploadStatus::Uploading { .. })
+            )
+        }
+
+        fn uploaded(&self, id: &str) -> Option<String> {
+            self.uploads
+                .uploaded(id)
+                .map(|ready| attachment_id(&ready.attachment))
+        }
+    }
+
+    /// How long a test waits, in real time, for something that should happen at once.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn attachment_id(attachment: &ChatAttachment) -> String {
+        match attachment {
+            ChatAttachment::Image(image) => image.id.clone(),
+            other => panic!("expected an image, got {other:?}"),
+        }
+    }
+
+    fn assert_no_secret(reason: &str) {
+        assert!(
+            !reason.contains(TOKEN) && !reason.contains(BEARER),
+            "the failure shows a secret: {reason}"
+        );
+    }
+
+    async fn respond(mut socket: TcpStream, status: &str, body: &str) {
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        // A socket whose upload gave up may be closed already.
+        let _ = socket.write_all(answer.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
+    /// Moves the clock on, then lets the tasks that were due run. The clock stands still only for
+    /// the jump: a paused clock would race ahead of the loopback sockets.
+    async fn pass(time: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(time).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn ready_listener_reads_uploaded_immediately() {
+        let mut server = Server::start().await;
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, mut done) = mpsc::unbounded_channel();
+        let (queue, seen) = (server.uploads.clone(), reads.clone());
+        server.uploads.set_listener(Arc::new(move |id, status| {
+            if status == Some(&UploadStatus::Ready) {
+                let read = queue.uploaded(id).map(|r| attachment_id(&r.attachment));
+                seen.lock().unwrap().push(read);
+                let _ = done_tx.send(());
+            }
+        }));
+
+        server.add("photo");
+        assert!(server.url_call().await.answer("pending-photo"));
+        let (socket, _) = server.post().await;
+        respond(socket, "200 OK", "").await;
+        tokio::time::timeout(WAIT, done.recv())
+            .await
+            .expect("Ready never fired");
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [Some("pending-photo".to_owned())],
+            "the listener's first read, inside the only Ready event, has the reference"
+        );
+    }
+
+    /// An attempt may end, or its connection read on, just as the upload is removed, retried or
+    /// failed. Whatever it reports then changes nothing.
+    #[tokio::test]
+    async fn a_late_report_never_changes_a_newer_state() {
+        let mut server = Server::start().await;
+        let late = |id: &str| {
+            let attachment = ChatAttachment::Image(conn_contract::ChatImageAttachment {
+                r#type: conn_contract::lit::Image,
+                id: id.to_owned(),
+                name: "photo.jpg".to_owned(),
+                mime_type: "image/jpeg".to_owned(),
+                size_bytes: 1,
+                source: None,
+            });
+            let bytes = Arc::new(vec![1]);
+            Ok((ReadyUpload { attachment, bytes }, SystemTime::now()))
+        };
+        let generation = |server: &Server| server.uploads.state().entries["photo"].generation;
+        let (done, outcome) = watch::channel(None);
+
+        server.add("photo");
+        let first = generation(&server);
+        drop(server.url_call().await);
+        let failed = |status: &UploadStatus| matches!(status, UploadStatus::Failed { .. });
+        let failure = server.until("photo", failed).await;
+        server.uploads.progress("photo", first, 0.5);
+        assert_eq!(server.uploads.status("photo"), Some(failure));
+
+        server.uploads.retry("photo");
+        server.uploads.finish("photo", first, late("late"), &done);
+        assert!(server.uploading("photo"));
+        assert_eq!(server.uploaded("photo"), None);
+
+        let second = generation(&server);
+        server.uploads.remove("photo");
+        server.uploads.finish("photo", second, late("late"), &done);
+        assert_eq!(server.uploads.status("photo"), None);
+        assert!(outcome.borrow().is_none(), "neither attempt published");
+    }
+
+    #[tokio::test]
+    async fn upload_url_stall_is_retryable() {
+        let mut server = Server::start().await;
+        server.add("done");
+        server.serve("done", "pending-done").await;
+
+        // Three uploads take every slot and never get a URL; the fourth waits for a slot.
+        for id in ["one", "two", "three", "four"] {
+            server.add(id);
+        }
+        // They prepare in parallel, so they ask in any order.
+        let mut stalled = HashMap::new();
+        for _ in 0..3 {
+            let call = server.url_call().await;
+            stalled.insert(call.name.clone(), call);
+        }
+        assert!(!stalled.contains_key("four.jpg"));
+        pass(UPLOAD_URL_DEADLINE - Duration::from_secs(1)).await;
+        for id in ["one", "two", "three", "four"] {
+            assert!(server.uploading(id), "{id} still has time");
+        }
+        assert!(server.calls.try_recv().is_err(), "no slot is free yet");
+
+        pass(Duration::from_secs(2)).await;
+        for id in ["one", "two", "three"] {
+            server.until_timed_out(id).await;
+        }
+        server.serve("four", "pending-four").await;
+
+        // The late answers belong to a retried and a removed upload: neither changes.
+        server.uploads.retry("one");
+        let retried = server.url_call().await;
+        server.uploads.remove("two");
+        for (name, call) in stalled {
+            assert!(!call.answer("late"), "nobody waits for {name}");
+        }
+        assert!(server.uploading("one"));
+        assert!(retried.answer("pending-one"));
+        let (socket, _) = server.post().await;
+        respond(socket, "200 OK", "").await;
+        server
+            .until("one", |status| *status == UploadStatus::Ready)
+            .await;
+        assert_eq!(server.uploaded("one").as_deref(), Some("pending-one"));
+        assert_eq!(server.uploads.status("two"), None);
+        assert_eq!(server.uploaded("two"), None);
+        assert_eq!(server.uploaded("done").as_deref(), Some("pending-done"));
+    }
+
+    #[tokio::test]
+    async fn upload_post_stall_is_retryable() {
+        let mut server = Server::start().await;
+        server.add("done");
+        server.serve("done", "pending-done").await;
+
+        // Three uploads take every slot and their POSTs get no answer.
+        for id in ["one", "two", "three", "four"] {
+            server.add(id);
+        }
+        let mut stalled = Vec::new();
+        for _ in 0..3 {
+            let call = server.url_call().await;
+            assert_ne!(call.name, "four.jpg");
+            assert!(call.answer("stalled"));
+            stalled.push(server.post().await.0);
+        }
+        let deadline = upload_post_deadline("three".len());
+        pass(deadline - Duration::from_secs(1)).await;
+        for id in ["one", "two", "three", "four"] {
+            assert!(server.uploading(id), "{id} still has time");
+        }
+        assert!(server.calls.try_recv().is_err(), "no slot is free yet");
+
+        pass(Duration::from_secs(2)).await;
+        for id in ["one", "two", "three"] {
+            server.until_timed_out(id).await;
+        }
+        server.serve("four", "pending-four").await;
+
+        // The late answers belong to a retried and a removed upload: neither changes.
+        server.uploads.retry("one");
+        let retried = server.url_call().await;
+        server.uploads.remove("two");
+        for socket in stalled {
+            respond(socket, "200 OK", "").await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(server.uploading("one"));
+        assert_eq!(server.uploaded("one"), None);
+        assert!(retried.answer("pending-one"));
+        let (socket, _) = server.post().await;
+        respond(socket, "200 OK", "").await;
+        server
+            .until("one", |status| *status == UploadStatus::Ready)
+            .await;
+        assert_eq!(server.uploaded("one").as_deref(), Some("pending-one"));
+        assert_eq!(server.uploads.status("two"), None);
+        assert_eq!(server.uploaded("two"), None);
+        assert_eq!(server.uploaded("done").as_deref(), Some("pending-done"));
+    }
+
+    /// The signed upload URL is a credential: neither a transport error, which names its URL, nor
+    /// an answer that quotes the request may show it.
+    #[tokio::test]
+    async fn upload_failures_show_no_token() {
+        let mut server = Server::start().await;
+        let failed = |status: &UploadStatus| matches!(status, UploadStatus::Failed { .. });
+        server.add("dropped");
+        assert!(server.url_call().await.answer("pending-dropped"));
+        drop(server.post().await);
+        let status = server.until("dropped", failed).await;
+        assert_no_secret(&format!("{status:?}"));
+
+        server.add("refused");
+        assert!(server.url_call().await.answer("pending-refused"));
+        let (socket, _) = server.post().await;
+        let page = format!("no route for /api/attachments/upload/{TOKEN} ({BEARER})");
+        respond(socket, "502 Bad Gateway", &page).await;
+        let status = server.until("refused", failed).await;
+        assert_no_secret(&format!("{status:?}"));
+        assert!(format!("{status:?}").contains("502"), "{status:?}");
     }
 }
