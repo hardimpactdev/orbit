@@ -25,8 +25,8 @@ const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_HANDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MACOS_UNIX_PATH_BYTES: usize = 103;
 
-/// The schemes Conn and Orbit write their links in. Conn's own are for threads, Orbit's for the
-/// Hub's objects (documents, tasks); both are read for either, so older links keep opening.
+/// The schemes Conn and Orbit write their links in. Conn's own are for threads and workspaces, Orbit's for the Hub's
+/// tasks; both are read for either, so older links keep opening. A document has one form ([`DOCUMENT_LINK_PREFIX`]).
 const LINK_SCHEMES: [&str; 4] = ["conn", "conn-dev", "orbit", "orbit-dev"];
 
 /// Parsed desktop deep link (`conn://` or `orbit://`).
@@ -41,16 +41,15 @@ pub enum DeepLink {
     },
     /// `conn://open-workspace?path=<abs-path>` or `conn://workspace-root?path=<abs-path>`.
     WorkspaceRoot(String),
-    /// `orbit://document/<project>/<entry>` (also `orbit-dev://`, `conn://`, `conn-dev://`): an
-    /// Orbit Project document to open read-only in the Files panel.
+    /// `orbit://document/<project>/<entry>`, or the Hub's own URL of it: an Orbit Project document to open read-only in
+    /// the Files panel.
     Document(DocumentLink),
     /// `orbit://task/<id>` (also `orbit-dev://`, `conn://`, `conn-dev://`): an Orbit task to open
     /// in Mission Control. Hub writes these links (`[Title](orbit://task/42)`).
     Task(i64),
 }
 
-/// An Orbit Project document a link names: `<scheme>://document/<project>/<entry>`, where the
-/// scheme is `conn`, `conn-dev`, `orbit` or `orbit-dev`, the project is a slug or a positive
+/// An Orbit Project document a link names: `orbit://document/<project>/<entry>`, where the project is a slug or a positive
 /// numeric id (`^[A-Za-z0-9_-]{1,63}$`) and the entry a positive integer.
 ///
 /// The Hub's own URL of a document names it too ([`conn_orbit::document_of_url`]): stored messages
@@ -65,7 +64,8 @@ pub struct DocumentLink {
     pub entry: u64,
 }
 
-const DOCUMENT_HOST: &str = "document/";
+/// Where a document link starts, in lowercase; read in any case. No other scheme names a document.
+const DOCUMENT_LINK_PREFIX: &str = "orbit://document/";
 /// The longest Project slug Hub accepts.
 const MAX_DOCUMENT_PROJECT_LEN: usize = 63;
 
@@ -95,39 +95,27 @@ pub fn parse_document_link(raw: &str) -> Option<DocumentLink> {
     })
 }
 
-/// The two path segments of a `<scheme>://document/<project>/<entry>` link.
+/// The two path segments of an `orbit://document/<project>/<entry>` link.
 fn scheme_document(raw: &str) -> Option<(String, String)> {
-    let (scheme, rest) = raw.split_once("://")?;
-    if !LINK_SCHEMES
-        .iter()
-        .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
-    {
+    if !starts_with_document_prefix(raw) {
         return None;
     }
-    let head = rest.get(..DOCUMENT_HOST.len())?;
-    if !head.eq_ignore_ascii_case(DOCUMENT_HOST) {
-        return None;
-    }
-    let path = rest[DOCUMENT_HOST.len()..].split(['?', '#']).next()?;
+    let path = raw[DOCUMENT_LINK_PREFIX.len()..].split(['?', '#']).next()?;
     let path = path.strip_suffix('/').unwrap_or(path);
     let (project, entry) = path.split_once('/')?;
     Some((project.to_owned(), entry.to_owned()))
 }
 
-/// Whether `text` at `at` starts a document link scheme (`conn://document/`, `conn-dev://…`,
-/// `orbit://…`, `orbit-dev://…`) or a Hub Project URL, case-insensitively. Prose scanners use it to
-/// find bare links.
+fn starts_with_document_prefix(text: &str) -> bool {
+    text.get(..DOCUMENT_LINK_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(DOCUMENT_LINK_PREFIX))
+}
+
+/// Whether `text` starts as a document link (`orbit://document/`) or a Hub Project URL does, case-insensitively. Prose
+/// scanners use it to find bare links.
 #[must_use]
 pub fn starts_document_link(text: &str) -> bool {
-    conn_orbit::starts_document_url(text)
-        || LINK_SCHEMES.iter().any(|scheme| {
-            let prefix_len = scheme.len() + 3 + DOCUMENT_HOST.len();
-            text.get(..prefix_len).is_some_and(|head| {
-                head.get(..scheme.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-                    && head[scheme.len()..].eq_ignore_ascii_case(&format!("://{DOCUMENT_HOST}"))
-            })
-        })
+    conn_orbit::starts_document_url(text) || starts_with_document_prefix(text)
 }
 
 /// A thread a link names: `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`, and
@@ -231,9 +219,9 @@ pub fn copied_thread_link(environment_id: &str, thread_id: &str) -> String {
     thread_link_in(own_scheme(false, development), environment_id, thread_id)
 }
 
-/// What "Copy Link" writes for a link in a message: a thread in Conn's own scheme, a document or a
-/// task in Orbit's, each in its development form in a development build. The rest of the link, and
-/// any other link, a document's Hub URL included, stays as written.
+/// What "Copy Link" writes for a link in a message: a thread in Conn's own scheme and a task in Orbit's, each in its
+/// development form in a development build. The rest of the link, and any other link, a document's included, stays as
+/// written.
 #[must_use]
 pub fn copied_link(link: &str) -> String {
     copied_link_in(link, COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed))
@@ -244,7 +232,7 @@ fn copied_link_in(link: &str, development: bool) -> String {
         return link.to_owned();
     }
     let orbit_object = match parse_deep_link(link) {
-        Some(DeepLink::Document(_) | DeepLink::Task(_)) => true,
+        Some(DeepLink::Task(_)) => true,
         Some(DeepLink::Thread { .. }) => false,
         _ => return link.to_owned(),
     };
@@ -875,16 +863,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_document_links_in_all_four_schemes() {
+    fn parses_document_links() {
         for raw in [
-            "conn://document/orbit/341",
-            "conn-dev://document/orbit/341",
             "orbit://document/orbit/341",
-            "orbit-dev://document/orbit/341",
-            "  conn://document/orbit/341/  ",
-            "CONN://Document/orbit/341",
-            "conn://document/orbit/341?version=2",
-            "conn://document/orbit/341#L10-L20",
+            "  orbit://document/orbit/341/  ",
+            "ORBIT://Document/orbit/341",
+            "orbit://document/orbit/341?version=2",
+            "orbit://document/orbit/341#L10-L20",
         ] {
             assert_eq!(parse_document_link(raw), doc("orbit", 341), "{raw}");
             assert_eq!(
@@ -896,7 +881,7 @@ mod tests {
                 "{raw}"
             );
         }
-        assert_eq!(parse_document_link("conn://document/42/7"), doc("42", 7));
+        assert_eq!(parse_document_link("orbit://document/42/7"), doc("42", 7));
         assert_eq!(
             parse_document_link("orbit://document/my_proj-2/18446744073709551615"),
             doc("my_proj-2", u64::MAX)
@@ -907,27 +892,30 @@ mod tests {
     fn document_links_never_take_the_apps_own_labels_or_other_routes() {
         for raw in [
             "conn://document-start",
-            "conn://document-start/orbit/341",
-            "conn://documents/orbit/341",
+            "orbit://document-start/orbit/341",
+            "orbit://documents/orbit/341",
             "conn://annotations",
             "conn://annotations/orbit/341",
-            "conn://document",
-            "conn://document/",
-            "conn://document/orbit",
-            "conn://document/orbit/",
-            "conn://document/orbit/0",
-            "conn://document/orbit/01",
-            "conn://document/orbit/-1",
-            "conn://document/orbit/abc",
-            "conn://document/orbit/341/extra",
-            "conn://document//341",
-            "conn://document/or.bit/341",
-            "conn://document/%2e%2e/341",
-            "conn://document/orbit/99999999999999999999999",
-            "conn://document/orbit/341)",
-            "conn://document/orbit/3 41",
-            "see conn://document/orbit/341",
+            "orbit://document",
+            "orbit://document/",
+            "orbit://document/orbit",
+            "orbit://document/orbit/",
+            "orbit://document/orbit/0",
+            "orbit://document/orbit/01",
+            "orbit://document/orbit/-1",
+            "orbit://document/orbit/abc",
+            "orbit://document/orbit/341/extra",
+            "orbit://document//341",
+            "orbit://document/or.bit/341",
+            "orbit://document/%2e%2e/341",
+            "orbit://document/orbit/99999999999999999999999",
+            "orbit://document/orbit/341)",
+            "orbit://document/orbit/3 41",
+            "see orbit://document/orbit/341",
             "https://document/orbit/341",
+            "conn://document/orbit/341",
+            "conn-dev://document/orbit/341",
+            "orbit-dev://document/orbit/341",
             "https://hub.orbit/api/v1/projects/orbit/documents/341/download",
             "https://hub.orbit/api/v1/projects/orbit/documents/0/content",
             "https://hub.orbit/api/v1/projects/or.bit/documents/341/content",
@@ -941,7 +929,7 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_document_link(&format!("conn://document/{}/1", "a".repeat(64))),
+            parse_document_link(&format!("orbit://document/{}/1", "a".repeat(64))),
             None
         );
         // The labels stay what they were: not deep links at all.
@@ -978,13 +966,16 @@ mod tests {
 
     #[test]
     fn finds_where_a_document_link_starts() {
-        assert!(starts_document_link("conn://document/orbit/1 and more"));
-        assert!(starts_document_link("Orbit-Dev://DOCUMENT/x/1"));
-        assert!(starts_document_link("conn-dev://document/"));
+        assert!(starts_document_link("orbit://document/orbit/1 and more"));
+        assert!(starts_document_link("Orbit://DOCUMENT/x/1"));
+        assert!(starts_document_link("orbit://document/"));
+        for other in ["conn", "conn-dev", "orbit-dev"] {
+            assert!(!starts_document_link(&format!("{other}://document/x/1")));
+        }
         assert!(!starts_document_link("conn://document-start"));
         assert!(!starts_document_link("conn://thread/e/t"));
-        assert!(!starts_document_link("xconn://document/a/1"));
-        assert!(!starts_document_link("conn://doc"));
+        assert!(!starts_document_link("xorbit://document/a/1"));
+        assert!(!starts_document_link("orbit://doc"));
     }
 
     #[test]
@@ -1141,9 +1132,14 @@ mod tests {
                 "conn-dev://thread/env-1/thr-9",
             ),
             (
-                "conn://document/orbit/341?version=2#L10",
                 "orbit://document/orbit/341?version=2#L10",
-                "orbit-dev://document/orbit/341?version=2#L10",
+                "orbit://document/orbit/341?version=2#L10",
+                "orbit://document/orbit/341?version=2#L10",
+            ),
+            (
+                "conn://document/orbit/341",
+                "conn://document/orbit/341",
+                "conn://document/orbit/341",
             ),
             (
                 "conn-dev://task/42",

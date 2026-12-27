@@ -22,8 +22,11 @@ pub const DEFAULT_ORBIT_HUB_URL: &str = "https://hub.orbit";
 /// The Hub's address before [`DEFAULT_ORBIT_HUB_URL`]. The Hub still answers there for older clients, and saved
 /// accounts may name it.
 pub const LEGACY_ORBIT_HUB_URL: &str = "https://gateway.orbit";
-/// The settings that name another Hub, in the order they are read.
-pub const HUB_URL_VARS: [&str; 2] = ["ORBIT_HUB_URL", "ORBIT_GATEWAY_URL"];
+/// The setting that names another Hub.
+pub const HUB_URL_VAR: &str = "ORBIT_HUB_URL";
+/// The settings that name a Hub the panel guard protects, in the order they are read: [`HUB_URL_VAR`] and its former
+/// name.
+pub const HUB_URL_VARS: [&str; 2] = [HUB_URL_VAR, "ORBIT_GATEWAY_URL"];
 const CONN_PREFIX: &str = "/api/v1/conn";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(15_000);
 const MAX_BODY_LEN: usize = 2_000_000;
@@ -619,9 +622,15 @@ pub fn has_unsafe_segment(path: &str) -> bool {
         })
 }
 
-/// The origin of the Hub this process's environment names ([`HUB_URL_VARS`]); `None` means
-/// [`DEFAULT_ORBIT_HUB_URL`]. A page can't read the environment, so the panel host passes this
-/// on with the bridge.
+/// The origin of the Hub a panel's page sends its requests to, from [`HUB_URL_VAR`] alone, with `read` in place of the
+/// environment; `None` means [`DEFAULT_ORBIT_HUB_URL`]. A page can't read the environment, so the panel host passes
+/// this on with the bridge. A value that is no http(s) address counts as unset.
+pub fn panel_hub_origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    origin_in(HUB_URL_VAR, &read)
+}
+
+/// The origin of the Hub this process's environment names ([`HUB_URL_VARS`]), which the panel guard protects beside the
+/// default one.
 #[must_use]
 pub fn configured_hub_origin() -> Option<String> {
     hub_origin_from(|name| std::env::var(name).ok())
@@ -630,10 +639,13 @@ pub fn configured_hub_origin() -> Option<String> {
 /// [`configured_hub_origin`] with `read` in place of the environment. As the Conn Server does, a
 /// value that is no http(s) address counts as unset.
 pub fn hub_origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
-    HUB_URL_VARS.iter().find_map(|name| {
-        let url = parse_hub_base_url(&read(name)?).ok()?;
-        Some(url.origin().ascii_serialization())
-    })
+    HUB_URL_VARS.iter().find_map(|name| origin_in(name, &read))
+}
+
+/// The origin of the http(s) address the setting `name` holds.
+fn origin_in(name: &str, read: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let url = parse_hub_base_url(&read(name)?).ok()?;
+    Some(url.origin().ascii_serialization())
 }
 
 fn hub_base() -> Option<Url> {

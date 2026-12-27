@@ -258,6 +258,59 @@ fn every_bridge_path_gets_its_credentials_from_the_session(cx: &mut TestAppConte
     );
 }
 
+/// A page learns another Hub from `ORBIT_HUB_URL` alone, in its first address or document-start call and in every later
+/// `setBridge`. The setting's former name tells it nothing, so its requests go to the default Hub.
+#[gpui_kit::test]
+fn a_page_learns_its_hub_only_from_the_current_setting(cx: &mut TestAppContext) {
+    let [current, former] = conn_desktop::orbit::hub::HUB_URL_VARS;
+    let old = "https://old-hub.example.com";
+    let new = "https://hub.example.com";
+    for (env, expected) in [
+        (vec![], None),
+        (vec![(former, old)], None),
+        (vec![(former, old), (current, "ftp://x")], None),
+        (vec![(former, old), (current, new)], Some(new)),
+        (vec![(current, new)], Some(new)),
+    ] {
+        HUB_ENV_FOR_TEST.set(env.iter().copied().collect());
+        let service = AutoService::new();
+        install(cx, &service, None);
+        let (_window, hosts) = mount(
+            cx,
+            vec![
+                (loopback_panel(), context("env:a")),
+                (remote_panel(), context("env:a")),
+            ],
+        );
+        let told = |text: &str, what: &str| {
+            assert!(!text.contains("old-hub"), "{what} for {env:?}: {text}");
+            assert_eq!(
+                text.contains("hub.example.com"),
+                expected.is_some(),
+                "{what} for {env:?}: {text}"
+            );
+        };
+        hosts[0].read_with(cx, |host, _| {
+            assert!(host.target_url.contains("token="), "{}", host.target_url);
+            told(&host.target_url, "the loopback address");
+            let delivery = host
+                .bridge_delivery(&host.target_url)
+                .unwrap_or_else(|| panic!("a loopback delivery"));
+            told(&delivery, "the loopback setBridge");
+        });
+        hosts[1].read_with(cx, |host, _| {
+            let plan = WebPanelHost::plan_view(&host.config, host.session.as_ref());
+            let first = build_document_start_bridge_js("https://orbit-panel.test", &plan)
+                .unwrap_or_else(|| panic!("a document-start call"));
+            told(&first, "the document-start setBridge");
+            let delivery = host
+                .bridge_delivery("https://orbit-panel.test/app")
+                .unwrap_or_else(|| panic!("a remote delivery"));
+            told(&delivery, "the remote setBridge");
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn a_reboot_replaces_only_bridge_backed_views(cx: &mut TestAppContext) {
     let service = AutoService::new();

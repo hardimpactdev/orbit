@@ -22,7 +22,7 @@
 //! - `{"cmd":"approve"}`, `{"cmd":"deny"}`: answer every pending approval in the selected thread
 //! - `{"cmd":"sidebar"}`, `{"cmd":"panel","tab":"files"}`, `{"cmd":"close-panel"}`
 //! - `{"cmd":"resize","width":1440,"height":900}`
-//! - `{"cmd":"deep-link","url":"conn://document/orbit/341"}`: open a deep link as macOS would
+//! - `{"cmd":"deep-link","url":"orbit://document/orbit/341"}`: open a deep link as macOS would
 //! - `{"cmd":"connect-dev-server","url":"http://127.0.0.1:3891","token_file":".."}`: connect to a
 //!   disposable dev server with the bearer in `token_file`. The scripts' only way to reach a
 //!   server without an Orbit Hub; the app itself connects only to Hub-confirmed Orbit targets.

@@ -144,7 +144,7 @@ pub fn chip_label(
 pub enum ProsePart {
     Text(String),
     ThreadLink(String),
-    /// An Orbit document link written out in prose (`conn://document/orbit/341`): clicking opens
+    /// An Orbit document link written out in prose (`orbit://document/orbit/341`): clicking opens
     /// the document in the Files panel.
     DocumentLink(String),
 }
@@ -218,25 +218,10 @@ fn names_a_thread(link: &str) -> bool {
         )
 }
 
-/// The byte offset of the first Orbit document link (`conn://document/`, `conn-dev://…`,
-/// `orbit://…`, `orbit-dev://…`, any case) starting at or after `from`.
+/// The byte offset of the first Orbit document link (`orbit://document/`, any case) starting at or after `from`.
 fn next_document(text: &str, from: usize) -> Option<usize> {
-    const MARKER: &str = "://document/";
-    const SCHEMES: [&str; 4] = ["conn-dev", "orbit-dev", "conn", "orbit"];
-    let lower = text.to_ascii_lowercase();
-    let mut search = from;
-    while let Some(offset) = lower.get(search..)?.find(MARKER) {
-        let marker = search + offset;
-        let found = SCHEMES.iter().find_map(|scheme| {
-            let start = marker.checked_sub(scheme.len())?;
-            (start >= from && lower.get(start..marker) == Some(*scheme)).then_some(start)
-        });
-        if let Some(start) = found {
-            return Some(start);
-        }
-        search = marker + MARKER.len();
-    }
-    None
+    let lower = text.get(from..)?.to_ascii_lowercase();
+    lower.find("orbit://document/").map(|offset| from + offset)
 }
 
 #[cfg(test)]
@@ -264,22 +249,22 @@ mod tests {
     }
 
     #[test]
-    fn splits_out_bare_document_links_in_every_scheme() {
+    fn splits_out_bare_document_links() {
         assert_eq!(
-            split_bare_links("Also conn-dev://document/x/1 and ORBIT://document/orbit/2!"),
+            split_bare_links("Also orbit://document/x/1 and ORBIT://document/orbit/2!"),
             vec![
                 ProsePart::Text("Also ".to_owned()),
-                ProsePart::DocumentLink("conn-dev://document/x/1".to_owned()),
+                ProsePart::DocumentLink("orbit://document/x/1".to_owned()),
                 ProsePart::Text(" and ".to_owned()),
                 ProsePart::DocumentLink("ORBIT://document/orbit/2".to_owned()),
                 ProsePart::Text("!".to_owned()),
             ]
         );
         assert_eq!(
-            split_bare_links("Read conn://document/orbit/341, then (orbit://document/42/7)."),
+            split_bare_links("Read orbit://document/orbit/341, then (orbit://document/42/7)."),
             vec![
                 ProsePart::Text("Read ".to_owned()),
-                ProsePart::DocumentLink("conn://document/orbit/341".to_owned()),
+                ProsePart::DocumentLink("orbit://document/orbit/341".to_owned()),
                 ProsePart::Text(", then (".to_owned()),
                 ProsePart::DocumentLink("orbit://document/42/7".to_owned()),
                 ProsePart::Text(").".to_owned()),
@@ -288,9 +273,12 @@ mod tests {
         for text in [
             "conn://document-start",
             "conn://annotations",
-            "xconn://document/orbit/1",
-            "conn://document/orbit/0",
-            "conn://document/orbit",
+            "xorbit://document/orbit/1",
+            "orbit://document/orbit/0",
+            "orbit://document/orbit",
+            "conn://document/orbit/341",
+            "conn-dev://document/orbit/341",
+            "orbit-dev://document/orbit/341",
             "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
         ] {
             assert_eq!(
@@ -300,11 +288,11 @@ mod tests {
             );
         }
         assert_eq!(
-            split_bare_links("conn://thread/e1/t1 conn-dev://document/orbit/9"),
+            split_bare_links("conn://thread/e1/t1 orbit://document/orbit/9"),
             vec![
                 ProsePart::ThreadLink("conn://thread/e1/t1".to_owned()),
                 ProsePart::Text(" ".to_owned()),
-                ProsePart::DocumentLink("conn-dev://document/orbit/9".to_owned()),
+                ProsePart::DocumentLink("orbit://document/orbit/9".to_owned()),
             ]
         );
     }

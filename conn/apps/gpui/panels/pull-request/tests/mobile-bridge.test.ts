@@ -443,7 +443,7 @@ describe("desktop loopback transport is unchanged", () => {
     );
   });
 
-  // The host resolves the settings (`hub_origin_from` in conn-orbit) and
+  // The host resolves the setting (`panel_hub_origin_from` in conn-orbit) and
   // names the result with the bridge, in the page's address and in `setBridge`.
   test.each([
     ["an HTTPS setting", "https://hub.example.com"],
