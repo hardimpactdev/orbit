@@ -3,7 +3,7 @@
 //! an action's blocking thread.
 //!
 //! Ported from Orbit's `sql_create.rs`, `sql_read.rs` (`pg_options`, `my_options`), and
-//! `database_run.rs` (`validate_password`) on `feat/gateway-rust-migration`.
+//! `database_run.rs` (`validate_password`) on the Rust migration branch.
 
 use std::future::Future;
 use std::net::Ipv4Addr;

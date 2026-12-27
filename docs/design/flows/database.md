@@ -3,15 +3,15 @@
 Four flows on a node with the `database` role: create the PostgreSQL server, create a database with its owner, create a user,
 and attach a database to an Instance (`instance:database:add`). Slice 2 uses PostgreSQL 18 only.
 
-The charts are Orbit's database charts, copied. On branch `feat/gateway-rust-migration` Orbit already moved this family off
-Swamp onto signed NATS orders (`apps/gateway-rust/src/families/database/engine.rs`), so those charts are the base and their
+The charts are Orbit's database charts, copied. On the Rust migration branch Orbit already moved this family off
+Swamp onto signed NATS orders (the old Rust Hub's `src/families/database/engine.rs`), so those charts are the base and their
 order names are reused. Changes are marked `deviation:`.
 
 Orbit sources read:
 
 - main: `docs/cli/database/server-create.mmd`, `create.mmd`, `user-create.mmd`, `docs/reference/database-servers.md`,
   `database-connections.md`, `docs/cli/instance/database-add.mdx`
-- branch `feat/gateway-rust-migration`: the same charts rewritten for NATS orders; `apps/gateway-rust/database-design-105c6b09/`
+- the Rust migration branch: the same charts rewritten for NATS orders; the old Rust Hub's `database-design-105c6b09/`
   (`server-create`, `create-r2`, `user-create-r2`, `source-evidence.md`); `src/families/database/{engine.rs,
   engine/receipt.rs, server_create.rs, create.rs, user_create.rs}`
 - `apps/agent` on main: `docker.*` and `postgres.*` primitives
@@ -24,7 +24,7 @@ receiving node per order. Omega has no sealing yet; see open question 4.
 
 ```mermaid
 sequenceDiagram
-  %% Copied from Orbit docs/cli/database/server-create.mmd (gateway-rust branch version).
+  %% Copied from Orbit docs/cli/database/server-create.mmd (Rust migration branch version).
   %% kind: database_server.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP
@@ -57,7 +57,7 @@ sequenceDiagram
   end
 ```
 
-| # | Order (gateway-rust name) | On the node | Check | Repeat |
+| # | Order (old Rust Hub name) | On the node | Check | Repeat |
 | --- | --- | --- | --- | --- |
 | 1 | `docker.image.pull` | Pull `postgres:18` (by digest) | Image present | Yes |
 | 2 | `docker.container.configured.create` | Run `orbit-<slug>` with the volume, health probe, private port binds and first-start env | Container exists | Yes; an existing container is kept |
@@ -70,7 +70,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-  %% Copied from Orbit docs/cli/database/create.mmd (gateway-rust branch version). Registration-only flags left out.
+  %% Copied from Orbit docs/cli/database/create.mmd (Rust migration branch version). Registration-only flags left out.
   %% kind: database.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP
@@ -112,7 +112,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-  %% Copied from Orbit docs/cli/database/user-create.mmd (gateway-rust branch version).
+  %% Copied from Orbit docs/cli/database/user-create.mmd (Rust migration branch version).
   %% kind: database_user.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP

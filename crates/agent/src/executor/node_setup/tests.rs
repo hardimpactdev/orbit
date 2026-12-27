@@ -1,5 +1,5 @@
 //! Tests for `node.setup`, ported from `apps/agent/src/commands/node_bootstrap/tests.rs`
-//! (`feat/gateway-rust-migration`) plus the name prefix, `StrictModes`, and parameter validation.
+//! (the Rust migration branch) plus the name prefix, `StrictModes`, and parameter validation.
 
 use std::{
     cell::RefCell,

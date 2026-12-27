@@ -10,6 +10,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
 };
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 laravel::db::migrations!(fn hub_migrations = "database/migrations");
@@ -43,6 +44,19 @@ pub const CREATE_FLEET_ROLLOUT: &str = "CREATE TABLE IF NOT EXISTS gateway_fleet
 /// The name of the Hub's SQLite connection, the default one.
 const CONNECTION: &str = "gateway";
 
+/// Laravel's base path for every Hub application. Laravel reads `lang/*.json` there when it builds an
+/// application, and its default is the working directory: a Hub command run in a project's checkout would take
+/// that project's translations, or fail on them. Nothing can exist under a device file.
+const NO_BASE_PATH: &str = "/dev/null";
+
+/// The absolute form of a database path. `ORBIT_DB` may be relative to the working directory, and Laravel
+/// resolves a relative path against its base path instead.
+pub fn database_file(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    // Fails only for an empty path or without a working directory; opening the database then reports it.
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
 /// Splits `ORBIT_LISTEN` (`host:port`) into the server's host and port.
 pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
     let (host, port) = listen
@@ -61,7 +75,7 @@ pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
 pub fn sqlite(path: &str) -> ConnectionConfig {
     ConnectionConfig::sqlite(
         SqliteOptions::new()
-            .filename(path)
+            .filename(database_file(path))
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -99,6 +113,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             for extension in crate::extensions::registry().iter() {
                 extension.configure(config, env);
             }
+            config.app.base_path = NO_BASE_PATH.into();
             config.app.url = url;
             config.server.host = host;
             config.server.port = port;

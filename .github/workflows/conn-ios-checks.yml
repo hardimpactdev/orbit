@@ -35,6 +35,8 @@ env:
   RUST_TOOLCHAIN: "1.99.1"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # Cargo's own 3 retries end after about 14 seconds. 10 retries outlast an outage of the registry or DNS of about a minute.
+  CARGO_NET_RETRY: "10"
 
 jobs:
   bindings:

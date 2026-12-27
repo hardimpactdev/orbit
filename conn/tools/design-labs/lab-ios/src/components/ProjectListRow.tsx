@@ -28,7 +28,7 @@ export function ProjectListRow(props: {
         </ProjectFavicon>
         <span
           className="m-row-title"
-          // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover reveals the full clamped title
+          // Lab hover reveals the full clamped title
           title={props.title}
         >
           {props.title}

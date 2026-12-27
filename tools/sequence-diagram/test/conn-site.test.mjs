@@ -139,7 +139,7 @@ test('the remote subagent chart draws both self-messages on the Local server lan
       ['Record remote task &amp; spawn follower', 'Complete task &amp; wake parent']
     );
     for (const step of loopSteps) assert.match(step, /class="edge loop" d="[^"]*" style="stroke:var\(--blue\)"/);
-    // Lane icons: terminal, server, gateway, server (each card's chip at lane x + 44, y 56).
+    // Lane icons: terminal, server, shield, server (each card's chip at lane x + 44, y 56).
     assert.equal(count(svg, 'class="glyph-t"'), 0);
     const glyphs = [...svg.matchAll(/<path d="M([\d.]+),([\d.]+) [^"]*" class="glyph"\/>/g)];
     const lane = (x) => lifelines.findIndex((c) => Math.abs(c - x) < (lifelines[1] - lifelines[0]) / 2);
@@ -150,7 +150,7 @@ test('the remote subagent chart draws both self-messages on the Local server lan
     const iconAt = (i, shape) => icons.some((g) => g.lane === i && shape.test(g.d));
     assert.ok(iconAt(0, / l4,4 l-4,4 M[\d.]+,60 h6"/), 'Parent: terminal');
     assert.ok(iconAt(1, / h14 v6 h-14 z M[\d.]+,57 h14 v6 h-14 z"/), 'Local: server');
-    assert.ok(iconAt(2, / l6,2\.5 v4 c0,4 -3,6\.5 -6,7\.5/), 'Orbit: gateway');
+    assert.ok(iconAt(2, / l6,2\.5 v4 c0,4 -3,6\.5 -6,7\.5/), 'Orbit: shield');
     assert.ok(iconAt(3, / h14 v6 h-14 z M[\d.]+,57 h14 v6 h-14 z"/), 'Remote: server');
     assert.equal(count(svg, 'class="glyph-f"'), 4, 'two server dots per server lane');
     // Steps, arrows, line styles, activations and frames. Orbit's held session is the only

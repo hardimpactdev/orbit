@@ -152,7 +152,7 @@ flowchart LR
     description:
       'Edges with IDs (e1@-->), per-edge curve metadata (linear/step/stepBefore/stepAfter vs basis/cardinal/monotoneX), and class styling applied directly to edges.',
     source: `flowchart LR
-  A[Client] e1@-->|basis curve| B[Gateway]
+  A[Client] e1@-->|basis curve| B[Hub]
   A e2@-->|step ortho| C[Fallback]
   B e3@-->|cardinal| D[Worker]
   C e4@-->|linear| D
@@ -332,7 +332,7 @@ export const ICONS_IMAGES_ANIMATION_SAMPLES = [
   I2@{ icon: "fa:laptop", label: "desktop" }
   I3@{ icon: "fa:phone", label: "mobile" }
   I4@{ icon: "fa:globe", label: "browser" }
-  I5@{ icon: "fa:route", label: "gateway" }
+  I5@{ icon: "fa:route", label: "shield" }
   I6@{ icon: "fa:sitemap", label: "workflow" }
   I7@{ icon: "fa:server", label: "server" }
   I8@{ icon: "fa:database", label: "database" }

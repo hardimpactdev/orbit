@@ -648,7 +648,7 @@ export default function ChatLayoutShift({
   }, [clearFadeEffects, clearTimers, onResetComposer, resetHighWaterMark, resetMeasurement, setPhaseParam]);
 
   // Wire Composer Send / Stop handlers.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- exposes live callbacks to parent Composer ref
+  // Exposes live callbacks to parent Composer ref
   useEffect(() => {
     sendHandlerRef.current = (text: string) => {
       const trimmed = text.trim();
@@ -662,7 +662,7 @@ export default function ChatLayoutShift({
   }, [sendHandlerRef, startPlayback, stopHandlerRef, stopTurn]);
 
   // Clear all timers on unmount / thread switch.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cleans up pending simulation timers on unmount
+  // Cleans up pending simulation timers on unmount
   useEffect(
     () => () => {
       clearTimers();
@@ -681,14 +681,14 @@ export default function ChatLayoutShift({
   // Track `running` state for Composer's primary button.
   const isWorking =
     activeTurn !== null && !activeTurn.optimisticSent && activeTurn.phase !== "done";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports running status to parent Composer
+  // Reports running status to parent Composer
   useEffect(() => {
     onRunningChange(isWorking);
     return () => onRunningChange(false);
   }, [isWorking, onRunningChange]);
 
   // React to manual `Phase` clicks in `LabInspector` (or `Reset all` / URL navigation).
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronizes simulated turn with external URL phase choice
+  // Synchronizes simulated turn with external URL phase choice
   useEffect(() => {
     if (prevChoicePhaseRef.current === phase) return;
     prevChoicePhaseRef.current = phase;
@@ -716,7 +716,7 @@ export default function ChatLayoutShift({
   }, [clearFadeEffects, clearTimers, kind, phase, reply, resetHighWaterMark, resetMeasurement, snapToTail]);
 
   // Sync `Turn` kind or `Reply` size changes when paused on an active turn.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps paused turn snapshot aligned with kind/reply choices
+  // Keeps paused turn snapshot aligned with kind/reply choices
   useEffect(() => {
     setActiveTurn((cur) => {
       if (!cur || (cur.kind === kind && cur.reply === reply)) return cur;
@@ -736,7 +736,7 @@ export default function ChatLayoutShift({
   }, [isPlaying, kind, reply, setPhaseParam]);
 
   // `R` shortcut outside editable controls.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- binds replay keyboard shortcut while this thread is open
+  // Binds replay keyboard shortcut while this thread is open
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
@@ -757,13 +757,13 @@ export default function ChatLayoutShift({
   }, [replayTurn]);
 
   // Track the `.chat-thread` container for portaling non-flowing `Shift guides`.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads DOM parent of timeline scroll container
+  // Reads DOM parent of timeline scroll container
   useLayoutEffect(() => {
     setGuideHost(scrollRef.current?.parentElement ?? null);
   }, [scrollRef]);
 
   // Mirror GPUI `ListState` wheel/scroll tracking (`list.rs:924-926`, `1283-1289`).
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to scroll container to track FollowMode::Tail
+  // Subscribes to scroll container to track FollowMode::Tail
   useEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll) return;
@@ -867,7 +867,7 @@ export default function ChatLayoutShift({
 
   // Re-measure synchronously before paint when the timeline, dock, or active slot content resizes
   // (e.g. window resize in `runway` mode or late font wrapping during `streaming`).
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to DOM resize observer for runway/high-water-mark sizing
+  // Subscribes to DOM resize observer for runway/high-water-mark sizing
   useLayoutEffect(() => {
     if (mode === "current") return;
     const targets: Element[] = [];
@@ -895,7 +895,7 @@ export default function ChatLayoutShift({
 
   // Apply active-turn slot floor/high-water-mark, GPUI `FollowMode::Tail` scroll clamping,
   // crossfade ghost capture, and post-layout shift measurement synchronously before paint.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronizes slot min-height, scroll clamping, and post-layout rects before paint
+  // Synchronizes slot min-height, scroll clamping, and post-layout rects before paint
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll) return;

@@ -74,7 +74,7 @@ export function ErrorCallout({ root }: { root: RefObject<HTMLElement | null> }) 
   const svgRef = useRef<SVGSVGElement>(null);
   const pathRef = useRef<SVGPathElement>(null);
   const textRef = useRef<HTMLSpanElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- delegates hover and keyboard focus on the board's error cards
+  // Delegates hover and keyboard focus on the board's error cards
   useEffect(() => {
     const board = root.current;
     const element = ref.current;

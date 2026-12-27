@@ -376,7 +376,7 @@ test('parses all edge types, heads, label forms, extra lengths, chains and & fan
 test('supports nested subgraphs, subgraph directions, cross-border and subgraph-targeted edges', () => {
   const src = `flowchart TD
     Ext[External Client] --> sgOuter
-    subgraph sgOuter ["API Gateway"]
+    subgraph sgOuter ["API Hub"]
       direction LR
       Auth[Auth Check] --> sgInner
       subgraph sgInner ["Worker Pool"]
@@ -1326,8 +1326,14 @@ test('applies final rules for icons, images, and animation safely', () => {
     const [cx, cy] = chipCenter(chip);
     const expected = icon(name, cx, cy, '', (s) => s);
     assert.ok(g.includes(expected), `icon row node ${ln.node.id} must include Orbit "${name}" icon path`);
-    assert.ok(g.includes(`>${name}</text>`));
+    assert.ok(g.includes(`>${ln.node.label}</text>`));
   }
+  // Each label's own icon, in the row's order: the shield is the fifth icon's display label.
+  assert.deepEqual(orbitLaid.nodes.map((ln) => ln.node.media.icon), [...ICON_NAMES]);
+  assert.deepEqual(
+    orbitLaid.nodes.map((ln) => ln.node.label),
+    ['terminal', 'desktop', 'mobile', 'browser', 'shield', 'workflow', 'server', 'database', 'cloud', 'lsp']
+  );
   assert.equal(renderedIcons.size, ICON_NAMES.length);
 
   // 4. Image shapes: framed placeholder at requested w x h, ZERO http/URL/image tag in SVG

@@ -41,6 +41,9 @@ const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5a
 const CHANNEL: &str = "dev";
 /// How long the host may take to start Chromium.
 const START_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a host may take to shut Chromium down before its launcher kills it. A busy runner needs more than the app's
+/// `DEFAULT_SHUTDOWN_GRACE`, whose kill `conn-web`'s `host_session` test covers.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one page event may take.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 /// `ExecuteJs` timeout.
@@ -5058,6 +5061,7 @@ fn a_staged_host_spawns_renderers_after_conn_mac_is_deleted(session: &mut Sessio
         .map(std::ffi::OsString::from)
         .collect();
     options.stall_timeout = START_TIMEOUT;
+    options.shutdown_grace = EXIT_TIMEOUT;
     let child = HostSession::start(&command, &options).expect("the staged host starts");
     let pid = child.pid();
 
@@ -5622,6 +5626,7 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
         .map(std::ffi::OsString::from)
         .collect();
     options.stall_timeout = START_TIMEOUT;
+    options.shutdown_grace = EXIT_TIMEOUT;
     let first = connect_or_start(&command, &options);
     let old = first.pid();
     let staged = stage_dir.canonicalize().expect("staging dir");
@@ -5714,6 +5719,7 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
         .map(std::ffi::OsString::from)
         .collect();
     options.stall_timeout = START_TIMEOUT;
+    options.shutdown_grace = EXIT_TIMEOUT;
     let mut states = Vec::new();
     let child = HostSession::start_with_progress(&command, &options, &mut |state| {
         states.push(state);

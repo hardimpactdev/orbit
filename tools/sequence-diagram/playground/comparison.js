@@ -17,7 +17,7 @@ export const SEQUENCE_CLOSEUP_SOURCE = `sequenceDiagram
   %% lane C icon=server tone=gray
   %% lane D icon=server tone=amber
   participant A as Caller<br/>client
-  participant B as Gateway<br/>orbit-gateway
+  participant B as Hub<br/>orbit-hub
   participant C as C
   participant D as D
   A->>B: filled
@@ -35,7 +35,7 @@ export const CLOSEUP_DEFINITIONS = [
     title: 'Card / Node',
     note: 'Neutral card surface, 1px border, rx=10 radius (2x zoom)',
     seqViewBox: [236, 10, 210, 86],
-    fcSource: 'flowchart TD\n  A[Gateway]',
+    fcSource: 'flowchart TD\n  A[Hub]',
     fcViewBox: [12, 12, 124, 72],
   },
   {

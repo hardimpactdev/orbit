@@ -1357,8 +1357,15 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
             "expected a failed export for task {task}"
         );
     }
+    // The publication schedules its park before it lets go of the task, so the lock first, then the park.
+    task_settled(app, task).await;
     settle_refused_park(app, instance).await;
     task_settled(app, task).await;
+    let copy = db::instances::get(instance).await.unwrap().unwrap();
+    assert_eq!(
+        copy.power, "awake",
+        "the fixture's node must refuse the sleep"
+    );
     for sql in [
         "UPDATE task_workflows SET state = json_remove(state, '$.review.delivery')
          WHERE task_id = ?1 AND json_extract(state, '$.review.delivery') IS NOT NULL RETURNING task_id",
@@ -1369,6 +1376,15 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
         assert_eq!(db::sql(sql).unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(task));
     }
     crate::extensions::reconcile_runtime("tasks").await;
+}
+
+/// The answer of a fixture's node that keeps a waiting task's Instance awake: [`resume_legacy_review`] sends the review
+/// to it, and a parked one would hold the review back until a wake.
+fn sleep_refused() -> orbit_proto::ActionError {
+    orbit_proto::ActionError::coded(
+        "instance.sleep_would_stop",
+        "The fixture's memory does not fit in swap.",
+    )
 }
 
 /// Waits for any background `park::schedule` attempt (and its refused `instance.sleep`
@@ -6449,6 +6465,44 @@ async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_star
         assert_eq!(
             wake_offer(&wake_read(&s, &task).await),
             ("awake".to_owned(), false)
+        );
+    })
+    .await;
+}
+
+/// A keyed `task:wake` whose database connection dropped before it, and whose answer never reached the caller, wakes the
+/// node once: each repeat, on a new connection too, answers the one Operation and sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_does_not_repeat_effect() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_hub(&app).await;
+        let (task, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let request = uuid::Uuid::new_v4();
+        let mut answered = Vec::new();
+        for _ in 0..3 {
+            laravel::db::default_connection().unwrap().disconnect();
+            let (status, body) = wake_keyed(&s, &task, "lost-answer", request, instance).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+            assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+            answered.push(op.id);
+        }
+        assert!(answered.iter().all(|id| *id == answered[0]), "{answered:?}");
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(operations_of("instance.wake").await, 1);
+        for count in [
+            "SELECT COUNT(*) FROM task_wake_requests",
+            "SELECT COUNT(*) FROM operation_idempotency_keys",
+        ] {
+            assert_eq!(wake_count(count).await, 1, "{count}");
+        }
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1,
+            "exactly one node wake"
         );
     })
     .await;

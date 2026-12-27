@@ -125,10 +125,10 @@ export const taskDetails: Readonly<Record<number, TaskDetailData>> = {
   },
   476: {
     status: "Waiting for checks",
-    workspace: "orbit-gateway",
+    workspace: "orbit-hub",
     branch: "fix/tls-renewal",
     brief:
-      "Renew the gateway certificate before expiry and verify the renewed certificate on the serving node.",
+      "Renew the Hub certificate before expiry and verify the renewed certificate on the serving node.",
     subtasks: [
       step(
         "Schedule certificate renewal",
@@ -139,7 +139,7 @@ export const taskDetails: Readonly<Record<number, TaskDetailData>> = {
       step(
         "Verify the new expiry date",
         "Completed",
-        "Read the certificate served by the gateway after renewal.",
+        "Read the certificate served by the Hub after renewal.",
         { tokens: 24_000, minutes: 3, lines: { added: 11, removed: 0 } },
       ),
     ],

@@ -1,5 +1,5 @@
 //! `database.import`: one caller's PostgreSQL or MySQL dump loaded into one empty managed database, as the database's
-//! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on `feat/gateway-rust-migration`.
+//! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on the Rust migration branch.
 //!
 //! One long order: the action checks the input, logs in as the owner, proves the database is the one Orbit recorded and
 //! empty, opens the dump through the Hub's object relay, loads it and answers the result as the order's receipt. It

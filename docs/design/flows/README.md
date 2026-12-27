@@ -7,7 +7,7 @@ orders over NATS. Every other change is marked `deviation:` with its reason. Eac
 gaps in Orbit's chart), the decided questions, and how Omega's built code compares.
 
 Order names reuse Orbit's agent primitives on main (`apps/agent/crates/executor-core/src/action.rs`) and the orders
-gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** marks a primitive Omega must add.
+the old Rust Hub already sends (the Rust migration branch). **(new)** marks a primitive Omega must add.
 
 | Flow | Page | Orbit chart copied |
 | --- | --- | --- |

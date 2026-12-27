@@ -2,7 +2,7 @@
 //! `activity.created` over NATS realtime events) and optionally posts a signed webhook when
 //! `ORBIT_RELEASE_ALERT_WEBHOOK_URL` and `ORBIT_RELEASE_ALERT_WEBHOOK_SECRET` are configured.
 //!
-//! Ported from Orbit's `App\Domain\Releases\{ReleaseAlertKind, GatewayReleaseAlertNotifier}`,
+//! Ported from Orbit's `App\Domain\Releases\ReleaseAlertKind`, the old PHP Hub's release alert notifier,
 //! `App\Infrastructure\Releases\HttpReleaseAlertWebhook`, and `App\Domain\Instances\Deployment\AutomaticDeployAlerts`.
 //! Left out: the autonomous factory's `ProblemCollector` (that belongs to Extension 6).
 
@@ -26,7 +26,7 @@ use crate::{
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Maximum summary length stored on an alert, matching Orbit's `GatewayReleaseAlertNotifier::SummaryLimit`.
+/// Maximum summary length stored on an alert, matching the old PHP Hub's notifier (`SummaryLimit`).
 const SUMMARY_LIMIT: usize = 1000;
 /// Webhook timeouts, matching Orbit's `HttpReleaseAlertWebhook`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -304,7 +304,7 @@ fn format_summary(raw: &str) -> String {
     }
 }
 
-/// One chat line, Slack-escaped (`&`, `<`, `>`), matching Orbit's `GatewayReleaseAlertNotifier::text`.
+/// One chat line, Slack-escaped (`&`, `<`, `>`), matching the old PHP Hub's notifier (`text`).
 fn format_text(alert: &Alert, summary: &str) -> String {
     let short_sha = alert.sha.get(..12).unwrap_or(&alert.sha);
     let collapsed = summary.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -348,6 +348,7 @@ async fn send_webhook(cfg: &WebhookConfig, payload: &Value, timestamp: i64) -> W
     };
     let signature = sign(timestamp, &body, &cfg.secret);
     match client::Client::for_provider()
+        .configure_transport(reqwest::ClientBuilder::http1_only)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .post(&cfg.url)

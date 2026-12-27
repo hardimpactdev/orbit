@@ -38,7 +38,7 @@ export function settingsPages(offline: boolean) {
           info(
             "Hub",
             "Your iPhone uses its WireGuard identity to reach Orbit.",
-            "gateway.orbit",
+            "hub.orbit",
           ),
           info(
             "Connection",

@@ -12,6 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# As laravel-rust turns it on in the Hub's build.
+reqwest = { workspace = true, features = ["http2"] }
 serde.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 

@@ -34,6 +34,7 @@ tracing.workspace = true
 unicode-segmentation = "1"
 uuid.workspace = true
 zeroize.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 orbit-hub-test-support = { path = "../hub-test-support" }

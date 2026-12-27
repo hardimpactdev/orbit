@@ -191,7 +191,7 @@ type CrumbMenu = { root: string; directory: string; x: number; y: number };
 
 /** Closes a floating menu on a press outside it (`on_mouse_down_out`), but not on its own trigger. */
 function useDismiss(open: boolean, close: () => void, ref: RefObject<HTMLElement | null>) {
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for document presses outside the open menu
+  // Listens for document presses outside the open menu
   useEffect(() => {
     if (!open) return;
     const onDown = (event: PointerEvent) => {
@@ -313,7 +313,7 @@ export function FilesPanel({
     onOpen(null);
   }
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the DOM viewport so a revealed range starts two rows below the top
+  // Scrolls the DOM viewport so a revealed range starts two rows below the top
   useLayoutEffect(() => {
     const viewport = editor.current;
     if (!viewport) return;
@@ -325,7 +325,7 @@ export function FilesPanel({
     viewport.scrollTop = Math.max(0, first.offsetTop - 2 * first.offsetHeight);
   }, [file, highlight?.start, highlight?.end, preview, rendered]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads browser text selections in the source view
+  // Reads browser text selections in the source view
   useEffect(() => {
     function read() {
       if (!file || !editor.current) return;
@@ -335,14 +335,14 @@ export function FilesPanel({
     return () => document.removeEventListener("selectionchange", read);
   }, [file, lines]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the Copied check after 1.2 s (`show_copied`)
+  // Clears the Copied check after 1.2 s (`show_copied`)
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 1200);
     return () => clearTimeout(timer);
   }, [copied]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps a long breadcrumb trail scrolled to its end and its edge fades aligned with the DOM scroll
+  // Keeps a long breadcrumb trail scrolled to its end and its edge fades aligned with the DOM scroll
   useLayoutEffect(() => {
     const scroller = crumbScroll.current;
     if (!scroller) return;

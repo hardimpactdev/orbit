@@ -260,7 +260,7 @@ function DesktopLab() {
   const chatDock = useRef<HTMLDivElement>(null);
   const threadListRef = useRef<HTMLDivElement>(null);
   const extra = sent[thread.id];
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the scroll clearance in sync with the overlaid dock
+  // Keep the scroll clearance in sync with the overlaid dock
   useLayoutEffect(() => {
     const scroll = timeline.current;
     const dock = chatDock.current;
@@ -273,7 +273,7 @@ function DesktopLab() {
     measure();
     return observeResize(dock, measure);
   }, []);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize the fixture with browser history.
+  // Synchronize the fixture with browser history.
   useEffect(() => {
     const sync = () => {
       setRoute(readRoute());
@@ -286,7 +286,7 @@ function DesktopLab() {
       window.removeEventListener("hashchange", sync);
     };
   }, []);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll the timeline DOM to the submitted message.
+  // Scroll the timeline DOM to the submitted message.
   useEffect(() => {
     if (extra?.length) end.current?.scrollIntoView({ block: "nearest" });
   }, [extra]);

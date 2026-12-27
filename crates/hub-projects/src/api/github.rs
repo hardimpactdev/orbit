@@ -418,7 +418,8 @@ fn callback_urls(r: &Registration) -> Vec<String> {
     urls
 }
 
-/// The App manifest: read access for clones and deployments, write access for task pull requests, a public App other
+/// The App manifest: read access for clones and deployments, write access for task pull requests and one rerun of their
+/// unrelated failed jobs, a public App other
 /// accounts can install, and the webhook and its subscriptions when the registration names one.
 fn manifest(r: &Registration) -> Value {
     let mut manifest = json!({
@@ -429,7 +430,7 @@ fn manifest(r: &Registration) -> Value {
         "callback_urls": callback_urls(r),
         "public": true,
         "default_permissions": {
-            "actions": "read",
+            "actions": "write",
             "administration": "write",
             "checks": "read",
             "contents": "write",

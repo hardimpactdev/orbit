@@ -52,7 +52,7 @@ export function Composer({
   // Native dictation: only the controls change; the field keeps focus, so the keyboard stays.
   const [recordingSince, setRecordingSince] = useState<number | null>(null);
   const [now, setNow] = useState(0);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- One-second tick for the recording clock.
+  // One-second tick for the recording clock.
   useLayoutEffect(() => {
     if (recordingSince === null) return;
     setNow(Date.now());
@@ -67,7 +67,7 @@ export function Composer({
   const [wrapped, setWrapped] = useState(false);
   // After every render, as the controls beside the text change too: measure the DOM text against
   // the one-row space, then fit the native one-to-four-line compositor to it.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Reads the laid-out DOM; an unchanged result bails out.
+  // Reads the laid-out DOM; an unchanged result bails out.
   useLayoutEffect(() => {
     const el = input.current;
     const row = box.current;

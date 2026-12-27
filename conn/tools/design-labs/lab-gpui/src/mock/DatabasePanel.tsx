@@ -447,7 +447,7 @@ function DatabaseWorkspace({
   });
   const worker = useRef<Worker | null>(null);
   const overlay = useRef<HTMLPreElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Dispose the query worker when its connection leaves the panel.
+  // Dispose the query worker when its connection leaves the panel.
   useEffect(() => () => worker.current?.terminate(), []);
   function run(statement: string) {
     if (!statement.trim()) return;

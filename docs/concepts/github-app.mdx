@@ -15,7 +15,7 @@ A Hub owns at most one public GitHub App. Its API calls go to `ORBIT_GITHUB_API_
 
 When Orbit registers a new App through a manifest, it requests these permissions:
 
-- `actions: read`
+- `actions: write`
 - `administration: write`
 - `checks: read`
 - `contents: write`
@@ -25,6 +25,17 @@ When Orbit registers a new App through a manifest, it requests these permissions
 - `workflows: write`
 
 Rather than handing out broad credentials, the Hub signs a 9-minute RS256 App JWT in memory and mints a short-lived installation token (at most 1 hour) narrowed to one repository and only the permissions that step needs. Any token GitHub returns with extra permissions, a write permission when read-only was requested, or a lifetime longer than 1 hour is rejected and never used.
+
+Only one step uses Actions write access: running a task pull request's [unrelated failed jobs](/concepts/tasks#whose-a-failed-check-is) once more. That token is limited to one repository and to `actions: write`. Every Actions read still uses its own `actions: read` token.
+
+### Approve Actions write access
+
+An App registered with this manifest asks for the permission when you install it. An App that has only `actions: read` needs two steps:
+
+1. Open the App's settings on GitHub, choose **Permissions & events**, set the repository permission **Actions** to **Read and write**, and save.
+2. In each account that installed the App, an owner opens the installation and accepts the new permission.
+
+Until an installation accepts it, reads and everything else keep working. A rerun is refused, and the task flags `check_failed` so you can run the jobs yourself. The Hub does not ask again for that head. The next head uses the new permission.
 
 ## Register and install vs. adopt
 
@@ -119,7 +130,7 @@ Actions observation is being built. This section describes the agreed design.
 
 The Hub keeps a record of the GitHub Actions jobs in the repositories it observes. The first is `hardimpactdev/orbit`. Each record covers one job attempt and is keyed by repository ID, run ID, run attempt and job ID. It holds the workflow, head SHA, event, pull request, labels, status, times, assigned runner and conclusion. It never holds logs, tokens or raw payloads.
 
-The Hub reads every fact over REST with the App's existing `actions: read` permission and subscribes to no new webhook events. It refreshes a head when a task publishes its pull request and when a signed `check_run`, `check_suite` or `push` webhook arrives. At startup and on a schedule it re-reads the active attempts and the runs from the last 24 hours. A burst of hints for one head becomes one refresh. An incomplete page stores nothing, and lost authorization marks the source `unknown` instead of treating its jobs as finished. An attempt counts as finished only when GitHub reports the run attempt itself as completed, not when every listed job has completed. A finished attempt stays finished, and the Hub removes it 30 days after it finished. Active attempts are always kept.
+The Hub reads every fact over REST with an `actions: read` token and subscribes to no new webhook events. It refreshes a head when a task publishes its pull request and when a signed `check_run`, `check_suite` or `push` webhook arrives. At startup and on a schedule it re-reads the active attempts and the runs from the last 24 hours. A burst of hints for one head becomes one refresh. An incomplete page stores nothing, and lost authorization marks the source `unknown` instead of treating its jobs as finished. An attempt counts as finished only when GitHub reports the run attempt itself as completed, not when every listed job has completed. A finished attempt stays finished, and the Hub removes it 30 days after it finished. Active attempts are always kept.
 
 Observation only records what GitHub reports. It claims no capacity, starts no runner, changes no task and plays no part in merge, deploy or release decisions.
 

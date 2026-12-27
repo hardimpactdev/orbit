@@ -1278,7 +1278,7 @@ export function DevicesPanel() {
             {hostEditor === "simlock" && (
               <div className="dev-form">
                 <p className="dev-note">
-                  The environment&apos;s server leases devices from your Simlock gateway and
+                  The environment&apos;s server leases devices from your Simlock server and
                   releases them when they close.
                 </p>
                 <label className="dev-field">
@@ -1289,7 +1289,7 @@ export function DevicesPanel() {
                   Hub URL
                   <input
                     className="dev-input dev-mono"
-                    defaultValue="https://gateway.example.ts.net:4700"
+                    defaultValue="https://simlock.example.ts.net:4700"
                   />
                 </label>
                 <label className="dev-field">
@@ -1304,7 +1304,7 @@ export function DevicesPanel() {
                   <div className="dev-row">
                     <div className="dev-row-copy">
                       <div className="dev-row-sub" data-wrap="true">
-                        Check gateway identity before saving.
+                        Check server identity before saving.
                       </div>
                     </div>
                     <button type="button" className="dev-btn">

@@ -28,7 +28,7 @@ const errors = {
   },
   "no-hub": {
     title: "Couldn’t reach the Orbit server",
-    message: "Check that https://gateway.orbit is available, then try again.",
+    message: "Check that https://hub.orbit is available, then try again.",
   },
 };
 

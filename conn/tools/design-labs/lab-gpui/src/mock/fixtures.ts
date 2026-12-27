@@ -286,7 +286,7 @@ const referenceSidebar = [
     "node",
     "Agent node delegation",
     "Conn - Dev",
-    "t3/9-dev",
+    "conn/9-dev",
     "8m",
     "Send the child task to node-2.",
     "The child thread is attached to the selected environment.",
@@ -397,7 +397,7 @@ const hoverMetaById: Record<
     error: "usage_limit",
   },
   node: {
-    branch: "t3/9-dev",
+    branch: "conn/9-dev",
     environment: "node-2",
     environmentIcon: "mac-mini",
     model: "Opus 5.5",

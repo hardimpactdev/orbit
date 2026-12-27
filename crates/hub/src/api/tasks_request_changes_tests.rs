@@ -164,6 +164,7 @@ fn app_on(conn: Arc<FakeConn>, old_agent: Arc<AtomicBool>) -> Application {
             }
             action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
+            action::INSTANCE_SLEEP_FROZEN => Err(super::sleep_refused()),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));

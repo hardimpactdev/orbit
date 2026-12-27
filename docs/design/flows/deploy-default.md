@@ -20,7 +20,7 @@ Orbit sources read:
 
 ```mermaid
 sequenceDiagram
-  %% Copied from Orbit docs/cli/instance/container/deploy-default.mmd. Swamp, ssh and Ansible replaced by Gateway → NATS → agent.
+  %% Copied from Orbit docs/cli/instance/container/deploy-default.mmd. Swamp, ssh and Ansible replaced by Hub → NATS → agent.
   %% command: instance:deploy (and the automatic policy)
   %% kind: instance.deploy
   autonumber

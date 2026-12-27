@@ -1,6 +1,6 @@
 //! The Hub's SSH transport: one pinned, key-only session to a node.
 //!
-//! Ported from the old Gateway's `families/node_tool/control_ssh.rs` (branch `feat/gateway-rust-migration`): the endpoint
+//! Ported from the old Rust Hub's `families/node_tool/control_ssh.rs` (the Rust migration branch): the endpoint
 //! rules, the host key check against a pinned SHA256 fingerprint, `ssh-keyscan`, the identity file rules, the `ssh`
 //! options and the bounded child process. New here: the session can send the agent binary on its stdin when the remote
 //! script asks for it, so node:add needs one connection.

@@ -23,7 +23,7 @@ function AgentContext(props: { readonly markdown: string }) {
   // undefined: not measured yet; null: it fits in three lines; a string: the text that fits with "… Show more".
   const [clamped, setClamped] = useState<string | null | undefined>(undefined);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the wrapped text in the DOM
+  // Measures the wrapped text in the DOM
   useLayoutEffect(() => {
     const meter = meterRef.current;
     if (!meter) return;
@@ -154,11 +154,11 @@ export function QuestionPanel(props: {
       current.top === top && current.bottom === bottom ? current : { top, bottom },
     );
   };
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads scroll metrics from the DOM after each step renders
+  // Reads scroll metrics from the DOM after each step renders
   useLayoutEffect(measure, [question?.id, flow.draft, props.context]);
   // The context clamps and fonts load after the first layout, so re-measure whenever the content resizes;
   // otherwise a stale "overflowing" reading leaves a fade over content that fits.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes DOM size changes
+  // Observes DOM size changes
   useEffect(() => {
     const node = scrollRef.current;
     if (!node) return;

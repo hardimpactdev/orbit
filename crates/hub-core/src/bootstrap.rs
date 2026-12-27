@@ -373,7 +373,7 @@ pub struct Script<'a> {
 }
 
 /// POSIX shell helpers ported from `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`
-/// (`feat/gateway-rust-migration`):
+/// (the Rust migration branch):
 /// - `check_ubuntu`: strict `/etc/os-release` check for Ubuntu (`resolute`) without executing its content;
 /// - `check_account_identity`: refuses `uid == 0`, relative homes, and `/`;
 /// - `real_dir` / `opt_real_dir` / `opt_real_file`: refuses symlinks and wrong file types;

@@ -1399,8 +1399,9 @@ async fn carried_draft_waits_for_verified_hosted_ci_on_its_own_head() {
 }
 
 /// Another provider reports a failure before Actions posts its first job, on a project without required contexts and with
-/// a green base. That starts no repair and spends or exhausts no round; once Actions jobs of this head are verified, the
-/// same failure joins the carried review once.
+/// a green base. That starts no repair, spends or exhausts no round and asks nobody. Once Actions jobs of this head are
+/// verified, a person is asked about it, since no job says what failed. A failed job that the change can have caused joins
+/// the carried review once.
 #[tokio::test]
 async fn carried_draft_joins_red_ci_only_beside_verified_hosted_jobs() {
     for exhausted in [false, true] {
@@ -1477,6 +1478,18 @@ async fn carried_draft_joins_red_ci_only_beside_verified_hosted_jobs() {
 
             github.lock().unwrap().run_head = Some(head);
             let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            queue.task_published(task).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert_eq!(base_updates::hosted(task).await.as_deref(), Some("red"));
+            assert_eq!(repaired().await, 0);
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
+
+            {
+                let mut gh = github.lock().unwrap();
+                gh.known.insert(head, "success");
+                gh.actions = vec![("verify", "completed", Some("failure"))];
+            }
             queue.task_published(task).await.unwrap();
             crate::extensions::settle_background().await;
             assert_eq!(base_updates::hosted(task).await.as_deref(), Some("red"));
