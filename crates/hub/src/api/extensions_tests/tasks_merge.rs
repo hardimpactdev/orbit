@@ -119,6 +119,10 @@ struct GitHub {
     closed: Vec<u64>,
     /// GitHub merges the pull request just before Orbit's close reaches it, so the close is refused with `422`.
     merge_on_close: bool,
+    /// Every text Orbit gave a pull request without its title.
+    bodies: Vec<String>,
+    /// GitHub refuses each such text with `500` while set.
+    body_fails: bool,
     /// The base branch has no GitHub merge queue while set: GitHub refuses each enqueue.
     no_merge_queue: bool,
     merges: Vec<(u64, String)>,
@@ -401,8 +405,18 @@ async fn close_pull(
         assert_eq!(body, json!({"title": "Ready", "body": "Reviewed"}));
         return Json(github.lock().unwrap().pulls[&number].clone()).into_response();
     }
-    assert_eq!(body, json!({"state": "closed"}));
     let mut github = github.lock().unwrap();
+    if let Some(text) = body["body"].as_str() {
+        assert_eq!(body, json!({"body": text}));
+        if github.body_fails {
+            return Status::INTERNAL_SERVER_ERROR.into_response();
+        }
+        github.bodies.push(text.to_owned());
+        let pull = github.pulls.get_mut(&number).unwrap();
+        pull["body"] = json!(text);
+        return Json(pull.clone()).into_response();
+    }
+    assert_eq!(body, json!({"state": "closed"}));
     if github.pull_fails {
         return Status::INTERNAL_SERVER_ERROR.into_response();
     }

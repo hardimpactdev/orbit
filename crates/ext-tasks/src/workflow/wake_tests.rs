@@ -932,6 +932,7 @@ impl Host for Fake {
                     output: String::new(),
                     report: None,
                     preview: None,
+                    capture: None,
                 })
             })?;
             Ok(checked)
@@ -5801,6 +5802,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
                 output: format!("TOKEN={marker}\n42 checks passed"),
                 report: None,
                 preview: None,
+                capture: None,
             }),
         );
         let workflow = queue_with(

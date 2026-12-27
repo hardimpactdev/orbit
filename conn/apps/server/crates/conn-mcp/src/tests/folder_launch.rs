@@ -50,7 +50,7 @@ fn rig_linked(
     )
 }
 
-/// The Hub's evidence of task 7 only: one screenshot, which names the commit it shows.
+/// The Hub's evidence 3 of task 7 only: one screenshot, which names the commit it shows.
 struct FakePreviews;
 
 fn preview_png(commit: &str) -> Vec<u8> {
@@ -58,8 +58,14 @@ fn preview_png(commit: &str) -> Vec<u8> {
 }
 
 impl crate::TaskPreviewsPort for FakePreviews {
-    fn revision(&self, task: u64, commit: &str) -> conn_engine::BoxFuture<'_, Option<Value>> {
-        let found = (task == 7).then(|| json!({"commit":commit,"state":"verified"}));
+    fn revision(
+        &self,
+        task: u64,
+        commit: &str,
+        evidence: u64,
+    ) -> conn_engine::BoxFuture<'_, Option<Value>> {
+        let found =
+            (task == 7 && evidence == 3).then(|| json!({"commit":commit,"state":"verified"}));
         Box::pin(async move { found })
     }
 
@@ -67,9 +73,10 @@ impl crate::TaskPreviewsPort for FakePreviews {
         &self,
         task: u64,
         commit: &str,
+        evidence: u64,
         image: u64,
     ) -> conn_engine::BoxFuture<'_, Option<Vec<u8>>> {
-        let found = (task == 7 && image == 1).then(|| preview_png(commit));
+        let found = ((task, evidence, image) == (7, 3, 1)).then(|| preview_png(commit));
         Box::pin(async move { found })
     }
 }
@@ -1393,10 +1400,13 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
     assert!(patch["text"].as_str().unwrap().contains("+candidate"));
     // The reviewer opens the UI evidence of the checked commit, which no argument can change.
     let listed = reviewer
-        .ok("orbit_review_read", json!({"view":"preview","task":7}))
+        .ok(
+            "orbit_review_read",
+            json!({"view":"preview","task":7,"evidence":3}),
+        )
         .await;
     assert_eq!(listed["commit"], commit);
-    let arguments = json!({"view":"preview","task":7,"image":1,"commit":base});
+    let arguments = json!({"view":"preview","task":7,"evidence":3,"image":1,"commit":base});
     let opened = reviewer
         .request(
             "tools/call",
@@ -1421,9 +1431,11 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
     );
     // Another task, a missing image and a missing task open nothing.
     for arguments in [
-        json!({"view":"preview","task":8}),
-        json!({"view":"preview","task":7,"image":2}),
-        json!({"view":"preview","task":7,"image":0}),
+        json!({"view":"preview","task":8,"evidence":3}),
+        json!({"view":"preview","task":7,"evidence":4}),
+        json!({"view":"preview","task":7}),
+        json!({"view":"preview","task":7,"evidence":3,"image":2}),
+        json!({"view":"preview","task":7,"evidence":3,"image":0}),
         json!({"view":"preview"}),
     ] {
         let refused = reviewer

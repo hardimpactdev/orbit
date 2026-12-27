@@ -924,17 +924,27 @@ impl HubOwner<'_> {
 /// `task:preview` and `task:preview:image`: the UI evidence of this Instance's own task. The services door vouches for the
 /// Instance and the Hub answers for no other task. Why a read failed stays here.
 impl conn_mcp::TaskPreviewsPort for HubAnnotationClient {
-    fn revision(&self, id: u64, sha: &str) -> conn_engine::BoxFuture<'_, Option<Value>> {
+    fn revision(&self, id: u64, sha: &str, nr: u64) -> conn_engine::BoxFuture<'_, Option<Value>> {
         let sent = Sent::default();
-        let found = self.call("GET", format!("/api/v1/tasks/{id}/previews/{sha}"), sent);
+        let found = self.call(
+            "GET",
+            format!("/api/v1/tasks/{id}/previews/{sha}/{nr}"),
+            sent,
+        );
         Box::pin(async move { found.await.ok() })
     }
 
-    fn image(&self, id: u64, sha: &str, n: u64) -> conn_engine::BoxFuture<'_, Option<Vec<u8>>> {
+    fn image(
+        &self,
+        id: u64,
+        sha: &str,
+        nr: u64,
+        image: u64,
+    ) -> conn_engine::BoxFuture<'_, Option<Vec<u8>>> {
         let sent = Sent::default();
         let png = self.call(
             "GET",
-            format!("/api/v1/tasks/{id}/previews/{sha}/images/{n}"),
+            format!("/api/v1/tasks/{id}/previews/{sha}/{nr}/images/{image}"),
             sent,
         );
         Box::pin(async move {

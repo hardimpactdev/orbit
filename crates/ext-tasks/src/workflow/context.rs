@@ -123,9 +123,13 @@ pub(super) async fn gather(
         (Some(candidate), None) => task_checks::observation(group.id, group.id, candidate).await?,
         _ => None,
     };
-    let preview = match candidate {
-        Some(candidate) => preview::of(group, candidate.as_str()).await?,
-        None => None,
+    let preview = match (candidate, &check) {
+        // The delivery under review, also when another one brought the same commit.
+        (Some(candidate), Some(check)) => {
+            preview::of_delivery(group, check.handoff, candidate.as_str()).await?
+        }
+        (Some(candidate), None) => preview::of(group, candidate.as_str()).await?,
+        (None, _) => None,
     };
     // A provisioned Instance keeps its platform whatever the runner configuration says now
     // (`lifecycle::provision`); only a task without one reads the configuration.

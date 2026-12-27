@@ -419,6 +419,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
                 "steps": [{"group": "orbit", "step": "cargo test", "result": "passed"}],
             }))),
             preview: None,
+            capture: None,
         },
     ));
     for expected in [
@@ -459,6 +460,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
             output: String::new(),
             report: None,
             preview: None,
+            capture: None,
         },
     ));
     assert!(
@@ -477,6 +479,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
             output: "HEAD verified".into(),
             report: None,
             preview: None,
+            capture: None,
         },
     ));
     for expected in [
@@ -502,6 +505,7 @@ fn only_a_setup_report_classifies_a_setup_failure() {
             output: "usage".into(),
             report: None,
             preview: None,
+            capture: None,
         },
     ));
     assert!(
@@ -525,6 +529,7 @@ fn only_a_setup_report_classifies_a_setup_failure() {
                 "steps": [{"group": "conn", "step": "docker", "result": "failed", "failure": "setup"}],
             }))),
             preview: None,
+            capture: None,
         },
     ));
     for expected in [
@@ -555,6 +560,7 @@ fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
             output,
             report: None,
             preview: None,
+            capture: None,
         },
     );
     let tail = check.output.as_ref().unwrap();
@@ -606,6 +612,7 @@ async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64
             "steps": [{"group": "orbit", "step": format!("{status} step"), "result": "passed"}],
         }))),
         preview: None,
+        capture: None,
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
@@ -693,6 +700,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
             output: "fresh output".into(),
             report: None,
             preview: None,
+            capture: None,
         },
     );
     for pins in [
@@ -847,6 +855,7 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
             report: Some(report(&json!({"status":"passed","exit_code":0,
             "steps":[{"group":"lint","step":"format","result":"passed"},{ "group":"ghs_syntheticprivatevalue","step":"TOKEN=synthetic-private-value","result":"passed"}]}))),
             preview: None,
+            capture: None,
         },
     );
     let render_review = async |check: &task_checks::Observation| {
@@ -895,6 +904,7 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             output: String::new(),
             report: None,
             preview: None,
+            capture: None,
         },
     );
     let verification = live(
@@ -907,6 +917,7 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             output: String::new(),
             report: None,
             preview: None,
+            capture: None,
         },
     );
     let check_variants = [
@@ -996,6 +1007,7 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
             output: String::new(),
             report: None,
             preview: None,
+            capture: None,
         },
     );
     let facts = context::Facts {
@@ -1070,6 +1082,7 @@ fn post_approval_ci_fix_review_is_scoped_to_the_diff_since_approval() {
             output: String::new(),
             report: None,
             preview: None,
+            capture: None,
         },
     );
     let facts = |round: bool, check: Option<task_checks::Observation>| Facts {

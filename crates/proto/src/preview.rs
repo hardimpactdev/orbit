@@ -2,11 +2,13 @@
 //! running app showed.
 //!
 //! The node classifies the complete diff between the pinned base and the candidate once, beside the delivery check, and
-//! answers a [`Preview`] on [`crate::instance_check::Checked`]. A capture, when one ran, travels with it: its images stay
-//! in the node's own out-bucket, and the Hub takes and verifies each before anything counts as seen.
+//! answers a [`Preview`] on [`crate::instance_check::Checked`]. A [`Capture`], when one ran, travels beside it, so a
+//! later check of the same delivery can bring one without reading the diff again. Its images stay in the node's own
+//! out-bucket, and the Hub takes and verifies each before anything counts as seen.
 //!
-//! Nothing here carries free diagnostics. A capture that failed names one [`CaptureOutcome`], so no console output, URL
-//! query or credential can reach a receipt, a review or a pull request through it.
+//! Nothing here carries free diagnostics. A capture that failed names one [`CaptureOutcome`] and each view one
+//! [`CaptureAction`]. A view's route is the only free text, and [`CapturedView::label`] is the only form of it that may
+//! leave the Hub's memory.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
@@ -19,8 +21,8 @@ pub const MAX_PATHS: usize = 50;
 pub const MAX_PATH_BYTES: usize = 256;
 /// The most views one capture may show.
 pub const MAX_VIEWS: usize = 12;
-/// The most characters of a view or action label.
-pub const MAX_LABEL: usize = 96;
+/// The most parts of a route that a label shows.
+const MAX_PARTS: usize = 6;
 /// The largest screenshot, which a model provider still accepts once encoded.
 pub const MAX_IMAGE_BYTES: u64 = 3 * 1024 * 1024;
 
@@ -36,9 +38,6 @@ pub struct Preview {
     /// The first [`MAX_PATHS`] of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// What a capture of the candidate showed. `None` when none ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<Capture>,
 }
 
 impl Preview {
@@ -65,7 +64,6 @@ impl Preview {
             commit: commit.clone(),
             affected,
             paths: shown,
-            capture: None,
         }
     }
 }
@@ -101,13 +99,210 @@ pub enum CaptureOutcome {
 /// One view of a capture, after its action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedView {
-    /// The view, such as `/settings`.
+    /// The route or name of the view, such as `/settings`, as the capture used it. It can hold a credential: show
+    /// [`CapturedView::label`] instead.
     pub view: String,
-    /// What was done there before the screenshot, such as `Open the menu`.
-    pub action: String,
+    /// What was done there before the screenshot.
+    pub action: CaptureAction,
     /// `None` when this view has no screenshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<CapturedImage>,
+}
+
+/// What a capture did in a view. A closed list, because a typed value or a followed link can hold a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureAction {
+    Open,
+    Click,
+    Fill,
+    Select,
+    Submit,
+    Scroll,
+    Hover,
+    /// An action this side does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl CaptureAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open the view",
+            Self::Click => "Click a control",
+            Self::Fill => "Fill in a field",
+            Self::Select => "Choose an option",
+            Self::Submit => "Submit a form",
+            Self::Scroll => "Scroll the view",
+            Self::Hover => "Point at a control",
+            Self::Other => "Another action",
+        }
+    }
+}
+
+/// What stands for a part of a route that [`CapturedView::label`] does not show.
+pub const HIDDEN: &str = ":value";
+
+/// Parts of a route that a credential often follows. After one, only a single known word is shown.
+const SENSITIVE: [&str; 20] = [
+    "activate",
+    "auth",
+    "callback",
+    "code",
+    "confirm",
+    "invitation",
+    "invitations",
+    "invite",
+    "invites",
+    "join",
+    "key",
+    "magic",
+    "password",
+    "reset",
+    "secret",
+    "share",
+    "token",
+    "unsubscribe",
+    "verification",
+    "verify",
+];
+/// Words of ordinary routes, beside those of the changed files.
+const ROUTE_WORDS: [&str; 72] = [
+    "about",
+    "account",
+    "accounts",
+    "activity",
+    "add",
+    "admin",
+    "analytics",
+    "api",
+    "app",
+    "billing",
+    "blog",
+    "board",
+    "calendar",
+    "cart",
+    "categories",
+    "category",
+    "chat",
+    "checkout",
+    "contact",
+    "create",
+    "customers",
+    "dashboard",
+    "delete",
+    "detail",
+    "details",
+    "docs",
+    "edit",
+    "email",
+    "events",
+    "files",
+    "groups",
+    "help",
+    "history",
+    "home",
+    "inbox",
+    "index",
+    "invoice",
+    "invoices",
+    "list",
+    "login",
+    "logout",
+    "members",
+    "menu",
+    "messages",
+    "new",
+    "nodes",
+    "notifications",
+    "order",
+    "orders",
+    "page",
+    "pages",
+    "panel",
+    "panels",
+    "payment",
+    "plans",
+    "posts",
+    "preview",
+    "pricing",
+    "product",
+    "products",
+    "profile",
+    "project",
+    "projects",
+    "register",
+    "reports",
+    "search",
+    "security",
+    "settings",
+    "status",
+    "tasks",
+    "team",
+    "users",
+];
+
+/// The lowercase words of a path part: split at punctuation and at each capital after a small letter.
+fn words(part: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut small = false;
+    for c in part.chars() {
+        if !c.is_alphanumeric() || (c.is_uppercase() && small) {
+            words.push(String::new());
+        }
+        if c.is_alphanumeric() {
+            words
+                .last_mut()
+                .expect("never empty")
+                .extend(c.to_lowercase());
+        }
+        small = c.is_lowercase();
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+impl CapturedView {
+    /// The view as it may be stored and shown: its route without origin, query and fragment, in which every part that is
+    /// not made of known words reads [`HIDDEN`]. `paths` are the changed files, whose names are words of this repository
+    /// and no secret of its visitors.
+    pub fn label(&self, paths: &[String]) -> String {
+        let mut known: std::collections::HashSet<String> = ROUTE_WORDS
+            .iter()
+            .chain(&SENSITIVE)
+            .map(|word| (*word).to_owned())
+            .collect();
+        known.extend(paths.iter().flat_map(|path| words(path)));
+        let route = match self.view.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
+            None => &self.view,
+        };
+        let route = route.split(['?', '#']).next().unwrap_or_default().trim();
+        let mut after_sensitive = false;
+        let mut shown = Vec::new();
+        for part in route.split('/').filter(|part| !part.trim().is_empty()) {
+            let stem = part.trim().trim_end_matches(".html");
+            let words = words(stem);
+            let safe = !words.is_empty()
+                && words.len() <= if after_sensitive { 1 } else { 4 }
+                && words.iter().all(|word| known.contains(word));
+            after_sensitive |= words.iter().any(|word| SENSITIVE.contains(&word.as_str()));
+            shown.push(if safe {
+                words.join("-")
+            } else {
+                HIDDEN.to_owned()
+            });
+            if shown.len() == MAX_PARTS {
+                break;
+            }
+        }
+        let lead = if route.starts_with('/') || shown.is_empty() {
+            "/"
+        } else {
+            ""
+        };
+        format!("{lead}{}", shown.join("/"))
+    }
 }
 
 /// A PNG in the node's out-bucket, as the node that wrote it reported it.
@@ -119,10 +314,10 @@ pub struct CapturedImage {
     pub sha256: String,
 }
 
-/// A preview that does not read as one is `None`, which means unknown, never a failure of the whole answer.
-pub(crate) fn lenient<'de, D: Deserializer<'de>>(
+/// A preview or capture that does not read as one is `None`, which means unknown, never a failure of the whole answer.
+pub(crate) fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     deserializer: D,
-) -> Result<Option<Preview>, D::Error> {
+) -> Result<Option<T>, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
@@ -159,16 +354,34 @@ const WEB_ROOTS: [&str; 10] = [
     "templates",
     "panel",
 ];
-/// Folders whose plain modules run on a developer's machine or a server.
-const TOOLING: [&str; 7] = [
-    "scripts",
-    "tools",
-    "bin",
-    "helpers",
-    "server",
-    "contracts",
-    "migrations",
+/// Folders whose plain modules a server or another package runs, never a page.
+const SERVERS: [&str; 3] = ["server", "contracts", "migrations"];
+/// Folders that hold browser modules as well as command line tools. The name of the file tells them apart.
+const MIXED: [&str; 3] = ["scripts", "tools", "bin"];
+/// First words of a command line tool's name in a [`MIXED`] folder.
+const TOOL_NAMES: [&str; 19] = [
+    "bench",
+    "benchmark",
+    "build",
+    "bundle",
+    "ci",
+    "codegen",
+    "deploy",
+    "gen",
+    "generate",
+    "lint",
+    "migrate",
+    "postbuild",
+    "postinstall",
+    "prebuild",
+    "preinstall",
+    "publish",
+    "release",
+    "seed",
+    "typecheck",
 ];
+/// Parts of this repository whose modules no page loads.
+const HEADLESS: [&str; 2] = ["conn/apps/server/", "contracts/"];
 /// Conn's web panels. The rest of its Mac app is native.
 const PANELS: &str = "conn/apps/gpui/panels/";
 /// Native apps of this repository.
@@ -224,11 +437,16 @@ fn is_web_view(path: &str) -> bool {
             true
         }
         "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => {
+            let first = name.split(['-', '_', '.']).next().unwrap_or_default();
+            let before_web = |folder: usize| web_root.is_none_or(|web| folder < web);
             !name.ends_with(".d.ts")
-                && !folders
-                    .iter()
-                    .position(|f| TOOLING.contains(f))
-                    .is_some_and(|tool| web_root.is_none_or(|web| tool < web))
+                && !HEADLESS.iter().any(|root| lower.starts_with(root))
+                && !folders.iter().position(|f| SERVERS.contains(f)).is_some_and(before_web)
+                // A web root below such a folder is a frontend of its own, such as `tools/starter/src`.
+                && !(TOOL_NAMES.contains(&first)
+                    && folders.iter().rposition(|f| MIXED.contains(f)).is_some_and(|tool| {
+                        folders.iter().rposition(|f| WEB_ROOTS.contains(f)).is_none_or(|web| web < tool)
+                    }))
         }
         "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "woff" | "woff2"
         | "ttf" | "otf" | "webm" | "mp4" => {
@@ -264,10 +482,7 @@ mod tests {
         let (base, head) = (Commit::parse(BASE).unwrap(), Commit::parse(HEAD).unwrap());
         let found = Preview::of(&base, &head, paths.iter().copied());
         assert_eq!(found.affected as usize, found.paths.len());
-        assert_eq!(
-            (found.base, found.commit, found.capture),
-            (base, head, None)
-        );
+        assert_eq!((found.base, found.commit), (base, head));
         found.paths
     }
 
@@ -294,6 +509,11 @@ mod tests {
             "src/theme.css",
             "Main.svelte",
             "assets/icon.png",
+            // Its browser modules can live in any folder, also one that elsewhere holds tools.
+            "scripts/menu.js",
+            "helpers/render.ts",
+            "tools/zoom.mjs",
+            "conn/tools/panel-starter/src/notes.ts",
         ] {
             assert_eq!(affected(&[path]), [path]);
         }
@@ -314,6 +534,13 @@ mod tests {
             "conn/apps/server/helpers/sdk-host/host.mjs",
             "contracts/typescript/src/index.ts",
             "scripts/release.ts",
+            "scripts/build-icons.mjs",
+            "tools/codegen.js",
+            "server/src/index.ts",
+            "conn/apps/server/tools/bench/startup.mjs",
+            "conn/apps/server/crates/conn-preview/src/injected.js",
+            "scripts/menu.test.js",
+            "helpers/README.md",
             "app/Models/User.php",
             ".github/workflows/ci.yml",
         ] {
@@ -325,6 +552,45 @@ mod tests {
             ["web/app.css"]
         );
         assert!(affected(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_label_names_the_view_and_never_a_credential_of_its_route() {
+        let label = |view: &str| {
+            let view = CapturedView {
+                view: view.into(),
+                action: CaptureAction::Open,
+                image: None,
+            };
+            view.label(&["resources/js/Pages/OrderSummary.vue".into()])
+        };
+        for (view, shown) in [
+            (
+                "https://example.test/invite/synthetic-invite-code",
+                "/invite/:value",
+            ),
+            (
+                "/password/reset/synthetic-token?email=a@b.test",
+                "/password/reset/:value",
+            ),
+            ("/reset-password/abcdef", "/reset-password/:value"),
+            // Known words after such a part can still be a passphrase.
+            ("/join/orders-cart-home", "/join/:value"),
+            ("/synthetic-short-link", "/:value"),
+            ("https://user:synthetic@example.test", "/"),
+            ("/settings/profile#synthetic", "/settings/profile"),
+            (
+                "/projects/7f3a9c/order-summary",
+                "/projects/:value/order-summary",
+            ),
+            ("/orders/index.html", "/orders/index"),
+            ("Nodes panel", "nodes-panel"),
+            ("", "/"),
+        ] {
+            assert_eq!(label(view), shown, "{view}");
+        }
+        let unknown = serde_json::from_str::<CaptureAction>("\"Type synthetic-token\"").unwrap();
+        assert_eq!(unknown.label(), "Another action");
     }
 
     #[test]

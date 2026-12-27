@@ -32,6 +32,7 @@ fn setup_failure() -> Checked {
         output: "task-check: cannot start cargo: GITHUB_TOKEN=ghp_secret".into(),
         report: Some(setup_report()),
         preview: None,
+        capture: None,
     }
 }
 
@@ -44,6 +45,7 @@ fn failure(exit_code: i64, output: &str) -> Checked {
         output: output.into(),
         report: None,
         preview: None,
+        capture: None,
     }
 }
 
@@ -237,6 +239,7 @@ async fn setup_failure_raw_exit_2_without_report_stays_check_failure(_app: Appli
         output: String::new(),
         report: Some(lying),
         preview: None,
+        capture: None,
     };
     settle(group.id, result).await.expect("a failure");
     assert_eq!(saved(group.id).await.check_failures, 2);

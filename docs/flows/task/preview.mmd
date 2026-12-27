@@ -11,14 +11,14 @@ sequenceDiagram
   participant G as Hub<br/>tasks extension
   participant D as Database<br/>task_previews · task_preview_views
   alt a person opens the link
-    C->>G: task:preview<br/>GET /api/v1/tasks/{task}/previews/{commit}
+    C->>G: task:preview<br/>GET /api/v1/tasks/{task}/previews/{commit}/{evidence}
     %%> Request:
     %%> - a browser that accepts `text/html` gets one page with every view and its screenshot. Any other caller gets the same facts as JSON
     %%> - a link on another site may open the page as a top-level navigation to the Hub's own name. A frame, a script or an image request from another site is refused (`403 peer.origin_forbidden`), and so is a cross-site navigation to an image
   else the reviewer opens it with orbit_review_read
     S->>G: The same reads through the services door<br/>node proof · X-Orbit-Instance
     %%> Request:
-    %%> - Conn Server takes the commit from the review's binding, never from the model
+    %%> - Conn Server takes the commit from the review's binding, never from the model. The prompt names the task and the result
     %%> - the door admits only these two reads, without a query
   end
   Note over G: Authenticate and check the caller<br/>switch · Hub access · or the task's own Instance
@@ -28,11 +28,12 @@ sequenceDiagram
   alt refused
     G--xC: Error reply<br/>403 · 409 · 422
   else admitted
-    G->>D: Read the result of this commit<br/>one that proves it, else the latest
+    G->>D: Read the recorded result the link names<br/>only for this task and commit
     %%> What it does:
     %%> - reads stored records only: no node, Conn Server, GitHub or wake
+    %%> - each delivery of a commit has its own result, so a link never changes to another capture
     %%> - an image is served only while its bytes match the SHA-256 recorded with it
-    alt nothing recorded for this commit, or no such screenshot
+    alt no such result of this task and commit, or no such screenshot
       G--xC: Error reply<br/>404 not_found
     else found
       G-->>C: 200 OK<br/>page or JSON · PNG for an image

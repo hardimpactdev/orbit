@@ -145,7 +145,7 @@ pub(crate) fn start(
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
         let unchanged = refusal(task, &pending).await?;
-        let preview_base = preview::base(&group, &pending).await?;
+        let preview_plan = preview::plan(&group, &pending).await?;
         let run = task_checks::Run {
             kind: task_checks::Kind::of(command.as_deref(), &objectives),
             refusal: unchanged,
@@ -176,6 +176,7 @@ pub(crate) fn start(
                             output: output.into(),
                             report: None,
                             preview: None,
+                            capture: None,
                         })
                     } else {
                         worker
@@ -185,7 +186,9 @@ pub(crate) fn start(
                                 orbit_extension::CheckCommands {
                                     project: command,
                                     objectives,
-                                    preview_base: preview_base.clone(),
+                                    preview_base: preview_plan
+                                        .as_ref()
+                                        .and_then(|plan| plan.base.clone()),
                                 },
                                 merge_round,
                                 order_operation,
@@ -193,11 +196,16 @@ pub(crate) fn start(
                             .await
                     };
                     // Before the check settles: the reviewer's prompt and the publication read it.
-                    if let (Ok(checked), Some(base), None) = (&mut result, &preview_base, unchanged)
+                    if let (Ok(checked), Some(plan), None) = (&mut result, &preview_plan, unchanged)
                     {
-                        let found = checked.preview.take();
-                        let revision = (handoff_id, &commit, base);
-                        preview::record(&*worker, task, instance, revision, found).await;
+                        let delivery = preview::Delivery {
+                            task,
+                            instance,
+                            handoff: handoff_id,
+                            commit: &commit,
+                        };
+                        let (found, capture) = (checked.preview.take(), checked.capture.take());
+                        preview::record(&*worker, delivery, plan, found, capture).await;
                     }
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                         return result.map(|_| OperationOutput::default());

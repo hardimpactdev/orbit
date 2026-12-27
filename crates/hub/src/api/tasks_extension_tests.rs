@@ -1486,6 +1486,7 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 "instance_id": instance, "candidate_commit": CANDIDATE,
                 "application": "/srv/workspace", "command": command, "branch": branch,
                 "objectives": [{"id":"tests", "command":"cargo test", "directory":"."}],
+                "preview_base": "1111111111111111111111111111111111111111",
             })
         );
         assert_eq!(turns().len(), 1);

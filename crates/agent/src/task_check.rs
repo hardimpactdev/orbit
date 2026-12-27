@@ -238,6 +238,7 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             output: output_text(text.as_bytes()),
             report: None,
             preview: None,
+            capture: None,
         });
     }
     if let Some(round) = &order.merge_round
@@ -252,6 +253,7 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             output: MERGE_ROUND_REFUSED.into(),
             report: None,
             preview: None,
+            capture: None,
         });
     }
     steps.checkpoint()?;
@@ -378,6 +380,7 @@ fn finish(
         output: output_text(&output),
         report,
         preview: None,
+        capture: None,
     }
 }
 

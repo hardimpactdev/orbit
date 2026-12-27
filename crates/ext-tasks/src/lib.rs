@@ -9,7 +9,7 @@
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
 //! - History: `GET /tasks/{task}/history` (`task:history`) pages a task's attempts with their temporary conversation
 //!   history and its availability; see [`evidence::history`].
-//! - UI preview evidence: `GET /tasks/{task}/previews/{commit}` (`task:preview`) and its images
+//! - UI preview evidence: `GET /tasks/{task}/previews/{commit}/{evidence}` (`task:preview`) and its images
 //!   (`task:preview:image`), HTTP only; see [`evidence::preview`].
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
@@ -229,12 +229,12 @@ impl Extension for Tasks {
         route.get("task:history", "/tasks/{task}/history", history_route);
         route.peer_page(
             "task:preview",
-            "/tasks/{task}/previews/{commit}",
+            "/tasks/{task}/previews/{commit}/{evidence}",
             evidence::preview::page_route,
         );
         route.peer_get(
             "task:preview:image",
-            "/tasks/{task}/previews/{commit}/images/{image}",
+            "/tasks/{task}/previews/{commit}/{evidence}/images/{image}",
             evidence::preview::image_route,
         );
         route.patch("task:update", "/tasks/{task}", update_route);

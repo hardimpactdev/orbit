@@ -26221,14 +26221,14 @@
         }
       }
     },
-    "/api/v1/tasks/{task}/previews/{commit}": {
+    "/api/v1/tasks/{task}/previews/{commit}/{evidence}": {
       "get": {
         "operationId": "task-preview",
         "summary": "Open a revision's UI preview evidence",
         "tags": [
           "Tasks"
         ],
-        "description": "What was seen of the running app at one commit of an automated Linux task: every captured view with its screenshot, or why there is none. The `preview` stage on `task:show`, the delivery receipt and the pull request all link to this one page. A browser that accepts `text/html` gets the page, any other caller the same facts as JSON. A link on another site, such as the pull request, may open it as a top-level navigation; it cannot be framed. Needs Hub access. The task's own Instance may read it too, vouched for by its node, so that its reviewer can. Reads stored records only. HTTP only, never an MCP tool.",
+        "description": "What was seen of the running app at one delivery of an automated Linux task: every captured view with its screenshot, or why there is none. The `preview` stage on `task:show`, the delivery receipt and the pull request all link to this one page. A browser that accepts `text/html` gets the page, any other caller the same facts as JSON. A link on another site, such as the pull request, may open it as a top-level navigation; it cannot be framed. Needs Hub access. The task's own Instance may read it too, vouched for by its node, so that its reviewer can. A commit that was delivered twice has two results, and a link always opens the same one. Reads stored records only. HTTP only, never an MCP tool.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OrbitInstance"
@@ -26251,6 +26251,16 @@
             "schema": {
               "type": "string",
               "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"
+            }
+          },
+          {
+            "name": "evidence",
+            "in": "path",
+            "required": true,
+            "description": "The recorded result, as the link on `task:show`, the receipt or the pull request names it. Each delivery of a commit has its own.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
             }
           }
         ],
@@ -26282,6 +26292,7 @@
                     "data": {
                       "type": "object",
                       "required": [
+                        "id",
                         "task_id",
                         "commit",
                         "state",
@@ -26293,6 +26304,10 @@
                         "views"
                       ],
                       "properties": {
+                        "id": {
+                          "type": "integer",
+                          "description": "The recorded result."
+                        },
                         "task_id": {
                           "type": "integer"
                         },
@@ -26362,10 +26377,12 @@
                                 "description": "The view's number, for `task:preview:image`."
                               },
                               "view": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "The route, without origin, query or fragment. A part that is no known word reads `:value`, because it can be a credential."
                               },
                               "action": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "What the capture did there, from a fixed list."
                               },
                               "url": {
                                 "type": [
@@ -26413,7 +26430,7 @@
             }
           },
           "404": {
-            "description": "No preview result was recorded for this commit of the task (`not_found`).",
+            "description": "This task has no such recorded result, or it is about another commit (`not_found`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26445,7 +26462,7 @@
         }
       }
     },
-    "/api/v1/tasks/{task}/previews/{commit}/images/{image}": {
+    "/api/v1/tasks/{task}/previews/{commit}/{evidence}/images/{image}": {
       "get": {
         "operationId": "task-preview-image",
         "summary": "Download a screenshot of a revision",
@@ -26475,6 +26492,16 @@
             "schema": {
               "type": "string",
               "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"
+            }
+          },
+          {
+            "name": "evidence",
+            "in": "path",
+            "required": true,
+            "description": "The recorded result, as the link on `task:show`, the receipt or the pull request names it. Each delivery of a commit has its own.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           {
@@ -43202,7 +43229,7 @@
                 },
                 "preview": {
                   "type": "object",
-                  "description": "What was seen of the running app at `commit`, equal to the `preview` stage of that revision in `delivery_revisions`. Absent for an interactive task and on a macOS runner.",
+                  "description": "What was seen of the running app at this delivery of `commit`. The delivery whose check passed has the `preview` stage of that revision in `delivery_revisions`. Absent for an interactive task and on a macOS runner.",
                   "required": [
                     "state",
                     "detail",

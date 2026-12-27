@@ -50,6 +50,7 @@ pub(crate) fn catalog() -> Value {
         "type":"object","required":["view"],"additionalProperties":false,"properties":{
             "view":{"type":"string","enum":["files","diff","file","paths","search","preview"]},
             "task":{"type":"integer","minimum":1,"description":"For view preview, the task the prompt names."},
+            "evidence":{"type":"integer","minimum":1,"description":"For view preview, the evidence number the prompt names."},
             "image":{"type":"integer","minimum":1,"description":"For view preview, the number of the screenshot to open. Omit it to list them."},
             "at":{"type":"string","enum":["candidate","task","round","repair"],"default":"candidate","description":"Commit that file, paths and search read: the checked commit, or the task, round or repair base when the review names one. Use a base to see a file before the change."},
             "path":{"type":["string","null"],"description":"Repository-relative file or directory path for file (omit or '.' for repository root), or an optional literal file or directory to search in for paths and search."},
@@ -60,7 +61,7 @@ pub(crate) fn catalog() -> Value {
         },
         "if":{"properties":{"view":{"enum":["paths","search"]}}},
         "then":{"required":["pattern"]},
-        "else":{"if":{"properties":{"view":{"const":"preview"}}},"then":{"required":["task"]}}
+        "else":{"if":{"properties":{"view":{"const":"preview"}}},"then":{"required":["task","evidence"]}}
     }}]})
 }
 
@@ -975,10 +976,13 @@ pub(crate) async fn preview(
     };
     verify_at(checkout(&p["thread"]).await?, commit).await?;
     let number = |name| super::u64_arg(args, name).filter(|n| *n > 0);
-    let (previews, task) = previews.zip(number("task")).ok_or_else(unavailable)?;
+    let ((previews, task), evidence) = previews
+        .zip(number("task"))
+        .zip(number("evidence"))
+        .ok_or_else(unavailable)?;
     if args.get("image").is_none_or(Value::is_null) {
         let found = previews
-            .revision(task, commit)
+            .revision(task, commit, evidence)
             .await
             .ok_or_else(unavailable)?;
         // The answer must be about this commit, whatever the Hub was asked.
@@ -990,12 +994,12 @@ pub(crate) async fn preview(
     }
     let image = number("image").ok_or_else(unavailable)?;
     let png = previews
-        .image(task, commit, image)
+        .image(task, commit, evidence, image)
         .await
         .filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
         .ok_or_else(unavailable)?;
     Ok(
-        json!({"commit":commit,"image":image,"screenshot":{"data":conn_support::base64::encode(&png)}}),
+        json!({"commit":commit,"evidence":evidence,"image":image,"screenshot":{"data":conn_support::base64::encode(&png)}}),
     )
 }
 

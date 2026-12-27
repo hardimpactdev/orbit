@@ -109,10 +109,16 @@ pub trait AnnotationsPort: Send + Sync {
 
 /// The Hub's UI evidence of this Instance's own task, read only. The Hub refuses any other task.
 pub trait TaskPreviewsPort: Send + Sync {
-    /// What was seen of the running app at `commit`, or `None` when the Hub answers none.
-    fn revision(&self, task: u64, commit: &str) -> BoxFuture<'_, Option<Value>>;
-    /// The PNG of view `image` at `commit`, or `None` when the Hub answers none.
-    fn image(&self, task: u64, commit: &str, image: u64) -> BoxFuture<'_, Option<Vec<u8>>>;
+    /// Recorded result `evidence` of `commit`, or `None` when the Hub answers none.
+    fn revision(&self, task: u64, commit: &str, evidence: u64) -> BoxFuture<'_, Option<Value>>;
+    /// The PNG of view `image` of that result, or `None` when the Hub answers none.
+    fn image(
+        &self,
+        task: u64,
+        commit: &str,
+        evidence: u64,
+        image: u64,
+    ) -> BoxFuture<'_, Option<Vec<u8>>>;
 }
 
 /// How [`ScheduledTasksPort::upsert`] fails.

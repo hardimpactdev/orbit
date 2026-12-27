@@ -287,6 +287,24 @@ impl RepositoryClient {
         Ok(())
     }
 
+    /// Replaces the text of pull request `number` and nothing else. Requires Pull requests write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or GitHub refuses the update.
+    pub async fn update_pull_request_body(&self, number: u64, body: &str) -> Result<()> {
+        let url = path(&self.repository, &["pulls", &pull_number(number)?])?;
+        let request = self
+            .request(Method::PATCH, &url)
+            .json_body(&PullBody { body })
+            .map_err(|_| Error::Invalid("pull request update"))?;
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status()));
+        }
+        Ok(())
+    }
+
     /// Lists the repository's open pull requests, most recently updated first. Requires Pull requests read.
     ///
     /// # Errors
@@ -877,6 +895,9 @@ pub struct PullRequest {
     pub head: Branch,
     /// The target branch and its head.
     pub base: Branch,
+    /// Its text, or absent when it has none.
+    #[serde(default)]
+    pub body: Option<String>,
     /// The REST state, such as `open` or `closed`.
     pub state: String,
     /// Whether this PR is still a draft.
@@ -1193,6 +1214,11 @@ struct SquashMerge<'a> {
 #[derive(Serialize)]
 struct PullUpdate {
     state: &'static str,
+}
+
+#[derive(Serialize)]
+struct PullBody<'a> {
+    body: &'a str,
 }
 
 #[derive(Serialize)]

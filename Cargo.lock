@@ -3923,6 +3923,7 @@ dependencies = [
  "chrono",
  "data-encoding",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "getrandom 0.4.4",
  "hmac 0.12.1",

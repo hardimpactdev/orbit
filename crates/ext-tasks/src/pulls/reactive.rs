@@ -412,8 +412,16 @@ async fn reconcile_project_after(
         repository => repository?,
     };
     for &(task, number) in &published {
-        let reconciled =
-            reconcile_task(host, reviews, &repository, task, number, None, Veto::Now).await;
+        let reconciled = Box::pin(reconcile_task(
+            host,
+            reviews,
+            &repository,
+            task,
+            number,
+            None,
+            Veto::Now,
+        ))
+        .await;
         if let Err(error) = reconciled {
             tracing::warn!(
                 project,
@@ -500,7 +508,18 @@ async fn reconcile_delivery(
         repository => repository?,
     };
     match task {
-        Some(task) => reconcile_task(host, reviews, &repository, task, number, named, veto).await,
+        Some(task) => {
+            Box::pin(reconcile_task(
+                host,
+                reviews,
+                &repository,
+                task,
+                number,
+                named,
+                veto,
+            ))
+            .await
+        }
         None => reconcile_standalone(host, reviews, &repository, number, named).await,
     }
 }
@@ -890,6 +909,55 @@ async fn carry_approval(
     Ok(())
 }
 
+/// Brings the preview section of the task's own pull request to its published head: a carried approval moves the head
+/// without a publication, and the section would go on claiming the proof of the one before. It writes only when the text
+/// says something else, so a repeated refresh or a write that failed settles by itself. It decides nothing about the pull
+/// request, so a failure is only logged.
+async fn refresh_preview(
+    host: &Arc<dyn Host>,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+    head: &Commit,
+) {
+    let refresh = async {
+        if stale_preview(task, pull, head).await?.is_none() {
+            return Ok(());
+        }
+        // Read again under the task lock, so a publication or a person's edit in between is never written over.
+        let _lock = host.lock(TASKS, &task.to_string()).await?;
+        let live = repository.pull(pull.number).await?;
+        if live.state == "open"
+            && live.head == pull.head
+            && let Some(body) = stale_preview(task, &live, head).await?
+        {
+            repository
+                .github
+                .update_pull_request_body(live.number, &body)
+                .await
+                .map_err(super::github_error)?;
+        }
+        Ok::<(), Refusal>(())
+    };
+    if let Err(error) = refresh.await {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not refresh the pull request's preview section"
+        );
+    }
+}
+
+/// The text `pull` should have, when its preview section is not about published head `head`.
+async fn stale_preview(task: i64, pull: &PullRequest, head: &Commit) -> HostResult<Option<String>> {
+    match &pull.body {
+        Some(body) if crate::publish::already_published(task, head).await? => {
+            crate::evidence::preview::refreshed(&crate::tasks::find(task).await?, head, body).await
+        }
+        _ => Ok(None),
+    }
+}
+
 async fn reconcile_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -946,6 +1014,7 @@ async fn reconcile_task(
         host, &**reviews, repository, task, &pull, &head,
     ))
     .await?;
+    Box::pin(refresh_preview(host, repository, task, &pull, &head)).await;
 
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;

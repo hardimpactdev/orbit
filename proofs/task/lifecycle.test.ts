@@ -247,9 +247,10 @@ test(
         const { commit, preview } = delivery();
         // The change is a web page, and no capture ran: the Hub says so and blocks nothing.
         expect(task(id).evidence.checks[0]).toMatchObject({ status: "passed", commit });
-        const url = `https://hub.orbit/api/v1/tasks/${id}/previews/${commit}`;
+        const [{ evidence }] = records(w, `SELECT id AS evidence FROM task_previews WHERE task_id = ${id}`);
+        const url = `https://hub.orbit/api/v1/tasks/${id}/previews/${commit}/${evidence}`;
         expect(preview).toEqual({ state: "unverified", detail: "No screenshots were taken. The change touches 1 web file.", url, at: expect.any(String) });
-        const at = `/tasks/${id}/previews/${commit}`;
+        const at = `/tasks/${id}/previews/${commit}/${evidence}`;
         const page = () => request(w, at, "GET", undefined, { headers: ["Accept: text/html"] });
         const bare = page();
         expect([bare.status, bare.headers["content-type"], bare.headers["cache-control"]]).toEqual([200, "text/html; charset=utf-8", "private, no-cache"]);
@@ -259,9 +260,9 @@ test(
         // Nothing captures by itself yet, so the rows of a finished capture stand in for one: two views of this commit.
         const pixel = "89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a49444154789c636000000002000148afa4710000000049454e44ae426082";
         const sha256 = createHash("sha256").update(Buffer.from(pixel, "hex")).digest("hex");
-        const row = (position: number, view: string) => `INSERT INTO task_preview_views (preview_id, position, view, action, sha256, width, height, png) SELECT id, ${position}, '${view}', 'Open the page', '${sha256}', 1, 1, x'${pixel}' FROM task_previews WHERE task_id = ${id};`;
+        const row = (position: number, view: string) => `INSERT INTO task_preview_views (preview_id, position, view, action, sha256, width, height, png) SELECT id, ${position}, '${view}', 'Open the view', '${sha256}', 1, 1, x'${pixel}' FROM task_previews WHERE task_id = ${id};`;
         const state = `UPDATE task_previews SET state = 'verified', detail = '2 views captured on this commit.' WHERE task_id = ${id};`;
-        store(w, row(1, "/orbit-proof.html") + row(2, "/") + state);
+        store(w, row(1, "/orbit-proof") + row(2, "/") + state);
         expect(delivery().preview).toMatchObject({ state: "verified", url });
         // The one link opens both views, and each screenshot is served whole and private.
         const shown = page().text;
@@ -272,7 +273,7 @@ test(
           expect([image.status, image.headers["content-type"], image.headers.etag]).toEqual([200, "image/png", `"${sha256}"`]);
         }
         // Another commit has no such evidence. Neither has a node without Hub access.
-        refuse([[404, "not_found", "GET", `/tasks/${id}/previews/${missing}`], [404, "not_found", "GET", `${at}/images/3`]]);
+        refuse([[404, "not_found", "GET", `/tasks/${id}/previews/${missing}/${evidence}`], [404, "not_found", "GET", `${at}/images/3`]]);
         expect(api(w, at, "GET", undefined, { as: node }).status).toBe(403);
         facts.push({ preview: { commit, url } });
         await cancel(id);

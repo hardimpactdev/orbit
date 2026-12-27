@@ -1,14 +1,14 @@
 ---
 title: "task:preview"
 sidebarTitle: "task:preview"
-openapi: "/openapi.json GET /api/v1/tasks/{task}/previews/{commit}"
+openapi: "/openapi.json GET /api/v1/tasks/{task}/previews/{commit}/{evidence}"
 description: "Open what was seen of the running app at one revision of a task: every captured view with its screenshot, or why there is none."
 ---
 
 Opens the UI preview evidence of one commit of an automated Linux task. The `preview` stage on [`task:show`](/api/task/show#ui-preview), the delivery receipt and the pull request link to this page.
 
 ```bash
-curl -s "$HUB/api/v1/tasks/12/previews/0123456789abcdef0123456789abcdef01234567"
+curl -s "$HUB/api/v1/tasks/12/previews/0123456789abcdef0123456789abcdef01234567/3"
 ```
 
 ## Behavior
@@ -16,7 +16,7 @@ curl -s "$HUB/api/v1/tasks/12/previews/0123456789abcdef0123456789abcdef01234567"
 - **Page or JSON**: A browser gets a page with every view, its action and its screenshot. A caller that does not accept `text/html` gets the same facts as JSON.
 - **Access**: The caller needs Hub access. The task's own Instance may read it too, through its host's [Orbit-services door](/concepts/orbit-proxy#orbit-services-door), so that the reviewer can open it. An Instance reads no other task's evidence.
 - **Links**: You can open the page from a link on another site, such as the pull request. No other site can frame it or load its images.
-- **Revision**: The page shows exactly the commit in its address. When a later revision was published, `superseded_by` names it.
+- **Revision**: The page shows exactly the commit in its address, and one recorded result of it. A commit that was delivered twice has two, so a link never changes to another capture. When a later revision was published, `superseded_by` names it.
 - **Informational**: A result without proof says so and why. It holds no review and no merge.
 - **Passive**: The read uses stored records only.
 
@@ -31,6 +31,6 @@ This operation is HTTP only. [`task:show`](/api/task/show) gives the state, reas
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`, `instance_caller.refused` | Unknown WireGuard peer, a cross-site request that is no top-level navigation, no Hub access, or an Instance that the task does not belong to. |
-| `404` | `not_found` | No preview result was recorded for this commit of the task. |
+| `404` | `not_found` | The task has no such result, or it is about another commit. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation_failed` | Invalid task ID. |

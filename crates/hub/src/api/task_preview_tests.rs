@@ -8,7 +8,7 @@ use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use orbit_ai_forwarder::NODE_PROOF;
-use orbit_hub_core::objects::previews::{chunk, pixel};
+use orbit_hub_core::objects::previews::{PIXELS, chunk, image as png_of, pixel};
 use orbit_proto::preview::{CapturedImage, MAX_IMAGE_BYTES};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -153,6 +153,11 @@ async fn preview_artifact_access(app: Application) {
     for (bytes, code) in [
         (b"not an image".to_vec(), "tasks.preview_refused"),
         (pixel(&[])[..40].to_vec(), "tasks.preview_refused"),
+        // Right size, digest and chunk checksums, and no pixels anybody could see.
+        (
+            png_of([0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0], &[], &PIXELS[..1]),
+            "tasks.preview_refused",
+        ),
         (
             vec![0; usize::try_from(MAX_IMAGE_BYTES).unwrap() + 1],
             "tasks.preview_refused",
@@ -170,7 +175,10 @@ async fn preview_artifact_access(app: Application) {
 
     recorded("1", OLD, &pixel(&secret)[..]).await;
     recorded("2", HEAD, &png).await;
-    let page = |commit: &str| format!("/api/v1/tasks/1/previews/{commit}");
+    let page = |commit: &str| {
+        let evidence = if commit == OLD { 1 } else { 2 };
+        format!("/api/v1/tasks/1/previews/{commit}/{evidence}")
+    };
     let image = format!("{}/images/1", page(HEAD));
 
     // A person with Hub access opens one page with every view of this revision.
@@ -192,7 +200,7 @@ async fn preview_artifact_access(app: Application) {
     for expected in [
         HEAD,
         "Verified",
-        "/cart · Add an item",
+        "1. /cart · Add an item",
         &format!("<img src=\"{image}\""),
         "web/&lt;b&gt;.css",
     ] {
@@ -268,10 +276,22 @@ async fn preview_artifact_access(app: Application) {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        read(Some(shop), "/api/v1/tasks/2/previews/x").await.0,
+        read(Some(shop), "/api/v1/tasks/2/previews/x/1").await.0,
         StatusCode::FORBIDDEN
     );
+    // Another delivery of the same commit has a result of its own. No link shows the other's view, and none of a mixed pair.
+    let twin = pixel(&chunk(b"gAMA", &[0, 0, 0xB1, 0x8F]));
+    recorded("3", HEAD, &twin).await;
+    let second = format!("/api/v1/tasks/1/previews/{HEAD}/3/images/1");
+    assert_eq!(read(Some(shop), &second).await, (StatusCode::OK, twin));
+    assert_eq!(
+        read(Some(shop), &image).await,
+        (StatusCode::OK, png.clone())
+    );
     for unknown in [
+        format!("/api/v1/tasks/1/previews/{OLD}/2"),
+        format!("/api/v1/tasks/1/previews/{OLD}/2/images/1"),
+        format!("/api/v1/tasks/1/previews/{HEAD}/x"),
         page(&"3".repeat(40)),
         page("main"),
         format!("{}/images/2", page(HEAD)),

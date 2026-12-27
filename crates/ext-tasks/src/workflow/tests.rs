@@ -882,6 +882,7 @@ async fn check(task: i64) {
                 output: "ok".into(),
                 report: None,
                 preview: None,
+                capture: None,
             }),
         );
         checked_delivery(task, workflow, candidate.commit, &check).await

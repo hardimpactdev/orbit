@@ -25,6 +25,8 @@ chrono.workspace = true
 data-encoding = "2"
 ed25519-dalek = { version = "2", default-features = false }
 getrandom = "0.4"
+# Draws preview screenshots to prove they are whole; already in Cargo.lock through orbit-proto.
+flate2 = "1"
 futures.workspace = true
 hmac.workspace = true
 ipnet = "2"

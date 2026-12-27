@@ -48,8 +48,10 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                     "verification_summary": receipt["verification_summary"],
                     "created_at": handoff.created_at,
                 });
-                // The same result as the revision's `preview` stage, for the same commit.
-                if let Some(evidence) = preview::of(&task, &handoff.commit).await? {
+                // This delivery's own result. The one whose check passed is the revision's `preview` stage too.
+                if let Some(evidence) =
+                    preview::of_delivery(&task, handoff.id, &handoff.commit).await?
+                {
                     delivery["preview"] = json!(evidence.stage());
                 }
                 if let Some(reports) = receipt.get("objective_evidence") {

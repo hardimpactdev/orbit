@@ -1117,6 +1117,84 @@ async fn carried_review_requires_current_ci() {
     }
 }
 
+/// GitHub's "Update branch" moves an approved pull request to a head nobody saw running. The section of its text follows
+/// the head once, whatever the write did before, and decides nothing about the merge.
+#[tokio::test]
+async fn a_carried_head_gets_its_own_preview_section_without_the_earlier_proof() {
+    let remote = Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        for statement in [
+            "INSERT INTO task_previews (id, task_id, commit_sha, base_sha, state, detail, affected, paths, created_at)
+             VALUES (5, ?1, ?2, ?2, 'verified', '1 view captured on this commit.', 1, '[]', '2026-12-27 10:00:00+00:00')",
+            "INSERT INTO task_preview_views (preview_id, position, view, action, sha256, width, height, png)
+             SELECT 5, 1, '/cart', 'Open the view', ?2, 1, 1, x'00' WHERE ?1",
+        ] {
+            let query = db::sql(statement).unwrap().bind(task).bind(remote.approved);
+            query.statement().await.unwrap();
+        }
+        let link = |head: &str, id: i64| format!("https://hub.orbit/api/v1/tasks/{task}/previews/{head}/{id}");
+        let published = format!(
+            "Reviewed.\n\n<!-- orbit:ui-preview -->\n### UI preview\n\n**Verified** at `{}`. 1 view captured on this commit.\n\n\
+             | # | View | Action | Screenshot |\n| --- | --- | --- | --- |\n| 1 | /cart | Open the view | captured |\n\n\
+             [Open the preview evidence of this revision]({}) (needs Hub access)\n<!-- /orbit:ui-preview -->",
+            remote.approved,
+            link(remote.approved, 5)
+        );
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["body"] = json!(published);
+        base_updates::show(&github, remote.approved, "pending");
+        tick().await;
+        // The text is right for the head Orbit published, so nothing is written.
+        assert_eq!(github.lock().unwrap().bodies, Vec::<String>::new());
+
+        let head = remote.merge();
+        base_updates::show(&github, head, "pending");
+        github.lock().unwrap().body_fails = true;
+        tick().await;
+        // GitHub refused the text. The approval moved all the same, and admission says what it says without previews.
+        assert_eq!(base_updates::carries(task).await, [(head.to_owned(), "merge".to_owned())]);
+        assert_eq!(admission_refusal(&s, task).await, CI);
+        github.lock().unwrap().body_fails = false;
+        for _ in 0..3 {
+            tick().await;
+        }
+        let bodies = github.lock().unwrap().bodies.clone();
+        let [body] = &bodies[..] else {
+            panic!("one write: {bodies:?}")
+        };
+        assert!(body.starts_with("Reviewed.\n\n"), "{body}");
+        assert_eq!(body.matches("### UI preview").count(), 1, "{body}");
+        assert!(body.contains(&format!("**Unverified (informational)** at `{head}`")), "{body}");
+        let current: i64 = db::sql("SELECT id FROM task_previews WHERE commit_sha = ?1")
+            .unwrap()
+            .bind(head)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.contains(&link(head, current)), "{body}");
+        for earlier in [remote.approved, "**Verified**", "/cart"] {
+            assert!(!body.contains(earlier), "{earlier}: {body}");
+        }
+        assert_eq!(admission_refusal(&s, task).await, CI);
+        no_writes(&github);
+        // Green CI admits exactly that head once, as it does without a preview.
+        base_updates::show(&github, head, "success");
+        assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
+        assert_eq!(merges(&github), [(61, head.to_owned())]);
+        assert_eq!(github.lock().unwrap().bodies.len(), 1);
+    })
+    .await;
+}
+
 /// A pull request that is Ready already goes straight to admission, so the shared gate verifies hosted CI there too.
 #[tokio::test]
 async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {

@@ -382,6 +382,7 @@ async fn refuses_recovery_for_mismatch_empty_instance_and_checkout_failures(_app
         output: "The task branch has uncommitted changes:\n M src/lib.rs".into(),
         report: None,
         preview: None,
+        capture: None,
     }));
     let err = interactive_finish(&host, task.id, recovery_input(HEAD, pending_request_id))
         .await
@@ -402,6 +403,7 @@ async fn refuses_recovery_for_mismatch_empty_instance_and_checkout_failures(_app
         output: CHECK_ANCESTRY_REFUSED.into(),
         report: None,
         preview: None,
+        capture: None,
     }));
     let err = interactive_finish(&host, task.id, recovery_input(HEAD, pending_request_id))
         .await
@@ -768,6 +770,7 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
         output: String::new(),
         report: None,
         preview: None,
+        capture: None,
     }));
     let outcome = interactive_finish(&host, task.id, input).await.unwrap();
     assert!(!outcome.already_finishing);
@@ -916,6 +919,7 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         output: String::new(),
         report: None,
         preview: None,
+        capture: None,
     }));
     fake.check_results
         .lock()

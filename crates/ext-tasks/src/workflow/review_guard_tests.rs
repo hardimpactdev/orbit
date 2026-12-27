@@ -217,6 +217,7 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
         output: refused.unwrap_or("ok").into(),
         report: None,
         preview: None,
+        capture: None,
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
@@ -389,6 +390,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
         output: "tests failed".into(),
         report: None,
         preview: None,
+        capture: None,
     });
     let err = settle_check(
         same.id,
@@ -413,6 +415,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
         output: "tests failed again".into(),
         report: None,
         preview: None,
+        capture: None,
     });
     let err = settle_check(
         same.id,
@@ -446,6 +449,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
             output: format!("failure {n}"),
             report: None,
             preview: None,
+            capture: None,
         });
         assert!(
             settle_check(
@@ -472,6 +476,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
         output: "failure 4".into(),
         report: None,
         preview: None,
+        capture: None,
     });
     assert!(
         settle_check(
@@ -1381,6 +1386,7 @@ async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_tur
             output: "tests failed".into(),
             report: None,
             preview: None,
+            capture: None,
         });
         settle_check(
             group.id,

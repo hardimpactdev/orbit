@@ -212,9 +212,9 @@ fn preview_route(method: &Method, uri: &Uri) -> bool {
     *method == Method::GET
         && uri.query().is_none()
         && match rest.split('/').collect::<Vec<_>>()[..] {
-            [task, "previews", sha] => number(task) && commit(sha),
-            [task, "previews", sha, "images", image] => {
-                number(task) && commit(sha) && number(image)
+            [task, "previews", sha, evidence] => number(task) && commit(sha) && number(evidence),
+            [task, "previews", sha, evidence, "images", image] => {
+                number(task) && commit(sha) && number(evidence) && number(image)
             }
             _ => false,
         }
@@ -294,8 +294,8 @@ mod tests {
             preview_route(method, &path.replace("SHA", sha).parse().unwrap())
         };
         for path in [
-            "/api/v1/tasks/7/previews/SHA",
-            "/api/v1/tasks/7/previews/SHA/images/2",
+            "/api/v1/tasks/7/previews/SHA/3",
+            "/api/v1/tasks/7/previews/SHA/3/images/2",
         ] {
             assert!(allowed(&Method::GET, path), "{path}");
             for method in [Method::POST, Method::PUT, Method::DELETE, Method::HEAD] {
@@ -307,11 +307,13 @@ mod tests {
             "/api/v1/tasks/7/history",
             "/api/v1/tasks/7/previews",
             "/api/v1/tasks/7/previews/main",
-            "/api/v1/tasks/7/previews/SHA/",
-            "/api/v1/tasks/7/previews/SHA?x=1",
-            "/api/v1/tasks/07/previews/SHA",
-            "/api/v1/tasks/7/previews/SHA/images/0",
-            "/api/v1/tasks/7/previews/SHA/images/../1",
+            "/api/v1/tasks/7/previews/SHA/3/",
+            "/api/v1/tasks/7/previews/SHA/3?x=1",
+            "/api/v1/tasks/07/previews/SHA/3",
+            "/api/v1/tasks/7/previews/SHA/3/images/0",
+            "/api/v1/tasks/7/previews/SHA/3/images/../1",
+            "/api/v1/tasks/7/previews/SHA",
+            "/api/v1/tasks/7/previews/SHA/0",
         ] {
             assert!(!allowed(&Method::GET, path), "{path}");
         }

@@ -110,6 +110,7 @@ async fn fail_check(task: i64) {
         output: "totals differ".into(),
         report: None,
         preview: None,
+        capture: None,
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,

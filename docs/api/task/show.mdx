@@ -88,7 +88,7 @@ A top-level task's `hub` reports four facts that change independently: the task'
 
 ### UI preview
 
-Orbit compares each automated Linux delivery with the pinned base of its pull request once, beside the check. Every revision keeps the result of its own commit. An approval can be [carried](/concepts/tasks#updates-from-the-default-branch) to a later commit, but screenshots never are.
+Orbit compares each automated Linux delivery with the pinned base of its pull request once, beside the check. Every delivery keeps its own result, also when two deliver the same commit: a repeated check reuses the comparison and only stronger proof replaces a result. A revision shows the delivery whose check passed. An approval can be [carried](/concepts/tasks#updates-from-the-default-branch) to a later commit, but screenshots never are. The pull request's section then follows the new commit.
 
 | `state` | Meaning |
 | --- | --- |
@@ -101,7 +101,7 @@ Orbit compares each automated Linux delivery with the pinned base of its pull re
 
 Preview proof is informational. Missing proof is no reason to request changes and holds no merge. A defect that someone observes still counts.
 
-Orbit accepts captures but does not take them on its own yet, so a UI change is `unverified` for now. Screenshots are kept without metadata, at most 12 per revision and 3 MiB each. They go when the task is archived or destroyed, or 90 days after it ended. A result that loses its screenshots becomes `unverified`.
+Orbit accepts captures but does not take them on its own yet, so a UI change is `unverified` for now. A view is named by its route. A part of the route that is no known word reads `:value`, so an invitation or reset link shows no credential. Actions come from a fixed list. Screenshots are kept without metadata, at most 12 per revision and 3 MiB each. They go when the task is archived or destroyed, or 90 days after it ended. A result that loses its screenshots becomes `unverified`.
 
 A merged pull request never implies a deployment or its verification, and a missing preview implies nothing about either. A merged task whose Project has no production or default Instance, so nothing deploys it, keeps `deployment` and `verification` at `pending`.
 
