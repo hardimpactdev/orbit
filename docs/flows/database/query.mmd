@@ -70,6 +70,7 @@ sequenceDiagram
     A-->>G: Answer the call<br/>row_count · truncated: false
     %%> Failure:
     %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or `database.write_outcome_unknown` (write may have committed)
+    %%> - a Hub that restarts while the write runs ends the Operation as `operation.interrupted` and does not send the write again. It may have committed, and the error says to check its effect first
     %% not built yet: holding write fence and verifying session drain after database.write_outcome_unknown
     opt outcome unconfirmed (being built)
       Note over G,A: Hold write fence & verify session stopped (being built)

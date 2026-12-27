@@ -26,11 +26,15 @@ pub const ERROR: &str =
 
 /// The error of an Operation a Hub restart ended. A task's Operation (`tasks.*`, its input naming `task_id`) is
 /// not run again blindly: the tasks extension reconciles the task itself at the restart (it resends a saved turn,
-/// resumes a requested start or flags the task), so the error names the task and points at its state.
+/// resumes a requested start or flags the task), so the error names the task and points at its state. Nor is a
+/// `database.write`: its node may have carried it out, and a second run would write twice.
 pub fn error(op: &Operation) -> String {
     match op.input["task_id"].as_i64() {
         Some(task) if op.kind.starts_with("tasks.") => format!(
             "{CODE}: the Hub restarted while this Operation ran for task {task}; Orbit reconciles the task on its own, so check it with task:show before you run this again"
+        ),
+        _ if op.kind == database::WRITE => format!(
+            "{CODE}: the Hub restarted while this write ran; it may have committed, so check its effect before you run it again"
         ),
         _ => ERROR.to_owned(),
     }
@@ -374,6 +378,16 @@ mod tests {
             created_at: Utc::now(),
             finished_at: None,
         }
+    }
+
+    /// The node carries a write out although the Hub that asked is gone, so a caller told to run it again writes twice.
+    #[test]
+    fn an_interrupted_write_is_not_to_be_run_again_unchecked() {
+        let write = error(&interrupted(database::WRITE, json!({"slug": "shop"})));
+        assert!(write.starts_with("operation.interrupted: "), "{write}");
+        assert!(write.contains("may have committed"), "{write}");
+        assert!(write.contains("check its effect before"), "{write}");
+        assert_eq!(error(&interrupted(database::CREATE, json!({}))), ERROR);
     }
 
     #[test]
