@@ -413,8 +413,8 @@ export const INITIAL_HOSTS: DeviceHost[] = [
     label: "Simlock Lab",
     kind: "simlock",
     description:
-      "gateway.example.ts.net:4700 · Up to 2 devices at once, each released after 60 min",
-    gatewayUrl: "https://gateway.example.ts.net:4700",
+      "simlock.example.ts.net:4700 · Up to 2 devices at once, each released after 60 min",
+    gatewayUrl: "https://simlock.example.ts.net:4700",
     maxLeases: 2,
     maxLeaseMinutes: 60,
     platforms: [

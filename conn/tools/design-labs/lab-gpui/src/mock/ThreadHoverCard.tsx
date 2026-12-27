@@ -145,7 +145,7 @@ export function ThreadHoverCard({
     }
   }, [clearTimers]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sync external suppression state into the hover machine
+  // Sync external suppression state into the hover machine
   useEffect(() => {
     const machine = machineRef.current!;
     if (suppressed) {
@@ -156,12 +156,12 @@ export function ThreadHoverCard({
     }
   }, [suppressed, clearTimers]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dismiss hover card on thread/route/filter navigation
+  // Dismiss hover card on thread/route/filter navigation
   useEffect(() => {
     dismiss();
   }, [dismissKey, dismiss]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reset transient hover state when toggling pin mode
+  // Reset transient hover state when toggling pin mode
   useEffect(() => {
     if (!pinned) {
       lastScrolledPinKeyRef.current = null;
@@ -170,7 +170,7 @@ export function ThreadHoverCard({
     }
   }, [pinned, dismiss]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attach delegated hover/dismiss listeners to `.thread-list`
+  // Attach delegated hover/dismiss listeners to `.thread-list`
   useEffect(() => {
     const list = sidebarOpen ? threadListRef.current : null;
     if (!list) return;
@@ -278,7 +278,7 @@ export function ThreadHoverCard({
     };
   }, [sidebarOpen, threadListRef, dismiss]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- global dismiss on Escape, blur, overlay open, and resize capture
+  // Global dismiss on Escape, blur, overlay open, and resize capture
   useEffect(() => {
     const card = cardRef.current;
 
@@ -340,7 +340,7 @@ export function ThreadHoverCard({
     };
   }, [sidebarOpen, threadListRef, dismiss]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clear pending timers on unmount
+  // Clear pending timers on unmount
   useEffect(() => clearTimers, [clearTimers]);
 
   const targetId = pinned
@@ -359,7 +359,7 @@ export function ThreadHoverCard({
       ? Math.min(prLimit.count, model.pullRequests.length)
       : (model?.pullRequests.length ?? 0);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measure anchored row, trim PRs, and position top-layer popover before paint
+  // Measure anchored row, trim PRs, and position top-layer popover before paint
   useLayoutEffect(() => {
     const card = cardRef.current;
     const list = sidebarOpen ? threadListRef.current : null;

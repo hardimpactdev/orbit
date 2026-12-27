@@ -1085,15 +1085,15 @@ mod retention_pass_tests {
 mod quic_startup_tests {
     use std::{
         io::{Read, Write},
-        net::{SocketAddr, TcpStream, UdpSocket},
+        net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+        os::fd::{AsFd, OwnedFd},
         process::{Child, Command, Stdio},
         time::{Duration, Instant},
     };
 
     use super::*;
 
-    /// Set in the child process that runs the server: the port it listens on.
-    const PORT: &str = "CONN_TEST_QUIC_STARTUP_PORT";
+    /// Set in the child process that runs the server: its state folder.
     const DIR: &str = "CONN_TEST_QUIC_STARTUP_DIR";
 
     /// One HTTP GET, or `None` when nothing answered it.
@@ -1109,8 +1109,21 @@ mod quic_startup_tests {
         (!answer.is_empty()).then(|| String::from_utf8_lossy(&answer).into_owned())
     }
 
+    /// A listener and a UDP socket on one port. Both are held from here on: a port that is only
+    /// known to be free goes to whichever parallel test binds next.
+    fn one_port() -> (TcpListener, UdpSocket) {
+        for _ in 0..100 {
+            let tcp = TcpListener::bind("127.0.0.1:0").expect("TCP port");
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().expect("address")) {
+                return (tcp, udp);
+            }
+        }
+        panic!("no port is free for both TCP and UDP");
+    }
+
     /// This test again in a process of its own, where it runs the server: a refused start exits.
-    fn server(dir: &Path, port: u16, env: &[(&str, &str)]) -> Child {
+    /// The server takes `listener` over as its standard input, so the port closes when it exits.
+    fn server(dir: &Path, listener: TcpListener, env: &[(&str, &str)]) -> Child {
         Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -1120,10 +1133,9 @@ mod quic_startup_tests {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir)
-            .env(PORT, port.to_string())
             .env(DIR, dir)
             .envs(env.iter().copied())
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(OwnedFd::from(listener)))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -1152,10 +1164,12 @@ mod quic_startup_tests {
     /// HTTP answers. `CONN_QUIC=0` still serves HTTP, and advertises no QUIC.
     #[test]
     fn a_server_without_its_quic_never_answers_http() {
-        if let Ok(port) = std::env::var(PORT) {
-            let state_dir = PathBuf::from(std::env::var_os(DIR).expect("state folder"));
+        if let Some(state_dir) = std::env::var_os(DIR).map(PathBuf::from) {
+            let inherited = std::io::stdin().as_fd().try_clone_to_owned();
+            let listener = TcpListener::from(inherited.expect("listener"));
+            listener.set_nonblocking(true).expect("non-blocking");
             let options = ServeOptions {
-                listen: SocketAddr::from(([127, 0, 0, 1], port.parse().expect("port"))),
+                listen: listener.local_addr().expect("address"),
                 cwd: state_dir.clone(),
                 state_dir,
                 projects: Vec::new(),
@@ -1166,7 +1180,7 @@ mod quic_startup_tests {
                 model_manifest: Default::default(),
                 status_notifier: Default::default(),
                 mcp_tool_results: Default::default(),
-                activated_listener: None,
+                activated_listener: Some(listener),
             };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1175,8 +1189,6 @@ mod quic_startup_tests {
                 .block_on(serve(options, Vec::new()));
             return;
         }
-        let taken = UdpSocket::bind("127.0.0.1:0").expect("occupied UDP port");
-        let addr = taken.local_addr().expect("address");
         let dir = std::env::temp_dir().join(format!("conn-serve-quic-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).expect("folder");
 
@@ -1188,7 +1200,9 @@ mod quic_startup_tests {
                 "CONN_QUIC_ALLOW_PEER",
             ),
         ] {
-            let mut child = server(&dir, addr.port(), &env);
+            let (listener, _taken) = one_port();
+            let addr = listener.local_addr().expect("address");
+            let mut child = server(&dir, listener, &env);
             assert_eq!(first_answer(&mut child, addr), None, "{reason}");
             let output = child.wait_with_output().expect("output");
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1199,7 +1213,9 @@ mod quic_startup_tests {
             );
         }
 
-        let mut child = server(&dir, addr.port(), &[("CONN_QUIC", "0")]);
+        let (listener, _taken) = one_port();
+        let addr = listener.local_addr().expect("address");
+        let mut child = server(&dir, listener, &[("CONN_QUIC", "0")]);
         let health = first_answer(&mut child, addr);
         let descriptor = get(addr, "/.well-known/conn/environment");
         let _ = child.kill();

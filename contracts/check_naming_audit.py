@@ -144,6 +144,9 @@ ALLOWED = (
     Allow("the key a macOS bundle keeps the commit of the Orbit app in", ("OrbitAppCommit",)),
     Allow("the iPhone app keeps its bundle ID until its own cutover",
           ("com.nckrtl.conn.ios", "com.nckrtl.conn.ios.uitests")),
+    Allow("Playwright's locator factory, in the page script Conn's preview injects",
+          ("factory.generateLocator", "factory.chainLocators")),
+    Allow("part of the integrity hash of @rollup/rollup-freebsd-arm64 in a lockfile", ("T3KYIzoZg",)),
 
     # Records that must not change.
     Allow("the upstream project's copyright notice, which its license requires", paths=("conn/LICENSE",)),

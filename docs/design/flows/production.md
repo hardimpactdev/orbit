@@ -17,7 +17,7 @@ release's journal).
 
 Orbit's three charts are copied below. Orbit's `deploy-production.mmd` and `rollback-production.mmd` are short (one arrow per
 release phase), so the copied charts expand each phase from the Swamp workflow and its phase script, in the same order. The
-rollback follows the gateway-rust design chart, which already split Orbit's rollback into signed orders. Changes are marked
+rollback follows the old Rust Hub's design chart, which already split Orbit's rollback into signed orders. Changes are marked
 `deviation:`.
 
 Orbit sources read:
@@ -28,7 +28,7 @@ Orbit sources read:
 - `instance-release-phase.py` (phases `build`, `clone`, `park-preparation`, `ready`, `switch`,
   `public-ready`, `switch-back`, `after`, `quiesce`, `retire`, `release-unused`, `readback`)
 - `release-container.py` (`candidate`, `wake`, `sleep`, `rest`, `stop`, `address`, `forget`)
-- branch `feat/gateway-rust-migration`: `apps/gateway-rust/instance-release-power/deploy.mmd`, `rollback.mmd`,
+- the Rust migration branch: the old Rust Hub's `instance-release-power/deploy.mmd`, `rollback.mmd`,
   `rollback-review.md`, `src/families/instance/rollback.rs` (the retained-container rollback as a receipt plan)
 - `apps/agent` primitives on main
 
@@ -105,7 +105,7 @@ sequenceDiagram
   G->>B: Switch Instance Routes<br/>hand over Processes and Schedules
   B->>A: Caddy switch under the agent's admin mutex · replace the upstream file (first release patches the routes) · then the live link · restore on failure
   B->>A: incus.config.ensure B autostart false · systemd.unit.ensure(at) stop B timers, then B Processes · enable and start A units · A autostart true
-  %%> deviation: the switch is several orders under one Gateway fence, as gateway-rust's rollback plan does, not one phase-script call; a failure after publication runs restore orders
+  %%> deviation: the switch is several orders under one Hub fence, as the old Rust Hub's rollback plan does, not one phase-script call; a failure after publication runs restore orders
   G->>B: Verify the public release
   B->>A: http.probe each Route over HTTPS · systemd.unit.read(at) · config.apply inventory (live = commit, old = B)
   alt public check fails
@@ -130,7 +130,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-  %% Copied from Orbit docs/cli/instance/container/rollback-production.mmd, expanded as gateway-rust's rollback.mmd and rollback.rs do.
+  %% Copied from Orbit docs/cli/instance/container/rollback-production.mmd, expanded as the old Rust Hub's rollback.mmd and rollback.rs do.
   %% kind: instance.rollback
   autonumber
   participant C as Caller<br/>HTTP API · MCP
@@ -161,7 +161,7 @@ again and stops it, so it stays the rollback target.
 
 ## Orders
 
-Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollback plan. **(new)** marks one Omega must add.
+Names are Orbit's primitives on main (`apps/agent`) or in the old Rust Hub's rollback plan. **(new)** marks one Omega must add.
 
 | Phase | Orders | Check | Reports | Repeat |
 | --- | --- | --- | --- | --- |
@@ -204,7 +204,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 - None for how the Instance is made: `instance:clone` from a candidate, as Orbit (decided).
 - HTTP/MCP caller; no node-access check by WireGuard identity.
 - Orders over NATS instead of Swamp ssh calls to `orbit-production-release-phase`; each phase became primitives, as
-  gateway-rust's rollback plan does.
+  the old Rust Hub's rollback plan does.
 - The capacity arithmetic moves to the Hub; the agent only reads figures.
 - No host-checkout migration (`migrate-production.mmd`) and no first-host-migration branch: Omega has no host checkouts.
 - Release pool: btrfs on the nested app-prod in slice 2 (Orbit's nested proof nodes also use btrfs); Omega's own names.
@@ -218,7 +218,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
    for Instances; the chart never says that Instances switch back and the Hub does not.
 3. `Run after activation steps` is guarded by `kind != "instance.deploy"`, so it runs only for `instance.deploy`: a rollback
    correctly runs none, but the chart's "Hand over" arrow hides that after steps exist at all.
-4. From gateway-rust's `rollback-review.md`: Orbit's `ProductionContainerRelease::apply` accepts an unchanged previous live on
+4. From the old Rust Hub's `rollback-review.md`: Orbit's `ProductionContainerRelease::apply` accepts an unchanged previous live on
    a failed run and records `selected_release` without a switch; Orbit's probe accepted any 2xx, not exact 200; the rollback
    lacked a guest dotenv write, a guest manager reload and a PHP-extension read; "Hand over" is neither one call nor one order.
 5. The deploy refuses a commit that is already `old` but the chart does not show it; a caller learns about `instance:rollback`

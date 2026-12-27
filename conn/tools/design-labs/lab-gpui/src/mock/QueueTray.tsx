@@ -86,7 +86,7 @@ export function QueueTray({
   const tray = useRef<HTMLDivElement>(null);
   const forcedMenu = forced?.menu ? rows[forced.row - 1]?.id : undefined;
   const openMenu = menu?.id ?? forcedMenu;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Close the menu on an outside press, as the native popover does.
+  // Close the menu on an outside press, as the native popover does.
   useEffect(() => {
     if (!menu) return;
     const close = (event: PointerEvent) => {

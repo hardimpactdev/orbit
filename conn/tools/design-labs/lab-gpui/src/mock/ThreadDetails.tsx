@@ -152,7 +152,7 @@ export function ThreadDetails({
       : thread.id === "delegation-smoke"
         ? "node-2"
         : "node-4";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Move keyboard focus into the mounted popover so Escape works from a direct link.
+  // Move keyboard focus into the mounted popover so Escape works from a direct link.
   useLayoutEffect(() => {
     card.current?.focus();
   }, []);

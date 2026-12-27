@@ -266,7 +266,7 @@ function CardMessage({
 function CardPreview({ text }: { text: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [overflows, setOverflows] = useState(false);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the fade depends on the laid-out height
+  // The fade depends on the laid-out height
   useLayoutEffect(() => {
     const node = ref.current;
     if (node) setOverflows(node.scrollHeight > node.clientHeight + 1);

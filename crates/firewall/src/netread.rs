@@ -6,7 +6,7 @@
 //! answer, so the parser skips that attribute and parses each payload in place; every copy of the dump is zeroed when it
 //! drops, on the error paths too.
 //!
-//! Ported from the old Orbit agent's `crates/firewall/src/netread.rs` (branch `feat/gateway-rust-migration`), without its
+//! Ported from the old Orbit agent's `crates/firewall/src/netread.rs` (the Rust migration branch), without its
 //! `nf_tables` ruleset digest and Docker DNAT read.
 
 use std::collections::BTreeMap;

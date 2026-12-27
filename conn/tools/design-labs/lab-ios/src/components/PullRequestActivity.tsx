@@ -26,7 +26,7 @@ export function CheckRows({ runs }: { runs: ReturnType<typeof checkRuns> }) {
     <div className="ios-check-row" key={name}>
       <CheckIndicator status={status} />
       <span>{name}</span>
-      {/* oxlint-disable-next-line t3code/no-em-dash-copy -- The phone uses a dash for unavailable duration data. */}
+      {/* The phone uses a dash for unavailable duration data. */}
       <small className="ios-check-duration">{status === "Queued" ? "—" : duration}</small>
     </div>
   ));

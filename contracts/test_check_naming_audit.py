@@ -139,9 +139,28 @@ class Exceptions(Tree):
                 self.assertEqual(self.refused({"a.rs": text}, allowed=self.HTTP), [f"a.rs:1: `{symbol}`"])
 
     def test_the_permanent_symbols_are_whole_identifiers_too(self):
-        for text in ("ORBIT_GATEWAY_TIMEOUT_MS", "HUB_BAD_GATEWAY", "OrbitAppCommits", "com.nckrtl.conn.iosx", "bridge_gateways"):
+        for text in ("ORBIT_GATEWAY_TIMEOUT_MS", "HUB_BAD_GATEWAY", "OrbitAppCommits", "com.nckrtl.conn.iosx", "bridge_gateways",
+                     "factory.generateLocators", "factory.clone", "T3KYIzoZg2"):
             with self.subTest(text):
                 self.assertEqual(len(self.refused({"a.rs": text}, allowed=audit.ALLOWED)), 1)
+
+    def test_provenance_samples_and_fixtures_have_no_exceptions(self):
+        """A former name in one of them is refused under the real lists; only the third-party symbols pass."""
+        exceptions = audit.load_exceptions(audit.ROOT)
+        self.assertEqual(set(exceptions) & {"sources", "data", "samples"}, set())
+        files = {
+            "conn/tools/design-labs/lab-ios/src/data/taskDetails.ts": 'workspace: "orbit-gateway"',
+            "docs/flows/instance/wake.mmd": "%% source: feat/gateway-rust-migration",
+            "tools/sequence-diagram/test/fixtures/flowchart/real1.mmd": 'subgraph sg1["Gateway"]',
+        }
+        third_party = {"injected.js": "factory.generateLocator(base); factory.chainLocators(tokens)",
+                       "bun.lock": '"sha512-K5/T3KYIzoZg+9V1Eiu0zuA=="'}
+        self.write({**files, **third_party})
+        found = audit.Audit(self.root, audit.ALLOWED, (), exceptions, ()).new_names()
+        self.assertEqual([v.split(" uses")[0] for v in found], [
+            "conn/tools/design-labs/lab-ios/src/data/taskDetails.ts:1: `orbit-gateway`",
+            "docs/flows/instance/wake.mmd:1: `gateway-rust-migration`",
+            "tools/sequence-diagram/test/fixtures/flowchart/real1.mmd:1: `Gateway`"])
 
     def test_an_exception_that_matches_nothing_is_refused(self):
         found = self.audit({"a.rs": "hub"}, allowed=(audit.Allow("old", paths=("a.rs",)),)).violations()

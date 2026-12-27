@@ -83,7 +83,7 @@ export function Settings({
   const [page, setPage] = useState("Appearance");
   const [query, setQuery] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Use the browser modal focus trap and restore focus to the rail on close.
+  // Use the browser modal focus trap and restore focus to the rail on close.
   useLayoutEffect(() => {
     const d = dialog.current!;
     d.showModal();

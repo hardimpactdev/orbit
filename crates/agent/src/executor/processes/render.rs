@@ -1,6 +1,6 @@
 //! Renders a Process's systemd unit and its environment file.
 //!
-//! Ported from the old Orbit Rust Gateway, `apps/gateway-rust/src/process_admission/node.rs`
+//! Ported from the old Rust Hub's `src/process_admission/node.rs`
 //! (`render`, `valid_user`, `valid_mount`, `environment_key`, `directive_path`,
 //! `quote_argument`). In Orbit the agent renders, because it carries out the whole
 //! `process.create` action. A unit in an Instance container gets the lines of Orbit's

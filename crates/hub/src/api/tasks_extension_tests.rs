@@ -1357,8 +1357,15 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
             "expected a failed export for task {task}"
         );
     }
+    // The publication schedules its park before it lets go of the task, so the lock first, then the park.
+    task_settled(app, task).await;
     settle_refused_park(app, instance).await;
     task_settled(app, task).await;
+    let copy = db::instances::get(instance).await.unwrap().unwrap();
+    assert_eq!(
+        copy.power, "awake",
+        "the fixture's node must refuse the sleep"
+    );
     for sql in [
         "UPDATE task_workflows SET state = json_remove(state, '$.review.delivery')
          WHERE task_id = ?1 AND json_extract(state, '$.review.delivery') IS NOT NULL RETURNING task_id",
@@ -1369,6 +1376,15 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
         assert_eq!(db::sql(sql).unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(task));
     }
     crate::extensions::reconcile_runtime("tasks").await;
+}
+
+/// The answer of a fixture's node that keeps a waiting task's Instance awake: [`resume_legacy_review`] sends the review
+/// to it, and a parked one would hold the review back until a wake.
+fn sleep_refused() -> orbit_proto::ActionError {
+    orbit_proto::ActionError::coded(
+        "instance.sleep_would_stop",
+        "The fixture's memory does not fit in swap.",
+    )
 }
 
 /// Waits for any background `park::schedule` attempt (and its refused `instance.sleep`
