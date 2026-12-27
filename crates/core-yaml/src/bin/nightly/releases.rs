@@ -166,9 +166,10 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
         return Ok(None);
     };
     let current = Version::parse(current).with_context(|| format!("invalid {name} release pin"))?;
-    // PHP is built by the static-PHP pipeline. Incus is pinned to the charter's 7.0.2
-    // packages. pnpm is part of the vp release; WireGuard and the agent are node-managed. The Linux
-    // Conn Server is no Core YAML package: the Hub's promoted release manifest pins it.
+    // PHP is built by the static-PHP pipeline. Incus stable is pinned manually
+    // from verified, mirrored Zabbly packages. pnpm is part of the vp release.
+    // WireGuard and the agent are node-managed. The Hub's promoted release manifest
+    // pins the Linux Conn Server.
     let result = match name {
         "caddy" => github_release("caddyserver/caddy", "v", &current, |version| {
             format!("caddy_{version}_linux_amd64.deb")
@@ -355,6 +356,16 @@ mod tests {
             .browser_download_url
             .replace("tool-v0.7.5/", "tool-v0.7.4/");
         assert!(pick(vec![moved], "0.7.3").is_err());
+    }
+
+    #[test]
+    fn nightly_accepts_the_incus_semver_pin_without_proposing_an_update() {
+        let recipe = Recipe::parse(SOURCE).unwrap();
+        assert!(
+            super::newer("incus", &recipe.packages["incus"])
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// The Linux Conn Server comes only from the Hub's promoted release manifest: Core YAML pins no Conn Server, so

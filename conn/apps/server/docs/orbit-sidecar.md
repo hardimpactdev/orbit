@@ -183,7 +183,8 @@ most 32, in path order; `truncated` is `true` when it left some out.
                    "commits": [{"sha": "<sha>", "subject": "Fix the build"}],
                    "truncated": false},
       "uncommitted": {"files": 2, "insertions": 5, "deletions": 1,
-                      "paths": ["src/lib.rs", "new.txt"], "truncated": false},
+                      "paths": ["src/lib.rs", "new.txt"], "truncated": false,
+                      "exact": true},
       "stashes": 1
     }
   }]
@@ -194,9 +195,19 @@ most 32, in path order; `truncated` is `true` when it left some out.
   Nothing is fetched first. With no remote, every commit is unpushed.
 - `unpushed.count` covers every local branch; `head` only HEAD. `branches` checks at most 50
   branches; `commits` lists HEAD's newest 20.
-- `uncommitted` counts changed and untracked paths (at most 100 listed).
+- `uncommitted` counts changed and untracked files (at most 100 listed). Each file in a new
+  folder counts by itself. Only another repository inside this one
+  is named as a folder, with a trailing `/`: an untracked one, or a submodule with a changed or
+  untracked file of its own, which `stashes` counts too. The read follows the project's own ignore
+  files and `.git/info/exclude`, never `core.excludesFile`, as Orbit's check of a delivery does. A
+  changed file whose name is not UTF-8 makes the checkout unreadable (`git_failed`): its name
+  cannot be given exactly.
+- `uncommitted.exact` says that this holds: each path names one file exactly, and an unmerged one
+  would show in `state`. A server that does not send it proves neither, so Orbit asks no agent to
+  commit those paths.
 - A checkout's `state` is `dirty` when it has unpushed commits, uncommitted changes or
-  stashes. The top `state` is `dirty` when any listed checkout is, `unknown` when none is but
+  stashes, and `conflicted` instead when a path is unmerged, so nobody commits a conflict by
+  staging it. The top `state` is `dirty` when any listed checkout is either, `unknown` when none is but
   one could not be read or `truncated` is `true`, else `clean`. `clean` therefore means every
   checkout was read and none holds work.
 - `work` is `null` with `reason` `not_a_repository` or `git_failed` when a checkout cannot be

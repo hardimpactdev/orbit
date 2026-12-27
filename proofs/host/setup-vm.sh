@@ -6,13 +6,13 @@
 #
 # Run it on the host as a user who may use Incus and sudo. It only ever adds resources named orbit-proof-vm and
 # orbitproof0, and it never changes the active project. CPUS, MEMORY, DISK, POOL and SUBNET override the sizes below.
-# Zabbly keeps few builds of one Incus version: set INCUS_DEBS to a folder of saved packages when 7.0.2 is gone there.
+# When Zabbly rotates out this build, set INCUS_DEBS to a folder with all three debs from Orbit's mirror.
 set -euo pipefail
 
 VM=orbit-proof-vm
 BRIDGE=orbitproof0
 CPUS=${CPUS:-12} MEMORY=${MEMORY:-24GiB} DISK=${DISK:-384GiB} POOL=${POOL:-400GiB} SUBNET=${SUBNET:-10.246.1}
-INCUS=7.0.2
+INCUS=7.8
 BUN=1.4.3 BUN_SHA256=3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18
 NATS=2.15.2 NATS_SHA256=67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff
 ZABBLY=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
@@ -21,7 +21,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "setup-vm: $*" >&2; exit 1; }
 in_vm() { incus --project "$VM" "$@" </dev/null; }
-# Incus 7.0.2 can crash when a command ends before its client is connected, so each one waits for a first line.
+# Wait for the client's first line so the command cannot exit before the control socket connects.
 run() { { echo; cat; } | incus --project "$VM" exec "$VM" -T -- sh -c 'IFS= read -r _ && exec "$@"' gate "$@"; }
 
 make_vm() {
@@ -55,7 +55,7 @@ make_vm() {
   run bash /root/setup/setup-vm.sh guest </dev/null
 }
 
-# Its state tells when it takes commands. Trying one is what crashes the daemon.
+# Check readiness through the VM's state to avoid the early command exit race.
 start_vm() {
   in_vm start "$VM"
   for _ in {1..600}; do
@@ -97,11 +97,11 @@ make_guest() {
   if ! compgen -G 'incus*.deb' >/dev/null; then
     curl -fsSL https://pkgs.zabbly.com/key.asc -o /etc/apt/keyrings/zabbly.asc
     gpg --show-keys --with-colons /etc/apt/keyrings/zabbly.asc | grep -q "^fpr:*$ZABBLY:" || die "wrong Zabbly key"
-    echo "deb [signed-by=/etc/apt/keyrings/zabbly.asc] https://pkgs.zabbly.com/incus/lts-7.0 $(. /etc/os-release && echo "$VERSION_CODENAME") main" \
+    echo "deb [signed-by=/etc/apt/keyrings/zabbly.asc] https://pkgs.zabbly.com/incus/stable $(. /etc/os-release && echo "$VERSION_CODENAME") main" \
       >/etc/apt/sources.list.d/zabbly-incus.list
     "${apt[@]}" update
     local build
-    build=$(apt-cache madison incus | awk -v wanted="$INCUS-" 'index($3, wanted) {print $3; exit}')
+    build=$(apt-cache madison incus | awk -v wanted="$INCUS-" '{v=$3; sub(/^[0-9]+:/, "", v)} index(v, wanted) == 1 {print $3; exit}')
     [[ -n $build ]] || die "Zabbly no longer has Incus $INCUS, set INCUS_DEBS"
     (cd /root/setup && apt-get -qq download "incus=$build" "incus-base=$build" "incus-client=$build")
   fi

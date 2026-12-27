@@ -129,6 +129,28 @@ sequenceDiagram
       G->>D: Pin the candidate once · refuse further edits
     else automated delivery
       I-->>G: Settled work · delivery receipt · candidate commit
+      G->>I: Read the whole handoff together<br/>task.receipt · task.work · branch, HEAD, uncommitted paths
+      %%> - Take a delivery only when its receipt names the HEAD of the clean task branch. Unpublished commits are expected. Staged, unstaged, deleted, renamed and untracked files of every reported checkout count as uncommitted, each by its own name. As in the check that follows, only the project's own ignore rules hide a file, and work inside a submodule counts. The newest valid receipt that names this HEAD counts, also when a newer handoff ID holds a stale one. A receipt that names another commit counts as missing.
+      %%> - A node that does not answer the receipt read decides nothing and the settle comes back later. A work read that fails or finds an unreadable checkout is repeated for up to 30 seconds.
+      %%> - A stash, or a commit on another branch or in another checkout, does not stop the delivery. Orbit records that it was there, so a later merge never removes the parked Instance without reading its work (see `task/complete`).
+      %%> - Interactive edits skip this until `task:finish`. A review turn reads only its receipt.
+      alt the task branch is known and only uncommitted paths or the receipt are left to settle
+        opt this handoff had no correction yet
+          G->>D: Save the one correction as sent
+          G->>I: Same conversation, handoff only<br/>exact quoted paths · why no receipt counts · resulting HEAD
+          %%> - One correction covers every defect of the handoff. Path names are quoted data. It asks the worker to commit the work it knows by name, leave unknown paths alone, do nothing else and write the receipt for the resulting HEAD. Orbit never commits, discards or writes a receipt itself.
+          %%> - Repeated events, a restart, a wake, `task:start`, a retry or another defect never send a second one. A correction interrupted by a stall or a failed turn is resumed in the same conversation as that handoff only, never as a new implementation turn. The limits of either retry stay the same. Only the turn after an accepted handoff or a new round has a fresh one.
+          %%> - The Instance stays awake for it. When Conn does not acknowledge the correction, Orbit flags `turn_failed` and does not send it again on its own. `task:start` repeats the same request, which Conn deduplicates.
+          I-->>G: Settled again · read the whole handoff again
+        end
+      else another branch, an unresolved merge, unknown work or paths that cannot all be named
+        G->>D: Send no correction and flag unsaved_work
+        %%> - This covers a detached or wrong branch, unmerged paths, whose staging would mark their conflicts resolved, uncommitted paths from a Conn Server or Orbit Agent too old to say that it checked them for that, an unreadable or missing checkout, work inside another repository of the checkout, such as a submodule, more than 100 pending paths or 16 KiB of names, and a name that looks like a credential, which is never repeated.
+      end
+      opt the handoff is still incomplete
+        G->>D: Flag unsaved_work, or missing_receipt on a clean checkout<br/>keep the Instance and all its work · park
+        %%> - `task:start` gives the same worker a new turn. A complete handoff in a later run of its conversation also takes the task on.
+      end
     end
     Note over G: Validate evidence for every objective ID<br/>only accepted delivery marks progress
     %%> - The checked flag records progress only. Missing, duplicate or unknown IDs or blank evidence invalidate the delivery. Approval needs independent evidence for every ID on the checked commit.
@@ -201,7 +223,7 @@ sequenceDiagram
   %%> - when a run fails, Conn Server names one typed reason from the provider's structured error, never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. The Hub adds `instance_unavailable`. A missing, unknown or conflicting reason is `unknown`, also from an older Conn Server or agent
   %%> - `turn_failed` includes the error class and code Conn supplied when each is one plain word. With neither, the message is "The agent turn failed in Conn." `attention.failure` holds the run, reason, class, code, time and retries spent
   %%> - the reason comes from the provider's error kind, HTTP status and reported usage windows. A reset time, limit or hint read from a message changes nothing
-  %%> - whatever the reason, an automated turn stays active until no run, request, subagent or awaited background work of its thread goes on. Then the receipts under the step's handoff IDs decide first: a valid one advances the task as usual, and one the node cannot read is read again for 15 minutes
+  %%> - whatever the reason, an automated turn stays active until no run, request, subagent or awaited background work of its thread goes on. Then the receipts under the step's handoff IDs decide first: a valid one advances the task as usual, and one the node cannot read is read again for 15 minutes. An automated delivery is valid here only as a complete handoff: it names the HEAD of the clean task branch. Beside uncommitted work it counts as none, and a checkout that cannot be read is read again like a receipt
   %%> - only `rate_limited`, `server_error` and `transport_lost` can pass by themselves. A retry also needs Conn to confirm that exactly that run failed for that reason and is the thread's newest run. An answer without the run's state is asked for again for 15 minutes. A later run, contradicting reports or no confirmation flags `turn_failed`
   %%> - the watchdog asks about the turn's own run, so a lost failure event is decided the same way and dated by Conn. A run Conn interrupted or cancelled, as a Conn Server restart does before it continues the work in another run, advances on its receipt or flags `turn_failed`. It is never sent again, also when its continuation stalls
   opt Conn confirms a passing failure of the current run without a receipt
@@ -212,7 +234,7 @@ sequenceDiagram
     G->>I: Once due, ask Conn and read the receipts again<br/>then continue the same conversation
     %%> What it does:
     %%> - the first tick at or after the due time claims the retry and saves the prompt in one transaction. A lost reply is repeated with the same request ID, so Conn starts no second run
-    %%> - the prompt asks the same agent to continue. The step keeps its candidate, its earlier handoff IDs and its one reminder: neither the work prompt nor the reminder is sent again
+    %%> - the prompt asks the same agent to continue. The step keeps its candidate, its earlier handoff IDs and its one reminder: neither the work prompt nor the reminder is sent again. A failed correction is continued as that handoff only
     %%> - an answer that is no longer the same failure takes the retry back and makes the turn active again, so it waits, settles or stops as any other turn
     alt a turn ends well
       G->>D: End the streak<br/>the next failure has a fresh budget
@@ -225,12 +247,12 @@ sequenceDiagram
   %%> Any other reason flags `turn_failed` once the work has settled without a receipt. An interactive edit flags its failure at once, also when the watchdog finds it, and a receipt it handed in before does not make it finishable. Only a person sends those turns again.
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
   %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Hub reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Hub missed the same way (see `task/park-and-wake`)
-  %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
+  %%> - the one nudge and the `missing_receipt` or `unsaved_work` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
   %%> - the reminder gives the same conversation the ordered task objectives, evidence instructions for its role and a fresh handoff ID. A repair already in progress gets one such reminder if its earlier instructions lacked the task objectives
   Note over G,D: Review history and rejected commit<br/>kept across a nudge · task:start · conflict · Hub restart
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the review history and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
-  %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the review history kept (see `task/start`)
+  %%> - `task:start` after `turn_failed`, `missing_receipt` or a handoff's `unsaved_work` resends the same turn on the same piece of work and keeps both, and never allows a second nudge; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the review history kept (see `task/start`)
   %%> - both live in the task's stored workflow record, so a Hub restart keeps them; the restart's recovery never sends a turn held by `review_limit`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at review 1; an approval ends the loop. An automatic repair, retry, resume or conflict round never starts a new one. A green rerun of an earlier approved head changes nothing while a loop is open
@@ -241,7 +263,7 @@ sequenceDiagram
     G->>GH: Mark the automated draft Ready after verifying approval, holds and live CI
     %%> - Interactive tasks publish after approval. Keep the task Instance alive.
     %%> - Publication failures flag publish_failed. Outside conflict rounds Orbit retries transient failures and task:start retries publication. Use task:resolve-conflicts for a conflict repair.
-    %%> - automatic retries (`task_retries`, one scheduler tick a minute): a transient `start_failed`, `wake_failed`, `publish_failed`, `cleanup_failed`, unacknowledged prompt, or first watchdog-stalled turn (`stalled_turn`, 1 attempt after 30 s through the `task:start` resend path) keeps its flag while a bounded retry waits; a spent budget says so in the message and leaves the manual verb (and parks a stalled automated task); a failed run (`turn_failure`, above) waits without a flag and keeps its count; `agent_question`, `approval`, `review_limit`, `missing_receipt`, `pull_request_merged`, `check_failed` and `node_offline` never retry; `task:start`, `task:complete`, `task:cancel`, `task:wake`, `task:resolve-conflicts` and the task's end clear the task's retries, except the count of consecutive failed runs
+    %%> - automatic retries (`task_retries`, one scheduler tick a minute): a transient `start_failed`, `wake_failed`, `publish_failed`, `cleanup_failed`, unacknowledged prompt other than a handoff correction, or first watchdog-stalled turn (`stalled_turn`, 1 attempt after 30 s through the `task:start` resend path) keeps its flag while a bounded retry waits; a spent budget says so in the message and leaves the manual verb (and parks a stalled automated task); a failed run (`turn_failure`, above) waits without a flag and keeps its count; `agent_question`, `approval`, `review_limit`, `missing_receipt`, `unsaved_work`, `pull_request_merged`, `check_failed` and `node_offline` never retry; `task:start`, `task:complete`, `task:cancel`, `task:wake`, `task:resolve-conflicts` and the task's end clear the task's retries, except the count of consecutive failed runs
     %%> - a Linux start whose copy failed on a confirmed node or provisioning failure is no such retry: it moves to another healthy node once per start request, through the FIFO queue. When it cannot move, or fails there too, it needs attention with `start_failed` and is not retried (see `task/start`)
     %%> - an active turn whose node's Conn agent does not answer 4 probes in a row flags `node_offline` (it never parks); `task:start` resumes it once the node is back, and a later probe that finds the turn running clears it
     Note over G,GH: Pull request open · Instance kept<br/>see task/publish-and-merge
@@ -249,7 +271,7 @@ sequenceDiagram
     %%> - a task is never completed and its Instance is never destroyed because a pull request was opened: CI can still fail, a reviewer can request changes and the default branch can move
     opt idle automated task · see task/park-and-wake
       G->>I: Park while waiting on the published head or eligible attention
-      %%> - An idle check_failed, publish_failed, review_limit, turn_failed or missing_receipt can park. Interactive work, Conn questions and approvals, uncertain dispatches and pending retries of a stalled or failed turn stay awake.
+      %%> - An idle check_failed, publish_failed, review_limit, turn_failed, missing_receipt or handoff unsaved_work can park. Interactive work, Conn questions and approvals, uncertain dispatches and pending retries of a stalled or failed turn stay awake.
     end
     loop relevant signed events, publication and ten-minute reconciliation
       G->>GH: Refresh the recorded pull request

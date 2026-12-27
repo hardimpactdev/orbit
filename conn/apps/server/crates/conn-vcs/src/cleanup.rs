@@ -767,7 +767,7 @@ pub async fn submodule_paths(cwd: &Path) -> VcsResult<Option<Vec<PathBuf>>> {
 /// The checked-out submodules below `cwd`, nested ones included, as `git submodule foreach
 /// --recursive` visits them: each gitlink in the index whose folder holds a `.git`. Read from
 /// the index only, so no submodule's own config or shell runs. `None` past the limit.
-async fn populated_submodules(cwd: &Path) -> VcsResult<Option<Vec<PathBuf>>> {
+pub(crate) async fn populated_submodules(cwd: &Path) -> VcsResult<Option<Vec<PathBuf>>> {
     use std::os::unix::ffi::OsStrExt as _;
     let mut found = Vec::new();
     let mut pending = vec![cwd.to_owned()];

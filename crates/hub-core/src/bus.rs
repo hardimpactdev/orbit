@@ -1000,6 +1000,8 @@ pub mod fake {
         object_store: Mutex<HashMap<(String, String), Vec<u8>>>,
         /// Remaining RPC calls to answer with `CallError::NoResponders` before replying normally.
         call_no_responders: AtomicUsize,
+        /// The branch and HEAD of each Instance's clean task checkout, by Instance ID ([`Agent::checked_out`]).
+        checkouts: Mutex<HashMap<u64, (String, String)>>,
     }
 
     /// An empty reply to a call of `kind`.
@@ -1075,7 +1077,35 @@ pub mod fake {
                 objects: Mutex::default(),
                 object_store: Mutex::default(),
                 call_no_responders: AtomicUsize::new(0),
+                checkouts: Mutex::default(),
             })
+        }
+
+        /// The task checkout of Instance `instance` is clean on `branch`: the empty `task.work` reply names it at `head`,
+        /// the commit its agent delivered. Without one it stays where it was, first at a commit of the copy itself.
+        pub fn checked_out(&self, instance: u64, branch: String, head: Option<String>) {
+            let mut checkouts = self.checkouts.lock().expect("fake agent lock poisoned");
+            let at = head
+                .or_else(|| checkouts.get(&instance).map(|(_, head)| head.clone()))
+                .unwrap_or_else(|| "e".repeat(40));
+            checkouts.insert(instance, (branch, at));
+        }
+
+        /// [`empty_reply`] to a call of `kind` with `params`.
+        fn empty_reply(&self, kind: &str, params: &Value) -> Value {
+            let mut reply = empty_reply(kind);
+            if kind == orbit_proto::rpc::kind::TASK_WORK
+                && let Some(instance) = params["instance_id"].as_u64()
+                && let Some((branch, head)) = self
+                    .checkouts
+                    .lock()
+                    .expect("fake agent lock poisoned")
+                    .get(&instance)
+            {
+                reply["checkouts"][0]["work"]["branch"] = branch.as_str().into();
+                reply["checkouts"][0]["work"]["headCommit"] = head.as_str().into();
+            }
+            reply
         }
 
         /// Makes the next `count` RPC calls return `CallError::NoResponders` before normal replies,
@@ -1278,12 +1308,12 @@ pub mod fake {
                     node: node.to_owned(),
                     order: request.id.clone(),
                     kind: request.kind.clone(),
-                    params,
+                    params: params.clone(),
                 });
             // An answer written for orders (`{}`, `{"state": ...}`) is no reply; the call then gets an empty one.
             let output = outcome.map_err(|error| error.to_string())?;
             serde_json::from_value(output)
-                .or_else(|_| serde_json::from_value(empty_reply(&request.kind)))
+                .or_else(|_| serde_json::from_value(self.empty_reply(&request.kind, &params)))
                 .map_err(|err| format!("no empty reply to {}: {err}", request.kind))
         }
 
