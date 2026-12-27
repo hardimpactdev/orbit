@@ -863,6 +863,28 @@ pub(super) fn mirror_has_first_parent(
     }
 }
 
+/// Whether `wanted` lies on `branch`'s first-parent chain in the mirror, for a caller that builds on the answer. A
+/// mirror that holds no such branch holds no commit on it: that is "no". An error is the mirror failing to answer,
+/// and never "no".
+fn mirror_on_branch(mirror: &str, branch: &str, wanted: &str) -> Result<bool, String> {
+    let history = orbit_git::history_read(
+        &orbit_git::NodeSystem::new(),
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![orbit_git::HistoryQuery::Ref(format!("refs/heads/{branch}"))],
+        )
+        .map_err(git_error)?,
+    )
+    .map_err(git_error)?;
+    match history.answers.as_slice() {
+        [Answer::Commit(None)] => Ok(false),
+        [Answer::Commit(Some(_))] => {
+            mirror_has_first_parent(mirror, branch, wanted).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unexpected history_read answer: {other:?}")),
+    }
+}
+
 /// How `head` relates to `commit` in the node's mirror, read through `orbit_git::history_read`.
 fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, ActionError> {
     if head == commit {
@@ -2256,7 +2278,8 @@ fi
         // Trust is main's: a commit counts as trusted only on main's first-parent chain in the node's mirror, and only
         // a trusted commit's planner and published builds are used, whatever branch the Instance is on.
         let mirror = self.mirror.clone();
-        let on_main = move |c: &str| mirror_has_first_parent(&mirror, BRANCH, c).unwrap_or(false);
+        // An error stays one: only the mirror's own "no" lets a commit count as off main and build its binaries.
+        let on_main = move |c: &str| mirror_on_branch(&mirror, BRANCH, c);
         // The agent reads the published builds itself with the order's read token, which never enters the container.
         let mut github = fleet::published_builds(&self.url, self.token.as_deref())?;
         let origin = Origin {
@@ -2995,6 +3018,15 @@ mod tests {
         assert!(mirror_has_first_parent(&fx.mirror, "main", &fx.c2).expect("c2"));
         assert!(mirror_has_first_parent(&fx.mirror, "main", &fx.c3).expect("c3"));
         assert!(!mirror_has_first_parent(&fx.mirror, "main", &fx.side).expect("side"));
+
+        // The fleet phase's read: the same answers, "no" for a branch the mirror does not hold, and an error (never
+        // "no") for a mirror that cannot be read.
+        assert_eq!(mirror_on_branch(&fx.mirror, "main", &fx.c2), Ok(true));
+        assert_eq!(mirror_on_branch(&fx.mirror, "main", &fx.side), Ok(false));
+        assert_eq!(mirror_on_branch(&fx.mirror, "absent", &fx.c2), Ok(false));
+        let gone = format!("{}/gone.git", fx.mirror);
+        let unread = mirror_on_branch(&gone, "main", &fx.c2).unwrap_err();
+        assert!(unread.contains("git.repository_missing"), "{unread}");
 
         // Mirror ancestry relation checks.
         assert_eq!(

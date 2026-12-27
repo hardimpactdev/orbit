@@ -1985,11 +1985,14 @@ systemctl() {{
                     } else if command.contains("Cargo.toml") {
                         Ok("gateway\n".into())
                     } else if command.contains("git rev-parse HEAD") {
-                        if self.dirty || !command.contains(&self.head) {
-                            Err("exited with 1".into())
+                        Ok(if !command.contains(&self.head) {
+                            "other\n"
+                        } else if self.dirty {
+                            "dirty\n"
                         } else {
-                            Ok(String::new())
+                            "clean\n"
                         }
+                        .into())
                     } else if command.contains("git rev-list") {
                         Ok(self.chain.join("\n") + "\n")
                     } else if let Some(rest) = command.split("\"$d\" ").nth(1) {
@@ -2238,7 +2241,7 @@ systemctl() {{
     fn trusting<'a>(main: &'a [&'a str], builds: &'a mut Builds) -> Origin<'a> {
         Origin {
             tools: Tools::default(),
-            on_main: Box::new(move |c| main.contains(&c)),
+            on_main: Box::new(move |c| Ok(main.contains(&c))),
             releases: Some(builds),
         }
     }
@@ -2667,7 +2670,7 @@ systemctl() {{
         let mut builds = Builds::default();
         let origin = Origin {
             tools: Tools::default(),
-            on_main: Box::new(|_| false),
+            on_main: Box::new(|_| Ok(false)),
             releases: Some(&mut builds),
         };
         let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
@@ -2714,7 +2717,7 @@ systemctl() {{
         let mut builds = Builds::default();
         let origin = Origin {
             tools: Tools::default(),
-            on_main: Box::new(|_| false),
+            on_main: Box::new(|_| Ok(false)),
             releases: Some(&mut builds),
         };
         let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();

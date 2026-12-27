@@ -31,6 +31,10 @@
 //!    - else, for a commit that is not on `main`, the local build (`cargo build --locked --release -p <package>`).
 //! 6. A checkout that is not eligible, or of a repository without published builds, builds both binaries locally.
 //!
+//! With published builds, a read that fails is never an answer: when the node's mirror does not say whether a commit is
+//! on `main` ([`OnMain`]), or the checkout cannot be probed ([`eligible`]), the step fails. Only the mirror's
+//! own "no" and the probe's own words let a binary be built.
+//!
 //! The binaries go into the workspace's `target/release`, which the fan-out tooling's `orbit-runtime-refresh` publishes.
 //! The fleet phase then reads the identity again: `VERSION` must name the commit, `current` and the Hub's agent must
 //! hold the binaries that were published, and both units must run them.
@@ -279,11 +283,16 @@ impl Runtime {
     }
 }
 
+/// Whether a commit is on `main`'s first-parent chain in the node's mirror. Only `Ok(false)` says it is not: an error
+/// is the mirror failing to answer, which never stands for "not on `main`" where that would build what `main`
+/// published.
+pub type OnMain<'a> = dyn FnMut(&str) -> Result<bool, String> + 'a;
+
 /// What the Machine knows: which commits are trusted (on `main`'s first-parent chain in the node's mirror), and the
 /// repository's published builds when it has them.
 pub struct Origin<'a> {
     pub tools: super::Tools,
-    pub on_main: Box<dyn FnMut(&str) -> bool + 'a>,
+    pub on_main: Box<OnMain<'a>>,
     pub releases: Option<&'a mut dyn Releases>,
 }
 
@@ -293,7 +302,7 @@ impl Origin<'_> {
     pub fn local() -> Self {
         Self {
             tools: Default::default(),
-            on_main: Box::new(|_| false),
+            on_main: Box::new(|_| Ok(false)),
             releases: None,
         }
     }
@@ -383,17 +392,33 @@ pub(super) fn ensure(
         return publish(sh, budget, pending_path, p, notes, &origin.tools);
     }
 
+    // With published builds, a read that fails is no answer: taking it for "not a clean checkout" or "not on main"
+    // would build here what main published. A repository without them builds either way, and only notes it.
+    let published = origin.releases.is_some();
     let eligible = match eligible(sh, commit) {
-        Ok(()) => true,
-        Err(why) => {
+        Ok(None) => true,
+        Ok(Some(why)) => {
             notes.push(why);
+            false
+        }
+        Err(e) if published => return Err(unread("the checkout", &e)),
+        Err(e) => {
+            notes.push(e);
             false
         }
     };
     // What changed since the record's commit, by the planner of that trusted commit.
     let mut since_record: Option<(&Record, Vec<String>)> = None;
     if eligible && let Some(r) = &record {
-        if !(origin.on_main)(&r.commit) {
+        let trusted = match (origin.on_main)(&r.commit) {
+            Ok(trusted) => trusted,
+            Err(e) if published => return Err(unread(&on_main_of(&r.commit), &e)),
+            Err(e) => {
+                notes.push(format!("{}: {e}", on_main_of(&r.commit)));
+                false
+            }
+        };
+        if !trusted {
             notes.push(format!(
                 "the recorded {} is not on {BRANCH}'s first-parent chain",
                 r.commit
@@ -431,7 +456,9 @@ pub(super) fn ensure(
         notes.push(format!("the repository has no {}", published::TAG));
     }
     // A commit on main runs what CI published for it: a binary the record does not hold is never built here.
-    let published_only = eligible && origin.releases.is_some() && (origin.on_main)(commit);
+    let published_only = eligible
+        && published
+        && (origin.on_main)(commit).map_err(|e| unread(&on_main_of(commit), &e))?;
     let mut unpublished = Vec::new();
     for (i, binary) in Binary::ALL.into_iter().enumerate() {
         if !eligible {
@@ -466,10 +493,11 @@ pub(super) fn ensure(
             chain.as_deref(),
         ) {
             Ok(from) => candidates.push((i, binary, from)),
-            Err(e) if published_only => {
+            Err(Unserved::Unread(at, e)) => return Err(unread(&on_main_of(&at), &e)),
+            Err(Unserved::No(e)) if published_only => {
                 unpublished.push(format!("{}: {e}", binary.names().executable));
             }
-            Err(e) => notes.push(format!("{}: {e}", binary.names().executable)),
+            Err(Unserved::No(e)) => notes.push(format!("{}: {e}", binary.names().executable)),
         }
     }
     if !unpublished.is_empty() {
@@ -659,23 +687,77 @@ fn release_digests(sh: &mut impl Inside) -> Option<(String, String)> {
     (published::is_hex(g, 64) && published::is_hex(a, 64)).then(|| (g.to_owned(), a.to_owned()))
 }
 
-/// A clean work tree at `commit` in an x86_64 container: the planner reads the tree, and the published builds are
-/// x86_64 only.
-fn eligible(sh: &mut impl Inside, commit: &str) -> Result<(), String> {
-    let arch = sh.outer(30, &["uname", "-m"]).unwrap_or_default();
+/// Whether the checkout is a clean work tree at `commit` in an x86_64 container: the planner reads the tree, and the
+/// published builds are x86_64 only.
+///
+/// None when it is; why not when the container or the checkout says so (another platform, another `HEAD`, a dirty
+/// tree).
+///
+/// # Errors
+///
+/// When neither could be read: a probe that did not run, or Git failing, is no answer about the checkout.
+fn eligible(sh: &mut impl Inside, commit: &str) -> Result<Option<String>, String> {
+    let arch = sh
+        .outer(30, &["uname", "-m"])
+        .map_err(|e| format!("the container's platform: {e}"))?;
     if arch.trim() != ARCH {
-        return Err(format!("the container is {}, not {ARCH}", arch.trim()));
+        return Ok(Some(format!(
+            "the container is {}, not {ARCH}",
+            arch.trim()
+        )));
     }
-    as_agent(
+    // The probe answers in words and exits 0, so a failure is the probe's and never the checkout's state.
+    let state = as_agent(
         sh,
         60,
         &format!(
-            "test \"$(git rev-parse HEAD)\" = {} && git diff --quiet HEAD --",
+            "head=$(git rev-parse HEAD) || exit 3; test \"$head\" = {} || {{ echo other; exit 0; }}; \
+             git diff --quiet HEAD --; case $? in 0) echo clean ;; 1) echo dirty ;; *) exit 3 ;; esac",
             commit_id(commit)?
         ),
     )
-    .map(drop)
-    .map_err(|_| format!("the workspace is not a clean checkout of {commit}"))
+    .map_err(|e| format!("the workspace's state: {e}"))?;
+    match state.trim() {
+        "clean" => Ok(None),
+        "dirty" | "other" => Ok(Some(format!(
+            "the workspace is not a clean checkout of {commit}"
+        ))),
+        said => Err(format!("the workspace's state: the probe said {said:?}")),
+    }
+}
+
+/// What could not be read about whether main's published builds serve the commit.
+fn unread(what: &str, error: &str) -> ActionError {
+    unhealthy(
+        "published",
+        format_args!(
+            "{what} could not be read ({error}); nothing is built on a failed read, and a retry reads it again"
+        ),
+    )
+}
+
+fn on_main_of(commit: &str) -> String {
+    format!("whether {commit} is on {BRANCH}'s first-parent chain")
+}
+
+/// Why no published pair serves the commit.
+enum Unserved {
+    /// None does, by what was read.
+    No(String),
+    /// The node's mirror did not say whether this commit is on `main`: the error.
+    Unread(String, String),
+}
+
+impl From<String> for Unserved {
+    fn from(why: String) -> Self {
+        Self::No(why)
+    }
+}
+
+impl From<&str> for Unserved {
+    fn from(why: &str) -> Self {
+        Self::No(why.to_owned())
+    }
 }
 
 /// Runs `command` in the workspace as `agent`. Only fixed text and checked commit ids go into it.
@@ -782,11 +864,11 @@ fn first_parents(sh: &mut impl Inside, commit: &str) -> Option<Vec<String>> {
 fn candidate(
     sh: &mut impl Inside,
     releases: &mut dyn Releases,
-    on_main: &mut dyn FnMut(&str) -> bool,
+    on_main: &mut OnMain<'_>,
     binary: Binary,
     commit: &str,
     chain: Option<&[String]>,
-) -> Result<String, String> {
+) -> Result<String, Unserved> {
     let chain = chain.ok_or("the commit's first-parent chain is unreadable")?;
     let mut found = None;
     for c in chain {
@@ -802,13 +884,13 @@ fn candidate(
         )
     })?;
     // A published build counts only at a trusted main commit, whose own planner then judges the checked-out tree.
-    if !on_main(&from) {
-        return Err(format!("{from} is not on {BRANCH}'s first-parent chain"));
+    if !on_main(&from).map_err(|e| Unserved::Unread(from.clone(), e))? {
+        return Err(format!("{from} is not on {BRANCH}'s first-parent chain").into());
     }
     if from != commit {
         let changed = plan(sh, &from)?;
         if binary.names().changed_in(&changed) {
-            return Err(format!("its release inputs changed since {from}"));
+            return Err(format!("its release inputs changed since {from}").into());
         }
     }
     Ok(from)
@@ -1169,6 +1251,8 @@ systemctl() {{
         chain: Vec<&'static str>,
         planner_error: &'static str,
         planned: Vec<String>,
+        /// A probe (part of one of its arguments) that Incus does not run to its end.
+        unrun: Option<&'static str>,
     }
 
     impl Inside for Container {
@@ -1196,8 +1280,16 @@ systemctl() {{
         }
 
         fn outer(&mut self, _: u64, args: &[&str]) -> Result<String, String> {
+            if let Some(probe) = self.unrun
+                && args.iter().any(|arg| arg.contains(probe))
+            {
+                return Err(format!("{} timed out after 30 s", args[0]));
+            }
             match args {
                 ["uname", "-m"] => return Ok(ARCH.into()),
+                ["su", .., cmd] if cmd.contains("git rev-parse HEAD") => {
+                    return Ok("clean\n".into());
+                }
                 ["sha256sum", "--", paths @ ..] => {
                     return Ok(paths
                         .iter()
@@ -1549,7 +1641,7 @@ systemctl() {{
                 },
                 Origin {
                     tools: Default::default(),
-                    on_main: Box::new(|_| true),
+                    on_main: Box::new(|_| Ok(true)),
                     releases: Some(&mut releases),
                 },
                 "/stage",
@@ -1672,7 +1764,7 @@ systemctl() {{
                 found(&Identity::default()),
                 Origin {
                     tools: Default::default(),
-                    on_main: Box::new(|_| true),
+                    on_main: Box::new(|_| Ok(true)),
                     releases: Some(&mut releases),
                 },
                 "/stage",
@@ -1717,7 +1809,7 @@ systemctl() {{
             found(&Identity::default()),
             Origin {
                 tools: Default::default(),
-                on_main: Box::new(|c| c == OLD),
+                on_main: Box::new(|c| Ok(c == OLD)),
                 releases: Some(&mut releases),
             },
             "/stage",
@@ -1776,7 +1868,7 @@ systemctl() {{
                 found(&Identity::default()),
                 Origin {
                     tools: Default::default(),
-                    on_main: Box::new(move |_| on_main),
+                    on_main: Box::new(move |_| Ok(on_main)),
                     releases: Some(&mut Unreadable),
                 },
                 "/stage",
@@ -1798,5 +1890,238 @@ systemctl() {{
                 assert_eq!(unread.count(), 2, "{:?}", runtime.notes);
             }
         }
+    }
+
+    /// What the mirror answers when it cannot be read.
+    const MIRROR_DOWN: &str = "git.read_timeout: git did not answer in 30 s";
+
+    fn assert_unread(err: &ActionError, what: &str, error: &str) {
+        assert_eq!(err.code(), super::super::UNHEALTHY);
+        assert_eq!(
+            err.message(),
+            format!(
+                "instance.nested_fleet_unhealthy: published: {what} could not be read ({error}); nothing is built on a failed read, and a retry reads it again"
+            )
+        );
+    }
+
+    /// A mirror that does not answer is not a commit that is off `main`. Asked about the commit itself, about the
+    /// commit of a published pair, or about the recorded commit, the error fails the step: nothing is fetched and
+    /// nothing is built.
+    #[test]
+    fn a_mirror_that_cannot_say_what_is_on_main_fails_and_never_builds() {
+        let hub = "d".repeat(64);
+        let running = Identity {
+            runtime_id: "0123456789ab".into(),
+            hub: hub.clone(),
+            nats: "e".repeat(64),
+            running_hub: hub.clone(),
+            running_nats: "e".repeat(64),
+            agent: "f".repeat(64),
+            ..Identity::default()
+        };
+        let recorded = Record {
+            commit: OLD.into(),
+            runtime_id: running.runtime_id.clone(),
+            hub_sha256: hub,
+            agent_sha256: running.agent.clone(),
+            hub: Built::Build { commit: OLD.into() },
+            agent: Built::Build { commit: OLD.into() },
+        };
+        // Which commit the mirror fails on, and whether the Hub's guest has a record of OLD.
+        for (unread_at, with_record) in [(COMMIT, false), (OLD, false), (OLD, true)] {
+            let mut releases = StaleAgent {
+                fetched: Vec::new(),
+            };
+            let mut sh = Container {
+                chain: vec![COMMIT, OLD],
+                ..Container::default()
+            };
+            let identity = if with_record {
+                running.clone()
+            } else {
+                Identity::default()
+            };
+            let err = ensure(
+                &mut sh,
+                &Budget(Instant::now() + Duration::from_secs(600)),
+                COMMIT,
+                Found {
+                    record: with_record.then(|| recorded.clone()),
+                    ..found(&identity)
+                },
+                Origin {
+                    tools: Default::default(),
+                    on_main: Box::new(move |c| {
+                        if c == unread_at {
+                            Err(MIRROR_DOWN.into())
+                        } else {
+                            Ok(false)
+                        }
+                    }),
+                    releases: Some(&mut releases),
+                },
+                "/stage",
+                "/pending",
+            )
+            .unwrap_err();
+            assert_unread(
+                &err,
+                &format!("whether {unread_at} is on main's first-parent chain"),
+                MIRROR_DOWN,
+            );
+            assert!(releases.fetched.is_empty() && sh.pushed.is_empty());
+            assert!(sh.builds.is_empty() && sh.installed.is_empty() && sh.pushed_tools.is_empty());
+            assert!(sh.planned.is_empty(), "no planner runs on an unread chain");
+        }
+    }
+
+    /// A probe of the checkout that does not run is not a dirty or foreign checkout: with published builds it fails
+    /// the step. Without them the repository builds either way, and the note says what was not read.
+    #[test]
+    fn a_checkout_probe_that_does_not_run_fails_and_never_builds() {
+        for (probe, what) in [
+            (
+                "uname",
+                "the container's platform: uname timed out after 30 s",
+            ),
+            (
+                "git rev-parse HEAD",
+                "the workspace's state: su timed out after 30 s",
+            ),
+        ] {
+            let mut releases = Builds {
+                fail_hub: false,
+                batches: 0,
+            };
+            let mut sh = Container {
+                unrun: Some(probe),
+                ..Container::default()
+            };
+            let err = ensure(
+                &mut sh,
+                &Budget(Instant::now() + Duration::from_secs(600)),
+                COMMIT,
+                found(&Identity::default()),
+                Origin {
+                    tools: Default::default(),
+                    on_main: Box::new(|_| Ok(true)),
+                    releases: Some(&mut releases),
+                },
+                "/stage",
+                "/pending",
+            )
+            .unwrap_err();
+            assert_unread(&err, "the checkout", what);
+            assert_eq!(releases.batches, 0);
+            assert!(sh.builds.is_empty() && sh.pushed.is_empty() && sh.pushed_tools.is_empty());
+
+            let mut sh = Container {
+                unrun: Some(probe),
+                manifests: Some(&[("hub", HUB_MANIFEST)]),
+                ..Container::default()
+            };
+            let runtime = ensure(
+                &mut sh,
+                &Budget(Instant::now() + Duration::from_secs(600)),
+                COMMIT,
+                found(&Identity::default()),
+                Origin::local(),
+                "/stage",
+                "/pending",
+            )
+            .unwrap();
+            assert_eq!(sh.builds.len(), 1, "no published builds: the local build");
+            assert!(
+                runtime.notes.iter().any(|n| n == what),
+                "{:?}",
+                runtime.notes
+            );
+        }
+    }
+
+    /// The real probe of the checkout: its three answers, and a failure for anything Git cannot read.
+    #[test]
+    fn the_checkout_probe_tells_another_head_and_a_dirty_tree_from_a_git_failure() {
+        struct Workspace(std::path::PathBuf);
+        impl Inside for Workspace {
+            fn guests(&mut self, _: &[&str]) -> Result<Vec<Option<String>>, String> {
+                unreachable!()
+            }
+            fn set_running(&mut self, _: &str, _: bool) -> Result<(), String> {
+                unreachable!()
+            }
+            fn in_guest(&mut self, _: &str, _: u64, _: &[&str]) -> Result<String, String> {
+                unreachable!()
+            }
+            fn push(&mut self, _: &std::path::Path, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn push_tool(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn pause(&mut self, _: Duration) {
+                unreachable!()
+            }
+            fn outer(&mut self, _: u64, args: &[&str]) -> Result<String, String> {
+                let command = match args {
+                    ["uname", "-m"] => return Ok(ARCH.into()),
+                    ["su", "-", "agent", "-c", command] => command
+                        .strip_prefix(&format!("cd {WORKSPACE} && "))
+                        .expect("in the workspace"),
+                    other => panic!("unexpected {other:?}"),
+                };
+                let out = std::process::Command::new("sh")
+                    .current_dir(&self.0)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["-c", command])
+                    .output()
+                    .unwrap();
+                if out.status.success() {
+                    Ok(String::from_utf8(out.stdout).unwrap())
+                } else {
+                    Err(format!("su exited with {:?}", out.status.code()))
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let mut sh = Workspace(dir.path().to_owned());
+        // No repository yet: Git fails, which is no answer about the checkout.
+        let unread = eligible(&mut sh, COMMIT).unwrap_err();
+        assert!(
+            unread.starts_with("the workspace's state: su exited with"),
+            "{unread}"
+        );
+
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(dir.path().join("file"), "one\n").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "--quiet", "-m", "one"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        assert_eq!(eligible(&mut sh, &head), Ok(None));
+        let foreign = eligible(&mut sh, COMMIT).unwrap().unwrap();
+        assert_eq!(
+            foreign,
+            format!("the workspace is not a clean checkout of {COMMIT}")
+        );
+        std::fs::write(dir.path().join("file"), "two\n").unwrap();
+        let dirty = eligible(&mut sh, &head).unwrap().unwrap();
+        assert_eq!(
+            dirty,
+            format!("the workspace is not a clean checkout of {head}")
+        );
     }
 }
