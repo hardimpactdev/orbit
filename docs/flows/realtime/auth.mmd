@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - refuses cross-origin browser requests (`403 peer.origin_forbidden`)
   %%> - requires Hub access (`403 node_access.required`)
   %%> - waits for a change of the caller's identity or grants that runs, for up to 10 seconds (`409 node.busy`)
-  %%> - the VPN hub took the newest peers, or takes them within 2 seconds (`503 bus.unavailable`). Until then a machine whose WireGuard key was replaced still comes from the node's address
+  %%> - the VPN hub took the newest peers, or takes them within 2 seconds (`503 bus.unavailable`). Until then a machine whose WireGuard key was replaced still comes from the node's address. A configured VPN whose hub never confirmed a `vpn:converge`, or that has no active hub, gives no ticket either: an answer that was lost leaves open which keys the hub holds. Without a configured VPN there is nothing to wait for
   %%> - the machine that asked still has the node's identity (`403 peer.identity_unknown`), and the bus confirmed that identity (`503 bus.unavailable`)
   alt refused
     G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required<br/>409 node.busy · 422 validation.failed · 503 bus.unavailable

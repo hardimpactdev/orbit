@@ -1731,6 +1731,14 @@ pub async fn accept_peers(state: &AppState) -> JobResult {
     publish_hub(state, Push::Changed).await
 }
 
+/// Whether no former peer can still come from a node's address: the hub confirmed the newest peers ([`accept_peers`]), or
+/// the Hub manages no VPN. A configured VPN without a confirmed converge or an active hub is not enough: the hub may hold
+/// peers whose confirmation was lost.
+pub async fn peers_confirmed(state: &AppState) -> Result<bool, JobError> {
+    let out = accept_peers(state).await?;
+    Ok(out["skipped"] != "vpn.inactive" || store::settings().await.map_err(db_err)?.is_none())
+}
+
 /// Start or refresh the managed hub explicitly.
 pub async fn request(state: &AppState) -> db::Result<Option<Operation>> {
     let Some(hub) = hub().await? else {

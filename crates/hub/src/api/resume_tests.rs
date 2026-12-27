@@ -1526,6 +1526,18 @@ async fn a_removal_whose_confirmation_was_lost_can_be_ended_without_the_agent(
                 .is_some()
         );
 
+        if node == SERVING_NODE {
+            // The agent is gone, and still counts as online when the removal is repeated: that one gets no answer.
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+            let (status, reply) = call(&state, Method::DELETE, uri, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let failed = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(failed["status"], "failed", "{failed}");
+            assert_ne!(failed["error_code"], "node.removal_unconfirmed", "{failed}");
+            state.presence.forget(node);
+        }
         let (status, reply) = call(&state, Method::DELETE, uri, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{node}: {reply}");
         let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
@@ -1534,6 +1546,13 @@ async fn a_removal_whose_confirmation_was_lost_can_be_ended_without_the_agent(
         let left = db::get_node(node).await.unwrap();
         assert!(left.is_none_or(|node| !node.agent && node.node_key.is_none()));
     }
+    // The removal succeeded, so the next agent is asked again.
+    db::enable_node_agent(SERVING_NODE, "its next key")
+        .await
+        .unwrap();
+    let (status, refused) = call(&state, Method::DELETE, &own, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "node.unreachable");
 }
 
 /// When a role removal refuses (for example `instance.host_busy` from an Incus container still on

@@ -96,8 +96,9 @@ async fn authenticate(
     }
     // Until the VPN hub took a new key, the machine with the former one still comes from the node's address. Afterwards the
     // answer reaches only the machine with the new key.
-    let peers = tokio::time::timeout(PEERS, crate::vpn::accept_peers(&state)).await;
-    if !matches!(peers, Ok(Ok(_))) || !bus_link::admits(&state, &caller.node, &generation).await {
+    let peers = tokio::time::timeout(PEERS, crate::vpn::peers_confirmed(&state)).await;
+    if !matches!(peers, Ok(Ok(true))) || !bus_link::admits(&state, &caller.node, &generation).await
+    {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "bus.unavailable",

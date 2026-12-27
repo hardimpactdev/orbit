@@ -1404,17 +1404,27 @@ async fn a_former_peer_gets_no_ticket_while_the_hub_has_not_taken_the_new_key(ap
     db::node_settings::set_wireguard_key("laptop", &key(50))
         .await
         .unwrap();
-    let address = json!({"address": "10.44.0.1/24", "endpoint": "192.0.2.1:51820"});
-    let (status, reply) = call(&s, Method::PATCH, VPN, Some(address)).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    let (_, reply) = call(&s, Method::POST, CONVERGE, None).await;
-    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
-    assert_eq!(outcome["status"], "succeeded", "{outcome}");
-
     let ask = async || {
         let ask = app.post("/api/v1/realtime/auth");
         ask.with_ip([10, 44, 0, 13]).await.status()
     };
+    assert_eq!(ask().await, StatusCode::OK, "no VPN is configured");
+
+    let address = json!({"address": "10.44.0.1/24", "endpoint": "192.0.2.1:51820"});
+    let (status, reply) = call(&s, Method::PATCH, VPN, Some(address)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let converge = async || {
+        let (_, reply) = call(&s, Method::POST, CONVERGE, None).await;
+        finished(&s, reply["data"]["id"].as_str().unwrap()).await
+    };
+    // The hub may have taken the peers of the first converge although the Hub heard no success.
+    HUB_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = converge().await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    HUB_REFUSES.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ask().await, StatusCode::SERVICE_UNAVAILABLE);
+    let outcome = converge().await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
     let rotate = async |next: u8| {
         let body = json!({"wireguard_public_key": key(next)});
         let (status, reply) = call(&s, Method::PATCH, "/api/v1/nodes/laptop", Some(body)).await;

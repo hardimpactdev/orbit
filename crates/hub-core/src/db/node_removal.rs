@@ -267,11 +267,15 @@ pub async fn release(node: &str) -> Result<()> {
     super::bus_access::changed().await
 }
 
-/// Whether the agent of the Hub's own `node` was ready to leave, and the Hub never heard whether it did: its last removal
-/// failed so, and it was not enrolled since. When it is offline now, it left.
+/// Whether the agent of the Hub's own `node` was ready to leave, and the Hub never heard whether it did: a removal failed
+/// so, and since then none succeeded and the node was not enrolled again. When it is offline now, it left. A removal that
+/// failed otherwise since then, such as one that asked while the agent still counted as online, says nothing about that.
 pub async fn agent_left_unheard(node: &str) -> Result<bool> {
     let last = sql("SELECT error_code FROM operations
-         WHERE node = ?1 AND kind IN ('node.add', 'node.agent_remove') AND finished_at IS NOT NULL
+         WHERE node = ?1 AND finished_at IS NOT NULL
+           AND (kind = 'node.add'
+             OR kind = 'node.agent_remove'
+               AND (status = 'succeeded' OR error_code = 'node.removal_unconfirmed'))
          ORDER BY rowid DESC LIMIT 1")?
     .bind(node)
     .scalar::<Option<String>>()
