@@ -450,6 +450,29 @@ fn serializes_as_the_receipt_output() {
 }
 
 #[test]
+fn presence_checks_the_named_instance_without_reading_snapshots() {
+    let present = json!({"name": "copy-1", "status": "Running", "config": {}});
+    for (reply, expected) in [
+        (sync(&present), Ok(true)),
+        (error(404), Ok(false)),
+        (error(500), Err("incus.api_failed")),
+        (
+            sync(&json!({"name": "other", "status": "Running", "config": {}})),
+            Err("incus.api_failed"),
+        ),
+        (
+            sync(&json!({"name": "copy-1", "config": {}})),
+            Err("incus.api_failed"),
+        ),
+    ] {
+        let fake = Fake::new(BTreeMap::from([(INSTANCE.to_owned(), reply)]));
+        let query: super::InstanceQuery = serde_json::from_value(fake.order()).unwrap();
+        assert_eq!(query.exists().map_err(|e| e.code), expected);
+        assert_eq!(fake.targets(), [INSTANCE]);
+    }
+}
+
+#[test]
 fn a_missing_instance_reads_absent() {
     let fake = Fake::new(BTreeMap::new());
     assert_eq!(

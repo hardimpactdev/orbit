@@ -55,6 +55,7 @@ sequenceDiagram
     %%> - Instance is not the candidate of a running `instance.clone` (`409 instance.clone_in_progress`)
     %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes)
     %%> - a `default` Instance, or a default a promotion replaced, cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
+    %%> - active or removing private Routes require stable Cluster routing (`409 cluster.router_busy`, `cluster.direct_mode_active` or `route.router_required`). A sleeping development Instance with teardown steps must allow external wake (`409 instance.lifecycle_conflict`).
     opt Not built yet (Orbit destroy admission and cleanup)
       %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
       %% not built yet: owned database drops and CI runner holds on destroy
@@ -68,39 +69,65 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.destroy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
+    G->>D: Load Instance and Project · check node and any worker online
     opt Instance has Routes
-      G->>D: Mark Routes removing
-      G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
-      %%> What it does:
-      %%> - confirms the node is online and withdraws the Instance's Routes (`<op>.route.caddy-converge.0`) from the node's web server before removing the container
-      N->>A: Converge web server sites
-      A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
-      N-->>G: Deliver receipt
+      G->>D: Load or save withdrawal plan · lock private routing · mark active Routes removing
+      opt Active or removing Routes require withdrawal
+        G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
+        %%> What it does:
+        %%> - confirms the node is online and withdraws the Instance's Routes (`<op>.route.caddy-converge.destroy-withdraw`) from the node's web server before removing the container
+        N->>A: Converge web server sites
+        A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+        N-->>G: Deliver receipt
+      end
+      G->>G: Refresh affected Cluster Routers and DNS
       G->>D: Delete Route records
+      %%> Restore previous statuses on Caddy failure. An interrupted destroy fails. A retry also withdraws Routes left removing.
+    end
+    opt Development Instance
+      G->>D: Read teardown steps and nested membership
+      opt Asleep with teardown steps or nested
+        G->>N: instance.wake · destroy-wake
+        N-->>G: Wake receipt · tolerate unknown_target for cleanup
+      end
+      opt Nested
+        G->>D: Read Project fleet
+      end
     end
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout)
+    %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout). For split production, wait for `destroy-web` before sending `destroy-worker`
     %%> - sends teardown steps for a development Instance (with `nested: true` and the Project's `fleet` for a nested Instance, whose container and inner volume are in the node's nested project, also after a create that failed; an asleep nested Instance is woken first, as one with teardown steps is), or `flavor: "production"` for a production Instance
     alt Linux node (Incus)
     N->>A: Deliver order<br/>journal check first
+    A->>A: Lock Instance
     alt development Instance
-      Note over A: Run teardown steps, then remove container<br/>teardown · Incus · ACL · mirror · sleep state
+      A->>A: Check container metadata without listing snapshots
+      opt Container present with teardown steps
+        A->>A: Ensure awake · wait for systemd · verify checkout marker · run ordered steps
+      end
+      opt Nested container present
+        A->>A: Quiesce guests and container · confirm stop before detach
+      end
+      A->>A: Force removal if present · ACL · nested volume and snapshots
       %%> What it does:
-      %%> - runs Project teardown steps as `agent` in `/srv/workspace` when a workspace was checked out (`instance.teardown_step_failed`, `instance.teardown_step_unavailable`, `command.deadline_exceeded`)
+      %%> - runs Project teardown steps as `agent` in the application folder under `/srv/workspace` when its checkout marker matches (`instance.teardown_step_failed`, `instance.teardown_step_unavailable`, `command.deadline_exceeded`)
       %%> - with `nested`, before the inner volume comes off, the container is brought to a confirmed stop, never detached while it runs: a running container's inner guests are stopped through the inner Incus (typed client, nodes before the Hub): on an inventory the inner Incus answered, a configured guest it definitively does not hold (a partly provisioned Instance) and a stopped one are skipped, and every present running one is stopped, then the container itself (graceful, then forced only after its guests stopped), and its state is read back `Stopped`
       %%> - with `nested`, fails closed (`instance.nested_detach_unsafe`) and detaches and deletes nothing when the inner inventory cannot be read, a present guest is in a state other than running or stopped, its state cannot be read, it is frozen or in another state, a guest or the container does not stop, or it is not `Stopped` afterwards; the destroy can be retried once that is fixed
       %%> - with `nested`: then detaches the `inner-pool` device from the stopped container, so its delete is not refused for an attached volume; a container already gone, already stopped or already detached is a retry that goes on from where it stopped
-      %%> - force-deletes `instance-{id}` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears its sleep state and wake socket swap
+      %%> - force-deletes `instance-{id}` and its snapshots and removes its network ACL even on a retry with no container
       %%> - with `nested`: then deletes the inner volume `inner-{id}` with its snapshots (a volume already gone counts as removed); an Instance's volume is in use by no copy, because an Instance with copies is refused above
+      A->>A: Remove mirror and checkout lock · clear power and wake swap<br/>mail · transfer files · deferred Conn maintenance
     else production Instance
       Note over A: Remove release containers, volume, and files<br/>prepare · live · old · shared volume · release dir
       %%> What it does:
       %%> - runs no teardown steps
-      %%> - force-deletes `prepare-instance-{id}` and every `instance-{id}-{sha12}` release container in `orbit-releases`
+      %%> - force-stops and detaches custom devices before deleting `prepare-instance-{id}` and every `instance-{id}-{sha12}` release container in `orbit-releases`
       %%> - deletes the Instance's own network ACL, which every release container named
       %%> - deletes the custom volume `instance-{id}-shared` (and its data), the bare mirror, and `/var/lib/orbit/production/{id}/`
+      %%> - also removes staging and workspace volumes, split LAN rules, the Caddy release selection and transfer state
     end
+    A->>A: Refresh egress owners even on failure
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     %%> What it does:
     %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
@@ -120,13 +147,17 @@ sequenceDiagram
       end
       N-->>G: Deliver receipt
     end
+    opt Agent removal succeeded
+      G->>G: Run extension teardown hooks in order
+      %%> The Tasks hook can release a matching slot and wake the queue before the final database transaction.
+    end
     alt destroy succeeds
       G->>D: Delete Instance and finish<br/>cascades Processes · Schedules · .env · attachments
       %%> Result:
       %%> - deletes the Instance record (cascading its Processes, Schedules, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
       %%> - in the same transaction, expires the Instance's test-pool leases and clears it as owner of its databases (the databases stay)
-      %%> - this chart never touches a task's VM slot: for a macOS task Instance the tasks extension releases the slot and wakes the host's queue only after it sees this Operation succeed (see `task/slot-release`)
-    else node offline, Route withdraw fails, or destroy fails
+      %%> - signals capacity for a macOS host in that transaction
+    else Node offline or withdrawal, agent or extension fails
       G->>D: Mark Instance failed<br/>status: failed · Operation failed
       %%> Result:
       %%> - sets Instance `status` to `failed` so the destroy can be retried, and marks `instance.destroy` as `failed`

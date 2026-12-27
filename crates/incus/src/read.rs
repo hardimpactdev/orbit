@@ -186,6 +186,29 @@ pub struct Snapshot {
 /// instance, an unreachable socket, a `socket_root` that is not a folder it can open, or an answer without the fields read;
 /// `incus.operation_timeout` past the deadline, an Incus that is still not ready with `ready` included.
 pub fn instance_read(input: &Input) -> Result<InstanceRead, Failure> {
+    read(input, Inventory::WithSnapshots)
+}
+
+impl Input {
+    /// Check the instance itself without fetching its snapshot history.
+    ///
+    /// # Errors
+    /// As for [`instance_read`] on the requested instance. Only a missing instance returns false.
+    pub fn exists(&self) -> Result<bool, Failure> {
+        Ok(matches!(
+            read(self, Inventory::InstanceOnly)?,
+            InstanceRead::Present { .. }
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Inventory {
+    InstanceOnly,
+    WithSnapshots,
+}
+
+fn read(input: &Input, inventory: Inventory) -> Result<InstanceRead, Failure> {
     if input.ipv4_interface.as_ref().is_some_and(|interface| {
         interface.is_empty()
             || interface.len() > 15
@@ -271,12 +294,16 @@ pub fn instance_read(input: &Input) -> Result<InstanceRead, Failure> {
         input.name, input.project
     );
     let prefix = format!("/1.0/instances/{}/snapshots/", input.name);
-    let names = snapshot_names(
-        incus.request("GET", &list, None)?,
-        &list,
-        &prefix,
-        &input.project,
-    )?;
+    let names = if matches!(inventory, Inventory::WithSnapshots) {
+        snapshot_names(
+            incus.request("GET", &list, None)?,
+            &list,
+            &prefix,
+            &input.project,
+        )?
+    } else {
+        Vec::new()
+    };
     let mut snapshots = Vec::with_capacity(names.len());
     for name in names {
         // Incus unescapes the snapshot name in the path twice (its router, then the handler), so the name is encoded twice:

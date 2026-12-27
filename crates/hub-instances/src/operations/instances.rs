@@ -411,12 +411,21 @@ pub(super) async fn withdraw_routes(
         }
     }
     let res = if plan.contact {
-        crate::api::routes::converge_step(state, &node, &[], None, step).await
+        let converge = crate::api::routes::converge_step(state, &node, &[], None, step);
+        if delete {
+            destroy_phase(id, "caddy", converge).await
+        } else {
+            converge.await
+        }
     } else {
         Ok(Value::Null)
     };
     if res.is_ok() {
-        cluster.refresh().await?;
+        if delete {
+            destroy_phase(id, "cluster", cluster.refresh()).await?;
+        } else {
+            cluster.refresh().await?;
+        }
     }
     for r in &routes {
         match (&res, delete) {
@@ -1481,68 +1490,94 @@ async fn deploy_default(
     Ok(result)
 }
 
+async fn destroy_phase<T, E>(
+    instance_id: i64,
+    phase: &'static str,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let start = Instant::now();
+    let result = work.await;
+    tracing::info!(
+        instance_id,
+        phase,
+        elapsed_ms = start.elapsed().as_millis(),
+        ok = result.is_ok(),
+        "instance.destroy"
+    );
+    result
+}
+
 /// instance.destroy: the node deletes the container and the mirror, then the record goes. On failure the Instance is
 /// `failed`.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
-        let (i, p) = load(id).await?;
-        require_online(&state, &i.node).await?;
+        let (i, p) = destroy_phase(id, "load", load(id)).await?;
+        destroy_phase(id, "online", require_online(&state, &i.node)).await?;
         if let Some(worker_node) = i.worker_node.as_deref() {
-            require_online(&state, worker_node).await?;
+            destroy_phase(id, "worker_online", require_online(&state, worker_node)).await?;
         }
         // The Routes go first, so Caddy never proxies to a container that is gone and nothing writes to the application
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.
-        withdraw_routes(&state, id, true).await?;
+        destroy_phase(id, "routes", withdraw_routes(&state, id, true)).await?;
         let params = if i.is_production() {
             json!({"instance_id": i.id, "flavor": "production"})
         } else {
-            let teardown = crate::db::steps::teardown_steps(p.id)
+            let teardown = destroy_phase(id, "steps", crate::db::steps::teardown_steps(p.id))
                 .await
                 .map_err(db_err)?;
-            let nested = crate::db::nested_fleets::instance(i.id)
+            let nested = destroy_phase(id, "membership", crate::db::nested_fleets::instance(i.id))
                 .await
                 .map_err(db_err)?
                 .is_some();
             // A nested Instance's container is stopped through its inner guests before its volume comes off, so a
             // frozen one is woken first, as one with teardown steps is.
             if (!teardown.is_empty() || nested) && i.power == idb::power::ASLEEP {
-                match super::power::ensure_awake(&state, &i, Some("destroy-wake")).await {
+                let wake = super::power::ensure_awake(&state, &i, Some("destroy-wake"));
+                match destroy_phase(id, "wake", wake).await {
                     Ok(_) => {}
                     // A failed Instance's container may already be gone; let destroy finish cleaning up.
                     Err(e) if e.message().contains("unknown_target") => {}
                     Err(e) => return Err(e),
                 }
             }
-            let fleet = nested_fleet(&i, &p).await?;
+            let fleet = if nested {
+                destroy_phase(id, "fleet", crate::db::nested_fleets::get(p.id))
+                    .await
+                    .map_err(db_err)?
+            } else {
+                None
+            };
             json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown, "nested": nested, "fleet": fleet})
         };
         let out = if let Some(worker_node) = i.worker_node.as_deref() {
-            let mut web_out = send_step(
+            let web = send_step(
                 &state,
                 &i.node,
                 action::INSTANCE_DESTROY,
                 "destroy-web",
                 params.clone(),
-            )
-            .await?;
-            let worker_out = send_step(
+            );
+            let mut web_out = destroy_phase(id, "web", web).await?;
+            let worker = send_step(
                 &state,
                 worker_node,
                 action::INSTANCE_DESTROY,
                 "destroy-worker",
                 params,
-            )
-            .await?;
+            );
+            let worker_out = destroy_phase(id, "worker", worker).await?;
             if let Some(obj) = web_out.as_object_mut() {
                 obj.insert("worker".into(), worker_out);
             }
             web_out
         } else {
-            send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await?
+            let send = send_action(&state, &i.node, action::INSTANCE_DESTROY, params);
+            destroy_phase(id, "agent", send).await?
         };
         for extension in crate::extensions::registry().iter() {
-            extension.teardown_instance(id).await.map_err(|error| {
+            let teardown = extension.teardown_instance(id);
+            destroy_phase(id, extension.slug(), teardown).await.map_err(|error| {
                 JobError::from_parts(error.message, Some(error.code.to_owned()), None)
             })?;
         }
@@ -1552,7 +1587,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     match res {
         Ok(out) => {
             // The Instance's leases and database ownership go with it, in the same transaction.
-            crate::db::transaction(async |_| {
+            let records = crate::db::transaction(async |_| {
                 ddb::forget_instance(id, Utc::now()).await?;
                 // Even a non-task Instance can release the last Conn port needed by a VM.
                 if let Some(copy) = idb::get(id).await?
@@ -1563,15 +1598,20 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                     crate::extensions::vm_capacity_raised(&copy.node).await?;
                 }
                 idb::delete(id).await
-            })
-            .await
-            .map_err(db_err)?;
+            });
+            destroy_phase(id, "records", records)
+                .await
+                .map_err(db_err)?;
             Ok(out)
         }
         Err(e) => {
-            idb::set_status(id, status::FAILED, Utc::now())
-                .await
-                .map_err(db_err)?;
+            destroy_phase(
+                id,
+                "failed",
+                idb::set_status(id, status::FAILED, Utc::now()),
+            )
+            .await
+            .map_err(db_err)?;
             Err(e)
         }
     }

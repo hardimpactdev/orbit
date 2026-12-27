@@ -1740,10 +1740,11 @@ async fn a_nested_destroy_carries_the_fleet_for_a_cold_detach(app: Application) 
         let slug = if nested { "nest" } else { "flat" };
         let id = instance_on("dev", slug, "laravel-app", idb::status::ACTIVE).await;
         let i = idb::get(id).await.unwrap().unwrap();
+        // A Project fleet alone does not make an existing plain Instance nested.
+        db::nested_fleets::set(i.project_id, Some(&fleet))
+            .await
+            .unwrap();
         if nested {
-            db::nested_fleets::set(i.project_id, Some(&fleet))
-                .await
-                .unwrap();
             db::nested_fleets::mark(id, false).await.unwrap();
         }
         let before = agent.runs().len();

@@ -698,7 +698,16 @@ impl Outer for Running<'_> {
             name: self.name,
         };
         // A destroy or a failed create's cleanup: a partly provisioned fleet still stops safely.
-        super::fleet::stop_for_teardown(&mut inside, fleet).map(drop)
+        let start = Instant::now();
+        let result = super::fleet::stop_for_teardown(&mut inside, fleet).map(drop);
+        tracing::info!(
+            container = self.name,
+            phase = "guests",
+            elapsed_ms = start.elapsed().as_millis(),
+            ok = result.is_ok(),
+            "nested cleanup"
+        );
+        result
     }
 
     fn stop(&mut self) -> Result<(), String> {
@@ -709,9 +718,16 @@ impl Outer for Running<'_> {
             orbit_incus::InstanceState::Stopped,
         )
         .map_err(incus_error)?;
-        orbit_incus::instance_ensure(&order)
-            .map(drop)
-            .map_err(incus_error)
+        let start = Instant::now();
+        let result = orbit_incus::instance_ensure(&order);
+        tracing::info!(
+            container = self.name,
+            phase = "stop",
+            elapsed_ms = start.elapsed().as_millis(),
+            ok = result.is_ok(),
+            "nested cleanup"
+        );
+        result.map(drop).map_err(incus_error)
     }
 }
 
