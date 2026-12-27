@@ -31,6 +31,9 @@ pub(crate) struct SnapshotCoalescer {
     dirty_threads: HashSet<String>,
     /// The changed threads whose every change since their last publication is streamed text.
     text_only_threads: HashSet<String>,
+    /// The changed threads that need a full snapshot: something other than a streaming item's
+    /// text growing changed them.
+    rebuild_threads: HashSet<String>,
 }
 
 impl SnapshotCoalescer {
@@ -55,6 +58,15 @@ impl SnapshotCoalescer {
 
     /// Marks `thread_id` changed; it publishes once its window allows.
     pub(crate) fn mark_thread(&mut self, thread_id: &str) {
+        self.mark_thread_grown(thread_id);
+        if !self.rebuild_threads.contains(thread_id) {
+            self.rebuild_threads.insert(thread_id.to_owned());
+        }
+    }
+
+    /// Marks `thread_id` changed only by a streaming item's text growing, on the same window as
+    /// any other change.
+    pub(crate) fn mark_thread_grown(&mut self, thread_id: &str) {
         self.text_only_threads.remove(thread_id);
         if !self.dirty_threads.contains(thread_id) {
             self.dirty_threads.insert(thread_id.to_owned());
@@ -76,10 +88,16 @@ impl SnapshotCoalescer {
         self.mark_thread(thread_id);
     }
 
+    /// Whether `thread_id` was marked for more than grown text since this was last asked.
+    pub(crate) fn take_rebuild(&mut self, thread_id: &str) -> bool {
+        self.rebuild_threads.remove(thread_id)
+    }
+
     /// Drops any pending change and timing history for `thread_id` (called on `close_thread`).
     pub(crate) fn cancel_thread(&mut self, thread_id: &str) {
         self.dirty_threads.remove(thread_id);
         self.text_only_threads.remove(thread_id);
+        self.rebuild_threads.remove(thread_id);
         self.last_thread_emit.remove(thread_id);
     }
 
@@ -188,6 +206,7 @@ pub(crate) mod tests {
             turn_agents: None,
             queue_rows: Vec::new(),
             open_state: Default::default(),
+            revision: 0,
         }
     }
 

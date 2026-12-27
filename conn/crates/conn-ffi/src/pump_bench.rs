@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     CoreListener, FfiComposerLimits, FfiConnectionStatus, FfiSavedSession, FfiShellSnapshot,
-    FfiThreadSnapshot, History, PumpControl, PumpState, PumpStats, SessionIdentity,
-    TAG_SUBSCRIBE_THREAD, run_pump,
+    FfiThreadAppend, FfiThreadSnapshot, History, PumpControl, PumpState, PumpStats,
+    SessionIdentity, TAG_SUBSCRIBE_THREAD, run_pump,
 };
 use crate::types::FfiTimelineEntry;
 
@@ -28,6 +28,9 @@ struct Seen {
     other_at: Option<Instant>,
     bytes: u64,
     last_text_len: usize,
+    /// `LONG` as an app holds it: the last snapshot with every append since.
+    app: Option<FfiThreadSnapshot>,
+    appends: Vec<FfiThreadAppend>,
     errors: Vec<String>,
     deleted: Vec<String>,
 }
@@ -48,6 +51,7 @@ impl CoreListener for Recorder {
             }
             _ => None,
         });
+        let app = (id == LONG).then(|| snapshot.clone());
         <FfiThreadSnapshot as uniffi::Lower<crate::UniFfiTag>>::write(snapshot, &mut buf);
         let mut seen = self
             .0
@@ -56,12 +60,57 @@ impl CoreListener for Recorder {
         seen.bytes += buf.len() as u64;
         if id == LONG {
             seen.long += 1;
+            seen.app = app;
             if let Some(len) = text_len {
                 seen.last_text_len = len;
             }
         } else if id == OTHER && seen.other_at.is_none() {
             seen.other_at = Some(Instant::now());
         }
+    }
+    fn on_thread_append(&self, append: FfiThreadAppend) {
+        let mut buf = Vec::new();
+        <FfiThreadAppend as uniffi::Lower<crate::UniFfiTag>>::write(append.clone(), &mut buf);
+        let mut seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.bytes += buf.len() as u64;
+        if append.thread_id != LONG {
+            return;
+        }
+        seen.long += 1;
+        let app = seen.app.as_mut().expect("an append follows a snapshot");
+        assert_eq!(app.revision, append.base_revision, "appends chain");
+        app.revision = append.revision;
+        let entry = app
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.id() == append.entry_id)
+            .expect("the entry is in the snapshot");
+        let len = match entry {
+            FfiTimelineEntry::Assistant {
+                markdown,
+                created_at,
+                ..
+            } => {
+                assert_eq!(markdown.len() as u64, append.base_length);
+                markdown.push_str(&append.text);
+                created_at.clone_from(&append.created_at);
+                markdown.len()
+            }
+            FfiTimelineEntry::Thinking { text, .. } => {
+                assert_eq!(text.len() as u64, append.base_length);
+                text.push_str(&append.text);
+                text.len()
+            }
+            other => panic!("only text grows: {other:?}"),
+        };
+        if append.entry_id == STREAM_ITEM {
+            seen.last_text_len = len;
+        }
+        seen.appends.push(append);
     }
     fn on_error(&self, message: String) {
         self.0
@@ -191,6 +240,7 @@ fn delta(run: &str, sequence: i64, len: usize) -> Value {
 struct Report {
     events: u64,
     projections: u64,
+    appended: u64,
     skipped_equal: u64,
     publications: u64,
     bytes: u64,
@@ -320,6 +370,7 @@ fn run_burst(turns: usize, burst: usize, pace: Option<Duration>, shell_every: us
     let report = Report {
         events: after.events - before.events,
         projections: after.projections - before.projections,
+        appended: after.appended - before.appended,
         skipped_equal: after.skipped_equal - before.skipped_equal,
         publications: seen.long - published_before.0,
         bytes: seen.bytes - published_before.1,
@@ -356,9 +407,10 @@ fn pump_bench() {
     ] {
         let report = run_burst(300, burst, pace, shell_every);
         println!(
-            "pump_bench {label}: events={} projections={} skipped_equal={} publications={} ffi_bytes={} ({:.1} MB) drain_ms={:.0} open_latency_ms={}",
+            "pump_bench {label}: events={} projections={} appended={} skipped_equal={} publications={} ffi_bytes={} ({:.1} MB) drain_ms={:.0} open_latency_ms={}",
             report.events,
             report.projections,
+            report.appended,
             report.skipped_equal,
             report.publications,
             report.bytes,
@@ -638,6 +690,319 @@ fn a_burst_builds_one_snapshot_per_publication_and_shell_only_changes_publish_no
         40 + 199,
         "the publication carries the latest text"
     );
+}
+
+/// Bytes this thread asked the allocator for, so a test sees every copy the pump makes.
+struct Counting;
+
+thread_local! {
+    static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn count(bytes: usize) {
+    let _ = ALLOCATED.try_with(|total| total.set(total.get() + bytes as u64));
+}
+
+// SAFETY: every call goes to `System` unchanged; counting neither allocates nor unwinds.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: the caller's contract is `System`'s.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: `ptr` came from `System` through this allocator.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        count(size);
+        // SAFETY: `ptr` came from `System` through this allocator.
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// A `livePreview` frame for [`STREAM_ITEM`], `text` added at `offset` (a `replace` without one).
+fn preview(run: &str, offset: Option<usize>, text: &str) -> ClientEvent {
+    let mut frame = json!({"kind": "livePreview", "itemId": STREAM_ITEM, "runId": run,
+        "itemType": "assistant_message", "epoch": 1, "ordinal": 9_000_000});
+    match offset {
+        Some(offset) => {
+            frame["action"] = json!("append");
+            frame["offset"] = json!(offset);
+            frame["delta"] = json!(text);
+        }
+        None => {
+            frame["action"] = json!("replace");
+            frame["text"] = json!(text);
+        }
+    }
+    thread(LONG, frame)
+}
+
+/// The durable row of [`STREAM_ITEM`] with exactly `text`.
+fn durable(run: &str, sequence: i64, text: &str, streaming: bool) -> ClientEvent {
+    let mut item = delta(run, sequence, 0);
+    let payload = &mut item["event"]["payload"];
+    payload["text"] = json!(text);
+    payload["streaming"] = json!(streaming);
+    payload["status"] = json!(if streaming { "running" } else { "completed" });
+    // The server stamps every write.
+    payload["updatedAt"] = json!(format!(
+        "2026-11-13T13:{:02}:{:02}.000Z",
+        sequence / 60 % 60,
+        sequence % 60
+    ));
+    thread(LONG, item)
+}
+
+/// Opens `LONG` with its newest rows only, so that `entries` are shown once a reply streams.
+fn open_window(
+    rt: &tokio::runtime::Runtime,
+    state: &mut PumpState,
+    ctrl: &mut Ctrl,
+    entries: usize,
+    at: Instant,
+) -> (Value, String, i64) {
+    let (mut long, run, sequence) = snapshot(LONG, 100);
+    let rows = long["projection"]["visibleTurnItems"]
+        .as_array_mut()
+        .expect("rows");
+    rows.drain(..rows.len() - (entries - 1));
+    open(rt, state, ctrl, LONG);
+    state.handle_event(thread(LONG, long.clone()));
+    state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
+    state.flush_due_at(at);
+    (long, run, sequence)
+}
+
+/// The app's thread, checked against a snapshot built from the pump's own state now.
+fn assert_app_is_authoritative(state: &PumpState, recorder: &Recorder, when: &str) {
+    let seen = recorder.0.lock().expect("recorder");
+    let app = seen.app.as_ref().expect("published");
+    let meta = state.resolve_thread_meta(LONG);
+    let mut now = crate::types::build_thread_snapshot(
+        state.thread(LONG).expect("in memory"),
+        meta.as_ref(),
+        state.server_config.catalog(),
+    );
+    now.server_clock_offset_ms = app.server_clock_offset_ms;
+    now.revision = app.revision;
+    assert_eq!(app, &now, "{when}");
+}
+
+/// The same reply streamed under 8 and under 462 entries costs the same to publish: entries read,
+/// bytes allocated by the pump and bytes serialized for the app, over both ways text arrives.
+#[test]
+fn append_publication_cost_ignores_unchanged_history() {
+    const APPENDS: usize = 100;
+    let chunk = "zażółć 日本語 e\u{301} 👩‍👩‍👧‍👦 ";
+    #[derive(Debug, PartialEq)]
+    struct Cost {
+        appended: u64,
+        projections: u64,
+        entries: u64,
+        serialized: u64,
+        allocated: u64,
+    }
+    let run_stream = |entries: usize, live: bool| -> Cost {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut state, recorder, mut ctrl) = bare_pump(&rt, dir.path());
+        let t0 = Instant::now();
+        let (_, run, sequence) = open_window(&rt, &mut state, &mut ctrl, entries, t0);
+        let mut text = chunk.to_owned();
+        state.handle_event(if live {
+            preview(&run, None, &text)
+        } else {
+            durable(&run, sequence + 1, &text, true)
+        });
+        state.flush_due_at(t0 + Duration::from_secs(1));
+        let bytes = || recorder.0.lock().map(|s| s.bytes).unwrap_or_default();
+        assert_eq!(
+            state.published.get(LONG).map(|s| s.entries.len()),
+            Some(entries),
+            "the window under test"
+        );
+        let base = state.stats;
+        let (serialized, allocated) = (bytes(), ALLOCATED.get());
+        // What the recorder itself copies is not the pump's.
+        let mut recorded = 0;
+        for i in 0..APPENDS {
+            let event = if live {
+                preview(&run, Some(text.len()), chunk)
+            } else {
+                durable(
+                    &run,
+                    sequence + 2 + i as i64,
+                    &format!("{text}{chunk}"),
+                    true,
+                )
+            };
+            text.push_str(chunk);
+            state.handle_event(event);
+            let before = ALLOCATED.get();
+            state.flush_due_at(t0 + Duration::from_secs(2 + i as u64));
+            recorded += ALLOCATED.get() - before;
+        }
+        let cost = Cost {
+            appended: state.stats.appended - base.appended,
+            projections: state.stats.projections - base.projections,
+            entries: state.stats.entries - base.entries,
+            serialized: bytes() - serialized,
+            allocated: ALLOCATED.get() - allocated,
+        };
+        println!(
+            "APPENDPROOF live={live} entries={entries}: publications={} snapshots={} entries_read={} \
+             serialized={} ({}/publication) allocated={} (publishing {recorded}, {}/publication)",
+            cost.appended,
+            cost.projections,
+            cost.entries,
+            cost.serialized,
+            cost.serialized / APPENDS as u64,
+            cost.allocated,
+            recorded / APPENDS as u64,
+        );
+        assert_app_is_authoritative(&state, &recorder, "after the stream");
+
+        // A rewrite is not an append: the whole window goes out again.
+        let base = state.stats;
+        state.handle_event(durable(&run, sequence + 500, "Rewritten", true));
+        if live {
+            state.handle_event(thread(
+                LONG,
+                json!({"kind": "livePreview", "action": "clear", "itemId": STREAM_ITEM, "epoch": 1}),
+            ));
+        }
+        state.flush_due_at(t0 + Duration::from_secs(500));
+        assert_eq!(
+            state.stats.appended, base.appended,
+            "no append for a rewrite"
+        );
+        assert_eq!(state.stats.projections - base.projections, 1);
+        assert_eq!(state.stats.entries - base.entries, entries as u64);
+        assert_app_is_authoritative(&state, &recorder, "after the rewrite");
+        cost
+    };
+    for live in [true, false] {
+        let short = run_stream(8, live);
+        let long = run_stream(462, live);
+        assert_eq!(short.appended, APPENDS as u64, "one append per publication");
+        assert_eq!(short.projections, 0, "no snapshot is built");
+        assert_eq!(short.entries, APPENDS as u64, "one entry per publication");
+        assert_eq!(short.serialized, long.serialized);
+        assert_eq!(
+            (short.appended, short.projections, short.entries),
+            (long.appended, long.projections, long.entries)
+        );
+        // Allocation also counts map growth and the device write, never the window: one snapshot
+        // of 462 entries alone is over 300 kB.
+        assert!(
+            long.allocated.abs_diff(short.allocated) < short.allocated / 20,
+            "live={live}: {} under 8 entries, {} under 462",
+            short.allocated,
+            long.allocated
+        );
+    }
+}
+
+/// Everything that is not a clean append takes the full snapshot, and the app's copy is the
+/// authoritative one after each step.
+#[test]
+fn an_unsafe_append_takes_the_authoritative_snapshot() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, recorder, mut ctrl) = bare_pump(&rt, dir.path());
+    let mut at = Instant::now();
+    let (long, run, sequence) = open_window(&rt, &mut state, &mut ctrl, 8, at);
+    // Handles `events`, publishes, and returns (appends, snapshots) of that publication.
+    let mut step = |state: &mut PumpState, when: &str, events: Vec<ClientEvent>| {
+        let base = state.stats;
+        for event in events {
+            state.handle_event(event);
+        }
+        at += Duration::from_secs(1);
+        state.flush_due_at(at);
+        assert_app_is_authoritative(state, &recorder, when);
+        (
+            state.stats.appended - base.appended,
+            state.stats.projections - base.projections,
+        )
+    };
+    let first = step(&mut state, "first text", vec![preview(&run, None, "e")]);
+    assert_eq!(first, (0, 1), "the first text is a snapshot");
+    // A combining mark on its own joins the letter already published.
+    let mark = step(
+        &mut state,
+        "a mark",
+        vec![preview(&run, Some(1), "\u{301}")],
+    );
+    assert_eq!(mark, (1, 0));
+    let two = vec![
+        preview(&run, Some(3), " one"),
+        preview(&run, Some(7), " two"),
+    ];
+    assert_eq!(
+        step(&mut state, "two deltas", two),
+        (1, 0),
+        "one append for both"
+    );
+
+    let caught_up = vec![durable(&run, sequence + 1, "e\u{301} one", true)];
+    assert_eq!(step(&mut state, "a durable row", caught_up), (0, 1));
+    let behind = vec![durable(&run, sequence + 2, "e\u{301} one t", true)];
+    assert_eq!(
+        step(&mut state, "a durable row behind the preview", behind),
+        (1, 0),
+        "only its time moved"
+    );
+    let gap = vec![preview(&run, Some(99), "lost")];
+    assert_eq!(step(&mut state, "a gap", gap), (0, 1));
+
+    let mixed = vec![
+        durable(&run, sequence + 3, "e\u{301} one two three", true),
+        thread(LONG, echo(&long, sequence + 4, "k9")),
+    ];
+    assert_eq!(step(&mut state, "text with a message", mixed), (0, 1));
+    let grown = vec![durable(
+        &run,
+        sequence + 5,
+        "e\u{301} one two three four",
+        true,
+    )];
+    assert_eq!(step(&mut state, "text after it", grown), (1, 0));
+    let done = vec![durable(&run, sequence + 6, "\u{e9} corrected", false)];
+    assert_eq!(step(&mut state, "a corrected end", done), (0, 1));
+
+    // The app missed something: it gets the thread again, though nothing changed.
+    let _ = state.handle_control(PumpControl::ResyncThread(LONG.into()));
+    assert_eq!(step(&mut state, "a resync", vec![]), (0, 1));
+    // Reconnected: the server's snapshot, then text on top of it.
+    let again = vec![
+        thread(LONG, long),
+        thread(LONG, json!({"kind": "synchronized"})),
+    ];
+    assert_eq!(step(&mut state, "a new snapshot", again), (0, 1));
+    let first = vec![preview(&run, None, "back")];
+    assert_eq!(step(&mut state, "text again", first), (0, 1));
+    let more = vec![preview(&run, Some(4), " again")];
+    assert_eq!(step(&mut state, "more text", more), (1, 0));
+
+    // Closed and opened again: the append before it names a revision no longer current.
+    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
+    state.handle_event(preview(&run, Some(10), " unseen"));
+    let _ = state.handle_control(PumpControl::OpenThread(LONG.into()));
+    assert_eq!(step(&mut state, "a reopen", vec![]), (0, 1));
+    let revisions: Vec<u64> = recorder
+        .0
+        .lock()
+        .map(|s| s.appends.iter().map(|a| a.revision).collect())
+        .unwrap_or_default();
+    assert!(revisions.is_sorted(), "revisions only go up");
 }
 
 #[test]

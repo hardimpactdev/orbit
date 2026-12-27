@@ -311,8 +311,9 @@ final class ThreadFeedScrollTests: XCTestCase {
     /// reader comes back to it: mid-stream, after it completed out of view, and pinned at the end.
     func testStreamingReplyReentryPreservesAnchorAndHeight() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
-        for code in [false, true] {
-            let name = code ? "inline code" : "plain text"
+        // Text comes with the whole feed, or to its row alone.
+        for (code, alone) in [(false, false), (true, false), (false, true), (true, true)] {
+            let name = (code ? "inline code" : "plain text") + (alone ? ", its row alone" : "")
             let (window, controller) = makeController(scene: scene)
             defer { window.isHidden = true }
             let cv = controller.scrollViewForTest
@@ -321,6 +322,7 @@ final class ThreadFeedScrollTests: XCTestCase {
             var text = replyLine(0, code: code)
             var lines = 1
             var running = true
+            var wasRunning = true
             func render() {
                 controller.update(rows: history + [replyRow(text, cacheID: cacheID)] + (running ? [liveRow] : []),
                                   bottomPadding: 38)
@@ -329,7 +331,12 @@ final class ThreadFeedScrollTests: XCTestCase {
             func grow() {
                 text += replyLine(lines, code: code)
                 lines += 1
-                render()
+                guard alone, running == wasRunning else {
+                    wasRunning = running
+                    return render()
+                }
+                XCTAssertTrue(controller.update(row: replyRow(text, cacheID: cacheID)), "\(name): the row takes its text")
+                runFrames()
             }
             func scrollAway() throws {
                 controller.scrollViewWillBeginDragging(cv)
@@ -383,6 +390,319 @@ final class ThreadFeedScrollTests: XCTestCase {
             }
             try assertReplyShown(text, row: replyRow(text, cacheID: cacheID), in: controller, "\(name) pinned")
         }
+    }
+}
+
+// MARK: - Text appended to a streaming reply, from the store to its row
+
+extension ThreadFeedScrollTests {
+    /// The real screen on a store whose core this test plays.
+    private struct Screen {
+        let window: UIWindow
+        let session: StreamSession
+        let store: CoreStore
+        let feed: ThreadFeedController
+    }
+
+    private func openScreen(_ first: FfiThreadSnapshot) throws -> Screen {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let session = StreamSession(noHandle: .init())
+        let store = CoreStore(scope: "test-" + UUID().uuidString, session: session)
+        store.openThread(first.threadId)
+        store.handleThread(first, connectionId: session.connection)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: NavigationStack { Self.screen(store, first.threadId) })
+        window.makeKeyAndVisible()
+        runFrames(0.3)
+        let feed = try XCTUnwrap(window.rootViewController?.firstDescendant(ThreadFeedController.self))
+        return Screen(window: window, session: session, store: store, feed: feed)
+    }
+
+    private static func screen(_ store: CoreStore, _ thread: String) -> ThreadView {
+        ThreadView(store: store, threadId: thread, initialTitle: "Test", initialProjectTitle: nil, initialBranch: nil,
+                   initialSettled: false, onOpenThread: { _, _ in }, onOpenLink: { _ in }, onTemplate: { _ in },
+                   onOpenPullRequest: { _ in })
+    }
+
+    /// `count` finished messages, each several lines tall.
+    private func history(_ count: Int) -> [FfiTimelineEntry] {
+        (0..<count).map { index in
+            let text = (0..<9).map { "Message \(index), line \($0)." }.joined(separator: "\n\n")
+            return index.isMultiple(of: 2)
+                ? .user(id: "h\(index)", text: text, createdAt: nil, createdByAgent: false, isSteer: false, runId: nil, attachments: [])
+                : reply(text, id: "h\(index)", streaming: false)
+        }
+    }
+
+    private func reply(_ text: String, id: String = "reply", streaming: Bool = true) -> FfiTimelineEntry {
+        .assistant(id: id, markdown: text, streaming: streaming, createdAt: nil, runId: "run",
+                   status: streaming ? .running : .completed)
+    }
+
+    private func thread(_ entries: [FfiTimelineEntry], revision: UInt64, id: String,
+                        title: String = "Test", working: Bool = true) -> FfiThreadSnapshot {
+        FfiThreadSnapshot(
+            hasEarlier: false, loadingEarlier: false, hasNewer: false, loadingNewer: false,
+            historyRequestId: nil, historyFailed: false, threadId: id, projectId: "p", title: title, branch: nil,
+            modelLabel: nil, modelInstanceId: nil, activeExecutedModel: nil, entries: entries, outbox: [],
+            feedDetails: [:], delegatedTaskIds: [:], workGroups: [], working: working,
+            activeRunId: working ? "run" : nil, queuedCount: 0, synchronized: true, pendingApprovals: [],
+            pendingQuestion: nil, activeWorkStartedAtMs: nil, serverClockOffsetMs: 0, turnAgents: nil, queueRows: [],
+            openState: .init(goal: nil, activity: working ? .working : .idle, pendingRequest: nil, unread: false,
+                             staleRequestEntryIds: []),
+            revision: revision
+        )
+    }
+
+    private func append(_ text: String, to shown: String, base: UInt64, revision: UInt64, thread: String) -> FfiThreadAppend {
+        FfiThreadAppend(threadId: thread, baseRevision: base, revision: revision, entryId: "reply",
+                        baseLength: UInt64(shown.utf8.count), text: text, createdAt: nil)
+    }
+
+    private func scalars(_ entries: [FfiTimelineEntry]?) -> [[Unicode.Scalar]] {
+        (entries ?? []).map { entry in
+            switch entry {
+            case let .user(id, text, _, _, _, _, _), let .assistant(id, text, _, _, _, _): Array((id + "|" + text).unicodeScalars)
+            default: Array(entry.entryId.unicodeScalars)
+            }
+        }
+    }
+
+    private func mainThreadTime() -> UInt64 { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+
+    /// The same reply growing under 8 and under 462 entries reads, sizes and lays out the same
+    /// rows: its own and those under it when it is in view, and none while it is far below.
+    func testStreamingAppendSkipsUnchangedHistory() throws {
+        struct Work: Equatable {
+            var rowsRead = 0, framesBuilt = 0, hiddenSizes = 0, cellsDrawn = 0
+        }
+        let appends = 25
+        for code in [false, true] {
+            for pinned in [true, false] {
+                var results: [Int: Work] = [:]
+                for count in [8, 462] {
+                    let name = "\(count) entries, \(pinned ? "pinned" : "far above"), \(code ? "inline code" : "plain text")"
+                    let earlier = history(count - 1)
+                    // The store keeps the reading place of each thread.
+                    let id = "thread-" + UUID().uuidString
+                    let screen = try openScreen(thread(earlier, revision: 1, id: id))
+                    defer { screen.window.isHidden = true }
+                    let (store, feed) = (screen.store, screen.feed)
+                    let cv = feed.scrollViewForTest
+
+                    // The first text shows with its snapshot's own pass.
+                    var text = replyLine(0, code: code)
+                    store.handleThread(thread(earlier + [reply(text)], revision: 2, id: id), connectionId: 1)
+                    let sent = Date()
+                    while !feed.isCurrentInViewForTest("e:reply"), Date().timeIntervalSince(sent) < 1 { runFrames(0.005) }
+                    print("APPENDPROOF \(name): first text shown after \(Int(Date().timeIntervalSince(sent) * 1000))ms")
+                    XCTAssertTrue(feed.isPinnedForTest, name)
+                    XCTAssertTrue(feed.isCurrentInViewForTest("e:reply"), "\(name): first text")
+
+                    if !pinned {
+                        feed.scrollViewWillBeginDragging(cv)
+                        feed.setScrollingUpForTest(true)
+                        cv.contentOffset.y = -cv.adjustedContentInset.top
+                        feed.triggerSettleForTest()
+                        XCTAssertFalse(feed.isPinnedForTest, name)
+                    }
+                    // Hidden sizing of the history itself comes to an end.
+                    let limit = Date(timeIntervalSinceNow: 20)
+                    while feed.measuredIdsForTest.count < feed.orderForTest.count, Date() < limit { runFrames(0.05) }
+                    runFrames(0.1)
+                    let anchor = pinned ? 0 : try screenY("e:h0", in: feed)
+                    if !pinned {
+                        XCTAssertGreaterThan(try screenY("e:reply", in: feed), cv.bounds.height * 1.5, "\(name): far below")
+                    }
+
+                    func work() -> Work {
+                        Work(rowsRead: feed.rowsReadForTest, framesBuilt: feed.framesBuiltForTest,
+                             hiddenSizes: feed.hiddenSizesForTest, cellsDrawn: feed.cellsDrawnForTest)
+                    }
+                    let before = work()
+                    let buffer = store.openThread?.entries.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+                    var busy: UInt64 = 0
+                    for index in 1...appends {
+                        let more = replyLine(index, code: code)
+                        let start = mainThreadTime()
+                        store.handleThreadAppend(append(more, to: text, base: UInt64(index + 1), revision: UInt64(index + 2), thread: id), connectionId: 1)
+                        cv.layoutIfNeeded()
+                        busy += mainThreadTime() - start
+                        text += more
+                        // Current in the cell at once: nothing waits for another pass.
+                        if pinned { XCTAssertTrue(feed.isCurrentInViewForTest("e:reply"), "\(name): append \(index)") }
+                        runFrames(0.02)
+                        if pinned {
+                            XCTAssertEqual(cv.contentOffset.y, cv.maxOffsetY, accuracy: 0.5, "\(name): follows the end")
+                        } else {
+                            XCTAssertEqual(try screenY("e:h0", in: feed), anchor, accuracy: 0.5, "\(name): anchor")
+                        }
+                    }
+                    let after = work()
+                    let used = Work(rowsRead: after.rowsRead - before.rowsRead, framesBuilt: after.framesBuilt - before.framesBuilt,
+                                    hiddenSizes: after.hiddenSizes - before.hiddenSizes, cellsDrawn: after.cellsDrawn - before.cellsDrawn)
+                    results[count] = used
+                    print("APPENDPROOF \(name): appends=\(appends) \(used) store+feed=\(busy / UInt64(appends) / 1000)us/append")
+                    XCTAssertEqual(used.rowsRead, 0, "\(name): no row is rebuilt, hashed or compared")
+                    XCTAssertEqual(used.hiddenSizes, 0, "\(name): nothing is measured out of view")
+                    XCTAssertEqual(used.cellsDrawn, pinned ? appends : 0, "\(name): only the reply is drawn")
+                    if !pinned { XCTAssertEqual(used.framesBuilt, 0, "\(name): no layout") }
+                    XCTAssertEqual(store.openThread?.entries.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }, buffer,
+                                   "\(name): the window is not copied")
+                    XCTAssertEqual(scalars(store.openThread?.entries), scalars(earlier + [reply(text)]), "\(name): exact text")
+
+                    // Back at the end: current, whole, and the height a fresh host gives it.
+                    let signature = feed.signatureForTest("e:reply")
+                    if !pinned {
+                        feed.perform(FeedScrollRequest(target: .end))
+                        runFrames(0.1)
+                        // The jump button went: SwiftUI hands over the rows of its last pass again.
+                        XCTAssertEqual(feed.signatureForTest("e:reply"), signature, "\(name): no older text comes back")
+                    }
+                    XCTAssertTrue(feed.isCurrentInViewForTest("e:reply"), "\(name): in view")
+                    XCTAssertEqual(try XCTUnwrap(feed.rowFrameForTest("e:reply")).height,
+                                   try XCTUnwrap(feed.freshHeightForTest("e:reply")), accuracy: 0.5, "\(name): height")
+                    // The next full pass agrees with every append: the reply is not drawn again.
+                    let settled = work()
+                    store.handleThread(thread(earlier + [reply(text)], revision: 100, id: id, title: "Renamed"), connectionId: 1)
+                    runFrames(0.05)
+                    XCTAssertEqual(feed.rowsReadForTest - settled.rowsRead, count + 1, "\(name): a snapshot reads every row")
+                    XCTAssertEqual(feed.signatureForTest("e:reply"), signature, name)
+                    XCTAssertEqual(feed.cellsDrawnForTest, settled.cellsDrawn, "\(name): and redraws none")
+                }
+                XCTAssertEqual(results[8], results[462], "the same work under 8 and 462 entries")
+            }
+        }
+    }
+
+    /// What is on screen is the authoritative thread after everything but a clean append, and an
+    /// append made for another state never applies.
+    func testStreamingAppendReconcilesAuthoritativeState() throws {
+        // The store keeps the reading place of each thread.
+        let (first, second) = ("first-" + UUID().uuidString, "second-" + UUID().uuidString)
+        let earlier = history(3)
+        var text = "Zaz\u{307}o\u{301}łć 👩‍👩‍👧"
+        let screen = try openScreen(thread(earlier + [reply(text)], revision: 10, id: first))
+        defer { screen.window.isHidden = true }
+        let (store, session, feed) = (screen.store, screen.session, screen.feed)
+        func check(_ entries: [FfiTimelineEntry], _ message: String, line: UInt = #line) {
+            runFrames(0.05)
+            XCTAssertEqual(scalars(store.openThread?.entries), scalars(entries), message, line: line)
+            XCTAssertEqual(store.openThread?.entries, entries, message, line: line)
+            XCTAssertEqual(feed.orderForTest.filter { $0.hasPrefix("e:") }, entries.map { "e:" + $0.entryId }, message, line: line)
+            XCTAssertTrue(feed.isCurrentInViewForTest("e:" + entries.last!.entryId), "\(message): on screen", line: line)
+            XCTAssertEqual(feed.rowFrameForTest("e:" + entries.last!.entryId)!.height,
+                           feed.freshHeightForTest("e:" + entries.last!.entryId)!, accuracy: 0.5, "\(message): height", line: line)
+        }
+        func add(_ more: String, base: UInt64, revision: UInt64, connection: UInt64 = 1) {
+            store.handleThreadAppend(append(more, to: text, base: base, revision: revision, thread: first), connectionId: connection)
+        }
+
+        // An append may start inside a grapheme: a joiner and the rest of a family, a lone accent.
+        for (index, more) in ["\u{200d}👦", " e", "\u{301} `ko\u{308}d`"].enumerated() {
+            add(more, base: UInt64(10 + index), revision: UInt64(11 + index))
+            text += more
+        }
+        check(earlier + [reply(text)], "appended")
+
+        // Delivered twice, late, or made for another length: nothing applies.
+        add("twice", base: 12, revision: 13)
+        XCTAssertEqual(session.client.resyncs, 0, "a late append is dropped")
+        store.handleThreadAppend(append("short", to: "x", base: 13, revision: 14, thread: first), connectionId: 1)
+        add("gap", base: 15, revision: 16)
+        XCTAssertEqual(session.client.resyncs, 1, "one request for the thread, however many do not fit")
+        check(earlier + [reply(text)], "refused")
+        text += " and what was missed"
+        store.handleThread(thread(earlier + [reply(text)], revision: 17, id: first), connectionId: 1)
+        check(earlier + [reply(text)], "resynced")
+        store.handleThread(thread(earlier, revision: 16, id: first), connectionId: 1)
+        check(earlier + [reply(text)], "an overtaken snapshot")
+
+        // A rewrite, and a message that arrived with it.
+        text = "Rewritten"
+        let asked = FfiTimelineEntry.user(id: "asked", text: "And?", createdAt: nil, createdByAgent: false,
+                                          isSteer: false, runId: nil, attachments: [])
+        store.handleThread(thread(earlier + [asked, reply(text)], revision: 18, id: first), connectionId: 1)
+        check(earlier + [asked, reply(text)], "replaced")
+        add(" on", base: 18, revision: 19)
+        text += " on"
+        check(earlier + [asked, reply(text)], "appended after a replacement")
+
+        // Reconnected: the old connection has no say, and the new one starts from its snapshot.
+        session.reconnect(as: 2)
+        store.handleState(session.state())
+        add(" stale", base: 19, revision: 20)
+        check(earlier + [asked, reply(text)], "the old connection's append")
+        text = "Rewritten on the server"
+        store.handleThread(thread(earlier + [asked, reply(text)], revision: 21, id: first), connectionId: 2)
+        add(" again", base: 21, revision: 22, connection: 2)
+        text += " again"
+        check(earlier + [asked, reply(text)], "reconnected")
+
+        // Away and back, with the first thread's text arriving late both times.
+        store.openThread(second)
+        add(" late", base: 22, revision: 23, connection: 2)
+        XCTAssertNil(store.openThread, "nothing of the first thread shows in the other")
+        let other = [reply("Other", streaming: true)]
+        store.handleThread(thread(other, revision: 24, id: second), connectionId: 2)
+        add(" late", base: 24, revision: 25, connection: 2)
+        XCTAssertEqual(store.openThread?.entries, other, "the same entry id in another thread")
+        store.openThread(first)
+        store.handleThreadAppend(append("!", to: "Other", base: 24, revision: 26, thread: second), connectionId: 2)
+        XCTAssertNil(store.openThread)
+        text += " meanwhile"
+        store.handleThread(thread(earlier + [asked, reply(text)], revision: 27, id: first), connectionId: 2)
+        add(" back", base: 27, revision: 28, connection: 2)
+        text += " back"
+        check(earlier + [asked, reply(text)], "back in the first thread")
+
+        // Completed with other text than was streamed; what was still under way does not count.
+        let final = reply("Corrected: zażółć 👩‍👩‍👧‍👦", streaming: false)
+        store.handleThread(thread(earlier + [asked, final], revision: 29, id: first, working: false), connectionId: 2)
+        add(" tail", base: 28, revision: 29, connection: 2)
+        check(earlier + [asked, final], "completed")
+        XCTAssertFalse(feed.orderForTest.contains("live"), "no Thinking row after the end")
+        XCTAssertEqual(session.client.resyncs, 1, "nothing else asked for the thread again")
+    }
+}
+
+private final class StreamSession: ConnSession, @unchecked Sendable {
+    let client = StreamCore(noHandle: .init())
+    private(set) var connection: UInt64 = 1
+
+    func reconnect(as next: UInt64) { connection = next }
+    override func core() -> ConnCore? { client }
+    override func state() -> FfiSessionState {
+        FfiSessionState(revision: connection, connectionId: connection, phase: .live(status: .connected),
+                        serverUrl: nil, environmentId: "fixture", offlineReady: false, showsOffline: false,
+                        hasConnected: true, identityEpoch: 1, failedTries: 0, startRetries: 0, inGrace: false)
+    }
+    override func openThread(threadId: String) {}
+    override func closeThread(threadId: String) {}
+    override func publishedShell(connectionId: UInt64) -> FfiShellSnapshot? { nil }
+}
+
+private final class StreamCore: ConnCore, @unchecked Sendable {
+    private(set) var resyncs = 0
+
+    override func resyncThread(threadId: String) { resyncs += 1 }
+    override func setHistoryAnchor(threadId: String, entryId: String?) {}
+    override func composerLimits() -> FfiComposerLimits { .init(images: true, maxFileBytes: 1024) }
+    override func setUploadHandlers(listener: FfiUploadListener, codec: FfiImageCodec) {}
+    override func worktreeSetup(threadId: String) throws -> WorktreeSetupFeed { throw FfiError.Closed }
+    override func modelPicker(target: FfiModelPickerTarget, query: String, toggled: [String],
+                              pendingInstanceId: String?, pendingModel: String?) async -> FfiModelPicker {
+        FfiModelPicker(loaded: true, selectedDriver: nil, selectedLabel: nil, selectedVersion: nil, selectedUpdateHint: nil,
+                       editingRow: nil, sections: [], hasPending: false)
+    }
+}
+
+private extension UIViewController {
+    func firstDescendant<T: UIViewController>(_ type: T.Type) -> T? {
+        for child in children {
+            if let found = child as? T ?? child.firstDescendant(type) { return found }
+        }
+        return nil
     }
 }
 

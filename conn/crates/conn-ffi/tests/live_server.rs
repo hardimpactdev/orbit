@@ -14,7 +14,7 @@ use conn_client::{Connection, Credential, ServerConfig};
 use conn_ffi::{
     ConnCore, CoreListener, FfiComposerFile, FfiComposerTarget, FfiConnectionStatus, FfiCredential,
     FfiEncodedImage, FfiImageCodec, FfiImageInfo, FfiSavedSession, FfiSendMode, FfiShellSnapshot,
-    FfiThreadSnapshot, FfiTimelineEntry, FfiUploadListener, FfiUploadStatus,
+    FfiThreadAppend, FfiThreadSnapshot, FfiTimelineEntry, FfiUploadListener, FfiUploadStatus,
 };
 use serde_json::json;
 
@@ -162,6 +162,34 @@ impl CoreListener for LiveListener {
             guard.latest_thread = Some(snapshot);
             self.notify.notify_all();
         }
+    }
+
+    fn on_thread_append(&self, append: FfiThreadAppend) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let Some(thread) = guard
+            .latest_thread
+            .as_mut()
+            .filter(|t| t.thread_id == append.thread_id && t.revision == append.base_revision)
+        else {
+            return;
+        };
+        for entry in &mut thread.entries {
+            match entry {
+                FfiTimelineEntry::Assistant {
+                    id, markdown: text, ..
+                }
+                | FfiTimelineEntry::Thinking { id, text, .. }
+                    if *id == append.entry_id =>
+                {
+                    text.push_str(&append.text);
+                }
+                _ => {}
+            }
+        }
+        thread.revision = append.revision;
+        self.notify.notify_all();
     }
 
     fn on_error(&self, _message: String) {}

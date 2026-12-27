@@ -39,6 +39,51 @@ final class FeedChrome {
     @ObservationIgnored var reportFloatingFrame: (CGRect) -> Void = { _ in }
 }
 
+/// The way from appended text to its one row. Each full pass over the feed says how the entries
+/// still streaming are drawn; between passes the store shows a longer entry through here, and no
+/// other row is built, hashed or compared.
+@MainActor
+final class StreamingRows {
+    private(set) var threadId: String?
+    fileprivate(set) weak var controller: ThreadFeedController?
+    private var drawn: [String: @MainActor (FfiTimelineEntry) -> FeedRow] = [:]
+    private var hidden: Set<String> = []
+    /// The rows shown since the last full pass, by row id: newer than that pass's own.
+    private var latest: [String: FeedRow] = [:]
+
+    /// Starts a full pass for `threadId`.
+    func begin(_ threadId: String) {
+        self.threadId = threadId
+        drawn.removeAll(keepingCapacity: true)
+        hidden.removeAll(keepingCapacity: true)
+        latest.removeAll(keepingCapacity: true)
+    }
+
+    /// `rows` of the last full pass with the text shown since. SwiftUI may hand the same rows over
+    /// again without a new pass, which must not bring older text back.
+    func current(_ rows: [FeedRow]) -> [FeedRow] {
+        guard !latest.isEmpty else { return rows }
+        return rows.map { latest[$0.id] ?? $0 }
+    }
+
+    func draw(_ entry: FfiTimelineEntry, _ row: @escaping @MainActor (FfiTimelineEntry) -> FeedRow) {
+        drawn[entry.entryId] = row
+    }
+
+    /// Entries whose text shows nowhere now.
+    func hide(_ entries: [FfiTimelineEntry]) {
+        hidden.formUnion(entries.map(\.entryId))
+    }
+
+    /// Shows `entry`'s new text. False when only a full pass can.
+    func show(_ entry: FfiTimelineEntry) -> Bool {
+        if hidden.contains(entry.entryId) { return true }
+        guard let controller, let row = drawn[entry.entryId]?(entry) else { return false }
+        latest[row.id] = row
+        return controller.update(row: row)
+    }
+}
+
 /// Expansion state by row, outside the cells: a cell is reused for other rows, and a row that
 /// scrolls away and back keeps how it was.
 @MainActor @Observable
@@ -94,6 +139,7 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
     let hasContent: Bool
     let scrollRequest: FeedScrollRequest?
     let chrome: FeedChrome
+    let streamingRows: StreamingRows
     let composerKey: Int
     let floatingKey: Int
     let composer: AnyView
@@ -107,6 +153,7 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: ThreadFeedController, context: Context) {
         controller.theme = context.environment.connTheme
+        streamingRows.controller = controller
         controller.onPage = onPage
         controller.onPosition = onPosition
         controller.reset(thread: threadId)
@@ -124,7 +171,7 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
             floating: floating,
             floatingKey: floatingKey
         )
-        controller.update(rows: rows, bottomPadding: bottomPadding)
+        controller.update(rows: streamingRows.current(rows), bottomPadding: bottomPadding)
         if paginationTrigger {
             controller.continueUpwardPrefetchIfNeeded()
         }
@@ -324,6 +371,23 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     // MARK: - Updates from SwiftUI
 
+    /// Rows handed over by full updates: each was built, hashed and compared. For tests.
+    private(set) var rowsReadForTest = 0
+    var framesBuiltForTest: Int { layout.framesBuilt }
+    /// Rows sized in the hidden host, and rows drawn into cells. For tests.
+    private(set) var hiddenSizesForTest = 0
+    private(set) var cellsDrawnForTest = 0
+    /// The row's height as a host that never drew it sizes it now.
+    func freshHeightForTest(_ id: String) -> CGFloat? { rows[id].map(measure) }
+    /// Whether a cell in view draws the row as it is now.
+    func isCurrentInViewForTest(_ id: String) -> Bool {
+        guard let index = order.firstIndex(of: id), let row = rows[id],
+              let cell = collectionView.cellForItem(at: IndexPath(item: index, section: 0)) as? FeedCell else { return false }
+        return cell.shown?.id == id && cell.shown?.signature == row.signature
+    }
+    func signatureForTest(_ id: String) -> Int? { rows[id]?.signature }
+    var orderForTest: [String] { order }
+
     func reset(thread id: String) {
         guard thread != id else { return }
         let first = thread == nil
@@ -369,6 +433,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             lastOffset = collectionView.contentOffset.y
         }
         let anchor = pinned ? nil : captureAnchor()
+        rowsReadForTest += newRows.count
         var seen = Set<String>()
         let unique = newRows.filter { seen.insert($0.id).inserted }
         // Only rows whose content changed are redrawn; the others keep their cells as they are.
@@ -476,6 +541,56 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         }
     }
 
+    /// Longer text in one row, all else as it was. The other rows are neither read nor laid out:
+    /// a row in view is redrawn and sized once, in its cell, and only what is under it moves.
+    /// False when the feed is not laid out for that yet; the caller then updates every row.
+    func update(row: FeedRow) -> Bool {
+        let cv = collectionView
+        // Streaming rows are at the end.
+        guard isViewLoaded, let index = order.lastIndex(of: row.id), let current = rows[row.id],
+              current.gap == row.gap, current.itemIds == row.itemIds,
+              cv.bounds.width > 0, cv.bounds.width == measuredWidth, layout.isLaidOut else { return false }
+        guard current.signature != row.signature else { return true }
+        rows[row.id] = row
+        let cell = cv.cellForItem(at: IndexPath(item: index, section: 0)) as? FeedCell
+        let inView = cell != nil && cv.indexPathsForVisibleItems.contains { $0.item == index }
+        if !pinned {
+            // As for a full update: a gesture is never stalled by a redraw, and a row out of view
+            // keeps its height until the reader comes to it.
+            if cv.isDragging || cv.isDecelerating {
+                staleOffscreen.insert(row.id)
+                if inView { deferredLive.insert(row.id) }
+                updateChrome()
+                return true
+            }
+            if !inView {
+                if measured[row.id] == nil { scheduleMeasuring() } else { staleOffscreen.insert(row.id) }
+                updateChrome()
+                return true
+            }
+        }
+        applyingRows = true
+        defer {
+            applyingRows = false
+            lastOffset = cv.contentOffset.y
+        }
+        staleOffscreen.remove(row.id)
+        UIView.performWithoutAnimation {
+            let height: CGFloat
+            if let cell {
+                configure(cell, id: row.id)
+                height = cell.contentHeight(width: measuredWidth)
+            } else {
+                height = measure(row)
+            }
+            measured[row.id] = (row.signature, height)
+            layout.resize(index, to: height)
+            cv.setNeedsLayout()
+        }
+        updateChrome()
+        return true
+    }
+
     func perform(_ request: FeedScrollRequest?) {
         guard let request else {
             pendingScroll = nil
@@ -539,6 +654,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     /// The row's height at the feed's width, laid out by SwiftUI as its cell will lay it out.
     private func measure(_ row: FeedRow) -> CGFloat {
+        hiddenSizesForTest += 1
         sizer.rootView = AnyView(content(row))
         // The sizer is in the window: a row left in it is drawn, and animates, out of sight.
         defer { sizer.rootView = AnyView(EmptyView()) }
@@ -733,6 +849,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             cell.shown = nil
             return
         }
+        cellsDrawnForTest += 1
         cell.show(AnyView(content(row).id(id)))
         cell.shown = (id, row.signature)
     }
@@ -970,9 +1087,11 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         var offsetDelta: CGFloat = 0
         var sizeDelta: CGFloat = 0
         var changed = false
-        for (index, id) in order.enumerated() where index < layout.frames.count {
+        for index in (layout.firstIndex(endingBelow: top) ?? order.count)..<order.count {
+            guard index < layout.frames.count, layout.frames[index].minY <= bottom else { break }
+            let id = order[index]
             let frame = layout.frames[index]
-            guard frame.maxY >= top && frame.minY <= bottom, needsMeasure(id), let row = rows[id] else { continue }
+            guard needsMeasure(id), let row = rows[id] else { continue }
             if keepsStaleHeight(id) && isBelowView(frame) { continue }
             let oldHeight = frame.height
             let newHeight = measure(row)
@@ -1115,7 +1234,9 @@ final class FeedLayout: UICollectionViewLayout {
         let gap: CGFloat
     }
 
-    var items: [Item] = []
+    var items: [Item] = [] {
+        didSet { framesDirty = true }
+    }
     let topPadding: CGFloat = 12
     var bottomPadding: CGFloat = 38
     var followsEnd: () -> Bool = { false }
@@ -1124,15 +1245,64 @@ final class FeedLayout: UICollectionViewLayout {
     /// A cell reported a different height (its own state changed, such as a card expanding).
     var selfSized: (String, CGFloat) -> Void = { _, _ in }
     private(set) var frames: [CGRect] = []
+    /// Every frame is worked out again at the next `prepare`: set by any change but `resize`'s own,
+    /// which has already moved the frames it touches.
+    private var framesDirty = true
+    /// The rows sit lower than the top, as they do not fill the view.
+    private var bottomAligned = false
+    /// The height rows show in, between the bars, when the frames were worked out.
+    private var visibleHeight: CGFloat = 0
+    /// Row frames worked out since the feed began, for tests.
+    private(set) var framesBuilt = 0
     private var width: CGFloat = 0
     private var contentHeight: CGFloat = 0
     static let estimate: CGFloat = 120
 
+    /// One frame per row, for the rows and width as they are.
+    var isLaidOut: Bool {
+        guard let cv = collectionView else { return false }
+        return !frames.isEmpty && frames.count == items.count && width == cv.bounds.width
+    }
+
+    /// Row `index` has a new height: moves only the rows under it.
+    func resize(_ index: Int, to height: CGFloat) {
+        guard index < frames.count else { return }
+        let delta = height - frames[index].height
+        guard abs(delta) > 0.01 else { return }
+        // Rows that do not fill the view hang from its end: all of the few there are move.
+        guard !bottomAligned, contentHeight + delta >= visibleHeight else { return invalidateLayout() }
+        frames[index].size.height = height
+        for below in frames.indices[(index + 1)...] { frames[below].origin.y += delta }
+        framesBuilt += frames.count - index
+        contentHeight += delta
+        let context = UICollectionViewLayoutInvalidationContext()
+        context.contentSizeAdjustment = CGSize(width: 0, height: delta)
+        context.invalidateItems(at: (index..<frames.count).map { IndexPath(item: $0, section: 0) })
+        let wasDirty = framesDirty
+        invalidateLayout(with: context)
+        framesDirty = wasDirty
+    }
+
+    override func invalidateLayout() {
+        framesDirty = true
+        super.invalidateLayout()
+    }
+
+    override func invalidateLayout(with context: UICollectionViewLayoutInvalidationContext) {
+        framesDirty = true
+        super.invalidateLayout(with: context)
+    }
+
     override func prepare() {
         super.prepare()
         guard let cv = collectionView else { return }
-        width = cv.bounds.width
         let count = cv.numberOfSections > 0 ? cv.numberOfItems(inSection: 0) : 0
+        let visible = cv.bounds.height - cv.adjustedContentInset.top - cv.adjustedContentInset.bottom
+        if !framesDirty, width == cv.bounds.width, visibleHeight == visible, frames.count == count { return }
+        framesDirty = false
+        visibleHeight = visible
+        width = cv.bounds.width
+        framesBuilt += count
         frames.removeAll(keepingCapacity: true)
         var y = topPadding
         for (index, item) in items.prefix(count).enumerated() {
@@ -1144,8 +1314,8 @@ final class FeedLayout: UICollectionViewLayout {
         contentHeight = frames.isEmpty ? 0 : y + bottomPadding
         // A thread shorter than the screen sits at the bottom, against the composer, so the end
         // stays where it is as messages arrive and the thread grows upward.
-        let visible = cv.bounds.height - cv.adjustedContentInset.top - cv.adjustedContentInset.bottom
-        if !frames.isEmpty, contentHeight < visible {
+        bottomAligned = !frames.isEmpty && contentHeight < visible
+        if bottomAligned {
             let shift = visible - contentHeight
             frames = frames.map { $0.offsetBy(dx: 0, dy: shift) }
             contentHeight = visible
@@ -1256,10 +1426,15 @@ final class FeedCell: UICollectionViewCell {
         _ layoutAttributes: UICollectionViewLayoutAttributes
     ) -> UICollectionViewLayoutAttributes {
         let attributes = layoutAttributes.copy() as! UICollectionViewLayoutAttributes
-        let size = host.sizeThatFits(in: CGSize(width: layoutAttributes.size.width, height: .greatestFiniteMagnitude))
-        let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 3
-        attributes.size = CGSize(width: layoutAttributes.size.width, height: (size.height * scale).rounded(.up) / scale)
+        let width = layoutAttributes.size.width
+        attributes.size = CGSize(width: width, height: contentHeight(width: width))
         return attributes
+    }
+
+    func contentHeight(width: CGFloat) -> CGFloat {
+        let size = host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+        let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 3
+        return (size.height * scale).rounded(.up) / scale
     }
 }
 

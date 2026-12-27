@@ -1230,6 +1230,132 @@ impl ThreadState {
         std::borrow::Cow::Owned(entries)
     }
 
+    /// The item whose streaming text `item` only makes longer, when applying it can change nothing
+    /// else a client draws. Reads that one entry, never the rest of the window, and `None` sends
+    /// the caller down the authoritative path: a first text, a rewrite, a gap, a completion.
+    #[must_use]
+    pub fn grown_text<'a>(&self, item: &'a ThreadStreamItem) -> Option<&'a str> {
+        match item {
+            ThreadStreamItem::LivePreview(preview) => {
+                let shown = self.live_previews.get(&preview.item_id)?;
+                let grows = preview.action == "append"
+                    && !self.has_newer_history
+                    && preview.delta.as_ref().is_some_and(|d| !d.is_empty())
+                    && !shown.text.is_empty()
+                    && shown.epoch == preview.epoch
+                    && preview.offset.and_then(|o| usize::try_from(o).ok())
+                        == Some(shown.text.len());
+                grows.then_some(preview.item_id.as_str())
+            }
+            ThreadStreamItem::Event(event) => {
+                let DomainEvent::TurnItemUpdated(update) = &event.event else {
+                    return None;
+                };
+                let id = turn_item_id(&update.payload);
+                if self.ordinals.get(id) != Some(&turn_item_ordinal(&update.payload))
+                    || self.feed_details.contains_key(id)
+                {
+                    return None;
+                }
+                let longer =
+                    |next: &str, old: &str| next.len() > old.len() && next.starts_with(old);
+                let grows = match (&update.payload, self.newest_entry(id)?) {
+                    (
+                        TurnItem::AssistantMessage(next),
+                        TimelineEntry::Assistant {
+                            markdown,
+                            streaming: true,
+                            run_id,
+                            status,
+                            ..
+                        },
+                    ) => {
+                        next.streaming
+                            && next.run_id == *run_id
+                            && map_item_status(next.status) == *status
+                            && longer(&next.text, markdown)
+                    }
+                    // A thought's times also size its work group.
+                    (
+                        TurnItem::Reasoning(next),
+                        TimelineEntry::Thinking {
+                            text,
+                            streaming: true,
+                            ..
+                        },
+                    ) => {
+                        next.streaming
+                            && self.entry_timings.get(id)
+                                == Some(&extract_turn_item_timing(&update.payload))
+                            && longer(&next.text, text)
+                    }
+                    _ => false,
+                };
+                grows.then_some(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// The text and time shown for a streaming item, as [`Self::displayed_entries`] draws them.
+    #[must_use]
+    pub fn streaming_text(&self, item_id: &str) -> Option<(&str, Option<&str>)> {
+        // A preview without a durable row yet has no ordinal: nothing to look for.
+        let entry = self
+            .ordinals
+            .contains_key(item_id)
+            .then(|| self.newest_entry(item_id))
+            .flatten();
+        let (durable, created_at) = match entry {
+            Some(TimelineEntry::Assistant {
+                markdown,
+                created_at,
+                ..
+            }) => (markdown.as_str(), created_at.as_deref()),
+            Some(TimelineEntry::Thinking { text, .. }) => (text.as_str(), None),
+            Some(_) => return None,
+            None => ("", None),
+        };
+        if self.has_newer_history {
+            return entry.map(|_| (durable, created_at));
+        }
+        let text = self.displayed_text(item_id, durable);
+        (entry.is_some() || !text.is_empty()).then_some((text, created_at))
+    }
+
+    /// The entry `id`, looked for from the end, where streaming entries are.
+    fn newest_entry(&self, id: &str) -> Option<&TimelineEntry> {
+        self.entries.iter().rev().find(|entry| entry.id() == id)
+    }
+
+    /// Applies what [`Self::grown_text`] accepted, touching only the entry that grew.
+    fn grow_text(&mut self, item: ThreadStreamItem) -> bool {
+        match item {
+            ThreadStreamItem::LivePreview(preview) => self.apply_live_preview(preview),
+            ThreadStreamItem::Event(event) => {
+                self.advance_sequence(event.sequence);
+                let DomainEvent::TurnItemUpdated(update) = event.event else {
+                    return false;
+                };
+                let timing = extract_turn_item_timing(&update.payload);
+                if let Some((id, place)) = place_of_turn_item(&update.payload) {
+                    self.places.insert(id, place);
+                }
+                let Some(next) = map_turn_item(update.payload) else {
+                    return false;
+                };
+                self.entry_timings.insert(next.id().to_owned(), timing);
+                let Some(entry) = self.entries.iter_mut().rev().find(|e| e.id() == next.id())
+                else {
+                    return false;
+                };
+                *entry = next;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drops every ephemeral live preview (e.g. on reconnect or reset).
     pub fn clear_live_previews(&mut self) -> bool {
         if self.live_previews.is_empty() {
@@ -2258,6 +2384,13 @@ impl ThreadState {
     /// [`Self::pending_requests`], or tracked provider metadata (such as context usage or
     /// [`Self::goal`]) changed.
     pub fn apply(&mut self, item: ThreadStreamItem) -> bool {
+        if self.grown_text(&item).is_some() {
+            let changed = self.grow_text(item);
+            if changed {
+                self.revision = next_revision();
+            }
+            return changed;
+        }
         let changed = match item {
             ThreadStreamItem::Synchronized(_) => {
                 let cleared = self.clear_live_previews();
@@ -6106,6 +6239,48 @@ mod live_preview_tests {
             text: text.map(str::to_owned),
             item: None,
         })
+    }
+
+    #[test]
+    fn only_a_clean_append_counts_as_grown_text() {
+        let mut state = ThreadState::new("thread-1");
+        let first = preview("replace", "i", 1, None, None, Some("zaż"));
+        assert_eq!(state.grown_text(&first), None, "a first text");
+        assert!(state.apply(first));
+        let at = Some("zaż".len() as u64);
+        let next = preview("append", "i", 1, at, Some("ółć"), None);
+        assert_eq!(state.grown_text(&next), Some("i"));
+        for (why, other) in [
+            ("a gap", preview("append", "i", 1, Some(9), Some("x"), None)),
+            (
+                "another epoch",
+                preview("append", "i", 2, at, Some("x"), None),
+            ),
+            (
+                "another item",
+                preview("append", "j", 1, at, Some("x"), None),
+            ),
+            (
+                "nothing added",
+                preview("append", "i", 1, at, Some(""), None),
+            ),
+            (
+                "a rewrite",
+                preview("replace", "i", 1, None, None, Some("zażół")),
+            ),
+        ] {
+            assert_eq!(state.grown_text(&other), None, "{why}");
+        }
+        let before = state.revision;
+        assert!(state.apply(next));
+        assert_ne!(state.revision, before);
+        assert_eq!(state.streaming_text("i"), Some(("zażółć", None)));
+        state.has_newer_history = true;
+        assert_eq!(
+            state.streaming_text("i"),
+            None,
+            "an older window shows no preview"
+        );
     }
 
     #[test]

@@ -106,7 +106,22 @@ final class CoreStore {
         }
     }
     private let publications: InboxPublications
-    private(set) var openThread: FfiThreadSnapshot?
+    /// The open thread as the core last published it, with the text appended since. Reading it
+    /// observes everything but appended text, which goes to its one row (`handleThreadAppend`).
+    private(set) var openThread: FfiThreadSnapshot? {
+        get {
+            access(keyPath: \.openThread)
+            return publishedThread
+        }
+        set {
+            withMutation(keyPath: \.openThread) { publishedThread = newValue }
+        }
+    }
+    @ObservationIgnored private var publishedThread: FfiThreadSnapshot?
+    /// The rows on screen that take appended text themselves.
+    @ObservationIgnored weak var streamingRows: StreamingRows?
+    /// The full thread was asked for after an append that did not fit, and has not come yet.
+    @ObservationIgnored private var resyncing = false
     private(set) var feedScroll: FeedScrollRequest?
     @ObservationIgnored private var position: FeedPosition?
     @ObservationIgnored private var historyConnection: UInt64?
@@ -869,6 +884,7 @@ final class CoreStore {
         if let previous = openThreadId { persist(position, for: previous) }
         if let openThread { coveredThread = openThread }
         openThread = nil
+        resyncing = false
         historyConnection = nil
         pendingSeek = nil
         lastHistory = nil
@@ -1971,8 +1987,13 @@ final class CoreStore {
         guard session?.state().connectionId == connectionId else { return }
         // An equal snapshot would still re-run every view that reads the thread.
         if openThreadId == snapshot.threadId, openThread == nil { perfMark(stage: "swift.first_open_snapshot") }
-        guard openThreadId == snapshot.threadId, acceptHistory(snapshot, connectionId: connectionId) else { return }
-        if openThread != snapshot {
+        guard openThreadId == snapshot.threadId else { return }
+        // Revisions grow across connections: a lower one was overtaken on its way here.
+        if let shown = publishedThread, shown.threadId == snapshot.threadId, snapshot.revision < shown.revision { return }
+        guard acceptHistory(snapshot, connectionId: connectionId) else { return }
+        resyncing = false
+        publishedThread?.revision = snapshot.revision
+        if publishedThread != snapshot {
             logFirstSnapshot(snapshot, source: "core")
             BodyCount.tick("store.thread")
             openThread = snapshot
@@ -1983,6 +2004,27 @@ final class CoreStore {
                 onThreadActivity?()
             }
         }
+    }
+
+    /// Text added to a streaming entry of the open thread. It applies only to the exact revision
+    /// and length it was made for, and touches that entry and its row alone; anything else waits
+    /// for the core's full snapshot.
+    func handleThreadAppend(_ append: FfiThreadAppend, connectionId: UInt64) {
+        guard session?.state().connectionId == connectionId, openThreadId == append.threadId,
+              // A jump shows nothing until its own snapshot.
+              pendingSeek == nil else { return }
+        if let shown = publishedThread, shown.threadId == append.threadId, append.revision <= shown.revision { return }
+        guard let entry = publishedThread?.apply(append) else {
+            if !resyncing, let core {
+                resyncing = true
+                core.resyncThread(threadId: append.threadId)
+            }
+            return
+        }
+        BodyCount.tick("store.append")
+        if let streamingRows, streamingRows.threadId == append.threadId, streamingRows.show(entry) { return }
+        // No row takes it: the views read the thread again.
+        withMutation(keyPath: \.openThread) {}
     }
 
     /// The thread's stream reported `thread.deleted` on this store's connection. A thread missing
@@ -2010,6 +2052,29 @@ final class CoreStore {
 
     fileprivate func handleProvidersChanged() {
         providersRevision &+= 1
+    }
+}
+
+extension FfiThreadSnapshot {
+    /// Adds `append` to its entry in place and returns the entry, or changes nothing and returns
+    /// nil when it was made for another thread, revision or text.
+    mutating func apply(_ append: FfiThreadAppend) -> FfiTimelineEntry? {
+        guard threadId == append.threadId, revision == append.baseRevision,
+              // Streaming entries are at the end of the window.
+              let index = entries.lastIndex(where: { $0.entryId == append.entryId }) else { return nil }
+        let next: FfiTimelineEntry
+        switch entries[index] {
+        case let .assistant(id, text, true, _, runId, status) where text.utf8.count == append.baseLength:
+            next = .assistant(id: id, markdown: text + append.text, streaming: true,
+                              createdAt: append.createdAt, runId: runId, status: status)
+        case let .thinking(id, text, true, runId, durationMs) where text.utf8.count == append.baseLength:
+            next = .thinking(id: id, text: text + append.text, streaming: true, runId: runId, durationMs: durationMs)
+        default:
+            return nil
+        }
+        entries[index] = next
+        revision = append.revision
+        return next
     }
 }
 
@@ -2050,6 +2115,10 @@ private final class SessionBridge: SessionListener, @unchecked Sendable {
 
     func onThread(connectionId: UInt64, snapshot: FfiThreadSnapshot) {
         Task { @MainActor [weak store] in store?.handleThread(snapshot, connectionId: connectionId) }
+    }
+
+    func onThreadAppend(connectionId: UInt64, append: FfiThreadAppend) {
+        Task { @MainActor [weak store] in store?.handleThreadAppend(append, connectionId: connectionId) }
     }
 
     func onThreadDeleted(connectionId: UInt64, threadId: String) {

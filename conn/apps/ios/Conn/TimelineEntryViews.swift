@@ -819,6 +819,15 @@ private struct SecretRequestCard: View {
 }
 
 extension FfiTimelineEntry {
+    /// Text that may still grow (`FfiThreadAppend`).
+    var isStreamingText: Bool {
+        switch self {
+        case let .assistant(_, _, streaming, _, _, _): streaming
+        case let .thinking(_, _, streaming, _, _): streaming
+        default: false
+        }
+    }
+
     var entryId: String {
         switch self {
         case let .user(id, _, _, _, _, _, _): id
