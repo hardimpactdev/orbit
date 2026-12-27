@@ -35,7 +35,8 @@ const REPEATED: &str = "a failure this change did not cause came back after its 
 /// The longest note.
 const MAX_NOTE_BYTES: usize = 6000;
 const OUTAGE_AGAIN: &str = "GitHub or its runner stopped the checks again after this head's one rerun. Run them again on GitHub once the outage is over.";
-const SERVICE_DOWN: &str = "an external service failed these tests again after this head's one rerun, as their own output shows. Orbit opens no repair for it. Check that service, and run the checks again on GitHub once it answers.";
+const SERVICE_DOWN: &str = "an external service failed these tests again after this head's one rerun, as their own errors show. Orbit opens no repair for it. Check that service, and run the checks again on GitHub once it answers.";
+const SERVICE_BESIDE: &str = "an external service failed some of these tests, as their own errors show. Orbit opens no repair for that, only for the checks that the base branch fails too. Check that service. These tests run again with the next update of the pull request.";
 const UNDECIDED: &str = "Orbit cannot tell whether this change caused a failed check. Run it again on GitHub, or use task:start to give the failure to this task.";
 const SPENT: &str = "this head already used its one automatic rerun, and other checks fail now. Run them again on GitHub, or use task:start to give the failure to this task.";
 const NOT_FINISHED: &str = "the one rerun of a failure this change did not cause has not finished. Look at the run on GitHub.";
@@ -181,12 +182,22 @@ impl<'a> Target<'a> {
     }
 
     /// Shows whose the repeated failures are now, with a link to each repair and the evidence.
-    pub(super) async fn ask_about_repeat(&self, held: &Held) -> HostResult<()> {
+    /// `services` is what an external service failed beside them.
+    pub(super) async fn ask_about_repeat(&self, held: &Held, services: &str) -> HostResult<()> {
         let start = if held.in_hand() { WAITS } else { NOTE };
         self.say(
             start,
             REPEATED,
-            &format!("{}{}", held.owners(), held.evidence()),
+            &format!(
+                "{}{}{}",
+                held.owners(),
+                if services.is_empty() {
+                    String::new()
+                } else {
+                    format!("An external service failed these beside them. Check that service:\n{services}")
+                },
+                held.evidence()
+            ),
         )
         .await
     }
@@ -274,7 +285,7 @@ pub(super) async fn refresh(
     crate::merge::Reviews
         .set_admission_refusal(target.task, Some(CI_REPEATED.to_owned()))
         .await?;
-    target.ask_about_repeat(&held).await
+    target.ask_about_repeat(&held, "").await
 }
 
 /// Where red CI goes.
@@ -345,10 +356,31 @@ pub(super) async fn route(
         reviews
             .set_admission_refusal(red.task, Some(CI_REPEATED.to_owned()))
             .await?;
-        target.ask_about_repeat(&held).await?;
+        target
+            .ask_about_repeat(&held, &attribution.services(red.repository))
+            .await?;
         return Ok(Route::Wait);
     }
     Ok(Route::Elsewhere(attribution))
+}
+
+/// Asks a person about the failures of external services beside checks that wait for a repair of the base branch, and
+/// withdraws that question once there are none.
+pub(super) async fn ask_about_services(
+    host: &dyn Host,
+    red: &RedCi<'_>,
+    attribution: &Attribution,
+) -> HostResult<()> {
+    let services = attribution.services(red.repository);
+    let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+    if services.is_empty() {
+        let group = tasks::find(red.task).await?;
+        if asked(&group) && says(&group, SERVICE_BESIDE) {
+            crate::clear_attention(red.task).await?;
+        }
+        return Ok(());
+    }
+    Target::of(red).ask(SERVICE_BESIDE, &services).await
 }
 
 /// The failed checks that are jobs of their own.

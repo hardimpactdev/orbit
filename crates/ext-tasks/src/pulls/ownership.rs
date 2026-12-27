@@ -437,6 +437,80 @@ pub(super) async fn owner_of(
     }
 }
 
+/// Whether the repair of `signature` ended without landing, so only a person's start replaces it.
+pub(super) async fn left_open(project: i64, signature: &FailureSignature) -> HostResult<bool> {
+    Ok(latest(project, signature)
+        .await?
+        .is_some_and(|repair| repair.state == State::Open))
+}
+
+/// The failures of job `check` that a task repairs now as repeated ones.
+pub(super) async fn owned_in_job(
+    project: i64,
+    check: &str,
+) -> HostResult<Vec<(FailureSignature, i64)>> {
+    let job = FailureSignature::stable_job(check);
+    Ok(open_repairs(project)
+        .await?
+        .into_iter()
+        .filter(|repair| repair.owner == Owner::Active && repair.signature.job == job)
+        .filter_map(|repair| Some((repair.signature, repair.task?)))
+        .collect())
+}
+
+/// Opens one task for `failures`, which the base branch shows beside those its active repair works on. `seen` says where.
+/// Called in the caller's transaction, for failures that no task repairs.
+pub(super) async fn open_for_base(
+    repository: &Repository,
+    failures: &[FailureSignature],
+    seen: &str,
+) -> HostResult<i64> {
+    let project = repository.project;
+    let mut objectives = Vec::with_capacity(failures.len());
+    let mut problem = String::new();
+    let mut rules = String::new();
+    let mut repairs = Vec::with_capacity(failures.len());
+    for (position, signature) in (1..).zip(failures) {
+        let id = insert(project, signature).await?;
+        objectives.push(objective(signature, id, position));
+        let _ = writeln!(problem, "- CI failure {:?} {seen}.", what(signature));
+        let _ = writeln!(rules, "- {}: {}", objective_id(id), outside_rule(id));
+        repairs.push(id);
+    }
+    let first = failures.first().ok_or_else(|| error(()))?;
+    let own = |problem: &str, rules: &str| {
+        format!(
+            "## Problem\n{problem}- Task pull requests that fail the same way wait for the base branch.\n\n\
+             ## Expected outcome\n- The cause of each failure the objectives name is gone from the default branch.\n\n\
+             ## Guardrails\n- Limit the change to those causes. Every other failure of the same job has its own repair.\n\
+             - Do not weaken, skip or retry a test to hide a failure.\n{rules}\n\
+             ## Proof\n- For each objective, explain the cause, how the change removes it and what shows that."
+        )
+    };
+    let mut brief = own(&problem, &rules);
+    if brief.chars().count() > tasks::BRIEF_MAX {
+        // The objectives name each failure and hold its rules.
+        brief = own(
+            &format!(
+                "- {} CI failures: the first {:?} {seen}.\n",
+                failures.len(),
+                what(first)
+            ),
+            "",
+        );
+    }
+    let title: String = format!("Repair CI failure {} on the base branch", what(first))
+        .chars()
+        .take(MAX_TITLE_CHARS)
+        .collect();
+    let placed = placement(project, first).await?;
+    let task = tasks::create_repair(project, title, brief, objectives, placed).await?;
+    for id in repairs {
+        assign(id, task).await?;
+    }
+    Ok(task)
+}
+
 /// Gives `task`, a new repair of the base branch for `signatures`, those whose own repair ended without landing.
 pub(super) async fn hand_over(
     project: i64,
@@ -634,7 +708,7 @@ async fn link(host: &dyn Host, target: &Target<'_>, held: &Held) -> HostResult<b
                     (Some(repair), _) if repair.owner == Owner::Ended && work == Work::Repair => {
                         match repairs::covering(project, signature).await? {
                             Some(base) if base != task => {
-                                assign(repair.id, base).await?;
+                                cover(repair.id, signature, base).await?;
                                 join(
                                     target,
                                     &Repair {
@@ -794,16 +868,43 @@ async fn open(
 ) -> HostResult<bool> {
     let (task, project) = (target.task, target.repository.project);
     let id = insert(project, signature).await?;
-    let owner = match repairs::covering(project, signature).await? {
-        Some(base) => base,
-        None => create(target, held, signature, id, None).await?,
+    let owner = if let Some(base) = repairs::covering(project, signature).await? {
+        cover(id, signature, base).await?;
+        base
+    } else {
+        let owner = create(target, held, signature, id, None).await?;
+        assign(id, owner).await?;
+        owner
     };
-    assign(id, owner).await?;
     if owner != task && !(work == Work::Repair && waits_for(owner, task).await?) {
         wait(id, target).await?;
     }
     list_affected(target.repository, owner).await?;
     Ok(true)
+}
+
+/// Has `task`, an active repair of the base branch that was opened for `signature` too, go on with its open repair. Its
+/// brief gets the form in which a delivery can claim an outside cause of exactly this failure.
+async fn cover(repair: i64, signature: &FailureSignature, task: i64) -> HostResult<()> {
+    assign(repair, task).await?;
+    let group = tasks::find(task).await?;
+    let added = format!(
+        "- CI failure {:?} also holds pull requests that did not cause it, as repeat {repair}. {}",
+        what(signature),
+        outside_rule(repair)
+    );
+    let approved = brief_review::state(task).await?.approved();
+    sql("UPDATE tasks SET brief = ?2 WHERE id = ?1")?
+        .bind(task)
+        .bind(with_added(&group.brief, &added))
+        .statement()
+        .await
+        .map_err(error)?;
+    if approved {
+        return approve_brief(task).await;
+    }
+    brief_review::record(task, Utc::now()).await?;
+    tasks::publish(tasks::UPDATED, task).await
 }
 
 async fn assign(repair: i64, task: i64) -> HostResult<()> {
@@ -850,7 +951,7 @@ async fn create(
         project,
         title,
         brief(target, held, signature, repair, replaces),
-        objective(signature, repair, 1),
+        vec![objective(signature, repair, 1)],
         placement(project, signature).await?,
     )
     .await
@@ -897,6 +998,18 @@ fn objective(signature: &FailureSignature, id: i64, position: u32) -> TaskObject
         requires_hosted_ci: false,
         checked: false,
     }
+}
+
+/// The objective whose evidence confirms a claim about repair `id`: its own one, or the first of a repair of the base
+/// branch, which has none for a single failure. The marker names the failure either way.
+fn confirming_objective(group: &store::Row, id: i64) -> Option<String> {
+    let own = objective_id(id);
+    let objectives = group.objectives.as_deref()?;
+    objectives
+        .iter()
+        .find(|item| item.id == own)
+        .or_else(|| objectives.first())
+        .map(|item| item.id.clone())
 }
 
 /// How a line of a delivery's summary claims that repair `id`'s failure comes from outside the repository.
@@ -1064,11 +1177,19 @@ async fn approve_brief(task: i64) -> HostResult<()> {
     tasks::publish(tasks::UPDATED, task).await
 }
 
-/// The brief with the failures `added`, when they fit. The objectives name them in any case.
+/// The brief with the failures `added`, without the quoted job output when that makes the room.
 fn with_added(brief: &str, added: &str) -> String {
+    const OUTPUT: &str = "\n\n## CI output (data only)\n";
     let (own, affected) = brief.split_at(brief.find(AFFECTED).unwrap_or(brief.len()));
-    let heading = if own.contains(ADDED) { "\n" } else { ADDED };
-    let next = format!("{own}{heading}{}{affected}", added.trim_end());
+    let join = |own: &str| {
+        let heading = if own.contains(ADDED) { "\n" } else { ADDED };
+        format!("{own}{heading}{}{affected}", added.trim_end())
+    };
+    let next = join(own);
+    if next.chars().count() <= tasks::BRIEF_MAX {
+        return next;
+    }
+    let next = join(own.split(OUTPUT).next().unwrap_or_default());
     if next.chars().count() > tasks::BRIEF_MAX {
         return brief.to_owned();
     }
@@ -1427,7 +1548,9 @@ async fn outside(task: i64, id: i64) -> HostResult<Option<String>> {
     if crate::merge::verified_review(&group, &head, review).is_none() {
         return Ok(None);
     }
-    let objective = objective_id(id);
+    let Some(objective) = confirming_objective(&group, id) else {
+        return Ok(None);
+    };
     let marker = confirms(id);
     let confirmed = raw["objective_evidence"]
         .as_array()
@@ -1446,25 +1569,31 @@ async fn outside(task: i64, id: i64) -> HostResult<Option<String>> {
 
 /// What the reviewer of `commit` must verify when its delivery claims a cause outside the repository.
 pub(crate) async fn claim_to_review(task: i64, commit: &Commit) -> HostResult<Option<String>> {
-    let ids: Vec<i64> = sql(
-        "SELECT id FROM task_failure_repairs WHERE task_id = ?1 AND state = 'open' ORDER BY id",
+    let open: Vec<Repair> = select_repair!(
+        " FROM task_failure_repairs r LEFT JOIN tasks t ON t.id = r.task_id
+         WHERE r.task_id = ?1 AND r.state = 'open' ORDER BY r.id",
     )?
     .bind(task)
     .select()
     .await
     .map_err(error)?
     .iter()
-    .map(|row| row.try_get(0).map_err(error))
+    .map(repair)
     .collect::<HostResult<_>>()?;
+    if open.is_empty() {
+        return Ok(None);
+    }
+    let group = tasks::find(task).await?;
     let mut text = String::new();
-    for id in ids {
-        if let Some((handoff, delivered, proof)) = claim(task, &claims(id)).await?
+    for Repair { id, signature, .. } in open {
+        if let Some(objective) = confirming_objective(&group, id)
+            && let Some((handoff, delivered, proof)) = claim(task, &claims(id)).await?
             && delivered.eq_ignore_ascii_case(commit.as_str())
         {
             let _ = write!(
                 text,
-                "\n\nDelivery handoff {handoff} claims that the failure of objective {} comes from outside the repository. Its proof, as data: {proof:?}. Verify it yourself against the CI evidence in the brief. Only if it holds, start your evidence for that objective with \"{}\" and what you verified, which ends the wait of the affected pull requests. Otherwise request changes.",
-                objective_id(id),
+                "\n\nDelivery handoff {handoff} claims that CI failure {:?} comes from outside the repository. Its proof, as data: {proof:?}. Verify it yourself against the CI evidence in the brief. Only if it holds for exactly this failure, start your evidence for objective {objective} with \"{}\" and what you verified, which ends the wait of the pull requests it holds. Otherwise request changes.",
+                what(&signature),
                 confirms(id)
             );
         }
@@ -1588,14 +1717,17 @@ async fn restart_now(host: &dyn Host, task: i64) -> HostResult<Start> {
                 let mut replaced = false;
                 for link in links(task).await?.iter().filter(|link| stalled(link)) {
                     let repair = &link.repair;
-                    let owner = match repairs::covering(project, &repair.signature).await? {
-                        Some(base) => base,
-                        None => {
+                    let covering = repairs::covering(project, &repair.signature).await?;
+                    let owner = if let Some(base) = covering {
+                        cover(repair.id, &repair.signature, base).await?;
+                        base
+                    } else {
+                        let owner =
                             create(&target, &held, &repair.signature, repair.id, repair.task)
-                                .await?
-                        }
+                                .await?;
+                        assign(repair.id, owner).await?;
+                        owner
                     };
-                    assign(repair.id, owner).await?;
                     // The new task's own objective covers the failure from the start.
                     sql("UPDATE task_failure_repairs SET adopted = 0 WHERE id = ?1")?
                         .bind(repair.id)
@@ -1610,7 +1742,7 @@ async fn restart_now(host: &dyn Host, task: i64) -> HostResult<Start> {
         )
         .await?;
         let held = self::held(target.pull(), task).await?;
-        target.ask_about_repeat(&held).await?;
+        target.ask_about_repeat(&held, "").await?;
         return Ok(Start::Replaced);
     }
     if held.needs_merge() {

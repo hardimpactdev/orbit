@@ -133,24 +133,11 @@ async fn failed_job(client: &ActionsClient, workflow: i64, job: &Job) -> Result<
 fn signature(workflow: i64, job: &Job, suite: String, identity: String) -> FailureSignature {
     FailureSignature {
         workflow,
-        job: stable_job(&job.name),
+        job: FailureSignature::stable_job(&job.name),
         platform: platform(&job.labels).to_owned(),
         suite,
         identity,
     }
-}
-
-/// The job's name without the number of its shard: a test moves between `Rust tests (hub-1)` and `(hub-2)`.
-fn stable_job(name: &str) -> String {
-    if let Some(inner) = name.strip_suffix(')')
-        && let Some((shard, number)) = inner.rsplit_once('-')
-        && shard.contains('(')
-        && !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-    {
-        return format!("{shard})");
-    }
-    name.to_owned()
 }
 
 /// The system a job ran on, whichever runner took it.
@@ -429,7 +416,10 @@ impl Search<'_> {
     }
 
     async fn job(&mut self, run: &Run, job: &Job, pull_request: Option<u64>) -> Option<()> {
-        let (name, platform) = (stable_job(&job.name), platform(&job.labels));
+        let (name, platform) = (
+            FailureSignature::stable_job(&job.name),
+            platform(&job.labels),
+        );
         let wanted: BTreeSet<&FailureSignature> = self
             .query
             .signatures

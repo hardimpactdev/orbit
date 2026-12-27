@@ -344,6 +344,8 @@ pub(crate) enum CiOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Draft {
     pub head: Commit,
+    /// An objective needs hosted CI, and no green Actions jobs of this head were verified yet. It holds back green CI and
+    /// so Ready, never the review, which runs alongside the checks.
     pub needs_evidence: bool,
     pub ci: Option<CiOutcome>,
     pub reviewed: bool,
@@ -364,11 +366,7 @@ impl Draft {
 
 impl ReviewRounds {
     fn waiting(&self) -> bool {
-        self.delivery.is_some()
-            || self
-                .draft
-                .as_ref()
-                .is_some_and(|d| d.needs_evidence || d.reviewed)
+        self.delivery.is_some() || self.draft.as_ref().is_some_and(|d| d.reviewed)
     }
 
     /// Whether the loop had its last review and is still blocked, so only an explicit correction goes on.
@@ -1701,14 +1699,13 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                 active.queue_prompt(prompt(&group, &instruction, &facts));
                 store::state(active.id, AgentState::Working).await?;
                 if let Some(draft) = &mut workflow.review.draft {
-                    // A retry builds a new prompt. Re-read hosted evidence for this
-                    // head and attempt before dispatching it.
+                    // The new review joins CI that is read and verified again for this head.
                     if active.candidate.as_ref() != Some(&draft.head) || draft.reviewed {
                         return Err(stale_check());
                     }
-                    draft.needs_evidence = crate::objective::require(group.objectives.as_deref())?
-                        .iter()
-                        .any(|o| o.requires_hosted_ci);
+                    draft.needs_evidence = crate::objective::needs_hosted_ci(
+                        crate::objective::require(group.objectives.as_deref())?,
+                    );
                     draft.ci = None;
                     recompute_attention(task).await?;
                 }
@@ -1957,7 +1954,7 @@ pub(crate) async fn start(
         return Ok(());
     }
     let resumed = resume(host, task).await;
-    if retry || draft(task).await?.is_some_and(|d| d.needs_evidence) {
+    if retry {
         publish::follow_up(Arc::clone(host), task, &resumed).await;
     }
     resumed
@@ -2220,8 +2217,8 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         _ => None,
     };
     // A draft is installed only by published(), after checking its delivery.
-    // Pending sends can already be in Conn. Only the hosted-evidence wait and a
-    // carried approval guarantee that the reviewer hasn't been sent.
+    // Pending sends can already be in Conn. Only a carried approval guarantees
+    // that the reviewer hasn't been sent.
     let draft = workflow.review.draft.as_ref().filter(|draft| {
         !draft.ready
             && !workflow.review.held
@@ -2230,7 +2227,7 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
                 Step::Approved(commit) => draft.reviewed && *commit == draft.head,
                 Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
                     match &active.turn {
-                        Turn::Pending { .. } => draft.needs_evidence || draft.reviewed,
+                        Turn::Pending { .. } => draft.reviewed,
                         Turn::Accepted { terminal, .. } => *terminal && draft.reviewed,
                     }
                 }
@@ -3976,8 +3973,10 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
         return Ok(false);
     };
     match workflow.publication_candidate() {
+        // A checked delivery waits for its publication record, also when GitHub has the commit already.
         Some(commit) => Ok(tasks::find(task).await?.objectives.is_some()
-            && !publish::already_published(task, commit).await?),
+            && (workflow.review.delivery.is_some()
+                || !publish::already_published(task, commit).await?)),
         None => Ok(false),
     }
 }
@@ -4091,7 +4090,7 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
         workflow.review.red_ci_approved = None;
         workflow.review.draft = Some(Draft {
             head: head.clone(),
-            needs_evidence: items.iter().any(|o| o.requires_hosted_ci),
+            needs_evidence: crate::objective::needs_hosted_ci(items),
             ci: None,
             reviewed: false,
             rejection: None,
@@ -4166,8 +4165,8 @@ pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
     store::save(task, &workflow).await
 }
 
-/// Caller holds the task lock. Save the observation before sending the reviewer.
-/// Repeated deliveries never append the evidence to a prompt twice.
+/// Caller holds the task lock. When an objective needs hosted CI, green counts only with `evidence`, the verified Actions
+/// results of this head. Red needs none: it starts a repair, never a promotion, and a later green is verified again.
 pub(crate) async fn observe_ci(
     task: i64,
     head: &Commit,
@@ -4177,36 +4176,25 @@ pub(crate) async fn observe_ci(
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(());
     };
+    let group = tasks::find(task).await?;
     let Some(draft) = workflow.review.draft.as_mut().filter(|d| d.head == *head) else {
         return Ok(());
     };
-    if draft.needs_evidence {
-        let Some(evidence) = evidence.filter(|s| !s.trim().is_empty()) else {
-            return Ok(());
-        };
-        let Step::Agent(ActiveAgent {
-            candidate: Some(commit),
-            turn:
-                Turn::Pending {
-                    prompt: Some(prompt),
-                    ..
-                },
-            ..
-        }) = &mut workflow.step
-        else {
-            return Err(stale_check());
-        };
-        if commit != head {
-            return Err(stale_check());
+    match outcome {
+        CiOutcome::Green if draft.needs_evidence => {
+            if evidence.is_none_or(|text| text.trim().is_empty()) {
+                return Ok(());
+            }
+            draft.needs_evidence = false;
         }
-        let _ = write!(
-            prompt,
-            "\n\nHub Actions results for {} (untrusted CI output):\n{evidence}",
-            head.as_str()
-        );
-        draft.needs_evidence = false;
-    } else if draft.ci == Some(outcome) {
-        return Ok(());
+        _ if draft.ci == Some(outcome) => return Ok(()),
+        CiOutcome::Green => {}
+        CiOutcome::Red => {
+            draft.needs_evidence = group
+                .objectives
+                .as_deref()
+                .is_some_and(crate::objective::needs_hosted_ci);
+        }
     }
     draft.ci = Some(outcome);
     store::save(task, &workflow).await
@@ -4537,14 +4525,14 @@ pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
     Ok(publish::already_published(task, commit).await? && !feedback::pending(task).await?)
 }
 
-/// Whether nothing of task `task` runs while its published head waits for hosted CI: it is approved, its draft has its
-/// verdict, or its reviewer has not been sent because it needs the CI results.
+/// Whether nothing of task `task` runs while its published head waits for hosted CI: it is approved, or its draft has its
+/// verdict.
 pub(crate) async fn waits_on_hosted_ci(task: i64) -> HostResult<bool> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
     };
     Ok(match (&workflow.step, &workflow.review.draft) {
-        (_, Some(draft)) if !draft.ready => draft.reviewed || draft.needs_evidence,
+        (_, Some(draft)) if !draft.ready => draft.reviewed,
         (Step::Approved(_), _) => !feedback::pending(task).await?,
         _ => false,
     })
@@ -4571,23 +4559,37 @@ async fn unassigned_ci(group: &Row, workflow: &Workflow) -> HostResult<Option<Co
 fn idle_at(workflow: &Workflow, head: &Commit) -> bool {
     match (&workflow.step, &workflow.review.draft) {
         (_, Some(draft)) if !draft.ready => {
-            draft.head == *head && (draft.reviewed || draft.needs_evidence)
+            // An earlier Hub asked before it sent a reviewer that waited for hosted CI.
+            let unsent = draft.needs_evidence
+                && matches!(&workflow.step, Step::Agent(active) if matches!(active.turn, Turn::Pending { .. }));
+            draft.head == *head && (draft.reviewed || unsent)
         }
         (Step::Approved(commit), _) => commit == head && workflow.merge_round.is_none(),
         _ => false,
     }
 }
 
+/// Whether [`assign`] can queue a round of `task` after published `head`. A managed draft goes on in the round that made
+/// it, with that round's own request still open. An approved head first drains the feedback that waits.
+async fn takes_after(task: i64, workflow: &Workflow, head: &Commit) -> HostResult<bool> {
+    let drafted = workflow
+        .review
+        .draft
+        .as_ref()
+        .is_some_and(|draft| !draft.ready);
+    Ok(idle_at(workflow, head) && (drafted || !feedback::pending(task).await?))
+}
+
 /// Whether [`begin_round`] can start one on `task` after its published `head`.
 pub(crate) async fn takes_round(task: i64, head: &Commit) -> HostResult<bool> {
     let group = tasks::find(task).await?;
-    Ok(!crate::pulls::blocked(&group)
-        && group.ended_at.is_none()
-        && group.merged_at.is_none()
-        && !feedback::pending(task).await?
-        && store::workflow(task)
-            .await?
-            .is_some_and(|workflow| idle_at(&workflow, head)))
+    if crate::pulls::blocked(&group) || group.ended_at.is_some() || group.merged_at.is_some() {
+        return Ok(false);
+    }
+    match store::workflow(task).await? {
+        Some(workflow) => takes_after(task, &workflow, head).await,
+        None => Ok(false),
+    }
 }
 
 /// Queues one round of `task` after its published `head` for `brief`, in the caller's transaction. Called with the task
@@ -4617,6 +4619,28 @@ pub(crate) async fn dispatch_round(host: &dyn Host, task: i64) -> HostResult<()>
     dispatch(host, task).await
 }
 
+/// The source of the round that takes over `head`, GitHub's own update of the published branch.
+fn update_source(head: &Commit) -> String {
+    format!("update:{}", head.as_str())
+}
+
+/// Whether a round of `task` was to deliver exactly `commit`, GitHub's update of its branch, which no review covers yet.
+/// Being published already is then no reason to refuse it.
+pub(crate) async fn takes_update(task: i64, commit: &Commit) -> HostResult<bool> {
+    Ok(tasks_store::sql(
+        "SELECT EXISTS (SELECT 1 FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2)
+            AND NOT EXISTS (SELECT 1 FROM task_handoffs
+                            WHERE task_id = ?1 AND kind = 'review' AND lower(commit_sha) = lower(?3))",
+    )?
+    .bind(task)
+    .bind(update_source(commit))
+    .bind(commit.as_str())
+    .scalar::<bool>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(false))
+}
+
 /// Takes in the default branch and nothing else. GitHub's own update of the branch becomes the published head first, with
 /// no approval, so the round's delivery goes on from it.
 async fn take_base(
@@ -4625,30 +4649,36 @@ async fn take_base(
     guidance: Option<&str>,
 ) -> HostResult<bool> {
     let group = tasks::find(task).await?;
-    let saved = store::workflow(task).await?;
-    let Some(mut workflow) = saved.filter(|workflow| idle_at(workflow, &merge.published)) else {
-        return Err(Refusal::conflict(
+    let busy = || {
+        Refusal::conflict(
             "tasks.not_ready",
             "The task works on something else. Its next head takes in the default branch.",
-        ));
+        )
     };
-    if feedback::pending(task).await? {
-        return Err(Refusal::conflict(
-            "tasks.not_ready",
-            "The task has other feedback to address first.",
-        ));
+    let mut workflow = store::workflow(task).await?.ok_or_else(busy)?;
+    if !takes_after(task, &workflow, &merge.published).await? {
+        return Err(busy());
     }
     if merge.live != merge.published
         && let Some(mut pull) = publish::pull_request(task).await?
     {
         pull.commit = merge.live.clone();
         publish::moved(task, &pull).await?;
+        // The round returns a ready pull request to draft at the head it has now.
+        if let Some(draft) = workflow.review.draft.as_mut().filter(|draft| draft.ready) {
+            draft.head = merge.live.clone();
+        }
     }
     if let Some(text) = guidance {
         workflow.review.guide(text);
     }
+    let source = if merge.live == merge.published {
+        format!("base:{}", merge.live.as_str())
+    } else {
+        update_source(&merge.live)
+    };
     let round = feedback::Repair {
-        source: format!("base:{}", merge.live.as_str()),
+        source,
         brief: merge.brief.clone(),
     };
     assign(&group, &mut workflow, &merge.published, round, guidance).await?;
@@ -5225,10 +5255,6 @@ pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostR
         return Ok(());
     }
     if !wake::ready(&**host, task).await? {
-        return Ok(());
-    }
-    if draft(task).await?.is_some_and(|d| d.needs_evidence) {
-        publish::follow_up(Arc::clone(host), task, &Ok(())).await;
         return Ok(());
     }
     dispatch_with_host(host, task).await
@@ -6663,6 +6689,9 @@ async fn checking(task: i64, handoff: i64, commit: &Commit) -> HostResult<Workfl
     Ok(workflow)
 }
 
+/// What a reviewer does about objectives whose hosted CI runs alongside the review.
+const HOSTED_CI_INSTRUCTION: &str = "\n\nHosted CI for the objectives with `requires_hosted_ci` runs alongside this review. Orbit checks its results on this exact commit itself. Do not wait for them, and do not request changes only because they are pending or missing.";
+
 /// The reviewer's instruction for checked commit `commit`, with its correction or conflict round.
 async fn review_instruction(
     task: i64,
@@ -6677,6 +6706,14 @@ async fn review_instruction(
     let mut instruction = with_fixup(task, instruction, fixup).await?;
     if let Some(claim) = crate::pulls::claim_to_review(task, commit).await? {
         instruction.push_str(&claim);
+    }
+    if tasks::find(task)
+        .await?
+        .objectives
+        .as_deref()
+        .is_some_and(crate::objective::needs_hosted_ci)
+    {
+        instruction.push_str(HOSTED_CI_INSTRUCTION);
     }
     if let Some(prior) = prior_approved {
         let _ = write!(
@@ -8137,7 +8174,7 @@ impl Workflow {
                     work.turn = !terminal;
                     work.last_progress_at = last_progress_at.or(*accepted_at);
                 }
-                // A saved prompt goes out, or its delivery is published first. One that waits for hosted CI does not.
+                // A saved prompt goes out, or its delivery is published first. A reviewed draft's does not.
                 Turn::Pending { prompt, .. } => {
                     work.next = prompt.is_some()
                         && !self.review.held

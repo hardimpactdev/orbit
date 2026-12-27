@@ -23,6 +23,20 @@ pub struct FailureSignature {
 }
 
 impl FailureSignature {
+    /// A job's name without the number of its shard: a test moves between `Rust tests (hub-1)` and `(hub-2)`.
+    #[must_use]
+    pub fn stable_job(name: &str) -> String {
+        if let Some(inner) = name.strip_suffix(')')
+            && let Some((shard, number)) = inner.rsplit_once('-')
+            && shard.contains('(')
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{shard})");
+        }
+        name.to_owned()
+    }
+
     /// What failed, in one line.
     #[must_use]
     pub fn name(&self) -> String {
@@ -41,8 +55,8 @@ pub struct JobFailure {
     pub signature: FailureSignature,
     /// The source files the log names for it.
     pub files: Vec<String>,
-    /// The external service whose failure its own output shows, as `<host> answered 503` or `<host> did not resolve`.
-    /// `None` for a local address, a reserved test name and a bare network word.
+    /// The external service whose failure ended it, as `<host> answered 503` or `<host> did not resolve`, from its own
+    /// panic message. `None` for anything else its log says.
     pub outage: Option<String>,
 }
 

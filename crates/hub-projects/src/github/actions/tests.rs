@@ -1348,11 +1348,11 @@ async fn failed_job_signature_is_attempt_bound() {
     }
 }
 
-/// Only a named public host that answered a server error or did not resolve is an outage, and only of the test whose own
-/// output shows it. A bare network word, a local or reserved address and a test that expects an error prove nothing.
+/// A service outage is what the failed test's own panic reports. A status the test only wanted, a warning beside it, a
+/// bare network word, a local or reserved address and another test's output prove nothing.
 #[test]
-fn a_service_outage_belongs_to_the_test_whose_output_names_it() {
-    let outages = |log: &str| {
+fn a_service_outage_is_the_error_that_ended_the_test() {
+    let read = |log: &str| {
         let read = failure_log::read(log);
         assert!(read.complete, "{log}");
         read.found
@@ -1360,55 +1360,63 @@ fn a_service_outage_belongs_to_the_test_whose_output_names_it() {
             .map(|failure| failure.outage)
             .collect::<Vec<_>>()
     };
-    let one = |output: &str| {
+    let panicked = |test: &str, message: &str| {
+        format!(
+            "thread '{test}' (7) panicked at crates/probe/src/lib.rs:7:5:\n{message}\nnote: run with `RUST_BACKTRACE=1`\n"
+        )
+    };
+    let job = |output: &str| {
         let fail = "FAIL [   0.010s] probe tests::fetch\n";
-        outages(&format!(
-            "{fail}{output}\nSummary [   1.000s] 2 tests run: 1 passed, 1 failed, 0 skipped\n{fail}"
+        read(&format!(
+            "{fail}{output}Summary [   1.000s] 2 tests run: 1 passed, 1 failed, 0 skipped\n{fail}"
         ))
     };
-    for (output, wanted) in [
+    let error = "HTTP status server error (503 Service Unavailable) for url (https://index.crates.io/config.json)";
+    for (message, wanted) in [
+        (error.to_owned(), Some("index.crates.io answered 503")),
         (
-            "HTTP status server error (503 Service Unavailable) for url (https://index.crates.io/config.json)",
-            Some("index.crates.io answered 503"),
-        ),
-        (
-            "curl: (22) The requested URL returned error: 502 https://registry.npmjs.org/x",
+            "called `Result::unwrap()` on an `Err` value: reqwest::Error { kind: Status(502, None), url: \"https://registry.npmjs.org/x\" }".to_owned(),
             Some("registry.npmjs.org answered 502"),
         ),
         (
-            "curl: (6) Could not resolve host: ghcr.io",
-            Some("ghcr.io did not resolve"),
+            "clone failed:\nfatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 504".to_owned(),
+            Some("github.com answered 504"),
         ),
-        ("Connection timed out", None),
-        ("503 Service Unavailable", None),
-        ("https://index.crates.io/config.json took 503 ms", None),
+        ("curl: (6) Could not resolve host: ghcr.io".to_owned(), Some("ghcr.io did not resolve")),
+        // The test wanted that answer and got another one.
+        ("expected status 503 from https://index.crates.io/x, got 200".to_owned(), None),
         (
-            "HTTP status server error (503 Service Unavailable) for url (http://127.0.0.1:4000/x)",
+            "assertion `left == right` failed\n  left: \"HTTP status server error (503) for url (https://index.crates.io/x)\"\n right: \"ok\"".to_owned(),
             None,
         ),
-        (
-            "HTTP status server error (503 Service Unavailable) for url (https://api.github.test/x)",
-            None,
-        ),
-        (
-            "HTTP status server error (503 Service Unavailable) for url (https://api.example.com/x)",
-            None,
-        ),
-        (
-            "HTTP status client error (404 Not Found) for url (https://index.crates.io/x)",
-            None,
-        ),
+        ("https://index.crates.io/x answered 503 before the retry".to_owned(), None),
+        ("Connection timed out".to_owned(), None),
+        ("503 Service Unavailable".to_owned(), None),
+        (error.replace("index.crates.io", "127.0.0.1:4000"), None),
+        (error.replace("index.crates.io", "api.github.test"), None),
+        (error.replace("index.crates.io", "api.example.com"), None),
+        (error.replace("server error (503 Service Unavailable)", "client error (404 Not Found)"), None),
     ] {
-        assert_eq!(one(output), [wanted.map(str::to_owned)], "{output}");
+        assert_eq!(job(&panicked("tests::fetch", &message)), [wanted.map(str::to_owned)], "{message}");
+    }
+    // A warning of the job, or of the test before it failed for another reason, is not what failed.
+    for output in [
+        format!("warning: spurious network error (2 tries remaining): {error}\n"),
+        format!("{error}\n{}", panicked("tests::fetch", "the port is taken")),
+        format!("{}{error}\n", panicked("tests::fetch", "the port is taken")),
+        panicked("tokio-runtime-worker", error),
+    ] {
+        assert_eq!(job(&output), [None], "{output}");
     }
     // Two failed tests: the outage is the first one's alone.
-    let list = "FAIL [   0.010s] probe tests::fetch\n";
+    let list = "FAIL [   0.010s] probe tests::fetch\nFAIL [   0.010s] probe tests::other\n";
     let both = format!(
-        "{list}status code: 503 from https://index.crates.io/x\nFAIL [   0.010s] probe tests::other\nassertion failed\n\
-         Summary [   1.000s] 2 tests run: 0 passed, 2 failed, 0 skipped\n{list}FAIL [   0.010s] probe tests::other\n"
+        "{list}{}{}Summary [   1.000s] 2 tests run: 0 passed, 2 failed, 0 skipped\n{list}",
+        panicked("tests::fetch", error),
+        panicked("tests::other", "boom")
     );
     assert_eq!(
-        outages(&both),
+        read(&both),
         [Some("index.crates.io answered 503".to_owned()), None]
     );
 }

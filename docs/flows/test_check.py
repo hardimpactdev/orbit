@@ -191,24 +191,28 @@ class Proofs(unittest.TestCase):
 
 
 class Data(unittest.TestCase):
-    def test_area_scripts_and_cleanup(self):
+    def test_one_script_per_chart_and_cleanup(self):
         chart = {'kind': 'example', 'src': 'sequenceDiagram'}
         charts = {'task/z': chart, 'overview': chart, 'task/sub/a': chart}
         with tempfile.TemporaryDirectory() as root, mock.patch.object(build, 'DOCS', Path(root)), \
                 mock.patch.object(build, 'collect_placed', return_value=charts):
             output = Path(root) / 'flows-data'
             self.assertEqual(build.main([]), 0)
-            task = output / 'task.js'
-            self.assertLess(task.read_text().index('task/sub/a'), task.read_text().index('task/z'))
-            self.assertEqual((output / 'root.js').read_text(), build.render({'overview': chart}))
+            task = output / 'task/z.js'
+            self.assertEqual({path.relative_to(output).as_posix() for path in output.rglob('*.js')},
+                             {'task/z.js', 'overview.js', 'task/sub/a.js'})
+            for name in charts:
+                self.assertEqual((output / f'{name}.js').read_text(), build.render(name, chart))
             self.assertEqual(build.main(['--check']), 0)
 
-            for path, content in [(task, None), (task, b'stale'), (output / 'gone.js', b'extra'),
+            for path, content in [(task, None), (task, b'stale'), (output / 'task.js', b'old bundle'),
+                                  (output / 'gone/chart.js', b'extra'),
                                   (Path(root) / 'flows-data.js', b'old')]:
                 with self.subTest(path=path, content=content):
                     if content is None:
                         path.unlink()
                     else:
+                        path.parent.mkdir(exist_ok=True)
                         path.write_bytes(content)
                     self.assertEqual(build.main(['--check']), 1)
                     self.assertEqual(path.read_bytes() if path.exists() else None, content)

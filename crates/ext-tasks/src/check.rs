@@ -282,9 +282,10 @@ pub(crate) async fn refusal(task: i64, pending: &PendingCheck) -> HostResult<Opt
         )
     } else if let Some(base) = &pending.feedback_base {
         (commit == base
-            || publish::pull_request(task)
+            || (publish::pull_request(task)
                 .await?
-                .is_some_and(|pr| pr.commit == *commit))
+                .is_some_and(|pr| pr.commit == *commit)
+                && !workflow::takes_update(task, commit).await?))
         .then_some("The fix-up must deliver a new commit. The submitted commit was already reviewed or published.")
     } else {
         None

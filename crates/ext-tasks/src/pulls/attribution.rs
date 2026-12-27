@@ -149,6 +149,26 @@ impl Attribution {
             })
     }
 
+    /// Whether every failure of check `name` is one of a named external service, so no repository repair is about it.
+    pub(super) fn only_service(&self, name: &str) -> bool {
+        self.of(name).next().is_some() && self.of(name).all(|finding| finding.outage.is_some())
+    }
+
+    /// The failures of named external services as evidence, empty without one.
+    pub(super) fn services(&self, repository: &Repository) -> String {
+        let services = Self {
+            attempts: self.attempts.clone(),
+            findings: self
+                .findings
+                .iter()
+                .filter(|finding| finding.outage.is_some())
+                .cloned()
+                .collect(),
+            ..Self::default()
+        };
+        services.evidence(repository, &Whose::ALL)
+    }
+
     /// What fails in check `name`, without what an external service failed.
     pub(super) fn signatures(&self, name: &str) -> Vec<FailureSignature> {
         self.of(name)

@@ -40087,7 +40087,7 @@
                 },
                 "requires_hosted_ci": {
                   "type": "boolean",
-                  "description": "Wait for settled hosted CI on this candidate before independent review."
+                  "description": "Require verified green GitHub Actions jobs on this candidate before Ready. Review runs alongside them."
                 },
                 "verify_note": {
                   "type": [
@@ -44197,7 +44197,7 @@
           },
           "requires_hosted_ci": {
             "type": "boolean",
-            "description": "Wait for settled hosted CI on this candidate before independent review."
+            "description": "Require verified green GitHub Actions jobs on this candidate before Ready. Review runs alongside them."
           },
           "verify_note": {
             "type": "string",

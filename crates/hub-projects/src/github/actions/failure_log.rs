@@ -40,7 +40,7 @@ pub(super) struct Failure {
     pub suite: String,
     pub identity: String,
     pub files: Vec<String>,
-    /// The external service that its own output shows failing.
+    /// The external service whose failure its own panic message reports.
     pub outage: Option<String>,
 }
 
@@ -74,9 +74,9 @@ struct Reader {
     before_gap: BTreeSet<String>,
     runner: Runner,
     panics: Vec<(String, String)>,
-    /// The test whose output is read now, and what each one's output says of an external service.
-    reading: Option<String>,
-    services: Vec<(Option<String>, String)>,
+    /// The test whose panic message is read now with the lines left of it, and the service each test's message blames.
+    panicking: Option<(String, usize)>,
+    services: Vec<(String, String)>,
     /// The error a `-->` line locates, and the errors that wait for `could not compile`.
     error: Option<String>,
     errors: BTreeSet<(String, String)>,
@@ -86,6 +86,8 @@ struct Reader {
     bun_seen: usize,
 }
 
+/// The most lines of a panic message that are read.
+const PANIC_LINES: usize = 3;
 /// Where [`super::excerpt_with_diagnostic_head`] left lines out.
 const GAP: &str = "... [backtrace omitted] ...";
 /// The runner's recap (`RECAP_BYTES`, `TIMESTAMP_BYTES`). Past half of it, a target's tests may have been left out
@@ -145,11 +147,9 @@ impl Reader {
         self.outage |= names(&OUTAGES);
         self.misconfigured |= names(&MISCONFIGURED);
         let text = line.trim();
-        if let Some(service) = service_failure(text) {
-            self.services.push((self.reading.clone(), service));
-        }
+        self.panic_message(text);
         if text == GAP {
-            self.reading = None;
+            self.panicking = None;
             self.before_gap.append(&mut self.names);
             self.before_gap.append(&mut self.unnamed);
             self.runner.results = None;
@@ -168,6 +168,33 @@ impl Reader {
             return;
         }
         self.located_line(text);
+    }
+
+    /// Follows the message of a test's panic, which says what ended the test. Other output, such as a warning about a
+    /// download that a later attempt made good, does not.
+    fn panic_message(&mut self, text: &str) {
+        if let Some(rest) = text.strip_prefix("thread '") {
+            self.panicking = rest
+                .split_once('\'')
+                .filter(|(name, rest)| !runtime_thread(name) && rest.contains("panicked at "))
+                .map(|(name, _)| (bounded(&test_name(name)), PANIC_LINES));
+            return;
+        }
+        let Some((test, left)) = self.panicking.take() else {
+            return;
+        };
+        if left == 0
+            || text.is_empty()
+            || text.starts_with("note: ")
+            || text.starts_with("stack backtrace")
+            || compares(text)
+        {
+            return;
+        }
+        match service_failure(text) {
+            Some(service) => self.services.push((test, service)),
+            None => self.panicking = Some((test, left - 1)),
+        }
     }
 
     fn add(&mut self, suite: &str, identity: &str, file: Option<String>) {
@@ -363,7 +390,6 @@ impl Reader {
                     format!("{binary} {}", test.trim())
                 };
                 self.add(package, &identity, None);
-                self.reading = Some(bounded(&identity));
                 self.nextest
                     .insert((package.to_owned(), bounded(&identity)));
             }
@@ -373,7 +399,7 @@ impl Reader {
         if text.starts_with("Summary [")
             && let Some((_, results)) = text.split_once(" run: ")
         {
-            self.reading = None;
+            self.panicking = None;
             let failed: usize = results
                 .split(", ")
                 .filter(|result| result.contains(" failed") || result.contains(" timed out"))
@@ -404,9 +430,6 @@ impl Reader {
             })
         {
             self.in_failures = false;
-            if text.starts_with("---- ") {
-                self.reading = Some(bounded(&test_name(name)));
-            }
             self.names.insert(test_name(name));
             return true;
         }
@@ -415,7 +438,7 @@ impl Reader {
             return true;
         }
         if text.starts_with("test result: FAILED") {
-            self.reading = None;
+            self.panicking = None;
             self.in_failures = false;
             let failed = count(text, " failed");
             self.unnamed_short |= self.names.len() < failed;
@@ -632,18 +655,14 @@ impl Reader {
                     .map(|(_, file)| file.clone()),
             );
         }
-        // In a job with one failure, whatever its log says of a service is about that failure.
-        let only = self.found.len() == 1 && !self.short;
         let services = self.services;
         let outage = |identity: &str| {
             services
                 .iter()
                 .find(|(test, _)| {
-                    only || test.as_deref().is_some_and(|test| {
-                        identity
-                            .strip_suffix(test)
-                            .is_some_and(|target| target.is_empty() || target.ends_with(' '))
-                    })
+                    identity
+                        .strip_suffix(test.as_str())
+                        .is_some_and(|target| target.is_empty() || target.ends_with(' '))
                 })
                 .map(|(_, service)| service.clone())
         };
@@ -666,51 +685,44 @@ impl Reader {
     }
 }
 
-/// What `line` proves about an external service: a named public host that answered a server error or did not resolve. A
-/// network word without a host, a local address and a reserved name prove nothing.
-fn service_failure(line: &str) -> Option<String> {
-    const STATUS: [&str; 7] = [
-        "returned error",
-        "status server error",
-        "status code",
-        "HTTP status",
-        "status",
-        "HTTP/1.1",
-        "HTTP/2",
-    ];
-    if let Some((_, rest)) = line.split_once("Could not resolve host: ") {
+/// Whether a panic message compares a result with a wanted one. A status it names may be the wanted one, so the failure is
+/// the comparison.
+fn compares(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "assert", "expect", "should", "want", "left:", "right:", "got ",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
+/// The external service whose failure the error in `text` reports, in the words of the HTTP clients and Git: a named
+/// public host that answered this request with a server error or did not resolve. Any other mention of a host or a status
+/// proves nothing.
+fn service_failure(text: &str) -> Option<String> {
+    if let Some((_, rest)) = text.split_once("Could not resolve host: ") {
         let host = rest.split([' ', ',', ';', '"', '\'', ')']).next()?;
         return public(host).map(|host| format!("{host} did not resolve"));
     }
-    let (_, rest) = line
+    let (_, rest) = text
         .split_once("https://")
-        .or_else(|| line.split_once("http://"))?;
+        .or_else(|| text.split_once("http://"))?;
     let host = rest
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
         .next()?;
     let host = public(host)?;
-    // Only a status said to be one: another number of three digits is no answer.
-    let code = |text: &str| {
-        let code = text.trim_start_matches([' ', ':', '=', '(']).get(..3)?;
-        (code.starts_with('5') && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.to_owned())
-    };
-    let answered = STATUS
-        .iter()
-        .find_map(|word| {
-            line.match_indices(word)
-                .find_map(|(at, _)| code(&line[at + word.len()..]))
-        })
-        .or_else(|| {
-            [
-                ("502", " Bad "),
-                ("503", " Service Unavailable"),
-                ("504", " Gate"),
-            ]
-            .iter()
-            .find(|(code, reason)| line.contains(&format!("{code}{reason}")))
-            .map(|(code, _)| (*code).to_owned())
-        })?;
-    Some(format!("{host} answered {answered}"))
+    if text.contains("dns error: ") && text.contains("failed to lookup address") {
+        return Some(format!("{host} did not resolve"));
+    }
+    let code = [
+        "HTTP status server error (",
+        "kind: Status(",
+        "The requested URL returned error: ",
+    ]
+    .iter()
+    .find_map(|said| text.split_once(said)?.1.get(..3))
+    .filter(|code| code.starts_with('5') && code.bytes().all(|b| b.is_ascii_digit()))?;
+    Some(format!("{host} answered {code}"))
 }
 
 /// `host` when it names a public host.

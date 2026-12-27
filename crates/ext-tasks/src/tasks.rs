@@ -937,7 +937,7 @@ pub(crate) async fn create_repair(
     project_id: i64,
     title: String,
     brief: String,
-    objective: TaskObjective,
+    objectives: Vec<TaskObjective>,
     runner: Option<Runner>,
 ) -> Result<i64, Refusal> {
     insert_task(NewTask {
@@ -948,7 +948,7 @@ pub(crate) async fn create_repair(
         mode: TaskMode::Automated,
         issue: None,
         runner,
-        objectives: vec![objective],
+        objectives,
         blocked_by: Vec::new(),
         approved_by: Some(brief_review::CREATE_READY),
     })

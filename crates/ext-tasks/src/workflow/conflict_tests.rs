@@ -193,7 +193,7 @@ async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_re
     reviewer.review.draft = Some(Draft {
         head: commit(HEAD),
         needs_evidence: true,
-        reviewed: false,
+        reviewed: true,
         rejection: None,
         ci: None,
         ready: false,
@@ -304,12 +304,38 @@ async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_
         [Some(commit(HEAD)), Some(commit(HEAD))]
     );
     assert!(publish::already_published(task, &head).await.unwrap());
+    // The review of B went out at once, though its objective needs hosted CI. The refresh leaves the running turn alone.
+    assert_eq!(rounds(task).await, 1);
+    {
+        let prompts = fake.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains(&format!("review checked commit {}", head.as_str())));
+    }
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let waiting = workflow.review.draft.unwrap();
+    assert!(waiting.needs_evidence && !waiting.reviewed);
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { run_id, .. },
+        handoffs,
+        ..
+    }) = workflow.step
+    else {
+        panic!("the reviewer was sent")
+    };
+    // Its verdict frees the conflict, still without any CI on B.
+    let sent = fake.request_ids.lock().unwrap()[1];
+    let thread = format!("{}{sent}", orbit_proto::rpc::REVIEW_THREAD);
+    let receipt = ReceiptFile::Present(reviews::approval_of(&head).to_string());
+    let finished = tests::observation(&thread, "review-finished", tests::finished(&run_id));
+    assert!(tests::apply(task, &finished).await);
+    let (settled, files) = tests::settled(&run_id, &[(handoffs.last().unwrap(), receipt)]);
+    let done = tests::observation(&thread, "review-settled", settled);
+    assert!(tests::apply_with(task, &done, &files).await);
+    assert_eq!(event(&fake, task).await, ConflictCheck::Started);
     assert_eq!(rounds(task).await, 2);
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let round = workflow.merge_round.unwrap();
     assert_eq!((round.head, round.base), (head, next.base_tip));
-    assert_eq!(fake.prompts.lock().unwrap().len(), 2);
-    assert!(fake.prompts.lock().unwrap()[1].contains("GitHub confirmed a merge conflict"));
 }
 
 /// The push of a round's checked commit landed, but GitHub failed the edit of the pull request's text. Resolve conflicts

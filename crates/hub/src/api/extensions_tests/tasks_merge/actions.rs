@@ -93,6 +93,8 @@ pub(super) struct Actions {
     pub base: Vec<(&'static str, &'static str)>,
     /// The log of the base branch's red jobs, unless they fail as the head's own do.
     pub base_log: Option<String>,
+    /// The log of one red job of the base branch, before [`Actions::base_log`].
+    pub base_logs: HashMap<&'static str, String>,
     /// The log of the attempt before the one the base branch shows.
     pub base_earlier: Option<String>,
     /// GitHub fails each read of another pull request's files while set.
@@ -272,7 +274,15 @@ fn peer(github: &GitHub, id: u64) -> Option<Peer> {
         Peer {
             head: sha,
             earlier: github.ci.base_earlier.clone(),
-            ..Peer::main(name, github.ci.base_log.as_ref().unwrap_or(&own))
+            ..Peer::main(
+                name,
+                github
+                    .ci
+                    .base_logs
+                    .get(name)
+                    .or(github.ci.base_log.as_ref())
+                    .unwrap_or(&own),
+            )
         }
     });
     github.ci.peers.iter().cloned().chain(base).nth(index)

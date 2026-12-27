@@ -85,7 +85,7 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 ### Review rounds have a limit
 
-Orbit starts a fresh read-only review alongside hosted checks for each published automated candidate. If any objective sets `requires_hosted_ci`, the reviewer waits for all checks to settle, even on failure. The Hub supplies Actions conclusions and bounded, redacted job log excerpts from the current attempt for that commit. Objective commands still run locally.
+Orbit starts a fresh read-only review alongside hosted checks for each published automated candidate. If any objective sets `requires_hosted_ci`, the review still starts at once, but the pull request becomes Ready only after Orbit verifies green GitHub Actions jobs on that commit. A commit status or a missing check never counts for them. Objective commands still run locally.
 
 The first review covers the whole change and numbers each blocker (`F1`, `F2`), with a condition that shows when it is resolved. Each later review gets only the unresolved findings and the changes since the last reviewed commit. It decides every listed finding and can add only regressions that the repair introduced or exposed. Changes that a merge brought in from the base branch alone are left out.
 
@@ -151,7 +151,7 @@ A job's name does not say whose failure it is: one job can test a whole workspac
 | **Related.** The change can cause it, and a complete read of recent work shows it nowhere else. | Wakes the implementer with only these failures. |
 | **Unrelated or shared.** No changed path reaches it, or the base branch or an unrelated pull request fails the same way. | Has GitHub run the failed jobs once more, without waking anyone. When the base branch's latest commit fails every check the same way, waits for its shared repair instead. An earlier attempt or commit that failed this way does not count here. |
 | **Infrastructure.** The job stopped before any repository code ran, and its log names a GitHub or network outage. | Uses the same single rerun. |
-| **External service.** An unrelated test's own output names a public host that answered a 5xx status or did not resolve, in both attempts. | Uses the same single rerun, then flags `check_failed` instead of opening a repair. |
+| **External service.** The error that ended an unrelated test names a public host that answered a 5xx status or did not resolve, in both attempts. | Uses the same single rerun, then flags `check_failed` instead of opening a repair. |
 | **Uncertain.** Evidence is missing or contradicts itself. | Flags `check_failed` with the failures, job links and both reasons. |
 
 Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request is held and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. [One repair task](#repeated-failures-have-one-repair) then works on it for every affected pull request.
@@ -162,7 +162,7 @@ The scope of a change comes from the repository's own planner. A repository whos
 
 ### Repeated failures have one repair
 
-A failure that a pull request did not cause, and that came back after its rerun, gets one repair task per repository. Every other pull request with the same failure waits for that task. Another test of the same job has its own repair. An active shared repair of the base branch that covers the failure is used instead of a new task, and a red base branch leaves each failure with the task that already repairs it.
+A failure that a pull request did not cause, and that came back after its rerun, gets one repair task per repository. Every other pull request with the same failure waits for that task. Another test of the same job has its own repair. An active shared repair of the base branch that covers the failure is used instead of a new task, and a red base branch leaves each failure with the task that already repairs it. A check that only an external service failed opens no repair.
 
 - **Links.** Each affected task names its repair in its attention message. The repair's brief lists the affected pull requests.
 - **The hold.** It covers every head of the pull request and every way to merge it. Green CI, a newer head or an explanation in a delivery does not end it. The implementer of an affected task is never asked to repair the failure, and still gets review findings and failures of its own change.

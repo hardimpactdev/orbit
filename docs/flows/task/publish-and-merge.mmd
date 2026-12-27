@@ -200,7 +200,7 @@ sequenceDiagram
       %%> - Related: the failure names a changed file, or its package or suite owns, reads, builds against or tests a changed path, and the 24 hours were read in full without a match.
       %%> - Unrelated: no changed path reaches its package. Shared: other work fails the same way, and the failure names no changed file.
       %%> - Infrastructure: the job ended before the repository's code ran, and its log names a GitHub or network outage. An unknown action, or a setup failure without that evidence, is uncertain.
-      %%> - A failed test keeps the external service its own output names: a public host that answered a 5xx status or did not resolve. A network word without a host, a local or reserved address and the output of another test prove nothing. It changes nobody's attribution.
+      %%> - A failed test keeps the external service that its own panic message reports as the error: a public host that answered a 5xx status or did not resolve. A status the test only wanted, a warning beside the panic, a network word without a host, a local or reserved address and the output of another test prove nothing. It changes nobody's attribution.
       %%> - Uncertain: anything else, such as a missing scope without a match, a changed file whose failure other work has too, a job cut off after its checkout, or history that could not be read in full without a match.
       alt at least one related failure and fewer than two post-publication repairs
         G->>D: Record one fixup with only the related failures, redacted logs and independent findings for this head
@@ -208,8 +208,8 @@ sequenceDiagram
       else no related failure · base branch tip fails every check the same way
         G->>D: Hold without spending a task repair round
         %%> - The job that fails the check on the tip now must fail the same way. The same job red with another failure, or an earlier attempt or push that failed this way, is history only. The logs of those jobs alone decide whether a waiting pull request is released, however much of the other recent work was read. When the base branch recovers, each failure is attributed again: the recovery itself wakes nobody.
-        %%> - A shared repair keeps the failures it was opened for (`task_main_repairs.signatures`). They alone are its task's work, whatever else that check shares. A failure that already has a repair stays with that task: the new repair gets only the others, its brief names the rest with their tasks, and none opens when each has its own.
-        %%> - Failures that an external service caused, by the proof below, open no shared repair.
+        %%> - A shared repair keeps the failures it was opened for (`task_main_repairs.signatures`). They alone are its task's work, whatever else that check shares. The base branch's own job decides them, also those this pull request does not show. A failure that already has a repair stays with that task: the new repair gets only the others, its brief names the rest with their tasks and quotes no job output, and none opens when each has its own. A failure that appears while the check's repair works gets one task beside it.
+        %%> - Each check decides for itself. One that only an external service failed, by the proof below, opens no repair and flags needs_attention beside a check that waits for one.
       else any other failure uncertain
         G->>D: Leave the merge queue · flag needs_attention · check_failed<br/>failures · job links · scope and history reasons
         %%> - A queued head leaves GitHub's merge queue before attention, a claim, a hold or the repair a task:start gives. When GitHub refuses, or shows another head than the published one, nothing is recorded and a start fails.
@@ -234,14 +234,14 @@ sequenceDiagram
           %%> What it does:
           %%> - The repair is a `todo` task with one objective, the failure, its job links and findings quoted as data, and the list of affected pull requests, which the Hub keeps up to date. A failure on macOS runs on a macOS template the Project has used, unless the Project places its tasks itself.
           %%> - Each affected task shows its repair as an `orbit://task` link in its attention message, without a `problem` while the repair is at work.
-          %%> - The repair's own pull request is not held for its failure, which counts as related there. It opens no other repair: it waits for an active one, or takes on a failure nobody repairs, once it only waits for its pull request. That adds the objective `repair-<repair>`, the evidence and one round, so no earlier approval admits it, and a merge counts for that failure only when an approval of the merged head covers the objective. Two repairs that would wait for each other ask a person to cancel one.
+          %%> - The repair's own pull request is not held for its failure, which counts as related there. It opens no other repair: it waits for an active one, or takes on a failure nobody repairs, once it only waits for its pull request, also within a fix-up round whose request stays open. That adds the objective `repair-<repair>`, the evidence and one round, so no earlier approval admits it, and a merge counts for that failure only when an approval of the merged head covers the objective. Two repairs that would wait for each other ask a person to cancel one.
           opt the repair task ended without a proven merge
             G->>D: Flag needs_attention on each affected task · the hold stays
             %%> - task:start on an affected task opens one replacement for the same failure and starts no implementer. While a repair is at work it refuses with `tasks.not_ready`. The hold decides this, whatever the attention message says, also one an earlier version wrote. Only a question about another failure still gives that one to the implementer.
           end
           opt the repair's delivery proves a cause outside the repository
             G->>D: Settle the repair as outside · end its holds
-            %%> - A line of the latest delivery's `verification_summary` starts with `ci-outside-repository-<repair> proven:` and the proof. The reviewer gets that claim to verify against the recorded evidence, and confirms it by starting the evidence of objective `repair-<repair>` with `ci-outside-repository-<repair> confirmed:`. Only the latest review counts, made after that delivery, of exactly its commit. A mention in a sentence, an earlier or carried approval and one that does not confirm leave the hold.
+            %%> - A line of the latest delivery's `verification_summary` starts with `ci-outside-repository-<repair> proven:` and the proof. The reviewer gets that claim to verify against the recorded evidence, and confirms it by starting the evidence of objective `repair-<repair>` with `ci-outside-repository-<repair> confirmed:`. A repair of the base branch has one objective for its check and confirms there; the number still names exactly one failure. Only the latest review counts, made after that delivery, of exactly its commit. A mention in a sentence, an earlier or carried approval and one that does not confirm leave the hold.
             %%> - Both statements are kept redacted and never logged. They answer only the pull requests that waited then: the same test failing again is a new failure with its own repair. No operator action ends a hold.
           end
           G->>GH: Read the repair's merge and the default branch · confirm that the branch contains it
@@ -250,13 +250,13 @@ sequenceDiagram
           opt the published head does not contain the merge
             G->>GH: Update the branch from the default branch, once per head and only from that head
             %%> - Only while the task just waits with an approval that a clean update can carry. The carried approval, or a new review, and the new head's own CI decide as for any update.
-            %%> - When GitHub refuses, shows no new head for an hour, or the approval cannot follow the new head, needs_attention asks for a task:start, also after a restart. Its round only takes in the default branch, with the findings of an open review: it names the landed merge and tells the implementer not to diagnose or repair the failure. GitHub's own merge of the default branch into the published head becomes the published head without an approval, and the task delivers it for a new review. Any other commit refuses with `tasks.pull_request_head_mismatch`.
+            %%> - When GitHub refuses, shows no new head for an hour, or the approval cannot follow the new head, needs_attention asks for a task:start, also after a restart. Its round only takes in the default branch, with the findings of an open review: it names the landed merge and tells the implementer not to diagnose or repair the failure. GitHub's own merge of the default branch into the published head becomes the published head without an approval, and the task delivers it for a new review: with nothing left to push, the checked delivery becomes the draft at once. A fix-up round goes on with its own request. Any other commit refuses with `tasks.pull_request_head_mismatch`.
           end
           G->>D: End exactly this failure's hold once the published head contains the merge
           %%> - Another held failure still holds. The same failure on a head with the repair starts over with that head's one rerun and, if it comes back, a new repair. On a head without it, the pull request is only updated.
         else another failure
           G->>D: Attribute it again · no second rerun for this head
-          %%> - A repeated infrastructure failure only flags needs_attention. So does the same test when its output names a failing external service in both attempts: no repair opens or is joined, and the usual checks decide. Proof in one attempt alone is a repeat.
+          %%> - A repeated infrastructure failure only flags needs_attention. So does the same test when its panic reports a failing external service in both attempts: no repair opens or is joined, and the usual checks decide. Proof in one attempt alone is a repeat.
         end
       else two repairs already ran
         G->>D: Flag needs_attention<br/>review_limit · keep draft and findings

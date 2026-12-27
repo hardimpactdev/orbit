@@ -122,11 +122,20 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if group.objectives.is_none() {
         return Ok(());
     }
-    let Some(review) = workflow::publication(task).await? else {
+    let Some(mut review) = workflow::publication(task).await? else {
         return Ok(());
     };
-    if already_published(task, &review.commit).await? {
-        return Ok(());
+    if let Some(recorded) = pull_request(task)
+        .await?
+        .filter(|pull| pull.commit == review.commit)
+    {
+        if !review.draft {
+            return Ok(());
+        }
+        // The task delivered the head its pull request has, such as GitHub's own update of the branch. Nothing is left to
+        // push, and the checked delivery still becomes a draft with a review of its own.
+        review.pull_request = Some(recorded.number);
+        return finish_pushed(host, task, review, Some(recorded)).await;
     }
     // A release starts only on an awake task instance; nothing counts as published meanwhile. The end of the wake
     // starts a publication that should publish.

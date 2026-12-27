@@ -824,14 +824,15 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
         let recovered = settled(&app, id, task).await;
         assert_eq!(recovered.result.unwrap()["outcome"], "already_published");
-        assert_eq!(runs(&s,rpc::kind::TASK_TURN).len(),1);
+        crate::extensions::settle_background().await;
+        // The review starts while hosted CI still runs.
+        assert_eq!(runs(&s,rpc::kind::TASK_TURN).len(),2);
         github.lock().unwrap().moved_green=true;
         let queue=app.resolve::<dyn TaskMergeQueue>().await;
         queue.task_published(task).await.unwrap();
         let review = runs(&s, rpc::kind::TASK_TURN).pop().unwrap();
         let prompt=review["prompt"].as_str().unwrap();
-        assert!(prompt.contains("verified checkout") && prompt.contains("attempt 1"));
-        assert!(!prompt.contains("syntheticprivatevalue"));
+        assert!(prompt.contains("runs alongside this review"));
         assert!(
             review["prompt"]
                 .as_str()
@@ -2081,6 +2082,87 @@ pub(super) async fn checked_publication(
     park_refused(app, task, instance).await;
 }
 
+/// An objective that needs hosted CI: the review of a published draft starts while CI is pending, also on a draft an
+/// earlier Hub saved with an unsent reviewer. Its verdict waits for verified green jobs to make the draft Ready, or
+/// returns its findings at once.
+async fn hosted_draft_reviewed_beside_ci(approves: bool) {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), fixup_conflict_node, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
+        db::sql("UPDATE tasks SET objectives=json_set(objectives,'$[0].requires_hosted_ci',json('true')) WHERE id=?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        accepted(&s, "issue_comment", &fix_comment(70, &format!("/fix {REQUEST}")), "scheduled").await;
+        crate::api::tests::task_settled(&app, task).await;
+        checked_publication(&app, &s, task, instance, MOVED).await;
+        landed_draft(task, &github).await;
+        db::sql("UPDATE task_workflows SET state=json_set(state,'$.review.draft.needs_evidence',json('true')) WHERE task_id=?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        // Actions still runs on the head.
+        reconcile::tick().await;
+        crate::extensions::settle_background().await;
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["target"]["commit"], MOVED);
+        let verdict = if approves {
+            json!({"commit":MOVED, "verdict":"approved", "blocking_findings":[], "title":"Fix", "body":"Reviewed",
+                "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]})
+        } else {
+            json!({"commit":MOVED, "verdict":"changes_requested",
+                "blocking_findings":[{"category":"regression","description":"Handle empty checkout paths."}]})
+        };
+        observe(&s, instance, "mcp:review:reviewer", verdict).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, task).await;
+        reconcile::tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        if !approves {
+            assert_eq!(turns.len(), 3, "the findings do not wait for CI");
+            assert!(turns[2]["prompt"].as_str().unwrap().contains("Handle empty checkout paths."));
+            return;
+        }
+        assert_eq!(turns.len(), 2);
+        // Green without an Actions job of this head keeps the draft.
+        let refresh = async || {
+            reconcile::tick().await;
+            crate::extensions::settle_background().await;
+        };
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = Some(json!({"total_count":0,"check_runs":[]}));
+            gh.status_page = Some(json!({"sha":MOVED,"total_count":1,"statuses":[{"context":"test","state":"success"}]}));
+        }
+        refresh().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = None;
+            gh.status_page = None;
+            gh.moved_green = true;
+            gh.actions = vec![("verify","completed",Some("success"))];
+            gh.logs.insert("verify", Ok("verified".into()));
+        }
+        refresh().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 1);
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 2, "no second review");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hosted_draft_approved_before_ci_becomes_ready_on_verified_green_without_a_second_review() {
+    hosted_draft_reviewed_beside_ci(true).await;
+}
+
+#[tokio::test]
+async fn hosted_draft_rejected_before_ci_returns_findings_at_once() {
+    hosted_draft_reviewed_beside_ci(false).await;
+}
+
 async fn conflicted_fixup(correction: bool) {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), fixup_conflict_node, Some(TRUSTED));
@@ -2492,7 +2574,7 @@ async fn start_task(app: &Application, s: &TestState, task: i64) -> db::Operatio
 /// along.
 #[tokio::test]
 async fn a_start_after_the_landing_only_takes_in_the_default_branch() {
-    for case in ["ready", "waits for evidence", "rejected"] {
+    for case in ["ready", "waits for evidence", "rejected", "fix-up draft"] {
         let github = MockGitHub::default();
         let app = merge_app_with(
             Arc::clone(&github),
@@ -2502,7 +2584,10 @@ async fn a_start_after_the_landing_only_takes_in_the_default_branch() {
         app.scope(async || {
             let s = state(&app).await;
             let task = red_ci_task(&s, &github).await;
-            if case != "ready" {
+            if case == "fix-up draft" {
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+                red_ci::reviewed_fixup(task, "Name the port in the error").await;
+            } else if case != "ready" {
                 github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
                 let rejection = if case == "rejected" {
                     db::sql("UPDATE task_handoffs SET receipt = ?3 WHERE task_id = ?1 AND commit_sha = ?2 AND kind = 'review'")
@@ -2515,10 +2600,14 @@ async fn a_start_after_the_landing_only_takes_in_the_default_branch() {
                 } else {
                     None
                 };
-                db::sql("UPDATE task_workflows SET state = json_set(state, '$.review.draft', json(?2)) WHERE task_id = ?1")
+                // An earlier Hub kept the reviewer back until CI settled.
+                let step = json!({"Agent": {"id": task, "candidate": HEAD, "nudged": false, "turn": {"Pending":
+                    {"request_id": uuid::Uuid::now_v7(), "prompt": "Review", "event_id": null}}}});
+                db::sql("UPDATE task_workflows SET state = json_set(state, '$.review.draft', json(?2), '$.step', json(?3)) WHERE task_id = ?1")
                     .unwrap().bind(task)
                     .bind(json!({"head": HEAD, "needs_evidence": case == "waits for evidence",
                         "reviewed": case == "rejected", "ci": null, "rejection": rejection}).to_string())
+                    .bind(step.to_string())
                     .statement().await.unwrap();
             }
             // A failed job keeps the draft from its reviewer.
@@ -2547,6 +2636,11 @@ async fn a_start_after_the_landing_only_takes_in_the_default_branch() {
                 assert!(!prompt.contains(part), "{case}: {part}: {prompt}");
             }
             assert_eq!(prompt.contains("Fix checkout validation"), case == "rejected", "{case}");
+            assert_eq!(prompt.contains("Name the port in the error"), case == "fix-up draft", "{case}");
+            if case == "fix-up draft" {
+                let rounds = repairs(&s, task).await;
+                assert_eq!((&rounds[0]["source"], &rounds[0]["completed"]), (&json!("review:5"), &json!(false)));
+            }
             assert_eq!(red_ci::waiters().await.len(), 1, "the hold stands until a head has the repair");
         })
         .await;
@@ -2604,6 +2698,122 @@ async fn an_update_the_approval_cannot_follow_is_reviewed_again() {
         assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
     })
     .await;
+}
+
+/// Runs the task's round on GitHub's update of its branch: the check, the review and the turns.
+fn updated_head_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        rpc::kind::TASK_TURN => {
+            let review = params["prompt"]
+                .as_str()
+                .unwrap()
+                .starts_with("Independently review");
+            let thread = if review {
+                "mcp:review:reviewer"
+            } else {
+                "implementer"
+            };
+            Ok(json!({"thread_id": thread, "run_id": params["request_id"]}))
+        }
+        _ => feedback_node_order(kind, params),
+    }
+}
+
+/// The task delivers exactly the head GitHub made of its branch. Nothing is left to push: the delivery is checked, becomes a
+/// draft, has a review of its own and is admitted on its own green CI, also when a restart cuts its publication off.
+#[tokio::test]
+async fn a_delivered_update_is_checked_reviewed_and_admitted() {
+    for case in ["ready", "cut off", "fix-up draft"] {
+        let cut_off = case == "cut off";
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), updated_head_order, Some(TRUSTED));
+        app.scope(async || {
+            let s = state(&app).await;
+            let (task, instance) = feedback_task(&s, &github).await;
+            // The other pull requests of the fixture stay out of the queue.
+            for number in [62, 63] {
+                github.lock().unwrap().pulls.get_mut(&number).unwrap()["draft"] = json!(true);
+            }
+            landed_repair(&s, task, Some(HEAD)).await;
+            {
+                let mut github = github.lock().unwrap();
+                let pull = github.pulls.get_mut(&61).unwrap();
+                pull["head"]["sha"] = json!(MOVED);
+                pull["mergeable"] = json!(true);
+                github.contains = vec![(LANDED.to_owned(), MOVED.to_owned()), (BASE.to_owned(), BASE.to_owned())];
+                github.parents.insert(MOVED, vec![HEAD, BASE]);
+            }
+            db::sql("UPDATE task_failure_waiters SET refreshed_head = ?1, refreshed_at = ?2")
+                .unwrap().bind(HEAD).bind(db::ts(Utc::now() - TimeDelta::hours(2))).statement().await.unwrap();
+            if case == "fix-up draft" {
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+                red_ci::reviewed_fixup(task, "Name the port in the error").await;
+            } else {
+            // A pull request that Orbit marked ready keeps the draft it came from.
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.review.draft', json(?2)) WHERE task_id = ?1")
+                .unwrap().bind(task)
+                .bind(json!({"head": HEAD, "needs_evidence": false, "reviewed": true, "ci": "Green", "ready": true}).to_string())
+                .statement().await.unwrap();
+            }
+            reconcile::tick().await;
+            let started = start_task(&app, &s, task).await;
+            assert_eq!(started.status, db::Status::Succeeded, "{:?} {:?}", started.error_code, started.error);
+            assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
+            assert_eq!(github.lock().unwrap().pulls[&61]["draft"], true);
+
+            s.bus.agent().unwrap().hold_kind(action::INSTANCE_SLEEP_FROZEN);
+            github.lock().unwrap().pull_fails = cut_off;
+            observe(&s, instance, "implementer", json!({
+                "candidate_commit": MOVED, "check_results": [], "verification_summary": "Took in the default branch",
+                "objective_evidence": [{"id": "tests", "evidence": "Checked changes"}]
+            })).await;
+            let check = operations("tasks.check").await[0].id;
+            assert_eq!(settled(&app, check, task).await.status, db::Status::Succeeded);
+            crate::extensions::settle_background().await;
+            if cut_off {
+                assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1, "no review before its publication");
+                flagged_publication(&app, &s, task).await;
+                park_refused(&app, task, instance).await;
+                github.lock().unwrap().pull_fails = false;
+                db::sql("UPDATE tasks SET attention_reason = NULL, attention_message = NULL, attention_since = NULL WHERE id = ?1")
+                    .unwrap().bind(task).statement().await.unwrap();
+                crate::extensions::reconcile_runtime("tasks").await;
+                crate::extensions::settle_background().await;
+            }
+            // The publication and its review go out in the background.
+            for _ in 0..400 {
+                if runs(&s, rpc::kind::TASK_TURN).len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            crate::api::tests::task_settled(&app, task).await;
+            let turns = runs(&s, rpc::kind::TASK_TURN);
+            let shown = red_ci::task_brief(&s, task).await;
+            assert_eq!(turns.len(), 2, "{case}: {} {}", shown["status"], shown["attention"]);
+            assert!(turns[1]["prompt"].as_str().unwrap().contains(MOVED));
+            assert!(runs(&s, action::INSTANCE_TASK_EXPORT).is_empty(), "GitHub has the commit");
+            reconcile::tick().await;
+            assert!(github.lock().unwrap().enqueues.is_empty(), "not before its review");
+
+            observe(&s, instance, "mcp:review:reviewer", json!({"commit": MOVED, "verdict": "approved", "blocking_findings": [],
+                "objective_evidence": [{"id": "tests", "evidence": "Verified changes"}], "title": "Ready", "body": "Reviewed"})).await;
+            crate::extensions::settle_background().await;
+            reconcile::tick().await;
+            assert!(github.lock().unwrap().enqueues.is_empty(), "not before its own green CI");
+            github.lock().unwrap().moved_green = true;
+            for _ in 0..3 {
+                reconcile::tick().await;
+                for op in operations("tasks.pr_merge").await {
+                    settled(&app, op.id, task).await;
+                }
+            }
+            assert!(red_ci::waiters().await.is_empty());
+            assert!(repairs(&s, task).await.iter().all(|round| round["completed"] == true), "{case}");
+            assert_eq!(github.lock().unwrap().enqueues, [61], "{case}");
+        })
+        .await;
+    }
 }
 
 /// A clean merge whose context lines changed is one the approval does not follow. The compared head asks at once.

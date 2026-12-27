@@ -44,9 +44,9 @@ function page(window, placements) {
   return vm.createContext({ window, globalThis: window, document, MutationObserver, TextEncoder });
 }
 
-test('area scripts mount only available charts once in any load order', () => {
-  const task = readFileSync(new URL('../flows-data/task.js', import.meta.url), 'utf8');
-  const instance = readFileSync(new URL('../flows-data/instance.js', import.meta.url), 'utf8');
+test('chart scripts mount only available charts once in any load order', () => {
+  const task = readFileSync(new URL('../flows-data/task/start.js', import.meta.url), 'utf8');
+  const instance = readFileSync(new URL('../flows-data/instance/create.js', import.meta.url), 'utf8');
   for (const scripts of [
     [BUNDLE, ADAPTER, task, instance],
     [instance, ADAPTER, task, BUNDLE],

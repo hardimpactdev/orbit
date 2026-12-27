@@ -11,9 +11,11 @@ use std::fmt::{self, Write as _};
 use laravel::db::{Query, default_connection};
 use orbit_extension::{
     Host, HostResult, Refusal,
-    ci::FailureSignature,
+    ci::{FailedCheckRun, FailedJob, FailureSignature},
     task_groups::{ReadyTaskGroup, TaskGroups},
 };
+
+use orbit_proto::instance_check::Commit;
 
 use super::{
     TASKS,
@@ -190,6 +192,8 @@ pub(super) async fn hold(
         .iter()
         .filter(|check| check.concrete())
         .map(|check| check.name)
+        // No task repairs what an external service failed, whatever the other checks need.
+        .filter(|check| !attribution.is_some_and(|found| found.only_service(check)))
         .collect();
     checks.sort_unstable();
     checks.dedup();
@@ -243,32 +247,13 @@ pub(super) async fn hold(
         });
     }
 
-    // Read job logs before the transaction, only for repairs that can open.
-    let mut drafts = Vec::new();
+    // Read the base branch's jobs before the transaction: its own failures decide who repairs what, not only those that
+    // this pull request shows too.
+    let mut reads = Vec::with_capacity(checks.len());
     for &check in &checks {
-        if active(project, red.base_branch, check).await?.is_none()
-            && spent(project, red.base_branch, &base_sha, check)
-                .await?
-                .is_none()
-        {
-            let job = actions(&runs).find(|run| run.name == check && run.failed());
-            let log = match (red.repository_id, job.and_then(CheckRun::job)) {
-                (Some(repository), Some(job)) => {
-                    Some(red_ci::job_log(host, project, repository, job).await)
-                }
-                _ => None,
-            };
-            let details = job
-                .and_then(|run| run.details_url.as_deref())
-                .map(str::to_owned);
-            drafts.push(Draft {
-                check,
-                details,
-                log,
-            });
-        }
+        let run = actions(&runs).find(|run| run.name == check && run.failed());
+        reads.push(read_base(host, red, attribution, &base_sha, check, run).await);
     }
-    let groups = Groups;
     let mut repairs = Vec::with_capacity(checks.len());
     let mut exhausted = false;
     // One transaction on the Hub's one connection: concurrent pull requests never open a second repair.
@@ -277,45 +262,21 @@ pub(super) async fn hold(
         project,
         Box::pin(async {
             let mut opened = false;
-            for &check in &checks {
-                let task = if let Some(task) = active(project, red.base_branch, check).await? {
-                    task
-                } else if let Some(task) = spent(project, red.base_branch, &base_sha, check).await?
-                {
-                    // The task stays held, so pull requests the failure does not concern spend no rounds on it.
-                    tracing::warn!(
-                        project,
-                        branch = red.base_branch,
-                        check,
-                        task,
-                        "Shared repairs of a check still red on the base branch are spent"
-                    );
-                    exhausted = true;
-                    task
-                } else {
-                    opened = true;
-                    open(
-                        &groups,
-                        project,
-                        red.base_branch,
-                        &base_sha,
-                        check,
-                        attribution.map(|found| found.signatures(check)),
-                        &mut drafts,
-                    )
-                    .await?
+            for read in &reads {
+                let base = BaseTip {
+                    project,
+                    branch: red.base_branch,
+                    sha: &base_sha,
                 };
-                repairs.push((check.to_owned(), task));
-                // The failures of this check that have a repair of their own.
-                if let Some(found) = attribution {
-                    for signature in found.signatures(check) {
-                        if let Some(other) = ownership::owner_of(project, &signature).await?
-                            && !repairs.contains(&(check.to_owned(), other))
-                        {
-                            repairs.push((check.to_owned(), other));
-                        }
-                    }
-                }
+                let settled = settle(&base, read, red.repository).await?;
+                opened |= settled.opened;
+                exhausted |= settled.exhausted;
+                repairs.extend(
+                    settled
+                        .tasks
+                        .into_iter()
+                        .map(|task| (read.check.to_owned(), task)),
+                );
             }
             Ok(opened)
         }),
@@ -380,81 +341,254 @@ async fn resolve(project: i64, branch: &str, check: &str, sha: &str) -> HostResu
     Ok(())
 }
 
-/// What a repair of `check` is written from, read before its transaction.
-struct Draft<'a> {
+/// The tip of a red base branch.
+struct BaseTip<'a> {
+    project: i64,
+    branch: &'a str,
+    sha: &'a str,
+}
+
+/// What fails in one red check of the base branch, read before its repairs open.
+struct Read<'a> {
     check: &'a str,
     details: Option<String>,
     log: Option<String>,
+    /// The failures that a repository change can repair. `None` when nothing names them.
+    failures: Option<Vec<FailureSignature>>,
+    /// Whether the job's own log names every failure of it, and an external service none.
+    whole: bool,
 }
 
-/// Opens the repair of `check`, for the failures `signatures` when they are known. A failure that a task repairs already
-/// ([`ownership`]) stays with that task: the new one gets only the others, and there is none when each has its own. The
-/// row keeps only the failures of the task it names, so no two tasks repair the same one. Called in the transaction that
-/// found no active repair.
-async fn open(
-    groups: &dyn TaskGroups,
-    project: i64,
-    branch: &str,
+/// Reads the job behind `run`, the red check `check` of the base branch's tip `sha`. Its own failures count beside those of
+/// the pull request, which can show fewer of them.
+async fn read_base<'a>(
+    host: &dyn Host,
+    red: &RedCi<'_>,
+    attribution: Option<&Attribution>,
     sha: &str,
-    check: &str,
-    signatures: Option<Vec<FailureSignature>>,
-    drafts: &mut Vec<Draft<'_>>,
-) -> HostResult<i64> {
-    let Some(index) = drafts.iter().position(|draft| draft.check == check) else {
-        // A repair of this check finished after this read drafted the others.
-        return Err(Refusal::conflict(
-            "tasks.main_repair.changed",
-            "The base branch's repairs changed. A later read retries.",
-        ));
-    };
-    let read = drafts.swap_remove(index);
+    check: &'a str,
+    run: Option<&CheckRun>,
+) -> Read<'a> {
+    let project = red.repository.project;
+    let job = run.and_then(CheckRun::job);
+    let (mut failed, mut log) = (None, None);
+    if let (Some(repository), Some(job)) = (red.repository_id, job) {
+        failed = failed_job(host, project, repository, sha, run, job).await;
+        log = Some(red_ci::job_log(host, project, repository, job).await);
+    }
+    let own = failed
+        .iter()
+        .flat_map(|job| &job.failures)
+        .collect::<Vec<_>>();
+    let mut failures: Vec<FailureSignature> = own
+        .iter()
+        .filter(|failure| failure.outage.is_none())
+        .map(|failure| failure.signature.clone())
+        .collect();
+    for signature in attribution.map_or_default(|found| found.signatures(check)) {
+        if !failures.contains(&signature) {
+            failures.push(signature);
+        }
+    }
+    Read {
+        check,
+        details: run.and_then(|run| run.details_url.clone()),
+        log,
+        whole: failed.as_ref().is_some_and(|job| job.complete)
+            && own.iter().all(|failure| failure.outage.is_none()),
+        failures: (failed.is_some() || attribution.is_some()).then_some(failures),
+    }
+}
+
+async fn failed_job(
+    host: &dyn Host,
+    project: i64,
+    repository: u64,
+    sha: &str,
+    run: Option<&CheckRun>,
+    job: u64,
+) -> Option<FailedJob> {
+    let check = run?;
+    let read = host
+        .github_failed_attempt(
+            project,
+            repository,
+            Commit::parse(sha)?,
+            check.workflow_run()?,
+            vec![FailedCheckRun {
+                job,
+                name: check.name.clone(),
+                conclusion: check.conclusion.clone()?,
+            }],
+        )
+        .await
+        .ok()?;
+    read.jobs.into_iter().next()
+}
+
+/// Who repairs one red check.
+#[derive(Default)]
+struct Settled {
+    tasks: Vec<i64>,
+    opened: bool,
+    exhausted: bool,
+}
+
+/// Gives each failure of a red check its one task. A failure that a task repairs already ([`ownership`]) stays there. The
+/// others get one new task, also beside the check's active repair, and there is none when each has its own. The check's row
+/// keeps only the failures of the task it names, so no two tasks repair the same one.
+async fn settle(
+    base: &BaseTip<'_>,
+    read: &Read<'_>,
+    repository: &super::Repository,
+) -> HostResult<Settled> {
+    let project = base.project;
+    let mut settled = Settled::default();
     let mut taken = Vec::new();
     let mut free = Vec::new();
-    for signature in signatures.iter().flatten() {
+    for signature in read.failures.iter().flatten() {
         match ownership::owner_of(project, signature).await? {
             Some(task) => taken.push((signature.clone(), task)),
             None => free.push(signature.clone()),
         }
     }
-    let (task, signatures) = match taken.first() {
-        Some(&(_, owner)) if free.is_empty() => {
-            let of_owner = taken.iter().filter(|(_, task)| *task == owner);
-            (
-                owner,
-                Some(of_owner.map(|(found, _)| found.clone()).collect()),
-            )
+    for &(_, task) in &taken {
+        if !settled.tasks.contains(&task) {
+            settled.tasks.push(task);
         }
-        _ => {
-            let only = (!taken.is_empty()).then_some((&free[..], &taken[..]));
-            let draft = draft(
-                branch,
-                sha,
-                check,
-                (read.details.as_deref(), read.log.as_deref()),
-                only,
+    }
+    let named = !taken.is_empty() || !free.is_empty();
+    if let Some(task) = active(project, base.branch, read.check).await? {
+        if !settled.tasks.contains(&task) {
+            settled.tasks.push(task);
+        }
+        // A row without failures is a repair of the whole check.
+        if row_failures(project, base.branch, read.check)
+            .await?
+            .is_none()
+        {
+            return Ok(settled);
+        }
+        let mut fresh = Vec::new();
+        for signature in free {
+            if ownership::left_open(project, &signature).await? {
+                // Its own repair ended without landing. A person starts the next one.
+                settled.exhausted = true;
+            } else {
+                fresh.push(signature);
+            }
+        }
+        if !fresh.is_empty() {
+            let seen = format!(
+                "is red in check {:?} on branch {:?} at commit {}{}",
+                crate::receipt::clip(read.check, 256),
+                crate::receipt::clip(base.branch, 256),
+                base.sha,
+                read.details
+                    .as_deref()
+                    .map_or_default(|url| format!(": {}", crate::receipt::clip(url, 1024))),
             );
-            let task = groups.create_ready(project, draft).await?;
-            ownership::hand_over(project, &free, task).await?;
-            (task, signatures.map(|_| free))
+            let task = ownership::open_for_base(repository, &fresh, &seen).await?;
+            settled.tasks.push(task);
+            settled.opened = true;
         }
-    };
-    let signatures = signatures
+        return Ok(settled);
+    }
+    if named && free.is_empty() {
+        let owner = taken[0].1;
+        let failures = taken
+            .iter()
+            .filter(|(_, task)| *task == owner)
+            .map(|(signature, _)| signature.clone())
+            .collect();
+        record(base, read.check, owner, Some(failures)).await?;
+        settled.opened = true;
+        return Ok(settled);
+    }
+    if let Some(task) = spent(project, base.branch, base.sha, read.check).await? {
+        // The task stays held, so pull requests the failure does not concern spend no rounds on it.
+        tracing::warn!(
+            project,
+            branch = base.branch,
+            check = read.check,
+            task,
+            "Shared repairs of a check still red on the base branch are spent"
+        );
+        settled.exhausted = true;
+        settled.tasks.push(task);
+        return Ok(settled);
+    }
+    // What nobody can name in full may include a failure that another task repairs.
+    let mut others = taken;
+    if !read.whole {
+        for (signature, task) in ownership::owned_in_job(project, read.check).await? {
+            if !others.iter().any(|(known, _)| *known == signature) {
+                others.push((signature, task));
+            }
+        }
+    }
+    let split = !others.is_empty() || (named && !read.whole);
+    let draft = draft(
+        base.branch,
+        base.sha,
+        read.check,
+        // The job's output also shows what the others repair.
+        (
+            read.details.as_deref(),
+            read.log.as_deref().filter(|_| !split),
+        ),
+        split.then_some((&free[..], &others[..])),
+    );
+    let task = Groups.create_ready(project, draft).await?;
+    ownership::hand_over(project, &free, task).await?;
+    record(base, read.check, task, named.then_some(free)).await?;
+    settled.tasks.push(task);
+    settled.opened = true;
+    Ok(settled)
+}
+
+/// The failures of the check's active repair; `None` when it was opened for the whole check.
+async fn row_failures(
+    project: i64,
+    branch: &str,
+    check: &str,
+) -> HostResult<Option<Vec<FailureSignature>>> {
+    let text = sql("SELECT signatures FROM task_main_repairs
+         WHERE project_id = ?1 AND base_branch = ?2 AND check_name = ?3 AND finished_at IS NULL")?
+    .bind(project)
+    .bind(branch)
+    .bind(check)
+    .scalar::<Option<String>>()
+    .await
+    .map_err(database_error)?
+    .flatten();
+    Ok(text.map(|text| opened_for(Some(text))))
+}
+
+/// Records `task` as the active repair of `check`, for `failures` when they are known.
+async fn record(
+    base: &BaseTip<'_>,
+    check: &str,
+    task: i64,
+    failures: Option<Vec<FailureSignature>>,
+) -> HostResult<()> {
+    let failures = failures
         .map(|found| serde_json::to_string(&found))
         .transpose()
         .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
     sql("INSERT INTO task_main_repairs
              (project_id, base_branch, base_sha, check_name, task_id, signatures, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP)")?
-    .bind(project)
-    .bind(branch)
-    .bind(sha)
+    .bind(base.project)
+    .bind(base.branch)
+    .bind(base.sha)
     .bind(check)
     .bind(task)
-    .bind(signatures)
+    .bind(failures)
     .statement()
     .await
     .map_err(database_error)?;
-    Ok(task)
+    Ok(())
 }
 
 fn actions(runs: &[CheckRun]) -> impl Iterator<Item = &CheckRun> {
@@ -582,16 +716,25 @@ fn repair_brief(
                 .take(SHOWN)
                 .map(|(failure, task)| format!("{} (task {task})", named(failure)))
                 .collect();
-            (
+            let outcome = if list.is_empty() {
+                format!(
+                    "What fails check {check:?} on {branch:?} beside the failures that other tasks repair is gone."
+                )
+            } else {
                 format!(
                     "These failures of check {check:?} are gone from {branch:?}: {}.",
                     list.join(", ")
-                ),
+                )
+            };
+            let rest = if elsewhere.is_empty() {
+                "Report anything else the check shows, and leave it alone.".to_owned()
+            } else {
                 format!(
-                    "Limit the change to those failures. Other tasks repair the rest of the check, so leave these alone: {}.",
+                    "Other tasks repair these, so leave them alone: {}.",
                     elsewhere.join(", ")
-                ),
-            )
+                )
+            };
+            (outcome, format!("Limit the change to that. {rest}"))
         }
     };
     let mut brief = format!(
