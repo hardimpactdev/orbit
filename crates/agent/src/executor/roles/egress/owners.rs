@@ -528,7 +528,7 @@ struct Container {
 }
 
 impl Container {
-    /// The IPv4 addresses in `subnet`, without the gateway's, on the interfaces `include` accepts.
+    /// The IPv4 addresses in `subnet`, without the bridge address, on the interfaces `include` accepts.
     fn addresses(
         &self,
         gateway: Ipv4Addr,
@@ -602,7 +602,7 @@ impl Owners {
         listed: Vec<Container>,
         cfg: &Config,
         build: Option<&Build>,
-        gateway: Ipv4Addr,
+        bridge_gateway: Ipv4Addr,
         subnet: Ipv4Cidr,
     ) -> Self {
         let mut owners = Self::default();
@@ -615,7 +615,7 @@ impl Owners {
                     .filter(|_| ours)
                     .map(Owner::Instance)
             };
-            let addresses = container.addresses(gateway, subnet, |_| true);
+            let addresses = container.addresses(bridge_gateway, subnet, |_| true);
             if owner.is_some() && container.status == "Running" && addresses.is_empty() {
                 owners.awaiting_address = true;
             }
@@ -624,7 +624,7 @@ impl Owners {
             if owner == Some(Owner::Builder)
                 && (addresses.len() != 1
                     || addresses
-                        != container.addresses(gateway, subnet, |name| {
+                        != container.addresses(bridge_gateway, subnet, |name| {
                             container.on_bridge(name, &cfg.bridge)
                         }))
             {
