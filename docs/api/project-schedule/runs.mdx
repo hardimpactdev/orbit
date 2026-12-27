@@ -1,0 +1,36 @@
+---
+title: "project:schedule:runs"
+sidebarTitle: "project:schedule:runs"
+openapi: "/openapi.json GET /api/v1/projects/{project}/schedules/{schedule}/runs"
+description: "List the runs of a Project schedule, newest first."
+---
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Execution**: Reads the Hub database and returns `200 OK` with no node contact and no Operation. Runs are ordered by `created_at`, newest first.
+- **Query parameters** (unknown parameters are refused with `422 validation.failed`):
+  - `limit`: optional integer from `1` to `200` (default `50`).
+  - `cursor`: optional opaque cursor from the previous page's `meta.next_cursor`.
+- **Links**: `schedule_id` names the Instance's [Schedule](/api/schedule/show) and `operation_id` the [Operation](/api/operation/show). `task_id` and `workflow_run_id` are reserved for targets the Hub does not start yet.
+- **Text**: `summary` and `error` hold at most 500 characters, without the command, the Instance's environment values or credentials. Read the command's output with [`schedule:logs`](/api/schedule/logs).
+
+| `trigger` | Recorded when | `status` |
+| --- | --- | --- |
+| `manual` | [`project:schedule:run`](/api/project-schedule/run) reaches an Instance. | That of its `schedule.run` Operation (`queued`, `running`, `succeeded`, `failed`, `cancelled`), or `skipped`. |
+| `scheduled` | A node reports that the command ended. | `succeeded` or `failed`, as the command ended. |
+
+A node's report holds when the command ended, but not when or by what it was started. A `scheduled` run therefore repeats `finished_at` in `created_at` and `started_at`, and the end of a command started by hand is a `scheduled` run too.
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/runs"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
+| `422` | `validation.failed` | `limit` or `cursor` is invalid, or a query parameter is unknown. |
+| `500` | `internal` | Internal database error. |

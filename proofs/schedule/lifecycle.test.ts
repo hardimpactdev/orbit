@@ -97,6 +97,11 @@ test(
             [404, "not_found", "PUT", own + "/none", good],
             [404, "not_found", "GET", own + "/none"],
             [404, "not_found", "POST", own + "/none/enable"],
+            [404, "not_found", "POST", own + "/none/run"],
+            [404, "not_found", "GET", own + "/none/runs"],
+            [409, "schedule.target_unavailable", "POST", own + "/nightly-b/run"],
+            [422, "validation.failed", "POST", own + "/nightly-b/run", { idempotency_key: "no spaces" }],
+            [422, "validation.failed", "GET", own + "/nightly-b/runs?limit=0"],
             [404, "not_found", "GET", "/projects/no-such-project/schedules"],
             [404, "not_found", "POST", "/projects/no-such-project/schedules", good],
             ...[{ environments: [] }, { environments: ["staging"] }, { environments: ["development", "development"] }, { name: "Bad_Name" }, { spec: spec("true", "0 3 * * *") }, { spec: spec("true", "daily", 0) }, { target_kind: "task" }].map(
@@ -133,6 +138,22 @@ test(
           await until(`the timer to ${verb}`, 30, () => show(own.id).desired_timer_state === enabled);
           expect(units(inInstance, own.id)).toMatchObject({ enabled, active });
         }
+        // It runs by hand with its timer off: once per key, and the node reports the command's own end.
+        const nightly = `/projects/${slug}/schedules/nightly-b`;
+        const runs = () => ok("GET", nightly + "/runs").data;
+        expect(runs()).toEqual([]);
+        const key = { idempotency_key: "proof-run" };
+        const started = ok("POST", nightly + "/run", key).data;
+        expect(started).toMatchObject({ runs: [{ trigger: "manual", schedule_id: own.id }], unavailable: [] });
+        const [{ id: first, operation_id }] = started.runs;
+        await until("the manual run and its report", 30, () => runs().length === 2 && runs().every((r: any) => r.status === "succeeded"));
+        expect(runs().find((r: any) => r.trigger === "manual")).toMatchObject({ id: first, operation_id, error: null });
+        expect(runs().find((r: any) => r.trigger === "scheduled")).toMatchObject({ schedule_id: own.id, operation_id: null });
+        expect(ok("POST", nightly + "/run", key).data.runs).toMatchObject([{ id: first, operation_id }]);
+        expect(runs()).toHaveLength(2);
+        expect(text(nightly + "/runs")).not.toContain(digest);
+        expect(ok("GET", nightly).data.last_run_status).toBe("succeeded");
+        expect(units(inInstance, own.id)).toMatchObject({ enabled: "disabled", active: "inactive" });
         await run("DELETE", `${path}/${own.id}`, undefined, { kind: "schedule.destroy", node });
         expect(units(inInstance, own.id).files).toBe(0);
         script(w, node, "useradd --system --create-home proof-runner");

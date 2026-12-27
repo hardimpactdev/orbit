@@ -980,3 +980,103 @@ async fn a_schedule_left_out_of_a_release_is_enabled_by_itself(app: Application)
     );
     assert_operations_hold_none_of(&[SECRET]).await;
 }
+
+/// A run by hand of a Project schedule needs a live release, also installs units the release left out, and works while the
+/// Project schedule is disabled. An environment it no longer names is refused.
+#[laravel::test(app = unit_node)]
+async fn a_project_schedule_runs_by_hand_in_a_live_release_only(app: Application) {
+    let s = state(&app).await;
+    let i = production_instance(&s).await;
+    let (definition, id) = linked_schedule(i, "laravel-scheduler", sdb::desired::ENABLED).await;
+    let refused = async |definition: &sdb::ProjectSchedule| {
+        let done = super::run_project_schedule(&s, definition, Some("k"))
+            .await
+            .unwrap();
+        assert!(done.runs.is_empty());
+        done.unavailable[0].error_code
+    };
+    assert_eq!(refused(&definition).await, "schedule.target_unavailable");
+    release(i).await;
+    let elsewhere = sdb::ProjectSchedule {
+        environments: vec!["development".into()],
+        ..definition.clone()
+    };
+    assert_eq!(
+        refused(&elsewhere).await,
+        "schedule.project_schedule_inactive"
+    );
+    sdb::set_state(&id, status::FAILED, None, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(refused(&definition).await, "schedule.state_invalid");
+    sdb::set_state(&id, status::ACTIVE, None, Utc::now())
+        .await
+        .unwrap();
+
+    let started = super::run_project_schedule(&s, &definition, Some("k"))
+        .await
+        .unwrap();
+    assert!(started.unavailable.is_empty());
+    let op = started.runs[0].operation_id.clone().unwrap();
+    settle(&s, &json!({"id": op})).await;
+    let runs = sdb::list_project_schedule_runs(&definition.id, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "succeeded");
+    assert_eq!(on_node(&s, &id).await, timer_is("off"));
+    assert_operations_hold_none_of(&[SECRET]).await;
+}
+
+fn leaking_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| {
+            Err(orbit_proto::ActionError::coded(
+                "schedule.failed",
+                format!(
+                    "php artisan schedule:run --no-interaction --token={SECRET} | {ENV_SECRET} | API_TOKEN=abcd1234efgh {}",
+                    "x".repeat(2 * sdb::RUN_TEXT_MAX)
+                ),
+            ))
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A failed run keeps a bounded reason without the command, the Instance's environment or a credential.
+#[laravel::test(app = leaking_agent)]
+async fn a_failed_project_run_keeps_a_redacted_reason(app: Application) {
+    let s = state(&app).await;
+    let i = production_instance(&s).await;
+    release(i).await;
+    let environment = json!({"SERVICE_VALUE": ENV_SECRET});
+    db::instances::set_environment(i, environment.as_object().unwrap(), Utc::now())
+        .await
+        .unwrap();
+    let (definition, _) = linked_schedule(i, "laravel-scheduler", sdb::desired::DISABLED).await;
+    let started = super::run_project_schedule(&s, &definition, None)
+        .await
+        .unwrap();
+    settle(&s, &json!({"id": started.runs[0].operation_id})).await;
+    let run = sdb::list_project_schedule_runs(&definition.id, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error_code.as_deref(), Some("schedule.failed"));
+    assert!(run.finished_at.is_some());
+    let error = run.error.unwrap();
+    assert!(error.contains("[REDACTED]"), "{error}");
+    assert_eq!(error.chars().count(), sdb::RUN_TEXT_MAX);
+    for secret in [SECRET, ENV_SECRET, "abcd1234efgh"] {
+        assert!(!error.contains(secret), "{error}");
+    }
+    let shown = sdb::get_project_schedule(definition.project_id, &definition.name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.runs.last_run_status.as_deref(), Some("failed"));
+    assert_eq!(shown.runs.last_run_at, run.finished_at);
+}

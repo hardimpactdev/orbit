@@ -244,6 +244,8 @@ export const catalog: Record<Topology, Proof[]> = {
         "project-schedule/update",
         "project-schedule/enable",
         "project-schedule/disable",
+        "project-schedule/run",
+        "project-schedule/runs",
         "project-schedule/destroy",
       ],
       seconds: 115,
