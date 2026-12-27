@@ -226,7 +226,7 @@ pub(super) fn request_with_accept(
     ))
     .header("Accept", accept)
     .header("X-GitHub-Api-Version", "2022-11-28")
-    .user_agent("orbit-gateway")
+    .user_agent("orbit-hub")
     .timeout(15.seconds())
 }
 

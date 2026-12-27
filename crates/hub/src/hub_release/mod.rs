@@ -114,10 +114,10 @@ impl Settings {
         found.context("missing Hub release")
     }
 
-    /// Whether the retained release `commit` can serve from the database that serves now.
-    pub fn reads_current_database(&self, commit: &str) -> Result<bool> {
+    /// Whether the retained release `commit` can serve from this Hub's database, or a backup of it.
+    pub fn reads_database(&self, commit: &str) -> Result<bool> {
         let layout = install::select(self.layouts, commit)?.context("missing Hub release")?;
-        candidate::reads_database(&install::binary(layout, commit), None)
+        candidate::reads_database(&install::binary(layout, commit))
     }
 
     pub(crate) fn database_path(&self) -> &std::path::Path {
@@ -256,14 +256,9 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
     }
 
     let binary = install::binary(target, &rec.sha);
-    let restore_from = rec.restore_from.clone();
     ensure!(
-        tokio::task::spawn_blocking(move || {
-            candidate::reads_database(&binary, restore_from.as_deref())
-        })
-        .await??,
-        "release {} is from before the Hub's records were renamed and cannot read the current database; roll back to it \
-         with restore_database",
+        tokio::task::spawn_blocking(move || candidate::reads_database(&binary)).await??,
+        "release {} is from before the Hub's records were renamed and cannot read its database",
         release_id(&rec.sha)
     );
 

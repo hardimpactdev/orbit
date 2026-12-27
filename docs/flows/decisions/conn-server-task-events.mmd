@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane Agent icon=server pill=relays tone=amber
   %% lane Conn icon=terminal pill=instance tone=gray
   %% deviation: removed CLI lane, Swamp operation-task-copy-turn workflow, tasks.copy_turn Operation, turn locks, settling loop, copy_turn_unended holds, and transcript archive — ADR 0279 Conn Server event-driven task driver
-  participant GW as Hub<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant NATS as NATS<br/>observations · orders
   participant Agent as Node agent<br/>orbit-agent
   participant Conn as Task instance<br/>Conn Server

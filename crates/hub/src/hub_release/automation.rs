@@ -443,7 +443,7 @@ async fn audit(
         caller_node: None,
         caller_ip: None,
         target_node: Some(node.into()),
-        target_type: Some("gateway_release".into()),
+        target_type: Some("hub_release".into()),
         target_id: Some(record.id.to_string()),
         operation_id: Some(record.operation_id.to_string()),
         duration_ms: 0,

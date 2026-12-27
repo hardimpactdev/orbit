@@ -15,9 +15,6 @@ pub const DARWIN_ASSET_NOT_READY: &str = "hub.agent_asset_not_ready";
 /// Release `source` path for a signed `Orbit Agent.app` `.zip` archive delivered to macOS nodes.
 pub const DARWIN_APP_BUNDLE_SOURCE: &str = "Orbit Agent.app/Contents/MacOS/orbit-agent";
 const PATH: &str = "/api/v1/hub/agent-assets/";
-/// The path of a pin stored before the Hub's routes moved to `/api/v1/hub`. Such a pin is still this origin's own; every URL
-/// the Hub hands out is at [`PATH`].
-const FORMER_PATH: &str = "/api/v1/gateway/agent-assets/";
 // Agent installations run last in tool.converge, which allows up to 30 minutes.
 const TTL_SECS: i64 = 35 * 60;
 
@@ -117,7 +114,7 @@ impl AssetOrigin {
                 && url.path() == "/"
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "ORBIT_HUB_RELEASE_URL (or ORBIT_GATEWAY_RELEASE_URL) must be an HTTPS origin"
+            "ORBIT_HUB_RELEASE_URL must be an HTTPS origin"
         );
         Ok(Self(url))
     }
@@ -245,8 +242,8 @@ impl AssetOrigin {
         Some((commit.to_owned(), platform))
     }
 
-    /// `release` as this origin pins it now: one of its own pins stored under the Hub's other private name or former path
-    /// gets this origin's URL. Any other release stays as it is.
+    /// `release` as this origin pins it now: one of its own pins stored under the Hub's other private name gets
+    /// this origin's URL. Any other release stays as it is.
     #[must_use]
     pub fn current_pin(&self, release: &Release) -> Release {
         let mut current = release.clone();
@@ -308,11 +305,7 @@ impl AssetOrigin {
 
 /// The commit a Hub agent-asset download URL names.
 fn download_commit(url: &Url) -> Option<&str> {
-    let path = url.path();
-    let sha = path
-        .strip_prefix(PATH)
-        .or_else(|| path.strip_prefix(FORMER_PATH))?
-        .strip_suffix("/download")?;
+    let sha = url.path().strip_prefix(PATH)?.strip_suffix("/download")?;
     hex(sha, 40).then_some(sha)
 }
 
@@ -722,17 +715,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_stored_at_the_former_path_stays_owned_and_moves_to_the_current_one() {
+    fn only_the_current_path_names_an_agent_asset() {
         let origin = AssetOrigin::parse("https://hub.orbit").unwrap();
         let current = origin.pin(&commit(), Platform::DarwinArm64, "b".repeat(64));
-        let mut stored = current.clone();
-        stored.url = format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{}/download?platform=darwin-arm64",
-            commit()
-        );
-        assert!(origin.owns_pin(&stored.url));
-        assert_eq!(origin.current_pin(&stored), current);
-        assert!(!origin.owns_pin(&stored.url.replace("gateway.orbit", "evil.example")));
+        assert!(origin.owns_pin(&current.url));
+        let mut former = current.clone();
+        former.url = current.url.replace("/api/v1/hub/", "/api/v1/gateway/");
+        assert_ne!(former.url, current.url);
+        assert_eq!(origin.pin_target(&former.url), None);
+        assert_eq!(origin.current_pin(&former), former);
+        assert!(origin.sign(&former, "mac").is_err());
     }
 
     #[test]

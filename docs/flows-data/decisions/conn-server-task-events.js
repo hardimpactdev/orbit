@@ -11,7 +11,7 @@
       "  %% lane NATS icon=workflow pill=bus tone=green",
       "  %% lane Agent icon=server pill=relays tone=amber",
       "  %% lane Conn icon=terminal pill=instance tone=gray",
-      "  participant GW as Hub<br/>orbit-gateway",
+      "  participant GW as Hub<br/>orbit-hub",
       "  participant NATS as NATS<br/>observations · orders",
       "  participant Agent as Node agent<br/>orbit-agent",
       "  participant Conn as Task instance<br/>Conn Server",

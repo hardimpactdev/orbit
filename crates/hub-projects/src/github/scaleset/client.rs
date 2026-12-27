@@ -27,7 +27,7 @@ pub const DEFAULT_RUNNER_GROUP_ID: i64 = 1;
 /// (`client.go:39`, `session_client.go:163`).
 pub const HEADER_SCALESET_MAX_CAPACITY: &str = "X-ScaleSetMaxCapacity";
 
-pub(crate) const USER_AGENT: &str = "actions-scaleset/0.5.0 orbit-gateway";
+pub(crate) const USER_AGENT: &str = "actions-scaleset/0.5.0 orbit-hub";
 const ACCEPT_SCALESET: &str = "application/json; api-version=6.0-preview";
 const SCALESET_LONG_POLL_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 

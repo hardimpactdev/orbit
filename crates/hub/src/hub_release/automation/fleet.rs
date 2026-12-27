@@ -236,23 +236,7 @@ pub(super) struct RolloutOutcome {
 pub(super) struct State {
     last_rolled_out_hub_sha: Option<String>,
     pub(super) last_rolled_out_agent_sha: Option<String>,
-    #[serde(serialize_with = "show_latest")]
     latest: Option<Rollout>,
-}
-
-/// The API names the Hub's commit `hub_sha`. The stored attempt keeps `hub_sha` ([`Rollout`]).
-fn show_latest<S: serde::Serializer>(
-    latest: &Option<Rollout>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let mut shown = serde_json::to_value(latest).map_err(serde::ser::Error::custom)?;
-    if let Some(sha) = shown
-        .as_object_mut()
-        .and_then(|latest| latest.remove("gateway_sha"))
-    {
-        shown["hub_sha"] = sha;
-    }
-    shown.serialize(serializer)
 }
 
 impl State {
@@ -283,7 +267,6 @@ impl State {
 struct Rollout {
     status: Status,
     operation_id: Option<Uuid>,
-    #[serde(rename = "gateway_sha")]
     hub_sha: String,
     agent_sha: Option<String>,
     nodes: Vec<String>,

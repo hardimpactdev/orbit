@@ -1412,7 +1412,7 @@ async fn fetch_unauthenticated_following_redirects(
         }
         let response = client
             .get(current.clone())
-            .header(header::USER_AGENT, "orbit-gateway")
+            .header(header::USER_AGENT, "orbit-hub")
             .send()
             .await
             .map_err(|err| {

@@ -44,7 +44,6 @@ const PASSED_THROUGH: [&str; 8] = [
 use orbit_hub_core::app::database_file;
 #[cfg(test)]
 use orbit_hub_core::app::migrations;
-pub use orbit_hub_core::app::schema_migration;
 pub use orbit_hub_core::app::{check_key, listen_address, migrate, sqlite};
 
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
@@ -207,7 +206,6 @@ pub fn serve(
     );
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
-    let candidate_listen = config.listen.clone();
     let serving = config.serving.clone();
     let migrating_as = config.serving.clone();
     let network = config.wireguard_network;
@@ -265,271 +263,238 @@ pub fn serve(
         .booted(async move |app| {
             check_key()?;
             let release = app.resolve::<crate::hub_release::Service>().await?;
-            let provisional = crate::hub_release::candidate::stand_by(
-                &candidate_listen,
-                release.settings.database_path(),
-                serving.as_ref(),
-                async || {
-                    let state = app
-                        .resolve::<AppState>()
-                        .await
-                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    async_nats::jetstream::new(state.nats.clone())
-                        .query_account()
-                        .await
-                        .map_err(|err| anyhow::anyhow!("NATS JetStream: {err}"))?;
-                    Ok(())
-                },
-            )
-            .await
-            .map_err(|err| laravel::Error::msg(format!("release candidate: {err:#}")))?;
-            let start = async {
-                migrate().await?;
-                orbit_hub_core::release_pipelines::import_configured_file_on_startup().await;
-                let rotated = crate::db::secrets::reencrypt().await?;
-                if rotated > 0 {
+            migrate().await?;
+            orbit_hub_core::release_pipelines::import_configured_file_on_startup().await;
+            let rotated = crate::db::secrets::reencrypt().await?;
+            if rotated > 0 {
+                tracing::info!(
+                    values = rotated,
+                    "encrypted secrets again with the current APP_KEY"
+                );
+            }
+            if let Some(serving) = &serving {
+                crate::access::record_serving(serving).await?;
+            }
+            let state = app.resolve::<AppState>().await?;
+            // Uploads a stopped Hub left half way: no upload runs before the listener opens.
+            // Purged screenshot files a failed unlink or a stopped Hub left are retried too.
+            match state.screenshots.sweep().await {
+                Ok(swept) if swept == Default::default() => {}
+                Ok(swept) => {
                     tracing::info!(
-                        values = rotated,
-                        "encrypted secrets again with the current APP_KEY"
+                        uploads = swept.uploads,
+                        purged = swept.purged,
+                        "removed unfinished annotation screenshot uploads and purged files"
                     );
                 }
-                if let Some(serving) = &serving {
-                    crate::access::record_serving(serving).await?;
+                Err(err) => {
+                    tracing::warn!(err = %err, "sweep annotation screenshot files");
                 }
-                let state = app.resolve::<AppState>().await?;
-                // Uploads a stopped Hub left half way: no upload runs before the listener opens.
-                // Purged screenshot files a failed unlink or a stopped Hub left are retried too.
-                match state.screenshots.sweep().await {
-                    Ok(swept) if swept == Default::default() => {}
-                    Ok(swept) => {
-                        tracing::info!(
-                            uploads = swept.uploads,
-                            purged = swept.purged,
-                            "removed unfinished annotation screenshot uploads and purged files"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(err = %err, "sweep annotation screenshot files");
-                    }
-                }
-                // Before the listener opens: the release helper may drop that database once `/health` answers.
-                crate::hub_release::backup::hold_original(release.settings.database_path())
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("release database: {err:#}")))?;
-                // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
-                // meets `NoResponders`. Each listener runs supervised: the Hub exits when one ends.
-                let mut ready = ReadySubscribers::new(&state.nats);
-                // Served after Operation recovery; subscribed now so their subjects already have responders.
-                let mut recovered = ReadySubscribers::new(&state.nats);
-                let requests = crate::websocket_apps::start(&state)
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
-                crate::websocket_apps::sync(&state).await.map_err(|err| {
-                    laravel::Error::msg(format!("publish websocket registry: {err:#}"))
-                })?;
-                ready.listen(
-                    "websocket snapshots",
-                    crate::websocket_apps::serve((*state).clone(), requests),
-                );
-                orbit_hub_core::node_requests::register_instance_inventory(&state, &mut ready)
-                    .await
-                    .map_err(|error| {
-                        laravel::Error::msg(format!("Instance inventory: {error:#}"))
-                    })?;
-                let requests = crate::conn_relay::start(&state).await.map_err(|error| {
-                    laravel::Error::msg(format!("Conn relay inventory: {error:#}"))
-                })?;
-                ready.listen("Conn relay inventory", crate::conn_relay::serve(requests));
-                let policy = orbit_hub_core::egress::start(&state)
-                    .await
-                    .map_err(|error| laravel::Error::msg(format!("egress policy: {error:#}")))?;
-                ready.listen("egress policy", policy.serve((*state).clone()));
-                let managed_requests = crate::managed::start(&state).await.map_err(|error| {
-                    laravel::Error::msg(format!("managed inventory: {error:#}"))
-                })?;
-                ready.listen("managed inventory", crate::managed::serve(managed_requests));
-                // The relay serves node object reads and GitHub credentials.
-                let node_requests =
-                    crate::objects::node_requests(&state.nats, &state.subject_prefix)
-                        .await
-                        .map_err(|error| laravel::Error::msg(format!("node relay: {error:#}")))?;
-                ready.listen(
-                    "node relay",
-                    crate::objects::serve_node_requests(
-                        (*state).clone(),
-                        |api, node, request| {
-                            Box::pin(crate::github::credentials::answer(api, node, request))
-                        },
-                        node_requests,
-                    ),
-                );
-                let pulls = crate::realtime::replay::start(&state)
-                    .await
-                    .map_err(|error| {
-                        laravel::Error::msg(format!("NATS event replay: {error:#}"))
-                    })?;
-                ready.listen(
-                    "event replay",
-                    crate::realtime::replay::serve((*state).clone(), pulls),
-                );
-                let receipts = state
-                    .bus
-                    .setup()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
-                let router = (*state).clone();
-                // Without receipts no Operation can finish.
-                ready.listen("receipt consumer", async move {
-                    let fate = |order: String| async move {
-                        let Some(op) = order.split('.').next().and_then(|id| id.parse().ok())
-                        else {
-                            return orbit_hub_core::bus::ReceiptFate::Drop;
-                        };
-                        let operation = crate::db::get_operation(op).await;
-                        orbit_hub_core::bus::ReceiptFate::of(
-                            &order,
-                            operation.map(|op| op.map(|op| op.status)),
-                        )
+            }
+            // Before the listener opens: the release helper may drop that database once `/health` answers.
+            crate::hub_release::backup::hold_original(release.settings.database_path())
+                .await
+                .map_err(|err| laravel::Error::msg(format!("release database: {err:#}")))?;
+            // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
+            // meets `NoResponders`. Each listener runs supervised: the Hub exits when one ends.
+            let mut ready = ReadySubscribers::new(&state.nats);
+            // Served after Operation recovery; subscribed now so their subjects already have responders.
+            let mut recovered = ReadySubscribers::new(&state.nats);
+            let requests = crate::websocket_apps::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
+            crate::websocket_apps::sync(&state).await.map_err(|err| {
+                laravel::Error::msg(format!("publish websocket registry: {err:#}"))
+            })?;
+            ready.listen(
+                "websocket snapshots",
+                crate::websocket_apps::serve((*state).clone(), requests),
+            );
+            orbit_hub_core::node_requests::register_instance_inventory(&state, &mut ready)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Instance inventory: {error:#}")))?;
+            let requests = crate::conn_relay::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;
+            ready.listen("Conn relay inventory", crate::conn_relay::serve(requests));
+            let policy = orbit_hub_core::egress::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("egress policy: {error:#}")))?;
+            ready.listen("egress policy", policy.serve((*state).clone()));
+            let managed_requests = crate::managed::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("managed inventory: {error:#}")))?;
+            ready.listen("managed inventory", crate::managed::serve(managed_requests));
+            // The relay serves node object reads and GitHub credentials.
+            let node_requests = crate::objects::node_requests(&state.nats, &state.subject_prefix)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("node relay: {error:#}")))?;
+            ready.listen(
+                "node relay",
+                crate::objects::serve_node_requests(
+                    (*state).clone(),
+                    |api, node, request| {
+                        Box::pin(crate::github::credentials::answer(api, node, request))
+                    },
+                    node_requests,
+                ),
+            );
+            let pulls = crate::realtime::replay::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("NATS event replay: {error:#}")))?;
+            ready.listen(
+                "event replay",
+                crate::realtime::replay::serve((*state).clone(), pulls),
+            );
+            let receipts = state
+                .bus
+                .setup()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
+            let router = (*state).clone();
+            // Without receipts no Operation can finish.
+            ready.listen("receipt consumer", async move {
+                let fate = |order: String| async move {
+                    let Some(op) = order.split('.').next().and_then(|id| id.parse().ok()) else {
+                        return orbit_hub_core::bus::ReceiptFate::Drop;
                     };
-                    router.bus.route_receipts(receipts, fate).await
-                });
-                // Without it no Schedule run is recorded.
-                let runs = crate::schedule_runs::subscribe(&state)
-                    .await
-                    .map_err(|err| {
-                        laravel::Error::msg(format!("Schedule run listener: {err:#}"))
-                    })?;
-                recovered.listen("Schedule run listener", crate::schedule_runs::serve(runs));
-                let notices = crate::power_notices::subscribe(&state)
-                    .await
-                    .map_err(|err| {
-                        laravel::Error::msg(format!("power notice listener: {err:#}"))
-                    })?;
-                recovered.listen(
-                    "power notice listener",
-                    crate::power_notices::serve((*state).clone(), notices),
-                );
-                // Made now; read once the extensions reconciled their interrupted Operations.
-                let observations = crate::conn_relay::start_observations(&state)
-                    .await
-                    .map_err(|error| {
-                        laravel::Error::msg(format!("Conn observations: {error:#}"))
-                    })?;
-                recovered.listen(
-                    "Conn observation consumer",
-                    crate::conn_relay::serve_observations(observations),
-                );
-                ready
-                    .start()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
-                // Opened last: without the callout no agent can connect.
-                let callout = crate::nats_auth::subscribe(&state.nats)
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
-                state
-                    .nats
-                    .flush()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
-                laravel::task::spawn(ready::supervise(
-                    "NATS auth callout",
-                    crate::nats_auth::serve((*state).clone(), callout),
-                ));
-                // Presence and node state first: the view is seeded from the KV buckets before a resumed job or a request
-                // reads it, so every node that is online counts as online from the start.
-                presence::start(&state)
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
-                crate::api::github::spawn_webhook_catchup((*state).clone());
-                laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
-                laravel::task::spawn(crate::hub_release::settle_receipts_at_start(
+                    let operation = crate::db::get_operation(op).await;
+                    orbit_hub_core::bus::ReceiptFate::of(
+                        &order,
+                        operation.map(|op| op.map(|op| op.status)),
+                    )
+                };
+                router.bus.route_receipts(receipts, fate).await
+            });
+            // Without it no Schedule run is recorded.
+            let runs = crate::schedule_runs::subscribe(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("Schedule run listener: {err:#}")))?;
+            recovered.listen("Schedule run listener", crate::schedule_runs::serve(runs));
+            let notices = crate::power_notices::subscribe(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("power notice listener: {err:#}")))?;
+            recovered.listen(
+                "power notice listener",
+                crate::power_notices::serve((*state).clone(), notices),
+            );
+            // Made now; read once the extensions reconciled their interrupted Operations.
+            let observations = crate::conn_relay::start_observations(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Conn observations: {error:#}")))?;
+            recovered.listen(
+                "Conn observation consumer",
+                crate::conn_relay::serve_observations(observations),
+            );
+            ready
+                .start()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+            // Opened last: without the callout no agent can connect.
+            let callout = crate::nats_auth::subscribe(&state.nats)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
+            state
+                .nats
+                .flush()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
+            laravel::task::spawn(ready::supervise(
+                "NATS auth callout",
+                crate::nats_auth::serve((*state).clone(), callout),
+            ));
+            // Presence and node state first: the view is seeded from the KV buckets before a resumed job or a request
+            // reads it, so every node that is online counts as online from the start.
+            presence::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
+            crate::api::github::spawn_webhook_catchup((*state).clone());
+            laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
+            laravel::task::spawn(crate::hub_release::settle_receipts_at_start(
+                (*state).clone(),
+            ));
+            operations::resume(&state).await?;
+            if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
+                tracing::warn!(%error, "could not check the Macs' settings at startup");
+            }
+            // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
+            // happened while the Hub was down withdraws its direct peer; digest comparison
+            // suppresses delivery when nothing changed.
+            laravel::task::spawn({
+                let state = (*state).clone();
+                async move { crate::vpn::refresh_peers(&state).await }
+            });
+            // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
+            laravel::task::spawn(operations::clusters::resume_router_lan_changes(
+                (*state).clone(),
+            ));
+            let macos_hub = app
+                .resolve::<orbit_hub_projects::github::scaleset::MacosScaleSetHub>()
+                .await?;
+            laravel::task::spawn(
+                orbit_hub_projects::github::scaleset::reconcile_quarantined_macos_on_startup(
                     (*state).clone(),
-                ));
-                operations::resume(&state).await?;
-                if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
-                    tracing::warn!(%error, "could not check the Macs' settings at startup");
+                    (*macos_hub).clone(),
+                ),
+            );
+            // Only after resume has restored the seed holds of every running copy.
+            laravel::task::spawn(orbit_hub_instances::operations::replicas::recover(
+                (*state).clone(),
+            ));
+            // Only after resume ended the refreshes the restart interrupted.
+            orbit_hub_instances::api::instances::replicas::retry_all((*state).clone());
+            let deploys = (*state).clone();
+            let wake = app.resolve::<AutoDeployWake>().await?;
+            laravel::task::spawn(async move {
+                operations::auto_deploy::run(deploys, &wake).await;
+            });
+            // Observation only: its startup pass runs in the background and a failure stays inside it.
+            let observer = app.resolve::<ActionsObserver>().await?;
+            let github_api = state.github_api.to_string();
+            laravel::task::spawn(async move { observer.run(&github_api).await });
+            let pr_observer = app
+                .resolve::<orbit_hub_projects::github::pull_requests::observe::PrObserver>()
+                .await?;
+            let pr_read_cache = app
+                .resolve::<crate::github::read_cache::ReadCache>()
+                .await?;
+            let pr_github_api = state.github_api.to_string();
+            laravel::task::spawn(async move {
+                pr_observer
+                    .run(pr_github_api, (*pr_read_cache).clone())
+                    .await;
+            });
+            laravel::task::spawn(crate::hub_release::automation::run(
+                (*state).clone(),
+                (*release).clone(),
+            ));
+            crate::node_maintenance::recover_receipts().await?;
+            laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
+            laravel::task::spawn(crate::provider_rollout::schedule((*state).clone()));
+            // Serving process only: hourly encrypted Hub backup to private S3 (a no-op until configured).
+            laravel::task::spawn(crate::hub_backup::schedule());
+            // Extension workflows inspect the final status of interrupted Operations.
+            for extension in crate::extensions::registry().iter() {
+                crate::extensions::reconcile_runtime(extension.slug()).await;
+            }
+            crate::extensions::schedule::start()?;
+            recovered
+                .start()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+            // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
+            laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
+            let progress = (*state).clone();
+            laravel::task::spawn(async move {
+                // Phase reports only add detail; a lost listener loses no Operation.
+                if let Err(err) = operations::progress::run(progress).await {
+                    tracing::error!(%err, "progress listener ended");
                 }
-                // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
-                // happened while the Hub was down withdraws its direct peer; digest comparison
-                // suppresses delivery when nothing changed.
-                laravel::task::spawn({
-                    let state = (*state).clone();
-                    async move { crate::vpn::refresh_peers(&state).await }
-                });
-                // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
-                laravel::task::spawn(operations::clusters::resume_router_lan_changes(
-                    (*state).clone(),
-                ));
-                let macos_hub = app
-                    .resolve::<orbit_hub_projects::github::scaleset::MacosScaleSetHub>()
-                    .await?;
-                laravel::task::spawn(
-                    orbit_hub_projects::github::scaleset::reconcile_quarantined_macos_on_startup(
-                        (*state).clone(),
-                        (*macos_hub).clone(),
-                    ),
-                );
-                // Only after resume has restored the seed holds of every running copy.
-                laravel::task::spawn(orbit_hub_instances::operations::replicas::recover(
-                    (*state).clone(),
-                ));
-                // Only after resume ended the refreshes the restart interrupted.
-                orbit_hub_instances::api::instances::replicas::retry_all((*state).clone());
-                let deploys = (*state).clone();
-                let wake = app.resolve::<AutoDeployWake>().await?;
-                laravel::task::spawn(async move {
-                    operations::auto_deploy::run(deploys, &wake).await;
-                });
-                // Observation only: its startup pass runs in the background and a failure stays inside it.
-                let observer = app.resolve::<ActionsObserver>().await?;
-                let github_api = state.github_api.to_string();
-                laravel::task::spawn(async move { observer.run(&github_api).await });
-                let pr_observer = app
-                    .resolve::<orbit_hub_projects::github::pull_requests::observe::PrObserver>()
-                    .await?;
-                let pr_read_cache = app
-                    .resolve::<crate::github::read_cache::ReadCache>()
-                    .await?;
-                let pr_github_api = state.github_api.to_string();
-                laravel::task::spawn(async move {
-                    pr_observer
-                        .run(pr_github_api, (*pr_read_cache).clone())
-                        .await;
-                });
-                laravel::task::spawn(crate::hub_release::automation::run(
-                    (*state).clone(),
-                    (*release).clone(),
-                ));
-                crate::node_maintenance::recover_receipts().await?;
-                laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
-                laravel::task::spawn(crate::provider_rollout::schedule((*state).clone()));
-                // Serving process only: hourly encrypted Hub backup to private S3 (a no-op until configured).
-                laravel::task::spawn(crate::hub_backup::schedule());
-                // Extension workflows inspect the final status of interrupted Operations.
-                for extension in crate::extensions::registry().iter() {
-                    crate::extensions::reconcile_runtime(extension.slug()).await;
-                }
-                crate::extensions::schedule::start()?;
-                recovered
-                    .start()
-                    .await
-                    .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
-                // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
-                laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
-                let progress = (*state).clone();
-                laravel::task::spawn(async move {
-                    // Phase reports only add detail; a lost listener loses no Operation.
-                    if let Err(err) = operations::progress::run(progress).await {
-                        tracing::error!(%err, "progress listener ended");
-                    }
-                });
-                // Record events only inform clients; a lost publisher loses no state.
-                laravel::task::spawn(crate::realtime::run((*state).clone()));
-                tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
-                Ok(())
-            };
-            crate::hub_release::candidate::start(provisional, Box::pin(start)).await
+            });
+            // Record events only inform clients; a lost publisher loses no state.
+            laravel::task::spawn(crate::realtime::run((*state).clone()));
+            tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
+            Ok(())
         });
     with_mcp(builder)
 }
@@ -693,7 +658,7 @@ pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
     let dir = ROOT.with(|root| tempfile::tempdir_in(root).unwrap());
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     initialize_test_database(&path);
     (dir, path)
 }
@@ -744,9 +709,11 @@ fn migrated_database() -> Vec<u8> {
 
 /// The migrations that give the Hub's and Tasks' records their present names.
 #[cfg(test)]
-const PRESENT_NAMES: [&str; 2] = [
+const PRESENT_NAMES: [&str; 4] = [
     "2026_12_26_120000_hub_release_names",
     "2026_12_26_950000_fold_factory_tables",
+    "2026_12_27_130000_scaleset_macos_agent_slot",
+    "2026_12_27_130100_stored_hub_names",
 ];
 
 /// Migrates as the release before [`PRESENT_NAMES`] did, through the same migrations. Until [`to_present_names`], another
@@ -1100,7 +1067,7 @@ mod tests {
     fn the_hub_database_is_wal_and_migrates_once() {
         let dir = std::env::temp_dir().join(format!("orbit-hub-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         let app = configure(
             "127.0.0.1:8080",
             Env::from_iter([(
@@ -1152,7 +1119,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.db");
+        let path = dir.path().join("hub.db");
         let app = configure(
             "127.0.0.1:8080",
             Env::from_iter([(
@@ -1584,7 +1551,7 @@ mod tests {
                 "APP_KEY",
                 laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
             )]),
-            sqlite(dir.join("gateway.db").to_str().unwrap()),
+            sqlite(dir.join("hub.db").to_str().unwrap()),
         )
         .create();
         (dir, app)
@@ -2172,7 +2139,7 @@ mod tests {
     fn an_upgrade_keeps_every_record_under_its_present_name() {
         let fresh = fresh_schema("names-fresh");
         let (dir, app) = scratch("names-upgrade");
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         laravel::testing::__run(app.scope(async || {
             use crate::db;
             migrate_to_former_names().await.unwrap();
@@ -2180,7 +2147,7 @@ mod tests {
             former.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
             former
                 .execute_batch(
-                    "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't');
+                    r#"INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't');
                      INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
                         (1, 'Both', 'both', 'BTH', 'generic', 'none', 't', 't'),
                         (2, 'Policy', 'policy', 'PLC', 'generic', 'none', 't', 't'),
@@ -2193,7 +2160,18 @@ mod tests {
                         VALUES (4, 'op-1', printf('%.40c', 'a'), 'deploy', printf('%.40c', 'b'), 'verified', 't', 't'),
                                (9, 'op-2', printf('%.40c', 'c'), 'deploy', printf('%.40c', 'a'), 'running', 't', 't');
                      UPDATE gateway_release_automation SET enabled = 1, revision = 3, branch_head = 'head';
-                     UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = 'hub', last_rolled_out_agent_sha = 'agent';
+                     UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = 'hub', last_rolled_out_agent_sha = 'agent',
+                        latest = '{"status":"succeeded","gateway_sha":"hub","agent_sha":"agent","nodes":["n1"]}';
+                     INSERT INTO ci_scaleset_macos_assignments (operation_id, run_id, node, host_slot, organization,
+                        organization_id, installation_id, repository, repository_id, scale_set_name, runner_group_id,
+                        workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, technician_slot,
+                        phase, created_at, updated_at)
+                        VALUES ('op-3', 'run', 'n1', 0, 'acme', 1, 2, 'acme/app', 3, 'set', 1, 'ci.yml', 'refs/heads/main',
+                            'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');
+                     INSERT INTO tools (node, manager, package, status, release, confirmed_intent, created_at, updated_at)
+                        VALUES ('n1', 'agent', 'orbit-agent', 'installed',
+                            '{"url":"https://hub.orbit/api/v1/gateway/agent-assets/a/download"}',
+                            '{"release":{"url":"https://hub.orbit/api/v1/gateway/agent-assets/b/download"}}', 't', 't');
                      INSERT INTO github_app_registration (id, state_hash, name, gateway_url, expires_at)
                         VALUES (1, 'h', 'App', 'https://hub.example.com', 't');
                      INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at) VALUES
@@ -2204,6 +2182,7 @@ mod tests {
                         ('r1', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', '{}', 't'),
                         ('r2', 'hub:status', 'GET', '/p', 'succeeded', '{}', 't'),
                         ('r3', 'node:list', 'GET', '/p', 'succeeded', '{}', 't');
+                     UPDATE activities SET target_type = iif(request_id = 'r1', 'gateway_release', 'node');
                      INSERT INTO task_project_settings VALUES
                         (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't2b');
                      INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
@@ -2214,7 +2193,7 @@ mod tests {
                         VALUES ('n1', 1, 1, 'acme/both', 'orbit-ci-1');
                      INSERT INTO tasks (id, project_id, number, title, brief, status, deploy_release_id, created_at, updated_at) VALUES
                         (11, 1, 1, 'Hub', 'b', 'completed', 'gateway_release:4', 't', 't'),
-                        (12, 1, 2, 'App', 'b', 'completed', 'deployment:4', 't', 't');",
+                        (12, 1, 2, 'App', 'b', 'completed', 'deployment:4', 't', 't');"#,
                 )
                 .unwrap();
 
@@ -2223,7 +2202,7 @@ mod tests {
             assert_eq!(schema().await, fresh);
             let left: Vec<String> = former
                 .prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'gateway_*' OR name GLOB 'factory_*'
-                          OR sql LIKE '%technician_cleanup%' OR sql LIKE '%gateway.release%' OR sql LIKE '%gateway_url%'")
+                          OR sql LIKE '%technician_%' OR sql LIKE '%gateway.release%' OR sql LIKE '%gateway_url%'")
                 .unwrap()
                 .query_map([], |row| row.get(0))
                 .unwrap()
@@ -2246,6 +2225,14 @@ mod tests {
                 ("SELECT kind FROM operations ORDER BY id", &["hub.release", "hub.release", "node.converge"]),
                 ("SELECT enabled || ' ' || revision || ' ' || branch_head FROM hub_release_automation", &["1 3 head"]),
                 ("SELECT last_rolled_out_hub_sha || ' ' || last_rolled_out_agent_sha FROM hub_fleet_rollout", &["hub agent"]),
+                ("SELECT latest FROM hub_fleet_rollout",
+                 &[r#"{"status":"succeeded","agent_sha":"agent","nodes":["n1"],"hub_sha":"hub"}"#]),
+                ("SELECT host_slot || ' ' || agent_slot || ' ' || phase FROM ci_scaleset_macos_assignments",
+                 &["0 slot-0 quarantined"]),
+                ("SELECT release FROM tools", &[r#"{"url":"https://hub.orbit/api/v1/hub/agent-assets/a/download"}"#]),
+                ("SELECT confirmed_intent FROM tools",
+                 &[r#"{"release":{"url":"https://hub.orbit/api/v1/hub/agent-assets/b/download"}}"#]),
+                ("SELECT target_type FROM activities ORDER BY request_id", &["hub_release", "node", "node"]),
                 ("SELECT hub_url FROM github_app_registration", &["https://hub.example.com"]),
                 ("SELECT caller || ' ' || scope || ' ' || key FROM operation_idempotency_keys ORDER BY key",
                  &["10.44.0.5 t hub.release k1", "hub hub.release-automation.fleet-retry k2", "hub macos.app_install k3"]),

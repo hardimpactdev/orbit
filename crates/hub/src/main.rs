@@ -250,7 +250,7 @@ fn main() -> ExitCode {
 fn serve() -> ExitCode {
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = hub_release::source_from_env()?;
-        let asset_origin = orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL")
+        let asset_origin = std::env::var("ORBIT_HUB_RELEASE_URL")
             .ok()
             .map(|origin| orbit_hub_core::release_assets::AssetOrigin::parse(&origin))
             .transpose()?;
