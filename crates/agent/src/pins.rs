@@ -32,6 +32,7 @@ pub fn bun(minor: &str) -> Option<&'static Minor> {
 /// The Debian packages the role steps fetch and install from a pinned `.deb`, by artifact. A Tool never writes them.
 pub const DEB_PACKAGES: &[(&Artifact, &str)] = &[
     (&CADDY_DEB, "caddy"),
+    (&INCUS_DEB, "incus"),
     (&INCUS_BASE_DEB, "incus-base"),
     (&INCUS_CLIENT_DEB, "incus-client"),
 ];

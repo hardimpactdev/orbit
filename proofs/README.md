@@ -154,7 +154,7 @@ Nothing here asks a real model, GitHub, S3 or Vaultwarden:
 
 An Instance runs the Conn Server its Node was given. `candidateConnServer` in [lib/conn-server.ts](lib/conn-server.ts) mounts this checkout's over it, in the containers only, before the first Instance exists. Such a server files its threads over the fleet's tunnel, at `hub.orbit`. This world has neither, so a proof files them through the API.
 
-The Nodes run Incus 7.0.2 too, with the same race. Reach into an Instance's container only through `inside` in [lib/instances.ts](lib/instances.ts), which gates the inner command as well.
+Use the same guard on the Nodes. Reach into an Instance's container only through `inside` in [lib/instances.ts](lib/instances.ts), which gates the inner command as well.
 
 ## Golden worlds
 

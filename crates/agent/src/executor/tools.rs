@@ -87,6 +87,7 @@ mod tests {
             "docker.io",
             "docker-ce",
             "incus-base",
+            "incus-client",
             "git",
             "curl",
         ] {

@@ -413,11 +413,12 @@ impl Run {
                 keep_deb,
             ),
             Step::IncusInstall {
+                vm,
                 base,
                 client,
                 nested_conf,
             } => {
-                let changed = super::instances::incus_install(base, client, nested_conf)?;
+                let changed = super::instances::incus_install(vm, base, client, nested_conf)?;
                 self.mark(nested_conf, changed);
                 Ok(changed)
             }

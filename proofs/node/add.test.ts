@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { withCleanup } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
 import { exec, script, until, type World } from "../lib/incus";
@@ -34,6 +35,15 @@ test(
       facts.push({ agent: steps(w, since) });
       expect(joined.result.roles_added).toEqual(["app-dev"]);
       expect(node(name)).toMatchObject({ online: true, roles: [{ role: "app-dev", status: "active" }] });
+
+      // A fresh container host runs the pinned daemon without the VM package.
+      const { packages } = Bun.YAML.parse(readFileSync("crates/core-yaml/core.yaml", "utf8")) as { packages: { incus: { version: string } } };
+      const server = JSON.parse(exec(w, name, ["incus", "query", "/1.0"])).environment.server_version;
+      expect(server.split(".").length === 2 ? server + ".0" : server).toBe(packages.incus.version);
+      const installed = exec(w, name, ["dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\\n", "incus*"]).split("\n");
+      expect(installed).toContain("incus-base installed");
+      expect(installed).toContain("incus-client installed");
+      expect(installed).not.toContain("incus installed");
 
       // One image, under its own name and the one that Instance creates use. What built it is gone.
       const images = query(w, "images").filter((image: any) => image.aliases.some((a: any) => a.name.startsWith(stable)));
