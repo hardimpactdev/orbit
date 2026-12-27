@@ -3834,12 +3834,16 @@ exit 0
 #[test]
 fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
     const CHILD: &str = "ORBIT_TEST_PIPE_DRAINER_CHILD";
-    const NAME: &str = "macos::scaleset::tests::a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one";
     if std::env::var_os(CHILD).is_none() {
+        // Linux builds this module under another path than macOS. libtest leaves the crate out of a test's name.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!(
+            "{module}::a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one"
+        );
         let output = Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .env(CHILD, "1")
-            .args(["--exact", NAME])
+            .args(["--exact", &name])
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
