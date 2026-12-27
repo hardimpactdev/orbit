@@ -45,7 +45,7 @@ struct WorkGroupCard: View, Equatable {
     private var gap: CGFloat { size * 0.85 }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.group == rhs.group && lhs.entries == rhs.entries
+        lhs.group == rhs.group && lhs.entries.isExactly(rhs.entries)
             && lhs.workStartedAtMs == rhs.workStartedAtMs && lhs.clockOffsetMs == rhs.clockOffsetMs
     }
 
@@ -396,7 +396,7 @@ struct TimelineEntryRow: View, Equatable {
 
     /// The closures and store never change for a thread's rows; the drawn inputs decide.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.threadId == rhs.threadId && lhs.entry == rhs.entry && lhs.detail == rhs.detail
+        lhs.threadId == rhs.threadId && lhs.entry.isExactly(rhs.entry) && ExactDetail(lhs.detail) == ExactDetail(rhs.detail)
             && lhs.interactive == rhs.interactive && lhs.store === rhs.store
     }
 
@@ -818,7 +818,107 @@ private struct SecretRequestCard: View {
     }
 }
 
+/// Text by its bytes. `String` holds canonically equivalent spellings ("Å" as one scalar or two)
+/// equal and hashes them alike, but the transcript is the server's exact text: what decides
+/// whether text changed compares this.
+struct ExactText: Hashable, Sendable {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        let (a, b) = (lhs.text.utf8, rhs.text.utf8)
+        guard a.count == b.count else { return false }
+        return a.withContiguousStorageIfAvailable { a in
+            b.withContiguousStorageIfAvailable { b in a.isEmpty || memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0 }
+        }.flatMap { $0 } ?? a.elementsEqual(b)
+    }
+
+    /// Whether `next` puts other text in place of `old` whose difference SwiftUI may not see: it
+    /// compares a view's strings as `String` does. Longer text and ASCII text it always tells apart.
+    static func mayRespell(_ old: [String], _ next: [String]) -> Bool {
+        func ascii(_ text: String) -> Bool { text.utf8.allSatisfy { $0 < 0x80 } }
+        return zip(old, next).contains { old, next in
+            !next.utf8.starts(with: old.utf8) && !(ascii(old) && ascii(next))
+        }
+    }
+
+    func hash(into hasher: inout Hasher) {
+        var text = text
+        text.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+        hasher.combine(text.utf8.count)
+    }
+}
+
+/// Entries by every byte the core sent for them, as `ExactText` for one text.
+struct ExactEntries: Hashable {
+    private let bytes: [UInt8]
+
+    init(_ entries: [FfiTimelineEntry]) {
+        var bytes: [UInt8] = []
+        for entry in entries { FfiConverterTypeFfiTimelineEntry.write(entry, into: &bytes) }
+        self.bytes = bytes
+    }
+}
+
+/// A row's extra card content by its bytes.
+struct ExactDetail: Hashable {
+    private let bytes: [UInt8]
+
+    init(_ detail: FfiFeedDetail?) {
+        var bytes: [UInt8] = []
+        if let detail { FfiConverterTypeFfiFeedDetail.write(detail, into: &bytes) }
+        self.bytes = bytes
+    }
+}
+
+extension [FfiTimelineEntry] {
+    /// Equal in every byte. Entries that differ as values, the usual case, are told apart first.
+    func isExactly(_ other: Self) -> Bool {
+        self == other && ExactEntries(self) == ExactEntries(other)
+    }
+}
+
+extension FfiFeedDetail {
+    /// What the row shows of it beside the entry's own text.
+    var texts: [String] {
+        guard case let .message(_, _, _, reviews, _, _) = self else { return [] }
+        return reviews.flatMap { [$0.text, $0.diff] }
+    }
+}
+
 extension FfiTimelineEntry {
+    /// The text a row draws or copies from the entry, each in its own place.
+    var texts: [String] {
+        switch self {
+        case let .user(_, text, _, _, _, _, _): [text]
+        case let .queuedUser(_, _, _, text, _, _, _): [text]
+        case let .assistant(_, markdown, _, _, _, _): [markdown]
+        case let .thinking(_, text, _, _, _): [text]
+        case let .tool(_, _, title, detail, _, _, _, _): [title, detail ?? ""]
+        case let .approval(_, _, title, detail): [title, detail ?? ""]
+        case let .userInputRequest(_, _, title, questions, _, _, answers, _, _):
+            [title ?? "", String(describing: questions), String(describing: answers)]
+        case let .secretRequest(_, label, reason, url, placeholder, _, _, _, _): [label, reason, url ?? "", placeholder ?? ""]
+        case let .proposedPlan(_, _, title, markdown, display, preview, _, _, _, _): [title, markdown, display, preview]
+        case let .subagent(_, _, title, role, _, _, _, summary, remote, _, _, _): [title, role, summary ?? "", remote ?? ""]
+        case let .turnCheckpoint(_, _, _, _, _, _, files): files.map(\.path)
+        case let .notice(_, text, _): [text]
+        case let .other(_, label): [label]
+        }
+    }
+
+    func isExactly(_ other: Self) -> Bool { [self].isExactly([other]) }
+
+    /// Text that may still grow (`FfiThreadAppend`).
+    var isStreamingText: Bool {
+        switch self {
+        case let .assistant(_, _, streaming, _, _, _): streaming
+        case let .thinking(_, _, streaming, _, _): streaming
+        default: false
+        }
+    }
+
     var entryId: String {
         switch self {
         case let .user(id, _, _, _, _, _, _): id

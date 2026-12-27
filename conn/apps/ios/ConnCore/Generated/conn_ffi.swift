@@ -937,6 +937,12 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func respondUserInput(threadId: String, requestId: String, answers: [FfiUserInputSubmission]) async throws 
     
     /**
+     * Publishes the open thread's full snapshot again, for an app that got an append it could
+     * not apply.
+     */
+    func resyncThread(threadId: String) 
+    
+    /**
      * Validate a local edit without creating a project, opening a thread or dispatching.
      * Returns no choice if the catalog no longer allows the edit.
      *
@@ -1807,6 +1813,19 @@ open func respondUserInput(threadId: String, requestId: String, answers: [FfiUse
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * Publishes the open thread's full snapshot again, for an app that got an append it could
+     * not apply.
+     */
+open func resyncThread(threadId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_resync_thread(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -2946,6 +2965,12 @@ public protocol CoreListener: AnyObject, Sendable {
     
     func onThread(snapshot: FfiThreadSnapshot) 
     
+    /**
+     * Only a streaming entry's text grew since the thread's last publication. Same order and
+     * cadence as [`Self::on_thread`].
+     */
+    func onThreadAppend(append: FfiThreadAppend) 
+    
     func onError(message: String) 
     
     /**
@@ -3054,6 +3079,19 @@ open func onThread(snapshot: FfiThreadSnapshot)  {try! rustCall() {
     uniffi_conn_ffi_fn_method_corelistener_on_thread(
             self.uniffiCloneHandle(),
         FfiConverterTypeFfiThreadSnapshot_lower(snapshot),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Only a streaming entry's text grew since the thread's last publication. Same order and
+     * cadence as [`Self::on_thread`].
+     */
+open func onThreadAppend(append: FfiThreadAppend)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_corelistener_on_thread_append(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiThreadAppend_lower(append),uniffiCallStatus
     )
 }
 }
@@ -3203,6 +3241,30 @@ fileprivate struct UniffiCallbackInterfaceCoreListener {
                 }
                 return uniffiObj.onThread(
                      snapshot: try FfiConverterTypeFfiThreadSnapshot_lift(snapshot)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onThreadAppend: { (
+            uniffiHandle: UInt64,
+            append: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeCoreListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onThreadAppend(
+                     append: try FfiConverterTypeFfiThreadAppend_lift(append)
                 )
             }
 
@@ -6283,6 +6345,11 @@ public protocol SessionListener: AnyObject, Sendable {
     
     func onThread(connectionId: UInt64, snapshot: FfiThreadSnapshot) 
     
+    /**
+     * Text added to a streaming entry of the snapshot `append` names.
+     */
+    func onThreadAppend(connectionId: UInt64, append: FfiThreadAppend) 
+    
     func onError(message: String) 
     
     func onProvidersChanged() 
@@ -6385,6 +6452,19 @@ open func onThread(connectionId: UInt64, snapshot: FfiThreadSnapshot)  {try! rus
             self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(connectionId),
         FfiConverterTypeFfiThreadSnapshot_lower(snapshot),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Text added to a streaming entry of the snapshot `append` names.
+     */
+open func onThreadAppend(connectionId: UInt64, append: FfiThreadAppend)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_sessionlistener_on_thread_append(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(connectionId),
+        FfiConverterTypeFfiThreadAppend_lower(append),uniffiCallStatus
     )
 }
 }
@@ -6534,6 +6614,32 @@ fileprivate struct UniffiCallbackInterfaceSessionListener {
                 return uniffiObj.onThread(
                      connectionId: try FfiConverterUInt64.lift(connectionId),
                      snapshot: try FfiConverterTypeFfiThreadSnapshot_lift(snapshot)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onThreadAppend: { (
+            uniffiHandle: UInt64,
+            connectionId: UInt64,
+            append: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeSessionListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onThreadAppend(
+                     connectionId: try FfiConverterUInt64.lift(connectionId),
+                     append: try FfiConverterTypeFfiThreadAppend_lift(append)
                 )
             }
 
@@ -17406,6 +17512,97 @@ public func FfiConverterTypeFfiThemeTokens_lower(_ value: FfiThemeTokens) -> Rus
 
 
 /**
+ * Text added to the end of one streaming entry since the thread's last publication: all that
+ * changed. It turns the snapshot at `base_revision` into the one at `revision`; on any other
+ * base, or another length, the app asks for the thread again ([`crate::ConnCore::resync_thread`]).
+ */
+public struct FfiThreadAppend: Equatable, Hashable {
+    public var threadId: String
+    public var baseRevision: UInt64
+    public var revision: UInt64
+    public var entryId: String
+    /**
+     * The entry's text before this, in UTF-8 bytes.
+     */
+    public var baseLength: UInt64
+    public var text: String
+    /**
+     * An assistant entry's `created_at` now; `None` for a thought.
+     */
+    public var createdAt: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(threadId: String, baseRevision: UInt64, revision: UInt64, entryId: String, 
+        /**
+         * The entry's text before this, in UTF-8 bytes.
+         */baseLength: UInt64, text: String, 
+        /**
+         * An assistant entry's `created_at` now; `None` for a thought.
+         */createdAt: String?) {
+        self.threadId = threadId
+        self.baseRevision = baseRevision
+        self.revision = revision
+        self.entryId = entryId
+        self.baseLength = baseLength
+        self.text = text
+        self.createdAt = createdAt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiThreadAppend: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiThreadAppend: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiThreadAppend {
+        return
+            try FfiThreadAppend(
+                threadId: FfiConverterString.read(from: &buf), 
+                baseRevision: FfiConverterUInt64.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf), 
+                entryId: FfiConverterString.read(from: &buf), 
+                baseLength: FfiConverterUInt64.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                createdAt: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiThreadAppend, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterUInt64.write(value.baseRevision, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterString.write(value.entryId, into: &buf)
+        FfiConverterUInt64.write(value.baseLength, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterOptionString.write(value.createdAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThreadAppend_lift(_ buf: RustBuffer) throws -> FfiThreadAppend {
+    return try FfiConverterTypeFfiThreadAppend.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThreadAppend_lower(_ value: FfiThreadAppend) -> RustBuffer {
+    return FfiConverterTypeFfiThreadAppend.lower(value)
+}
+
+
+/**
  * What the thread details sheet lists.
  */
 public struct FfiThreadDetails: Equatable, Hashable {
@@ -17880,6 +18077,12 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
      * draws these as given.
      */
     public var openState: FfiOpenThreadState
+    /**
+     * Names this publication, higher than any earlier one in the process. A
+     * [`FfiThreadAppend`] applies only to the revision it names. 0 for a copy the pump did not
+     * publish (the launch view), and never saved: another process counts from 1 again.
+     */
+    public var revision: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -17925,7 +18128,12 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
          * The open thread's shared state (`conn-state`'s `OpenThreadState`): its goal objective and
          * typed state, its activity, what it asks of the user and whether it is unread. The app
          * draws these as given.
-         */openState: FfiOpenThreadState) {
+         */openState: FfiOpenThreadState, 
+        /**
+         * Names this publication, higher than any earlier one in the process. A
+         * [`FfiThreadAppend`] applies only to the revision it names. 0 for a copy the pump did not
+         * publish (the launch view), and never saved: another process counts from 1 again.
+         */revision: UInt64 = UInt64(0)) {
         self.hasEarlier = hasEarlier
         self.loadingEarlier = loadingEarlier
         self.hasNewer = hasNewer
@@ -17955,6 +18163,7 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
         self.turnAgents = turnAgents
         self.queueRows = queueRows
         self.openState = openState
+        self.revision = revision
     }
 
     
@@ -18001,7 +18210,8 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
                 serverClockOffsetMs: FfiConverterInt64.read(from: &buf), 
                 turnAgents: FfiConverterOptionTypeFfiTurnAgents.read(from: &buf), 
                 queueRows: FfiConverterSequenceTypeFfiQueueRow.read(from: &buf), 
-                openState: FfiConverterTypeFfiOpenThreadState.read(from: &buf)
+                openState: FfiConverterTypeFfiOpenThreadState.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -18035,6 +18245,7 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiTurnAgents.write(value.turnAgents, into: &buf)
         FfiConverterSequenceTypeFfiQueueRow.write(value.queueRows, into: &buf)
         FfiConverterTypeFfiOpenThreadState.write(value.openState, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
     }
 }
 
@@ -31663,6 +31874,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_respond_user_input() != 18282) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_resync_thread() != 18266) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_save_draft_model() != 58986) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -31726,13 +31940,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_corelistener_on_thread() != 2001) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_corelistener_on_error() != 59631) {
+    if (uniffi_conn_ffi_checksum_method_corelistener_on_thread_append() != 2455) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_corelistener_on_providers_changed() != 9164) {
+    if (uniffi_conn_ffi_checksum_method_corelistener_on_error() != 13494) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_corelistener_on_thread_deleted() != 57694) {
+    if (uniffi_conn_ffi_checksum_method_corelistener_on_providers_changed() != 11602) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_corelistener_on_thread_deleted() != 45197) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_worktreesetupfeed_cancel() != 16955) {
@@ -32017,13 +32234,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_sessionlistener_on_thread() != 42157) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_error() != 12345) {
+    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_append() != 7846) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_providers_changed() != 34283) {
+    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_error() != 44785) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_deleted() != 52403) {
+    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_providers_changed() != 60753) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_deleted() != 2089) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_constructor_conncore_connect() != 19757) {

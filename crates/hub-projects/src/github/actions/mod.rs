@@ -9,6 +9,8 @@
 //! [`ReadError::Incomplete`], never a shorter full answer.
 
 pub(super) mod classify;
+mod failure_log;
+pub mod failures;
 pub mod model;
 pub mod observe;
 pub mod preflight;
@@ -195,6 +197,11 @@ impl ActionsClient {
     /// [`ReadError::NotAuthorized`] when there is no App or GitHub refuses the token, [`ReadError::RateLimited`]
     /// and [`ReadError::Unavailable`] as for any read.
     pub async fn connect(api: &str, source: Source) -> Result<Self> {
+        Self::connect_with(api, source, Permission::Actions).await
+    }
+
+    /// [`Self::connect`] with a token that holds only `permission`. Only [`failures::rerun`] asks for a write.
+    async fn connect_with(api: &str, source: Source, permission: Permission) -> Result<Self> {
         let cache = ReadCache::clone(&*super::read_cache::resolve().await?);
         let credentials = Credentials::stored().await?;
         let token = cache
@@ -202,7 +209,7 @@ impl ActionsClient {
                 credentials.app_id,
                 source.installation_id,
                 source.repository_id,
-                Permission::Actions,
+                permission,
                 |grant| async move {
                     let jwt = credentials.jwt()?;
                     mint(api, &jwt, source, grant).await

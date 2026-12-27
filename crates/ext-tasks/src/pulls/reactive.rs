@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-pub(crate) const RECORDED: [&str; 14] = [
+pub(crate) const RECORDED: [&str; 16] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -43,6 +43,8 @@ pub(crate) const RECORDED: [&str; 14] = [
     "tasks.pr_merge.dependency_waiting",
     "tasks.pr_merge.merge_queue_unavailable",
     "tasks.pr_merge.ci_infra_failure",
+    super::retry::CI_RETRY,
+    super::retry::CI_REPEATED,
 ];
 
 /// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
@@ -58,27 +60,6 @@ pub(super) enum Veto {
 const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
 
 impl Ci {
-    /// The first completed non-infrastructure failing check on the head, even while required aggregates are pending.
-    pub(super) fn early_failure(&self) -> Option<FailedCheck> {
-        self.early_failures
-            .first()
-            .map(|run| FailedCheck {
-                name: run.name.clone(),
-                id: run.id,
-                run: run.workflow_run(),
-            })
-            .or_else(|| {
-                self.statuses
-                    .iter()
-                    .find(|status| matches!(status.state.as_str(), "failure" | "error"))
-                    .map(|status| FailedCheck {
-                        name: status.context.clone(),
-                        id: None,
-                        run: status.target_url.as_deref().and_then(workflow_run),
-                    })
-            })
-    }
-
     /// The first check run or commit status that finished red.
     pub(super) fn failure(&self) -> Option<FailedCheck> {
         self.runs
@@ -622,30 +603,31 @@ async fn candidate(
             return Ok(None);
         }
     }
-    // A reviewer that needs no hosted evidence may already be in Conn after an interrupted
+    // The review runs alongside CI. A reviewer may already be in Conn after an interrupted
     // dispatch. Reconcile that request ID so its receipt can settle.
-    if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
+    if !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
         if crate::workflow::draft(task).await?.as_ref() == Some(draft)
-            && crate::tasks::find(task).await?.attention.is_none()
+            && !super::blocked(&crate::tasks::find(task).await?)
         {
             crate::workflow::dispatch_with_host(host, task).await?;
         }
     }
-    // A carried approval of an objective that needs hosted CI counts only with verified jobs of this very head.
-    let hosted = crate::workflow::carry::hosted_pending(task, head).await?;
+    // An approval of an objective that needs hosted CI, carried or not, counts only with verified jobs of this very head.
+    let hosted = draft.needs_evidence || crate::workflow::carry::hosted_pending(task, head).await?;
     // GitHub may suppress all pull_request runs on a conflicted head.
     // Hand it to conflict_event for a second read under the task lock.
     if pull.mergeable == Some(false) {
         return Ok(Some(pull.clone()));
     }
     let (ci, early_red) = if draft.return_findings() {
-        let early_red = if crate::tasks::find(task).await?.attention.is_none() {
+        let early_red = if super::blocked(&crate::tasks::find(task).await?) {
+            super::red_ci::Early::default()
+        } else {
             match Ci::read(repository, &pull.base.name, head.clone()).await {
                 Ok(ci) => {
-                    let brief = super::red_ci::settled_failures_brief(
+                    super::red_ci::early(
                         &**host,
-                        reviews,
                         &RedCi {
                             task,
                             number: pull.number,
@@ -658,13 +640,10 @@ async fn candidate(
                             ci: &ci,
                         },
                     )
-                    .await;
-                    brief.map(|body| (body, ci.early_failure()))
+                    .await
                 }
-                Err(_) => None,
+                Err(_) => super::red_ci::Early::default(),
             }
-        } else {
-            None
         };
         (None, early_red)
     } else {
@@ -674,33 +653,20 @@ async fn candidate(
         if !ci.settled() && !no_checks {
             return Ok(None);
         }
-        (Some(ci), None)
+        (Some(ci), super::red_ci::Early::default())
     };
-    // Red CI must clear the infrastructure and shared-base holds before
-    // red_ci::checks can fetch evidence for a waiting reviewer.
-    let evidence = if let Some(ci) = ci.as_ref().filter(|ci| ci.green && draft.needs_evidence) {
-        let id = pull
-            .base
-            .repo
-            .as_ref()
-            .map(|repo| repo.id)
-            .ok_or_else(outside_task)?;
-        Some(
-            host.github_review_evidence(project, id, head.clone(), ci.action_checks()?)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
-    if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green)
-        && let Err(refusal) = super::verify_hosted(task, repository, repository_id, ci).await
-    {
-        if RECORDED.contains(&refusal.code) {
-            refuse(reviews, task, refusal.code).await?;
-            return Ok(None);
+    // Red CI must clear the infrastructure and shared-base holds before red_ci::checks verifies it.
+    let mut evidence = None;
+    if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green) {
+        let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
+        match super::verify_hosted(task, repository, repository_id, ci).await {
+            Ok(verified) => evidence = Some(verified),
+            Err(refusal) if RECORDED.contains(&refusal.code) => {
+                refuse(reviews, task, refusal.code).await?;
+                return Ok(None);
+            }
+            Err(refusal) => return Err(refusal),
         }
-        return Err(refusal);
     }
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
@@ -718,7 +684,7 @@ async fn candidate(
         return Ok(None);
     }
     let group = crate::tasks::find(task).await?;
-    if group.attention.is_some()
+    if super::blocked(&group)
         || group.merged_at.is_some()
         || group.ended_at.is_some()
         || (ci.as_ref().is_some_and(|ci| ci.green) && draft.needs_evidence && evidence.is_none())
@@ -740,18 +706,14 @@ async fn candidate(
         return Ok(Some(live));
     }
     if draft.return_findings() {
-        let (early_body, early_failed) = match early_red {
-            Some((body, failed)) => (Some(body), failed),
-            None => (None, None),
-        };
-        if let Some(failed) = early_failed.as_ref() {
+        if let Some(failed) = &early_red.first {
             state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(failed))
                 .await?;
         }
         if crate::tasks::transaction(crate::workflow::return_findings(
             task,
             head,
-            early_body.as_deref(),
+            early_red.brief.as_deref(),
         ))
         .await?
         {
@@ -791,9 +753,6 @@ async fn candidate(
         evidence.as_deref(),
     )
     .await?;
-    if draft.needs_evidence {
-        crate::workflow::dispatch_with_host(host, task).await?;
-    }
     if ci.green {
         state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
         problem::settle(task, Decision::BaseRepair, None).await?;
@@ -947,6 +906,18 @@ async fn reconcile_task(
     ))
     .await?;
 
+    Box::pin(super::route::refresh(
+        &**host,
+        super::route::Target {
+            task,
+            number,
+            head: &head,
+            repository,
+        },
+        &pull.base.name,
+    ))
+    .await?;
+
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
     if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
@@ -957,10 +928,15 @@ async fn reconcile_task(
             && !recorded.evicted_for_ci(&head)
     }) {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        // A carried head that needs hosted CI has shown none to a reviewer, so its rerun must be verified first.
+        // No reviewer saw the results of a head that needs hosted CI, so its rerun must be verified first.
+        let hosted = crate::tasks::find(task)
+            .await?
+            .objectives
+            .as_deref()
+            .is_some_and(crate::objective::needs_hosted_ci);
         let verified = ci.settled()
             && ci.green
-            && (!crate::workflow::carry::hosted_pending(task, &head).await?
+            && (!hosted
                 || super::verify_hosted(
                     task,
                     repository,
@@ -1079,7 +1055,8 @@ async fn reconcile_task(
         // A failed round leaves the head for a later event or tick; admission still goes on.
         let red = Box::pin(red_ci(repository, &pull, task, &recorded, ci, veto)).await;
         match &red {
-            // The task waits for shared repairs of its base branch or for CI to run again, which its refusal says.
+            // The task waits for shared repairs of its base branch, for CI to run again or for a person, which its refusal
+            // says.
             Ok(Red::Held) => return Ok(false),
             Ok(Red::Round(round)) => acted = *round,
             Ok(Red::Not) => {}
@@ -1095,7 +1072,7 @@ async fn reconcile_task(
                 Some(super::repairs::MAIN_RED) => {
                     red.is_err() || !ci.green || recorded.evicted_for_ci(&head)
                 }
-                Some(super::red_ci::CI_INFRA_FAILURE) => unsettled,
+                Some(super::red_ci::CI_INFRA_FAILURE | super::retry::CI_RETRY) => unsettled,
                 _ => false,
             };
             if keeps {
@@ -1230,7 +1207,7 @@ async fn admit_task(
         group: &group,
         ci,
     };
-    match admission.attempt(&mut target, pull, lock).await {
+    match Box::pin(admission.attempt(&mut target, pull, lock)).await {
         Err(refusal) if RECORDED.contains(&refusal.code) => {
             refuse(&**reviews, target, refusal.code).await?;
             Ok(false)

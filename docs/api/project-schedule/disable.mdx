@@ -1,0 +1,32 @@
+---
+title: "project:schedule:disable"
+sidebarTitle: "project:schedule:disable"
+openapi: "/openapi.json POST /api/v1/projects/{project}/schedules/{schedule}/disable"
+description: "Disable a Project schedule and the timers recorded from it."
+---
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Execution**: Records `enabled: false` first, so new Instances and production releases no longer receive the Schedule. It then starts one `schedule.disable` Operation for each `active` [Schedule](/api/schedule/list) recorded from the Project schedule, also when its timer is recorded as off. It answers `200 OK` without waiting for those Operations. Follow each with [`operation:show`](/api/operation/show).
+- **Skipped timers**: An Instance that cannot take the change now does not fail the request. Its timer keeps its state, and its entry in `timers` names the reason in `skipped`. Repeat the request to reach it. A sleeping Instance runs its Schedule again once it is awake, until you repeat the request.
+- **Production**: The next release leaves the Schedule out. For an Instance without a live release, the change is only recorded.
+- **Response fields**: Those of [`project:schedule:show`](/api/project-schedule/show), and `timers` with `schedule_id`, `instance_id`, `operation_id` (or `null`), and `skipped` (or `null`). The MCP result omits `spec.command`.
+
+| `skipped` | Meaning |
+| --- | --- |
+| `schedule.target_inactive` | The Instance is asleep. |
+| `schedule.target_unavailable` | The Instance is not `active`. |
+| `operation.target_busy` | Another Operation held the Instance for more than 30 seconds. |
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/disable"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
+| `500` | `internal` | Internal database error. |

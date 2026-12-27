@@ -14,6 +14,7 @@ async fn checking(group: &Row, operation: Uuid) {
         handoff: 1,
         commit: commit(HEAD),
         operation: Some(operation),
+        corrected: false,
     };
     store::save(group.id, &workflow).await.unwrap();
 }
@@ -25,6 +26,7 @@ async fn check_operation(task: i64, operation: Uuid) {
         handoff: 1,
         commit: commit(HEAD),
         operation: Some(operation),
+        corrected: false,
     };
     store::save(task, &workflow).await.unwrap();
 }
@@ -272,6 +274,7 @@ async fn awaiting_setup_recovery(group: &Row, count: u8) {
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     workflow.setup_recoveries = Some(SetupRecoveries { handoff: 1, count });
     store::save(group.id, &workflow).await.unwrap();

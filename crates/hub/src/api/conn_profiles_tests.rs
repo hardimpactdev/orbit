@@ -1,5 +1,11 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
+use futures::future::BoxFuture;
 use laravel::{
     Application,
     container::Inject,
@@ -959,4 +965,111 @@ async fn conn_profiles_lose_stored_builtin_panels_once_and_refuse_them_after(app
         migrated["settings"]["panels"]
     );
     assert_eq!(edited["data"]["sections"]["panels"]["version"], 4);
+}
+
+/// How the next extension transaction meets a lost database connection, and how often one ran its work.
+#[derive(Default)]
+struct Faults {
+    drop_before: AtomicBool,
+    lose_acknowledgement: AtomicBool,
+    runs: AtomicUsize,
+}
+
+/// The Hub's transactions with [`Faults`].
+struct FaultyTransactions(Arc<Faults>);
+
+fn lost_connection() -> laravel::Error {
+    let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    laravel::Error::from(laravel::db::DatabaseError::Io(lost))
+}
+
+impl orbit_extension::Transactions for FaultyTransactions {
+    fn transaction<'a>(
+        &'a self,
+        work: BoxFuture<'a, laravel::Result<()>>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            if self.0.drop_before.swap(false, SeqCst) {
+                laravel::db::default_connection()?.disconnect();
+            }
+            let lose = self.0.lose_acknowledgement.swap(false, SeqCst);
+            db::transaction(async move |_| {
+                self.0.runs.fetch_add(1, SeqCst);
+                work.await?;
+                if lose {
+                    // Runs once the commit is durable: the caller hears of a lost connection instead.
+                    laravel::db::after_commit(|| async { Err(lost_connection()) }).await?;
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+}
+
+fn testing_with_faults() -> Application {
+    crate::app::testing_builder(|_| {})
+        .with_services(|services| {
+            services.singleton(|_| async { Ok(Faults::default()) });
+            services.singleton_as(|app| async move {
+                let faults = app.resolve::<Faults>().await?;
+                Ok(Arc::new(FaultyTransactions(faults)) as Arc<dyn orbit_extension::Transactions>)
+            });
+        })
+        .create()
+}
+
+/// `laravel-rust` runs a query again when its connection drops, but never a transaction. A settings patch whose
+/// connection drops before it starts applies once. One that commits and loses its acknowledgement answers an error,
+/// keeps its one write and one event, and a repeat of it is refused by the version it names.
+#[laravel::test(app = testing_with_faults)]
+async fn reconnect_does_not_repeat_effect(app: Application) {
+    assert!(
+        laravel::db::is_lost_connection(&lost_connection()),
+        "the error Laravel runs a query again on"
+    );
+    let s = state(&app).await;
+    enable(&s).await;
+    create(&s).await;
+    events(&s).await;
+    let faults = app.resolve::<Faults>().await;
+    let stored = async || -> (i64, i64) {
+        let row = db::sql("SELECT COUNT(*), MAX(settings_version) FROM conn_profiles")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+        (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+    };
+    let patch = |version: i64, contrast: i64| {
+        json!({"sections": {"appearance": {
+            "version": version, "value": {"schema": 1, "mode": "dark", "contrast": contrast}
+        }}})
+    };
+
+    faults.runs.store(0, SeqCst);
+    faults.drop_before.store(true, SeqCst);
+    let (status, body) = call(&s, Method::PATCH, PATCH, Some(patch(0, 100))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(faults.runs.load(SeqCst), 1);
+    assert_eq!(stored().await, (1, 2));
+    assert_eq!(events(&s).await.len(), 1);
+
+    faults.lose_acknowledgement.store(true, SeqCst);
+    let (status, body) = call(&s, Method::PATCH, PATCH, Some(patch(1, 90))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["code"], "internal");
+    assert!(body.get("data").is_none(), "{body}");
+    assert_eq!(faults.runs.load(SeqCst), 2, "the work did not run again");
+    assert_eq!(stored().await, (1, 3), "the committed write stays, once");
+    let sent = events(&s).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1["data"]["version"], 3);
+
+    let (status, body) = call(&s, Method::PATCH, PATCH, Some(patch(1, 90))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "conn.settings_version_conflict");
+    assert_eq!(stored().await, (1, 3));
+    assert!(events(&s).await.is_empty());
 }

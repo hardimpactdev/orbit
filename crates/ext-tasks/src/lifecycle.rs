@@ -325,6 +325,10 @@ pub(crate) fn judge_start(
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
         // A step whose task instance could not be woken: the start wakes it again and resumes the step.
         || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
+        // Hosted CI Orbit could not attribute: the start gives it to the implementer.
+        || (status == TaskStatus::WaitingForReview
+            && instance.is_some()
+            && crate::pulls::asked(task))
     {
         return Ok(());
     }
@@ -3172,7 +3176,8 @@ async fn wait(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
     Err(failed(operation))
 }
 
-/// The receipt helper and its skill, installed in every task instance and brought up to date when a macOS one wakes.
+/// The receipt skill and helper: installed when a task Instance is created, and made current before each agent turn and
+/// when a macOS one wakes.
 pub(crate) fn receipt_files() -> Vec<AgentHomeFile> {
     [
         (

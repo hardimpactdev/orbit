@@ -193,7 +193,7 @@ async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_re
     reviewer.review.draft = Some(Draft {
         head: commit(HEAD),
         needs_evidence: true,
-        reviewed: false,
+        reviewed: true,
         rejection: None,
         ci: None,
         ready: false,
@@ -304,12 +304,130 @@ async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_
         [Some(commit(HEAD)), Some(commit(HEAD))]
     );
     assert!(publish::already_published(task, &head).await.unwrap());
+    // The review of B went out at once, though its objective needs hosted CI. The refresh leaves the running turn alone.
+    assert_eq!(rounds(task).await, 1);
+    {
+        let prompts = fake.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains(&format!("review checked commit {}", head.as_str())));
+    }
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let waiting = workflow.review.draft.unwrap();
+    assert!(waiting.needs_evidence && !waiting.reviewed);
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { run_id, .. },
+        handoffs,
+        ..
+    }) = workflow.step
+    else {
+        panic!("the reviewer was sent")
+    };
+    // Its verdict frees the conflict, still without any CI on B.
+    let sent = fake.request_ids.lock().unwrap()[1];
+    let thread = format!("{}{sent}", orbit_proto::rpc::REVIEW_THREAD);
+    let receipt = ReceiptFile::Present(reviews::approval_of(&head).to_string());
+    let finished = tests::observation(&thread, "review-finished", tests::finished(&run_id));
+    assert!(tests::apply(task, &finished).await);
+    let (settled, files) = tests::settled(&run_id, &[(handoffs.last().unwrap(), receipt)]);
+    let done = tests::observation(&thread, "review-settled", settled);
+    assert!(tests::apply_with(task, &done, &files).await);
+    assert_eq!(event(&fake, task).await, ConflictCheck::Started);
     assert_eq!(rounds(task).await, 2);
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let round = workflow.merge_round.unwrap();
     assert_eq!((round.head, round.base), (head, next.base_tip));
-    assert_eq!(fake.prompts.lock().unwrap().len(), 2);
-    assert!(fake.prompts.lock().unwrap()[1].contains("GitHub confirmed a merge conflict"));
+}
+
+/// The push of a round's checked commit landed, but GitHub failed the edit of the pull request's text. Resolve conflicts
+/// gives the pull request the text of that delivery before it counts as published and the review starts, also while the
+/// task sleeps.
+async fn recovered_text(assumptions: &[&str]) -> String {
+    use crate::workflow::{review_guard_tests as reviews, tests};
+
+    let task = published_for_a_round().await.id;
+    let fake = fake("awake").await;
+    let queue = github(Vec::new(), live(Some(false), BASE)).await;
+    assert_eq!(event(&fake, task).await, ConflictCheck::Started);
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    let old = "Reversible assumptions of this delivery:\n\n    Sorted by name.";
+    *fake.pull_text.lock().unwrap() = old.into();
+
+    let head = reviews::sha(2);
+    let handoff = fake.request_ids.lock().unwrap()[0].to_string();
+    let mut delivery = reviews::delivery_of(&head);
+    delivery["assumptions"] = json!(assumptions);
+    let finished = tests::observation("thread-impl", "finished", tests::finished("run-1"));
+    assert!(tests::apply(task, &finished).await);
+    let receipt = ReceiptFile::Present(delivery.to_string());
+    let (settled, files) = tests::settled("run-1", &[(&handoff, receipt)]);
+    let done = tests::observation("thread-impl", "settled", settled);
+    assert!(tests::apply_with(task, &done, &files).await);
+    assert!(reviews::run_check(task).await.is_none());
+    *fake.publish_refusal.lock().unwrap() =
+        Some(Refusal::conflict("tasks.github_failed", "Unavailable."));
+    assert!(publish::release(&fake.host(), task).await.is_err());
+    let mut pushed = live(None, BASE);
+    pushed.head = head.clone();
+    pushed.draft = true;
+    *queue.live.lock().unwrap() = Some(pushed);
+    *fake.power.lock().unwrap() = "asleep";
+
+    // While GitHub still fails the edit, nothing counts as published and no review starts.
+    conflict::request(fake.host(), task).await.unwrap();
+    let retry = fake.operation_inputs().last().unwrap().0;
+    assert_eq!(
+        fake.settle(retry).await.unwrap().error_code.as_deref(),
+        Some("tasks.github_failed")
+    );
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::PublishFailed)
+    );
+    assert!(!publish::already_published(task, &head).await.unwrap());
+    assert_eq!(*fake.pull_text.lock().unwrap(), old);
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+
+    *fake.publish_refusal.lock().unwrap() = None;
+    conflict::request(fake.host(), task).await.unwrap();
+    woken(&fake).await;
+    assert!(publish::already_published(task, &head).await.unwrap());
+    assert!(attention(&tasks::find(task).await.unwrap()).is_none());
+    let calls = fake.calls();
+    let count = |name: &str| calls.iter().filter(|call| **call == name).count();
+    assert_eq!(
+        (
+            count("export_task_branch"),
+            count("push_task_branch"),
+            count("instance_check")
+        ),
+        (1, 1, 0),
+        "{calls:?}"
+    );
+    assert_eq!(fake.prompts.lock().unwrap().len(), 2, "one review");
+    fake.pull_text.lock().unwrap().clone()
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_push_replaces_the_assumptions_on_the_pull_request(_app: Application) {
+    let text = Box::pin(recovered_text(&["Kept the order of main."])).await;
+    assert!(text.contains(sha_text().as_str()), "{text}");
+    assert!(
+        text.ends_with("Reversible assumptions of this delivery:\n\n    Kept the order of main."),
+        "{text}"
+    );
+    assert!(!text.contains("Sorted by name."), "{text}");
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_push_without_assumptions_removes_the_section(_app: Application) {
+    let text = Box::pin(recovered_text(&[])).await;
+    assert!(text.contains(sha_text().as_str()), "{text}");
+    assert!(!text.contains("assumptions"), "{text}");
+}
+
+/// The recovered commit, as the pull request text names it.
+fn sha_text() -> Commit {
+    crate::workflow::review_guard_tests::sha(2)
 }
 
 /// The `problem` the task shows, as its explanation.

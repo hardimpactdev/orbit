@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 orbit-extension = { path = "../extension" }
 orbit-hub-core = { path = "../hub-core" }
+orbit-hub-schedules = { path = "../hub-schedules" }
 orbit-github-api = { path = "../github-api" }
 orbit-github-pr.workspace = true
 orbit-hub-operations.workspace = true
@@ -34,6 +35,7 @@ tracing.workspace = true
 unicode-segmentation = "1"
 uuid.workspace = true
 zeroize.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 orbit-hub-test-support = { path = "../hub-test-support" }

@@ -9,6 +9,7 @@ use orbit_agent::conn_relay::{Access, AnnotationSessions, Instances, MAX_RECEIPT
 use orbit_incus::{FilePath, Local};
 use orbit_proto::{
     conn::ReceiptFile,
+    instance::AgentHomeFile,
     rpc::{TaskTurn, TaskTurnTarget},
 };
 
@@ -76,6 +77,22 @@ impl AnnotationSessions for Guests {
 impl Instances for Guests {
     async fn session(&self, id: u64, access: Access) -> Result<Session, String> {
         self.open(id, RelayPurpose::Task(access)).await
+    }
+
+    async fn sync_home_files(
+        &self,
+        id: u64,
+        files: Vec<AgentHomeFile>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let s = self.0.clone();
+        let name = instance::container_name(id);
+        tokio::task::spawn_blocking(move || {
+            let project = instance::project_of(&s, id)?;
+            instance::bootstrap::sync(&project, &name, &files, deadline)
+        })
+        .await
+        .map_err(|_| "the file worker stopped")?
     }
 
     async fn receipt(&self, id: u64, handoff: &str) -> ReceiptFile {

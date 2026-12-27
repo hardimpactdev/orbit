@@ -69,6 +69,7 @@ impl ThreadState {
         checkpoints: &[Checkpoint],
         messages: &[ConversationMessage],
     ) {
+        self.queue_settled = None;
         for run in runs {
             if !self.runs.contains_key(&run.id) {
                 self.record_run(run);
@@ -187,6 +188,7 @@ impl ThreadState {
 
     pub(super) fn prune_entries(&mut self) {
         self.history.events = 0;
+        crate::visits::entries(self.entries.len());
         let ids: HashSet<_> = self.entries.iter().map(TimelineEntry::id).collect();
         self.ordinals.retain(|id, _| ids.contains(id.as_str()));
         self.places.retain(|id, _| ids.contains(id.as_str()));

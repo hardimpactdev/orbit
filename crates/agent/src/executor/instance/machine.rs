@@ -1423,7 +1423,12 @@ impl Machine for Container<'_> {
             tracing::info!(udp_and_systemd_ms, "boot ready");
             if let Some(files) = &self.agent_home_files {
                 // Boot establishes the clone's UID map. Install before checkout, project steps, or Conn.
-                super::bootstrap::install(&self.project, &self.name, files)?;
+                super::bootstrap::install(
+                    &self.project,
+                    &self.name,
+                    files,
+                    Instant::now() + std::time::Duration::from_secs(300),
+                )?;
             }
             if self.seed_archive.is_some() {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
@@ -1457,7 +1462,11 @@ impl Machine for Container<'_> {
     fn address(&mut self) -> Result<String, ActionError> {
         let address = address(&self.project, &self.name)?;
         let t = Instant::now();
-        crate::executor::roles::egress::owners::refresh(&self.ctx.roles);
+        crate::executor::roles::egress::owners::refresh_instance(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+        );
         tracing::info!(owner_ms = t.elapsed().as_millis(), "address refreshed");
         Ok(address)
     }

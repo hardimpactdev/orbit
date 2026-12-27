@@ -6,6 +6,7 @@ use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::conn::{MAX_RECEIPT_BYTES, ReceiptFile};
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Delivery {
@@ -20,6 +21,22 @@ pub(crate) struct Delivery {
     objective_evidence: Vec<ObjectiveEvidence>,
     #[serde(deserialize_with = "nonblank")]
     verification_summary: String,
+    /// The minor reversible choices the implementer made where the brief left them open. Only the reviewer's prompt and
+    /// the pull request text show them.
+    #[serde(
+        default,
+        deserialize_with = "assumptions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    assumptions: Vec<String>,
+}
+
+fn assumptions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let texts = Vec::<String>::deserialize(deserializer)?;
+    if texts.iter().any(|text| text.trim().is_empty()) {
+        return Err(de::Error::custom("assumptions requires nonblank text"));
+    }
+    Ok(texts)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,24 +71,116 @@ enum Coverage {
     Subset,
 }
 
+/// Every way `reports` misses the saved objectives: each entry is an ID and whether its evidence is blank.
+fn evidence_defects<'a>(
+    items: &[TaskObjective],
+    reports: impl Iterator<Item = (&'a str, bool)>,
+    coverage: Coverage,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut blank = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    let mut unknown = BTreeSet::new();
+    for (id, is_blank) in reports {
+        if !items.iter().any(|item| item.id == id) {
+            unknown.insert(if id.len() <= 64 && crate::validation::valid_id(id) {
+                id
+            } else {
+                "an ID that is not a slug"
+            });
+            continue;
+        }
+        if !seen.insert(id) {
+            repeated.insert(id);
+        }
+        if is_blank {
+            blank.insert(id);
+        }
+    }
+    let missing: Vec<_> = items
+        .iter()
+        .map(|item| item.id.as_str())
+        .filter(|id| matches!(coverage, Coverage::All) && !seen.contains(id))
+        .collect();
+    [
+        ("has no entry for", missing),
+        ("is blank for", blank.into_iter().collect()),
+        ("repeats", repeated.into_iter().collect()),
+        ("names unknown objectives:", unknown.into_iter().collect()),
+    ]
+    .into_iter()
+    .filter(|(_, ids)| !ids.is_empty())
+    .map(|(defect, ids)| format!("objective_evidence {defect} {}", ids.join(", ")))
+    .collect()
+}
+
 fn validate_reports(
     items: &[TaskObjective],
     reports: &[ObjectiveEvidence],
     coverage: Coverage,
 ) -> Result<(), String> {
-    let mut missing: std::collections::HashSet<_> = items.iter().map(|item| &item.id).collect();
-    for report in reports {
-        if !missing.remove(&report.id) {
-            return Err("objective_evidence must use only saved objective IDs".into());
-        }
+    // Blank evidence never deserializes.
+    let reports = reports.iter().map(|report| (report.id.as_str(), false));
+    let defects = evidence_defects(items, reports, coverage);
+    if defects.is_empty() {
+        Ok(())
+    } else {
+        Err(defects.join("; "))
     }
-    if matches!(coverage, Coverage::All) && !missing.is_empty() {
-        return Err("objective_evidence needs one entry for every objective ID".into());
-    }
-    Ok(())
 }
 
+/// The most assumptions of one delivery shown, and the longest text of each in UTF-8 bytes.
+const MAX_ASSUMPTIONS: usize = 20;
+const MAX_ASSUMPTION: usize = 512;
+
 impl Delivery {
+    /// Reads the delivery in `file` for a task with objectives `items`. An unusable one answers every evidence defect
+    /// with its objective IDs, beside whatever else is wrong with the receipt.
+    pub(crate) fn read(file: &ReceiptFile, items: &[TaskObjective]) -> Result<Self, String> {
+        let reason = match read::<Self>(file) {
+            Ok(delivery) => {
+                delivery.validate_objectives(items)?;
+                return Ok(delivery);
+            }
+            Err(reason) => reason,
+        };
+        let Some(mut receipt) = value(file) else {
+            return Err(reason);
+        };
+        let mut reports = match receipt.get("objective_evidence") {
+            None => Vec::new(),
+            Some(Value::Array(entries)) => entries.clone(),
+            Some(_) => return Err(reason),
+        };
+        let blank = |entry: &Value| {
+            entry["evidence"]
+                .as_str()
+                .is_none_or(|text| text.trim().is_empty())
+        };
+        let Some(named) = reports
+            .iter()
+            .map(|entry| Some((entry["id"].as_str()?, blank(entry))))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(reason);
+        };
+        let mut defects = evidence_defects(items, named.into_iter(), Coverage::All);
+        if defects.is_empty() {
+            return Err(reason);
+        }
+        // Read it again without the defects named above, so any other one is named with them.
+        let mut seen = BTreeSet::new();
+        reports.retain(|entry| seen.insert(entry["id"].to_string()));
+        for entry in reports.iter_mut().filter(|entry| blank(entry)) {
+            entry["evidence"] = "blank".into();
+        }
+        receipt["objective_evidence"] = Value::Array(reports);
+        if let Err(error) = serde_json::from_value::<Self>(receipt) {
+            defects.push(bounded(&format!("invalid receipt: {error}")));
+        }
+        Err(defects.join("; "))
+    }
+
     pub(crate) fn validate_objectives(&self, items: &[TaskObjective]) -> Result<(), String> {
         validate_reports(items, &self.objective_evidence, Coverage::All)
     }
@@ -79,6 +188,40 @@ impl Delivery {
     pub(crate) fn verification_summary(&self) -> &str {
         &self.verification_summary
     }
+
+    /// The assumptions as data for a prompt or a pull request: one redacted, bounded line each.
+    pub(crate) fn assumption_lines(&self) -> Vec<String> {
+        let mut lines: Vec<_> = self
+            .assumptions
+            .iter()
+            .take(MAX_ASSUMPTIONS)
+            .map(|text| {
+                let text = orbit_redact::redact_credentials(text);
+                clip(text.trim(), MAX_ASSUMPTION)
+            })
+            .collect();
+        let omitted = self.assumptions.len().saturating_sub(MAX_ASSUMPTIONS);
+        if omitted > 0 {
+            lines.push(format!("{omitted} more not shown"));
+        }
+        lines
+    }
+}
+
+/// The JSON object in `file`, whatever its fields hold.
+fn value(file: &ReceiptFile) -> Option<Value> {
+    let ReceiptFile::Present(text) = file else {
+        return None;
+    };
+    (text.len() <= MAX_RECEIPT_BYTES)
+        .then(|| serde_json::from_str::<Value>(text).ok())
+        .flatten()
+        .filter(Value::is_object)
+}
+
+/// The commit a delivery names, also when the receipt is unusable for another reason.
+pub(crate) fn named_commit(file: &ReceiptFile) -> Option<Commit> {
+    Commit::parse(value(file)?["candidate_commit"].as_str()?)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,8 +334,9 @@ impl Review {
         self
     }
 
-    /// Whether the reviewer used numbered findings or outcomes. A task Instance keeps the `orbit-receipt` it was
-    /// provisioned with until a macOS one wakes, so an older one can only hand in findings without IDs.
+    /// Whether the reviewer used numbered findings or outcomes. Each turn, and the wake of a macOS task Instance, refreshes
+    /// its `orbit-receipt`, but an Orbit Agent from before that refresh leaves the one it was provisioned with, and an
+    /// older one can only hand in findings without IDs.
     fn numbered(&self) -> bool {
         !self.outcomes().is_empty()
             || self
@@ -272,8 +416,9 @@ impl Review {
         };
         let next = inventory.used + 1;
         if !self.numbered() {
-            // An older `orbit-receipt` cannot report outcomes. Its change request leaves every earlier finding open. An
-            // approval must decide each of them, and so must any review that could.
+            // An older `orbit-receipt`, which an older Orbit Agent does not refresh, cannot report outcomes. Its change
+            // request leaves every earlier finding open. An approval must decide each of them, and so must any review
+            // that could.
             let legacy = unresolved
                 .iter()
                 .all(|finding| finding.resolution_condition.is_none());
@@ -539,6 +684,10 @@ fn present_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Str
 /// The longest diagnosis of one receipt shown to an agent or on a task, in UTF-8 bytes.
 pub(crate) const MAX_DIAGNOSIS: usize = 300;
 
+/// The longest list of a handoff's receipt defects, in UTF-8 bytes. It names every affected objective, so it holds more
+/// than one diagnosis.
+pub(crate) const MAX_DEFECTS: usize = 1024;
+
 /// Reads a receipt file. An unusable one answers why, as one bounded line without control characters.
 pub(crate) fn read<T: for<'de> Deserialize<'de>>(file: &ReceiptFile) -> Result<T, String> {
     match file {
@@ -605,7 +754,7 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -1033,8 +1182,9 @@ mod tests {
         assert!(settle(&done, second.findings(), 4).is_ok());
     }
 
-    /// A task Instance provisioned before findings were numbered hands in findings without IDs. They get IDs, and
-    /// nothing counts as resolved while its reviewers cannot say so.
+    /// A task Instance provisioned before findings were numbered, on an Orbit Agent that does not refresh its
+    /// `orbit-receipt` before a turn, hands in findings without IDs. They get IDs, and nothing counts as resolved while
+    /// its reviewers cannot say so.
     #[test]
     fn unnumbered_receipts_of_older_instances_resolve_nothing() {
         let old = with(
@@ -1091,6 +1241,7 @@ mod tests {
         let delivery = json!({"verification_summary":"Diff inspected",
             "objective_evidence":[{"id":"api","evidence":"Checked limits"}]});
         let checks = |value| with(delivery.clone(), "check_results", value);
+        let assumed = |value| with(delivery.clone(), "assumptions", value);
         vec![
             ("omitted checks", delivery.clone(), true),
             ("empty checks", checks(json!([])), true),
@@ -1114,22 +1265,138 @@ mod tests {
             (
                 "blank evidence",
                 with(
-                    delivery,
+                    delivery.clone(),
                     "objective_evidence",
                     json!([{"id":"api","evidence":" "}]),
                 ),
                 false,
             ),
+            (
+                "repeated evidence",
+                with(
+                    delivery.clone(),
+                    "objective_evidence",
+                    json!([{"id":"api","evidence":"One"},{"id":"api","evidence":"Two"}]),
+                ),
+                false,
+            ),
+            (
+                "empty evidence",
+                with(delivery.clone(), "objective_evidence", json!([])),
+                false,
+            ),
+            (
+                "no evidence",
+                without(delivery.clone(), "objective_evidence"),
+                false,
+            ),
+            (
+                "assumptions",
+                assumed(json!(["Sorted by name.", "Kept the old label."])),
+                true,
+            ),
+            ("no assumptions", assumed(json!([])), true),
+            ("null assumptions", assumed(Value::Null), false),
+            ("text as assumptions", assumed(json!("Sorted.")), false),
+            ("blank assumption", assumed(json!(["Sorted.", " "])), false),
+            (
+                "assumption object",
+                assumed(json!([{"text":"Sorted."}])),
+                false,
+            ),
         ]
+    }
+
+    fn items(ids: &[&str]) -> Vec<TaskObjective> {
+        ids.iter()
+            .map(|id| crate::objective::review(id, "Check it"))
+            .collect()
+    }
+
+    #[test]
+    fn task_objective_delivery_names_every_defect_at_once() {
+        let receipt = json!({
+            "candidate_commit": SHA,
+            "verification_summary": " ",
+            "objective_evidence": [
+                {"id": "api", "evidence": " "},
+                {"id": "docs", "evidence": "Read."},
+                {"id": "docs", "evidence": "Read again."},
+                {"id": "other", "evidence": "Read."},
+                {"id": "TOKEN=synthetic private", "evidence": "Read."},
+            ],
+        });
+        let file = ReceiptFile::Present(receipt.to_string());
+        let reason = Delivery::read(&file, &items(&["api", "docs", "ui", "cli"])).unwrap_err();
+        for defect in [
+            "objective_evidence has no entry for ui, cli; ",
+            "objective_evidence is blank for api; ",
+            "objective_evidence repeats docs; ",
+            "objective_evidence names unknown objectives: an ID that is not a slug, other; ",
+            "invalid receipt: ",
+        ] {
+            assert!(reason.contains(defect), "{defect}: {reason}");
+        }
+        assert!(!reason.contains("synthetic"), "{reason}");
+        assert_eq!(named_commit(&file), Commit::parse(SHA));
+
+        // A receipt with sound evidence keeps the reader's own reason, as does one that is no object.
+        let sound = with(
+            receipt,
+            "objective_evidence",
+            json!([{"id":"api","evidence":"Read."}]),
+        );
+        let reason = Delivery::read(&ReceiptFile::Present(sound.to_string()), &items(&["api"]));
+        assert!(
+            reason
+                .unwrap_err()
+                .starts_with("invalid receipt: expected nonblank text")
+        );
+        for text in ["[]", "{broken", "null"] {
+            let file = ReceiptFile::Present(text.into());
+            assert_eq!(
+                Delivery::read(&file, &items(&["api"])).unwrap_err(),
+                read::<Delivery>(&file).unwrap_err()
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_assumptions_are_bounded_redacted_lines() {
+        let mut texts = vec!["Sorted by name.\n# Heading TOKEN=synthetic-private-value".to_owned()];
+        texts.extend((0..MAX_ASSUMPTIONS).map(|_| "é".repeat(MAX_ASSUMPTION)));
+        let delivery: Delivery = serde_json::from_value(json!({
+            "candidate_commit": SHA, "verification_summary": "Read.", "assumptions": texts,
+        }))
+        .unwrap();
+        let lines = delivery.assumption_lines();
+        assert_eq!(lines.len(), MAX_ASSUMPTIONS + 1);
+        assert_eq!(lines.last().unwrap(), "1 more not shown");
+        assert!(
+            lines[0].starts_with("Sorted by name. # Heading"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("synthetic-private-value"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines.iter().all(|line| line.len() <= MAX_ASSUMPTION));
     }
 
     #[test]
     fn delivery_defaults_only_omitted_checks_to_an_empty_list() {
         for (name, mut receipt, valid) in deliveries() {
             receipt["candidate_commit"] = json!(SHA);
-            let parsed = read::<Delivery>(&ReceiptFile::Present(receipt.to_string()));
+            let file = ReceiptFile::Present(receipt.to_string());
+            let parsed = Delivery::read(&file, &items(&["api"]));
             assert_eq!(parsed.is_ok(), valid, "{name}: {parsed:?}");
             if let Ok(delivery) = parsed {
+                // An empty list is stored as none, as a receipt from before the field reads.
+                if receipt["assumptions"] == json!([]) {
+                    receipt = without(receipt, "assumptions");
+                }
                 receipt
                     .as_object_mut()
                     .unwrap()

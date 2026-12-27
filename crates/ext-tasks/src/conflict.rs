@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::response::Response;
 use chrono::Utc;
 use orbit_extension::{
-    Host, HostLock, HostResult, OperationOutput, Refusal, TaskPullRequest,
+    Host, HostLock, HostResult, OperationOutput, Refusal,
     task_merge::{ConflictCheck, LivePullRequest, TaskMergeQueue},
 };
 use orbit_proto::instance_check::{Commit, MergeRound};
@@ -493,7 +493,7 @@ async fn admissible(
             },
         );
     }
-    if task.attention.is_some() {
+    if crate::pulls::blocked(task) {
         return Err(held(
             "The task needs attention. Clear the reason it names before resolving conflicts.",
         )
@@ -815,37 +815,31 @@ async fn republish(
     if live.base_branch != record.round.base_branch {
         return Err(moved(&live));
     }
-    let Some(candidate) = workflow::publication(task.id)
+    let Some(mut candidate) = workflow::publication(task.id)
         .await?
         .filter(|candidate| candidate.commit == approved)
     else {
         return Err(unavailable());
     };
+    let id = task.id;
+    // The push landed before its publication failed. Only the pull request's text and Orbit's record are left to do.
     if live.head == approved {
-        if candidate.draft && !live.draft {
-            publish::restore_draft(task.id, recorded.clone(), &approved).await?;
-        }
-        let pull = TaskPullRequest {
-            number: recorded.number,
-            url: recorded.url,
-            commit: approved,
-        };
-        tasks::transaction(async {
-            publish::published(task.id, &pull).await?;
-            // A publication step a restart cut off holds nothing once the branch has the approved commit.
-            workflow::record_publish(task.id, None).await?;
-            workflow::changed(task.id).await
-        })
-        .await?;
-        let output = Output::new(
-            task.id,
-            record.pull_request,
-            &record.round,
-            "already_published",
-        );
-        workflow::dispatch_with_host(&host, task.id).await?;
-        publish::follow_up(Arc::clone(&host), task.id, &Ok(())).await;
-        return settled(&*host, lock, output).await;
+        let output = Output::new(id, record.pull_request, &record.round, "already_published");
+        candidate.pull_request = Some(recorded.number);
+        let restore = (candidate.draft && !live.draft).then_some(recorded);
+        let worker = Arc::clone(&host);
+        return host
+            .start_operation_with_input(
+                KIND,
+                crate::operation_input(id),
+                lock,
+                Box::pin(async move {
+                    publish::finish_pushed(&worker, id, candidate, restore).await?;
+                    publish::follow_up(worker, id, &Ok(())).await;
+                    OperationOutput::new(output)
+                }),
+            )
+            .await;
     }
     if live.head != recorded.commit {
         return Err(moved(&live));
@@ -866,7 +860,6 @@ async fn republish(
     }
     let output = Output::new(task.id, record.pull_request, &record.round, "published");
     let worker = Arc::clone(&host);
-    let id = task.id;
     host.start_operation_with_input(
         KIND,
         crate::operation_input(id),
@@ -959,7 +952,7 @@ async fn check(
         }
         // Without its Instance, a round whose first turn never went out cannot go on.
         if matches!(saved, Saved::Active(_))
-            && task.attention.is_none()
+            && !crate::pulls::blocked(&task)
             && workflow::conflict_view(id)
                 .await?
                 .is_some_and(|view| view.unacknowledged.is_some())

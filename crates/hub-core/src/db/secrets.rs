@@ -556,7 +556,11 @@ mod tests {
                 project_id: p,
                 name: "a".into(),
                 environments: vec!["development".into()],
+                target_kind: Default::default(),
+                enabled: true,
+                concurrency: Default::default(),
                 spec,
+                runs: Default::default(),
             };
             sdb::save_project_schedule(&d, Utc::now()).await.unwrap();
             let i = sdb::tests::instance(p).await;

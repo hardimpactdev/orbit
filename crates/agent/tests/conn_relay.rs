@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use axum::{
     Json, Router,
     body::Body,
@@ -8,6 +10,7 @@ use axum::{
 use orbit_agent::conn_relay::{Access, Instances, OpenRequests, Relay, Session};
 use orbit_proto::{
     conn::{Event, Observation, ReceiptFile},
+    instance::AgentHomeFile,
     rpc::{TaskTurn, TaskTurnModel, TaskTurnTarget},
 };
 use serde_json::{Value, json};
@@ -16,6 +19,15 @@ use zeroize::Zeroizing;
 struct Guest(String);
 
 impl Instances for Guest {
+    async fn sync_home_files(
+        &self,
+        _: u64,
+        _: Vec<orbit_proto::instance::AgentHomeFile>,
+        _: std::time::Instant,
+    ) -> Result<(), String> {
+        unreachable!("the turn carries no files")
+    }
+
     async fn session(&self, instance: u64, access: Access) -> Result<Session, String> {
         assert_eq!(instance, 7);
         assert!(matches!(access, Access::Prompt));
@@ -86,10 +98,110 @@ async fn an_existing_role_thread_accepts_a_prompt_without_waiting_for_a_turn() {
                 thread_id: "review-thread".into(),
             },
             prompt: "Review this commit".into(),
+            agent_home_files: Vec::new(),
         })
         .await
         .unwrap();
     assert_eq!(accepted.thread_id, "review-thread");
+    mock.abort();
+}
+
+/// A guest that records its calls in order and answers each file sync with `sync`.
+struct Synced {
+    origin: String,
+    sync: Result<(), String>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Instances for Synced {
+    async fn sync_home_files(
+        &self,
+        instance: u64,
+        files: Vec<AgentHomeFile>,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        assert_eq!(instance, 7);
+        assert!(deadline <= std::time::Instant::now() + std::time::Duration::from_secs(45));
+        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        self.calls.lock().unwrap().push(paths.join(" "));
+        self.sync.clone()
+    }
+
+    async fn session(&self, _: u64, _: Access) -> Result<Session, String> {
+        self.calls.lock().unwrap().push("session".into());
+        Ok(Session::new(
+            self.origin.clone(),
+            Zeroizing::new("prompt-session".into()),
+        ))
+    }
+
+    async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
+        panic!("submission has no receipt yet")
+    }
+}
+
+/// The files are current before Conn is asked. A bad path or a failed sync reaches Conn not at all, and a turn without
+/// files syncs nothing.
+#[tokio::test]
+async fn a_turn_syncs_its_home_files_before_it_opens_a_conn_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/mcp", post(mcp)))
+            .await
+            .unwrap();
+    });
+    let send = async |paths: &[&str], sync: Result<(), String>| {
+        let calls = Arc::<Mutex<Vec<String>>>::default();
+        let guest = Synced {
+            origin: origin.clone(),
+            sync,
+            calls: calls.clone(),
+        };
+        let answer = Relay::new(guest, "/srv/workspace")
+            .unwrap()
+            .task_turn(TaskTurn {
+                instance_id: 7,
+                request_id: uuid::Uuid::new_v4(),
+                target: TaskTurnTarget::Existing {
+                    thread_id: "review-thread".into(),
+                },
+                prompt: "Review this commit".into(),
+                agent_home_files: paths
+                    .iter()
+                    .map(|path| AgentHomeFile {
+                        path: (*path).into(),
+                        content: PRIVATE.into(),
+                        executable: false,
+                    })
+                    .collect(),
+            })
+            .await
+            .map(|reply| reply.thread_id);
+        let calls = calls.lock().unwrap().clone();
+        (answer, calls)
+    };
+
+    let (answer, calls) = send(&[".orbit/a", ".orbit/b/c"], Ok(())).await;
+    assert_eq!(answer.unwrap(), "review-thread");
+    assert_eq!(calls, [".orbit/a .orbit/b/c", "session"]);
+
+    let (answer, calls) = send(&[], Err("not asked".into())).await;
+    assert_eq!(answer.unwrap(), "review-thread");
+    assert_eq!(calls, ["session"]);
+
+    for bad in [".ssh/authorized_keys", ".orbit/../x", "/etc/x"] {
+        let (answer, calls) = send(&[".orbit/a", bad], Ok(())).await;
+        assert_eq!(
+            answer.unwrap_err(),
+            "tasks.receipt_files_failed: a path is not a plain path under ~/.orbit"
+        );
+        assert!(calls.is_empty(), "{bad}: {calls:?}");
+    }
+
+    let (answer, calls) = send(&[".orbit/a"], Err("disk full".into())).await;
+    assert_eq!(answer.unwrap_err(), "tasks.receipt_files_failed: disk full");
+    assert_eq!(calls, [".orbit/a"]);
     mock.abort();
 }
 
@@ -351,6 +463,7 @@ fn turn_to(request_id: uuid::Uuid, target: TaskTurnTarget) -> TaskTurn {
         request_id,
         target,
         prompt: format!("Implement the task. {PRIVATE}"),
+        agent_home_files: Vec::new(),
     }
 }
 
@@ -472,6 +585,7 @@ async fn task_refusal_a_refused_follow_up_send_keeps_its_prompt_private() {
                 thread_id: "task-thread".into(),
             },
             prompt: format!("Follow up. {PRIVATE}"),
+            agent_home_files: Vec::new(),
         }],
     )
     .await
@@ -1192,6 +1306,15 @@ mod task_history {
     struct Observer(String);
 
     impl Instances for Observer {
+        async fn sync_home_files(
+            &self,
+            _: u64,
+            _: Vec<orbit_proto::instance::AgentHomeFile>,
+            _: std::time::Instant,
+        ) -> Result<(), String> {
+            unreachable!("no turn is sent")
+        }
+
         async fn session(&self, instance: u64, access: Access) -> Result<Session, String> {
             assert_eq!(instance, 7);
             assert!(matches!(access, Access::Observe), "the observer session");

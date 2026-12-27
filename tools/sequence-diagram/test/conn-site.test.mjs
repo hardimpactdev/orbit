@@ -12,7 +12,7 @@ const read = (file) => readFileSync(new URL(file, root), 'utf8');
 const BUNDLE = read('docs/sequence-diagram.js');
 const ADAPTER = read('conn/docs/flow.js');
 const shards = Object.fromEntries(
-  readdirSync(new URL('conn/docs/flows-data/', root))
+  readdirSync(new URL('conn/docs/flows-data/', root), { recursive: true })
     .filter((name) => name.endsWith('.js'))
     .sort()
     .map((name) => [name, read(`conn/docs/flows-data/${name}`)])
@@ -171,7 +171,7 @@ test('the remote subagent chart draws both self-messages on the Local server lan
   }
 });
 
-test('area scripts can load on either side of the adapter and mount each chart once', () => {
+test('chart scripts can load on either side of the adapter and mount each chart once', () => {
   const names = ['remote-subagent', 'thread-lifecycle'];
   const [remote, thread] = names.map((name) => `${name}.js`);
   for (const order of [

@@ -416,13 +416,15 @@ async fn a_merge_refusal_is_a_problem_at_once_after_an_hour_or_never(_app: Appli
             "auto_merge_off" | "manually_dequeued" | "not_ready" | "dependency_waiting" => {
                 (0, [false; 4])
             }
-            "outside_author" | "outside_task" | "direct_merge_refused" => (1, [true; 4]),
+            "outside_author" | "outside_task" | "direct_merge_refused" | "ci_repeated_failure" => {
+                (1, [true; 4])
+            }
             _ => (2, [false, false, true, true]),
         };
         seen[group] += 1;
         assert_eq!(set, expected, "{code}");
     }
-    assert_eq!(seen, [4, 3, 9]);
+    assert_eq!(seen, [4, 4, 10]);
 }
 
 /// An old refusal says nothing while the task is worked on, after a new head, or once the pull request merged.

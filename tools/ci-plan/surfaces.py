@@ -19,6 +19,7 @@ every changed path to the surfaces it can affect, across both products:
 
 from __future__ import annotations
 
+import ast
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import subprocess
+import tomllib
 
 # A diff this large is treated as an import: every check runs, cold, and no earlier proof counts.
 LARGE_DIFF = 3000
@@ -393,12 +395,12 @@ def conn_chart(path: str) -> bool:
 
 # The Conn site's adapter, its chart data and its generated copy of the shared renderer: the Orbit
 # docs job checks the copy against a fresh build and runs the adapter on the shared bundle.
-CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/flows-data.js",
-                       "conn/docs/sequence-diagram.js", "conn/docs/flow.css")
+CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/sequence-diagram.js", "conn/docs/flow.css")
+CONN_CHART_DATA = "conn/docs/flows-data/"
 
 
 def conn_renderer_input(path: str) -> bool:
-    return conn_chart(path) or path in CONN_RENDERER_FILES
+    return conn_chart(path) or path.startswith(CONN_CHART_DATA) or path in CONN_RENDERER_FILES
 
 
 def remote_control_input(path: str) -> bool:
@@ -712,6 +714,8 @@ class Selection:
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
+    direct: set[str] = field(default_factory=set)  # Conn package folders that own or read a changed path
+    affected: set[str] = field(default_factory=set)  # with their consumers: whose tests the change can break
 
     def conn_jobs(self) -> dict:
         core = "--workspace" if "" in self.core else " ".join(sorted(self.core))
@@ -1068,6 +1072,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         reference.orbit_paths, reference.unknown = result.orbit_paths, result.unknown
         return reference
 
+    result.direct = seeds | own
+    result.affected = seeds | own
     if own:
         g = graph()
         core = g.members["conn-core"]
@@ -1087,6 +1093,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         affected = g.affected(seeds | {f for key in whole for f in g.members[key]})
         for key in whole:
             affected |= set(g.members[key])
+        result.affected |= affected
         core = g.members["conn-core"]
         if "conn-core" in whole:
             result.core.add("")
@@ -1118,3 +1125,131 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         reference.orbit_paths, reference.unknown = result.orbit_paths, result.unknown
         return reference
     return result
+
+
+# ---------------------------------------------------------------- failure attribution
+
+# The scope the plan job publishes for the Hub (docs/flows/task/publish-and-merge.mmd): which packages and test
+# suites a pull request's complete diff can break. The Hub reads it as data. It also reads the pull request's paths
+# from GitHub, so a scope that misses one, or that a changed planner wrote, never proves a failure unrelated.
+SCOPE_VERSION = 1
+SCOPE_BYTES = 256 * 1024
+# A change here can change the scope itself. The Hub holds the same list (ext-tasks, pulls/attribution.rs).
+PLANNER_INPUTS = (".github/", "tools/ci-plan/", "monorepo/")
+# The aggregate the base branch requires, and the names GitHub shows for the check jobs it needs through
+# Checks verdict. A name that ends in " / " covers a called workflow's jobs, one that ends in " (" a matrix.
+SCOPE_AGGREGATE = "Required checks"
+CHECK_JOB_NAMES = {
+    "lint": "Format and planner tests",
+    "rust": "Rust tests (",
+    "rust-clippy": "Rust clippy and audit",
+    "nats": "NATS integration (",
+    "macos-agent": "macOS agent",
+    "macos-ipc": "macOS IPC / ",
+    "remote-control": "Remote Control",
+    "screen-helpers": "Remote Control Swift tests",
+    "docs": "Docs",
+    "tooling": "CI and monorepo tooling",
+    "conn-gpui": "Conn core and GPUI / ",
+    "conn-server-checks": "Conn Server checks / ",
+    "conn-server-ci": "Conn Server CI / ",
+    "conn-checks": "Conn panels, API, contracts and docs / ",
+    "conn-ios": "Conn iOS / ",
+}
+# Test suites that name no Cargo package: the job, the folder of their unittest modules and the prefix `unittest`
+# gives them there, and the paths they test. One job runs several, so the job alone says nothing. A suite that is
+# not here, or whose inputs did not change, leaves its failure to recent history or a person.
+UNITTEST_SUITES = (
+    ("lint", "tools/ci-plan", "", ("tools/ci-plan/", ".github/")),
+    ("tooling", "monorepo", "monorepo.", PLANNER_INPUTS),
+    ("tooling", "tools/static-php", "", STATIC_PHP),
+    ("tooling", "proofs/offline", "", PROOFS_OFFLINE),
+    ("tooling", "tools/provider-proofs/ai-router-release", "",
+     ("tools/provider-proofs/ai-router-release/", "crates/core-yaml/core.yaml")),
+    ("tooling", "tools/provider-proofs/managed-cli", "",
+     ("tools/provider-proofs/managed-cli/", "crates/core-yaml/core.yaml")),
+    ("tooling", "contracts/hub-inventory", "contracts.hub-inventory.", ("contracts/hub-inventory/",)),
+    ("docs", "docs/flows", "", ("docs/flows/", "tools/sequence-diagram/")),
+)
+# Jobs whose one Swift package is all they test, and the bun tests, whose identity starts with their file.
+OTHER_SUITES = (
+    ("macos-ipc", ("xctest", "swift-testing", "swiftc"), "", (MACOS_APP, REMOTE_CONTROL_AGENT)),
+    ("screen-helpers", ("xctest", "swift-testing", "swiftc"), "", (SCREEN_HELPER + "/", SCREEN_PROTOCOL_VECTORS)),
+    ("tooling", ("bun",), "proofs/offline/", PROOFS_OFFLINE),
+)
+
+
+def planner_inputs(paths: set[str]) -> set[str]:
+    return {p for p in paths if p.startswith(PLANNER_INPUTS)}
+
+
+def unittest_prefixes(root: Path) -> dict[tuple[str, str], set[str]]:
+    """How the identities of each suite's tests start, by (job, folder). Two folders of one job can both have a
+    `test_check.py`: those are told apart by their classes, and a class both have names neither suite."""
+    modules = {(job, folder): {f"{prefix}{path.stem}": path for path in (root / folder).glob("test_*.py")}
+               for job, folder, prefix, _ in UNITTEST_SUITES}
+
+    def classes(path):
+        try:
+            tree = ast.parse(path.read_text())
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            return set()
+        return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+
+    result = {}
+    for (job, folder), own in modules.items():
+        others = [found for key, found in modules.items() if key[0] == job and key[1] != folder]
+        result[job, folder] = prefixes = set()
+        for module, path in own.items():
+            twins = [found[module] for found in others if module in found]
+            if twins:
+                shared = set().union(*map(classes, twins))
+                prefixes.update(f"{module}.{name}." for name in classes(path) - shared)
+            else:
+                prefixes.add(f"{module}.")
+    return result
+
+
+def scope_suites(root: Path, paths: set[str]) -> list[dict]:
+    """The suites whose own inputs `paths` change. An edit of a called workflow relates to that workflow's jobs."""
+    def changed(inputs):
+        return any(path == p or (p.endswith("/") and path.startswith(p)) for path in paths for p in inputs)
+
+    prefixes = unittest_prefixes(root)
+    suites = [(CHECK_JOB_NAMES[job], "unittest", prefix)
+              for job, folder, _, inputs in UNITTEST_SUITES if changed(inputs)
+              for prefix in prefixes[job, folder]]
+    suites += [(CHECK_JOB_NAMES[job], suite, prefix)
+               for job, names, prefix, inputs in OTHER_SUITES if changed(inputs) for suite in names]
+    suites += [(CHECK_JOB_NAMES[SCOPED_WORKFLOWS[path]], "", "") for path in paths
+               if SCOPED_WORKFLOWS.get(path) in CHECK_JOB_NAMES]
+    return [{"job": job, "suite": suite, "prefix": prefix} for job, suite, prefix in sorted(set(suites))]
+
+
+def attribution_scope(identity: dict, root: Path, paths: set[str], graphs: Graphs, selection: Selection, *,
+                      orbit_known: set[str], orbit_direct: set[str], orbit_affected: set[str]) -> dict:
+    """The published scope. `selection` is of `paths` without the planner's own inputs, whose edits select every
+    check and would call every package affected. `complete` is false when even those paths selected everything."""
+    names = {folder: name for members in graphs.members.values() for folder, name in members.items()}
+    direct = orbit_direct | {names[f] for f in selection.direct if f in names}
+    related = orbit_affected | direct | {names[f] for f in selection.affected if f in names}
+    known = orbit_known | set(names.values())
+    # The service is its own Cargo workspace of one package, outside both products' graphs.
+    service = root / REMOTE_CONTROL / "Cargo.toml"
+    if service.exists():
+        package = tomllib.loads(service.read_text())["package"]["name"]
+        known.add(package)
+        if any(remote_control_input(p) and not under(p, SCREEN_HELPER) for p in paths):
+            related.add(package)
+    return {
+        "version": SCOPE_VERSION,
+        **identity,
+        "paths": sorted(paths),
+        "complete": not selection.full,
+        "aggregate": SCOPE_AGGREGATE,
+        "contributors": sorted(CHECK_JOB_NAMES.values()),
+        "suites": scope_suites(root, paths),
+        "direct": sorted(direct & known),
+        "related": sorted(related & known),
+        "known": sorted(known),
+    }

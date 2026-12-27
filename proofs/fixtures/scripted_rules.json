@@ -45,6 +45,18 @@
       "run": "set -eu\ncd /srv/workspace\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker A is on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
     }
   ],
+  "objective": [
+    {
+      "id": "fix",
+      "when": "(?s)\\A.*the command of objective tests exited with code 1\\. Orbit sends one correction for a handoff.*Objective tests: failed, exit code 1.*PROOF-OBJECTIVE",
+      "run": "set -eu\ncd /srv/workspace\necho '<p>orbit-proof-marker-B</p>' >> public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker B'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker B\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"assumptions\":[\"Put marker B below marker A.\"],\"verification_summary\":\"Marker B is beside marker A.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
+    },
+    {
+      "id": "short",
+      "when": "(?s)\\A(?!.*Orbit sends one correction).*PROOF-OBJECTIVE",
+      "run": "set -eu\ncd /srv/workspace\nmkdir -p public\necho '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker B\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Both markers are on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
+    }
+  ],
   "models": [
     {
       "id": "review",

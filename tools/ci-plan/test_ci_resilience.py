@@ -116,6 +116,13 @@ class CiResilienceTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c.startswith("cargo audit ")], [])
         self.assertIn("Failed to clone RustSec/advisory-db.git after 3 attempts", out)
 
+    def test_ios_checks_outlast_a_short_registry_outage(self):
+        ios = load("conn-ios-checks.yml")
+        self.assertEqual(ios["env"]["CARGO_NET_RETRY"], "10")
+        for job_id, job in ios["jobs"].items():
+            for scope in (job, *job["steps"]):
+                self.assertNotIn("CARGO_NET_RETRY", scope.get("env", {}), job_id)
+
     def test_conn_checks_bounds_hub_api_timeout_and_runs_real_graph_tests(self):
         conn_checks = load("conn-checks.yml")
         api = conn_checks["jobs"]["api"]

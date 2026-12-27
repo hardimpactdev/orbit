@@ -128,6 +128,76 @@ async fn trusted_proxy_preserves_forwarded_headers_through_http_kernel(app: Appl
     assert_eq!(body["error"]["code"], "peer.identity_unknown");
 }
 
+/// Direct WireGuard peers and peers behind the trusted proxy get the same decision: the caller is the socket peer or the
+/// last address the trusted proxy forwarded, and a grant reaches only its own node.
+#[laravel::test(app = testing_with_trusted_proxy)]
+async fn admission_and_node_grants(app: Application) {
+    const MINI: &str = "10.44.0.9";
+    const NICK: &str = "10.44.0.6";
+    const PROXY: &str = "10.44.0.2";
+    const STRANGER: &str = "10.44.0.99";
+    const SABRE: &str = "/api/v1/nodes/sabre";
+    const SHARK: &str = "/api/v1/nodes/shark";
+    const HUB: &str = "/api/v1/hub/status";
+    const UNKNOWN: Option<(&str, Option<&str>)> = Some(("peer.identity_unknown", None));
+    const fn needs(node: &'static str) -> Option<(&'static str, Option<&'static str>)> {
+        Some(("node_access.required", Some(node)))
+    }
+
+    operator(&app, "mini", MINI, "macos").await;
+    operator(&app, "nick", NICK, "macos").await;
+    for (node, host) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
+        db::insert_node(node, host, &[], Utc::now()).await.unwrap();
+    }
+    grant(&app, "sabre", "mini").await;
+    let serving = crate::api::tests::SERVING_IP.to_string();
+    let prepended = format!("{serving}, {MINI}");
+
+    for (peer, forwarded_for, uri, refused) in [
+        (MINI, None, SABRE, None),
+        (MINI, None, SHARK, needs("shark")),
+        (MINI, None, HUB, needs(SERVING_NODE)),
+        (NICK, None, SABRE, needs("sabre")),
+        (STRANGER, None, SABRE, UNKNOWN),
+        // Only the proxy's forwarded address counts.
+        (MINI, Some(serving.as_str()), HUB, needs(SERVING_NODE)),
+        (STRANGER, Some(serving.as_str()), HUB, UNKNOWN),
+        (STRANGER, Some(MINI), SABRE, UNKNOWN),
+        (PROXY, Some(serving.as_str()), HUB, None),
+        (PROXY, Some(MINI), SABRE, None),
+        (PROXY, Some(MINI), SHARK, needs("shark")),
+        (PROXY, Some(NICK), SABRE, needs("sabre")),
+        (PROXY, Some(STRANGER), SABRE, UNKNOWN),
+        (PROXY, Some(prepended.as_str()), HUB, needs(SERVING_NODE)),
+        (PROXY, None, SABRE, UNKNOWN),
+    ] {
+        let mut request = app
+            .request(Method::GET, uri)
+            .with_ip(peer.parse::<IpAddr>().unwrap())
+            .header("forwarded", format!("for={serving}"));
+        if let Some(address) = forwarded_for {
+            request = request
+                .header("host", "hub.orbit")
+                .header("x-forwarded-for", address)
+                .header("x-forwarded-proto", "https");
+        }
+        let response = request.await;
+        let case = format!("{peer} for {forwarded_for:?} {uri}: {}", response.text());
+        let body: Value = serde_json::from_str(&response.text()).unwrap();
+        let Some((code, node)) = refused else {
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            continue;
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+        assert_eq!(body["error"]["code"], code, "{case}");
+        assert_eq!(
+            body["error"]["details"]["serving_node"]["name"].as_str(),
+            node,
+            "{case}"
+        );
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
     let (status, body) = from(

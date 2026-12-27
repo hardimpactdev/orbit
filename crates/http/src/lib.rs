@@ -31,6 +31,7 @@ pub fn ensure_crypto_provider() {
 /// - host proxy variables are ignored (`no_proxy`), so credentials never pass through a proxy,
 /// - redirects are refused unless [`follow_https_redirects`](Self::follow_https_redirects) opts in,
 /// - `reqwest` makes no silent retries,
+/// - only HTTP/1.1 is spoken, whichever `reqwest` features another crate in the build turns on,
 /// - the connect and read timeouts are explicit,
 /// - an optional private root certificate replaces the built-in roots.
 ///
@@ -92,6 +93,7 @@ impl HardenedClient {
             .no_proxy()
             .redirect(policy)
             .retry(reqwest::retry::never())
+            .http1_only()
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout);
         match &self.root {

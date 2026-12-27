@@ -1,6 +1,7 @@
 //! Tasks' reactions to its pull requests on GitHub (`task/publish-and-merge`): one level-triggered reconciliation of each
 //! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the failures and holds
-//! it remembers between reads ([`state`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
+//! it remembers between reads ([`state`]), whose each red check is ([`attribution`], [`route`]) with the one rerun of what
+//! is not the task's ([`retry`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
 //!
 //! Queue admission also follows the [`TaskMergePolicy`]: the Project's `auto_merge` and its declared dependency groups.
 
@@ -23,15 +24,20 @@ use crate::github::{
     RepositoryClient, RequiredCheck,
 };
 
+mod attribution;
 mod reactive;
 mod red_ci;
 mod repairs;
+mod retry;
+mod route;
 mod state;
 
 #[cfg(test)]
 pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
 pub(crate) use repairs::MAIN_RED;
+pub(crate) use retry::note as repeat_note;
+pub(crate) use route::{asked, blocked, leave_queue};
 
 pub(super) const TASKS: &str = crate::SLUG;
 
@@ -659,18 +665,30 @@ async fn eligible_with(
             "The approved revision is not the task's current publication.",
         ));
     }
+    // Only this exact approved, green publication can end the hold of a repeated failure, and only with its repair
+    // documented.
+    let repeated = retry::Pull {
+        project: repository.project,
+        number: pull.number,
+    };
+    if ci_gate == CiGate::Required {
+        retry::repaired(repeated, task, &head).await?;
+    }
+    if let Some(hold) = retry::hold(repeated).await? {
+        return Err(hold);
+    }
     Ok(head)
 }
 
-/// Verifies the GitHub Actions jobs behind the settled `ci` of a carried head, green or red, against their latest
-/// attempts, for an objective that needs hosted CI, and records it. No reviewer sees these results, so a commit status or
-/// another App's check never stands in for them, and neither does a head without any check.
+/// Verifies the GitHub Actions jobs behind the settled `ci` of a head, green or red, against their latest attempts, for an
+/// objective that needs hosted CI. It records them for a carried head and answers their results. No reviewer sees these, so
+/// a commit status or another App's check never stands in for them, and neither does a head without any check.
 async fn verify_hosted(
     task: i64,
     repository: &Repository,
     repository_id: Option<u64>,
     ci: &Ci,
-) -> HostResult<()> {
+) -> HostResult<String> {
     let id = repository_id.ok_or_else(outside_task)?;
     let (host, _) = resolve_services().await?;
     let evidence = host
@@ -684,7 +702,8 @@ async fn verify_hosted(
     } else {
         crate::workflow::CiOutcome::Red
     };
-    crate::workflow::carry::hosted_verified(task, &ci.head, outcome).await
+    crate::workflow::carry::hosted_verified(task, &ci.head, outcome).await?;
+    Ok(evidence)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -708,6 +727,10 @@ struct Ci {
     /// Completed non-infrastructure failures across the head, preserved even while a required
     /// aggregate check is still pending. Admission ignores this field.
     early_failures: Vec<CheckRun>,
+    /// The contexts the base branch requires; empty when every check is.
+    required: Vec<RequiredCheck>,
+    /// The workflow runs that report one of them so far.
+    required_runs: BTreeSet<u64>,
 }
 
 impl Ci {
@@ -715,6 +738,34 @@ impl Ci {
     /// and GitHub reports zero check runs and zero commit statuses for this head.
     fn no_checks(&self) -> bool {
         self.scope == CiScope::All && self.runs.is_empty() && self.statuses.is_empty()
+    }
+
+    /// Whether the base branch requires this very check from the App that reports it.
+    fn requires(&self, check: &red_ci::Failing<'_>) -> bool {
+        self.required.is_empty()
+            || self
+                .required
+                .iter()
+                .any(|required| required.matches(check.name, check.app))
+    }
+
+    /// Whether a required summary needs job `name` of `attempt`, as the workflow's planner says; `None` when nothing
+    /// says so.
+    fn feeds(&self, attempt: &orbit_extension::ci::FailedAttempt, name: &str) -> Option<bool> {
+        if !self.required_runs.is_empty() && !self.required_runs.contains(&attempt.run) {
+            return Some(false);
+        }
+        let scope = attempt.scope.as_ref()?;
+        let sums_up = self
+            .required
+            .iter()
+            .any(|required| required.matches(&scope.aggregate, Some(GITHUB_ACTIONS_APP_ID)));
+        sums_up.then(|| {
+            scope
+                .contributors
+                .iter()
+                .any(|job| attribution::names(job, name))
+        })
     }
 
     fn settled(&self) -> bool {
@@ -810,6 +861,14 @@ impl Ci {
             .cloned()
             .collect();
         let mut failed_siblings = Vec::<CheckRun>::new();
+        let required_runs = runs
+            .iter()
+            .filter(|run| {
+                let app = run.app.as_ref().map(|app| app.id);
+                required.iter().any(|check| check.matches(&run.name, app))
+            })
+            .filter_map(CheckRun::workflow_run)
+            .collect();
         let scope = match required {
             [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
                 CiScope::AllWithAggregate
@@ -845,7 +904,8 @@ impl Ci {
                 } else if !failed_siblings.is_empty() {
                     let failed_workflows: BTreeSet<_> = runs
                         .iter()
-                        .filter(|run| run.failed())
+                        // Only a summary fails because of its siblings.
+                        .filter(|run| run.failed() && repairs::aggregate(&run.name))
                         .filter_map(CheckRun::workflow_run)
                         .collect();
                     failed_siblings.retain(|run| {
@@ -865,6 +925,8 @@ impl Ci {
             statuses,
             failed_siblings,
             early_failures,
+            required: required.to_vec(),
+            required_runs,
         }
     }
 }
@@ -1461,9 +1523,7 @@ mod tests {
         // Early diagnostics still preserve the real failed job and omit cancelled jobs.
         assert_eq!(ci.early_failures.len(), 1);
         assert_eq!(ci.early_failures[0].name, "CI and monorepo tooling");
-        assert_eq!(
-            ci.early_failure().map(|check| check.name),
-            Some("CI and monorepo tooling".into())
-        );
+        // Its workflow is known to feed the required aggregate.
+        assert_eq!(ci.required_runs, BTreeSet::from([99]));
     }
 }

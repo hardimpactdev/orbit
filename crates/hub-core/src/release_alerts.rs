@@ -348,6 +348,7 @@ async fn send_webhook(cfg: &WebhookConfig, payload: &Value, timestamp: i64) -> W
     };
     let signature = sign(timestamp, &body, &cfg.secret);
     match client::Client::for_provider()
+        .configure_transport(reqwest::ClientBuilder::http1_only)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .post(&cfg.url)

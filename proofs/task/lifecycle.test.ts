@@ -101,7 +101,13 @@ test(
 
         const id = "6d1f6c2e-4b7a-4c51-9a35-2f0e8b1d7c42", prompt = "PROOF-EDIT-B: add marker B beside marker A on the proof page.";
         refuse([[422, "validation_failed", "POST", at + "/turns", { prompt: "  " }], [422, "validation_failed", "POST", at + "/turns", { prompt, request_id: "not-a-uuid" }]]);
+        // The next turn replaces a receipt helper that is not the Hub's, before its prompt, and leaves the current skill file alone.
+        const helper = () => inside(w, node, copy.container, "cd /home/agent/.orbit && sha256sum orbit-receipt receipt/SKILL.md && stat -c '%n %U %a' orbit-receipt receipt/SKILL.md && stat -c %i receipt/SKILL.md");
+        const current = helper();
+        inside(w, node, copy.container, "cd /home/agent/.orbit && echo '# stale' >> orbit-receipt && chmod 0600 orbit-receipt");
+        expect(helper()).not.toBe(current);
         const second = await turn(web, prompt, id);
+        expect(helper()).toBe(current);
         expect(second.result).toMatchObject({ deduplicated: false, thread_id: first.agent.thread_id, run_id: `run:${first.agent.thread_id}:2` });
         await idle(2);
         expect(task(web).interactive.candidate_commit).not.toBe(first.candidate_commit);
@@ -252,6 +258,35 @@ test(
         expect(turns.map(({ role, state }) => [role, state])).toEqual([["implementer", "accepted"], ["implementer", "accepted"]]);
         expect(turns[0].id).toBe(turns[1].id);
         expect(worker.hits()).toEqual({ correct: 1, leave: 1 });
+        await cancel(id);
+      });
+
+      await section(observations, "a failed objective corrected once", async () => {
+        const worker = scriptedModel(w, "objective", 8120);
+        ok("POST", "/ai-router", { cliproxy_url: worker.url, ...routerKeys });
+        // The first turn commits, writes a complete receipt and reports success. Only the command shows that marker B lacks.
+        const wants = { ...objective, title: "Both markers are on the page.", verify_command: "grep -q orbit-proof-marker-B public/orbit-proof.html" };
+        const body = { project_id: shop.id, title: "Proof objective task", mode: "automated", brief: brief("The proof page lacks PROOF-OBJECTIVE."), objectives: [wants] };
+        const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
+        ok("PATCH", "/tasks/" + id, { status: "todo" });
+        // As above, the publication that this Hub cannot finish ends the run.
+        await until("the end of the corrected objective", 300, () => task(id).attention?.reason === "publish_failed");
+        const checks = records(w, `SELECT status, commit_sha FROM task_checks WHERE task_id = ${id} ORDER BY id`);
+        expect(checks.map((check) => check.status)).toEqual(["failed", "passed"]);
+        const deliveries = records(w, `SELECT commit_sha, json_extract(receipt, '$.assumptions') AS assumptions FROM task_handoffs WHERE task_id = ${id} AND kind = 'delivery' ORDER BY id`);
+        // Each delivery was checked once, and only the second, on a new commit, went on.
+        expect(deliveries).toEqual([
+          { commit_sha: checks[0].commit_sha, assumptions: null },
+          { commit_sha: checks[1].commit_sha, assumptions: '["Put marker B below marker A."]' },
+        ]);
+        expect(checks[0].commit_sha).not.toBe(checks[1].commit_sha);
+        // One worker, two turns and no review of the failed commit. The public evidence keeps the assumptions to itself.
+        const turns = records(w, `SELECT a.id, a.role, t.state FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${id} ORDER BY t.id`);
+        expect(turns.map(({ role, state }) => [role, state])).toEqual([["implementer", "accepted"], ["implementer", "accepted"]]);
+        expect(turns[0].id).toBe(turns[1].id);
+        expect(worker.hits()).toEqual({ fix: 1, short: 1 });
+        expect(task(id).evidence.reviews).toEqual([]);
+        expect(JSON.stringify(task(id).evidence.deliveries)).not.toContain("Put marker B");
         await cancel(id);
       });
 

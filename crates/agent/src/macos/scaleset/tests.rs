@@ -3829,9 +3829,32 @@ exit 0
     assert!(out_unblocked.cleanup_verified);
 }
 
-/// The slot's verdict depends on the pipe, not on when the drainer thread got to run.
+/// The slot's verdict depends on the pipe, not on when the drainer thread got to run. The check runs alone in a child
+/// process: here a concurrent `fork()` in another test could inherit the write end and keep a closed pipe open.
 #[test]
 fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
+    const CHILD: &str = "ORBIT_TEST_PIPE_DRAINER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Linux builds this module under another path than macOS. libtest leaves the crate out of a test's name.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!(
+            "{module}::a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one"
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, "1")
+            .args(["--exact", &name])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "the child exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     for held in [false, true] {
         let (read, mut write) = io::pipe().unwrap();
         write.write_all(b"last words").unwrap();
