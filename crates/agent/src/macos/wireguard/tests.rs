@@ -1,6 +1,7 @@
 //! Manager tests on a mock host, and a real encrypted WireGuard exchange between two engines over loopback UDP.
 //! None of them needs root or touches the Mac's network.
 
+use std::collections::VecDeque;
 use std::net::Ipv6Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Condvar;
@@ -33,6 +34,30 @@ fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
         .map_err(|e| format!("bind loopback UDP port {port}: {e}"))?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     Ok(socket)
+}
+
+/// The binds a test still expects, in order: a port, or `None` for an open one.
+type ExpectedBinds = Arc<Mutex<VecDeque<Option<u16>>>>;
+
+/// A binder that takes exactly the `expected` binds, in order, and fails the test on any other. It serves the port of
+/// `held` from `held` itself, so no parallel test can take that port before the engine asks for it. An open bind gets
+/// another port, as on a Mac. A test ends by checking that no expected bind is left.
+fn bind_as_expected(
+    held: std::net::UdpSocket,
+    expected: impl Into<VecDeque<Option<u16>>>,
+) -> (Arc<SocketBinder>, ExpectedBinds) {
+    let left: ExpectedBinds = Arc::new(Mutex::new(expected.into()));
+    let binds = Arc::clone(&left);
+    let binder = move |port: Option<u16>| {
+        let next = binds.lock().unwrap().pop_front();
+        assert_eq!(Some(port), next, "the engine's next UDP bind");
+        if port.is_none() {
+            return bind_loopback(None);
+        }
+        held.try_clone()
+            .map_err(|e| format!("clone the held UDP socket: {e}"))
+    };
+    (Arc::new(binder), left)
 }
 
 pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManager, Ends) {
@@ -1113,8 +1138,13 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
             source_ip: Some("192.168.1.180".parse().unwrap()),
         })));
     let route_slot = Arc::clone(&current_route);
+    let held = bind_loopback(None).unwrap();
+    let fixed_port = held.local_addr().unwrap().port();
+    // The connect, the order's rebind, and the empty order's return to an open port.
+    let (bind_socket, binds_left) = bind_as_expected(held, [None, Some(fixed_port), None]);
     let (base_wg, ends) = mock_manager(dir.path(), Arc::clone(&sys));
     let backend = Backend {
+        bind_socket,
         route_lookup: Arc::new(move |_, _| Ok(route_slot.lock().unwrap().clone())),
         ..base_wg.backend.clone()
     };
@@ -1134,12 +1164,6 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
     let ping_hub = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"via-hub-initial");
     mac_in.send(ping_hub.clone()).await.unwrap();
     assert_eq!(&next(&mut hub).await[4..], ping_hub.as_slice());
-
-    // Pick a free UDP port right before rebinding so parallel tests cannot claim it first.
-    let fixed_port = {
-        let probe_sock = bind_loopback(None).unwrap();
-        probe_sock.local_addr().unwrap().port()
-    };
 
     // Apply `node.wireguard_lan_peers`: rebinds UDP socket to `fixed_port` and probes `lan_peer_side`.
     let order = WireGuardLanPeers {
@@ -1240,6 +1264,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
     assert_eq!(&next(&mut hub).await[4..], ping_hub_final.as_slice());
 
     wg.disconnect().unwrap();
+    assert!(binds_left.lock().unwrap().is_empty());
     hub.cancel.cancel();
     lan_peer_side.cancel.cancel();
     hub.task.await.unwrap().unwrap();
@@ -1365,10 +1390,10 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
     let hub_addr = hub_udp.local_addr().unwrap();
     let lan_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let lan_addr = lan_udp.local_addr().unwrap();
-    let fixed_port = {
-        let probe_sock = bind_loopback(None).unwrap();
-        probe_sock.local_addr().unwrap().port()
-    };
+    let held = bind_loopback(None).unwrap();
+    let fixed_port = held.local_addr().unwrap().port();
+    // The profile and the order name the same port, so only the connect binds it.
+    let (bind_socket, binds_left) = bind_as_expected(held, [Some(fixed_port)]);
     let mac_addr: SocketAddr = format!("127.0.0.1:{fixed_port}").parse().unwrap();
 
     let hub_cfg = format!(
@@ -1386,7 +1411,12 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
 
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet::default());
-    let (wg, ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    let (base_wg, ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    let backend = Backend {
+        bind_socket,
+        ..base_wg.backend.clone()
+    };
+    let wg = WireGuardManager::with_backend(dir.path(), backend);
 
     let mac_cfg = format!(
         "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\nListenPort = {fixed_port}\nDNS = 10.44.0.1, orbit\n\
@@ -1463,13 +1493,16 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
     assert_eq!(&next(&mut remote).await[4..], ping_lan.as_slice());
 
     wg.disconnect().unwrap();
+    assert!(binds_left.lock().unwrap().is_empty());
     hub.cancel.cancel();
     remote.cancel.cancel();
     hub.task.await.unwrap().unwrap();
     remote.task.await.unwrap().unwrap();
 }
 
+/// On the real clock. `lan_restart_by_hand_static_peer_handshakes_at_start` proves the same steps in order without one.
 #[tokio::test]
+#[ignore = "wall-clock: static handshake and traffic within two seconds"]
 async fn lan_restart_static_peer_handshakes_at_start() {
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let hub = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1533,9 +1566,18 @@ impl LanFixture {
     }
 }
 
-/// Every bind gets a clone of the held socket. Only the first connect may leave the port open: a later bind must ask for
-/// the port the order persisted, as the real one would get another port without it.
 fn lan_manager(dir: &Path, key: &str, host: u8) -> LanFixture {
+    // No reachable hub. Delivery proves the dynamic /32 won in both directions.
+    let profile = format!(
+        "[Interface]\nPrivateKey = {key}\nAddress = 10.44.0.{host}/32\n\
+         [Peer]\nPublicKey = {KEY_C}\nAllowedIPs = 10.44.0.0/24\n"
+    );
+    connect_held(dir, &profile)
+}
+
+/// Connects `profile`. Every bind gets a clone of the held socket. Only the first connect may leave the port open: a
+/// later bind must ask for the port the order persisted, as the real one would get another port without it.
+fn connect_held(dir: &Path, profile: &str) -> LanFixture {
     let held = bind_loopback(None).unwrap();
     let held_port = held.local_addr().unwrap().port();
     let socket = held.try_clone().unwrap();
@@ -1555,12 +1597,7 @@ fn lan_manager(dir: &Path, key: &str, host: u8) -> LanFixture {
         ..base.backend.clone()
     };
     let wg = WireGuardManager::with_backend(dir, backend);
-    // No reachable hub. Delivery proves the dynamic /32 won in both directions.
-    let profile = format!(
-        "[Interface]\nPrivateKey = {key}\nAddress = 10.44.0.{host}/32\n\
-         [Peer]\nPublicKey = {KEY_C}\nAllowedIPs = 10.44.0.0/24\n"
-    );
-    wg.import("home", None, &profile).unwrap();
+    wg.import("home", None, profile).unwrap();
     wg.connect("home").unwrap();
     LanFixture { wg, ends, held }
 }
@@ -1706,11 +1743,16 @@ struct HandPeer {
 
 impl HandPeer {
     async fn new(fixture: &LanFixture) -> Self {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        Self::on(udp, fixture)
+    }
+
+    fn on(udp: tokio::net::UdpSocket, fixture: &LanFixture) -> Self {
         let engine_udp = fixture.socket();
         let port = engine_udp.local_addr().unwrap().port();
         Self {
             tunn: Self::session(),
-            udp: tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            udp,
             engine_udp,
             engine: SocketAddr::from(([127, 0, 0, 1], port)),
         }
@@ -1780,21 +1822,19 @@ impl HandPeer {
         self.udp.send_to(datagram, self.engine).await.unwrap();
     }
 
-    /// Answers the probe `wg` has just started, and promotes the peer on its confirmation.
-    async fn answer_probe(&mut self, wg: &WireGuardManager) {
+    /// Answers the handshake the engine has already sent, and returns once the engine's first data has arrived.
+    async fn answer_handshake(&mut self) {
         let sent = self.sent_by_engine().await;
         assert!(
             matches!(
                 sent.first().map(|d| Tunn::parse_incoming_packet(d)),
                 Some(Ok(Packet::HandshakeInit(_)))
             ),
-            "a probe sends its handshake before it returns"
+            "the engine has already sent its handshake"
         );
         for datagram in &sent {
             assert_eq!(self.accept(datagram).await, None);
         }
-        // The engine takes the response, answers with data and signals the confirmation in one step. It reads the
-        // snapshot request, sent after that answer arrived, only when the step is over.
         loop {
             let datagram = self.receive().await;
             assert_eq!(self.accept(&datagram).await, None);
@@ -1805,6 +1845,13 @@ impl HandPeer {
                 break;
             }
         }
+    }
+
+    /// Answers the probe `wg` has just started, and promotes the peer on its confirmation.
+    async fn answer_probe(&mut self, wg: &WireGuardManager) {
+        self.answer_handshake().await;
+        // The engine takes the response, answers with data and signals the confirmation in one step. It reads the
+        // snapshot request, sent after that answer arrived, only when the step is over.
         let handle = wg.current_handle().unwrap();
         let live = || handle.snapshot().unwrap().live_lan_peers.remove(0);
         assert!(live().last_handshake_monotonic.is_some());
@@ -1818,7 +1865,7 @@ impl HandPeer {
         assert_eq!(live().promoted_ip, Some("10.44.0.10".parse().unwrap()));
     }
 
-    /// Carries `payload` to the engine's device and back. Only the promoted /32 delivers either packet.
+    /// Carries `payload` to the engine's device and back. Only a route to this peer delivers either packet.
     async fn exchange(
         &mut self,
         device: &mut (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
@@ -1852,6 +1899,30 @@ fn assert_probe_requested(wg: &WireGuardManager) {
         Some(()),
         "a tunnel that comes up asks the controller for a probe at once"
     );
+}
+
+#[tokio::test]
+async fn lan_restart_by_hand_static_peer_handshakes_at_start() {
+    or_hung(async {
+        let dir = tempfile::tempdir().unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let profile = format!(
+            "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.0/24\nEndpoint = {}\nPersistentKeepalive = 25\n",
+            public_of(KEY_B),
+            udp.local_addr().unwrap()
+        );
+        let fixture = connect_held(dir.path(), &profile);
+        let mut peer = HandPeer::on(udp, &fixture);
+        let LanFixture { wg, ends, .. } = fixture;
+        // The engine contacts its static peers before it takes its first command.
+        wg.current_handle().unwrap().snapshot().unwrap();
+        peer.answer_handshake().await;
+        let mut device = ends.lock().unwrap().pop().unwrap();
+        peer.exchange(&mut device, b"static").await;
+        wg.shutdown();
+    })
+    .await;
 }
 
 #[tokio::test]
