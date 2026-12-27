@@ -1581,6 +1581,7 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
                 run_id: run_3.clone(),
                 error_class: Some("provider_error".into()),
                 error_code: Some("overloaded".into()),
+                error_reason: None,
             },
         )
         .await;

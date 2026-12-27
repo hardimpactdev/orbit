@@ -33,7 +33,7 @@ pub use network::{
     WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
 use orbit_hub_shared_operations::Operation;
-pub use orbit_hub_shared_operations::device_relay;
+pub use orbit_hub_shared_operations::{device_relay, turn_failure};
 pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
 };

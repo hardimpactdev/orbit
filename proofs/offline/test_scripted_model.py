@@ -603,6 +603,29 @@ class AgentShellTest(unittest.TestCase):
                          {SECOND: self.head()})
 
 
+class FailureRuleTest(unittest.TestCase):
+    def test_a_failure_rule_refuses_its_prompt_and_counts_it(self):
+        rules = [{'id': 'refused', 'when': 'PROOF-EDIT-A', 'fail': 400}]
+        body = {'messages': [user(relayed('PROOF-EDIT-A'))], 'tools': TOOLS}
+        self.assertEqual(model.decide(body, rules), ('fail', 400, {'rule': 'refused'}))
+        state = model.State(rules)
+        with socketserver.ThreadingTCPServer(('127.0.0.1', 0), model.handler(state)) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=10)
+            connection.request('POST', '/v1/messages', json.dumps(body))
+            reply = connection.getresponse()
+            document = json.loads(reply.read())
+            connection.close()
+            server.shutdown()
+        self.assertEqual((reply.status, document['type']), (400, 'error'))
+        self.assertEqual(state.hits, {'refused': 1})
+
+    def test_a_failure_rule_names_an_error_status(self):
+        for status in (200, 600, '500', True, None):
+            self.assertTrue(model.rule_problems([{'id': 'a', 'when': 'x', 'fail': status}]), status)
+        self.assertEqual(model.rule_problems([{'id': 'a', 'when': 'x', 'fail': 529}]), [])
+
+
 class RuleProblemsTest(unittest.TestCase):
     def test_accepts_the_proof_rules(self):
         self.assertEqual(model.rule_problems(RULES), [])
@@ -618,7 +641,7 @@ class RuleProblemsTest(unittest.TestCase):
 
     def test_every_rule_set_of_a_proof_is_valid(self):
         sets = json.loads(RULE_SETS.read_text())
-        self.assertEqual(set(sets), {'event-path', 'finish', 'handoff', 'models', 'forward'})
+        self.assertEqual(set(sets), {'event-path', 'finish', 'handoff', 'models', 'refused', 'forward'})
         for name, rules in sets.items():
             self.assertEqual(model.rule_problems(rules), [], name)
 

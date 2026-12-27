@@ -14,9 +14,11 @@
 use std::collections::HashMap;
 
 use conn_contract::attention::ConnAttentionKind;
+use conn_hub_api::contract::turn_failure::TurnFailureReason;
 use serde_json::{Map, Value, json};
 
-/// The versions of this event contract. A change to an event's shape raises it.
+/// The versions of this event contract. A change to an event's shape raises it; an optional field a
+/// reader may miss (`errorReason`) does not, as a reader drops every event of a version it does not know.
 pub const EVENTS_VERSION: u32 = 1;
 
 /// What the tracker last said about one thread.
@@ -194,6 +196,9 @@ impl Tracker {
                 if kind == ConnAttentionKind::TurnFailed {
                     event.insert("errorClass".into(), row["lastErrorClass"].clone());
                     event.insert("errorCode".into(), row["lastErrorCode"].clone());
+                    // A row stored before the field existed has no reason: it stays unknown.
+                    let reason = text(row, "lastErrorReason").map(TurnFailureReason::parse);
+                    event.insert("errorReason".into(), json!(reason.unwrap_or_default()));
                 }
                 events.push(Value::Object(event));
                 seen.ended = Some(id);
@@ -304,10 +309,36 @@ mod tests {
         let mut failed = row("failed", Some("r2"));
         failed["lastErrorClass"] = json!("provider_error");
         failed["lastErrorCode"] = json!("overloaded");
+        failed["lastErrorReason"] = json!("server_error");
         let events = tracker.observe(&failed, false, NOW);
         assert_eq!(types(&events), ["turn_failed"]);
         assert_eq!(events[0]["errorClass"], "provider_error");
         assert_eq!(events[0]["errorCode"], "overloaded");
+        assert_eq!(events[0]["errorReason"], "server_error");
+    }
+
+    /// `turn_failure_roundtrip`: a new connection reads the same typed reason from the stored row, and a row from
+    /// before the field, or with a value this build does not know, is unknown.
+    #[test]
+    fn turn_failure_roundtrip_survives_a_reload_and_an_older_row() {
+        let mut failed = row("failed", Some("r1"));
+        failed["lastErrorClass"] = json!("provider_error");
+        for (stored, sent) in [
+            (json!("transport_lost"), "transport_lost"),
+            (Value::Null, "unknown"),
+            (json!("a_later_reason"), "unknown"),
+        ] {
+            failed["lastErrorReason"] = stored;
+            for initial in [false, true] {
+                let events = Tracker::new().observe(&failed, initial, NOW);
+                assert_eq!(events[0]["errorReason"], sent);
+                let wire = serde_json::to_string(&events).unwrap();
+                assert!(!wire.contains("sk-live"), "{wire}");
+            }
+        }
+        failed.as_object_mut().unwrap().remove("lastErrorReason");
+        let events = Tracker::new().observe(&failed, true, NOW);
+        assert_eq!(events[0]["errorReason"], "unknown");
     }
 
     #[test]

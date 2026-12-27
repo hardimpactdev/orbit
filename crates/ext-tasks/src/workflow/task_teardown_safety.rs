@@ -1312,7 +1312,7 @@ async fn only_work(task: i64) -> Option<Commit> {
 
 /// [`corrected_delivery_reviewed`], then green CI: the approved task parks and its pull request merges.
 async fn receipt_only_correction_merged(work: orbit_proto::conn::Work) -> (i64, Arc<Fake>) {
-    let (task, fake) = corrected_delivery_reviewed(work).await;
+    let (task, fake) = Box::pin(corrected_delivery_reviewed(work)).await;
     observe_ci(task, &commit(HEAD), CiOutcome::Green, None)
         .await
         .unwrap();

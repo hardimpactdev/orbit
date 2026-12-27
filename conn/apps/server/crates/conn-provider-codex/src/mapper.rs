@@ -28,9 +28,11 @@ use conn_provider::{
 use conn_provider_support::ids::{self, Env, iso_from_ms};
 use conn_provider_support::notification::{self, Work, WorkKind};
 use conn_provider_support::redact;
+use conn_provider_support::turn_failure::{TurnFailureReason, of_status};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{Inbound, reply, reply_error};
+use crate::status::AccountLimit;
 
 mod background;
 mod goals;
@@ -357,7 +359,8 @@ pub struct Mapper<E: Env> {
     goals: goals::Goals,
     // Timed from the first unanswered retry. Repeated notices only update its failure evidence.
     retries: HashMap<String, retries::Retry>,
-    pub(crate) limit_reset: Option<String>,
+    pub(crate) account_limit: AccountLimit,
+    /// The last run's limit error, while a later account report can still change it.
     limited_item: Option<Value>,
     pub(crate) time_zone: Option<String>,
 }
@@ -509,7 +512,7 @@ impl<E: Env> Mapper<E> {
             stop_processes: VecDeque::new(),
             goals: goals::Goals::default(),
             retries: Default::default(),
-            limit_reset: None,
+            account_limit: AccountLimit::default(),
             limited_item: None,
             time_zone: None,
         }
@@ -1055,15 +1058,17 @@ impl<E: Env> Mapper<E> {
                 self.finalize(&native, "interrupted", now, None, None, &mut out);
             } else {
                 if let Some(turn) = self.turns.get_mut(&native) {
+                    let mut failure = failure_json(
+                        "transport_error",
+                        detail,
+                        Some("codex_process_exited"),
+                        None,
+                    );
+                    failure["reason"] = json!(TurnFailureReason::ProcessExited);
                     turn.latest_failure = Some((
                         detail.to_owned(),
                         Some("codex_process_exited".into()),
-                        failure_json(
-                            "transport_error",
-                            detail,
-                            Some("codex_process_exited"),
-                            None,
-                        ),
+                        failure,
                     ));
                 }
                 self.finalize(&native, "failed", now, Some(detail), None, &mut out);
@@ -2017,22 +2022,32 @@ impl<E: Env> Mapper<E> {
     }
 
     pub fn forget_account(&mut self) {
-        self.limit_reset = None;
+        self.account_limit = AccountLimit::default();
         self.limited_item = None;
     }
 
-    pub fn update_reset(&mut self, reset: Option<String>) -> Vec<Out> {
-        self.limit_reset = reset.clone();
+    /// The account reported its usage windows. A spent one changes the reason of the last limit error, whatever its
+    /// message says, and fills a reset time it still lacks.
+    pub fn update_limit(&mut self, limit: AccountLimit) -> Vec<Out> {
+        self.account_limit = limit.clone();
         let mut out = Vec::new();
-        if let Some(reset) = reset
-            && let Some(mut item) = self.limited_item.take()
-        {
-            item["failure"]["resetAt"] = json!(reset);
-            item["updatedAt"] = json!(self.env.now());
-            push_event(
-                &mut out,
-                json!({"type":"turn_item.updated","turnItem":item}),
-            );
+        if let Some(item) = self.limited_item.as_mut().filter(|_| limit.spent) {
+            let before = item["failure"].clone();
+            window_spent(&mut item["failure"]);
+            if let Some(reset) = limit.reset.filter(|_| lacks_reset(&before)) {
+                item["failure"]["resetAt"] = json!(reset);
+            }
+            let changed = item["failure"] != before;
+            if changed {
+                item["updatedAt"] = json!(self.env.now());
+                push_event(
+                    &mut out,
+                    json!({"type":"turn_item.updated","turnItem":item}),
+                );
+            }
+            if !lacks_reset(&item["failure"]) {
+                self.limited_item = None;
+            }
         }
         out
     }
@@ -2161,11 +2176,9 @@ impl<E: Env> Mapper<E> {
         } else {
             "provider_error"
         };
-        turn.latest_failure = Some((
-            message,
-            code.clone(),
-            failure_json(class, &shown, code.as_deref(), None),
-        ));
+        let mut failure = failure_json(class, &shown, code.as_deref(), None);
+        failure["reason"] = json!(failure_reason(&error["codexErrorInfo"]));
+        turn.latest_failure = Some((message, code, failure));
     }
 
     /// `hook/completed` on the turn and thread it names (upstream's `hook/completed` handler): its
@@ -2400,17 +2413,27 @@ impl<E: Env> Mapper<E> {
                 {
                     failure.clone()
                 }
-                _ => failure_json(class, failure_message.unwrap_or(""), code.as_deref(), None),
+                _ => {
+                    let mut failure =
+                        failure_json(class, failure_message.unwrap_or(""), code.as_deref(), None);
+                    failure["reason"] = json!(failure_reason(
+                        failure_info.as_ref().unwrap_or(&Value::Null)
+                    ));
+                    failure
+                }
             }
         });
+        // The account's own report of a spent window, never the reset time a message shows.
+        if let Some(failure) = &mut failure
+            && self.account_limit.spent
+        {
+            window_spent(failure);
+        }
         if let Some(failure) = &mut failure
             && failure["class"] == "usage_limit"
         {
-            let shared = failure["code"]
-                .as_str()
-                .is_some_and(|c| c.starts_with("subscription_sharing_"));
-            if !shared
-                && let Some(reset) = self.limit_reset.clone().or_else(|| {
+            if lacks_reset(failure)
+                && let Some(reset) = self.account_limit.reset.clone().or_else(|| {
                     rate_limits::message_reset(
                         failure["message"].as_str()?,
                         &completed_at,
@@ -2439,7 +2462,8 @@ impl<E: Env> Mapper<E> {
             if let Some(run) = &turn.run_id {
                 // The engine writes this row when it settles the run. A later account
                 // update changes that same error so its queue can resume exactly once.
-                if !shared && failure["resetAt"].is_null() {
+                // Its text decides at most the reset time it shows, never whether that update reaches it.
+                if lacks_reset(failure) || may_be_spent(failure) {
                     item["id"] = json!(format!("turn-item:{run}:error"));
                     self.limited_item = Some(item);
                 }
@@ -3916,9 +3940,58 @@ fn error_info_code(info: &Value) -> Option<String> {
     }
 }
 
+/// Whether a limit error waits for a reset time. A shared allowance has none of its own.
+fn lacks_reset(failure: &Value) -> bool {
+    let shared = failure["code"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("subscription_sharing_"));
+    !shared && failure["resetAt"].is_null()
+}
+
+/// Whether an account report of a spent window would still change why the turn failed.
+fn may_be_spent(failure: &Value) -> bool {
+    failure["reason"] == json!(TurnFailureReason::RateLimited)
+}
+
+/// A limit with a spent usage window does not pass soon.
+fn window_spent(failure: &mut Value) {
+    if may_be_spent(failure) {
+        failure["reason"] = json!(TurnFailureReason::QuotaExhausted);
+    }
+}
+
 fn usage_limit(code: Option<&str>, info: &Value) -> bool {
     matches!(code, Some("usageLimitExceeded" | "rateLimitExceeded"))
-        || info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429
+        || info
+            .as_object()
+            .is_some_and(|o| o.values().any(|v| v["httpStatusCode"] == 429))
+}
+
+/// Why a turn failed, from Codex's own error info alone. A limit passes unless the account reports a spent window
+/// (`finalize`). A connection error with an HTTP status got an answer: the status says why.
+fn failure_reason(info: &Value) -> TurnFailureReason {
+    use TurnFailureReason as Reason;
+    let code = error_info_code(info);
+    let code = code.as_deref().unwrap_or_default();
+    if let Some(status) = info[code]["httpStatusCode"].as_u64() {
+        return of_status(status);
+    }
+    match code {
+        "rateLimitExceeded" => Reason::RateLimited,
+        "usageLimitExceeded" | "sessionBudgetExceeded" => Reason::QuotaExhausted,
+        "serverOverloaded" | "internalServerError" => Reason::ServerError,
+        "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected" => Reason::TransportLost,
+        "contextWindowExceeded" => Reason::ContextExhausted,
+        "unauthorized" => Reason::AuthFailed,
+        "badRequest"
+        | "cyberPolicy"
+        | "sandboxError"
+        | "threadRollbackFailed"
+        | "activeTurnNotSteerable" => Reason::Fatal,
+        _ => Reason::Unknown,
+    }
 }
 
 /// `makeProviderFailure`: message and code with secrets removed and the length capped.

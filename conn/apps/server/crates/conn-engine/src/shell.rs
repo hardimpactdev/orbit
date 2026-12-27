@@ -240,6 +240,12 @@ pub(crate) const IDLE_COMPACTION_MESSAGE_SQL: &str = "(json_extract(m.body, '$.r
        OR (json_extract(m.body, '$.createdBy') = 'agent'
            AND json_extract(m.body, '$.creationSource') = 'server')))";
 
+/// The newest failed error item on a run's root node: its thread, run and root node.
+pub(crate) const ROOT_FAILURE_SQL: &str = "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'turnItems'
+             AND json_extract(body, '$.type') = 'error' AND json_extract(body, '$.status') = 'failed'
+             AND json_extract(body, '$.runId') = ?2 AND json_extract(body, '$.nodeId') = ?3
+             ORDER BY seq DESC LIMIT 1";
+
 /// The newest failed error item on a failed run's root node (upstream latestRootProviderFailure).
 pub(crate) fn latest_root_failure(
     tx: &Tx<'_>,
@@ -249,10 +255,7 @@ pub(crate) fn latest_root_failure(
     Ok(match latest_run {
         Some(run) if run["status"] == "failed" => one(
             tx,
-            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'turnItems'
-             AND json_extract(body, '$.type') = 'error' AND json_extract(body, '$.status') = 'failed'
-             AND json_extract(body, '$.runId') = ?2 AND json_extract(body, '$.nodeId') = ?3
-             ORDER BY seq DESC LIMIT 1",
+            ROOT_FAILURE_SQL,
             params![thread_id, run["id"].as_str(), run["rootNodeId"].as_str()],
         )?
         .map(|item| item["failure"].clone()),
@@ -520,6 +523,10 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
     }
     if let Some(open) = open {
         row["openRequests"] = open;
+    }
+    // Conn only, as `openRequests`: why the latest run failed, typed. Left out when it did not.
+    if let Some(failure) = &failure {
+        row["lastErrorReason"] = json!(crate::turn_failure::reason(failure));
     }
     if subagent_count > 0 {
         row["subagentCount"] = json!(subagent_count);
