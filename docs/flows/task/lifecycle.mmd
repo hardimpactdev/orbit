@@ -152,7 +152,7 @@ sequenceDiagram
       end
       I-->>G: Project result and ordered results through the first failure
       G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds
-      %%> - Reuse the same order on interrupted delivery. Keep raw logs out of the report.
+      %%> - When a Hub restart interrupts `tasks.check`, recovery of a pending check reuses the first Operation’s `instance.check` order ID, even across repeated restarts. The Agent finishes the running check or returns its journaled result. An interrupted Operation alone does not cancel the order. Keep raw logs out of the report.
       alt Missing, duplicate or unknown result
         G->>D: Record a check error and flag check_failed
       else Project report declares a setup failure

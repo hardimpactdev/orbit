@@ -802,6 +802,21 @@ async fn apply(
     }
     let mut rebind = rebind;
     out["status"] = json!("converged");
+    let log_phase = |phase: &str, start: Instant, result: &JobResult| {
+        let error = result.as_ref().err();
+        let receipt = result.as_ref().ok();
+        tracing::info!(
+            operation = super::current_operation().map(tracing::field::display),
+            node = %target.node,
+            phase,
+            duration_ms = start.elapsed().as_millis() as u64,
+            error_code = error.map(JobError::code),
+            busy_reason = error.and_then(busy_reason),
+            host_conn_server_error = receipt.and_then(host_conn_server_error),
+            host_conn_server_problem = receipt.and_then(host_conn_server_problem),
+            "node.converge phase"
+        );
+    };
     if work.has_node_work() {
         let mut params = role_params(
             target,
@@ -841,6 +856,7 @@ async fn apply(
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
         }
+        let start = Instant::now();
         let res = send_order(
             state,
             &target.node,
@@ -848,7 +864,9 @@ async fn apply(
             params,
             orders.roles,
         )
-        .await?;
+        .await;
+        log_phase(action::NODE_CONVERGE, start, &res);
+        let res = res?;
         record_converge_receipt(state, &target.node, &res);
         record_node_outcome(target, &res, &mut out, ws_activation).await?;
         // The roles may have made or removed the bridge: compare with the state the agent answered.
@@ -881,7 +899,10 @@ async fn apply(
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
         let tools = tools::tools_by_id(&target.node, &ids).await?;
-        out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
+        let start = Instant::now();
+        let result = tools::converge_tools(state, &target.node, &tools, orders.tools).await;
+        log_phase(action::TOOL_CONVERGE, start, &result);
+        out["tools"] = result?;
     }
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -1015,6 +1036,14 @@ async fn drop_retired_settings(node: &str) -> Result<(), JobError> {
     Ok(())
 }
 
+fn host_conn_server_error(receipt: &Value) -> Option<&str> {
+    receipt["host_station_error"].as_str()
+}
+
+fn host_conn_server_problem(receipt: &Value) -> Option<&str> {
+    receipt["host_station_problem"].as_str()
+}
+
 /// Provider maintenance retries from the agent's next observation. Report it
 /// alongside the roles without holding the remaining work or the fleet rollout.
 async fn record_node_outcome(
@@ -1040,14 +1069,17 @@ async fn record_node_outcome(
         }
         out["provider_clis"] = report;
     }
-    let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
-        .into_iter()
-        .filter_map(|key| receipt[key].as_str())
-        .collect();
+    let problems: Vec<_> = [
+        receipt["provider_cli_problem"].as_str(),
+        host_conn_server_problem(receipt),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if !problems.is_empty() {
         out["problems"] = json!(problems);
     }
-    if let Some(code) = receipt["host_station_error"].as_str() {
+    if let Some(code) = host_conn_server_error(receipt) {
         return Err(JobError::coded(code, "host Conn Server upgrade failed"));
     }
     Ok(())

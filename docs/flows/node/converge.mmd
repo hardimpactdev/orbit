@@ -126,7 +126,7 @@ sequenceDiagram
     opt the agent Tool differs on several nodes
       Note over GW: Converge one of them first<br/>wait for its new agent
       %%> What it does:
-      %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `node.converge_held` (`not converged`)
+      %%> - a swap refused only for `active_orders` fails that node but leaves the new agent untested. Hub tries the next candidate alone. A successful canary releases the remaining changes together. Any other canary failure holds them with `node.converge_held`
       %%> - each held node's `result.nodes.<node>` records `held_by` with the first node's name, `error_code` and `busy_reason`, read from that node's outcome in this Operation; a hold carries no other cause
     end
     opt a node's plan converges nats
@@ -137,10 +137,10 @@ sequenceDiagram
       %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload. An agent that would write another `nats.conf` from the same broker config reports the role out of sync, so the next converge reloads the broker
     end
     opt the batch includes the serving host
-      Note over GW: Converge the serving host alone last<br/>after every other node succeeds
+      Note over GW: Converge the serving host alone last<br/>after every other node finishes
       %%> What it does:
-      %%> - the Hub's serving host starts only after every other node in the batch (including any broker host) has succeeded
-      %%> - if any other node fails, the serving host is not converged and fails with `node.converge_held`, with `held_by` naming the failing node
+      %%> - a swap refused only for `active_orders` on another node holds neither the broker hosts nor the serving host
+      %%> - if another node fails for any other reason, the serving host is not converged and fails with `node.converge_held`, with `held_by` naming the failing node
     end
     alt everything matches and the listener is configured
       %% path: unchanged
@@ -270,7 +270,7 @@ sequenceDiagram
           %%> - a live development replica transfer keeps the swap from starting: the agent drops the plan, keeps serving the transfer and reports the install record `rolled_back` with `error_code` `tool.agent_update_busy` and `busy_reason` `replica_transfer`
           %%> - if orders still run after 3 s, the agent reports `busy_reason` `active_orders`, leaves those orders running and accepts new orders again
           %%> - a second pending swap reports `busy_reason` `swap_pending`; an install already running refuses the order itself with no `busy_reason`
-          %%> - the Hub never forces a restart; the node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`
+          %%> - the Hub never forces a restart. The node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`. Only automatic fleet retries can wait for outstanding orders before opening another Operation (see hub/release-deploy).
         end
       end
     end

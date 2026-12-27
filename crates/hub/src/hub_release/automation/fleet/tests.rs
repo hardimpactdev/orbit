@@ -2616,6 +2616,72 @@ async fn active_orders_defer_only_the_busy_canary(app: Application) {
     assert!(!paused().await);
 }
 
+/// A check survives the Hub that sent it. Only JetStream and the agent still know it is running.
+#[laravel::test(app = testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_active_orders_retry_waits_for_the_taken_check(app: Application) {
+    use futures::StreamExt as _;
+    use orbit_proto::{stream, subject};
+
+    let server = crate::nats_auth::tests::Live::boot().await;
+    let mut base = (*hub_state(&app).await).clone();
+    base.nats = server.hub.clone();
+    let busy = Swap::Busy(Some(ACTIVE_ORDERS));
+    let state = scripted(&base, &script(&[("prod1", &[busy, Swap::Install])]));
+    three_outdated_agents(&state).await;
+    let prefix = &state.subject_prefix;
+    state.bus.setup().await.unwrap();
+    state.bus.ensure_node("prod1").await.unwrap();
+    let js = async_nats::jetstream::new(server.hub.clone());
+    let consumer: async_nats::jetstream::consumer::PullConsumer = js
+        .get_consumer_from_stream(stream::node_consumer("prod1"), stream::orders(prefix))
+        .await
+        .unwrap();
+    let check = operations::first_order_id(Uuid::new_v4(), action::INSTANCE_CHECK);
+    js.publish(subject::orders(prefix, "prod1"), check.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut deliveries = consumer.fetch().max_messages(1).messages().await.unwrap();
+    let taken = deliveries.next().await.unwrap().unwrap();
+    assert_eq!(state.bus.unfinished_orders("prod1").await.unwrap(), (0, 1));
+
+    defer_first(&state).await;
+    assert_eq!(agent_swaps(&state, "db"), 1);
+    assert_eq!(agent_swaps(&state, "web"), 1);
+    make_due().await;
+    for _ in 0..2 {
+        let work = agent_tick(&state, AGENT).await;
+        assert!(
+            matches!(work, Work::RetryFleet(_)),
+            "admitted a retry: {work:?}"
+        );
+        assert_eq!(converges().await, 1);
+        assert_eq!(latest().await.retries["prod1"], 1);
+    }
+    // Neither a ready peer nor a stream of new checks may starve a retry.
+    let mut deferred = latest().await;
+    let first = &mut deferred.attempts[0];
+    first
+        .nodes
+        .insert("db".into(), first.nodes["prod1"].clone());
+    assert_eq!(active_order_wait(&state, &deferred).await, None);
+    deferred.attempts[0].nodes.remove("db");
+    deferred.attempts[0].finished_at -= orbit_proto::instance_check::CHECK_BUDGET;
+    assert_eq!(active_order_wait(&state, &deferred).await, None);
+
+    taken.double_ack().await.unwrap();
+    let retry = run_fleet(
+        &state,
+        agent_tick(&state, AGENT).await,
+        db::Status::Succeeded,
+    )
+    .await;
+    assert_eq!(retry.input["nodes"], json!(["prod1"]));
+    assert_eq!(agent_swaps(&state, "prod1"), 2);
+}
+
 #[laravel::test(app = testing)]
 async fn a_failed_replacement_canary_holds_peers_with_its_own_code(app: Application) {
     let base = hub_state(&app).await;
