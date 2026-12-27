@@ -86,7 +86,8 @@ pub(crate) async fn finish_handoff(
 }
 
 /// The agent writes `receipt` under handoff ID `handoff`, then the node settles `envelope`'s thread with `result` as
-/// Conn's result run. Its event ID is `envelope`'s with `:settled`. A delivery leaves the task branch clean at its commit.
+/// Conn's result run. Its event ID is `envelope`'s with `:settled`. The task branch is clean, at the commit of a
+/// delivery or, with any other receipt or none, where it was.
 pub(crate) async fn settle_run(
     node: &str,
     envelope: &orbit_proto::conn::Observation,
@@ -95,22 +96,25 @@ pub(crate) async fn settle_run(
     receipt: orbit_proto::conn::ReceiptFile,
 ) {
     use orbit_proto::conn::{Event, Observation, ReceiptFile};
-    if let ReceiptFile::Present(text) = &receipt
-        && let Ok(delivery) = serde_json::from_str::<Value>(text)
-        && let Some(head) = delivery["candidate_commit"].as_str()
-        && let Some(branch) = db::sql("SELECT name FROM task_starts WHERE instance_id = ?1")
-            .unwrap()
-            .bind(i64::try_from(envelope.instance_id).unwrap())
-            .scalar::<String>()
-            .await
-            .unwrap()
+    let delivered = match &receipt {
+        ReceiptFile::Present(text) => serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|delivery| Some(delivery["candidate_commit"].as_str()?.to_owned())),
+        _ => None,
+    };
+    if let Some(branch) = db::sql("SELECT name FROM task_starts WHERE instance_id = ?1")
+        .unwrap()
+        .bind(i64::try_from(envelope.instance_id).unwrap())
+        .scalar::<String>()
+        .await
+        .unwrap()
         && let Some(agent) = laravel::resolve::<crate::AppState>()
             .await
             .unwrap()
             .bus
             .agent()
     {
-        agent.checked_out(envelope.instance_id, branch, head.to_owned());
+        agent.checked_out(envelope.instance_id, branch, delivered);
     }
     RECEIPTS
         .lock()

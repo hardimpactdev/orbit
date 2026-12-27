@@ -1081,12 +1081,14 @@ pub mod fake {
             })
         }
 
-        /// The agent of Instance `instance` committed its work: the empty `task.work` reply names `branch` at `head`.
-        pub fn checked_out(&self, instance: u64, branch: String, head: String) {
-            self.checkouts
-                .lock()
-                .expect("fake agent lock poisoned")
-                .insert(instance, (branch, head));
+        /// The task checkout of Instance `instance` is clean on `branch`: the empty `task.work` reply names it at `head`,
+        /// the commit its agent delivered. Without one it stays where it was, first at a commit of the copy itself.
+        pub fn checked_out(&self, instance: u64, branch: String, head: Option<String>) {
+            let mut checkouts = self.checkouts.lock().expect("fake agent lock poisoned");
+            let at = head
+                .or_else(|| checkouts.get(&instance).map(|(_, head)| head.clone()))
+                .unwrap_or_else(|| "e".repeat(40));
+            checkouts.insert(instance, (branch, at));
         }
 
         /// [`empty_reply`] to a call of `kind` with `params`.
