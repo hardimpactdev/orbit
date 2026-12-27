@@ -111,6 +111,7 @@ sequenceDiagram
             I--xG: 503 instance.wake_failed<br/>the wake's error
             G->>D: Operation failed<br/>keep the Mac slot if the VM may be running
             %%> What it does:
+            %%> - a Mac agent too old for `instance.wake_task` refuses before it starts the VM: the slot this wake claimed is released, unless an earlier wake may have started the VM
             %%> - an explicit wake that fails does not flag the task: no step waited for it. A step that shared the wake is flagged `wake_failed` as `task/park-and-wake` describes
             %%> - the failed Operation stays recorded: the same `request_id` replays it, and a new `request_id` on a still eligible task starts a new wake
           end

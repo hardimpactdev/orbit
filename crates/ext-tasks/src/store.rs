@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
 use orbit_extension::{NodeFacts, Refusal};
 use orbit_hub_operations::task::TaskObjective;
-use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
+use orbit_proto::instance::{INSTANCE_AGENT_UPGRADE_REQUIRED, INSTANCE_VM_LIMIT_REACHED};
 
 use crate::model::{AttentionReason, HoldReason, TaskMode};
 use crate::problem::Decision;
@@ -1481,7 +1481,8 @@ pub(crate) async fn release_refused_slot(task: i64, instance: i64) -> Result<()>
 
 /// A stopped VM keeps its placement. Power alone cannot prove the VM stopped:
 /// a failed or interrupted wake can start it before Hub records it awake.
-/// Test the binding, active claims and last power order in the release itself.
+/// Test the binding, active claims and last power order in the release itself. A wake the agent was too old to run
+/// changed nothing, so the order before it decides: a sleep or a start refused at the VM limit left the VM stopped.
 pub(crate) async fn release_parked_slot(task: i64, instance: i64) -> Result<bool> {
     Ok(sql(
         "UPDATE task_instances SET slot_taken_at = NULL
@@ -1491,15 +1492,19 @@ pub(crate) async fn release_parked_slot(task: i64, instance: i64) -> Result<bool
           AND (wake_operation_id IS NULL OR EXISTS (
               SELECT 1 FROM operations WHERE id = task_instances.wake_operation_id
                 AND status IN ('succeeded', 'failed', 'cancelled')))
-          AND (SELECT kind = 'instance.sleep' AND status = 'succeeded' AND finished_at IS NOT NULL
+          AND (SELECT finished_at IS NOT NULL AND ((kind = 'instance.sleep' AND status = 'succeeded')
+                 OR (kind = 'instance.wake' AND status = 'failed' AND error_code IS ?4))
                FROM operations WHERE kind IN ('instance.sleep', 'instance.wake')
                  AND json_extract(params, '$.instance_id') = ?2
+                 AND NOT (kind = 'instance.wake' AND status = 'failed' AND error_code IS ?3)
                ORDER BY rowid DESC LIMIT 1)
           AND NOT EXISTS (SELECT 1 FROM operations WHERE kind = 'instance.wake'
                AND status IN ('queued', 'running') AND json_extract(params, '$.instance_id') = ?2)",
     )?
     .bind(task)
     .bind(instance)
+    .bind(INSTANCE_AGENT_UPGRADE_REQUIRED)
+    .bind(INSTANCE_VM_LIMIT_REACHED)
     .update()
     .await?
         > 0)

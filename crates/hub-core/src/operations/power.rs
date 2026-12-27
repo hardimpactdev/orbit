@@ -8,7 +8,10 @@
 use std::time::Instant;
 
 use chrono::Utc;
-use orbit_proto::{PowerState, action, instance::AgentHomeFile};
+use orbit_proto::{
+    PowerState, action,
+    instance::{AgentHomeFile, INSTANCE_AGENT_UPGRADE_REQUIRED},
+};
 use serde_json::{Map, Value, json};
 
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
@@ -453,7 +456,7 @@ pub async fn wake(state: AppState, id: i64, task: Option<Vec<AgentHomeFile>>) ->
             return error;
         }
         super::JobError::coded(
-            "instance.agent_upgrade_required",
+            INSTANCE_AGENT_UPGRADE_REQUIRED,
             format!(
                 "Orbit Agent on {} is too old to bring this task VM's review tools up to date, so \
                  the VM was not started. Update the node's orbit-agent Tool first.",

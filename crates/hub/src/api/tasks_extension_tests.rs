@@ -3128,6 +3128,8 @@ const WAKE_NODE: &str = "wake-node";
 /// `instance.create` fails.
 #[derive(Default)]
 struct WakeNode {
+    /// A Mac agent from before `instance.wake_task`: it refuses the kind it does not know and touches nothing.
+    outdated: std::sync::atomic::AtomicBool,
     limit: std::sync::atomic::AtomicBool,
     fails: std::sync::atomic::AtomicBool,
     create_fails: std::sync::atomic::AtomicBool,
@@ -3141,6 +3143,14 @@ fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
         let node = std::sync::Arc::clone(&node);
         let agent = crate::bus::fake::Agent::new(move |kind, params| {
             node.orders.lock().unwrap().push(kind.to_owned());
+            if kind == orbit_proto::action::INSTANCE_WAKE_TASK
+                && node.outdated.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(orbit_proto::ActionError::coded(
+                    "node.unsupported_platform",
+                    format!("action {kind} is not supported on macos"),
+                ));
+            }
             if matches!(
                 kind,
                 orbit_proto::action::INSTANCE_WAKE | orbit_proto::action::INSTANCE_WAKE_TASK
@@ -4680,6 +4690,169 @@ async fn mac_wake_capacity_refusal_preserves_retries_and_accepted_limit_failure_
         assert!(mac_slot(&task).await, "a failed wake may have started the VM");
         assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE_TASK)), 2);
     }).await;
+}
+
+/// Two tasks parked on one Mac that then runs one VM at a time.
+async fn parked_pair(app: &Application) -> (TestState, [(Value, i64); 2]) {
+    let (s, project) = ready(app).await;
+    runner::node(&s, WAKE_NODE, "macos", true).await;
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let mut parked = Vec::new();
+    for _ in 0..2 {
+        let (task, instance) = mac_binding(&s, project, WAKE_NODE, "awake").await;
+        let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
+        settle_mac_sleep(&s, sleep.id).await;
+        assert!(!mac_slot(&task).await);
+        parked.push((task, instance));
+    }
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{WAKE_NODE}/settings"),
+        Some(json!({"max_concurrent_vms": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (s, parked.try_into().unwrap())
+}
+
+/// Waits for the capacity signals and the wakes they start.
+async fn mac_queue_settled(app: &Application) {
+    for _ in 0..2 {
+        admission_signals_settled(app).await;
+        crate::extensions::settle_background().await;
+        if let Some(id) = db::sql(
+            "SELECT id FROM operations WHERE kind = 'tasks.wake' ORDER BY rowid DESC LIMIT 1",
+        )
+        .unwrap()
+        .scalar::<String>()
+        .await
+        .unwrap()
+        {
+            settle_check(app, id.parse().unwrap()).await;
+        }
+    }
+}
+
+/// Wakes `task` on request and answers the ended `tasks.wake`.
+async fn wake_ended(app: &Application, s: &TestState, task: &Value) -> db::Operation {
+    let (status, body) = wake_http(s, task, uuid::Uuid::new_v4()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = lifecycle_done(app, &body["data"], "tasks.wake").await.id;
+    db::get_operation(id).await.unwrap().unwrap()
+}
+
+/// The Hub is upgraded before the Mac's agent. Waking A for inspection is refused before its VM starts, so A gives the
+/// Mac's only slot back and B's waiting step gets its turn. B wakes once the agent is current; A is left alone.
+#[tokio::test]
+async fn a_wake_an_old_mac_agent_refuses_gives_its_slot_to_the_next_task() {
+    use std::sync::atomic::Ordering;
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(node.clone());
+    app.scope(async || {
+        let (s, [(a, a_vm), (b, b_vm)]) = parked_pair(&app).await;
+        let wakes = |instance: i64| {
+            let runs = s.bus.agent().unwrap().runs();
+            runs.iter()
+                .filter(|run| {
+                    run.kind == orbit_proto::action::INSTANCE_WAKE_TASK
+                        && run.params["instance_id"] == instance
+                })
+                .count()
+        };
+        node.outdated.store(true, Ordering::SeqCst);
+        wake_sql(
+            "UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1",
+            b.as_i64().unwrap(),
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let refused = wake_ended(&app, &s, &a).await;
+        assert_eq!(refused.error_code.as_deref(), Some("instance.wake_failed"));
+        let error = refused.error.unwrap();
+        assert!(
+            error.contains("Update the node's orbit-agent Tool"),
+            "{error}"
+        );
+        // The freed slot went to B at once. The same agent refused it too, so B keeps its step and its retry.
+        mac_queue_settled(&app).await;
+        assert_eq!((wakes(a_vm), wakes(b_vm)), (1, 1));
+        assert!(!mac_slot(&a).await && !mac_slot(&b).await);
+        assert_eq!(
+            wake_offer(&wake_read(&s, &a).await),
+            ("asleep".into(), true)
+        );
+        assert_eq!(show(&s, &a).await["attention"], Value::Null);
+        assert_eq!(show(&s, &b).await["attention"]["reason"], "wake_failed");
+        assert_eq!(
+            db::sql("SELECT group_concat(task_id) FROM task_retries WHERE kind = 'wake'")
+                .unwrap()
+                .scalar::<String>()
+                .await
+                .unwrap(),
+            Some(b.to_string())
+        );
+
+        node.outdated.store(false, Ordering::SeqCst);
+        s.presence.forget(WAKE_NODE);
+        assert!(
+            crate::presence::test_come_online(&s, WAKE_NODE, chrono::Utc::now())
+                .await
+                .unwrap()
+        );
+        mac_queue_settled(&app).await;
+        assert_eq!((wakes(a_vm), wakes(b_vm)), (1, 2));
+        assert!(mac_slot(&b).await && !mac_slot(&a).await);
+        assert_eq!(
+            db::instances::get(b_vm).await.unwrap().unwrap().power,
+            "awake"
+        );
+        assert_eq!(
+            db::instances::get(a_vm).await.unwrap().unwrap().power,
+            "asleep"
+        );
+        assert_eq!(show(&s, &b).await["attention"], Value::Null);
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_DESTROY)),
+            0
+        );
+    })
+    .await;
+}
+
+/// The refusal proves only that this wake started nothing. A slot held since a wake that may have started the VM stays
+/// held, also across a Hub start; after a start Apple refused, the VM is known to be stopped and the slot goes back.
+#[tokio::test]
+async fn a_wake_an_old_mac_agent_refuses_keeps_an_uncertain_slot() {
+    use std::sync::atomic::Ordering;
+    for uncertain in [true, false] {
+        let node = std::sync::Arc::new(WakeNode::default());
+        let app = wake_app(node.clone());
+        app.scope(async || {
+            let (s, [(a, _), (b, _)]) = parked_pair(&app).await;
+            let earlier = if uncertain { &node.fails } else { &node.limit };
+            earlier.store(true, Ordering::SeqCst);
+            wake_ended(&app, &s, &a).await;
+            assert_eq!(mac_slot(&a).await, uncertain);
+            earlier.store(false, Ordering::SeqCst);
+            node.outdated.store(true, Ordering::SeqCst);
+            for _ in 0..2 {
+                let refused = wake_ended(&app, &s, &a).await;
+                assert!(refused.error.unwrap().contains("orbit-agent Tool"));
+                crate::extensions::reconcile_runtime("tasks").await;
+                assert_eq!(mac_slot(&a).await, uncertain);
+            }
+            let (status, body) = wake_http(&s, &b, uuid::Uuid::new_v4()).await;
+            let expected = if uncertain {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::ACCEPTED
+            };
+            assert_eq!(status, expected, "{body}");
+            mac_queue_settled(&app).await;
+        })
+        .await;
+    }
 }
 
 /// Complete a second sleep while the task wake still owns the binding. Its
