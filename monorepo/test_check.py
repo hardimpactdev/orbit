@@ -689,6 +689,41 @@ class ProseOnlyChanges(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("AGENTS.md: links to deleted conn/AGENTS.md", out)
 
+    def test_prose_never_reads_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as outside:
+            root, external = Path(folder), Path(outside) / "AGENTS.md"
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            external.write_text("<<<<<<< synthetic-external\n[gone](synthetic-missing.md) [app](apps/server/AGENTS.md)\n"
+                                + "x" * check.AGENT_INSTRUCTION_BYTES)
+            (root / "conn/apps").mkdir(parents=True)
+            (root / "AGENTS.md").write_text("[conn](conn/AGENTS.md)\n")
+            (root / "conn/AGENTS.md").symlink_to(external)
+            (root / "conn/apps/gpui").symlink_to(outside)  # a guide below a linked folder
+            subprocess.run(["git", "-C", folder, "add", "-A"], check=True)
+
+            def prose(*paths):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = check.cmd_prose(list(paths))
+                self.assertNotIn("synthetic", out.getvalue())
+                return code, out.getvalue()
+
+            with patch.object(check, "ROOT", root):
+                for path in ("conn/AGENTS.md", "conn/apps/gpui/AGENTS.md"):
+                    with self.subTest(path=path):
+                        code, out = prose(path)
+                        self.assertEqual(code, 0, out)
+                        self.assertIn(f"SKIP {path}: reached through a symlink, not read", out)
+                # The deleted-guide scan: the external file links to the deleted guide, and is not read either.
+                code, out = prose("conn/apps/server/AGENTS.md")
+                self.assertEqual(code, 0, out)
+                # The checkout's own Markdown still counts, once: its CLAUDE.md alias repeats nothing.
+                (root / "AGENTS.md").write_text("[app](conn/apps/server/AGENTS.md)\n")
+                (root / "CLAUDE.md").symlink_to("AGENTS.md")
+                subprocess.run(["git", "-C", folder, "add", "-A"], check=True)
+                code, out = prose("conn/apps/server/AGENTS.md")
+                self.assertEqual(code, 1)
+                self.assertEqual(out.count("links to deleted conn/apps/server/AGENTS.md"), 1)
+
     def test_a_skill_is_checked_when_edited_and_when_deleted(self):
         import tempfile
         from unittest.mock import patch

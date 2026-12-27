@@ -1295,12 +1295,19 @@ def prose_only(paths: list[str]) -> bool:
 AGENT_INSTRUCTION_BYTES = 8 * 1024  # per file: agents read these on every task
 
 
+def checkout_file(path: str) -> bool:
+    """Whether `path` is a present file of the checkout itself. One reached through a symlink, its own or a folder's,
+    is another file, perhaps outside the checkout: the checks below never read it."""
+    file = ROOT / path
+    return file.is_file() and file.resolve() == ROOT.resolve() / path
+
+
 def oversized_instructions(paths: list[str]) -> list[str]:
-    """A problem for each present AGENTS.md, at any depth, over the size limit. A symlink is another file's bytes."""
+    """A problem for each present AGENTS.md, at any depth, over the size limit."""
     problems = []
     for path in sorted(set(paths)):
         file = ROOT / path
-        if file.name != "AGENTS.md" or file.is_symlink() or not file.is_file():
+        if file.name != "AGENTS.md" or not checkout_file(path):
             continue
         size = file.stat().st_size
         if size > AGENT_INSTRUCTION_BYTES:
@@ -1319,17 +1326,19 @@ def cmd_prose(paths: list[str]) -> int:
     problems = oversized_instructions(paths)
     markdown = None
     for path in sorted(set(paths)):
-        file = ROOT / path
-        if file.is_file():
-            text = file.read_text()
+        if checkout_file(path):
+            text = (ROOT / path).read_text()
             if re.search(r"^(<{7}|>{7})( |$)|^={7}$", text, re.M):
                 problems.append(f"{path}: conflict marker")
             for link, target in relative_links(path, text):
                 if target.startswith("../") or not (ROOT / target).exists():
                     problems.append(f"{path}: broken link {link}")
             continue
+        if (ROOT / path).is_file():
+            print(f"   SKIP {path}: reached through a symlink, not read")
+            continue
         if markdown is None:
-            markdown = [p for p in git("ls-files", "-z", "*.md", "*.mdx").split("\0") if p and (ROOT / p).is_file()]
+            markdown = [p for p in git("ls-files", "-z", "*.md", "*.mdx").split("\0") if p and checkout_file(p)]
         for source in markdown:
             for link, target in relative_links(source, (ROOT / source).read_text(errors="replace")):
                 if target == path:

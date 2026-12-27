@@ -19,7 +19,7 @@ The specification is `packages/source-control-core`, `packages/source-control-gi
 | GitHub's GraphQL operations | Generated from the monorepo; panel reads, viewed-file mutations and PR resolution send them. |
 | `git.*` (3) | GitHub PR resolution and checkout; commit-only stacked actions in `conn-server` |
 | `pr` in VCS status | Not served (always `null`) |
-| `pullRequests.*` (35) | GitHub panel reads and writes, including stacks and stored guides. `runAction` registers a typed refusal. `generateReviewGuide` writes a guide in a temporary checkout (`conn-server/src/methods/pull_requests/guide_writer.rs`). |
+| `pullRequests.*` (35) | GitHub panel reads and writes, including stacks and stored guides. `runAction` registers a typed refusal. `generateReviewGuide` writes a guide in a temporary checkout (`conn-pull-requests/src/guide_writer.rs`). |
 | Engine commands for linked pull requests (7) | `thread.pull-request.link` and `unlink` as upstream's decider (part 4); the other 5 refused |
 | `/mcp` pull request tools (9) | All 9 served; `pull_request_create` too (`pull_requests/create.rs`, upstream's `GitManager.createPullRequest`): the 5 link tools, `watch`/`unwatch_pull_request`, `read_pull_request_guide`, `write_pull_request_guides` |
 
@@ -200,12 +200,12 @@ and a watch wake is delivered either way. Proof: unit tests.
 `resolveTarget`, `resolveThreadPullRequestChains`, upstream's paging). Proof: `conn-mcp` tests; until
 the TypeScript checks were removed, 26 `parity.mjs` steps showed no differences. It also serves the watch and guide
 tools; the engine decides `thread.pull-request.watch` and `thread.pull-request-watch.sync`,
-and `conn-server/src/methods/pull_requests/watches.rs` is the watch loop.
+and `conn-pull-requests/src/watches.rs` is the watch loop.
 
 ## Pull request link sync
 
 `src/pull_requests/link_sync.rs` decides what upstream's `PullRequestSyncReactor` and
-`ThreadPullRequestService` decide; `conn-server/src/methods/pull_requests/links.rs` reads GitHub
+`ThreadPullRequestService` decide; `conn-pull-requests/src/links.rs` reads GitHub
 and dispatches, in its own task beside the watch loop. The link sweep reads each due link's
 summary (and its stack when it may have changed) every minute on upstream's cadence: active links each
 minute, quiet open ones every 5 minutes, closed ones every 15, merged and day-old closed ones

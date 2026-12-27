@@ -409,7 +409,7 @@ tools are hidden from delegated children (`src/subagent-hidden.txt`).
 checks out the repository (`locateProject`), and the stored guide comes from the panel's
 `reviewGuide`. `write_pull_request_guides` locates each target the same way and asks the
 panel's `generateReviewGuide`, four at a time; each target fails alone. The watch loop that wakes the thread is the
-server's (`conn-server/src/methods/pull_requests/watches.rs`).
+server's (`conn-pull-requests/src/watches.rs`).
 
 Nested array elements are type-checked field by field (`catalog::check_arguments`), as
 Effect decodes `create_threads`' `threads`.
