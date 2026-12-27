@@ -86,7 +86,7 @@
   "fleets": {
     "reason": "The nested proof fleets and their seeds: the guest and node called gateway, its orbit-gateway unit, files and binaries.",
     "files": {
-      "crates/agent/src/executor/instance/fleet.rs": {"gateway": 43, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 17, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
+      "crates/agent/src/executor/instance/fleet.rs": {"gateway": 43, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 14, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
       "crates/agent/src/executor/instance/fleet/published.rs": {"orbit-gateway": 3, "orbit-gateway-x": 6},
       "crates/agent/src/executor/instance/fleet/runtime.rs": {"gateway": 16, "gateway_sha256": 2, "orbit-gateway": 21},
       "crates/hub-core/src/db/nested_fleets.rs": {"gateway": 2},
