@@ -161,6 +161,41 @@ async fn a_file_name_that_is_not_utf8_is_never_replaced() {
     assert!(conn_vcs::status::local_status(&fx.work).await.is_ok());
 }
 
+/// A merge stopped at a conflict: Git has unmerged entries, which staging would mark resolved.
+#[tokio::test]
+async fn an_unresolved_merge_is_conflicted_until_it_is_resolved() {
+    let fx = Fixture::new("work-conflict");
+    write(&fx.work, "cart.rs", "base\n");
+    commit_all(&fx.work, "base");
+    git(&fx.work, &["checkout", "-q", "-b", "side"]);
+    write(&fx.work, "cart.rs", "side\n");
+    commit_all(&fx.work, "side");
+    git(&fx.work, &["checkout", "-q", "main"]);
+    write(&fx.work, "cart.rs", "main\n");
+    commit_all(&fx.work, "main");
+    let merge = std::process::Command::new("git")
+        .args(["merge", "side"])
+        .current_dir(&fx.work)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "the merge conflicts");
+
+    let work = unpushed_work(&fx.work).await.unwrap().unwrap();
+    assert_eq!(work.state, WorkState::Conflicted);
+    assert_eq!(serde_json::to_value(work.state).unwrap(), "conflicted");
+    assert_eq!(work.branch.as_deref(), Some("main"));
+    assert_eq!(work.uncommitted.paths, ["cart.rs"]);
+
+    // Resolved and staged, it is ordinary work, and committed it is none.
+    write(&fx.work, "cart.rs", "both\n");
+    git(&fx.work, &["add", "cart.rs"]);
+    let work = unpushed_work(&fx.work).await.unwrap().unwrap();
+    assert_eq!(work.state, WorkState::Dirty);
+    git(&fx.work, &["commit", "-q", "--no-edit"]);
+    let work = unpushed_work(&fx.work).await.unwrap().unwrap();
+    assert_eq!(work.uncommitted.files, 0);
+}
+
 #[tokio::test]
 async fn a_repository_without_a_remote_counts_every_commit() {
     let dir = TempDir::new("work-local");

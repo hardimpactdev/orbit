@@ -244,7 +244,7 @@ If uncommitted paths or the receipt are all that is wrong, the same agent gets o
 
 Both kinds of defect share that one correction. A restart, a wake, `task:start` or a retry does not allow another. If the correction turn stalls or fails, a retry resumes that handoff only and does not ask for the task's work again. The next handoff after an accepted one, or a new round, has its own.
 
-Orbit sends no correction when it cannot safely ask for one, and flags `unsaved_work` at once. This happens when another branch or a detached `HEAD` is checked out, when a checkout cannot be read, when a new folder such as a nested repository hides its files, when there are more than 100 paths or 16 KiB of names, or when a name looks like a credential. Interactive edits before Finish are exempt.
+Orbit sends no correction when it cannot safely ask for one, and flags `unsaved_work` at once. This happens when another branch or a detached `HEAD` is checked out, when a merge has unresolved conflicts, when a checkout cannot be read, when a new folder such as a nested repository hides its files, when there are more than 100 paths or 16 KiB of names, or when a name looks like a credential. Interactive edits before Finish are exempt.
 
 ### What to put in a task brief
 

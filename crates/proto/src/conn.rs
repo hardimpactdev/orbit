@@ -334,6 +334,9 @@ pub struct CheckoutWork {
 pub enum CheckoutState {
     Clean,
     Dirty,
+    /// Dirty, with unmerged paths: staging one would mark its conflict resolved. A reader that
+    /// does not know this state reads it as unknown.
+    Conflicted,
     #[serde(other)]
     Unknown,
 }

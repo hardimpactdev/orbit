@@ -1407,7 +1407,9 @@ mod tests {
                 {"path": "/srv/other", "projectId": null, "threadIds": ["t1"],
                  "work": null, "reason": "not_a_repository"},
                 {"path": "/srv/third", "projectId": "p1", "threadIds": [],
-                 "work": {"state": "conflicted"}, "reason": null}
+                 "work": {"state": "conflicted"}, "reason": null},
+                {"path": "/srv/fourth", "projectId": "p1", "threadIds": [],
+                 "work": {"state": "something_newer"}, "reason": null}
             ]
         });
         let work: Work = serde_json::from_value(conn_server).unwrap();
@@ -1424,6 +1426,10 @@ mod tests {
         );
         assert_eq!(
             work.checkouts[2].work.as_ref().unwrap().state,
+            CheckoutState::Conflicted
+        );
+        assert_eq!(
+            work.checkouts[3].work.as_ref().unwrap().state,
             CheckoutState::Unknown
         );
 

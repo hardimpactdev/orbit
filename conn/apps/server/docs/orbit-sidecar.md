@@ -199,7 +199,8 @@ most 32, in path order; `truncated` is `true` when it left some out.
   changed file whose name is not UTF-8 makes the checkout unreadable (`git_failed`): its name
   cannot be given exactly.
 - A checkout's `state` is `dirty` when it has unpushed commits, uncommitted changes or
-  stashes. The top `state` is `dirty` when any listed checkout is, `unknown` when none is but
+  stashes, and `conflicted` instead when a path is unmerged, so nobody commits a conflict by
+  staging it. The top `state` is `dirty` when any listed checkout is either, `unknown` when none is but
   one could not be read or `truncated` is `true`, else `clean`. `clean` therefore means every
   checkout was read and none holds work.
 - `work` is `null` with `reason` `not_a_repository` or `git_failed` when a checkout cannot be

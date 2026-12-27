@@ -223,6 +223,7 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
                 continue;
             }
             CheckoutState::Clean | CheckoutState::Dirty => {}
+            CheckoutState::Conflicted => found.push("unresolved merge conflicts".to_owned()),
             CheckoutState::Unknown => found.push("an unknown work state".to_owned()),
         }
         if found.is_empty() {
@@ -287,7 +288,8 @@ pub(crate) enum Handoff {
         pending: Vec<String>,
         only_head: bool,
     },
-    /// The work was read, but no correction can safely settle it: another branch, or paths that cannot all be named.
+    /// The work was read, but no correction can safely settle it: another branch, an unresolved merge, or paths that
+    /// cannot all be named.
     Held(String),
     /// The work could not be read, so it is unknown.
     Unknown(String),
@@ -346,6 +348,13 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
             || (checkout.state == CheckoutState::Dirty && !work_listed)
         {
             unknown.push(format!("{} has an unknown work state", shown(&row.path)));
+        }
+        // To commit a conflicted path is to say that its conflict is resolved, which nobody knows here.
+        if checkout.state == CheckoutState::Conflicted {
+            unsafe_work.push(format!(
+                "{} holds unresolved merge conflicts",
+                shown(&row.path)
+            ));
         }
         let task_checkout = expected
             .iter()

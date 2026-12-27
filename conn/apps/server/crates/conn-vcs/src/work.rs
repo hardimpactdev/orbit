@@ -35,6 +35,8 @@ const MAX_SUBJECT_CHARS: usize = 200;
 pub enum WorkState {
     Clean,
     Dirty,
+    /// Dirty, with unmerged paths: nobody resolved the conflicts of a merge, or the like, yet.
+    Conflicted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -112,7 +114,7 @@ async fn unpushed_work_inner(cwd: &Path) -> VcsResult<Option<UnpushedWork>> {
     if repo::toplevel(cwd).await?.is_none() {
         return Ok(None);
     }
-    let local = status::local_status_every_file(cwd).await?;
+    let (local, conflicted) = status::local_status_every_file(cwd).await?;
     let remote = status::remote_status(cwd).await?;
     let read = |op: &'static str, args: &[&str]| {
         optional_text(git(op, cwd, args.iter().copied()).timeout(repo::PROBE_TIMEOUT))
@@ -216,7 +218,9 @@ async fn unpushed_work_inner(cwd: &Path) -> VcsResult<Option<UnpushedWork>> {
 
     let dirty = unpushed.count > 0 || uncommitted.files > 0 || stashes > 0;
     Ok(Some(UnpushedWork {
-        state: if dirty {
+        state: if conflicted {
+            WorkState::Conflicted
+        } else if dirty {
             WorkState::Dirty
         } else {
             WorkState::Clean

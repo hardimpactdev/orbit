@@ -158,11 +158,16 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
                 "clean",
                 &[{
                     let mut row = checkout_row(WORKSPACE, &[], 0, 0);
-                    row["work"]["state"] = json!("conflicted");
+                    row["work"]["state"] = json!("something_new");
                     row
                 }],
             ),
             "an unknown work state",
+        ),
+        (
+            "an unresolved merge",
+            conflicted(),
+            "1 uncommitted or untracked file(s) (\"cart.rs\"), 1 unpushed commit(s), unresolved merge conflicts",
         ),
         (
             "a clean state that lists work",
@@ -216,6 +221,15 @@ fn handed(change: &dyn Fn(&mut serde_json::Value)) -> orbit_proto::conn::Work {
     let mut row = published_row(WORKSPACE, 1);
     change(&mut row["work"]);
     conn_server_work("dirty", &[row])
+}
+
+/// A merge stopped at a conflict, as Conn Server reads the unmerged paths of a real one.
+fn conflicted() -> orbit_proto::conn::Work {
+    handed(&|work| {
+        work["state"] = json!("conflicted");
+        work["uncommitted"]["files"] = json!(1);
+        work["uncommitted"]["paths"] = json!(["cart.rs"]);
+    })
 }
 
 fn uncommitted(paths: &[&str]) -> orbit_proto::conn::Work {
@@ -333,8 +347,13 @@ fn handoff_snapshot_covers_dirty_and_missing() {
         ),
         (
             "unknown state",
-            handed(&|work| work["state"] = json!("conflicted")),
+            handed(&|work| work["state"] = json!("something_new")),
             "unknown work state",
+        ),
+        (
+            "an unresolved merge",
+            conflicted(),
+            "holds unresolved merge conflicts",
         ),
         (
             "unread checkouts",
@@ -754,7 +773,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
             "an unknown checkout state",
             conn_server_work(
                 "dirty",
-                &[with(&|row| row["work"]["state"] = json!("conflicted"))],
+                &[with(&|row| row["work"]["state"] = json!("something_new"))],
             ),
             "an unknown work state",
         ),

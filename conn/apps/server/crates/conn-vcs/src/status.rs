@@ -55,6 +55,8 @@ fn is_unborn_stderr(stderr: &str) -> bool {
 struct PorcelainStatus {
     ref_name: Option<String>,
     changed: bool,
+    /// A path has unmerged index entries: a merge, or the like, left a conflict nobody resolved.
+    conflicted: bool,
     paths: Vec<String>,
 }
 
@@ -63,6 +65,7 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
     let mut status = PorcelainStatus {
         ref_name: None,
         changed: false,
+        conflicted: false,
         paths: Vec::new(),
     };
     let mut records = output.split('\0');
@@ -78,6 +81,7 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
             continue;
         }
         status.changed = true;
+        status.conflicted |= record.starts_with("u ");
         let skip = match record.as_bytes().first() {
             Some(b'1') => 8,
             Some(b'2') => 9,
@@ -124,19 +128,21 @@ impl Names {
 }
 
 pub async fn local_status(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
-    Box::pin(local_status_inner(cwd, Names::Shown)).await
+    let (status, _) = Box::pin(local_status_inner(cwd, Names::Shown)).await?;
+    Ok(status)
 }
 
 /// [`local_status`] with exact names: each untracked file, never only its new folder, and an
 /// error when a name is not UTF-8, as its replacement text would name no file or merge two. Git
 /// still names a nested repository as a folder, with a trailing `/`. The byte limit is the same.
-pub(crate) async fn local_status_every_file(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
+/// The flag says whether any of them is unmerged: staging one would mark its conflict resolved.
+pub(crate) async fn local_status_every_file(cwd: &Path) -> VcsResult<(VcsStatusLocalResult, bool)> {
     Box::pin(local_status_inner(cwd, Names::Exact)).await
 }
 
-async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<VcsStatusLocalResult> {
+async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<(VcsStatusLocalResult, bool)> {
     if !cwd.is_dir() {
-        return Ok(non_repo_local());
+        return Ok((non_repo_local(), false));
     }
     if let Ok(out) = git(
         "GitVcsDriver.statusDetails.indexPath",
@@ -190,7 +196,7 @@ async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<VcsStatusLoca
     let status = match status {
         Ok(out) => parse_porcelain(&names.text(out, cwd)?),
         Err(ProcessError::Exit { stderr, .. }) if is_non_repo_stderr(&stderr) => {
-            return Ok(non_repo_local());
+            return Ok((non_repo_local(), false));
         }
         Err(e) => return Err(e.into()),
     };
@@ -255,7 +261,7 @@ async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<VcsStatusLoca
     ))
     .await
     .ok();
-    Ok(VcsStatusLocalResult {
+    let result = VcsStatusLocalResult {
         is_repo: true,
         source_control_provider: None,
         has_primary_remote: remotes.is_ok_and(|r| !r.names.is_empty()),
@@ -269,7 +275,8 @@ async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<VcsStatusLoca
             deletions,
         },
         branch_changes,
-    })
+    };
+    Ok((result, status.conflicted))
 }
 
 /// The Changes totals: the working tree, untracked files included, against the merge base.

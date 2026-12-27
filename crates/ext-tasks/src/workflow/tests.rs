@@ -881,6 +881,35 @@ async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_
     assert!(!implementer(task).await.correcting);
 }
 
+/// A conflict round whose worker stopped in the middle of the merge: a correction would ask to commit its unresolved
+/// files, so none is sent. The task parks with the merge as it is.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_not_sent_into_an_unresolved_merge(_app: Application) {
+    let (task, fake, thread, _) = started().await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.merge_round = Some(MergeRound {
+        head: Commit::parse(HEAD).unwrap(),
+        base: Commit::parse(OTHER).unwrap(),
+        base_branch: "main".into(),
+    });
+    store::save(task, &workflow).await.unwrap();
+    let mut work = left(HEAD, &["cart.rs"]);
+    work.checkouts[0].work.as_mut().unwrap().state = orbit_proto::conn::CheckoutState::Conflicted;
+    leaves(&fake, work);
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::UnsavedWork);
+    assert!(
+        message.contains("unresolved merge conflicts") && message.contains("No valid receipt"),
+        "{message}"
+    );
+    assert_eq!(prompts(&fake).len(), 1, "no correction");
+    let active = implementer(task).await;
+    assert!(!active.nudged && !active.correcting);
+    asleep(&fake).await;
+    assert!(!fake.calls().contains(&"instance_destroy"));
+}
+
 /// Work no correction can settle safely waits for a person at once and spends none.
 #[laravel::test(app = wake_tests::app)]
 async fn handoff_single_correction_is_not_sent_to_the_wrong_branch(_app: Application) {
