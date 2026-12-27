@@ -1669,11 +1669,15 @@ mod tests {
             serde_json::from_str(r#"{"status":"failed","workSettled":true}"#).unwrap();
         assert_eq!((activity.run, activity.latest_run_id), (None, None));
         let run: RunState = serde_json::from_str(
-            r#"{"threadId":"t1","runId":"r1","status":"failed","completedAt":null,"errorClass":null,
+            r#"{"threadId":"t1","runId":"r1","status":"failed","completedAt":"2026-12-27T10:00:00.000Z","errorClass":null,
                 "errorCode":null,"errorReason":"transport_lost"}"#,
         )
         .unwrap();
         assert_eq!(run.error_reason, Some(TurnFailureReason::TransportLost));
+        assert_eq!(
+            run.completed_at.unwrap().to_rfc3339(),
+            "2026-12-27T10:00:00+00:00"
+        );
     }
 
     #[test]

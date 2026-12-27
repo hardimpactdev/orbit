@@ -1636,6 +1636,8 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
         .statement()
         .await
         .unwrap();
+    // A retry that waits, or never ran because its task was cancelled, is no retry.
+    failed_run(cleared, "run-waiting", "server_error", 0, "waiting", at(7)).await;
     // Outside the period, and a reason of a later version.
     failed_run(
         cleared,
@@ -1675,9 +1677,10 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
     );
     assert_eq!(failures["recovered"], json!({"transport_lost": 1}));
     let runs = failures["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 7);
+    assert_eq!(runs.len(), 8);
+    assert_eq!(runs[0]["outcome"], "waiting");
     assert_eq!(
-        runs[1],
+        runs[2],
         json!({
             "task_id": cleared, "project_id": beta, "run_id": "run-6", "reason": "transport_lost",
             "error_class": "provider_error", "error_code": "api_error_529", "retries": 0, "outcome": "retried",
@@ -1703,7 +1706,7 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
     );
     assert_eq!(
         beta_only["turn_failures"]["runs"].as_array().unwrap().len(),
-        2
+        3
     );
     let gamma = project(&s, "gamma").await;
     let none = report(&s, &format!("period=3h&project_id={gamma}")).await;

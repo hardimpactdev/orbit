@@ -440,8 +440,7 @@ pub(crate) async fn postpone(task: i64, kind: RetryKind, now: DateTime<Utc>) -> 
     Ok(())
 }
 
-/// Has a tick from `at` on probe `task`'s active turn, in the caller's transaction. A probe that already waits keeps its
-/// time and its count.
+/// Has a tick from `at` on probe `task`'s active turn. A probe that already waits keeps its time and its count.
 pub(crate) async fn probe_at(task: i64, at: DateTime<Utc>) -> HostResult<()> {
     store::sql(
         "INSERT INTO task_retries (task_id, kind, attempts, next_at) VALUES (?1, 'probe', 0, ?2)
@@ -666,7 +665,9 @@ pub(crate) async fn run(
     // The probe counts its own unanswered probes; the tick only probes again, without the task lock.
     if retry.kind == RetryKind::Probe {
         drop(lock);
-        workflow::reconcile_active_turn(host, id, now).await?;
+        if workflow::reconcile_active_turn(host, id, now).await? {
+            crate::park::schedule(id).await;
+        }
         return Ok(());
     }
     // The failed run is confirmed again first, without the task lock. The claim commits with the prompt it sends.

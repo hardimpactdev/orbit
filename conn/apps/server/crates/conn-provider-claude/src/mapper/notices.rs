@@ -1,6 +1,8 @@
 //! Rows beside the conversation: todo lists, API retries, usage limits, compaction, and the
 //! failure a turn ends with. Each follows the TS function named on it.
 
+use conn_provider_support::turn_failure::{TurnFailureReason, of_status};
+
 use super::{DRIVER, HashSet, ResultMsg, SystemMsg, Turn, TurnStatus, Value, ids, json};
 
 /// `providerRetries` state for the running turn.
@@ -20,6 +22,15 @@ pub(crate) struct LimitState {
     pub announced: HashSet<String>,
     /// The last root assistant response was blocked by a limit: (type, reset).
     pub assistant: Option<(String, Option<String>)>,
+    /// That response named a rejected window. The SDK's bare `rate_limit` marker names none: any 429 has it.
+    pub assistant_window: bool,
+}
+
+impl LimitState {
+    /// Whether the SDK reported a usage window as spent.
+    pub(crate) fn window_spent(&self) -> bool {
+        !self.rejected.is_empty() || self.assistant_window
+    }
 }
 
 const CONTEXT_WINDOW_FULL: &str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread.";
@@ -326,27 +337,58 @@ pub(crate) fn result_failure(
             .clone()
             .unwrap_or_else(|| "sdk_result_error".into()),
     };
-    // A 429 that names a spent usage window does not pass soon; any other one may.
-    let retryable = match msg.api_error_status {
-        Some(429) if usage_limited => Some(false),
-        Some(429 | 529) => Some(true),
-        _ => None,
-    };
+    let retryable = matches!(msg.api_error_status, Some(429 | 529)).then_some(true);
     Some(failure(class, &message, Some(&code), retryable))
 }
 
-/// Whether an API error without an HTTP status followed retries that got no HTTP answer either: the SDK
-/// reports `error_status: null` only for a connection error.
-pub(crate) fn connection_lost(msg: &ResultMsg, retry: Option<&RetryState>) -> bool {
-    msg.api_error_status.is_none()
-        && msg.terminal_reason.as_deref() == Some("api_error")
-        && retry.is_some_and(|state| {
-            state.failure["class"] == "transport_error"
-                && matches!(
-                    state.failure["code"].as_str(),
-                    Some("unknown" | "server_error")
-                )
-        })
+/// Why the turn of a failed result failed, from the SDK's structured fields alone. `spent`: the limit that ended it
+/// named a spent usage window.
+pub(crate) fn result_reason(
+    msg: &ResultMsg,
+    auth_failed: bool,
+    spent: bool,
+    retry: Option<&RetryState>,
+) -> TurnFailureReason {
+    use TurnFailureReason as Reason;
+    if auth_failed {
+        return Reason::AuthFailed;
+    }
+    if spent {
+        return Reason::QuotaExhausted;
+    }
+    if let Some(status) = msg.api_error_status {
+        return of_status(status.into());
+    }
+    match msg.terminal_reason.as_deref() {
+        // The SDK reports `error_status: null` on a retry only for a connection error.
+        Some("api_error")
+            if retry.is_some_and(|state| {
+                state.failure["class"] == "transport_error"
+                    && matches!(
+                        state.failure["code"].as_str(),
+                        Some("unknown" | "server_error")
+                    )
+            }) =>
+        {
+            Reason::TransportLost
+        }
+        Some("prompt_too_long" | "rapid_refill_breaker" | "blocking_limit") => {
+            Reason::ContextExhausted
+        }
+        Some("budget_exhausted") => Reason::QuotaExhausted,
+        Some(
+            "image_error"
+            | "malformed_tool_use_exhausted"
+            | "structured_output_retry_exhausted"
+            | "tool_deferred_unavailable",
+        ) => Reason::Fatal,
+        _ => match msg.subtype.as_str() {
+            "error_max_turns" | "error_max_budget_usd" | "error_max_structured_output_retries" => {
+                Reason::Fatal
+            }
+            _ => Reason::Unknown,
+        },
+    }
 }
 
 /// `makeProviderFailure`.
@@ -404,49 +446,6 @@ fn redact(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `turn_failure_roundtrip`, Claude's half: a spent usage window is told from a passing 429, and a lost connection
-    /// from an API error, by the SDK's structured fields.
-    #[test]
-    fn turn_failure_roundtrip_keeps_claudes_evidence_for_another_try() {
-        let result = |status: Value| -> ResultMsg {
-            serde_json::from_value(json!({"type": "result", "subtype": "success", "is_error": true,
-                "terminal_reason": "api_error", "api_error_status": status, "result": "API Error: retry"}))
-            .unwrap()
-        };
-        let limited = result(json!(429));
-        for (usage_limited, retryable) in [(true, false), (false, true)] {
-            let failure = result_failure(&limited, None, usage_limited).unwrap();
-            assert_eq!(failure["class"], "usage_limit");
-            assert_eq!(failure["code"], "api_error_429");
-            assert_eq!(failure["retryable"], retryable);
-        }
-
-        let retry = |error: &str, status: Value| {
-            let msg: SystemMsg =
-                serde_json::from_value(json!({"type": "system", "subtype": "api_retry",
-                "error": error, "error_status": status}))
-                .unwrap();
-            RetryState {
-                retry: json!({}),
-                failure: api_retry_failure(&msg),
-                started_at: String::new(),
-                ordinal: 1,
-            }
-        };
-        let lost = result(Value::Null);
-        assert!(connection_lost(&lost, Some(&retry("unknown", Value::Null))));
-        assert!(!connection_lost(&lost, None));
-        assert!(!connection_lost(&lost, Some(&retry("unknown", json!(500)))));
-        assert!(!connection_lost(
-            &lost,
-            Some(&retry("authentication_failed", Value::Null))
-        ));
-        assert!(!connection_lost(
-            &result(json!(500)),
-            Some(&retry("unknown", Value::Null))
-        ));
-    }
 
     #[test]
     fn task_tools_build_a_list() {

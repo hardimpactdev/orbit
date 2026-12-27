@@ -73,11 +73,11 @@ sequenceDiagram
     %%> Result:
     %%> - sends one nudge in the same thread asking the agent to write a valid receipt
     %%> - if the nudge's work settles still without a valid receipt, marks the task `needs_attention` to flag the operator
-  else turn_failed for a passing reason
-    GW->>Agent: Ask about that exact run<br/>status · reason · newest run · settled work
+  else turn_failed
+    GW->>Agent: Once the work settled, ask about that exact run<br/>and read its receipts
     %%> Result:
-    %%> - a confirmed failure is retried in the same thread at most three times in a row, without a flag; anything Conn does not confirm starts nothing (see `task/lifecycle`)
-  else any other turn_failed, input, or approval
+    %%> - a valid receipt advances the task. Without one, a confirmed passing failure is retried in the same thread at most three times in a row, without a flag. Any other failure marks the task `needs_attention` (see `task/lifecycle`)
+  else input or approval
     Note over GW: Flag the operator<br/>needs_attention + reason
     %%> Result:
     %%> - marks the task `needs_attention` with the structured reason (`turn_failed`, `agent_question`, or `approval`), shown in `task:list` and `task:show` and pushed by Conn

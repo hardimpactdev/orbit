@@ -1,17 +1,19 @@
-//! A Conn run that failed: Orbit continues it only when Conn itself confirms a passing failure of the task's current run.
+//! A Conn run that failed or was stopped: one decision for its event, a lost event and a due retry.
 //!
-//! The run's failure event and its state read by run ID lead to the same decision ([`judge`], [`super::reconcile_active_turn`]).
-//! A passing failure is first only observed: the turn stays the active one until Conn answers that exactly this run
-//! failed for that reason, that it is still the thread's newest run and that no work of the thread goes on. Then the turn
-//! ends and its retry is scheduled ([`end_run`]), or the streak is spent and the task stops. When the retry is due
-//! ([`retry_failed_turn`]), Conn is asked again. Anything else than the same answer makes the turn active again, so the
-//! watchdog settles, waits or stops as for any other turn, and no second run ever starts beside another.
+//! A failure event only records what Conn said. The turn stays active until Conn answers that the thread's work is settled
+//! ([`judge`], [`super::reconcile_active_turn`]). Then the receipts of the step's handoffs decide first: a valid one
+//! advances the task, whatever ended the run, and one that cannot be read keeps the decision open for a bounded time.
+//! Without a receipt a passing failure of exactly this run, still the thread's newest, schedules a retry ([`end_run`]).
+//! Everything else flags `turn_failed`: another reason, a spent streak, a run stopped in Conn, or no confirmation.
+//!
+//! A due retry ([`retry_failed_turn`]) asks Conn and reads the receipts again. Anything but the same failure without a
+//! receipt makes the turn active again, so the same decision is taken anew, and no second run ever starts beside another.
 
 use super::{
-    ActiveAgent, ActiveTurnCoords, Agent, AgentState, Arc, AttentionReason, DateTime, Host,
-    HostResult, SLUG, Step, TaskTurnStatus, ThreadActivity, TimeDelta, Turn, Utc, Workflow,
-    changed, conn_failure, dispatch_with_host, flag_agent, recompute_attention, store, tasks,
-    tasks_store, wake,
+    ActiveAgent, ActiveTurnCoords, Agent, AgentState, Arc, AttentionReason, DateTime, HandedIn,
+    Host, HostResult, SLUG, Step, TaskTurnStatus, ThreadActivity, TimeDelta, Turn, UndecidedRun,
+    Utc, Workflow, changed, conn_failure, dispatch_with_host, flag_agent, recompute_attention,
+    store, tasks, tasks_store, wake,
 };
 use crate::{
     retries::{self, EXHAUSTED, Retry, RetryKind},
@@ -19,7 +21,7 @@ use crate::{
 };
 use orbit_proto::conn::TurnFailureReason;
 
-/// How long after a run failed Orbit keeps asking Conn to confirm it before a person must look.
+/// How long Orbit asks again about an ended run it cannot decide before a person must look.
 const CONFIRM_LIMIT: TimeDelta = TimeDelta::minutes(15);
 
 /// What the agent is asked after its run failed. It repeats no work, and no reminder about a receipt: the conversation
@@ -32,6 +34,10 @@ const CONTRADICTED: &str = "Conn's reports about the run disagree, so Orbit did 
 const SUPERSEDED: &str =
     "Another run followed it in the conversation, so Orbit did not continue it.";
 const NOT_RESUMABLE: &str = "Orbit cannot safely continue this conversation by itself.";
+pub(super) const UNREADABLE: &str =
+    "The node could not read the turn's receipt, so its result is not known.";
+pub(super) const STOPPED: &str =
+    "The agent's run was stopped in Conn and left no valid receipt. Use task:start to retry.";
 
 /// What Conn's answer says about a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,10 +48,25 @@ pub(super) enum Judged {
     Unproven,
     /// The run completed and the thread's work is settled.
     Completed,
-    /// Exactly this run failed, it is the newest one and the thread's work is settled.
+    /// This run failed and the thread's work is settled. For a passing cause it is also the thread's newest run.
     Failed(TurnFailure),
     /// It failed, or was said to, but a retry could repeat or compete with other work.
     Unsafe(TurnFailure, &'static str),
+    /// The run was stopped, as by a Conn restart, without a failure, and the thread's work is settled.
+    Stopped,
+}
+
+/// Whether Conn says run `run` ended without completing: no resend may repeat it, whatever still goes on.
+pub(super) fn cut_off(run: &str, activity: Option<&ThreadActivity>) -> bool {
+    activity
+        .and_then(|activity| activity.run.as_ref())
+        .is_some_and(|state| {
+            state.run_id == run
+                && matches!(
+                    state.status.as_str(),
+                    "failed" | "interrupted" | "cancelled" | "rolled_back"
+                )
+        })
 }
 
 /// Judges run `run` from Conn's `activity`, with the failure an event already reported for it, if any.
@@ -60,38 +81,72 @@ pub(super) fn judge(
     if activity.busy() {
         return Judged::Busy;
     }
-    let Some(state) = activity.run.as_ref().filter(|state| state.run_id == run) else {
-        return Judged::Unproven;
-    };
     if activity.work_settled != Some(true) {
         return Judged::Unproven;
     }
+    let state = activity.run.as_ref().filter(|state| state.run_id == run);
     let unknown = |failure: &TurnFailure| TurnFailure {
         reason: TurnFailureReason::Unknown,
         ..failure.clone()
     };
-    match (state.status.as_str(), observed) {
-        ("completed", _) => Judged::Completed,
-        ("failed", _) => {
+    match (state.map(|state| (state, state.status.as_str())), observed) {
+        (Some((_, "completed")), _) => Judged::Completed,
+        (Some((state, "failed")), _) => {
             let told = TurnFailure::of_run(state);
-            if observed.is_some_and(|observed| observed.reason != told.reason) {
+            // The account can report a spent window after the event. Any other difference is a contradiction.
+            let known = !told.reason.transient() && told.reason != TurnFailureReason::Unknown;
+            if !known && observed.is_some_and(|observed| observed.reason != told.reason) {
                 return Judged::Unsafe(unknown(&told), CONTRADICTED);
             }
             match activity.latest_run_id.as_deref() {
+                _ if !told.reason.transient() => Judged::Failed(told),
                 Some(latest) if latest == run => Judged::Failed(told),
                 Some(_) => Judged::Unsafe(told, SUPERSEDED),
                 None => Judged::Unproven,
             }
         }
-        // Interrupted or cancelled, although an event said it failed.
-        (_, Some(observed)) => Judged::Unsafe(unknown(observed), CONTRADICTED),
-        (_, None) => Judged::Unproven,
+        (Some((_, "interrupted" | "cancelled" | "rolled_back")), Some(observed)) => {
+            Judged::Unsafe(unknown(observed), CONTRADICTED)
+        }
+        (Some((_, "interrupted" | "cancelled" | "rolled_back")), None) => Judged::Stopped,
+        // An older Conn Server or agent does not say what became of the run. A cause that does not pass needs no more.
+        (_, Some(observed)) if !observed.reason.transient() => Judged::Failed(observed.clone()),
+        _ => Judged::Unproven,
     }
 }
 
-/// Whether `failed_at` is long enough ago that a missing confirmation stops the task.
-pub(super) fn confirmation_expired(failed_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    now.signed_duration_since(failed_at) >= CONFIRM_LIMIT
+/// Whether Orbit has looked at ended run `run` of `task` without a decision for [`CONFIRM_LIMIT`].
+pub(super) async fn undecided_too_long(
+    task: i64,
+    run: &str,
+    now: DateTime<Utc>,
+) -> HostResult<bool> {
+    Ok(store::workflow(task)
+        .await?
+        .and_then(|workflow| workflow.undecided)
+        .is_some_and(|undecided| {
+            undecided.run_id == run && now.signed_duration_since(undecided.since) >= CONFIRM_LIMIT
+        }))
+}
+
+/// Notes, in the caller's transaction and under the task lock, that run `run` could not be decided at `now`. The first
+/// look counts.
+pub(super) async fn leave_undecided(task: i64, run: &str, now: DateTime<Utc>) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    if workflow
+        .undecided
+        .as_ref()
+        .is_some_and(|undecided| undecided.run_id == run)
+    {
+        return Ok(());
+    }
+    workflow.undecided = Some(UndecidedRun {
+        run_id: run.to_owned(),
+        since: now,
+    });
+    store::save(task, &workflow).await
 }
 
 /// Whether the saved turn can go on in its own conversation: a caller's own turn is never sent for them, and an agent
@@ -133,6 +188,7 @@ pub(super) async fn end_run(
             agent: agent_id,
             run: &run_id,
         };
+        workflow.undecided = None;
         store::save(task, &workflow).await?;
         let message = conn_failure(failure);
         let transient = failure.reason.transient();
@@ -151,7 +207,7 @@ pub(super) async fn end_run(
                 retries,
                 "A task agent run failed for a passing cause; its retry waits"
             );
-            turn_failures::retried(of, failure, retries, failed_at).await?;
+            turn_failures::waiting(of, failure, retries, failed_at).await?;
             store::state(agent_id, AgentState::Working).await?;
             recompute_attention(task).await?;
             changed(task).await?;
@@ -254,6 +310,12 @@ pub(crate) async fn retry_failed_turn(
         _ => Judged::Unsafe(failure.clone(), NOT_RESUMABLE),
     };
 
+    // The agent can have handed in its result before the run failed, and an earlier read can have missed it.
+    let handed = match &judged {
+        Judged::Failed(_) => super::handed_in(host, task, &coords).await?,
+        _ => HandedIn::Nothing,
+    };
+
     let lock = match host.try_lock(SLUG, &task.to_string()) {
         Ok(lock) => lock,
         Err(error) if error.code == "extension.busy" => return Ok(()),
@@ -268,25 +330,28 @@ pub(crate) async fn retry_failed_turn(
     {
         return Ok(());
     }
-    match judged {
-        Judged::Failed(_) => {}
-        Judged::Unproven if !confirmation_expired(failed_at, now) => {
-            return tasks::transaction(retries::postpone(task, RetryKind::TurnFailure, now)).await;
+    let undecided = match (&judged, &handed) {
+        (Judged::Unproven, _) => Some(UNCONFIRMED),
+        (_, HandedIn::Unreadable) => Some(UNREADABLE),
+        _ => None,
+    };
+    if let Some(obstacle) = undecided {
+        if !undecided_too_long(task, run, now).await? {
+            return tasks::transaction(async {
+                leave_undecided(task, run, now).await?;
+                retries::postpone(task, RetryKind::TurnFailure, now).await
+            })
+            .await;
         }
-        Judged::Unproven => {
-            end_run(task, &failure, Some(UNCONFIRMED), failed_at, now).await?;
-            drop(lock);
-            crate::park::schedule(task).await;
-            return Ok(());
-        }
-        Judged::Unsafe(failure, obstacle) if obstacle != SUPERSEDED => {
-            end_run(task, &failure, Some(obstacle), failed_at, now).await?;
-            drop(lock);
-            crate::park::schedule(task).await;
-            return Ok(());
-        }
-        // The thread went on, or the run ended well after all: a receipt may be there.
-        Judged::Busy | Judged::Completed | Judged::Unsafe(..) => {
+        end_run(task, &failure, Some(obstacle), failed_at, now).await?;
+        drop(lock);
+        crate::park::schedule(task).await;
+        return Ok(());
+    }
+    match (judged, handed) {
+        (Judged::Failed(told), HandedIn::Nothing) if told.reason.transient() => {}
+        // A receipt is there, the thread went on, or Conn says something else now.
+        _ => {
             reopen(task, run, now).await?;
             drop(lock);
             if super::reconcile_active_turn(host, task, now).await? {
@@ -338,6 +403,9 @@ async fn resume(task: i64, retry: &Retry, now: DateTime<Utc>) -> HostResult<bool
     if !retries::claim(retry, now).await? {
         return Ok(false);
     }
+    if let Some(run) = &retry.run {
+        turn_failures::retried(task, run).await?;
+    }
     active.queue_prompt(CONTINUE_PROMPT.to_owned());
     store::state(active.id, AgentState::Working).await?;
     store::save(task, &workflow).await?;
@@ -364,6 +432,8 @@ async fn reopen(task: i64, run: &str, now: DateTime<Utc>) -> HostResult<()> {
         store::save(task, &workflow).await?;
         retries::unschedule_failed_turn(task).await?;
         turn_failures::reopen(task, run).await?;
+        // Whatever ends the caller, a tick decides the turn again.
+        retries::probe_at(task, now).await?;
         changed(task).await
     })
     .await

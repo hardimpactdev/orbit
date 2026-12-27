@@ -28,6 +28,7 @@ use conn_provider::{
 use conn_provider_support::ids::{self, Env, iso_from_ms};
 use conn_provider_support::notification::{self, Work, WorkKind};
 use conn_provider_support::redact;
+use conn_provider_support::turn_failure::{TurnFailureReason, of_status};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{Inbound, reply, reply_error};
@@ -1055,15 +1056,17 @@ impl<E: Env> Mapper<E> {
                 self.finalize(&native, "interrupted", now, None, None, &mut out);
             } else {
                 if let Some(turn) = self.turns.get_mut(&native) {
+                    let mut failure = failure_json(
+                        "transport_error",
+                        detail,
+                        Some("codex_process_exited"),
+                        None,
+                    );
+                    failure["reason"] = json!(TurnFailureReason::ProcessExited);
                     turn.latest_failure = Some((
                         detail.to_owned(),
                         Some("codex_process_exited".into()),
-                        failure_json(
-                            "transport_error",
-                            detail,
-                            Some("codex_process_exited"),
-                            None,
-                        ),
+                        failure,
                     ));
                 }
                 self.finalize(&native, "failed", now, Some(detail), None, &mut out);
@@ -2028,6 +2031,7 @@ impl<E: Env> Mapper<E> {
             && let Some(mut item) = self.limited_item.take()
         {
             item["failure"]["resetAt"] = json!(reset);
+            window_spent(&mut item["failure"]);
             item["updatedAt"] = json!(self.env.now());
             push_event(
                 &mut out,
@@ -2161,16 +2165,9 @@ impl<E: Env> Mapper<E> {
         } else {
             "provider_error"
         };
-        turn.latest_failure = Some((
-            message,
-            code.clone(),
-            failure_json(
-                class,
-                &shown,
-                code.as_deref(),
-                retryable(&error["codexErrorInfo"]),
-            ),
-        ));
+        let mut failure = failure_json(class, &shown, code.as_deref(), None);
+        failure["reason"] = json!(failure_reason(&error["codexErrorInfo"]));
+        turn.latest_failure = Some((message, code, failure));
     }
 
     /// `hook/completed` on the turn and thread it names (upstream's `hook/completed` handler): its
@@ -2405,14 +2402,22 @@ impl<E: Env> Mapper<E> {
                 {
                     failure.clone()
                 }
-                _ => failure_json(
-                    class,
-                    failure_message.unwrap_or(""),
-                    code.as_deref(),
-                    failure_info.as_ref().and_then(retryable),
-                ),
+                _ => {
+                    let mut failure =
+                        failure_json(class, failure_message.unwrap_or(""), code.as_deref(), None);
+                    failure["reason"] = json!(failure_reason(
+                        failure_info.as_ref().unwrap_or(&Value::Null)
+                    ));
+                    failure
+                }
             }
         });
+        // The account's own report of a spent window, never the reset time a message shows.
+        if let Some(failure) = &mut failure
+            && self.limit_reset.is_some()
+        {
+            window_spent(failure);
+        }
         if let Some(failure) = &mut failure
             && failure["class"] == "usage_limit"
         {
@@ -3926,27 +3931,44 @@ fn error_info_code(info: &Value) -> Option<String> {
     }
 }
 
-fn usage_limit(code: Option<&str>, info: &Value) -> bool {
-    matches!(code, Some("usageLimitExceeded" | "rateLimitExceeded"))
-        || info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429
+/// A limit with a spent usage window does not pass soon.
+fn window_spent(failure: &mut Value) {
+    if failure["reason"] == json!(TurnFailureReason::RateLimited) {
+        failure["reason"] = json!(TurnFailureReason::QuotaExhausted);
+    }
 }
 
-/// Whether the same request may pass soon, as Codex's own error info says: a rate limit apart from a spent usage window,
-/// or the HTTP status of a connection error, where `null` is a lost connection. `None` without such evidence.
-fn retryable(info: &Value) -> Option<bool> {
-    if info == "rateLimitExceeded" {
-        return Some(true);
+fn usage_limit(code: Option<&str>, info: &Value) -> bool {
+    matches!(code, Some("usageLimitExceeded" | "rateLimitExceeded"))
+        || info
+            .as_object()
+            .is_some_and(|o| o.values().any(|v| v["httpStatusCode"] == 429))
+}
+
+/// Why a turn failed, from Codex's own error info alone. A limit passes unless the account reports a spent window
+/// (`finalize`). A connection error with an HTTP status got an answer: the status says why.
+fn failure_reason(info: &Value) -> TurnFailureReason {
+    use TurnFailureReason as Reason;
+    let code = error_info_code(info);
+    let code = code.as_deref().unwrap_or_default();
+    if let Some(status) = info[code]["httpStatusCode"].as_u64() {
+        return of_status(status);
     }
-    let (code, detail) = info.as_object()?.iter().next()?;
-    match &detail["httpStatusCode"] {
-        Value::Null => matches!(
-            code.as_str(),
-            "httpConnectionFailed"
-                | "responseStreamConnectionFailed"
-                | "responseStreamDisconnected"
-        )
-        .then_some(true),
-        status => Some(matches!(status.as_u64(), Some(429 | 500..=599))),
+    match code {
+        "rateLimitExceeded" => Reason::RateLimited,
+        "usageLimitExceeded" | "sessionBudgetExceeded" => Reason::QuotaExhausted,
+        "serverOverloaded" | "internalServerError" => Reason::ServerError,
+        "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected" => Reason::TransportLost,
+        "contextWindowExceeded" => Reason::ContextExhausted,
+        "unauthorized" => Reason::AuthFailed,
+        "badRequest"
+        | "cyberPolicy"
+        | "sandboxError"
+        | "threadRollbackFailed"
+        | "activeTurnNotSteerable" => Reason::Fatal,
+        _ => Reason::Unknown,
     }
 }
 
@@ -4176,36 +4198,5 @@ mod managed_requirements_tests {
             codex_managed_requirements_rejection("unrelated internal codex error with secret=xyz"),
             None
         );
-    }
-}
-
-/// `turn_failure_roundtrip`, Codex's half: the error info decides whether another try may pass, never the message.
-#[cfg(test)]
-#[test]
-fn turn_failure_roundtrip_keeps_codexs_evidence_for_another_try() {
-    let status = |code: &str, status: Value| json!({code: {"httpStatusCode": status}});
-    for (info, want) in [
-        (json!("rateLimitExceeded"), Some(true)),
-        (json!("usageLimitExceeded"), None),
-        (json!("contextWindowExceeded"), None),
-        (
-            status("responseStreamDisconnected", Value::Null),
-            Some(true),
-        ),
-        (status("httpConnectionFailed", json!(503)), Some(true)),
-        (status("httpConnectionFailed", json!(401)), Some(false)),
-        (
-            status("responseTooManyFailedAttempts", json!(429)),
-            Some(true),
-        ),
-        (
-            status("responseTooManyFailedAttempts", json!(500)),
-            Some(true),
-        ),
-        (status("responseTooManyFailedAttempts", Value::Null), None),
-        (json!("other"), None),
-        (Value::Null, None),
-    ] {
-        assert_eq!(retryable(&info), want, "{info}");
     }
 }

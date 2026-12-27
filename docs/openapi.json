@@ -41563,7 +41563,7 @@
                   "type": "integer",
                   "minimum": 0
                 },
-                "description": "Failed runs Orbit retried. No flag was raised for them, so they are no attention cause."
+                "description": "Failed runs whose retry Orbit sent. No flag was raised for them, so they are no attention cause. A retry that still waits is not counted."
               },
               "recovered": {
                 "type": "object",
@@ -41571,7 +41571,7 @@
                   "type": "integer",
                   "minimum": 0
                 },
-                "description": "Failed runs after which a later turn of the task ended well."
+                "description": "Failed runs whose own turn or a later one of the task ended well."
               },
               "runs": {
                 "type": "array",
@@ -41601,12 +41601,7 @@
                         },
                         "outcome": {
                           "type": "string",
-                          "enum": [
-                            "observed",
-                            "retried",
-                            "stopped"
-                          ],
-                          "description": "`retried`: Orbit continues the run without a flag. `stopped`: it flagged the task. `observed`: Conn has not confirmed the failure."
+                          "description": "What came of the failure. `observed`: not decided yet. `waiting`: its retry waits, or never ran because the task ended. `retried`: the retry was sent. `stopped`: it flagged the task. `settled`: the turn ended well all the same, as with a valid receipt. A later Hub can add words."
                         },
                         "recovered_at": {
                           "type": [
@@ -41614,7 +41609,7 @@
                             "null"
                           ],
                           "format": "date-time",
-                          "description": "When a later turn of the task ended well. Null for a run that stopped the task."
+                          "description": "When that turn or a later one of the task ended well. Null for a run that stopped the task."
                         }
                       }
                     }

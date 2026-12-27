@@ -1379,9 +1379,9 @@ pub struct TaskInsightsTurnFailures {
     pub active: ::std::collections::HashMap<::std::string::String, i64>,
     ///The cleared `turn_failed` flags by reason. The values add up to `attention_causes.cleared.turn_failed`.
     pub cleared: ::std::collections::HashMap<::std::string::String, i64>,
-    ///Failed runs after which a later turn of the task ended well.
+    ///Failed runs whose own turn or a later one of the task ended well.
     pub recovered: ::std::collections::HashMap<::std::string::String, i64>,
-    ///Failed runs Orbit retried. No flag was raised for them, so they are no attention cause.
+    ///Failed runs whose retry Orbit sent. No flag was raised for them, so they are no attention cause. A retry that still waits is not counted.
     pub retried: ::std::collections::HashMap<::std::string::String, i64>,
     ///The newest failed runs of the period, newest first.
     pub runs: ::std::vec::Vec<TaskInsightsTurnFailuresRunsItem>,
@@ -1398,12 +1398,12 @@ pub struct TaskInsightsTurnFailuresRunsItem {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub error_code: ::std::option::Option<::std::string::String>,
     pub failed_at: ::std::string::String,
-    ///`retried`: Orbit continues the run without a flag. `stopped`: it flagged the task. `observed`: Conn has not confirmed the failure.
-    pub outcome: TaskInsightsTurnFailuresRunsItemOutcome,
+    ///What came of the failure. `observed`: not decided yet. `waiting`: its retry waits, or never ran because the task ended. `retried`: the retry was sent. `stopped`: it flagged the task. `settled`: the turn ended well all the same, as with a valid receipt. A later Hub can add words.
+    pub outcome: ::std::string::String,
     pub project_id: i64,
     ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
     pub reason: ::std::string::String,
-    ///When a later turn of the task ended well. Null for a run that stopped the task.
+    ///When that turn or a later one of the task ended well. Null for a run that stopped the task.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub recovered_at: ::std::option::Option<::std::string::String>,
     ///The automatic retries spent on the consecutive failures up to this one.
@@ -1411,66 +1411,6 @@ pub struct TaskInsightsTurnFailuresRunsItem {
     ///The Conn run that failed.
     pub run_id: ::std::string::String,
     pub task_id: i64,
-}
-///`retried`: Orbit continues the run without a flag. `stopped`: it flagged the task. `observed`: Conn has not confirmed the failure.
-#[derive(
-    ::serde::Deserialize,
-    ::serde::Serialize,
-    Clone,
-    Copy,
-    Debug,
-    Eq,
-    Hash,
-    Ord,
-    PartialEq,
-    PartialOrd
-)]
-pub enum TaskInsightsTurnFailuresRunsItemOutcome {
-    #[serde(rename = "observed")]
-    Observed,
-    #[serde(rename = "retried")]
-    Retried,
-    #[serde(rename = "stopped")]
-    Stopped,
-}
-impl ::std::fmt::Display for TaskInsightsTurnFailuresRunsItemOutcome {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::Observed => f.write_str("observed"),
-            Self::Retried => f.write_str("retried"),
-            Self::Stopped => f.write_str("stopped"),
-        }
-    }
-}
-impl ::std::str::FromStr for TaskInsightsTurnFailuresRunsItemOutcome {
-    type Err = self::error::ConversionError;
-    fn from_str(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "observed" => Ok(Self::Observed),
-            "retried" => Ok(Self::Retried),
-            "stopped" => Ok(Self::Stopped),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for TaskInsightsTurnFailuresRunsItemOutcome {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String>
-for TaskInsightsTurnFailuresRunsItemOutcome {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: ::std::string::String,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
 }
 ///`TaskInsightsWeeklyItem`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

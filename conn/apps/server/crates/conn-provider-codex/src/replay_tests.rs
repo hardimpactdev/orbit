@@ -2306,3 +2306,134 @@ fn a_rerouted_model_stays_until_codex_reports_another() {
     let turn = completed_turn(&mut mapper, "t4", "asked", &[]);
     assert_model(&turn, "set");
 }
+
+/// `turn_failure_roundtrip`, Codex's half, through the whole mapper: Codex's error info and the account's own window
+/// report decide the reason. A message, also one that names a reset time, a limit or an overload, changes nothing.
+#[test]
+fn turn_failure_roundtrip_keeps_codexs_structured_reason() {
+    let status = |code: &str, status: Value| json!({code: {"httpStatusCode": status}});
+    let messages = [
+        "at capacity",
+        "Limit reached. Try again at 3:00 PM.",
+        "This user has reached their Subscription Sharing usage limit",
+        "503 overloaded, please retry",
+    ];
+    for (info, spent, class, want) in [
+        (
+            json!("rateLimitExceeded"),
+            false,
+            Some("usage_limit"),
+            "rate_limited",
+        ),
+        (
+            json!("rateLimitExceeded"),
+            true,
+            Some("usage_limit"),
+            "quota_exhausted",
+        ),
+        (
+            json!("usageLimitExceeded"),
+            false,
+            Some("usage_limit"),
+            "quota_exhausted",
+        ),
+        (json!("serverOverloaded"), true, None, "server_error"),
+        (
+            json!("contextWindowExceeded"),
+            false,
+            None,
+            "context_exhausted",
+        ),
+        (json!("unauthorized"), false, None, "auth_failed"),
+        (json!("badRequest"), false, None, "fatal"),
+        (json!("other"), false, None, "unknown"),
+        (Value::Null, false, None, "unknown"),
+        (
+            status("httpConnectionFailed", json!(503)),
+            false,
+            None,
+            "server_error",
+        ),
+        (
+            status("httpConnectionFailed", json!(401)),
+            false,
+            None,
+            "auth_failed",
+        ),
+        (
+            status("httpConnectionFailed", json!(400)),
+            false,
+            None,
+            "fatal",
+        ),
+        (
+            status("httpConnectionFailed", Value::Null),
+            false,
+            None,
+            "transport_lost",
+        ),
+        (
+            status("responseStreamDisconnected", Value::Null),
+            false,
+            None,
+            "transport_lost",
+        ),
+        (
+            status("responseStreamDisconnected", json!(429)),
+            false,
+            Some("usage_limit"),
+            "rate_limited",
+        ),
+        (
+            status("responseStreamDisconnected", json!(429)),
+            true,
+            Some("usage_limit"),
+            "quota_exhausted",
+        ),
+        (
+            status("responseTooManyFailedAttempts", json!(500)),
+            false,
+            None,
+            "server_error",
+        ),
+        (
+            status("responseTooManyFailedAttempts", Value::Null),
+            false,
+            None,
+            "unknown",
+        ),
+    ] {
+        for message in messages {
+            for reported in [true, false] {
+                let mut mapper = Mapper::new(FixedEnv::default());
+                turn_with_command(&mut mapper);
+                if spent {
+                    mapper.update_reset(Some("2026-12-27T12:00:00.000Z".into()));
+                }
+                let error = json!({"message": message, "codexErrorInfo": info});
+                let mut frames = vec![
+                    json!({"method": "turn/completed", "params": {"threadId": "th",
+                    "turn": {"id": "tu", "status": "failed", "error": error.clone()}}}),
+                ];
+                if reported {
+                    frames.insert(
+                        0,
+                        json!({"method": "error", "params": {"threadId": "th", "turnId": "tu",
+                        "willRetry": false, "error": error}}),
+                    );
+                }
+                let end = json_events(&feed(&mut mapper, &frames))
+                    .into_iter()
+                    .find(|event| event["type"] == "turn.terminal")
+                    .unwrap();
+                assert_eq!(
+                    end["failure"]["reason"], want,
+                    "{info} {message} {reported}"
+                );
+                if let Some(class) = class {
+                    assert_eq!(end["failure"]["class"], class, "{info}");
+                }
+            }
+        }
+    }
+}

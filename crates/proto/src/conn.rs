@@ -204,6 +204,9 @@ pub struct ThreadActivity {
 pub struct RunState {
     pub run_id: String,
     pub status: String,
+    /// When the run ended. A lost event is dated by it, never by the read that found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

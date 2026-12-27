@@ -226,7 +226,7 @@ struct FailedRun {
     error_code: Option<String>,
     /// The automatic retries its streak had spent when it failed.
     retries: u64,
-    /// `retried` or `stopped`; `observed` while Conn has not confirmed the failure.
+    /// What was done about it: `observed`, `waiting`, `retried`, `stopped` or `settled` (`task_turn_failures`).
     outcome: String,
     failed_at: String,
     recovered_at: Option<String>,

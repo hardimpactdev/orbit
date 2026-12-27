@@ -257,12 +257,23 @@ struct Workflow {
     /// The opaque identifier of the verified approval that `Step::Approved` holds, minted with each approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_approval_id: Option<String>,
+    /// The ended run whose outcome Orbit cannot tell yet, since its first look at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undecided: Option<UndecidedRun>,
     #[serde(default, rename = "correction", skip_serializing)]
     legacy: Option<LegacyCorrection>,
     /// The review round guard of the current piece of work.
     #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
     review: ReviewRounds,
     step: Step,
+}
+
+/// A run Conn did not confirm, or whose receipt the node could not read. The wait for either is bounded from `since`,
+/// never from when the run ended: Orbit can learn of that long after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UndecidedRun {
+    run_id: String,
+    since: DateTime<Utc>,
 }
 
 /// Approval resets the review rounds.
@@ -739,7 +750,7 @@ enum Transition {
     Resume,
     /// The accepted run ended; the agent may still be at work.
     Ended,
-    /// Conn says the accepted run failed for a passing cause. Conn's own state of the run must confirm it first.
+    /// Conn says the accepted run failed. The thread's settled work and its receipts decide what that means.
     Unconfirmed(TurnFailure),
     /// A terminal failure with the operator's `turn_failed` message, and Conn's reason when its run failed.
     Failed(String, Option<TurnFailure>),
@@ -831,7 +842,8 @@ impl ActiveAgent {
                     error_class.as_deref(),
                     error_code.as_deref(),
                 );
-                if failure.reason.transient() {
+                // The caller of an interactive edit looks at the failed turn at once.
+                if mode == ObserveMode::Automated {
                     return Transition::Unconfirmed(failure);
                 }
                 *terminal = true;
@@ -1118,6 +1130,7 @@ async fn queue_with(
         publish_operation: None,
         interactive: None,
         review_approval_id: None,
+        undecided: None,
         legacy: None,
         review: ReviewRounds::default(),
         step,
@@ -2589,7 +2602,7 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
 
 pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> HostResult<()> {
     observe_with(Arc::clone(&host), observation, None).await?;
-    // A failure event, and the settle after it, are when Conn can confirm the failure: ask now, without the task lock.
+    // A failure event, and the settle after it, are when Conn can settle the failure: ask now, without the task lock.
     if observation.delegated
         || !matches!(
             observation.event,
@@ -2873,7 +2886,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         }
         // Saved below: a later settle decides on the receipt.
         Transition::Ended => {}
-        // The turn stays active until Conn confirms the failure. A probe is due now, whatever ends this step.
+        // The turn stays active until the failure is decided. A probe is due now, whatever ends this step.
         Transition::Unconfirmed(failure) => {
             if let Turn::Accepted { run_id, .. } = &active.turn {
                 let of = FailedRun {
@@ -2881,7 +2894,8 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                     agent: active.id,
                     run: run_id,
                 };
-                turn_failures::observe(of, &failure, observation.occurred_at).await?;
+                let retries = crate::retries::failed_turns(task).await?;
+                turn_failures::observe(of, &failure, retries, observation.occurred_at).await?;
             }
             crate::retries::probe_at(task, observed_now).await?;
         }
@@ -4502,12 +4516,14 @@ enum TurnProbe {
 /// Decides an ended turn whose `WorkSettled` Orbit never observed, through the same `observe` path, when Conn reports
 /// no live run and either the work settled or a valid receipt of this turn already exists while a leftover background
 /// wait keeps Conn's settle open. Without such a receipt, unsettled work keeps the turn waiting. Only receipts named
-/// after this step's dispatched handoff IDs count, so no earlier turn's receipt is read.
+/// after this step's dispatched handoff IDs count, so no earlier turn's receipt is read. `receipts` are ones already
+/// found valid: they are not read again.
 async fn settle_missed(
     host: &Arc<dyn Host>,
     task: i64,
     coords: &ActiveTurnCoords,
     work_settled: Option<bool>,
+    receipts: Option<Vec<(String, ReceiptFile)>>,
 ) -> HostResult<bool> {
     let Some(settled) = work_settled else {
         return Ok(false);
@@ -4521,11 +4537,6 @@ async fn settle_missed(
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
     };
-    let mode = if workflow.is_interactive_editing() {
-        ObserveMode::InteractiveEditing
-    } else {
-        ObserveMode::Automated
-    };
     let Step::Agent(active) = &workflow.step else {
         return Ok(false);
     };
@@ -4535,27 +4546,13 @@ async fn settle_missed(
     {
         return Ok(false);
     }
-    let mut receipts = None;
-    if !settled {
-        let Some(objectives) = tasks::find(task).await?.objectives else {
-            return Ok(false);
-        };
-        let read = read_receipts(
-            &**host,
-            instance,
-            active.candidate.as_ref(),
-            mode,
-            active.handoffs.iter().rev(),
-            &objectives,
-        )
-        .await?;
-        if !read.iter().any(|(id, file)| {
-            decide(active.candidate.as_ref(), mode, id, file, &objectives).is_ok()
-        }) {
-            return Ok(false);
-        }
-        receipts = Some(read);
-    }
+    let receipts = match receipts {
+        None if !settled => match handed_in(host, task, coords).await? {
+            HandedIn::Valid(receipts) => Some(receipts),
+            HandedIn::Unreadable | HandedIn::Nothing => return Ok(false),
+        },
+        receipts => receipts,
+    };
     tracing::info!(task, run_id = %coords.run_id, settled, "Deciding a turn whose settle Orbit missed");
     let observation = Observation {
         instance_id: instance,
@@ -4579,40 +4576,76 @@ async fn settle_missed(
     Box::pin(observe_with(Arc::clone(host), &observation, Some(&missed))).await
 }
 
-/// Whether a valid receipt of the active turn `coords` names is already there.
-async fn has_valid_receipt(
+/// What the receipts under the handoff IDs of the turn `coords` names say now.
+enum HandedIn {
+    /// A valid one is there: the files read up to it.
+    Valid(Vec<(String, ReceiptFile)>),
+    /// None is known to be valid, and the node could not read one: the agent may have handed in its result.
+    Unreadable,
+    Nothing,
+}
+
+async fn handed_in(
     host: &Arc<dyn Host>,
     task: i64,
     coords: &ActiveTurnCoords,
-) -> HostResult<bool> {
+) -> HostResult<HandedIn> {
     let Some(instance) = coords.instance_id.and_then(|id| u64::try_from(id).ok()) else {
-        return Ok(false);
+        return Ok(HandedIn::Nothing);
     };
     let (Some(workflow), Some(objectives)) = (
         store::workflow(task).await?,
         tasks::find(task).await?.objectives,
     ) else {
-        return Ok(false);
+        return Ok(HandedIn::Nothing);
+    };
+    let mode = if workflow.is_interactive_editing() {
+        ObserveMode::InteractiveEditing
+    } else {
+        ObserveMode::Automated
     };
     let Step::Agent(active) = &workflow.step else {
-        return Ok(false);
+        return Ok(HandedIn::Nothing);
     };
-    let mode = ObserveMode::Automated;
-    if workflow.is_interactive_editing() || active.id != coords.agent_id {
-        return Ok(false);
+    if active.id != coords.agent_id {
+        return Ok(HandedIn::Nothing);
     }
+    let candidate = active.candidate.as_ref();
     let read = read_receipts(
         &**host,
         instance,
-        active.candidate.as_ref(),
+        candidate,
         mode,
         active.handoffs.iter().rev(),
         &objectives,
     )
-    .await?;
-    Ok(read
+    .await;
+    let read = match read {
+        Ok(read) => read,
+        // The node did not answer: that proves no receipt missing.
+        Err(error) => {
+            tracing::debug!(
+                task,
+                code = error.code,
+                "Could not read a failed turn's receipts"
+            );
+            return Ok(HandedIn::Unreadable);
+        }
+    };
+    if read
         .iter()
-        .any(|(id, file)| decide(active.candidate.as_ref(), mode, id, file, &objectives).is_ok()))
+        .any(|(id, file)| decide(candidate, mode, id, file, &objectives).is_ok())
+    {
+        return Ok(HandedIn::Valid(read));
+    }
+    let unreadable = read
+        .iter()
+        .any(|(_, file)| *file == ReceiptFile::Unreadable);
+    Ok(if unreadable {
+        HandedIn::Unreadable
+    } else {
+        HandedIn::Nothing
+    })
 }
 
 /// Observes the end of the active turn's run when Conn says it ended and Orbit missed the event, as the event would have
@@ -4744,37 +4777,79 @@ pub(crate) async fn reconcile_active_turn(
         },
     };
 
-    // What Conn says about exactly this run, and the failure an event already reported for it.
-    let observed = turn_failures::undecided(task, &coords.run_id).await?;
-    let mut judged = match &probe {
-        TurnProbe::Active { activity, .. } => judge(
-            &coords.run_id,
-            observed.as_ref().map(|(failure, _)| failure),
-            activity.as_deref(),
-        ),
-        _ => Judged::Unproven,
+    // What Conn says about exactly this run, and the failure already recorded for it.
+    let activity = match &probe {
+        TurnProbe::Active { activity, .. } => activity.as_deref(),
+        _ => None,
     };
-    // A run that failed after its agent handed in a valid result did its work, whatever followed it: nothing is repeated.
-    if matches!(&judged, Judged::Failed(_) | Judged::Unsafe(..))
-        && has_valid_receipt(host, task, &coords).await?
-    {
-        judged = Judged::Completed;
+    let mut observed = turn_failures::undecided(task, &coords.run_id).await?;
+    let judged = judge(
+        &coords.run_id,
+        observed.as_ref().map(|(failure, _)| failure),
+        activity,
+    );
+    let ended_at = activity
+        .and_then(|activity| activity.run.as_ref())
+        .and_then(|run| run.completed_at);
+    // A failure whose event was lost is kept like any other, dated by Conn, before anything decides it.
+    if let (None, Judged::Failed(failure) | Judged::Unsafe(failure, _)) = (&observed, &judged) {
+        let at = ended_at.unwrap_or(now);
+        let of = FailedRun {
+            task,
+            agent: coords.agent_id,
+            run: &coords.run_id,
+        };
+        let retries = crate::retries::failed_turns(task).await?;
+        turn_failures::observe(of, failure, retries, at).await?;
+        observed = Some((failure.clone(), at));
     }
-    if judged == Judged::Completed {
+    let failed_at = observed.as_ref().map_or(now, |(_, at)| *at);
+    let expired = failed_turn::undecided_too_long(task, &coords.run_id, now).await?;
+    let cut_off = failed_turn::cut_off(&coords.run_id, activity);
+    // The receipts decide before any stop or retry: the agent can have handed in its result before the run ended.
+    let handed = match &judged {
+        Judged::Failed(_) | Judged::Unsafe(..) | Judged::Stopped => {
+            handed_in(host, task, &coords).await?
+        }
+        Judged::Unproven if activity.is_some() && observed.is_some() && expired => {
+            handed_in(host, task, &coords).await?
+        }
+        // Only a leftover background wait is left, as `settle_missed` takes it for a run that completed.
+        Judged::Busy if cut_off && activity.is_some_and(|activity| !activity.live_run()) => {
+            handed_in(host, task, &coords).await?
+        }
+        _ => HandedIn::Nothing,
+    };
+    if judged == Judged::Completed || matches!(handed, HandedIn::Valid(_)) {
         end_missed(host, task, &coords).await?;
     }
+    let (receipts, unreadable) = match handed {
+        HandedIn::Valid(receipts) => (Some(receipts), false),
+        HandedIn::Unreadable => (None, true),
+        HandedIn::Nothing => (None, false),
+    };
 
     // A settle Orbit missed is decided as the settle would have been, outside the lock: `observe` takes it.
-    if let TurnProbe::Active {
-        activity: Some(activity),
-        ..
-    } = &probe
+    let valid = receipts.is_some();
+    if let Some(activity) = activity
         && !activity.live_run()
-        && Box::pin(settle_missed(host, task, &coords, activity.work_settled)).await?
+        && Box::pin(settle_missed(
+            host,
+            task,
+            &coords,
+            // Receipts found valid decide also when Conn cannot say that the work is settled.
+            activity.work_settled.or(valid.then_some(false)),
+            receipts,
+        ))
+        .await?
     {
         // The node answered and the turn settled: `observe` keeps no probe count, so it goes here.
         crate::retries::turn_settled(task).await?;
         return Ok(true);
+    }
+    if valid {
+        // Another step took the turn meanwhile. If it is still active, the next look decides it.
+        return Ok(false);
     }
 
     // 3. Short-lived task lock: re-read, verify the exact same active turn is still in flight, and commit.
@@ -4829,27 +4904,48 @@ pub(crate) async fn reconcile_active_turn(
     let stored_progress = progress.as_deref().cloned();
     let ended_at = *ended_at;
 
-    let failed_at = observed.as_ref().map_or(now, |(_, at)| *at);
-    match judged {
-        Judged::Failed(failure) => {
-            return failed_turn::end_run(task, &failure, None, failed_at, now).await;
+    // Conn does not confirm the failure, or the node cannot read a receipt: ask again soon, for a bounded time.
+    let undecided = match &judged {
+        Judged::Unproven if observed.is_some() && matches!(probe, TurnProbe::Active { .. }) => {
+            Some(failed_turn::UNCONFIRMED)
         }
-        Judged::Unsafe(failure, obstacle) => {
+        // Work that goes on is watched for progress, not for its receipt.
+        Judged::Busy => None,
+        _ if unreadable => Some(failed_turn::UNREADABLE),
+        _ => None,
+    };
+    if undecided.is_some() && !expired {
+        let next = now + TimeDelta::from_std(crate::retries::PERIOD).unwrap_or_default();
+        tasks::transaction(async {
+            failed_turn::leave_undecided(task, &run_id, now).await?;
+            crate::retries::probe_at(task, next).await
+        })
+        .await?;
+        return Ok(false);
+    }
+    match (judged, &observed) {
+        (Judged::Failed(failure), _) => {
+            return failed_turn::end_run(task, &failure, undecided, failed_at, now).await;
+        }
+        (Judged::Unsafe(failure, obstacle), _) => {
             return failed_turn::end_run(task, &failure, Some(obstacle), failed_at, now).await;
         }
-        // Conn answered, but not about the run: ask again soon, for a bounded time.
-        Judged::Unproven if matches!(probe, TurnProbe::Active { .. }) => {
-            if let Some((failure, at)) = &observed {
-                if failed_turn::confirmation_expired(*at, now) {
-                    let obstacle = Some(failed_turn::UNCONFIRMED);
-                    return failed_turn::end_run(task, failure, obstacle, *at, now).await;
-                }
-                let next = now + TimeDelta::from_std(crate::retries::PERIOD).unwrap_or_default();
-                tasks::transaction(crate::retries::probe_at(task, next)).await?;
-                return Ok(false);
-            }
+        (Judged::Unproven, Some((failure, _))) if undecided.is_some() => {
+            return failed_turn::end_run(task, failure, undecided, failed_at, now).await;
         }
-        Judged::Busy | Judged::Unproven | Judged::Completed => {}
+        (Judged::Stopped, _) => {
+            tracing::warn!(task, run_id = %run_id, "Active Conn run was stopped without a receipt");
+            fail_active_turn(
+                task,
+                agent_id,
+                failed_turn::STOPPED,
+                StallRecovery::None,
+                None,
+            )
+            .await?;
+            return Ok(true);
+        }
+        _ => {}
     }
 
     match probe {
@@ -4948,6 +5044,11 @@ pub(crate) async fn reconcile_active_turn(
                     stored_progress: stored_progress.as_ref(),
                     agent_metrics_before: agent_metrics_before.as_ref(),
                     now,
+                    recovery: if cut_off {
+                        StallRecovery::None
+                    } else {
+                        StallRecovery::RetryOnce
+                    },
                 },
                 fresh,
             )
@@ -4968,6 +5069,8 @@ struct TurnStallContext<'a> {
     stored_progress: Option<&'a TurnProgress>,
     agent_metrics_before: Option<&'a TurnProgress>,
     now: DateTime<Utc>,
+    /// A run Conn already cut off is never sent again, however long its thread's other work stalls.
+    recovery: StallRecovery,
 }
 
 async fn evaluate_turn_progress(
@@ -5050,14 +5153,7 @@ async fn evaluate_turn_progress(
                 minutes = settle_elapsed.num_minutes(),
                 "Flagging turn whose WorkSettled never arrived"
             );
-            fail_active_turn(
-                ctx.task,
-                ctx.agent_id,
-                &message,
-                StallRecovery::RetryOnce,
-                None,
-            )
-            .await?;
+            fail_active_turn(ctx.task, ctx.agent_id, &message, ctx.recovery, None).await?;
             return Ok(true);
         }
         save_progress(ctx, fresh, None).await?;
@@ -5086,14 +5182,7 @@ async fn evaluate_turn_progress(
             output_tokens = out,
             "Flagging zero-progress stalled agent turn"
         );
-        fail_active_turn(
-            ctx.task,
-            ctx.agent_id,
-            &message,
-            StallRecovery::RetryOnce,
-            None,
-        )
-        .await?;
+        fail_active_turn(ctx.task, ctx.agent_id, &message, ctx.recovery, None).await?;
         return Ok(true);
     }
     if !zero_progress && elapsed >= INACTIVITY_STALL {
@@ -5125,14 +5214,7 @@ async fn flag_inactive(
         output_tokens = out,
         "Flagging inactive stalled agent turn"
     );
-    fail_active_turn(
-        ctx.task,
-        ctx.agent_id,
-        &message,
-        StallRecovery::RetryOnce,
-        None,
-    )
-    .await?;
+    fail_active_turn(ctx.task, ctx.agent_id, &message, ctx.recovery, None).await?;
     Ok(true)
 }
 

@@ -194,14 +194,16 @@ sequenceDiagram
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start` (a first watchdog stall also records one automatic `stalled_turn` retry before parking for `task:start`)
   %%> - when a run fails, Conn Server names one typed reason from the provider's structured error, never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. The Hub adds `instance_unavailable`. A missing, unknown or conflicting reason is `unknown`, also from an older Conn Server or agent
   %%> - `turn_failed` includes the error class and code Conn supplied when each is one plain word. With neither, the message is "The agent turn failed in Conn." `attention.failure` holds the run, reason, class, code, time and retries spent
-  %%> - only `rate_limited`, `server_error` and `transport_lost` can pass by themselves. The turn then stays active until Conn confirms the failure: exactly that run failed for that reason, it is the thread's newest run, and no run, request, subagent or awaited background work goes on. A lost failure event is found the same way by the watchdog, which asks about the turn's own run
-  %%> - a failed run with a valid receipt, or one Conn says completed, advances the task as usual. An answer without the run's state is asked for again for 15 minutes. A later run, a stopped run, contradicting reports or no confirmation flags `turn_failed`
-  opt Conn confirms a passing failure of the current run
+  %%> - the reason comes from the provider's error kind, HTTP status and reported usage windows. A reset time, limit or hint read from a message changes nothing
+  %%> - whatever the reason, an automated turn stays active until no run, request, subagent or awaited background work of its thread goes on. Then the receipts under the step's handoff IDs decide first: a valid one advances the task as usual, and one the node cannot read is read again for 15 minutes
+  %%> - only `rate_limited`, `server_error` and `transport_lost` can pass by themselves. A retry also needs Conn to confirm that exactly that run failed for that reason and is the thread's newest run. An answer without the run's state is asked for again for 15 minutes. A later run, contradicting reports or no confirmation flags `turn_failed`
+  %%> - the watchdog asks about the turn's own run, so a lost failure event is decided the same way and dated by Conn. A run Conn interrupted or cancelled, as a Conn Server restart does before it continues the work in another run, advances on its receipt or flags `turn_failed`. It is never sent again, also when its continuation stalls
+  opt Conn confirms a passing failure of the current run without a receipt
     G->>D: Schedule its retry without a flag<br/>turn_failure · 15 s, 60 s, 180 s · at most 3 in a row
     %%> What it does:
     %%> - `task_retries` keeps the count of consecutive failures, the run it answers and the due time, so a repeated event, a race, a Hub restart or another passing reason adds none
     %%> - the task keeps its status, Instance and slot, and does not need attention
-    G->>I: Once due, ask Conn about the run again<br/>then continue the same conversation
+    G->>I: Once due, ask Conn and read the receipts again<br/>then continue the same conversation
     %%> What it does:
     %%> - the first tick at or after the due time claims the retry and saves the prompt in one transaction. A lost reply is repeated with the same request ID, so Conn starts no second run
     %%> - the prompt asks the same agent to continue. The step keeps its candidate, its earlier handoff IDs and its one reminder: neither the work prompt nor the reminder is sent again
@@ -214,7 +216,7 @@ sequenceDiagram
       %%> - only `task:start` sends the turn again. Until a turn ends well its next passing failure stops at once, and the watchdog does not retry its stall
     end
   end
-  %%> Any other reason, and a passing failure of an interactive edit, flags `turn_failed` at once. Only a person sends that turn again.
+  %%> Any other reason flags `turn_failed` once the work has settled without a receipt. An interactive edit flags its failure at once. Only a person sends those turns again.
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
   %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Hub reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Hub missed the same way (see `task/park-and-wake`)
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)

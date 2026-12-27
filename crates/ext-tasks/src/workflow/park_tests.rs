@@ -1143,6 +1143,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
         event,
     };
 
+    conn_answers(&fake, Some(run_answer(&run_id, "failed", None)));
     observe(
         Arc::clone(&host),
         &obs(

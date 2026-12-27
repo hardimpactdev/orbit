@@ -86,17 +86,21 @@ no state to the engine. Each connection holds one small entry per followed threa
 ### Failure reasons
 
 `errorReason` is one word of the shared `TurnFailureReason` (`contracts/hub-shared-operations`).
-`conn_engine`'s `turn_failure.rs` decides it from the failure's `class`, `code`, `retryable` and
-`resetAt`, never from its message.
+The provider's mapper decides it from the provider's structured error and leaves it in the stored
+failure's `reason` (`conn_provider_support::turn_failure`). The failure's message, and the class,
+code or reset time a mapper reads from text, never decide it.
 
 | `errorReason` | Evidence |
 | --- | --- |
-| `rate_limited` | A 429 whose provider named no spent window and no reset. |
+| `rate_limited` | A 429 or the provider's rate limit code, with no usage window reported as spent. |
 | `server_error` | A 5xx or overload code. |
-| `transport_lost` | A connection error without an HTTP answer. |
-| `quota_exhausted` | Any other `usage_limit`. |
-| `process_exited`, `context_exhausted`, `auth_failed`, `fatal` | The provider's own code for that cause. |
-| `unknown` | Anything else, `retryable: false` beside a passing cause, and codes read from printed text. |
+| `transport_lost` | A connection error without an HTTP answer. One with a status is named by it. |
+| `quota_exhausted` | A usage window or allowance the provider reported as spent. |
+| `process_exited`, `context_exhausted`, `auth_failed`, `fatal` | The provider's own code or status for that cause. |
+| `unknown` | Anything else, a passing cause the provider already retried until it gave up, and codes read from printed text. |
+
+A failure without `reason`, as from an ACP provider, can only name `quota_exhausted`, `auth_failed`
+or `fatal` by its class.
 
 ## 2. One run: `GET /api/orbit/threads/{threadId}/runs/{runId}`
 

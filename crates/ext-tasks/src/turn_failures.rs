@@ -76,23 +76,26 @@ pub(crate) struct FailedRun<'a> {
     pub run: &'a str,
 }
 
-/// Records, in the caller's transaction, a failure Conn reported and has not confirmed yet. A repeat changes nothing.
+/// Records a failure Orbit learned of and has not decided yet, after `retries` earlier automatic retries. A repeat
+/// changes nothing.
 pub(crate) async fn observe(
-    of: FailedRun<'_>,
-    failure: &TurnFailure,
-    at: DateTime<Utc>,
-) -> HostResult<()> {
-    write(of, failure, 0, "observed", at).await
-}
-
-/// Records that Orbit waits to continue the run, after `retries` earlier automatic retries.
-pub(crate) async fn retried(
     of: FailedRun<'_>,
     failure: &TurnFailure,
     retries: u32,
     at: DateTime<Utc>,
 ) -> HostResult<()> {
-    write(of, failure, retries, "retried", at).await
+    write(of, failure, retries, "observed", at).await
+}
+
+/// Records, in the caller's transaction, that a retry of the run waits. None ran yet, and a cancel can still keep it
+/// from running.
+pub(crate) async fn waiting(
+    of: FailedRun<'_>,
+    failure: &TurnFailure,
+    retries: u32,
+    at: DateTime<Utc>,
+) -> HostResult<()> {
+    write(of, failure, retries, "waiting", at).await
 }
 
 /// Records that the run's failure stopped the task, with the `turn_failed` flag raised for it in this transaction.
@@ -144,9 +147,9 @@ async fn write(
     Ok(())
 }
 
-/// A retry found the thread changed: the failure is undecided again.
-pub(crate) async fn reopen(task: i64, run: &str) -> HostResult<()> {
-    sql("UPDATE task_turn_failures SET outcome = 'observed' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'retried'")?
+/// The run's retry was claimed and its prompt saved, in the caller's transaction.
+pub(crate) async fn retried(task: i64, run: &str) -> HostResult<()> {
+    sql("UPDATE task_turn_failures SET outcome = 'retried' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'")?
         .bind(task)
         .bind(run)
         .statement()
@@ -155,14 +158,25 @@ pub(crate) async fn reopen(task: i64, run: &str) -> HostResult<()> {
     Ok(())
 }
 
-/// The failure recorded for run `run` of `task` and when it failed, unless it already stopped the task.
+/// A retry found the thread changed: the failure is undecided again.
+pub(crate) async fn reopen(task: i64, run: &str) -> HostResult<()> {
+    sql("UPDATE task_turn_failures SET outcome = 'observed' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'")?
+        .bind(task)
+        .bind(run)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// The failure recorded for run `run` of `task` and when it failed, while nothing was done about it yet.
 pub(crate) async fn undecided(
     task: i64,
     run: &str,
 ) -> HostResult<Option<(TurnFailure, DateTime<Utc>)>> {
     let Some(row) = sql(
         "SELECT reason, error_class, error_code, failed_at FROM task_turn_failures
-         WHERE task_id = ?1 AND run_id = ?2 AND outcome <> 'stopped'",
+         WHERE task_id = ?1 AND run_id = ?2 AND outcome IN ('observed', 'waiting')",
     )?
     .bind(task)
     .bind(run)
@@ -186,10 +200,11 @@ pub(crate) async fn undecided(
     Ok(Some((failure, store::parse_time(&at)?)))
 }
 
-/// A turn of `task` ended well: the failed runs before it recovered. The runs that stopped the task keep their flag's own
-/// record.
+/// A turn of `task` ended well: the failed runs before it recovered, and one still undecided did no harm. The runs that
+/// stopped the task keep their flag's own record.
 pub(crate) async fn recovered(task: i64, now: DateTime<Utc>) -> HostResult<()> {
-    sql("UPDATE task_turn_failures SET recovered_at = ?2
+    sql("UPDATE task_turn_failures SET recovered_at = ?2,
+             outcome = CASE outcome WHEN 'observed' THEN 'settled' ELSE outcome END
          WHERE task_id = ?1 AND recovered_at IS NULL AND outcome <> 'stopped'")?
     .bind(task)
     .bind(ts(now))

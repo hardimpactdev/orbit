@@ -4088,6 +4088,10 @@ pub struct OrchestrationV2ProviderFailure {
         with = "crate::support::double_option"
     )]
     pub reset_at: Option<Option<String>>,
+    /// Conn only: why the turn failed, as Orbit's `TurnFailureReason` writes it, from the provider's
+    /// structured error alone. Left out by a mapper that has no such evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

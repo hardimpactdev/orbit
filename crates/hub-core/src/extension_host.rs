@@ -1897,6 +1897,7 @@ mod tests {
                         run: Some(orbit_proto::conn::RunState {
                             run_id: "run-1".into(),
                             status: "failed".into(),
+                            completed_at: None,
                             error_class: None,
                             error_code: None,
                             error_reason: Some(orbit_proto::conn::TurnFailureReason::ServerError),

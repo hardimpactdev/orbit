@@ -3216,6 +3216,7 @@ fn run_answer(run: &str, status: &str, reason: Option<TurnFailureReason>) -> Thr
         run: Some(orbit_proto::conn::RunState {
             run_id: run.into(),
             status: status.into(),
+            completed_at: None,
             error_class: reason.map(|_| "provider_error".into()),
             error_code: reason.map(|_| "api_error_529".into()),
             error_reason: reason,
@@ -3296,6 +3297,27 @@ async fn run_fails(
     reconcile_active_turn(&fake.host(), task, now)
         .await
         .unwrap()
+}
+
+/// What the history keeps of run `run`: its reason, outcome, retries spent, when it failed and whether it recovered.
+async fn history(task: i64, run: &str) -> Option<(String, String, i64, DateTime<Utc>, bool)> {
+    let row = tasks_store::sql(
+        "SELECT reason, outcome, retries, failed_at, recovered_at IS NOT NULL FROM task_turn_failures
+         WHERE task_id = ?1 AND run_id = ?2",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(run)
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+        tasks_store::parse_time(&row.try_get::<String>(3).unwrap()).unwrap(),
+        row.try_get(4).unwrap(),
+    ))
 }
 
 fn prompts(fake: &Fake) -> Vec<String> {

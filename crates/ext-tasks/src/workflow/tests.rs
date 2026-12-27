@@ -253,12 +253,17 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         error_code: None,
         error_reason: None,
     };
+    // The settled work and its receipts decide an automated turn. An interactive edit shows its failure at once.
     assert!(matches!(
         failed.observe(&failure, ObserveMode::Automated, &[], &[]),
+        Transition::Unconfirmed(_)
+    ));
+    assert!(matches!(
+        failed.observe(&failure, ObserveMode::InteractiveEditing, &[], &[]),
         Transition::Failed(message, Some(_)) if message == "The agent turn failed in Conn (provider)."
     ));
     assert!(matches!(
-        failed.observe(&failure, ObserveMode::Automated, &[], &[]),
+        failed.observe(&failure, ObserveMode::InteractiveEditing, &[], &[]),
         Transition::Ignore
     ));
 }
@@ -615,6 +620,34 @@ pub(super) fn observation(thread: &str, event_id: &str, event: Event) -> Observa
 }
 
 /// Applies `observation` as `observe` does: false when it changes nothing.
+/// The active run failed for good, as the settled decision stops it.
+async fn stop(task: i64) {
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an active agent")
+    };
+    let agent = active.id;
+    let Turn::Accepted {
+        terminal, run_id, ..
+    } = &mut active.turn
+    else {
+        panic!("expected an accepted turn")
+    };
+    *terminal = true;
+    let run = run_id.clone();
+    store::save(task, &workflow).await.unwrap();
+    let of = FailedRun {
+        task,
+        agent,
+        run: &run,
+    };
+    let failure = TurnFailure::from_conn(None, Some("provider_error"), None);
+    let message = conn_failure(&failure);
+    tasks::transaction(failed_turn::stop_run(of, &failure, &message, Utc::now()))
+        .await
+        .unwrap();
+}
+
 pub(super) async fn apply(task: i64, observation: &Observation) -> bool {
     apply_with(task, observation, &[]).await
 }
@@ -703,30 +736,8 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     .await
     .unwrap();
     store::save(group.id, &initial).await.unwrap();
-    let (_, thread) = accept(group.id, "review-1", Role::Reviewer, HEAD).await;
-
-    let failed = Observation {
-        instance_id: 1,
-        event_id: "failed-review-1".into(),
-        thread_id: thread,
-        project_id: "project".into(),
-        delegated: false,
-        occurred_at: Utc::now(),
-        initial: false,
-        event: Event::TurnFailed {
-            run_id: "review-1".into(),
-            error_class: Some("provider_error".into()),
-            error_code: None,
-            error_reason: None,
-        },
-    };
-    let turn = prepare(group.id, &failed, SettleReceipts::Read(&[]))
-        .await
-        .unwrap()
-        .unwrap();
-    Box::pin(tasks::transaction(advance(group.id, &failed, turn)))
-        .await
-        .unwrap();
+    accept(group.id, "review-1", Role::Reviewer, HEAD).await;
+    stop(group.id).await;
     assert_eq!(
         tasks::find(group.id)
             .await
@@ -1033,13 +1044,7 @@ async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Applicati
         "Implement first.",
     )
     .await;
-    let failed = Event::TurnFailed {
-        run_id: "delivery-1".into(),
-        error_class: Some("provider_error".into()),
-        error_code: None,
-        error_reason: None,
-    };
-    assert!(apply(group.id, &observation(&thread, "failed-delivery-1", failed)).await);
+    stop(group.id).await;
     assert!(
         tasks::transaction(async { prepare_start(group.id).await })
             .await
@@ -1727,6 +1732,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         conflict_implementer: None,
         publish_operation: None,
         review_approval_id: None,
+        undecided: None,
         legacy: None,
         review: ReviewRounds::default(),
         interactive: Some(InteractiveWorkflow {

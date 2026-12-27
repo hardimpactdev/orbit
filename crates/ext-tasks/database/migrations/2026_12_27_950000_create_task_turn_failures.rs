@@ -3,9 +3,10 @@ use laravel::db::Transaction;
 /// Why agent runs failed, and the automatic retry of a run that failed for a passing cause. Additive.
 ///
 /// - `task_turn_failures`: one row per failed Conn run of a task, with its typed `reason` and the safe class and code
-///   Conn gave. A new message on the same open `turn_failed` flag never changes it. `outcome` is `observed` until Conn's
-///   own state of the run confirms the failure, then `retried` or `stopped`. `retries` counts the automatic retries its
-///   streak had spent. `recovered_at` is when a later turn of the task ended well. `attention_event_id` is the
+///   Conn gave. A new message on the same open `turn_failed` flag never changes it. `outcome` is `observed` until the
+///   failure is decided, `waiting` while its retry waits, `retried` once that retry was claimed, `stopped` when it
+///   flagged the task, or `settled` when the turn ended well all the same, as with a valid receipt. `retries` counts the
+///   automatic retries its streak had spent. `recovered_at` is when that turn or a later one ended well. `attention_event_id` is the
 ///   `turn_failed` flag a stop raised; a retried run raises none. A flag from before this table names no run, so its
 ///   cause reads as unknown: nothing is guessed from its message.
 /// - `task_retries.scheduled_run`: the failed run a `turn_failure` retry waits to continue. Null once the retry went out
@@ -22,7 +23,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             error_class TEXT,
             error_code TEXT,
             retries INTEGER NOT NULL DEFAULT 0,
-            outcome TEXT NOT NULL CHECK (outcome IN ('observed', 'retried', 'stopped')),
+            outcome TEXT NOT NULL CHECK (outcome IN ('observed', 'waiting', 'retried', 'stopped', 'settled')),
             failed_at TEXT NOT NULL,
             recovered_at TEXT,
             attention_event_id INTEGER REFERENCES task_attention_events (id) ON DELETE SET NULL,
