@@ -129,6 +129,7 @@ mod store;
 mod task_checks;
 mod tasks;
 mod teardown;
+mod turn_failures;
 mod validation;
 mod wake;
 mod workflow;

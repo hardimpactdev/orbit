@@ -1,6 +1,10 @@
 //! Pushes the reviewed objects from a private bare repository on the Hub.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use orbit_extension::{HostResult, Refusal};
@@ -18,6 +22,8 @@ use zeroize::Zeroizing;
 )]
 mod hardened;
 use hardened::HardenedGit;
+
+pub mod base_update;
 
 #[derive(Clone, Copy)]
 pub enum Remote<'a> {
@@ -146,6 +152,17 @@ async fn stage(
 }
 
 async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostResult<Vec<u8>> {
+    match run(folder, remote, args).await {
+        Some(output) if output.status.success() => Ok(output.stdout),
+        _ => Err(failed(format!(
+            "Git could not {} the reviewed branch.",
+            args[0]
+        ))),
+    }
+}
+
+/// One hardened Git call, or `None` when it did not run to its end.
+async fn run(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> Option<Output> {
     let mut command = Command::new(HardenedGit::BINARY);
     command
         .current_dir(folder)
@@ -168,7 +185,7 @@ async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostRe
         }
         _ => ("file", "protocol.file.allow=always"),
     };
-    let result = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(120),
         command
             .env("GIT_ALLOW_PROTOCOL", allow_protocol)
@@ -176,21 +193,16 @@ async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostRe
             .args(args)
             .output(),
     )
-    .await;
-    match result {
-        Ok(Ok(output)) if output.status.success() => Ok(output.stdout),
-        _ => Err(failed(format!(
-            "Git could not {} the reviewed branch.",
-            args[0]
-        ))),
-    }
+    .await
+    .ok()?
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run(at: &Path, args: &[&str]) -> String {
+    pub(super) fn run(at: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")
             .current_dir(at)
             .env_clear()

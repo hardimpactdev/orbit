@@ -2271,6 +2271,86 @@ fn a_synthetic_limit_keeps_the_retry_for_the_failed_terminal() {
         assert_eq!(failure["class"], "usage_limit");
         assert_eq!(failure["code"], "api_error_429");
         assert_eq!(failure.get("resetAt"), Some(&reset));
+        // `turn_failure_roundtrip`: the bare `rate_limit` marker comes with every 429, and the reset time is read from
+        // text. Neither makes a passing limit a spent window.
+        assert_eq!(failure["reason"], "rate_limited", "{message}");
+    }
+}
+
+/// `turn_failure_roundtrip`, Claude's half, through the whole mapper: the SDK's structured fields decide the reason.
+#[test]
+fn turn_failure_roundtrip_keeps_claudes_structured_reason() {
+    let window = json!({"rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"}});
+    let event = json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}});
+    let assistant = |error: &str, params: Value| {
+        json!({"type":"assistant","uuid":"a","error":error,"api_error_params":params,
+            "message":{"id":"m","model":"<synthetic>","content":[{"type":"text","text":"429 retry later"}]}})
+    };
+    let result = |status: Value, terminal: &str| {
+        json!({"type":"result","subtype":"success","is_error":true,"terminal_reason":terminal,
+            "api_error_status":status,"result":"API Error: overloaded, try again"})
+    };
+    for (frames, end, want) in [
+        (
+            vec![assistant("rate_limit", Value::Null)],
+            result(json!(429), "api_error"),
+            "rate_limited",
+        ),
+        (
+            vec![assistant("rate_limit", window)],
+            result(json!(429), "api_error"),
+            "quota_exhausted",
+        ),
+        (
+            vec![event],
+            result(json!(429), "api_error"),
+            "quota_exhausted",
+        ),
+        (
+            vec![assistant("rate_limit", Value::Null)],
+            result(Value::Null, "api_error"),
+            "unknown",
+        ),
+        (
+            vec![assistant("authentication_failed", Value::Null)],
+            result(json!(401), "api_error"),
+            "auth_failed",
+        ),
+        (vec![], result(json!(403), "api_error"), "auth_failed"),
+        (vec![], result(json!(529), "api_error"), "server_error"),
+        (vec![], result(json!(400), "api_error"), "fatal"),
+        (
+            vec![],
+            result(Value::Null, "prompt_too_long"),
+            "context_exhausted",
+        ),
+        (vec![], result(Value::Null, "api_error"), "unknown"),
+        (
+            vec![
+                json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,
+                "retry_delay_ms":500,"error_status":null,"error":"unknown"}),
+            ],
+            result(Value::Null, "api_error"),
+            "transport_lost",
+        ),
+    ] {
+        let mut m = Mapper::new(FixedEnv::default(), SESSION);
+        m.begin_turn(
+            &turn_input(1, &provider_thread("reason"), "try", "full-access"),
+            "default",
+        );
+        for frame in frames {
+            m.handle(Inbound::from_value(frame));
+        }
+        let out = m.handle(Inbound::from_value(end.clone()));
+        let failure = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(ProviderEvent::TurnTerminal(t)) => t.failure.as_ref().map(to_json),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(failure["reason"], want, "{end}");
     }
 }
 

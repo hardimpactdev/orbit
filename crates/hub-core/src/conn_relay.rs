@@ -1078,6 +1078,7 @@ mod tests {
                 run_id: "run".into(),
                 error_class: None,
                 error_code: None,
+                error_reason: None,
             },
         }
     }
@@ -1348,6 +1349,7 @@ mod tests {
                 run_id: "run".into(),
                 error_class: None,
                 error_code: None,
+                error_reason: None,
             },
         };
         let (refusing, healthy) = (Hook::new("refusing", true), Hook::new("healthy", false));

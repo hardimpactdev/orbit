@@ -663,6 +663,7 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
                 run_id: "run-late-2".into(),
                 error_class: None,
                 error_code: None,
+                error_reason: None,
             },
         ),
     ] {
@@ -779,6 +780,7 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
                 run_id: "run-late".into(),
                 error_class: None,
                 error_code: None,
+                error_reason: None,
             },
         ),
     )

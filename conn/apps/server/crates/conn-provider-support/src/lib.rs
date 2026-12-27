@@ -9,6 +9,7 @@
 //! - [`process`]: one child process with bounded stdin/stdout, a stderr tail, reaping and a
 //!   process-group kill.
 //! - [`stderr`]: the line of a stderr tail that says what failed.
+//! - [`turn_failure`]: the typed reason a mapper gives a failed turn, for Orbit.
 //!
 //! Used by `conn-provider-claude` and `conn-provider-codex`. Id helpers take the driver kind.
 
@@ -31,3 +32,4 @@ pub mod redact;
 pub mod sdk_host;
 pub mod skill_mentions;
 pub mod stderr;
+pub mod turn_failure;

@@ -486,7 +486,7 @@ async fn the_list_filters_on_project_status_and_needs_attention_and_pages(app: A
     assert_eq!(rows[0]["needs_attention"], true);
     assert_eq!(
         rows[0]["attention"],
-        json!({"reason": "turn_failed", "message": "The turn failed.", "since": "2026-12-07T10:00:00Z"})
+        json!({"reason": "turn_failed", "message": "The turn failed.", "since": "2026-12-07T10:00:00Z", "failure": null})
     );
     let (_, body) = call(&s, Method::GET, &format!("{T}?needs_attention=false"), None).await;
     assert_eq!(body["data"].as_array().unwrap().len(), 2);
@@ -2403,6 +2403,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
     let nats = live.hub.clone();
     static REFUSE_TURN: AtomicBool = AtomicBool::new(false);
     static PULLS: AtomicU64 = AtomicU64::new(0);
+    // Whether Conn says the failed turn's work is settled, which decides the failure.
+    static FAILED: AtomicBool = AtomicBool::new(false);
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         let agent = crate::bus::fake::Agent::new(|kind, params| {
@@ -2435,11 +2437,15 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 rpc::kind::TASK_METRICS => {
                     let thread = params["thread_id"].as_str().unwrap();
                     let sample = PULLS.fetch_add(1, Ordering::SeqCst) + 1;
-                    json!({
+                    let mut reply = json!({
                         "usage": {"Ok": usage_sample(thread, sample, None)},
                         "line_diff": {"Ok": {"threadId": thread, "turns": sample, "files": 1,
                             "additions": sample * 3, "deletions": 1}}
-                    })
+                    });
+                    if FAILED.load(Ordering::SeqCst) {
+                        reply["activity"] = json!({"status": "failed", "workSettled": true});
+                    }
+                    reply
                 }
                 action::INSTANCE_CREATE => json!({
                     "container": format!("instance-{id}"),
@@ -2863,8 +2869,11 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     run_id: run,
                     error_class: Some("provider_error".into()),
                     error_code: Some("overloaded".into()),
+                    error_reason: None,
                 });
+                FAILED.store(true, Ordering::SeqCst);
                 crate::conn_relay::observed(NODE, &failed).await.unwrap();
+                FAILED.store(false, Ordering::SeqCst);
                 let failed_task = show(&s, task).await;
                 assert_eq!(failed_task["attention"]["reason"], "turn_failed");
                 assert_eq!(

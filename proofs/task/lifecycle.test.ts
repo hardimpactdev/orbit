@@ -162,6 +162,9 @@ test(
         expect(model.calls()).toEqual([["edit-a", "medium"], ["edit-b", "medium"], ["review", "high"]].map(([rule, effort]) => ({ rule, effort, model: claude.opus }) as any));
         const handoffs = records(w, `SELECT count(*) AS n, count(DISTINCT id) AS ids FROM task_handoffs WHERE task_id = ${web}`)[0];
         expect(handoffs.n).toBe(handoffs.ids);
+        // The one review says which objectives it assessed and against which base. Its approval was carried nowhere: no pull request exists.
+        expect(records(w, `SELECT length(objectives_sha256) AS assessed, length(assessed_base) AS base FROM task_handoffs WHERE task_id = ${web} AND kind = 'review'`)).toEqual([{ assessed: 64, base: 40 }]);
+        expect(records(w, `SELECT count(*) AS n FROM task_approval_carries WHERE task_id = ${web}`)).toEqual([{ n: 0 }]);
         facts.push({ handoffs, syncs: kinds("tasks.sync").length });
         expect(marks(copy.domain)).toBe("AB");
       });
@@ -225,6 +228,27 @@ test(
         ]);
         await cancel(next);
         expect(api(w, "/instances/" + own).status).toBe(404);
+      });
+
+      await section(observations, "a failed turn keeps its typed reason", async () => {
+        // The provider refuses the request itself, so nothing passes by waiting and Orbit does not try again.
+        const refusing = scriptedModel(w, "refused", 8116);
+        ok("POST", "/ai-router", { cliproxy_url: refusing.url, ...routerKeys });
+        const failed = todo(shop.id, "Proof failed task", brief("The proof page lacks PROOF-EDIT-A."));
+        await until("the failed turn", 240, () => task(failed).attention?.reason === "turn_failed" && !!task(failed).attention.failure);
+        const { attention, interactive } = task(failed);
+        const thread = interactive.agent.thread_id;
+        expect(attention.failure).toMatchObject({ run_id: `run:${thread}:1`, reason: "fatal", error_class: "provider_error", error_code: "api_error_400", retries: 0 });
+        const insights = ok("GET", `/task-insights?period=1h&project_id=${shop.id}`).data;
+        const sum = (counts: Record<string, number>) => Object.values(counts).reduce((total, count) => total + count, 0);
+        for (const side of ["active", "cleared", "total"]) expect(sum(insights.turn_failures[side])).toBe(insights.attention_causes[side].turn_failed ?? 0);
+        const { run_id, reason, failed_at } = attention.failure;
+        const run = insights.turn_failures.runs.find((row: any) => row.run_id === run_id);
+        expect(run).toMatchObject({ task_id: failed, reason, outcome: "stopped", retries: 0, recovered_at: null });
+        expect(Date.parse(run.failed_at)).toBe(Math.floor(Date.parse(failed_at) / 1000) * 1000);
+        expect(records(w, `SELECT count(*) AS n FROM task_agent_turns t JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${failed}`)[0].n).toBe(1);
+        facts.push({ failed_turn: { run_id, reason, hits: refusing.hits() } });
+        await cancel(failed);
       });
 
       await section(observations, "a provider under its own name", async () => {

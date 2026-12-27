@@ -22,6 +22,10 @@ option labels `options` (two to four), then the shell tool running the plain com
 `ask` rule for that exact command makes the agent ask for an approval while the question is open, so a proof sees a
 question and an approval pending at once. A request that offers no `AskUserQuestion` tool gets a text answer.
 
+A failure rule is `{"id", "when", "fail"}`: a matching prompt is refused with the HTTP error status `fail` (400 to 599) and a
+synthetic error, so a proof sees what a failed turn leaves behind. An agent repeats a 408, 409, 429 or 5xx by itself, and
+each request counts as one hit.
+
 `run` may use `{{HANDOFF_ID}}`, the receipt UUID of this prompt, and `{{name}}` for a named group of `when`. A missing
 or ambiguous handoff or a group outside `SAFE_VALUE` gets a text answer instead of a call.
 
@@ -198,6 +202,8 @@ def decide(body, rules):
         found = re.search(rule['when'], prompt)
         if not found:
             continue
+        if 'fail' in rule:
+            return 'fail', rule['fail'], {'rule': rule['id']}
         script = rule.get('run', '')
         if 'review' in rule or '{{HANDOFF_ID}}' in script:
             ids = HANDOFF_LINE.findall(prompt)
@@ -320,8 +326,9 @@ def rule_problems(rules):
     problems = []
     seen = set()
     for index, rule in enumerate(rules):
-        if not isinstance(rule, dict) or set(rule) not in ({'id', 'when', 'run'}, {'id', 'when', 'ask'}, {'id', 'when', 'review'}):
-            problems.append(f'rule {index} must have id, when and exactly one of run, ask or review')
+        if not isinstance(rule, dict) or set(rule) not in ({'id', 'when', 'run'}, {'id', 'when', 'ask'}, {'id', 'when', 'review'},
+                                                              {'id', 'when', 'fail'}):
+            problems.append(f'rule {index} must have id, when and exactly one of run, ask, review or fail')
             continue
         if not isinstance(rule['id'], str) or not rule['id'] or rule['id'] in seen:
             problems.append(f'rule {index}: id must be a unique nonempty string')
@@ -336,6 +343,9 @@ def rule_problems(rules):
             markers = rule['review']
             if not isinstance(markers, list) or not markers or not all(isinstance(m, str) and m.strip() for m in markers):
                 problems.append(f"rule {rule['id']}: review must list nonblank markers")
+        elif 'fail' in rule:
+            if type(rule['fail']) is not int or not 400 <= rule['fail'] <= 599:
+                problems.append(f"rule {rule['id']}: fail must be an HTTP status from 400 to 599")
         elif not isinstance(rule['run'], str) or not rule['run'].strip():
             problems.append(f"rule {rule['id']}: run must be a nonblank shell script")
     return problems
@@ -421,6 +431,8 @@ def handler(state):
                     if len(state.calls) < MAX_CALLS:
                         state.calls.append({'rule': call['rule'], 'model': body.get('model'),
                                             'effort': requested_effort(body)})
+            if kind == 'fail':
+                return self._json(value, {'type': 'error', 'error': {'type': 'api_error', 'message': 'Synthetic failure.'}})
             reply = message(body, kind, value, call)
             if not body.get('stream'):
                 return self._json(200, reply)

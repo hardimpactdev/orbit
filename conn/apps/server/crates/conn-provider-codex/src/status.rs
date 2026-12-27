@@ -893,6 +893,27 @@ fn percent(value: f64) -> Value {
     }
 }
 
+/// Whether the account reports a usage window as spent, and when every spent one resets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountLimit {
+    pub spent: bool,
+    /// `None` also when a spent window names no reset time: it is still spent.
+    pub reset: Option<String>,
+}
+
+pub(crate) fn account_limit(snapshot: &Value) -> AccountLimit {
+    let windows = rate_limit_windows(snapshot);
+    let spent: Vec<_> = windows
+        .iter()
+        .filter(|w| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0))
+        .collect();
+    let resets: Option<Vec<_>> = spent.iter().map(|w| w["resetsAt"].as_str()).collect();
+    AccountLimit {
+        spent: !spent.is_empty(),
+        reset: resets.and_then(|r| r.into_iter().max().map(str::to_owned)),
+    }
+}
+
 /// `codexRateLimitsToWindows`.
 pub(crate) fn rate_limit_windows(snapshot: &Value) -> Vec<Value> {
     const SESSION: i64 = 5 * 60;
