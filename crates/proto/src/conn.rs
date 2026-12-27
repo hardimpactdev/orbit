@@ -334,6 +334,9 @@ pub struct CheckoutWork {
 pub enum CheckoutState {
     Clean,
     Dirty,
+    /// Dirty, with unmerged paths: staging one would mark its conflict resolved. A reader that
+    /// does not know this state reads it as unknown.
+    Conflicted,
     #[serde(other)]
     Unknown,
 }
@@ -369,7 +372,8 @@ pub struct UnpushedCommit {
     pub subject: String,
 }
 
-/// Changed paths, untracked ones included.
+/// Changed files, each untracked one by its own name. Only another repository inside this one that
+/// holds work, such as a submodule, or a new folder an older Conn Server reports, ends in `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Uncommitted {
@@ -384,6 +388,11 @@ pub struct Uncommitted {
     pub paths: Vec<String>,
     #[serde(default)]
     pub truncated: bool,
+    /// Conn Server vouches for the paths: each names one file exactly, and an unmerged one would
+    /// show as [`CheckoutState::Conflicted`]. An older Conn Server or agent leaves it out, which
+    /// proves neither.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 /// The task history shape version this node reads: Conn Server's `TASK_HISTORY_VERSION`

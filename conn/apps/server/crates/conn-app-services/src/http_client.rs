@@ -2,8 +2,8 @@
 //!
 //! All outbound clients disable redirect following (`Policy::none()`) so credentials and
 //! pairing codes never leak across redirects, stream response bodies up to a caller-supplied
-//! byte cap, honor `CONN_NETWORK_LOG` for canary/sealed test runs, and optionally enforce
-//! link-local SSRF protection on both literal IPs and DNS-resolved addresses.
+//! byte cap, speak HTTP/1.1 only, honor `CONN_NETWORK_LOG` for canary/sealed test runs, and
+//! optionally enforce link-local SSRF protection on both literal IPs and DNS-resolved addresses.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -216,7 +216,10 @@ where
 fn fallback_app() -> &'static laravel::Application {
     static APP: LazyLock<laravel::Application> = LazyLock::new(|| {
         laravel::Application::configure()
-            .replace_env(laravel::config::Env::default())
+            .replace_env(laravel::config::Env::from_iter([(
+                "APP_BASE_PATH",
+                conn_app_db::NO_BASE_PATH,
+            )]))
             .create()
     });
     &APP
@@ -233,6 +236,7 @@ pub fn default_client() -> &'static Client {
                 transport
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
+                    .http1_only()
             })
     });
     &CLIENT
@@ -250,6 +254,7 @@ pub fn no_proxy_client() -> &'static Client {
                 transport
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
+                    .http1_only()
                     .no_proxy()
             })
     });
@@ -267,6 +272,7 @@ pub fn no_link_local_client() -> &'static Client {
                 transport
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
+                    .http1_only()
                     .no_proxy()
                     .dns_resolver(NoLinkLocalResolver)
             })
@@ -293,6 +299,7 @@ pub fn client_with_certs_only(ca_pem: &[u8], timeout: Duration) -> Result<Client
             transport
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                .http1_only()
                 .no_proxy()
                 .tls_certs_only(certs.clone())
         }))
@@ -754,6 +761,35 @@ mod tests {
         assert_eq!(response.status, 200, "status ok");
         assert!(response.truncated, "body must be marked truncated");
         assert_eq!(response.body.len(), 100, "body truncated to exact cap");
+    }
+
+    /// Laravel 0.7 turns on reqwest's HTTP/2, which a client offers by default over TLS.
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_handshakes_offer_http_1_1_only() {
+        for (name, client) in [
+            ("no_proxy", no_proxy_client()),
+            ("no_link_local", no_link_local_client()),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("https://{}", listener.local_addr().expect("addr"));
+            let hello = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut hello = vec![0u8; 8192];
+                let read = socket.read(&mut hello).await.expect("client hello");
+                hello.truncate(read);
+                hello
+            });
+            let request = HttpRequest::new(Method::GET, url).timeout(Duration::from_secs(10));
+            send_with_client(client, request)
+                .await
+                .expect_err("the listener closes without a handshake");
+            let hello = hello.await.expect("join");
+            // The whole ALPN list: its length, then one length-prefixed protocol.
+            assert!(
+                hello.windows(11).any(|w| w == b"\x00\x09\x08http/1.1"),
+                "{name} must offer only http/1.1"
+            );
+        }
     }
 
     #[test]

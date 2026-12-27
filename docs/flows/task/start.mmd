@@ -33,7 +33,7 @@ sequenceDiagram
   %%> - A task at its automated repair limit keeps the findings. After the fourth review of a delivery loop a start without `guidance` is refused with `409 tasks.not_ready`. The start body rejects operator evidence (422 validation_failed).
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
-  %%> - `guidance` needs an implementer turn that was never sent: the turn held by `review_limit`, or the new turn this start builds for `check_failed`, `turn_failed` or `missing_receipt`. Every other startable task refuses it with `409 tasks.guidance_unused`: `todo`, a publication retry, a check that runs again without an agent turn, a resend of an unacknowledged prompt under its request ID, and a failed reviewer turn
+  %%> - `guidance` needs an implementer turn that was never sent: the turn held by `review_limit`, or the new turn this start builds for `check_failed`, `turn_failed`, `missing_receipt` or `unsaved_work`. Every other startable task refuses it with `409 tasks.guidance_unused`: `todo`, a publication retry, a check that runs again without an agent turn, a resend of an unacknowledged prompt under its request ID, and a failed reviewer turn
   %%> - while a guided turn waits to be sent, such as for a wake, the same `guidance` is admitted and adds nothing; different `guidance` is refused with `409 tasks.guidance_unused` and the saved prompt stays
   %%> - a refused `guidance` starts no Operation or wake, and leaves the retries, the kept start policy and the workflow as they were
   %%> - A todo task must pass the same shape, brief and proof checks (including objective verification notes or commands) as task:update (422). Every queued start and retry checks the saved task. Brief verdicts do not affect admission or recovery of running tasks.
@@ -79,7 +79,7 @@ sequenceDiagram
       G->>D: Reuse the bound Instance and saved workflow
       G->>S: Resume the pending step when awake · respect review holds
       %%> With `guidance`:
-      %%> - the implementer turn is saved with it before the wake: added after the held turn's findings, or in the newly built prompt. A retried `turn_failed` or `missing_receipt` turn renders no findings again
+      %%> - the implementer turn is saved with it before the wake: added after the held turn's findings, or in the newly built prompt. A retried `turn_failed`, `missing_receipt` or `unsaved_work` turn renders no findings again
       %%> - it belongs to this round: the round's check repairs, automatic stalled-turn retry, conflict refresh and review carry it, and the recorded verdict clears it. Guidance added by a later start in the same round follows the earlier one
       %%> - it is steering, not evidence: it checks no objective and replaces no CI result. Parking and slots stay as they are. After the fourth review of a loop it is the explicit correction that starts the next loop at review 1. Otherwise the review budget stays as it is
     else first start in todo

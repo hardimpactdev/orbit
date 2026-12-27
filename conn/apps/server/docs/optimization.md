@@ -530,3 +530,47 @@ A repeat GNU selector profile measured 1,524,398 allocations and 8,270,127
 peak bytes. The first alternating clean builds took 735.31 seconds for the
 baseline and 509.85 for the selector on the shared host. The optimization
 claims no change in build speed.
+
+## Laravel Rust 0.4.0 to 0.7.0
+
+Startup time and idle memory before and after the upgrade. The
+[raw samples](laravel-rust-0.7-startup.ndjson) hold all 40 launches.
+
+| | Laravel Rust 0.4.0 | Laravel Rust 0.7.0 |
+| --- | --- | --- |
+| Source revision | `440bf4cefbcc98a0e2f2c5e092cf9fcabc283424` (task base) | `0bcb5ce75c1bdf49d9df066407896458e84fcf83` (upgrade) |
+| Musl executable, bytes | 45,018,960 | 45,861,840 (+1.9%) |
+
+Medians, with the range of 20 launches:
+
+| Metric | 0.4.0 | 0.7.0 | Change |
+| --- | ---: | ---: | ---: |
+| Startup, ms | 80.55 (57.85–148.19) | 82.19 (67.51–87.81) | +1.64 (+2.0%) |
+| Idle RSS, KiB | 19,296 (19,136–19,308) | 19,616 (19,440–19,632) | +320 (+1.7%) |
+| Idle anonymous PSS, KiB | 7,494 (7,484–7,504) | 7,556 (7,548–7,568) | +62 (+0.8%) |
+
+- **Host:** one Incus container with 4 CPUs of an i5-12500, Linux 7.0.0-48. The
+  CPUs were 97% idle just before the run and 96% just after it. The load averages
+  in the raw file still include the builds, which had ended shortly before.
+- **Build:** both with Rust 1.99.1, `cargo build-musl-release` and the workspace's
+  release profile, for `x86_64-unknown-linux-musl`.
+- **Fixture:** a new, empty state folder and a sealed environment for each launch,
+  so each launch also creates `app.sqlite` and runs its migrations.
+- **Workload:** `serve` on loopback, with no client after the readiness request.
+- **Readiness signal:** from process spawn to the first valid
+  `/.well-known/conn/environment` response.
+- **Idle interval:** `smaps_rollup`, one second after readiness.
+- **Harness:** `tools/bench/startup.mjs`, unchanged, ten launches per batch in the
+  order 0.4.0, 0.7.0, 0.7.0, 0.4.0.
+
+There is no material regression. The startup medians differ by 1.64 ms, well inside
+the spread of single launches of either version. The batch medians, in run order, were
+80.55, 81.07, 82.58 and 80.49 ms, so a real cost of a millisecond or two is possible.
+RSS rises by 320 KiB, and the ranges do not overlap. About 62 KiB is anonymous memory.
+The rest is resident file pages, in an executable that is 823 KiB larger.
+
+Compare RSS only between plain copies of the two executables, as here. An earlier
+GNU build measured 27,392 and 40,356 KiB when each file was run as the linker wrote
+it. In one launch of each, the difference was in resident code pages (11,312 and
+23,172 KiB). Fresh copies of the same two files had 10,120 and 10,224 KiB, so it came
+from the page cache and not from the upgrade.

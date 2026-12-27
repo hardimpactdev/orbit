@@ -26276,7 +26276,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 2000,
-                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed` or `missing_receipt` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. After the fourth review of a delivery loop a start needs it (`409 tasks.not_ready` without it): it is then the explicit correction that starts again at review 1. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
+                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed`, `missing_receipt` or `unsaved_work` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. After the fourth review of a delivery loop a start needs it (`409 tasks.not_ready` without it): it is then the explicit correction that starts again at review 1. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
                   }
                 }
               }

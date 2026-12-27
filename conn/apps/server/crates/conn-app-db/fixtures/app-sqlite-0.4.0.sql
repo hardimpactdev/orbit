@@ -1,0 +1,64 @@
+-- `app.sqlite` as Conn Server on laravel-rust 0.4.0 wrote it, dumped as SQL. The rows are synthetic,
+-- encrypted under the 32-byte test key `cccccccccccccccccccccccccccccccc`. Do not regenerate it with
+-- a later version: the test proves that data from 0.4.0 stays readable.
+BEGIN TRANSACTION;
+CREATE TABLE `annotation_project_sequences` (`project_id` varchar not null, `last_number` integer not null default 0, `revision` integer not null default 0, primary key (`project_id`));
+CREATE TABLE `annotation_tombstones` (`id` integer primary key autoincrement not null, `project_id` varchar not null, `annotation_id` varchar not null);
+CREATE TABLE `annotations` (`id` integer primary key autoincrement not null, `project_id` varchar not null, `annotation_id` varchar not null, `number` integer not null, `revision` integer not null, `status` varchar not null, `comment` text not null, `summary` text null, `question` tinyint(1) not null default 0, `has_screenshot` tinyint(1) not null default 0, `created_at_iso` varchar not null, `claimed_at_iso` varchar null, `completed_at_iso` varchar null, `payload_json` text not null, `created_at` datetime null, `updated_at` datetime null, screenshot_file TEXT, queued_thread_id TEXT, claimed_by_thread_id TEXT, source_thread_id TEXT, source_draft_id TEXT);
+CREATE TABLE `auth_meta` (`key` varchar not null, `int_value` integer null, primary key (`key`));
+CREATE TABLE `auth_sessions` (`session_id` varchar not null, `token_hash` varchar not null, `subject` varchar not null, `scopes_json` text not null, `method` varchar not null default 'bearer-access-token', `client_label` text null, `client_ip_address` varchar null, `client_user_agent` text null, `client_device_type` varchar not null default 'unknown', `client_os` varchar null, `client_browser` varchar null, `issued_at_ms` integer not null, `expires_at_ms` integer not null, `last_connected_at_ms` integer null, `runtime_mode_ceiling` varchar null, `peer_link` tinyint(1) not null default 0, primary key (`session_id`));
+CREATE TABLE `legacy_imports` (`source` varchar not null, `imported_at_ms` integer not null, primary key (`source`));
+CREATE TABLE `migrations` (`id` integer primary key autoincrement not null, `migration` varchar not null, `batch` integer not null);
+INSERT INTO "migrations" VALUES(1,'2026_12_01_000001_create_pull_request_review_guides_table',1);
+INSERT INTO "migrations" VALUES(2,'2026_12_01_000002_create_test_logins_table',1);
+INSERT INTO "migrations" VALUES(3,'2026_12_01_000003_create_annotations_table',1);
+INSERT INTO "migrations" VALUES(4,'2026_12_01_000004_create_secret_requests_table',1);
+INSERT INTO "migrations" VALUES(5,'2026_12_01_000005_create_scheduled_tasks_tables',1);
+INSERT INTO "migrations" VALUES(6,'2026_12_01_000006_create_auth_tables',1);
+INSERT INTO "migrations" VALUES(7,'2026_12_02_000007_harden_annotations_and_webhook_replay_keys',1);
+INSERT INTO "migrations" VALUES(8,'2026_12_02_000008_add_webhook_delivery_dispatch_state',1);
+INSERT INTO "migrations" VALUES(9,'2026_12_06_000009_add_queued_thread_id_to_annotations',1);
+INSERT INTO "migrations" VALUES(10,'2026_12_11_000010_add_claimed_by_thread_id_to_annotations',1);
+INSERT INTO "migrations" VALUES(11,'2026_12_19_000011_add_source_owner_to_annotations',1);
+INSERT INTO "migrations" VALUES(12,'2026_12_21_000012_drop_t3_auth',1);
+CREATE TABLE `pairing_links` (`id` varchar not null, `code_hash` varchar not null, `scopes_json` text not null, `subject` varchar not null, `label` text null, `created_at_ms` integer not null, `expires_at_ms` integer not null, `session_ttl_ms` integer null, primary key (`id`));
+CREATE TABLE `pull_request_review_guides` (`id` integer primary key autoincrement not null, `host` varchar not null, `repository` varchar not null, `number` integer not null, `guide_json` text not null, `created_at` datetime null, `updated_at` datetime null);
+CREATE TABLE `scheduled_task_webhook_deliveries` (`delivery_id` varchar not null, `task_id` varchar not null, `received_at` varchar not null, `method` varchar not null, `query` text not null, `headers_json` text not null, `body` text not null, `body_bytes` integer not null, `body_truncated` tinyint(1) not null default 0, `outcome` varchar not null, `signature_verified` tinyint(1) not null default 0, `missing_fields_json` text not null, `rendered_prompt` text null, `error` text null, dispatch_state TEXT NOT NULL DEFAULT 'started', primary key (`delivery_id`));
+CREATE TABLE `scheduled_task_webhook_replay_keys` (`task_id` varchar not null, `replay_key` varchar not null, `delivery_id` varchar not null, `expires_at` integer not null);
+CREATE TABLE `scheduled_tasks` (`task_id` varchar not null, `title` text not null, `prompt` text not null, `enabled` tinyint(1) not null default 1, `schedule_json` text not null, `project_id` varchar not null, `thread_id` varchar null, `thread_mode` varchar null, `workspace_strategy_json` text not null, `model_selection_json` text not null, `runtime_mode` varchar not null, `interaction_mode` varchar not null, `created_by` varchar not null, `creation_source` varchar not null, `created_at` varchar not null, `updated_at` varchar not null, `next_run_at` varchar null, `last_run_at` varchar null, `last_run_status` varchar not null, `last_run_error` text null, `run_count` integer not null default 0, `webhook_token` varchar null, `webhook_secret` text null, primary key (`task_id`));
+CREATE TABLE `secret_requests` (`id` integer primary key autoincrement not null, `reference` varchar not null, `project_id` varchar not null, `value` text not null, `saved_at_ms` integer not null, `expires_at_ms` integer not null, `spent` tinyint(1) not null default 0, `created_at` datetime null, `updated_at` datetime null);
+INSERT INTO "secret_requests" VALUES(1,'secret-ref:040','project:test','eyJpdiI6IkR0YUdkM0VDdDdrdDllR0F2b0N5Z2c9PSIsInZhbHVlIjoiZU9GdEpORXlOK29RNXdVMDNoRmx5Um5FQnBkdVhmb1RBeEZQbnRlc1FBMD0iLCJtYWMiOiIwMTRiZGExZGJkZGE2ZTVkMGEzNmRhZThjY2E1OTU5ZDhiMzdiNTUwNDMyOWNlM2E2ZGFhNTVkOWM2YzhlMzYxIiwidGFnIjoiIn0=',1,9000000000000,0,'2026-12-27T15:46:11.097665+00:00','2026-12-27T15:46:11.097665+00:00');
+CREATE TABLE `test_logins` (`id` integer primary key autoincrement not null, `login_id` varchar not null, `label` varchar not null, `url` varchar not null, `username` varchar not null, `password` text not null, `otp_secret` text null, `created_by` varchar not null, `created_at_iso` varchar not null, `created_at` datetime null, `updated_at` datetime null);
+INSERT INTO "test_logins" VALUES(1,'login-040','Synthetic','https://example.test','synthetic-user','eyJpdiI6ImlIdmJTV0MxZnFiUGF6ZFlpTEZIaGc9PSIsInZhbHVlIjoiRk5aejFpd0lRQnJKczhlZXVXTGpsWjFXei93SDNjMVRLUXZ6emhhNFc1ND0iLCJtYWMiOiIyMmZiOWZmOGVlNGNiMzliMGY1YTkzYzI3YzhkMGViZmZlZTVjOWEyMmFlODI5NWVhZWE3NTc1MmQ5NzgzZWFjIiwidGFnIjoiIn0=','eyJpdiI6IkZESEtDbENpODVwWWkxUFYyem8xS0E9PSIsInZhbHVlIjoiQjZTSTdHcm45bzhUbVZTODJTUzNJT1daQ09mMlVjeDBIa1BRbWhPN1NXUT0iLCJtYWMiOiIwMjQxZjI1N2FkYWM5MGMzZGNmZmUzYmVmMzY5OTFiODYwYmI5YzkyNTI0MzNhYTBlZTY0YTNjMDZmN2QyN2Q5IiwidGFnIjoiIn0=','test','2026-12-01T00:00:00.000Z','2026-12-27T15:46:11.097229+00:00','2026-12-27T15:46:11.097229+00:00');
+CREATE UNIQUE INDEX `pull_request_review_guides_host_repository_number_unique` on `pull_request_review_guides` (`host`, `repository`, `number`);
+CREATE UNIQUE INDEX `test_logins_login_id_unique` on `test_logins` (`login_id`);
+CREATE UNIQUE INDEX `annotations_project_id_annotation_id_unique` on `annotations` (`project_id`, `annotation_id`);
+CREATE UNIQUE INDEX `annotations_project_id_number_unique` on `annotations` (`project_id`, `number`);
+CREATE INDEX `annotations_project_id_status_number_index` on `annotations` (`project_id`, `status`, `number`);
+CREATE UNIQUE INDEX `annotation_tombstones_project_id_annotation_id_unique` on `annotation_tombstones` (`project_id`, `annotation_id`);
+CREATE INDEX `annotation_tombstones_project_id_id_index` on `annotation_tombstones` (`project_id`, `id`);
+CREATE UNIQUE INDEX `secret_requests_reference_unique` on `secret_requests` (`reference`);
+CREATE INDEX `secret_requests_expires_at_ms_index` on `secret_requests` (`expires_at_ms`);
+CREATE INDEX `scheduled_tasks_thread_id_index` on `scheduled_tasks` (`thread_id`);
+CREATE INDEX `scheduled_tasks_enabled_next_run_at_index` on `scheduled_tasks` (`enabled`, `next_run_at`);
+CREATE INDEX scheduled_tasks_created_at_task_id_index
+         ON scheduled_tasks (created_at DESC, task_id ASC);
+CREATE INDEX `scheduled_task_webhook_deliveries_task_id_received_at_index` on `scheduled_task_webhook_deliveries` (`task_id`, `received_at`);
+CREATE INDEX `scheduled_task_webhook_replay_keys_task_id_replay_key_index` on `scheduled_task_webhook_replay_keys` (`task_id`, `replay_key`);
+CREATE INDEX `scheduled_task_webhook_replay_keys_delivery_id_index` on `scheduled_task_webhook_replay_keys` (`delivery_id`);
+CREATE UNIQUE INDEX `auth_sessions_token_hash_unique` on `auth_sessions` (`token_hash`);
+CREATE INDEX `auth_sessions_expires_at_ms_index` on `auth_sessions` (`expires_at_ms`);
+CREATE INDEX `auth_sessions_subject_method_index` on `auth_sessions` (`subject`, `method`);
+CREATE UNIQUE INDEX `pairing_links_code_hash_unique` on `pairing_links` (`code_hash`);
+CREATE INDEX `pairing_links_expires_at_ms_index` on `pairing_links` (`expires_at_ms`);
+CREATE UNIQUE INDEX scheduled_task_webhook_replay_keys_unique
+         ON scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id);
+CREATE INDEX annotations_queued_thread ON annotations (queued_thread_id);
+CREATE INDEX annotations_claimed_by_thread ON annotations (claimed_by_thread_id);
+CREATE INDEX annotations_project_source_thread ON annotations (project_id, source_thread_id, status, number);
+CREATE INDEX annotations_project_source_draft ON annotations (project_id, source_draft_id) WHERE source_draft_id IS NOT NULL;
+DELETE FROM "sqlite_sequence";
+INSERT INTO "sqlite_sequence" VALUES('migrations',12);
+INSERT INTO "sqlite_sequence" VALUES('test_logins',1);
+INSERT INTO "sqlite_sequence" VALUES('secret_requests',1);
+COMMIT;

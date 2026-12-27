@@ -269,6 +269,8 @@ async fn published(project: i64, status: &str, approved: &str) -> (i64, i64) {
             json!({
                 "work": task,
                 "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+                // Its handoff found nothing beside the approved commit.
+                "only_work": approved,
                 "step": {"Approved": approved}
             })
             .to_string(),

@@ -44,7 +44,7 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | Reason | Meaning and next step |
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
-| `missing_receipt` | The agent's work settled twice, once after a nudge, without a valid receipt. The message gives the receipt ID and the reason. Retry with `task:start`. |
+| `missing_receipt` | The agent's work settled again after its [one correction](#one-correction-per-handoff), and still no valid receipt names the current commit. The message gives the receipt ID and the reason. Retry with `task:start`. |
 | `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. `attention.failure` gives the [reason a run failed](#when-an-agent-run-fails). Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
 | `check_failed` | Inspect [check evidence](/api/task/show). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
@@ -53,7 +53,7 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviews [stopped converging or reached four](#review-rounds-have-a-limit), or two CI repairs have run. The message shows the blockers left after each review and the last findings. |
 | `cleanup_failed` | Orbit could not remove the Instance after a merge. Automatic retries use backoff. Retry with [task:complete](/api/task/complete). |
-| `unsaved_work` | Teardown found work at risk or could not verify it. Preserve it before retrying [cancel](/api/task/cancel#unsaved-work) or [complete](/api/task/complete#unsaved-work). |
+| `unsaved_work` | Work is at risk or could not be verified, so Orbit kept the Instance. If an open task's [handoff](#one-correction-per-handoff) left it, look at the work and use `task:start`. If teardown found it, preserve it before retrying [cancel](/api/task/cancel#unsaved-work) or [complete](/api/task/complete#unsaved-work). |
 | `pull_request_merged` | Orbit [held an early merge](#the-task-instance-lives-until-the-pull-request-merges). Wait for the round to finish or use `task:complete`. |
 | `blocker_ended` | A blocker ended without completing or was deleted. [Update the dependencies](#wait-for-other-tasks) or cancel the waiting task. |
 
@@ -67,7 +67,7 @@ Conn Server gives each failed run one reason, taken from the provider's structur
 | `quota_exhausted`, `auth_failed`, `context_exhausted`, `fatal` | Flags `turn_failed`. |
 | `process_exited`, `instance_unavailable`, `unknown` | Flags `turn_failed`, because the cause is not known to pass. |
 
-Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. A receipt the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
+Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. For an automated delivery this takes a complete [handoff](#one-correction-per-handoff): a receipt beside uncommitted work counts as none. A receipt or checkout the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
 
 A run that Conn stopped, such as one a Conn Server restart cut off and continued in another run, is never sent again. Its receipt advances an automated task. Otherwise Orbit flags `turn_failed`.
 
@@ -172,14 +172,14 @@ The round invalidates the old head's approval for merging at once, and the new h
 
 Orbit parks an automated task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. The task stays `waiting_for_review` and keeps its checkout, branch and receipts.
 
-An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt` or `turn_failed`. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic retry of a stalled or failed turn, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
+An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt`, `turn_failed` or the `unsaved_work` of a handoff. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic retry of a stalled or failed turn, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
 
 Orbit checks whether a task can park after work finishes, at Hub startup and when the node's agent returns. An operator can also request [`instance:sleep`](/api/instance/sleep). A failed park leaves the slot held and adds no attention flag. A successful park frees capacity for other tasks.
 
 - **Linux** freezes the container, preserving the agents' Conn threads. If its memory does not fit in swap, the container stays awake and keeps its task slot.
 - **macOS** stops the VM with `vmpal stop`. The VM keeps its disk and pinned `host`. Its running slot returns to the shared Mac pool.
 
-Before sleep, Orbit reads usage and saves agent history in Hub. Later parks and awake teardown refresh each conversation and its directly delegated threads. A failed or partial capture preserves earlier history and lets parking proceed. For a parked Instance, [completion](/api/task/complete#unsaved-work) can use that snapshot without waking the task.
+Before sleep, Orbit reads usage and saves agent history in Hub. Later parks and awake teardown refresh each conversation and its directly delegated threads. A failed or partial capture preserves earlier history and lets parking proceed. For a parked Instance, [completion](/api/task/complete#unsaved-work) can use that snapshot without waking the task, unless the published commit may not be all of its work.
 
 When a turn, check or publication needs the task instance, Orbit records the pending step and requests a wake without holding the task lock. A parked VM must reclaim a slot on its original Mac. If that Mac is offline, full or reports `instance.vm_limit_reached`, the automatic wake waits for the next capacity change. Orbit checks pending wakes before queued starts and continues work on other Macs. Once the instance is awake and its Conn Server answers, the step resumes. Other wake failures flag `wake_failed`. [`task:start`](/api/task/start) requests the wake again.
 
@@ -231,7 +231,24 @@ Each implementer prompt ends with its **handoff ID**, the Conn request ID the Hu
 
 The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Hub, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Hub reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
 
-When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`), and stops at the first usable one. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, a file over 128 KiB, or a review of another commit than the checked one, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
+When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. An automated delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
+
+#### One correction per handoff
+
+An automated implementer hands off its checkout along with its receipt. When the work settles, Orbit reads both and accepts the delivery only if the task branch is checked out, nothing is left uncommitted, and the receipt names the current `HEAD`. Commits that Orbit has not published yet are expected.
+
+If uncommitted paths or the receipt are all that is wrong, the same agent gets one correction in the same conversation. It names every uncommitted file, tracked or not, and says why no receipt counts. A new folder is listed file by file. The agent commits the work it recognizes, leaves unknown paths alone and writes the receipt for the resulting commit. Orbit never commits files, discards work or writes a receipt for the agent.
+
+| After the correction | Result |
+| --- | --- |
+| The handoff is complete | The task continues with its check. |
+| Paths are still uncommitted | The task flags `unsaved_work` and parks with all its work. |
+| Only the receipt is missing | The task flags `missing_receipt` and parks. |
+| Conn did not acknowledge the correction | The task flags `turn_failed` and stays awake. `task:start` sends the same request again. |
+
+Both kinds of defect share that one correction. A restart, a wake, `task:start` or a retry does not allow another. If the correction turn stalls or fails, a retry resumes that handoff only and does not ask for the task's work again. The next handoff after an accepted one, or a new round, has its own.
+
+Orbit sends no correction when it cannot safely ask for one, and flags `unsaved_work` at once. This happens when another branch or a detached `HEAD` is checked out, when a merge has unresolved conflicts or the Instance's Conn Server cannot rule that out yet, when a checkout cannot be read, when another repository inside the checkout, such as a submodule, holds work, when there are more than 100 paths or 16 KiB of names, or when a name looks like a credential. Interactive edits before Finish are exempt.
 
 ### What to put in a task brief
 

@@ -728,7 +728,11 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
     assert!(Ticket::open_refresh(&ctx, &offer).is_err());
 }
 
-fn stage_store(fake: &orbit_incus::fake::Fake) -> Store {
+pub(super) fn stage_store(fake: &orbit_incus::fake::Fake) -> Store {
+    fake.insert(
+        "/1.0/storage-pools/pool",
+        json!({"name":"pool","driver":"zfs","config":{}}),
+    );
     Store {
         local: Local::at(&fake.socket()),
         socket: Some(fake.socket()),
