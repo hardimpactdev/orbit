@@ -605,7 +605,7 @@ struct Container<'a> {
     /// Whether stale step records in [`STEP_RECORDS`] have already been pruned during this action.
     step_records_pruned: bool,
     /// Host mirror fetch started concurrently with container creation so the network round-trip overlaps boot.
-    prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+    prefetched: Option<std::thread::JoinHandle<Result<Option<super::Start>, String>>>,
     copy_ms: (u128, u128, u128),
     /// A create's PHP and Bun minors, recorded on the container as soon as it exists.
     runtime: Option<instances::Selection>,
@@ -629,6 +629,22 @@ fn join_proxy<T>(
         let result = work();
         proxy.join().map_err(|_| "Conn proxy worker panicked")??;
         result
+    })
+}
+
+// Only a confirmed missing branch permits the base fetch. Both fetches use the
+// same credential and any transport failure reaches checkout through the join.
+fn fetch_start(
+    mirror: &str,
+    url: &str,
+    branch: &str,
+    required: bool,
+    base: Option<&str>,
+    token: Option<&str>,
+) -> Result<Option<super::Start>, String> {
+    let fetched = fetch(mirror, url, branch, required, token)?;
+    super::checkout_start(branch, fetched, base, |b| {
+        fetch(mirror, url, b, false, token)
     })
 }
 
@@ -1182,8 +1198,16 @@ impl Machine for Container<'_> {
             let url = self.url.clone();
             let required = self.source.is_none();
             let token = self.token.clone();
+            let base = self.base_branch.clone();
             self.prefetched = Some(std::thread::spawn(move || {
-                fetch(&mirror, &url, &branch, required, token.as_deref())
+                fetch_start(
+                    &mirror,
+                    &url,
+                    &branch,
+                    required,
+                    base.as_deref(),
+                    token.as_deref(),
+                )
             }));
         }
         let mut copy = Instant::now();
@@ -1487,22 +1511,19 @@ impl Machine for Container<'_> {
         };
         // An adopted seed's workspace holds its old checkout, which moves to the branch as a copy's does.
         let fresh = self.source.is_none() && self.seed_archive.is_none() && self.adopt.is_none();
-        let fetched = match self.prefetched.take() {
+        let start = match self.prefetched.take() {
             Some(handle) => handle
                 .join()
                 .map_err(|_| ActionError::from("mirror fetch thread panicked"))??,
-            None => fetch(
+            None => fetch_start(
                 &self.mirror,
                 &self.url,
                 &branch,
                 self.source.is_none(),
+                self.base_branch.as_deref(),
                 self.token.as_deref(),
             )?,
         };
-        // A copy's branch the origin lacks starts at the base branch's fresh head, not at the seed's commit.
-        let start = super::checkout_start(&branch, fetched, self.base_branch.as_deref(), |base| {
-            fetch(&self.mirror, &self.url, base, false, self.token.as_deref())
-        })?;
         let checkout = || {
             checkout(
                 &self.project,
