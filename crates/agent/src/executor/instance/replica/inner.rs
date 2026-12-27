@@ -550,6 +550,59 @@ mod tests {
             .unwrap();
     }
 
+    /// A default made while the inner volume's default was 30 GiB is no geometry match for the fleet's 60 GiB, so its
+    /// source offers no ZFS refresh. Its fleet phase grows the volume, and the next refresh is incremental again.
+    #[test]
+    fn a_30_gib_default_grows_to_the_fleets_size_and_refreshes_again() {
+        let fake = orbit_incus::fake::Fake::new();
+        let p = plan();
+        let fleet = p.nested.as_ref().unwrap();
+        assert_eq!(fleet.inner_size(), "60GiB");
+        let (store, identity) = source_pair(&fake, &p);
+        fake.insert(
+            "/1.0/storage-pools/pool",
+            json!({"name":"pool","driver":"zfs","config":{}}),
+        );
+        fake.insert(
+            "/1.0/storage-pools/pool/resources",
+            json!({"space":{"total":500_u64 << 30,"used":100_u64 << 30}}),
+        );
+        let stage = Stage::new(&store, &p, Side::Source).unwrap();
+        let live = stage.path("inner-1");
+        let mut config = stage.geometry.clone();
+        config.insert("size".into(), "30GiB".into());
+        fake.insert(
+            &live,
+            json!({"name":"inner-1","type":"custom","content_type":"filesystem","config":config,
+                "used_by":["/1.0/instances/instance-1?project=nested"]}),
+        );
+        let refreshes = || {
+            stage
+                .source_with(identity.inner.as_deref().unwrap(), None, |volume, body| {
+                    assert_eq!(volume, "inner-1");
+                    put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                    Ok(())
+                })
+                .unwrap()
+        };
+        assert!(!stage.compatible(&fake.doc(&live).unwrap()));
+        assert!(!refreshes(), "a smaller volume is sent whole");
+
+        let inner = super::super::super::nested::Inner {
+            project: store.project.clone(),
+            pool: store.pool.clone(),
+            id: p.instance_id,
+        };
+        let grown = inner
+            .grow_at(&store.local, store.socket.as_deref(), fleet)
+            .unwrap();
+        assert_eq!(grown, Some(("30GiB".into(), "60GiB".into())));
+
+        assert!(stage.compatible(&fake.doc(&live).unwrap()));
+        assert!(refreshes(), "the grown volume is a ZFS refresh source");
+        assert!(stage.ready_snapshots().is_ok());
+    }
+
     #[test]
     fn source_serializes_concurrent_migrations_on_the_same_zfs_pool() {
         let fake = orbit_incus::fake::Fake::new();

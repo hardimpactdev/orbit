@@ -4,6 +4,8 @@
 //! In order, through [`Inside`]: the inner Incus through its own socket under the container's root (typed, no `incus`
 //! command), and the fleet tooling as root in the container:
 //!
+//! 0. Before the phase, the Machine grows a default's inner volume to the fleet's size where it is smaller
+//!    ([`super::nested::Inner::grow`]): the room is there when the phase reads it, and the seed has that size.
 //! 1. The inner Incus is ready and every inner guest runs (a stopped one is started). The inner volume and the Hub
 //!    guest's root have room ([`MIN_FREE`]), read here and again before the proof: a fleet about to run out of disk
 //!    fails naming what is full, not as an unhealthy Hub.
