@@ -1196,6 +1196,91 @@ async fn github_token_keeps_its_required_query_in_openapi(app: Application) {
     );
 }
 
+/// One success, one validation refusal and one missing record, by route and by tool name: the same status, envelope and
+/// messages on both transports.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn api_mcp_contracts(app: Application) {
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: BTreeSet<&str> = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+
+    for (method, uri, name, input, expected, code) in [
+        (
+            Method::GET,
+            "/api/v1/nodes",
+            "node-list",
+            json!({}),
+            200,
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/v1/projects",
+            "project-create",
+            json!({"slug": "Not A Slug", "type": "unknown"}),
+            422,
+            Some("validation.failed"),
+        ),
+        (
+            Method::GET,
+            "/api/v1/nodes/missing",
+            "node-show",
+            json!({"node": "missing"}),
+            404,
+            Some("not_found"),
+        ),
+    ] {
+        assert!(listed.contains(name), "{name}");
+        let mut request = app.request(method.clone(), uri).with_ip(SERVING_IP);
+        if method == Method::POST {
+            request = request.json(input.clone());
+        }
+        let response = request.await;
+        assert_eq!(response.status().as_u16(), expected, "{name}");
+        let http: Value = response.json();
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name": name, "arguments": input}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        assert_eq!(reply["result"]["isError"], code.is_some(), "{name}");
+        let tool = tool_body(&reply);
+        let Some(code) = code else {
+            assert_eq!(http["data"][0]["name"], SERVING_NODE, "{http}");
+            assert_eq!(tool["data"], http["data"], "{name}");
+            continue;
+        };
+        assert_eq!(http["error"]["code"], code, "{http}");
+        assert_eq!(tool["status"], expected, "{tool}");
+        assert_eq!(tool["error"], http["error"], "{name}");
+        if code == "validation.failed" {
+            for field in ["slug", "type"] {
+                assert!(http["error"]["details"][field].is_array(), "{http}");
+            }
+        }
+    }
+
+    for (method, uri, expected, code) in [
+        (Method::GET, "/api/v1/nope", 404, "not_found"),
+        (Method::PUT, "/api/v1/nodes", 405, "method_not_allowed"),
+    ] {
+        let response = app.request(method, uri).with_ip(SERVING_IP).await;
+        assert_eq!(response.status().as_u16(), expected, "{uri}");
+        let body: Value = response.json();
+        assert_eq!(body["error"]["code"], code, "{uri}: {body}");
+    }
+    let (status, reply) = rpc(&app, "tools/call", json!({"name": "node-nope"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn unknown_peer_cannot_use_mcp_even_with_forwarded_identity(app: Application) {
     record_serving().await;

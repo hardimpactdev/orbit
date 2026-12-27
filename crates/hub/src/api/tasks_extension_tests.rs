@@ -6275,6 +6275,44 @@ async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_star
     .await;
 }
 
+/// A keyed `task:wake` whose database connection dropped before it, and whose answer never reached the caller, wakes the
+/// node once: each repeat, on a new connection too, answers the one Operation and sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_does_not_repeat_effect() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_hub(&app).await;
+        let (task, instance) =
+            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        let request = uuid::Uuid::new_v4();
+        let mut answered = Vec::new();
+        for _ in 0..3 {
+            laravel::db::default_connection().unwrap().disconnect();
+            let (status, body) = wake_keyed(&s, &task, "lost-answer", request, instance).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+            assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+            answered.push(op.id);
+        }
+        assert!(answered.iter().all(|id| *id == answered[0]), "{answered:?}");
+        assert_eq!(operations_of("tasks.wake").await, 1);
+        assert_eq!(operations_of("instance.wake").await, 1);
+        for count in [
+            "SELECT COUNT(*) FROM task_wake_requests",
+            "SELECT COUNT(*) FROM operation_idempotency_keys",
+        ] {
+            assert_eq!(wake_count(count).await, 1, "{count}");
+        }
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1,
+            "exactly one node wake"
+        );
+    })
+    .await;
+}
+
 #[path = "tasks_conn_relay_tests.rs"]
 mod conn_relay;
 

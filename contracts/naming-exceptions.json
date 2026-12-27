@@ -528,6 +528,7 @@
       "crates/hub/src/core_tests/core_pki.rs": {"gateway": 1},
       "crates/hub/src/core_tests/core_realtime.rs": {"station": 1},
       "crates/hub/src/core_tests/core_secret_rotation.rs": {"gateway": 6},
+      "crates/hub/src/core_tests/fixtures/hub-sqlite-0.4.0.sql": {"technician_slot": 1},
       "crates/hub/src/hub_release/agent_assets.rs": {"gateway": 13, "technician": 1},
       "crates/hub/src/hub_release/app_delivery.rs": {"gateway": 1},
       "crates/hub/src/hub_release/app_delivery/tests.rs": {"Station": 1, "station": 10},

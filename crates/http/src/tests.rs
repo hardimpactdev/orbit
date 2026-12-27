@@ -246,3 +246,32 @@ async fn a_chunk_stream_is_bounded_by_its_declared_length_and_its_bytes() {
     let failed = read_bounded_stream(None, stream::iter([Err::<Vec<u8>, _>("reset")]), LIMIT).await;
     assert!(matches!(failed, Err(BodyError::Transport("reset"))));
 }
+
+/// `reqwest` offers HTTP/2 over TLS once any crate in the build turns that feature on.
+#[tokio::test]
+async fn a_tls_handshake_offers_only_http_1_1() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("https://{}", listener.local_addr().expect("local address"));
+    let hello = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut hello = vec![0; 8192];
+        let read = socket.read(&mut hello).await.expect("client hello");
+        hello.truncate(read);
+        hello
+    });
+    client()
+        .get(url)
+        .send()
+        .await
+        .expect_err("the server closes without a handshake");
+    let hello = hello.await.expect("server task");
+    // The whole ALPN list: its length, then one length-prefixed protocol.
+    assert!(
+        hello
+            .windows(11)
+            .any(|bytes| bytes == b"\x00\x09\x08http/1.1"),
+        "only http/1.1 is offered"
+    );
+}
