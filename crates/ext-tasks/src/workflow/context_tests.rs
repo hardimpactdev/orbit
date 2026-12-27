@@ -114,6 +114,8 @@ fn assert_implementer_policy(prompt: &str) {
         "Commit locally and leave the working tree clean",
         "Write a delivery receipt with verification_summary and objective_evidence",
         "Omit candidate_commit",
+        "For an unspecified minor reversible choice, choose a sensible default, continue and record it in assumptions",
+        "Ask a question only for a real product decision or an irreversible choice.",
     ] {
         assert_eq!(prompt.matches(expected).count(), 1, "{expected}");
     }
@@ -794,6 +796,7 @@ async fn dispatch_policy_only_structured_facts_select_rules_for_both_roles(_app:
                 slug == "orbit"
             );
             assert!(!implementation.contains("Write a review receipt"));
+            assert!(!review.contains("assumptions"));
             assert!(
                 review.contains("Write a review receipt")
                     && review.contains("without editing or committing")

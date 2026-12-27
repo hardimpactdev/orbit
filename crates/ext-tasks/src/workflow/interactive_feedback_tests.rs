@@ -1319,6 +1319,7 @@ async fn task_objective_upgrade_blocks_a_pending_child_command(_app: Application
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     store::save(task, &workflow).await.unwrap();
     let criteria = json!([{"id":"repair","type":"command","description":"Check repair","command":"exit 7","directory":"."}]);

@@ -135,10 +135,38 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     }
     // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
     tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
+    let result = publish(host, task, review).await;
+    conclude(host, task, result).await
+}
+
+/// Finishes a publication whose push already reached the task's branch, while the caller owns the task lock: the pull
+/// request that `review` names gets its text before the commit counts as published. Nothing is pushed, and the task
+/// instance may sleep. `restore` is the recorded pull request when it must go back to draft first.
+pub(crate) async fn finish_pushed(
+    host: &Arc<dyn Host>,
+    task: i64,
+    review: ReviewedPullRequest,
+    restore: Option<TaskPullRequest>,
+) -> HostResult<()> {
+    let result = async {
+        if let Some(recorded) = restore {
+            restore_draft(task, recorded, &review.commit).await?;
+        }
+        ready(host, task, review).await
+    }
+    .await;
+    conclude(host, task, result).await
+}
+
+/// Records what a publication came to: the published commit, or the `publish_failed` flag. Then the task goes on.
+async fn conclude(
+    host: &Arc<dyn Host>,
+    task: i64,
+    result: HostResult<PublishedPullRequest>,
+) -> HostResult<()> {
     let conflict_round = workflow::conflict_view(task)
         .await?
         .is_some_and(|view| view.round.is_some());
-    let result = publish(host, task, review).await;
     tasks::transaction(async {
         workflow::record_publish(task, None).await?;
         match &result {
@@ -386,15 +414,7 @@ async fn publish(
     let previous = pull_request(task).await?;
     review.pull_request = previous.as_ref().map(|pull| pull.number);
     let expected_head = previous.as_ref().map(|pull| pull.commit.clone());
-    let instance = store::task_instance(task)
-        .await?
-        .and_then(|binding| binding.instance_id)
-        .ok_or_else(|| {
-            Refusal::conflict(
-                "tasks.instance_unavailable",
-                "The task has no active Instance.",
-            )
-        })?;
+    let instance = instance(task).await?;
 
     let worker = Arc::clone(host);
     let commit = review.commit.clone();
@@ -416,12 +436,33 @@ async fn publish(
             .await
     })
     .await?;
+    ready(host, task, review).await
+}
 
+/// Opens the task's pull request for `review`, or updates the text of the one it names.
+async fn ready(
+    host: &Arc<dyn Host>,
+    task: i64,
+    review: ReviewedPullRequest,
+) -> HostResult<PublishedPullRequest> {
+    let instance = instance(task).await?;
     let worker = Arc::clone(host);
     step(host, task, "tasks.pr_ready", async move {
         worker.ready_task_pull_request(instance, review).await
     })
     .await
+}
+
+async fn instance(task: i64) -> HostResult<i64> {
+    store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+        .ok_or_else(|| {
+            Refusal::conflict(
+                "tasks.instance_unavailable",
+                "The task has no active Instance.",
+            )
+        })
 }
 
 async fn step<T: Send + 'static>(

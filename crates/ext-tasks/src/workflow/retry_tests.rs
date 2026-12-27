@@ -904,6 +904,7 @@ async fn a_restart_keeps_the_backoff_of_a_check_start_retry(_app: Application) {
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     workflow.feedback_base = Some(commit(BASE));
     workflow.feedback_source = Some("correction:1".into());

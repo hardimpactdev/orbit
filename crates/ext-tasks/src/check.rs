@@ -105,6 +105,10 @@ pub(crate) fn start(
         {
             return Ok(());
         }
+        // Only a new commit changes the result, and `task:start` asks for one. A late event or a wake runs nothing again.
+        if workflow::failed_objective(task, &pending).await? {
+            return Ok(());
+        }
         let order_operation = previous
             .as_ref()
             .filter(|op| interrupted(op))

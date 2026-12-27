@@ -102,6 +102,16 @@ def unknown(errors, receipt, allowed, where=""):
             errors.append(where + field + ": unknown field; allowed: " + ", ".join(allowed))
 
 
+def list_of_texts(errors, receipt, field):
+    items = receipt[field]
+    if not isinstance(items, list):
+        errors.append(field + ": must be a list")
+        return
+    for index, item in enumerate(items):
+        if not isinstance(item, str) or not item.strip():
+            errors.append("{}[{}]: must be nonblank text".format(field, index))
+
+
 def list_of_objects(errors, receipt, field):
     if field not in receipt:
         errors.append(field + ": missing; it must be a list")
@@ -205,12 +215,18 @@ def validate(receipt):
             if not isinstance(key, str) or len(key) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", key):
                 errors.append(where + "id: expected an objective slug")
             elif key in seen:
-                errors.append(where + "id: repeated objective")
+                errors.append(where + "id: repeated objective " + key)
             else:
                 seen.add(key)
     if "verdict" not in receipt:
         commit = "candidate_commit"
-        unknown(errors, receipt, ("candidate_commit", "check_results", "verification_summary", "objective_evidence"))
+        allowed = ("candidate_commit", "check_results", "verification_summary", "objective_evidence", "assumptions")
+        unknown(errors, receipt, allowed)
+        # Every task has objectives, so Orbit never takes a delivery without evidence.
+        if receipt.get("objective_evidence", []) == []:
+            errors.append("objective_evidence: missing; give every objective ID from your prompt exactly once")
+        if "assumptions" in receipt:
+            list_of_texts(errors, receipt, "assumptions")
         receipt.setdefault("check_results", [])
         for index, check in list_of_objects(errors, receipt, "check_results"):
             where = "check_results[{}].".format(index)
