@@ -10,7 +10,7 @@
 //!
 //! Transitions between online and offline persist `nodes.offline_since` in SQLite (cleared while
 //! online), emit `node.updated`, and run the online-transition hooks. Agent facts (version,
-//! runtime version, binary digest, seal key, and install record) come from `NodeState.agent` in
+//! runtime version, binary digest, seal key, pinned Hub key, and install record) come from `NodeState.agent` in
 //! the node state KV bucket, ordered by `(boot_id, seq)` and admitted through [`db::admit_presence`].
 
 use std::collections::{HashMap, HashSet};
@@ -485,6 +485,7 @@ impl Presence {
             sha256: heartbeat.sha256,
             install: heartbeat.install,
             seal_key: heartbeat.seal_key,
+            hub_public_key: heartbeat.hub_public_key,
         };
         self.test_put_agent(&node, agent, at);
     }
@@ -560,6 +561,7 @@ pub fn test_beat(node: &str) -> orbit_proto::Heartbeat {
         sha256: None,
         install: None,
         seal_key: seal::SealKey::generate().public(),
+        hub_public_key: None,
     }
 }
 
@@ -573,6 +575,7 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
         sha256: None,
         install: None,
         seal_key,
+        hub_public_key: None,
     }
 }
 
@@ -2356,6 +2359,41 @@ mod tests {
         let cfg = bucket_config("orbit_node_state");
         assert_eq!(cfg.max_age, Duration::ZERO);
         assert_eq!(cfg.max_messages_per_subject, 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_state_report_carries_the_pinned_hub_key_and_that_the_agent_can_pin() {
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        let now = Utc::now();
+        db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
+        db::set_nats_key("n1", "key-n1").await.unwrap();
+        let mut agent = test_agent_state(seal::SealKey::generate().public());
+        let boot = Uuid::new_v4();
+        let seen = |state: &AppState| {
+            let can = state.node_states.known_roles("n1");
+            (
+                can.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY),
+                state.presence.online_agent("n1").unwrap().hub_public_key,
+            )
+        };
+
+        // An agent from before the pin names neither.
+        let old = minimal_state("n1", Some(boot), 1, Some(agent.clone()));
+        assert!(test_node_state_put(&state, old.clone(), now, true).await);
+        let mut old = serde_json::to_value(old).unwrap();
+        old["seq"] = json!(2);
+        old["capabilities"] = json!([orbit_proto::PRESENT_NAMES_CAPABILITY]);
+        let old = serde_json::to_vec(&old).unwrap();
+        assert!(apply_node_state_bytes(&state, "n1", &old, now, true).await);
+        assert_eq!(seen(&state), (false, None));
+
+        // The updated agent can, and has yet to. Then an order pins the key while the agent runs on.
+        for (seq, pinned) in [(3, None), (4, Some("A".repeat(43)))] {
+            agent.hub_public_key.clone_from(&pinned);
+            let report = minimal_state("n1", Some(boot), seq, Some(agent.clone()));
+            assert!(test_node_state_put(&state, report, now, false).await);
+            assert_eq!(seen(&state), (true, pinned));
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

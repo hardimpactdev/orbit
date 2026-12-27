@@ -5,6 +5,7 @@
 //! action module and add one arm to `dispatch`.
 
 pub(crate) mod accounts;
+mod bulk;
 pub mod bus;
 pub mod calls;
 mod cancellation;
@@ -90,6 +91,8 @@ pub struct Context {
     pub deferred_conn_servers: std::sync::Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
     /// Wakes the event-driven WireGuard LAN peer controller after `node.wireguard_converge`.
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
+    /// The Hub's public key this node pinned. The observer reports it.
+    pub hub_key: orbit_agent::lane::HubKey,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -139,7 +142,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_APT_UPGRADE => {
             crate::host_maintenance::upgrade(&req.params).map_err(ActionError::from)
         }
-        action::NODE_CONVERGE => converge::converge(ctx, &req.params).map_err(ActionError::from),
+        action::NODE_CONVERGE => converge::converge(ctx, &req.params),
         action::CONN_MESSAGE => message::send(ctx, &req.params),
         action::PKI_RENEW => pki::renew(ctx, &req.params).map_err(ActionError::from),
         action::CLUSTER_ROUTER_PREPARE => pki::prepare(ctx, &req.params).map_err(ActionError::from),
@@ -429,6 +432,7 @@ pub(crate) mod tests {
                 orbit_agent::conn_guest::DeferredConnServerSet::default(),
             ),
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
+            hub_key: Default::default(),
         }
     }
 

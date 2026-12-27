@@ -1476,6 +1476,7 @@ pub async fn send_order_receipt_outcome(
         ));
     }
     state.firewall_ports.configure_order(kind, &mut params.0)?;
+    crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
     if !state.node_states.reads_present_names(node) {
         former_names::apply(kind, &mut params.0);

@@ -67,6 +67,7 @@ sequenceDiagram
       %%> - checks `/etc/os-release` and runs a read-only host clock skew check (max 15 seconds, no clock step or time-service mutation; refuses with `node.bootstrap_clock_skew`) before creating users or writing files
       %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing
       %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged (skipped for the serving host, whose WireGuard is externally managed)
+      %%> - writes the Hub's ed25519 public key into the agent's environment file as `ORBIT_HUB_PUBLIC_KEY`: the node pins it from its first start
       %%> - starts the agent and saves the public NATS key, any bootstrapped WireGuard public key, and completed bootstrap phase in one transaction
     end
     alt setup or seal key recorded
@@ -118,6 +119,7 @@ sequenceDiagram
         GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
         %%> What it does:
         %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout per role) with step-keyed order ID `<operation>.role.add.<role>` (following `<operation>.<kind>.<step>`)
+        %%> - the order carries `hub_public_key`, the key the node pinned; an agent that holds another refuses the order (`hub_key.mismatch`)
         %%> - the order carries the node's role `settings`, its PKI when it serves sites, for an app role the PHP and Bun runtime set and the approved provider CLIs, for `app-dev` the active `mail-dev` holder, for `nats` the broker config and for `dns` the verified `orbit-dns` build
         %%> - on resume, already `active` roles are skipped; an in-flight role install re-attaches under its own ID and later roles receive their own IDs
         B->>N: Pull role.add order

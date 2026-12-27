@@ -189,6 +189,7 @@ async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
         sha256: heartbeat.sha256.clone(),
         install: heartbeat.install.clone(),
         seal_key: heartbeat.seal_key.clone(),
+        hub_public_key: heartbeat.hub_public_key.clone(),
     });
     assert!(crate::presence::test_node_state_put(state, observed, now, true).await);
 }

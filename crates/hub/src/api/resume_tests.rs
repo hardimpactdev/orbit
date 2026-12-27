@@ -2325,6 +2325,9 @@ fn every_order_kind_sent_by_the_hub_seals_all_secret_fields_on_the_wire() {
             ) {
                 expected["transport_ports"] = json!(state.firewall_ports.transport());
             }
+            if matches!(*kind, action::NODE_CONVERGE | action::ROLE_ADD) {
+                expected["hub_public_key"] = json!(db::hub_key::public_key().await.unwrap());
+            }
             assert_eq!(run.params, expected);
         }
     }));
