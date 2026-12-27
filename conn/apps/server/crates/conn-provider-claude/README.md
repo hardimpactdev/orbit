@@ -61,7 +61,7 @@ The SDK turns the query options into CLI arguments, environment and `initialize`
   `$CONN_SDK_HOST`, else `conn-sdk-host` beside the binary, else this checkout's
   `helpers/sdk-host/index.mjs` under `node`. A missing helper is a provider error in the turn.
 - **Executable:** `ClaudeConfig.binary` as `pathToClaudeCodeExecutable` (default `claude`).
-  The helper spawns it like upstream: `/bin/sh` watchdog with argv0 `t3-claude`, its own process
+  The helper spawns it like upstream: `/bin/sh` watchdog with argv0 `conn-claude`, its own process
   group, an fd 3 pipe whose EOF stops the group, an fd 4 launch gate, the shell entering the
   cwd itself (`cd -P`), and the descendant tracker.
 - **Options:** model, effort and settings from the selection (`catalog`); `title`; tools preset;

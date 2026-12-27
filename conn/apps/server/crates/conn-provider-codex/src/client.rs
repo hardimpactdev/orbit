@@ -1196,7 +1196,7 @@ mod tests {
 
     const FAKE: &str = r#"
 read init
-echo '{"id":1,"result":{"userAgent":"t3code_desktop/0.167.0 (x)"}}'
+echo '{"id":1,"result":{"userAgent":"Conn/0.167.0 (x)"}}'
 read initialized
 read start
 echo '{"method":"thread/started","params":{"threadId":"t1"}}'

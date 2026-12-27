@@ -26,8 +26,8 @@ use super::{kitchen_sink_shell, mount_app, open_thread_browser, render_frames};
 
 const VIEW: &str = "web-panel-load-error-api-addon";
 const RETRY: &str = "web-panel-load-error-retry-api-addon";
-const BROWSER_VIEW: &str = "browser-load-error";
-const BROWSER_RETRY: &str = "browser-load-error-retry";
+pub(super) const BROWSER_VIEW: &str = "browser-load-error";
+pub(super) const BROWSER_RETRY: &str = "browser-load-error-retry";
 
 /// A page whose tools answer at once.
 struct AnsweringPage;
@@ -110,7 +110,7 @@ fn load(cx: &mut TestAppContext, host: &Entity<WebPanelHost>, url: &str) {
 }
 
 /// The error view's accessible label and description, when it is shown.
-fn shown_error(
+pub(super) fn shown_error(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     id: &'static str,

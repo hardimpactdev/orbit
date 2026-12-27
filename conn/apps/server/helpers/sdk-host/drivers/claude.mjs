@@ -132,7 +132,7 @@ export async function killCgroupStragglers(
   return killed;
 }
 
-// Upstream's CLAUDE_GROUP_WATCH_SCRIPT: the CLI runs as `t3-claude` under /bin/sh; a watcher stops the
+// Upstream's CLAUDE_GROUP_WATCH_SCRIPT: the CLI runs as `conn-claude` under /bin/sh; a watcher stops the
 // CLI's process group when fd 3 (a pipe only this process holds) closes, also when we crash.
 // fd 4 gates the launch: upstream first records the process so a restarted server can reap it. This
 // host has no such record (nothing reaps after a restart), so it opens the gate at once. The
@@ -307,7 +307,7 @@ function makeSpawner(state, describeError) {
       [
         "-c",
         GROUP_WATCH_SCRIPT,
-        "t3-claude",
+        "conn-claude",
         cwd.startsWith("/") ? cwd : `./${cwd}`,
         spawnOptions.command,
         ...spawnOptions.args,

@@ -524,7 +524,12 @@ pub enum TaskTurnTarget {
         commit: crate::instance_check::Commit,
         base: Option<crate::instance_check::Commit>,
         round: Option<crate::instance_check::Commit>,
+        /// The commit the last completed review read. The repair scope starts there.
         repair: Option<crate::instance_check::Commit>,
+        /// The branch the task merges into. The Conn Server leaves the changes that came only from it out of the
+        /// repair scope. An older Agent ignores it and shows them too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
         supersedes: Option<String>,
     },
     Existing {
@@ -1503,7 +1508,7 @@ mod tests {
                 {"threadId": "t2", "projectId": "p1", "createdAt": "2026-12-18T10:00:00.000Z",
                  "archived": false,
                  "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}},
-                {"threadId": "t3", "projectId": null, "createdAt": null, "archived": true,
+                {"threadId": "third", "projectId": null, "createdAt": null, "archived": true,
                  "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}}
             ],
             "nextCursor": null,

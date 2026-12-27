@@ -6,7 +6,7 @@ use std::sync::Arc;
 use laravel::Application;
 
 use super::review_guard_tests::{
-    approval_of, changes_on, deliver, implementer_prompt, review, round, run_check, sha,
+    changes_on, deliver, implementer_prompt, review, round, run_check, sha,
 };
 use super::wake_tests::{Fake, INSTANCE, NAME, app, fake, task_with_instance, woken};
 use super::*;
@@ -32,7 +32,7 @@ async fn start_guided(fake: &Arc<Fake>, task: i64, guidance: &str) {
 
 /// Prepares a start with `guidance`, without sending its turn.
 async fn prepare_guided(task: i64, guidance: &str) -> HostResult<bool> {
-    tasks::transaction(async { prepare_start_with(task, Some(guidance)).await }).await
+    tasks::transaction(Box::pin(prepare_start_with(task, Some(guidance)))).await
 }
 
 fn count(prompt: &str, text: &str) -> usize {
@@ -76,11 +76,11 @@ async fn at_review_limit() -> Row {
         .await
         .unwrap();
     store::save(group.id, &first).await.unwrap();
-    for n in 1..=3 {
+    for n in 1..=2 {
         let verdict = changes_on(&sha(n), &format!("Finding {n}."));
         round(group.id, &n.to_string(), &sha(n), &verdict).await;
     }
-    assert!(implementer_prompt(group.id).await.contains("Finding 3."));
+    assert!(implementer_prompt(group.id).await.contains("Finding 2."));
     group
 }
 
@@ -173,7 +173,8 @@ async fn guidance_steers_the_held_round_its_check_retry_and_its_review_only(_app
     deliver(group.id, "deliver-6", &sha(6)).await;
     assert!(run_check(group.id).await.is_none());
     assert_eq!(count(&pending_prompt(group.id).await, GUIDANCE), 0);
-    review(group.id, "review-6", &approval_of(&sha(6))).await;
+    let approval = super::review_guard_tests::approve_open(group.id, &sha(6)).await;
+    review(group.id, "review-6", &approval).await;
     assert!(matches!(
         store::workflow(group.id).await.unwrap().unwrap().step,
         Step::Approved(_)
@@ -332,7 +333,7 @@ async fn guidance_repeated_while_the_instance_wakes_is_added_once(_app: Applicat
     woken(&fake).await;
     let sent = fake.prompts.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
-    assert!(sent[0].contains("Finding 3."), "{}", sent[0]);
+    assert!(sent[0].contains("Finding 2."), "{}", sent[0]);
     assert_eq!(count(&sent[0], GUIDANCE), 1, "{}", sent[0]);
     // Guidance alone rewrites neither the guard nor its request limit.
     assert_eq!(

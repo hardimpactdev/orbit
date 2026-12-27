@@ -554,9 +554,9 @@ mod orbit_instance_tests {
                 "instanceId": 41,
                 "projectSlug": "hauzer",
                 "projectName": "Hauzer App",
-                "instanceName": "t3-1a2b3c4d",
+                "instanceName": "conn-1a2b3c4d",
                 "nodeName": "beast",
-                "url": "https://t3-1a2b3c4d.hauzer.test",
+                "url": "https://conn-1a2b3c4d.hauzer.test",
             })
         );
     }
@@ -616,7 +616,7 @@ mod orbit_instance_tests {
     #[test]
     fn an_old_incomplete_or_invalid_file_has_no_instance_facts() {
         for text in [
-            "# Managed by Orbit.\nORBIT_INSTANCE_ID=41\nORBIT_INSTANCE=t3-1\nORBIT_PROJECT=hauzer\nORBIT_URL=\n",
+            "# Managed by Orbit.\nORBIT_INSTANCE_ID=41\nORBIT_INSTANCE=conn-1\nORBIT_PROJECT=hauzer\nORBIT_URL=\n",
             "ORBIT_PROJECT_ID=7\nORBIT_PROJECT=hauzer\n",
             "ORBIT_PROJECT_ID=7\nORBIT_INSTANCE_ID=0\n",
             "ORBIT_PROJECT_ID=7x\nORBIT_INSTANCE_ID=41\n",

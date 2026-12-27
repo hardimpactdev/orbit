@@ -3,6 +3,10 @@
 use laravel::Application;
 
 use super::context::{self, Facts};
+use super::review_guard_tests::{
+    self as guard, answer, approve_resolved, blocked, blocker, checked, dispatchable, publish,
+    reviewer_turn, sha,
+};
 use super::tests::{app, project};
 use super::*;
 
@@ -78,12 +82,28 @@ async fn instance(task: i64) {
         .unwrap();
 }
 
-async fn review(task: i64, work: i64, receipt: Value) {
-    let receipt: Review = serde_json::from_value(receipt).unwrap();
-    let agent = store::agent_for(task, Role::Reviewer).await.unwrap();
-    store::handoff(task, work, agent, "run", Receipt::Review(&receipt))
-        .await
-        .unwrap();
+/// The history after one blocking review of [`REJECTED`].
+fn reviewed_once(description: &str) -> History {
+    let review: Review = serde_json::from_value(json!({
+        "verdict": "changes_requested",
+        "commit": REJECTED,
+        "blocking_findings": [{
+            "id": "F1",
+            "category": "regression",
+            "description": description,
+            "resolution_condition": "An empty cart renders.",
+        }],
+    }))
+    .unwrap();
+    let mut history = History::default();
+    history.record(1, &review);
+    history
+}
+
+fn unresolved_of(history: &History) -> String {
+    let mut out = String::new();
+    context::unresolved(&mut out, &history.inventory());
+    out
 }
 
 fn assert_implementer_policy(prompt: &str) {
@@ -231,17 +251,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
     assert!(!prompt.contains("git diff"), "{prompt}");
     assert!(prompt.contains("orbit_review_read"), "{prompt}");
 
-    review(
-        group.id,
-        group.id,
-        json!({
-            "verdict": "changes_requested",
-            "commit": REJECTED,
-            "blocking_findings": [{"category": "regression", "description": "Empty carts crash."}],
-        }),
-    )
-    .await;
-    let rejected = commit(REJECTED);
+    let history = reviewed_once("Empty carts crash.");
     let rereview = queue_with(
         &group,
         Role::Reviewer,
@@ -252,7 +262,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
             round: false,
             merge_base: None,
             conflict_scope: context::ConflictScope::Draft,
-            rejected: Some(&rejected),
+            history: Some(&history),
             prior_approved: None,
             check: None,
         },
@@ -265,9 +275,13 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
         "{prompt}"
     );
     assert!(
-        prompt.contains(&format!(
-            "Blocking findings on {REJECTED}:\n  - [regression] Empty carts crash."
-        )),
+        prompt.contains(&format!("- Repair diff: {REJECTED}..{CANDIDATE}\n")),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(
+            "- Unresolved findings (1). New ones start at F2:\n  - F1 [regression] Empty carts crash.\n    Resolved when: An empty cart renders.\n"
+        ),
         "{prompt}"
     );
 }
@@ -661,17 +675,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     }
 
     // A re-review and a correction round's review state the check as it settled, with its output.
-    review(
-        group.id,
-        group.id,
-        json!({
-            "verdict": "changes_requested",
-            "commit": REJECTED,
-            "blocking_findings": [{"category": "regression", "description": "Empty carts crash."}],
-        }),
-    )
-    .await;
-    let rejected = commit(REJECTED);
+    let history = reviewed_once("Empty carts crash.");
     let current = live(
         task_checks::Kind::Command,
         Checked {
@@ -688,7 +692,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
             round: false,
             merge_base: None,
             conflict_scope: context::ConflictScope::Draft,
-            rejected: Some(&rejected),
+            history: Some(&history),
             prior_approved: None,
             check: Some(&current),
         },
@@ -696,7 +700,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
             round: true,
             merge_base: None,
             conflict_scope: context::ConflictScope::Draft,
-            rejected: None,
+            history: None,
             prior_approved: None,
             check: Some(&current),
         },
@@ -908,22 +912,19 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
                 task_check,
                 candidate: Some(commit(CANDIDATE)),
                 check: check.clone(),
-                rejected: rejected.then(|| {
-                    (
-                        commit(REJECTED),
-                        vec![Finding {
-                            category: crate::receipt::Category::Regression,
-                            description: "synthetic-untrusted-finding-text".into(),
-                        }],
-                    )
-                }),
+                reviewed: rejected.then(|| commit(REJECTED)),
+                unresolved: if rejected {
+                    unresolved_of(&reviewed_once("synthetic-untrusted-finding-text"))
+                } else {
+                    String::new()
+                },
                 ..context::Facts::default()
             };
 
             let first = context::render(&make_facts(false));
             let first_policy = policy(&first);
             assert!(first_policy.contains("Request changes only for a blocking defect"));
-            assert!(!first_policy.contains("- Re-review:"));
+            assert!(!first_policy.contains("- Repair review:"));
             // Round 1 finds consumers the diff does not show and reads the version before the change.
             for expected in [
                 "- First review: before the verdict, trace each changed name, file and contract",
@@ -947,14 +948,18 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             let rereview = context::render(&make_facts(true));
             let rereview_policy = policy(&rereview);
             assert!(rereview_policy.contains("Request changes only for a blocking defect"));
-            assert!(rereview_policy.contains("- Re-review:"));
+            assert!(rereview_policy.contains("- Repair review:"));
             // A repair review may look around, but keeps its scope.
             assert!(rereview_policy.contains("use view paths, search or file to check callers"));
             assert!(rereview_policy.contains(REPAIR_CONTEXT));
-            assert!(rereview_policy.contains("Do not reopen settled choices"));
+            assert!(
+                rereview_policy.contains("reopen settled choices or expand acceptance criteria")
+            );
             assert!(!rereview_policy.contains("- First review:"));
-            assert!(rereview_policy.contains("start with the listed findings and the Repair diff"));
-            assert!(rereview_policy.contains("If a listed finding does not meet this bar"));
+            assert!(rereview_policy.contains(
+                "decide only the unresolved findings and the regressions this repair introduced or exposed"
+            ));
+            assert!(rereview_policy.contains("one finding_outcomes entry with evidence"));
             assert!(!rereview_policy.contains("synthetic-untrusted-finding-text"));
             assert!(rereview.contains("synthetic-untrusted-finding-text"));
             assert_eq!(
@@ -968,6 +973,7 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
 
 #[test]
 fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
+    // The longest policy: an approved head's conflict, and a new loop that still has findings to decide.
     let incoming_base = commit("9999999999999999999999999999999999999999");
     let passed_check = live(
         task_checks::Kind::Command,
@@ -988,13 +994,7 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         merge_base: Some(incoming_base.clone()),
         conflict_scope: context::ConflictScope::PriorApproved,
         candidate: Some(commit(CANDIDATE)),
-        rejected: Some((
-            commit(REJECTED),
-            vec![Finding {
-                category: crate::receipt::Category::Regression,
-                description: "prior finding".into(),
-            }],
-        )),
+        unresolved: unresolved_of(&reviewed_once("prior finding")),
         check: Some(passed_check),
         ..context::Facts::default()
     };
@@ -1025,7 +1025,14 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         rendered_policy.contains("do not block on pre-existing defects inherited unchanged"),
         "{rendered_policy}"
     );
-    // Re-review forbids drip-feeding non-catastrophic pre-existing defects.
+    // A repair review of the same conflict decides the repair, not the whole incoming base diff again.
+    let repair = context::render(&Facts {
+        reviewed: Some(commit(REJECTED)),
+        ..facts
+    });
+    assert!(!policy(&repair).contains("- Conflict review:"), "{repair}");
+    assert!(policy(&repair).contains("leaves out proven changes of the base branch"));
+    // No review forbids more than the brief: no drip-feeding of pre-existing defects.
     assert!(
         !rendered_policy.contains("routine failure of an existing requirement"),
         "{rendered_policy}"
@@ -1084,18 +1091,164 @@ fn post_approval_ci_fix_review_is_scoped_to_the_diff_since_approval() {
             ] {
                 assert!(rules.contains(expected), "{expected}\n{rules}");
             }
-            assert!(!rules.contains("- Re-review:"), "{rules}");
+            assert!(!rules.contains("- Repair review:"), "{rules}");
             assert!(!rules.contains("- First review:"), "{rules}");
         }
     }
     let first = context::render(&facts(false, None));
     let rereview = context::render(&Facts {
-        rejected: Some((commit(REJECTED), Vec::new())),
+        reviewed: Some(commit(REJECTED)),
         ..facts(false, None)
     });
     for prompt in [&first, &rereview] {
         assert!(!prompt.contains("Post-approval CI fix"), "{prompt}");
     }
     assert!(!first.contains("Repair diff:"), "{first}");
-    assert!(policy(&rereview).contains("- Re-review:"), "{rereview}");
+    assert!(policy(&rereview).contains("- Repair review:"), "{rereview}");
+}
+
+/// The first review covers the whole change. Each later one starts at the commit the review before it read, keeps only
+/// the findings still unresolved and survives a reload; neither the task base nor a red CI base takes its place.
+#[laravel::test(app = super::wake_tests::app)]
+async fn repair_review_uses_previous_reviewed_head(_app: Application) {
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let mut sent = Vec::new();
+    let mut prompts = Vec::new();
+    let verdicts = [
+        blocked(
+            &sha(1),
+            &[],
+            &[
+                blocker("F1", "Totals are wrong."),
+                blocker("F2", "Empty carts crash."),
+                blocker("F3", "Taxes are lost."),
+            ],
+        ),
+        blocked(
+            &sha(2),
+            &[
+                ("F1", "resolved"),
+                ("F2", "still_blocking"),
+                ("F3", "resolved"),
+            ],
+            &[],
+        ),
+    ];
+    for n in 1..=3u8 {
+        checked(task, &n.to_string(), &sha(n)).await;
+        if n == 2 {
+            // Red CI on an older approved head must not displace the reviewed endpoint.
+            let mut workflow = store::workflow(task).await.unwrap().unwrap();
+            workflow.feedback_base = Some(sha(9));
+            workflow.feedback_source = Some(FeedbackSource::Checks(sha(9)).key());
+            feedback::append(
+                task,
+                &FeedbackSource::Checks(sha(9)).key(),
+                "unit_test failed",
+            )
+            .await
+            .unwrap();
+            store::save(task, &workflow).await.unwrap();
+        }
+        prompts.push(reviewer_turn(task).await.2);
+        publish(task, &sha(n)).await;
+        // What a restart reads is all the next review needs.
+        let saved = json!(store::workflow(task).await.unwrap().unwrap()).to_string();
+        store::save(task, &serde_json::from_str(&saved).unwrap())
+            .await
+            .unwrap();
+        resume(&host, task).await.unwrap();
+        sent.push(
+            fake.review_scopes
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .repair
+                .clone(),
+        );
+        if let Some(verdict) = verdicts.get(usize::from(n) - 1) {
+            answer(task, verdict).await;
+            assert!(
+                tasks::transaction(return_findings(task, &sha(n), None))
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+    assert_eq!(sent, [None, Some(sha(1)), Some(sha(2))]);
+    assert!(prompts[0].contains("- First review:") && !prompts[0].contains("Repair diff:"));
+    for (prompt, from, to) in [(&prompts[1], 1, 2), (&prompts[2], 2, 3)] {
+        let scope = format!(
+            "- Repair diff: {}..{}\n",
+            sha(from).as_str(),
+            sha(to).as_str()
+        );
+        assert!(prompt.contains(&scope), "{prompt}");
+        assert!(!prompt.contains("- First review:"), "{prompt}");
+    }
+    assert!(prompts[1].contains("- Unresolved findings (3). New ones start at F4:"));
+    assert!(prompts[2].contains("- Unresolved findings (1). New ones start at F4:"));
+    assert!(prompts[2].contains("- F2 [regression] Empty carts crash.\n    Resolved when: "));
+    for resolved in ["Totals are wrong.", "Taxes are lost."] {
+        assert!(!prompts[2].contains(resolved), "{}", prompts[2]);
+    }
+    answer(task, &approve_resolved(&sha(3), &["F2"])).await;
+    let done = store::workflow(task).await.unwrap().unwrap();
+    assert!(done.review.draft.is_some_and(|draft| draft.reviewed));
+
+    // The evidence keeps the IDs, criteria and decisions of every review, flattened too.
+    let evidence = crate::evidence::of(task, None).await.unwrap();
+    let raised: Vec<_> = evidence["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["id"].as_str().unwrap(),
+                finding["commit"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let (one, two) = (sha(1), sha(2));
+    let (one, two) = (one.as_str(), two.as_str());
+    assert_eq!(raised, [("F1", one), ("F2", one), ("F3", one), ("F2", two)]);
+    assert_eq!(
+        evidence["findings"][3]["resolution_condition"],
+        "Empty carts crash. no longer happens."
+    );
+    assert_eq!(evidence["findings"][3]["repair_regression"], Value::Null);
+    assert_eq!(evidence["reviews"][1]["blocking_findings"][0]["id"], "F2");
+    assert_eq!(
+        evidence["reviews"][2]["finding_outcomes"][0]["outcome"],
+        "resolved"
+    );
+}
+
+/// A repair whose earlier findings cannot be read is never sent for review: the task asks for attention and no round is
+/// spent.
+#[laravel::test(app = super::wake_tests::app)]
+async fn an_incomplete_inventory_needs_attention_without_a_review(_app: Application) {
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    checked(task, "1", &sha(2)).await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.review.delivery = None;
+    workflow.review.rejected = Some(sha(1));
+    // Saved by an earlier version, and the receipt it names is gone.
+    workflow.keeps_history = false;
+    store::save(task, &workflow).await.unwrap();
+    resume(&host, task).await.unwrap();
+    let (reason, message) = guard::flagged(task).await.unwrap();
+    assert_eq!(reason, "turn_failed");
+    assert!(
+        message.contains("No review was started or counted"),
+        "{message}"
+    );
+    assert!(fake.review_scopes.lock().unwrap().is_empty());
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(workflow.review.history.completed(), 1);
 }

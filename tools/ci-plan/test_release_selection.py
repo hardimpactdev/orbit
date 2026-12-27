@@ -507,7 +507,7 @@ class ScenarioTests(unittest.TestCase):
                             (path, result["uncertainties"]))
         # Classified package files outside the targets stay empty: prose, tests, tools and named lists.
         self.assertSelects(select("conn/apps/gpui/crates/conn-assets/README.md",
-                                  "conn/apps/server/crates/conn-engine/tools/t3-fixture-replay/check.mjs",
+                                  "conn/apps/server/crates/conn-engine/tools/fixture-replay/check.mjs",
                                   "conn/apps/server/crates/conn-mcp/tools.implemented",
                                   "conn/apps/gpui/crates/conn-assets/tests/new_test.rs",
                                   "contracts/target-notices/LICENSE"), set())

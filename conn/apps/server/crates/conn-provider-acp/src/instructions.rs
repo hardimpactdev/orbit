@@ -1,6 +1,6 @@
 // Conn maintains this file by hand. Cover changes with a regression test.
 
-/// The text before the user's prompt in `t3AcpPromptWithInstructions`, per
+/// The text before the user's prompt in upstream's prompt builder, per
 /// (plan mode, has the conn MCP server, has device tools).
 pub(crate) const PROMPT_PREFIXES: &[(bool, bool, bool, &str)] = &[
     (false, false, false, r#"<conn_instructions>

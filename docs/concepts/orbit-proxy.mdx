@@ -50,6 +50,14 @@ Both doors check each request against the current revision. The agent holds a lo
 - If any Instance on the node has a restricted policy, the internet door returns `403 egress.identity_unavailable` for an unknown owner or a missing, unreadable or stale list. With no restrictions it still allows public IPv4 destinations.
 - Guest headers cannot change the caller's identity.
 
+### Image builds
+
+A Linux host builds its Instance image in a container that belongs to no Instance. The agent lists that container as the builder, a separate kind of owner, so it can fetch public packages while other Instances on the host are restricted.
+
+- **Proof:** The agent lists the builder only while it runs that build, and only when Incus reports the expected project, reserved name, build mark, running state and exactly one IPv4 address on the guarded bridge. The build waits for this before its first fetch and fails with `image.builder_unadmitted` if it cannot be shown.
+- **Reach:** The internet door gives the builder public IPv4 destinations with the same name and address checks as any Instance. Allow lists do not apply to it. The Orbit-services door refuses it.
+- **End:** The agent removes the builder before it stops the container, and whenever the build fails. If the agent exits or loses its Incus subscription, the whole list becomes unavailable. The build mark alone grants nothing, so neither the published image nor the next container at that address has the access.
+
 ## Egress allow lists
 
 The Hub decides which public domains an Instance may reach through the internet door. The Hub combines two lists.

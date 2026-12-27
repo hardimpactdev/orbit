@@ -430,7 +430,7 @@ impl Tools {
 
 fn unexpected(tool: &str) -> Exit {
     Exit::fail(format!(
-        "The server sent an unexpected {tool} result. Update the t3 CLI to match the server."
+        "The server sent an unexpected {tool} result. Update the conn-server CLI to match the server."
     ))
 }
 
@@ -615,7 +615,7 @@ impl McpClient {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let id = format!("t3-cli-{}", self.next_id);
+        let id = format!("conn-cli-{}", self.next_id);
         self.next_id += 1;
         let payloads =
             self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;

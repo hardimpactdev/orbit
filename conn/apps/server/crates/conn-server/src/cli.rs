@@ -1,4 +1,4 @@
-//! The command line, with the names the TypeScript `t3` binary uses where Orbit, Conn desktop
+//! The command line, with the names the upstream binary uses where Orbit, Conn desktop
 //! or scripts call them (`apps/server/src/cli/*.ts`; see `DROP-IN.md`). Hand-parsed: a parser
 //! crate costs more binary than this whole file.
 
@@ -269,6 +269,16 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// The host, and the port when one is named: the flags, else `CONN_HOST` and `CONN_PORT`.
+fn host_and_port(args: &Args, env: impl Fn(&str) -> Option<String>) -> (String, Option<String>) {
+    (
+        args.value("--host")
+            .or_else(|| env("CONN_HOST"))
+            .unwrap_or_else(|| "127.0.0.1".into()),
+        args.value("--port").or_else(|| env("CONN_PORT")),
+    )
+}
+
 /// Reads a command line (without the program name).
 pub fn parse(raw: Vec<String>) -> Result<Command, String> {
     let args = Args::parse(raw)?;
@@ -290,7 +300,9 @@ pub fn parse(raw: Vec<String>) -> Result<Command, String> {
                 state_dir,
                 scopes: args.scopes()?,
                 ttl_ms: args.ttl(PAIRING_CODE_TTL_MS)?,
-                label: args.value("--label").unwrap_or_else(|| "t3 pair".into()),
+                label: args
+                    .value("--label")
+                    .unwrap_or_else(|| "conn-server pair".into()),
             })
         }
         ["auth", "pairing", "create"] => {
@@ -466,11 +478,8 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
             .parse()
             .map_err(|_| format!("--listen takes host:port, not `{listen}`"))?,
         None => {
-            let host = args
-                .value("--host")
-                .or_else(|| env("CONN_HOST"))
-                .unwrap_or_else(|| "127.0.0.1".into());
-            let port = match args.value("--port").or_else(|| env("CONN_PORT")) {
+            let (host, port) = host_and_port(args, env);
+            let port = match port {
                 Some(port) => port.parse().map_err(|_| format!("invalid port `{port}`"))?,
                 None => free_port(&host, DEFAULT_PORT),
             };
@@ -601,7 +610,7 @@ fn run_inner(command: Command) -> Result<(), String> {
     match command {
         Command::Help => print(format!("{USAGE}\n")),
         Command::Version => print(format!(
-            "conn-server {} (T3 server {} contract, contract digest {})\n",
+            "conn-server {} (upstream server {} contract, contract digest {})\n",
             env!("CARGO_PKG_VERSION"),
             crate::environment::CONTRACT_SERVER_VERSION,
             conn_contract::contract_digest()
@@ -874,6 +883,23 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Only `CONN_HOST` and `CONN_PORT` place the server, whatever else is set.
+    #[test]
+    fn no_other_variable_names_the_host_or_port() {
+        let args = Args::parse(vec!["serve".into()]).unwrap();
+        let retired = |name: &str| (!name.starts_with("CONN_")).then(|| "4100".into());
+        assert_eq!(host_and_port(&args, retired), ("127.0.0.1".into(), None));
+        let current = |name: &str| match name {
+            "CONN_HOST" => Some("192.0.2.4".into()),
+            "CONN_PORT" => Some("4200".into()),
+            _ => Some("4100".into()),
+        };
+        assert_eq!(
+            host_and_port(&args, current),
+            ("192.0.2.4".into(), Some("4200".into()))
+        );
     }
 
     #[test]

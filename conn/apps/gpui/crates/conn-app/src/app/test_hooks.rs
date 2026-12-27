@@ -241,6 +241,18 @@ impl ConnMacApp {
         self.right_panel.read(cx).browser_handle(id, cx)
     }
 
+    /// The browser tabs of `owner`'s thread, shown or parked.
+    pub(crate) fn browser_tabs_of_for_test(
+        &self,
+        owner: &conn_state::PanelOwner,
+    ) -> Vec<conn_state::BrowserTabId> {
+        self.thread_panels
+            .all_browser_tabs(&self.right_panel_tabs)
+            .into_iter()
+            .filter_map(|(tab_owner, id)| (tab_owner == *owner).then_some(id))
+            .collect()
+    }
+
     /// The address browser tab `id` loads, once its browser exists.
     pub(crate) fn browser_target_for_test(
         &self,
