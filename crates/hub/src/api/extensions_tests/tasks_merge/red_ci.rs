@@ -4,7 +4,7 @@
 
 use axum::http::Method;
 
-use super::actions::{Peer, failed, failed_all, failed_unittest, scope};
+use super::actions::{Peer, failed, failed_all, failed_gpui, failed_short, failed_unittest, scope};
 use super::conflict::problem;
 use super::reconcile::tick;
 use super::webhook::{
@@ -1991,6 +1991,21 @@ async fn attribution_uses_consumers_and_recent_peers() {
             peers,
             ..consumer()
         };
+        // The failure it shows is on main too, but not every failure is shown.
+        let short = || super::actions::Actions {
+            raw_logs: HashMap::from([(JOB_NAME, failed_short("orbit-hub", "api::nodes::list"))]),
+            ..peers(vec![main()])
+        };
+        // The planner names the jobs of an edited workflow without a suite.
+        let workflow = |path: &'static str, job: &str| {
+            let mut edited = scope(&[path], &[], &[]);
+            edited["suites"] = json!([{"job": job, "suite": "", "prefix": ""}]);
+            super::actions::Actions {
+                files: files(&[path]),
+                scope: Some(edited),
+                ..consumer()
+            }
+        };
         // One job runs both suites. The change is an input of `test_build` alone.
         let suite = |test: &str| {
             let mut actions = disjoint();
@@ -2075,6 +2090,15 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 peers(vec![Peer::main(JOB_NAME, "##[error]exit 1\n")]),
                 "ask",
             ),
+            (
+                "a short log of main shows the same failure",
+                peers(vec![Peer::main(
+                    JOB_NAME,
+                    &failed_short("orbit-hub", "api::nodes::list"),
+                )]),
+                "ask",
+            ),
+            ("the job's own log is short", short(), "ask"),
             ("the failure is in a changed file", file(vec![]), "repair"),
             ("yet the base branch has it too", file(vec![main()]), "ask"),
             (
@@ -2112,6 +2136,19 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 "the job runs the changed suite",
                 suite("test_build.A.test_a"),
                 "repair",
+            ),
+            (
+                "it edits the workflow that tests a known package",
+                workflow(".github/workflows/rust.yml", "Rust tests ("),
+                "repair",
+            ),
+            (
+                "it edits another workflow",
+                workflow(
+                    ".github/workflows/conn-server-checks.yml",
+                    "Conn Server checks / ",
+                ),
+                "ask",
             ),
             ("a rename came from a reachable path", renamed, "ask"),
             ("both ends of a rename are prose", whole_rename, "rerun"),
@@ -2166,6 +2203,8 @@ async fn only_related_failures_reach_feedback() {
             ("conn-panel-device", "tests::hub_hosts::hub_host_reconnects_with_a_fresh_node_token"),
             ("orbit-agent", "macos::scaleset::tests::drains"),
         ];
+        // The desktop job's own runner names the package only in its target's label.
+        let gpui = failed_gpui(flaky[0].0, flaky[0].1, "crates/conn-panel-device/src/tests/hub_hosts.rs");
         let markdown = |ci: &mut super::actions::Actions| {
             ci.files = Some(vec![json!({"filename": "docs/guide.md"})]);
             ci.scope = Some(scope(&["docs/guide.md"], &[], &[]));
@@ -2177,7 +2216,7 @@ async fn only_related_failures_reach_feedback() {
         set(&github, |ci| {
             markdown(ci);
             ci.raw_logs = HashMap::from([
-                (GPUI, failed(flaky[0].0, flaky[0].1)),
+                (GPUI, gpui.clone()),
                 ("macOS agent", failed(flaky[1].0, flaky[1].1)),
             ]);
         });
@@ -2194,7 +2233,7 @@ async fn only_related_failures_reach_feedback() {
         red(vec![failure(GPUI), failure("lint"), failure("mixed"), failure("Required checks")]);
         set(&github, |ci| {
             ci.raw_logs = HashMap::from([
-                (GPUI, failed(flaky[0].0, flaky[0].1)),
+                (GPUI, gpui.clone()),
                 ("mixed", failed_all(&[("probe", "tests::own"), flaky[1]])),
             ]);
         });
@@ -2208,6 +2247,16 @@ async fn only_related_failures_reach_feedback() {
         for unrelated in ["conn-panel-device", "hub_host_reconnects", "scaleset", "Required checks"] {
             assert!(!brief.contains(unrelated), "{unrelated}: {brief}");
         }
+        waiting_again(task, &github).await;
+
+        // A log that names fewer failures than it counts is no evidence of its own. The complete job beside it still is.
+        red(vec![failure("cut"), failure("lint"), failure("Required checks")]);
+        set(&github, |ci| ci.raw_logs = HashMap::from([("cut", failed_short("probe", "tests::shown"))]));
+        read_once(&app, task).await;
+        let rounds = repairs(&s, task).await;
+        assert_eq!((rounds.len(), requested(&github)), (1, 0));
+        let brief = rounds[0]["brief"].as_str().unwrap();
+        assert!(brief.contains("probe tests::lint") && !brief.contains("tests::shown"), "{brief}");
         waiting_again(task, &github).await;
 
         // An uncertain failure: a person gets the test, job, scope and history, and no secret.
@@ -2385,6 +2434,96 @@ async fn only_related_failures_reach_feedback() {
         let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
         assert!(prompt.contains("odd failure") && prompt.contains("Fix checkout validation"), "{prompt}");
         assert_operations_hold_none_of(&[ACTIONS_TOKEN, RERUN_TOKEN, TOKEN]).await;
+    })
+    .await;
+}
+
+/// The checked commit of a conflict round waits as a draft while its round is open. A person's start gives its held
+/// failure to that round's implementer once, with the round's commits and the open findings.
+#[tokio::test]
+async fn a_held_failure_of_a_checked_conflict_draft_is_assigned_in_its_round() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        let findings = json!({"commit": HEAD, "verdict": "changes_requested",
+            "blocking_findings": [{"category": "regression", "description": "Fix checkout validation"}]});
+        db::sql("UPDATE task_handoffs SET receipt = ?3 WHERE task_id = ?1 AND commit_sha = ?2 AND kind = 'review'")
+            .unwrap()
+            .bind(task)
+            .bind(HEAD)
+            .bind(findings.to_string())
+            .statement()
+            .await
+            .unwrap();
+        let review: i64 = db::sql("SELECT MAX(id) FROM task_handoffs WHERE task_id = ?1 AND commit_sha = ?2 AND kind = 'review'")
+            .unwrap()
+            .bind(task)
+            .bind(HEAD)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        let implementer: i64 = db::sql(
+            "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+                 environment_id, conversation_id, created_at)
+             VALUES (?1, ?1, 'implementer', 'per_subtask', 'claudeAgent', 'claude-opus-5-5', 'medium', 'done',
+                 'factory-task', 'implementer', ?2) RETURNING id",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        rejected_draft(task, review, Some("Red")).await;
+        let round = json!({"head": PENDING, "base": BASE, "base_branch": "main"});
+        db::sql(
+            "UPDATE task_workflows
+             SET state = json_set(state, '$.merge_round', json(?2), '$.conflict_implementer', ?3) WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(round.to_string())
+        .bind(implementer)
+        .statement()
+        .await
+        .unwrap();
+        db::sql("UPDATE tasks SET status = 'reviewing', attention_reason = 'check_failed', attention_since = updated_at,
+                 attention_message = 'Hosted CI needs a person: tests::reconnects came back on ' || ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(HEAD)
+            .statement()
+            .await
+            .unwrap();
+        let before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
+        let (status, body) = call(&s, Method::POST, &format!("/api/v1/tasks/{task}/start"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        crate::extensions::settle_background().await;
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), before + 1);
+        let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
+        for part in ["tests::reconnects came back", "Fix checkout validation", PENDING, BASE] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
+        assert!(question(&s, task).await.is_empty());
+        let saved: String = db::sql("SELECT json_object('round', json_extract(state, '$.merge_round'),
+                 'implementer', json_extract(state, '$.conflict_implementer')) FROM task_workflows WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).unwrap(),
+            json!({"round": round, "implementer": implementer})
+        );
     })
     .await;
 }
@@ -2661,14 +2800,20 @@ async fn a_repeat_beside_a_related_failure_is_recorded_before_the_repair() {
         .await
         .unwrap();
         {
+            // One job shows both failures.
             let mut github = github.lock().unwrap();
             github.actions = vec![failure("flaky"), failure("lint"), failure("Required checks")];
-            github.ci.raw_logs = HashMap::from([("flaky", failed("conn-panel-device", "tests::reconnects"))]);
+            github.ci.raw_logs = HashMap::from([(
+                "flaky",
+                failed_all(&[("conn-panel-device", "tests::reconnects"), ("probe", "tests::own")]),
+            )]);
         }
         read_once(&app, task).await;
         let rounds = repairs(&s, task).await;
         assert_eq!((rounds.len(), requested(&github)), (1, 0));
-        assert!(!rounds[0]["brief"].as_str().unwrap().contains("tests::reconnects"));
+        let brief = rounds[0]["brief"].as_str().unwrap();
+        assert!(brief.contains("probe tests::own") && brief.contains("#### Log tail: lint"), "{brief}");
+        assert!(!brief.contains("tests::reconnects") && !brief.contains("Log tail: flaky"), "{brief}");
         let row = db::sql("SELECT repeat_head_sha, repeat_handoff_id FROM task_ci_retries WHERE state = 'held'")
             .unwrap()
             .select_one()
@@ -2786,6 +2931,30 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
             .bind(db::ts(Utc::now() - TimeDelta::hours(4))).statement().await.unwrap();
         read_once(&app, task).await;
         assert!(question(&s, task).await.contains("has not finished"));
+        waiting_again(task, &github).await;
+
+        // Its required checks failed again, but a job they do not need still waits for a runner, so the run has no result.
+        // That wait is bounded too: nothing is sent or held before the run ends.
+        red(&flake);
+        read_once(&app, task).await;
+        github.lock().unwrap().required_checks = vec![json!({"context": "Required checks", "app_id": 15368})];
+        github.lock().unwrap().actions.push(("extra", "queued", None));
+        set(&github, |ci| ci.optional = vec!["extra"]);
+        read_once(&app, task).await;
+        assert_eq!((states().await, question(&s, task).await), (vec!["pending".to_owned()], String::new()));
+        for state in ["pending", "claimed"] {
+            db::sql("UPDATE task_ci_retries SET state = ?1, updated_at = ?2").unwrap()
+                .bind(state).bind(db::ts(Utc::now() - TimeDelta::hours(4))).statement().await.unwrap();
+            read_once(&app, task).await;
+            assert_eq!((states().await, requested(&github)), (vec!["pending".to_owned()], 1), "{state}");
+            assert!(question(&s, task).await.contains("has not finished"), "{state}");
+        }
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_retry");
+        assert!(repairs(&s, task).await.is_empty());
+        github.lock().unwrap().actions.pop();
+        read_once(&app, task).await;
+        assert_eq!((states().await, requested(&github)), (vec!["held".to_owned()], 1));
+        github.lock().unwrap().required_checks.clear();
         waiting_again(task, &github).await;
 
         // The rerun fails with other errors: judged anew, but nothing runs a second time.

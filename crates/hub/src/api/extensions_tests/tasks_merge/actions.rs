@@ -108,6 +108,28 @@ pub(super) fn failed(package: &str, test: &str) -> String {
     format!("FAIL [   0.010s] {package} {test}\n##[error]Process completed with exit code 100.\n")
 }
 
+/// What Conn for Mac's parallel runner prints when `test` in `file` fails in the library of `package`.
+pub(super) fn failed_gpui(package: &str, test: &str, file: &str) -> String {
+    let label = format!("{package} (lib)");
+    let result = "test result: FAILED. 39 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s";
+    let panic = format!("thread '{test}' (81) panicked at {file}:201:5:\nnot reconnected\n");
+    format!(
+        "  [FAILED (exit 101)   1.2s] {label} — {result}\n--- output: {label} ---\n\nrunning 40 tests\ntest {test} ... FAILED\n\n\
+         failures:\n\n---- {test} stdout ----\n\n{panic}\n\nfailures:\n    {test}\n\n{result}\n\n--- end: {label} ---\n\n\
+         ==> failure recap (full output above)\nFAILED {label} (exit 101)\n  {}\n==> 1 test target(s) failed in 12.3s\n\
+         ##[error]Process completed with exit code 1.\n",
+        panic.trim_end().replace('\n', "\n  ")
+    )
+}
+
+/// The log of a run that counts one more failure than it names.
+pub(super) fn failed_short(package: &str, test: &str) -> String {
+    format!(
+        "FAIL [   0.010s] {package} {test}\nSummary [   1.000s] 9 tests run: 7 passed, 2 failed, 0 skipped\n\
+         ##[error]Process completed with exit code 100.\n"
+    )
+}
+
 /// Python's words for the unittest `test` failing.
 pub(super) fn failed_unittest(test: &str) -> String {
     format!(

@@ -447,7 +447,11 @@ impl Search<'_> {
         }
         self.logs += 1;
         let read = failed_job(self.client, run.workflow_id, job).await.ok()?;
-        if pull_request.is_none() && read.complete {
+        // A log that shows only some of its failures proves neither a match nor the absence of one.
+        if !read.complete {
+            return None;
+        }
+        if pull_request.is_none() {
             self.base_jobs.push(read.id);
         }
         let found: Vec<_> = read
@@ -481,8 +485,8 @@ impl Search<'_> {
                 });
             }
         }
-        // A log that shows only some of its failures may hide a match, and a scope that was not read an independent one.
-        (read.complete && read_scope).then_some(())
+        // A scope that was not read may be an independent one.
+        read_scope.then_some(())
     }
 }
 

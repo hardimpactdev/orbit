@@ -4007,9 +4007,10 @@ pub(crate) async fn waits_on_hosted_ci(task: i64) -> HostResult<bool> {
 }
 
 /// The published head whose hosted CI failure `group`'s attention asks a person about, when a start can still give it to
-/// the implementer: it had no repair round yet.
+/// the implementer: it had no repair round yet. A conflict round's checked commit waits as a managed draft while the
+/// round is still open; its repair goes on in that round, with the pinned commits.
 async fn unassigned_ci(group: &Row, workflow: &Workflow) -> HostResult<Option<Commit>> {
-    if !crate::pulls::asked(group) || workflow.merge_round.is_some() {
+    if !crate::pulls::asked(group) {
         return Ok(None);
     }
     let Some(head) = publish::pull_request(group.id).await?.map(|pr| pr.commit) else {
@@ -4019,7 +4020,7 @@ async fn unassigned_ci(group: &Row, workflow: &Workflow) -> HostResult<Option<Co
         (_, Some(draft)) if !draft.ready => {
             draft.head == head && (draft.reviewed || draft.needs_evidence)
         }
-        (Step::Approved(commit), _) => *commit == head,
+        (Step::Approved(commit), _) => *commit == head && workflow.merge_round.is_none(),
         _ => false,
     };
     let source = FeedbackSource::Checks(head.clone());

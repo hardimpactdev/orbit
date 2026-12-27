@@ -1404,6 +1404,78 @@ fn failure_logs_name_the_package_and_test_of_every_runner() {
     );
 }
 
+/// Conn for Mac's runner prints each failed target's output under its label, then a bounded recap. The fixture is that
+/// script's own output, which `tools/ci-plan/test_surfaces.py` compares with it.
+#[test]
+fn the_gpui_runners_labels_and_recap_name_each_package_and_test() {
+    let fixture = include_str!("testdata/gpui-runner.txt");
+    let case = |name: &str| {
+        let (_, rest) = fixture.split_once(&format!("=== {name}\n")).unwrap();
+        rest.split("\n=== ").next().unwrap()
+    };
+    // What is left when the excerpt starts after the targets' own output.
+    let recap = |name: &str| {
+        let log = case(name);
+        &log[log.find("==> failure recap").unwrap()..]
+    };
+    let read = |log: &str| {
+        let read = failure_log::read(log);
+        let found: Vec<_> = read
+            .found
+            .iter()
+            .map(|f| format!("{}|{}|{}", f.suite, f.identity, f.files.join(",")))
+            .collect();
+        (found, read.complete)
+    };
+    let device = "conn-panel-device|tests::hub_hosts::hub_host_reconnects|crates/conn-panel-device/src/tests/hub_hosts.rs";
+    let crash = "conn-cef-host|conn-cef-host :: live_cef (test) panic in crates/conn-cef-host/tests/live_cef.rs|crates/conn-cef-host/tests/live_cef.rs";
+    for log in [case("one"), recap("one")] {
+        assert_eq!(read(log), (vec![device.to_owned()], true));
+    }
+    for log in [case("crash"), recap("crash")] {
+        assert_eq!(read(log), (vec![crash.to_owned()], true));
+    }
+
+    // The output names all 31 tests. The recap says that it left some out, so on its own it is short.
+    let (found, complete) = read(case("many"));
+    assert_eq!((found.len(), complete), (31, true));
+    assert!(found.contains(&device.to_owned()));
+    let (found, complete) = read(recap("many"));
+    assert!(found.contains(&device.to_owned()) && !complete, "{found:?}");
+
+    // Eighteen targets: the recap names the last ten only by label.
+    let (found, complete) = read(case("crowd"));
+    assert_eq!((found.len(), complete), (54, true));
+    let (found, complete) = read(recap("crowd"));
+    assert_eq!((found.len(), complete), (24, false));
+
+    // Only Cargo's own hint names a doctest's package, and the recap does not repeat it.
+    let (found, complete) = read(case("doctest"));
+    assert_eq!(
+        (found, complete),
+        (
+            vec!["conn-ui|crates/conn-ui/src/lib.rs - button|crates/conn-ui/src/lib.rs".to_owned()],
+            true
+        )
+    );
+    assert!(!read(recap("doctest")).1);
+
+    // The excerpt left out the middle of the failed output, where one target ends and the next starts.
+    let cut = case("many").replacen(
+        "--- end: conn-panel-device (lib) ---",
+        "... [backtrace omitted] ...",
+        1,
+    );
+    let (found, _) = read(&cut);
+    assert!(
+        found
+            .iter()
+            .filter(|f| f.starts_with("conn-app|"))
+            .all(|f| f.contains("|tests::many::")),
+        "{found:?}"
+    );
+}
+
 /// A job that stopped before the checkout ran no repository code, but only a named outage makes that GitHub's doing.
 #[laravel::test(app = crate::app::testing)]
 async fn only_a_named_outage_before_the_checkout_is_infrastructure() {

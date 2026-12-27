@@ -184,10 +184,10 @@ sequenceDiagram
       G->>GH: Read the failed jobs of this run attempt<br/>jobs · log tails · planner scope · changed files
       %%> Checks:
       %%> - Each failed check must be a job of GitHub Actions App 15368 in the latest attempt of its run, on this head, with the same name and conclusion. A rerun during the read discards it.
-      %%> - A failure's identity is its workflow, job without shard number, platform, package and test or compiler error, taken from the redacted log. A check counts when the base branch requires it from its App, or when a required summary needs it by the planner's own list. An optional one is left out, and one nothing ties to a required check is uncertain. A summary job, a bare exit code or a log that shows fewer failures than it counts gives none.
+      %%> - A failure's identity is its workflow, job without shard number, platform, package and test or compiler error, taken from the redacted log. A check counts when the base branch requires it from its App, or when a required summary needs it by the planner's own list. An optional one is left out, and one nothing ties to a required check is uncertain. A summary job or a bare exit code gives none. A log that shows fewer failures than it counts is only shown to a person: nothing in it decides whose a failure is, matches another run or counts as a repeat.
       %%> - The `Plan` job of `ci.yml` publishes the scope (`ci-scope-v1-attempt-<n>`): the packages and test suites the whole diff can break, and the jobs `Required checks` needs. A job's name never relates a failure: one job runs several suites. The scope follows packages, through normal, build and dev consumers in both products. The Hub reads it as data of at most 256 KiB and never runs pull request code.
       %%> - The scope must name this repository, workflow, run, attempt and head, hold every path GitHub lists for the pull request (both ends of a rename, deletions), and match the parents and tree of the tested merge commit. Otherwise there is no scope.
-      %%> - A change to `.github/`, `tools/ci-plan/` or `monorepo/` relates to the planning jobs and the workflow it edits. Its own scope never proves a failure unrelated.
+      %%> - A change to `.github/`, `tools/ci-plan/` or `monorepo/` relates to the planning jobs and to every failure in the workflow it edits, one of a known package too. Its own scope never proves a failure unrelated.
       G->>GH: Look for the same failures in other work<br/>last 24 hours · on demand
       %%> Checks:
       %%> - A failure on a push to the base branch counts, and one of another pull request whose own verified scope cannot reach it. Failed attempts that a rerun turned green count.
@@ -214,7 +214,7 @@ sequenceDiagram
         %%> - Before the claim, confirm the publication, the live head and base and that no other attention holds the task. `last_admission_refusal` is `tasks.pr_merge.ci_retry` until it settles.
         G->>GH: Run the failed jobs of that attempt again, once<br/>actions write · this repository only
         %%> - The run is read again first. A newer attempt sends nothing. One attributed job runs again alone. Several run as every failed job of the attempt, so another failed job refuses the rerun.
-        %%> - No duplicate event, timeout or Hub restart repeats the request. A refused, unanswered or unfinished rerun (three hours) flags needs_attention.
+        %%> - No duplicate event, timeout or Hub restart repeats the request. A refused, unanswered or unfinished rerun (three hours, also while only a job that no required check needs still runs) flags needs_attention.
         alt green
           G->>D: Clear the rerun · continue as for any green head
         else the same failure in a newer completed attempt

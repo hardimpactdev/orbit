@@ -9,8 +9,8 @@ use chrono::{TimeDelta, Utc};
 use orbit_extension::{
     Host,
     ci::{
-        CiScope, FailedAttempt, FailedCheckRun, FailureHistory, FailureHistoryQuery, FailurePeer,
-        FailureSignature, JobFailure,
+        CiScope, FailedAttempt, FailedCheckRun, FailedJob, FailureHistory, FailureHistoryQuery,
+        FailurePeer, FailureSignature, JobFailure,
     },
 };
 
@@ -115,6 +115,8 @@ pub(super) struct Attribution {
     pub required: BTreeSet<(String, Option<u64>)>,
     /// The failed jobs of the base branch that every identified failure was compared with in full.
     pub base_jobs: BTreeSet<u64>,
+    /// The jobs that also have a failure which was taken out of `findings`, so their log is not the task's alone.
+    pub mixed: BTreeSet<Option<u64>>,
 }
 
 impl Attribution {
@@ -172,7 +174,9 @@ impl Attribution {
             .iter()
             .filter(|finding| finding.job == check.job && finding.check == check.name)
             .peekable();
-        findings.peek().is_some() && findings.all(|finding| finding.whose == Whose::Related)
+        !self.mixed.contains(&check.job)
+            && findings.peek().is_some()
+            && findings.all(|finding| finding.whose == Whose::Related)
     }
 
     /// The failures as evidence for a person: what failed, its job, and why it is whose. The logs were redacted before
@@ -294,8 +298,8 @@ async fn compare(
     // The jobs whose own output says what failed.
     let mut judged = Vec::new();
     for job in &attempt.jobs {
-        let mut unknown = |why| {
-            let finding = Finding::unknown(&job.name, Some(attempt.run), Some(job.id), why);
+        let mut unknown = |why: String| {
+            let finding = Finding::unknown(&job.name, Some(attempt.run), Some(job.id), &why);
             result.findings.push(finding);
         };
         let check = (job.name.clone(), Some(job.id));
@@ -304,7 +308,7 @@ async fn compare(
                 Some(true) => _ = result.required.insert(check),
                 Some(false) => continue,
                 None => {
-                    unknown("nothing shows that a required check needs this job");
+                    unknown("nothing shows that a required check needs this job".to_owned());
                     continue;
                 }
             }
@@ -323,7 +327,12 @@ async fn compare(
                 )
             });
         } else if cut_off {
-            unknown("the job was cut off, and nothing shows that no repository code ran");
+            unknown(
+                "the job was cut off, and nothing shows that no repository code ran".to_owned(),
+            );
+        } else if !job.complete {
+            // What it shows is for a person only: the failures it leaves out decide as much.
+            unknown(short(job));
         } else {
             judged.push(job);
         }
@@ -405,15 +414,24 @@ async fn compare(
                 compared: listed == Compared::InFull,
             });
         }
-        if !job.complete {
-            result.findings.push(Finding::unknown(
-                &job.name,
-                Some(attempt.run),
-                Some(job.id),
-                "the log names fewer failures than the job had",
-            ));
-        }
     }
+}
+
+/// Why a job whose log does not name every failure is not judged, with what the log shows.
+fn short(job: &FailedJob) -> String {
+    const SHOWN: usize = 5;
+    let mut why = "the log names fewer failures than the job had".to_owned();
+    for (index, failure) in job.failures.iter().take(SHOWN).enumerate() {
+        let signature = &failure.signature;
+        let _ = write!(
+            why,
+            "{} {} {}",
+            if index == 0 { "; it shows" } else { "," },
+            signature.suite,
+            signature.identity
+        );
+    }
+    why
 }
 
 /// Whether the recent runs of other work were read in full. A read that failed or was cut proves no absence.
@@ -580,6 +598,14 @@ fn relate(change: &Change, job: &str, failure: &JobFailure) -> Relation {
             "{suite}, which builds or tests against a changed package"
         ));
     }
+    // The change edits the workflow that runs this job, so it can break whatever runs there, a known package too.
+    if scope
+        .suites
+        .iter()
+        .any(|entry| entry.suite.is_empty() && names(&entry.job, job))
+    {
+        return Relation::Reaches(format!("{job}, whose workflow it edits"));
+    }
     if scope.known.contains(suite) {
         // A planner cannot vouch for the change that edits it.
         return if change.planner {
@@ -595,7 +621,7 @@ fn relate(change: &Change, job: &str, failure: &JobFailure) -> Relation {
     // A job can run several suites, so its name never relates a failure to the change.
     let tests_change = scope.suites.iter().any(|entry| {
         names(&entry.job, job)
-            && (entry.suite.is_empty() || entry.suite == *suite)
+            && entry.suite == *suite
             && failure.signature.identity.starts_with(&entry.prefix)
     });
     if tests_change {

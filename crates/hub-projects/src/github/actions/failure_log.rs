@@ -1,5 +1,6 @@
 //! The failures a job's redacted log excerpt names, each as a stable suite and identity. It reads the formats this
-//! repository's checks print: nextest, libtest, rustc, clippy, rustfmt, Python's unittest, Swift, TypeScript and Bun.
+//! repository's checks print: nextest, libtest, Conn for Mac's parallel test runner
+//! (`conn/apps/gpui/scripts/run-tests-parallel.py`), rustc, clippy, rustfmt, Python's unittest, Swift, TypeScript and Bun.
 //! Anything else leaves the job incomplete, so nobody takes a bare exit code for an identity.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,9 @@ struct Reader {
     unnamed_short: bool,
     crate_name: Option<String>,
     in_failures: bool,
+    /// Names from before a gap in the excerpt, which may belong to another target than those after it.
+    before_gap: BTreeSet<String>,
+    runner: Runner,
     panics: Vec<(String, String)>,
     /// The error a `-->` line locates, and the errors that wait for `could not compile`.
     error: Option<String>,
@@ -73,6 +77,50 @@ struct Reader {
     python_seen: usize,
     bun_file: Option<String>,
     bun_seen: usize,
+}
+
+/// Where [`super::excerpt_with_diagnostic_head`] left lines out.
+const GAP: &str = "... [backtrace omitted] ...";
+/// The runner's recap (`RECAP_BYTES`, `TIMESTAMP_BYTES`). Past half of it, a target's tests may have been left out
+/// without a word.
+const RECAP_BYTES: usize = 3000;
+const TIMESTAMP_BYTES: usize = 29;
+
+/// What the parallel runner says about its failed targets: the whole output of each, then a bounded recap.
+#[derive(Default)]
+struct Runner {
+    targets: BTreeMap<String, Target>,
+    /// How many failed targets the recap counts.
+    counted: Option<usize>,
+    /// The failures the output read now counts in its own `test result` lines.
+    results: Option<usize>,
+    /// Whether Cargo named the package of the doctests read now.
+    named: bool,
+    recap: bool,
+    recap_bytes: usize,
+    /// The target the recap describes, and whether its last line named a test.
+    current: Option<String>,
+    headed: bool,
+}
+
+/// One failed target.
+#[derive(Default)]
+struct Target {
+    tests: BTreeSet<String>,
+    counted: Option<usize>,
+    /// The recap listed every test it did not show.
+    listed: bool,
+    /// The recap says that it left tests out, or cut a name.
+    cut: bool,
+    /// Where a target without named tests panicked.
+    crash: Option<String>,
+    /// Its doctests were already added with the package Cargo named.
+    added: bool,
+}
+
+/// Whether a panicking thread's name is the runtime's, not a test's.
+fn runtime_thread(name: &str) -> bool {
+    name == "main" || name == "<unnamed>" || name.starts_with("tokio-")
 }
 
 /// Reads `log`, a redacted excerpt that ends at the job's last error.
@@ -90,6 +138,16 @@ impl Reader {
         self.outage |= names(&OUTAGES);
         self.misconfigured |= names(&MISCONFIGURED);
         let text = line.trim();
+        if text == GAP {
+            self.before_gap.append(&mut self.names);
+            self.before_gap.append(&mut self.unnamed);
+            self.runner.results = None;
+            self.runner.named = false;
+            return;
+        }
+        if self.runner_line(line, text) {
+            return;
+        }
         if self.nextest_line(text)
             || self.libtest_line(line, text)
             || self.rustc_line(text)
@@ -104,6 +162,173 @@ impl Reader {
     fn add(&mut self, suite: &str, identity: &str, file: Option<String>) {
         let key = (suite.to_owned(), bounded(identity));
         self.found.entry(key).or_default().extend(file);
+    }
+
+    fn runner_line(&mut self, line: &str, text: &str) -> bool {
+        let framed = |start: &str| text.strip_prefix(start)?.strip_suffix(" ---");
+        if framed("--- output: ").is_some() {
+            self.start_target();
+            return true;
+        }
+        if let Some(label) = framed("--- end: ") {
+            let mut tests = std::mem::take(&mut self.names);
+            tests.append(&mut self.unnamed);
+            let (results, named) = (self.runner.results, self.runner.named);
+            let target = self.runner.targets.entry(label.to_owned()).or_default();
+            target.tests.append(&mut tests);
+            target.counted = target.counted.max(results);
+            target.added |= named;
+            self.start_target();
+            return true;
+        }
+        // `[FAILED (exit 101)   1.2s] <label> — test result: FAILED. 39 passed; 1 failed; …`
+        if text.starts_with("[FAILED (exit ")
+            && let Some((_, rest)) = text.split_once("s] ")
+        {
+            let (label, result) = rest.split_once(" — ").unwrap_or((rest, ""));
+            let target = self.runner.targets.entry(label.to_owned()).or_default();
+            if result.contains(" failed") {
+                target.counted = target.counted.max(Some(count(result, " failed")));
+            }
+            return true;
+        }
+        if text == "==> failure recap (full output above)" {
+            self.start_target();
+            self.runner.recap = true;
+            return true;
+        }
+        if !self.runner.recap {
+            return false;
+        }
+        self.runner.recap_bytes += line.len() + 1 + TIMESTAMP_BYTES;
+        if text.starts_with("==> ") && text.contains(" test target(s) failed") {
+            self.runner.counted = Some(count(text, " test target(s) failed"));
+            self.runner.recap = false;
+        } else if let Some((label, _)) = text
+            .strip_prefix("FAILED ")
+            .and_then(|rest| rest.rsplit_once(" (exit "))
+        {
+            self.runner.targets.entry(label.to_owned()).or_default();
+            self.runner.current = Some(label.to_owned());
+            self.runner.headed = false;
+        } else if let Some((_, labels)) = text
+            .strip_prefix("also FAILED (")
+            .and_then(|rest| rest.split_once("): "))
+        {
+            for label in without_more(labels).0.split(", ") {
+                self.runner.targets.entry(label.to_owned()).or_default();
+            }
+        } else {
+            self.recap_line(text);
+        }
+        true
+    }
+
+    /// A line under a target's label in the recap.
+    fn recap_line(&mut self, text: &str) {
+        let headed = std::mem::take(&mut self.runner.headed);
+        let Some(target) = self
+            .runner
+            .current
+            .as_ref()
+            .and_then(|label| self.runner.targets.get_mut(label))
+        else {
+            return;
+        };
+        if text.starts_with("---- ") {
+            match text
+                .strip_prefix("---- ")
+                .and_then(|rest| rest.strip_suffix(" stdout ----"))
+            {
+                Some(name) => _ = target.tests.insert(test_name(name)),
+                None => target.cut = true,
+            }
+            self.runner.headed = true;
+        } else if let Some((name, rest)) = text
+            .strip_prefix("thread '")
+            .and_then(|rest| rest.split_once('\''))
+        {
+            let file = rest
+                .split_once("panicked at ")
+                .and_then(|(_, at)| located(at));
+            if runtime_thread(name) {
+                target.crash = target.crash.take().or(file);
+            } else if !headed {
+                let name = test_name(name);
+                self.panics.extend(file.map(|file| (name.clone(), file)));
+                target.tests.insert(name);
+            }
+        } else if text.starts_with("thread '") {
+            target.cut = true;
+        } else if let Some(rest) = text.strip_prefix("not shown in full (") {
+            match rest.split_once("): ").map(|(_, names)| without_more(names)) {
+                Some((names, whole)) => {
+                    target.tests.extend(names.split(", ").map(test_name));
+                    target.listed = whole;
+                    target.cut |= !whole;
+                }
+                None => target.cut = true,
+            }
+        }
+    }
+
+    fn start_target(&mut self) {
+        self.names.clear();
+        self.unnamed.clear();
+        self.before_gap.clear();
+        self.in_failures = false;
+        self.unnamed_short = false;
+        self.runner.results = None;
+        self.runner.named = false;
+    }
+
+    /// Adds the runner's failed targets, each with its package. One whose tests are not all known leaves the job short.
+    fn finish_runner(&mut self) {
+        let runner = std::mem::take(&mut self.runner);
+        self.start_target();
+        self.short |= runner
+            .counted
+            .is_some_and(|counted| runner.targets.len() < counted);
+        let roomy = runner.recap_bytes <= RECAP_BYTES / 2;
+        for (label, target) in runner.targets {
+            if target.added {
+                continue;
+            }
+            // `<package> (lib)` or `<package> :: <target> (<kind>)`. The doctests of the workspace name no package.
+            let Some((name, kind)) = label.rsplit_once(" (") else {
+                self.short = true;
+                continue;
+            };
+            let package = name.split(" :: ").next().unwrap_or(name);
+            let library = name == package && kind == "lib)";
+            let identity = |what: &str| {
+                if library {
+                    what.to_owned()
+                } else {
+                    format!("{label} {what}")
+                }
+            };
+            for test in &target.tests {
+                self.add(package, &identity(test), None);
+            }
+            let whole = match target.counted {
+                Some(counted) => target.tests.len() >= counted,
+                None => !target.cut && (target.listed || roomy),
+            };
+            if target.tests.is_empty()
+                && target.counted.is_none()
+                && let Some(file) = &target.crash
+            {
+                self.add(
+                    package,
+                    &identity(&format!("panic in {file}")),
+                    Some(file.clone()),
+                );
+                self.short |= !whole;
+            } else {
+                self.short |= !whole || target.tests.is_empty();
+            }
+        }
     }
 
     fn nextest_line(&mut self, text: &str) -> bool {
@@ -146,7 +371,7 @@ impl Reader {
             && let Some((_, at)) = rest.split_once("panicked at ")
         {
             if let Some(file) = located(at) {
-                self.panics.push((name.to_owned(), file));
+                self.panics.push((test_name(name), file));
             }
             return true;
         }
@@ -168,7 +393,9 @@ impl Reader {
         }
         if text.starts_with("test result: FAILED") {
             self.in_failures = false;
-            self.unnamed_short |= self.names.len() < count(text, " failed");
+            let failed = count(text, " failed");
+            self.unnamed_short |= self.names.len() < failed;
+            self.runner.results = Some(self.runner.results.unwrap_or(0) + failed);
             self.unnamed.append(&mut self.names);
             return true;
         }
@@ -202,6 +429,8 @@ impl Reader {
 
     fn name_tests(&mut self, package: &str) {
         self.unnamed.append(&mut self.names);
+        self.unnamed.append(&mut self.before_gap);
+        self.runner.named = true;
         self.short |= self.unnamed_short || self.unnamed.is_empty();
         self.unnamed_short = false;
         for name in std::mem::take(&mut self.unnamed) {
@@ -349,11 +578,14 @@ impl Reader {
     }
 
     fn finish(mut self) -> Failures {
-        if self.nextest {
+        if !self.runner.targets.is_empty() {
+            self.finish_runner();
+        } else if self.nextest {
             // Each failed test's own output repeats it in libtest's words, without its package.
             self.unnamed.clear();
             self.names.clear();
-        } else if !self.unnamed.is_empty() || !self.names.is_empty() {
+        } else if !self.unnamed.is_empty() || !self.names.is_empty() || !self.before_gap.is_empty()
+        {
             let package = self.crate_name.take().unwrap_or_default();
             self.name_tests(&package);
         }
@@ -363,7 +595,12 @@ impl Reader {
             files.extend(
                 self.panics
                     .iter()
-                    .filter(|(name, _)| identity.split(' ').next_back() == Some(name.as_str()))
+                    .filter(|(name, _)| {
+                        // The identity may start with the test's target.
+                        identity
+                            .strip_suffix(bounded(name).as_str())
+                            .is_some_and(|target| target.is_empty() || target.ends_with(' '))
+                    })
                     .map(|(_, file)| file.clone()),
             );
         }
@@ -382,6 +619,20 @@ impl Reader {
             found,
             outage: self.outage && !self.misconfigured,
         }
+    }
+}
+
+/// `names` without the runner's ` and <n> more`, and whether nothing was left out.
+fn without_more(names: &str) -> (&str, bool) {
+    match names.rsplit_once(" and ") {
+        Some((shown, rest))
+            if rest
+                .strip_suffix(" more")
+                .is_some_and(|left| left.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            (shown, false)
+        }
+        _ => (names, true),
     }
 }
 

@@ -30,6 +30,7 @@ const NOTE: &str = "Hosted CI needs a person";
 /// The longest note.
 const MAX_NOTE_BYTES: usize = 6000;
 const OUTAGE_AGAIN: &str = "GitHub or its runner stopped the checks again after this head's one rerun. Run them again on GitHub once the outage is over.";
+const NOT_FINISHED: &str = "the one rerun of a failure this change did not cause has not finished. Look at the run on GitHub.";
 const NOT_GREEN: &str = "tasks.pr_merge.ci_not_green";
 
 /// Whether the task's attention is this module's own.
@@ -46,6 +47,15 @@ pub(crate) fn asked(group: &Row) -> bool {
 /// Whether other attention holds the task. This module's own never keeps CI from being read again.
 pub(crate) fn blocked(group: &Row) -> bool {
     group.attention.is_some() && !asked(group)
+}
+
+/// What GitHub shows of an open rerun that has no result yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// No attempt after the claimed one.
+    Nothing,
+    /// A newer attempt that still runs.
+    Running,
 }
 
 /// The pull request head a decision is about.
@@ -75,9 +85,18 @@ impl<'a> Target<'a> {
     }
 
     /// Asks a person about an open rerun that a newer attempt does not answer: a claim whose answer was lost, or one that
-    /// takes too long. Nothing is sent again.
-    async fn ask_if_unanswered(&self, row: &Retry) -> HostResult<()> {
-        let headline = if row.state == State::Claimed {
+    /// takes too long, also while only a job that no required check needs still runs. Nothing is sent again.
+    async fn ask_if_unanswered(&self, row: &Retry, seen: Seen) -> HostResult<()> {
+        let headline = if seen == Seen::Running {
+            if row.state == State::Claimed {
+                // The answer was lost, yet the newer attempt shows that GitHub took the request.
+                retry::settle(self.pull(), self.head.as_str(), State::Pending).await?;
+            }
+            if !row.overdue(Utc::now()) {
+                return Ok(());
+            }
+            NOT_FINISHED
+        } else if row.state == State::Claimed {
             "Orbit asked GitHub to run a failure this change did not cause once more and got no clear answer. It does not ask again. Look at the run on GitHub, and give the GitHub App Actions write access if it lacks it."
         } else if row.overdue(Utc::now()) {
             "the one rerun of a failure this change did not cause has not started. Look at the run on GitHub."
@@ -226,12 +245,7 @@ pub(super) async fn refresh(
     match row.filter(Retry::open) {
         Some(row) if row.overdue(Utc::now()) => {
             target.leave_queue().await?;
-            target
-                .ask(
-                    "the one rerun of a failure this change did not cause has not finished. Look at the run on GitHub.",
-                    &row.evidence,
-                )
-                .await
+            target.ask(NOT_FINISHED, &row.evidence).await
         }
         row => {
             if row.is_some_and(|row| row.state == State::Claimed) {
@@ -300,6 +314,9 @@ pub(super) async fn route(
     let (repeated, rest): (Vec<_>, Vec<_>) =
         attribution.findings.into_iter().partition(|f| repeats(f));
     attribution.findings = rest;
+    attribution
+        .mixed
+        .extend(repeated.iter().map(|finding| finding.job));
     let held = held.filter(|_| !repeated.is_empty());
     if let Some(held) = &held {
         // Recorded whatever else failed: a repair of something else must not leave an explanation standing that this
@@ -354,10 +371,12 @@ async fn settle(
         .values()
         .find(|read| row.precedes(read.run, read.attempt));
     let Some(newer) = newer else {
-        target.ask_if_unanswered(row).await?;
+        target.ask_if_unanswered(row, Seen::Nothing).await?;
         return Ok(false);
     };
     if !newer.completed {
+        // Its required checks can be settled while another job of the run still waits for a runner.
+        target.ask_if_unanswered(row, Seen::Running).await?;
         return Ok(false);
     }
     let repeated: Vec<FailureSignature> = attribution
@@ -439,17 +458,22 @@ pub(super) async fn infrastructure(
         let newer = attribution
             .attempts
             .values()
-            .any(|read| row.precedes(read.run, read.attempt));
+            .find(|read| row.precedes(read.run, read.attempt))
+            .map(|read| read.completed);
         // A claim is written and answered under this lock, so one still open here has lost its answer.
         let _lock = host.lock(TASKS, &red.task.to_string()).await?;
         let Some(row) = retry::read(target.pull(), red.head).await? else {
             return Ok(false);
         };
-        if row.open() && !newer {
+        if row.open() && newer != Some(true) {
             reviews
                 .set_admission_refusal(red.task, Some(CI_RETRY.to_owned()))
                 .await?;
-            target.ask_if_unanswered(&row).await?;
+            let seen = match newer {
+                Some(_) => Seen::Running,
+                None => Seen::Nothing,
+            };
+            target.ask_if_unanswered(&row, seen).await?;
             return Ok(true);
         }
         if row.state == State::Held {

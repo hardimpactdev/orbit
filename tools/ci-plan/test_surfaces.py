@@ -1,6 +1,7 @@
 """The monorepo selector on fake Cargo graphs: fast, no cargo. The real graphs are checked in
 monorepo/test_check.py, which runs where every toolchain is installed."""
 
+import importlib.util
 from pathlib import Path
 import sys
 import tempfile
@@ -77,6 +78,45 @@ def orbit_workspace(root, packages):
                      "manifest_path": str(manifest), "targets": [{"doctest": False}]})
         nodes.append({"id": name, "deps": [{"pkg": dep, "dep_kinds": [{"kind": None}]} for dep in deps]})
     return plan.Workspace(root, {"packages": rows, "workspace_members": list(packages), "resolve": {"nodes": nodes}})
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER_FIXTURE = ROOT / "crates/hub-projects/src/github/actions/testdata/gpui-runner.txt"
+
+
+def runner_fixture():
+    """Failed runs of conn/apps/gpui/scripts/run-tests-parallel.py as its `main` prints them, by case."""
+    spec = importlib.util.spec_from_file_location("gpui_runner", ROOT / "conn/apps/gpui/scripts/run-tests-parallel.py")
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+
+    def libtest(file, tests, message="not reconnected"):
+        details = "".join(f"---- {test} stdout ----\n\nthread '{test}' (81) panicked at {file}:201:5:\n{message}\n"
+                          "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n" for test in tests)
+        listed = "".join(f"    {test}\n" for test in tests)
+        return (f"\nrunning {len(tests) + 9} tests\n" + "".join(f"test {test} ... FAILED\n" for test in tests)
+                + f"\nfailures:\n\n{details}\nfailures:\n{listed}\n"
+                f"test result: FAILED. 9 passed; {len(tests)} failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n")
+
+    device = "crates/conn-panel-device/src/tests/hub_hosts.rs"
+    one = ("conn-panel-device (lib)", 101, libtest(device, ["tests::hub_hosts::hub_host_reconnects"]))
+    many = ("conn-app (lib)", 101, libtest("crates/conn-app/src/lib.rs", [f"tests::many::case_{i}" for i in range(30)], "x" * 150))
+    crash = ("conn-cef-host :: live_cef (test)", 101,
+             "starting\nthread 'main' (9) panicked at crates/conn-cef-host/tests/live_cef.rs:33:9:\nhost did not exit\n")
+    doctest = ("workspace --doc", 101, "   Doc-tests conn_ui\n"
+               + libtest("crates/conn-ui/src/lib.rs", ["crates/conn-ui/src/lib.rs - button (line 12)"])
+               + "error: doctest failed, to rerun pass `-p conn-ui --doc`\n")
+    crowd = [(f"conn-crate{i} (lib)", 101, libtest(f"crates/conn-crate{i}/src/lib.rs", [f"tests::t{j}" for j in range(3)], "y" * 90))
+             for i in range(18)]
+    text = ""
+    for name, failed in (("one", [one]), ("many", [one, many]), ("crash", [crash]), ("doctest", [doctest]), ("crowd", crowd)):
+        text += f"=== {name}\n"
+        for label, rc, out in failed:
+            result = next((f" — {line}" for line in reversed(out.splitlines()) if "test result:" in line), "")
+            text += f"  [FAILED (exit {rc})   1.2s] {label}{result}\n--- output: {label} ---\n{out}\n--- end: {label} ---\n"
+        text += runner.failure_recap(failed, 12.3) + "\n##[error]Process completed with exit code 1.\n"
+    return text
 
 
 class SelectorTests(unittest.TestCase):
@@ -1140,6 +1180,11 @@ class SelectorTests(unittest.TestCase):
         ci = (root / ".github/workflows/ci.yml").read_text()
         self.assertIn(f"name: ci-scope-v{surfaces.SCOPE_VERSION}-attempt-${{{{ github.run_attempt }}}}", ci)
 
+    def test_the_hub_reads_what_the_gpui_test_runner_prints(self):
+        """The fixture the Hub's log reader is tested on is this runner's real output, so neither changes alone:
+        `python3 tools/ci-plan/test_surfaces.py write-runner-fixture` writes it again."""
+        self.assertEqual(RUNNER_FIXTURE.read_text(), runner_fixture())
+
     def test_glob_star_does_not_cross_folders(self):
         self.assertTrue(surfaces.match("conn/README.md", "conn/*.md"))
         self.assertFalse(surfaces.match("conn/crates/a/README.md", "conn/*.md"))
@@ -1196,4 +1241,7 @@ class SelectorTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["write-runner-fixture"]:
+        RUNNER_FIXTURE.write_text(runner_fixture())
+    else:
+        unittest.main()
