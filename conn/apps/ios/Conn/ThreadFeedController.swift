@@ -144,7 +144,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// measured off screen before they show, so scrolling never corrects a guessed height.
     private var measured: [String: (signature: Int, height: CGFloat)] = [:]
     /// Rows whose content changed out of view while unpinned. One with a measured height keeps it,
-    /// without any SwiftUI layout, until the reader comes to it or jumps to the end.
+    /// without any SwiftUI layout, until it comes into view or the reader jumps to the end.
     private var staleOffscreen: Set<String> = []
     /// Visible cells whose redraw was deferred while the reader was actively dragging/decelerating
     /// unpinned; flushed on `settle()` or `scrollToEnd()`.
@@ -934,7 +934,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !applyingRows, !programmatic else { return }
         let movement = scrollView.contentOffset.y - lastOffset
-        measureAhead(approachingEnd: movement > 0)
+        measureAhead()
         let y = scrollView.contentOffset.y
         defer { lastOffset = y }
         guard scrollView.isDragging || scrollView.isDecelerating else { return }
@@ -958,14 +958,14 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// Rows within a screen and a half above or below the reader are measured before they come
     /// into view; the change of those above moves the offset atomically via invalidation context
     /// during active drags/deceleration so UIKit's gesture recognizer never snaps back.
-    /// A row holding a stale height below the view is measured only as the reader nears it, not
-    /// again for each change while they scroll away.
-    private func measureAhead(approachingEnd: Bool = false) {
+    /// A row holding a stale height below the view is measured as it comes into view, and no
+    /// sooner: a streaming one is stale again at the next flush, so measuring it on the way there
+    /// would cost a hidden layout per flush.
+    private func measureAhead() {
         let cv = collectionView
         let screen = cv.bounds.height
         let top = cv.contentOffset.y - screen * 1.5
         let bottom = cv.contentOffset.y + screen * 2.5
-        let staleBottom = cv.contentOffset.y + screen * (approachingEnd ? 1.5 : 1)
         let viewTop = cv.contentOffset.y + cv.adjustedContentInset.top
         var offsetDelta: CGFloat = 0
         var sizeDelta: CGFloat = 0
@@ -973,7 +973,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         for (index, id) in order.enumerated() where index < layout.frames.count {
             let frame = layout.frames[index]
             guard frame.maxY >= top && frame.minY <= bottom, needsMeasure(id), let row = rows[id] else { continue }
-            if keepsStaleHeight(id) && frame.minY > staleBottom { continue }
+            if keepsStaleHeight(id) && isBelowView(frame) { continue }
             let oldHeight = frame.height
             let newHeight = measure(row)
             staleOffscreen.remove(id)

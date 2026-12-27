@@ -266,12 +266,39 @@ final class ThreadFeedScrollTests: XCTestCase {
             XCTAssertFalse(controller.view.descendants(DrawnTextView.self).contains { $0.text == text },
                            "\(name): a hidden host keeps the reply")
 
+            // Scrolling toward it a little after each flush, with the reply still out of view.
+            func screenEdgeDistance() throws -> CGFloat { try screenY("e:reply", in: controller) - cv.bounds.height }
+            cv.contentOffset.y += try screenEdgeDistance() - 200
+            runFrames()
+            work.reset()
+            for index in flushes + 1...flushes * 2 {
+                flush(index)
+                let before = try screenY("e:item-8", in: controller)
+                cv.contentOffset.y += 5
+                runFrames()
+                XCTAssertEqual(try screenY("e:item-8", in: controller), before - 5, accuracy: 0.5, "\(name): approach does not jump")
+            }
+            XCTAssertEqual(try screenEdgeDistance(), 100, accuracy: 0.5, "\(name): still out of view")
+            print("FEEDPROOF approaching \(name): sizes=\(work.sizes) draws=\(work.draws) flushes=\(flushes)")
+            XCTAssertEqual(work.sizes, 0, "\(name): sized while approached")
+            XCTAssertEqual(work.draws, 0, "\(name): drawn while approached")
+
+            // Across the edge it is current and whole at once, and nothing in view jumps.
+            while try screenEdgeDistance() > -20 {
+                let before = try screenY("e:item-8", in: controller)
+                cv.contentOffset.y += 5
+                runFrames()
+                XCTAssertEqual(try screenY("e:item-8", in: controller), before - 5, accuracy: 0.5, "\(name): entry does not jump")
+            }
+            XCTAssertGreaterThan(work.sizes, 0, "\(name): sized on entry")
+            try assertReplyShown(text, row: replyRow(text, cacheID: cacheID), in: controller, "\(name) on entry")
+
             // Control: the same reply in view is sized and drawn for each flush.
             controller.perform(FeedScrollRequest(target: .end))
             runFrames(0.2)
             XCTAssertTrue(controller.isPinnedForTest)
             work.reset()
-            for index in flushes + 1...flushes * 2 { flush(index) }
+            for index in flushes * 2 + 1...flushes * 3 { flush(index) }
             print("FEEDPROOF visible \(name): sizes=\(work.sizes) draws=\(work.draws) flushes=\(flushes)")
             XCTAssertGreaterThanOrEqual(work.sizes, flushes, "\(name): sized in view")
             XCTAssertGreaterThanOrEqual(work.draws, flushes, "\(name): drawn in view")
