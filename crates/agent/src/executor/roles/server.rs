@@ -102,9 +102,14 @@ impl Build {
         Path::new(&self.unit_file).exists() && self.linked()
     }
 
+    /// Starts the unit at every boot.
+    pub fn enable(&self) -> Result<(), String> {
+        systemctl(&["enable", "--", &self.unit])
+    }
+
     /// Enables the unit and (re)starts it.
     pub fn start(&self) -> Result<(), String> {
-        systemctl(&["enable", "--", &self.unit])?;
+        self.enable()?;
         systemctl(&["restart", "--", &self.unit])
     }
 

@@ -912,7 +912,7 @@ mod tests {
             "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
         ));
         assert!(s.contains(
-            r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820,"bulk":4460}'\''"#
+            r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820,"bulk":4460,"bus":4470}'\''"#
         ));
         assert!(s.contains(
             r#"put "/var/lib/$p/agent/role-settings.json" 0600 '{"caddy_http_port":8080,"caddy_https_port":8443}'"#

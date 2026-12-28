@@ -133,10 +133,10 @@ The message bus keeps nothing, so Orbit copies nothing. It refuses the move with
 - The source runs no Orbit Agent and isn't the Hub's own Node (`422 role.relocate_agentless_remote`).
 
 1. The destination installs `orbit-bus.service` with a certificate for its own WireGuard address, and answers once the server listens on `4470/udp`.
-2. One transaction moves the role to the destination. Two Nodes never hold it.
-3. The source stops its `orbit-bus.service`.
+2. The source stops its `orbit-bus.service` while it still holds the role.
+3. One transaction moves the role to the destination. Two Nodes never hold it.
 
-If the first step fails, Orbit takes the bus off the destination again and the source never notices. If the last one fails, the destination keeps the role. Send the same request again, with the source in `from`, to stop the old bus.
+If a step fails, the source keeps the role and Orbit takes the bus off the destination again. A source with an Orbit Agent that was told to stop also gets its bus installed again, which changes nothing when it still runs. If that Node can't be reached, [converge](/api/node/converge) it once it's back. Send the same request again to retry the whole move.
 
 ### A bus beside the Hub
 
@@ -148,11 +148,13 @@ orbit-hub bus-config
 
 The output holds the server's private key. The command makes the Fleet Root CA when there is none, never upgrades the database, and records the Hub's Node as the `bus` Node. It refuses when another Node holds the role, or when the Hub's Node runs an Orbit Agent: use [`node:role:add`](/api/node/role-add) there. Point `ORBIT_BUS_CONFIG` in `orbit-bus.service` at the file.
 
-When the bus moves away, the Hub stops and disables that unit itself. It doesn't run as root, so its host must allow its user that one command, in a file such as `/etc/sudoers.d/orbit-bus`. `bus.source_not_stopped` says why it failed:
+When the bus moves away, the Hub stops and disables that unit itself. It doesn't run as root, so its host must allow its user that one command, in a file such as `/etc/sudoers.d/orbit-bus`.
 
 ```text
 orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.service
 ```
+
+When the command fails, the Operation fails with `bus.source_not_stopped`, and the Hub's Node keeps the role. The Hub can't start the unit: if it stopped halfway, run `systemctl enable --now orbit-bus.service` as root.
 
 Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a restart of the Hub would start the old bus again. `After=` is enough.
 

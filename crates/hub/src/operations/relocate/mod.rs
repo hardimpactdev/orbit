@@ -91,8 +91,9 @@ pub(crate) trait Playbook: Sync {
     }
 
     /// Whether the role's one `node_roles` row moves from the source to the target at the cutover, instead of the
-    /// target holding its own `pending` row meanwhile: SQLite keeps a singleton such as `nats` or
-    /// `bus` on one row (`node_roles_single_nats`, `node_roles_single_bus`). A continuation then names a source that no longer holds the role.
+    /// target holding its own `pending` row meanwhile: SQLite keeps a singleton such as `nats` or `bus` on one row
+    /// (`node_roles_single_nats`, `node_roles_single_bus`). A continuation then names a source that no longer holds the
+    /// role.
     fn moves_row(&self) -> bool {
         false
     }

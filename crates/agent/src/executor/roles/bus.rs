@@ -92,6 +92,8 @@ trait Service {
     fn keep(&mut self) -> Result<Option<bool>, String>;
     /// (Re)starts the unit and waits until it listens on `port`.
     fn start(&mut self, port: u16) -> Result<(), String>;
+    /// Starts the unit at every boot, without touching the server that runs.
+    fn enable(&mut self) -> Result<(), String>;
     /// Whether the unit runs and listens on `port`.
     fn serving(&mut self, port: u16) -> bool;
     /// Undoes a failed start. With `config` the former config is back; answers whether the former server runs again.
@@ -123,6 +125,10 @@ impl Service for SystemService {
             std::thread::sleep(Duration::from_millis(250));
         }
         Ok(())
+    }
+
+    fn enable(&mut self) -> Result<(), String> {
+        self.0.enable()
     }
 
     fn serving(&mut self, port: u16) -> bool {
@@ -194,6 +200,10 @@ fn activate(
     }
     let port = order.server.listen.port();
     if !staged && kept && service.serving(port) {
+        // A removal that failed halfway may have disabled it.
+        service
+            .enable()
+            .map_err(|e| format!("bus.service_failed: {e}"))?;
         return Ok(false);
     }
     let Err(cause) = service.start(port) else {
@@ -269,6 +279,7 @@ mod tests {
         build: Option<String>,
         starts: usize,
         running: bool,
+        enabled: bool,
         fails: bool,
         reverted: Option<bool>,
     }
@@ -285,11 +296,17 @@ mod tests {
         fn start(&mut self, _: u16) -> Result<(), String> {
             self.starts += 1;
             self.running = !self.fails;
+            self.enabled = true;
             if self.fails {
                 Err("no socket".into())
             } else {
                 Ok(())
             }
+        }
+
+        fn enable(&mut self) -> Result<(), String> {
+            self.enabled = true;
+            Ok(())
         }
 
         fn serving(&mut self, _: u16) -> bool {
@@ -362,6 +379,20 @@ mod tests {
         let mut other_root = server(4, 200, "10.6.0.9:4470");
         other_root.root = "another".into();
         assert_eq!(run(&order(None, &other_root), NOW), (true, other_root));
+    }
+
+    /// The Hub sends the role again after a removal that failed between disabling and stopping the unit.
+    #[test]
+    fn a_disabled_server_that_still_runs_is_enabled_and_not_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bus.json");
+        let mut service = Fake::default();
+        let order = order(Some('a'), &server(1, 90, "10.6.0.1:4470"));
+        activate(&mut service, &path, &order, NOW).unwrap();
+        service.enabled = false;
+        assert_eq!(activate(&mut service, &path, &order, NOW), Ok(false));
+        assert!(service.enabled && service.running);
+        assert_eq!(service.starts, 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! `bus` relocation against the fake agent: the one row that moves at the cutover, the target's config in its order, a target
-//! that does not start and leaves the source in charge, a source that fails to stop and is stopped by a new request, the
-//! Hub's own agentless node as the source, and the targets refused before anything is recorded.
+//! that does not start or a source that does not stop, either of which leaves the source in charge until a new request moves
+//! the bus, the Hub's own agentless node as the source, and the targets refused before anything is recorded.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -177,23 +177,53 @@ async fn a_target_that_does_not_start_leaves_the_source_in_charge(app: Applicati
     assert_eq!(holders().await, active("src"));
 }
 
+/// The source refuses to stop: it keeps the role, gets its bus back in case it stopped halfway, and the target's goes.
 #[laravel::test(app = app::<STAYS_ONCE>)]
-async fn a_source_that_does_not_stop_is_stopped_by_the_next_request(app: Application) {
+async fn a_source_that_does_not_stop_keeps_the_role_and_a_new_request_moves_it(app: Application) {
     let s = state(&app).await;
     fleet(&s, "src").await;
     let done = relocate(&s, "src").await;
     assert_eq!(done["status"], "failed", "{done}");
-    assert_eq!(holders().await, active("dst"));
+    assert_eq!(done["error_code"], "bus.stop_failed");
+    let failed = [
+        "dst role.add",
+        "src role.remove",
+        "src role.add",
+        "dst role.remove",
+    ];
+    assert_eq!(orders(&s), failed);
+    assert_eq!(holders().await, active("src"));
+    let restored: BusRole =
+        serde_json::from_value(s.bus.agent().unwrap().runs()[2].params["bus"].clone()).unwrap();
+    assert_eq!(restored.server.listen.to_string(), "10.44.0.2:4470");
+
     let done = relocate(&s, "src").await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert_eq!(
-        orders(&s),
-        ["dst role.add", "src role.remove", "src role.remove"]
-    );
+    assert_eq!(orders(&s)[4..], ["dst role.add", "src role.remove"]);
     assert_eq!(holders().await, active("dst"));
 }
 
-/// The Hub is not root: its host lets it run exactly the command that stops the bus beside it.
+/// The source loses its connection while the target installs: it is told nothing and keeps the role and its bus.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_source_lost_during_the_install_keeps_the_role(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, "src").await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold(true);
+    let (status, reply) = request(&s, "dst", "src").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(holders().await, active("src"), "no second row meanwhile");
+    s.presence.forget("src");
+    agent.hold(false);
+    s.bus.release_held();
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(orders(&s), ["dst role.add", "dst role.remove"]);
+    assert_eq!(holders().await, active("src"));
+}
+
+/// The Hub is not root: its host lets it run exactly the command that stops the bus beside it. Refused, it keeps that bus.
 #[laravel::test(app = app::<WORKS>)]
 async fn the_hub_stops_the_bus_beside_it_with_the_one_command_its_host_allows(app: Application) {
     let s = state(&app).await;
@@ -202,14 +232,16 @@ async fn the_hub_stops_the_bus_beside_it_with_the_one_command_its_host_allows(ap
     let done = relocate(&s, SERVING_NODE).await;
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["error_code"], "bus.source_not_stopped");
-    assert_eq!(holders().await, active("dst"));
+    let command = "-n /usr/bin/systemctl disable --now orbit-bus.service";
+    assert_eq!(ran(&s), [command]);
+    assert_eq!(orders(&s), ["dst role.add", "dst role.remove"]);
+    assert_eq!(holders().await, active(SERVING_NODE));
 
     host(&s, true);
     let done = relocate(&s, SERVING_NODE).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    let command = "-n /usr/bin/systemctl disable --now orbit-bus.service";
     assert_eq!(ran(&s), [command]);
-    assert_eq!(orders(&s), ["dst role.add"], "no order to the Hub's node");
+    assert_eq!(orders(&s)[2..], ["dst role.add"], "none to the Hub's node");
     assert_eq!(holders().await, active("dst"));
 }
 
