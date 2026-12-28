@@ -32,6 +32,12 @@ const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 /// The executable's path inside the package.
 const PACKAGED: &str = "usr/bin/caddy";
 
+/// Whether an executable file is at `binary`. Only [`install`] publishes one there, once it ran and reported its version.
+pub(in crate::executor::roles) fn installed(binary: &Path) -> bool {
+    fs::symlink_metadata(binary)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
 /// Takes Caddy `version` out of the package `deb` to `binary` (`<versions>/<version>/caddy`). An executable file
 /// already at `binary` is kept. Returns whether it changed anything.
 ///
@@ -60,9 +66,7 @@ pub(in crate::executor::roles) fn install(
             deb.display()
         ));
     };
-    if fs::symlink_metadata(binary)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    {
+    if installed(binary) {
         return Ok(false);
     }
     let io = |what: &str, error: io::Error| format!("Caddy {version}: {what}: {error}");

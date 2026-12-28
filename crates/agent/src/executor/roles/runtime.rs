@@ -218,7 +218,8 @@ pub(crate) fn cache(s: &Settings) -> String {
     format!("{}/runtime-parts", s.cache())
 }
 
-/// A pinned input shared by installers until the whole node order succeeds.
+/// A pinned input an installer downloads only once it needs it. Installers share those in `runtime-parts` until the
+/// whole node order succeeds; Caddy's and Incus's packages go once they are installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
     url: String,
@@ -228,10 +229,14 @@ pub struct Download {
 
 impl Download {
     fn new(cache: &str, url: &str, sha256: &str) -> Self {
+        Self::at(url, sha256, format!("{cache}/{sha256}"))
+    }
+
+    pub(super) fn at(url: &str, sha256: &str, dest: String) -> Self {
         Self {
             url: url.into(),
             sha256: sha256.into(),
-            dest: format!("{cache}/{sha256}"),
+            dest,
         }
     }
 

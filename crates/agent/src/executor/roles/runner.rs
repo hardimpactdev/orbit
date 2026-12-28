@@ -389,15 +389,16 @@ impl Run {
                 Ok(changed)
             }
             Step::CaddyBinary {
-                deb,
+                package,
                 binary,
                 version,
             } => {
-                let changed =
-                    super::caddy::binary::install(Path::new(deb), Path::new(binary), version)?;
+                let path = Path::new(binary);
+                let changed = !super::caddy::binary::installed(path)
+                    && super::caddy::binary::install(package.obtain()?, path, version)?;
                 // A change marks the paths it names, so the binary restarts Caddy.
                 self.mark(binary, changed);
-                self.mark(deb, changed);
+                self.mark(&package.dest, changed);
                 Ok(changed)
             }
             Step::RuntimePrune { root, keep } => super::runtime::prune(Path::new(root), keep),
@@ -405,20 +406,12 @@ impl Run {
                 versions_dir,
                 keep_version,
                 cache_dir,
-                keep_deb,
-            } => super::caddy::prune(
-                Path::new(versions_dir),
-                keep_version,
-                Path::new(cache_dir),
-                keep_deb,
-            ),
+            } => super::caddy::prune(Path::new(versions_dir), keep_version, Path::new(cache_dir)),
             Step::IncusInstall {
-                vm,
-                base,
-                client,
+                packages,
                 nested_conf,
             } => {
-                let changed = super::instances::incus_install(vm, base, client, nested_conf)?;
+                let changed = super::instances::incus_install(packages, nested_conf)?;
                 self.mark(nested_conf, changed);
                 Ok(changed)
             }
@@ -1821,34 +1814,68 @@ exit 1
         assert_eq!(run.step(&remove), Ok(false));
     }
 
+    /// The package file `deb` under its own digest. Nothing else can be downloaded in its place: a fetch of an absent
+    /// file fails before it reaches the network.
+    fn caddy_package(deb: &Path) -> super::super::runtime::Download {
+        let digest = orbit_agent_tools::agent_install::runtime::sha256_file(deb)
+            .unwrap_or_else(|_| "0".repeat(64));
+        let dest = deb.to_str().unwrap().to_owned();
+        super::super::runtime::Download::at("file:///absent", &digest, dest)
+    }
+
     /// A Caddy binary the step takes out of the package marks exactly the path Caddy's service restarts on; a kept
-    /// binary or a refused package marks nothing.
+    /// binary, a refused package or one that cannot be downloaded marks nothing.
     #[test]
     fn a_new_caddy_binary_marks_the_path_its_service_restarts_on() {
         use super::super::caddy::binary::tests::{caddy, deb, package};
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let binary = format!("{}/opt/orbit/caddy/9.9.2/caddy", dir.display());
+        let versions = dir.join("opt/orbit/caddy");
+        let binary = format!("{}/9.9.2/caddy", versions.display());
         let step = |deb: &Path| Step::CaddyBinary {
-            deb: deb.to_str().unwrap().to_owned(),
+            package: caddy_package(deb),
             binary: binary.clone(),
             version: "9.9.2".into(),
         };
         let unit = "orbit-caddy.service";
         let restart = super::super::check::restart_paths(unit, std::slice::from_ref(&binary));
-        let good = deb(dir, "good.deb", &package(&caddy("9.9.2")));
+        let cache = dir.join("cache");
+        fs::create_dir(&cache).unwrap();
+        let good = deb(
+            &cache,
+            "caddy_9.9.2_linux_amd64.deb",
+            &package(&caddy("9.9.2")),
+        );
         let bad = deb(dir, "bad.deb", &package(&caddy("9.9.1")));
 
         let mut run = Run::default();
+        let absent = run.step(&step(&dir.join("absent.deb"))).unwrap_err();
+        assert_eq!(absent.message(), "invalid download URL");
         assert!(run.step(&step(&bad)).is_err());
+        assert!(bad.is_file() && !Path::new(&binary).exists());
         assert_eq!(run.action(&restart, &[], || false), None);
         assert_eq!(run.step(&step(&good)), Ok(true));
         assert!(run.changed.contains(&binary));
         assert_eq!(run.action(&restart, &[], || false), Some("restart"));
+        assert_eq!(describe(&step(&good)), format!("caddy binary {binary}"));
+
+        // Once Caddy runs, the prune step deletes the package, unless this user cannot read every process.
+        let prune = Step::CaddyPrune {
+            versions_dir: versions.to_str().unwrap().to_owned(),
+            keep_version: "9.9.2".into(),
+            cache_dir: cache.to_str().unwrap().to_owned(),
+        };
+        let readable = super::super::proc_exes(Path::new("/proc")).is_ok();
+        assert_eq!(run.step(&prune), Ok(readable));
+        assert_eq!(good.exists(), !readable);
+        let _ = fs::remove_file(&good);
+
+        // A repeat needs no package and downloads none.
         let mut again = Run::default();
         assert_eq!(again.step(&step(&good)), Ok(false));
+        assert_eq!(again.step(&prune), Ok(false));
         assert_eq!(again.action(&restart, &[], || false), None);
-        assert_eq!(describe(&step(&good)), format!("caddy binary {binary}"));
+        assert!(!good.exists() && Path::new(&binary).is_file());
     }
 
     /// The pinned Caddy package through the runner beside a real systemd unit that runs its binary, as Caddy's role
@@ -1860,7 +1887,6 @@ exit 1
     #[ignore = "needs root, systemd and the pinned package in ORBIT_TEST_CADDY_DEB; run in a throwaway guest"]
     fn the_real_pinned_caddy_binary_restarts_its_service_through_the_runner() {
         use std::os::unix::fs::PermissionsExt as _;
-        let deb = std::env::var("ORBIT_TEST_CADDY_DEB").unwrap();
         let pin = super::super::pins::CADDY_VERSION;
         let unit = "orbit-caddy-binary-proof.service";
         let unit_path = format!("/etc/systemd/system/{unit}");
@@ -1868,6 +1894,9 @@ exit 1
         let config = "/opt/orbit-caddy-binary-proof/caddy.json";
         let binary = |version: &str| format!("{versions}/{version}/caddy");
         fs::create_dir_all(versions).unwrap();
+        // A copy, so that the agent's user owns it.
+        let deb = format!("{versions}/../pinned.deb");
+        fs::copy(std::env::var("ORBIT_TEST_CADDY_DEB").unwrap(), &deb).unwrap();
         fs::write(config, r#"{"admin":{"disabled":true}}"#).unwrap();
         let unit_file = |runs: &str| Step::File {
             owned: Owned::root(unit_path.clone(), 0o644),
@@ -1885,7 +1914,7 @@ exit 1
             vec![
                 unit_file(&binary(pin)),
                 Step::CaddyBinary {
-                    deb: deb.into(),
+                    package: caddy_package(Path::new(deb)),
                     binary: binary(pin),
                     version: pin.into(),
                 },
