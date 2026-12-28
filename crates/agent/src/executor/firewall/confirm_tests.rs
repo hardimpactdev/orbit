@@ -232,6 +232,7 @@ fn in_memory(
 /// A program in place of `ufw`, which keeps its rules in a file. A file `slow` makes it hang at once, `hang` once after it
 /// took a rule, and `refuse` fails the deletion of each rule with that text. `before` and `after` hold the seconds each
 /// command takes before it does anything, or once it has, and `cost-<command>` those of one command.
+/// `load` is a number of commands, the seconds each of these takes, and those of every later one.
 struct Program(tempfile::TempDir);
 
 impl Program {
@@ -248,6 +249,12 @@ cd "$(dirname "$0")" || exit 1
 [ ! -e slow ] || exec sleep 60
 [ ! -e before ] || sleep "$(cat before)"
 [ ! -e "cost-$1" ] || sleep "$(cat "cost-$1")"
+if [ -e load ]; then
+    read -r left first later < load
+    [ "$left" -gt 0 ] || first=$later
+    echo "$((left - 1)) $first $later" > load
+    sleep "$first"
+fi
 case "$1" in
 status) echo "Status: active" ;;
 show) cat rules ;;
@@ -1284,7 +1291,7 @@ fn a_ufw_that_does_not_end_never_holds_the_candidate() {
 #[test]
 #[ignore = "waits in real time for a slow program"]
 fn a_ufw_at_any_pace_has_the_confirmed_rules_back_in_time() {
-    let paces = ["0.3", "1.5", "2.5", "3", "3.3", "3.7", "4.5", "9"];
+    let paces = ["0.3", "1.5", "2", "2.5", "3", "3.3", "3.7", "4.5", "9"];
     let (ended, ends) = mpsc::channel();
     std::thread::scope(|scope| {
         for (when, pace) in ["before", "after"]
@@ -1327,8 +1334,83 @@ fn a_ufw_at_any_pace_has_the_confirmed_rules_back_in_time() {
     let ends: Vec<_> = ends.iter().collect();
     println!("{ends:?}");
     for (when, pace, applied, _) in ends {
-        let fits = pace.parse::<f64>().unwrap() < 2.6;
+        let fits = pace.parse::<f64>().unwrap() <= 2.0;
         assert_eq!(applied, fits, "{when} {pace}");
+    }
+}
+
+/// A change of Cluster LAN peers with a slow `ufw`.
+struct Case {
+    name: &'static str,
+    /// The peers before and after.
+    peers: (u8, u8),
+    /// The seconds of `status` and `show`, of an `allow` and of a deletion.
+    costs: [&'static str; 3],
+    /// What `load` of the [`Program`] holds.
+    load: Option<&'static str>,
+    answers: bool,
+    applied: bool,
+}
+
+impl Case {
+    fn run(self) {
+        let case = self;
+        let (name, answers) = (case.name, case.answers);
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = settings(&dir);
+        roles.prefix = format!("many-{name}");
+        let ufw = Program::new(&roles.prefix);
+        let kernel = TestKernel::confirmed_until(move |applied, until| {
+            if answers || applied.revision == 1 {
+                return Ok(());
+            }
+            std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+            no_answer(applied)
+        });
+        let mut host = kernel.host(&roles);
+        host.sync_ufw_cluster_lan = Program::sync;
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        let peers = |first: u8, count: u8| {
+            let peer = |last| lan(last, ClusterLanProtocol::Udp, 51820);
+            (first..first + count).map(peer).collect::<Vec<_>>()
+        };
+        let first = snapshot(1, Vec::new(), peers(101, case.peers.0));
+        host.apply_snapshot(&only(first)).unwrap();
+        let (table, rules) = (kernel.ruleset(), ufw.rules());
+        assert_eq!(rules.len(), 1 + usize::from(case.peers.0));
+        for (command, cost) in [
+            ("status", case.costs[0]),
+            ("show", case.costs[0]),
+            ("allow", case.costs[1]),
+            ("--force", case.costs[2]),
+        ] {
+            fs::write(ufw.path(&format!("cost-{command}")), cost).unwrap();
+        }
+        if let Some(load) = case.load {
+            fs::write(ufw.path("load"), load).unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let next = snapshot(2, Vec::new(), peers(201, case.peers.1));
+        let answer = host.apply_snapshot(&only(next.clone()));
+        let took = started.elapsed();
+        println!("{name}: {took:?} {answer:?}");
+        assert_eq!(answer.is_ok(), case.applied, "{name}: {answer:?}");
+        let now = ufw.rules();
+        assert!(now.contains(Program::FOREIGN), "{name}");
+        if case.applied {
+            assert!(took < super::LIMIT, "{name}: {took:?}");
+            assert_eq!(kernel.applied(&roles), Some(next.applied()), "{name}");
+            assert_eq!(now.len(), 1 + usize::from(case.peers.1), "{name}");
+            assert!(rules.intersection(&now).eq([Program::FOREIGN]), "{name}");
+        } else {
+            assert!(took < Duration::from_secs(30), "{name}: {took:?}");
+            assert_eq!(kernel.applied(&roles).unwrap().revision, 1, "{name}");
+            assert_eq!(kernel.ruleset(), table, "{name}");
+            assert_eq!(now, rules, "{name}");
+        }
+        let state = host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+        assert!(!state.repairs_itself(), "{name}: {state:?}");
     }
 }
 
@@ -1337,20 +1419,12 @@ fn a_ufw_at_any_pace_has_the_confirmed_rules_back_in_time() {
 #[test]
 #[ignore = "waits in real time for a slow program"]
 fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
-    struct Case {
-        name: &'static str,
-        /// The peers before and after.
-        peers: (u8, u8),
-        /// The seconds of `status` and `show`, of an `allow` and of a deletion.
-        costs: [&'static str; 3],
-        answers: bool,
-        applied: bool,
-    }
     let cases = [
         Case {
             name: "ten-leave",
             peers: (10, 0),
             costs: ["0.5", "0.5", "0.5"],
+            load: None,
             answers: true,
             applied: true,
         },
@@ -1358,6 +1432,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "ten-replaced",
             peers: (10, 10),
             costs: ["0.5", "0.5", "0.5"],
+            load: None,
             answers: true,
             applied: true,
         },
@@ -1365,6 +1440,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "sixteen-leave",
             peers: (16, 0),
             costs: ["0.9", "0.9", "0.26"],
+            load: None,
             answers: true,
             applied: true,
         },
@@ -1373,6 +1449,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "sixteen-replaced",
             peers: (16, 16),
             costs: ["0.9", "0.9", "0.26"],
+            load: None,
             answers: true,
             applied: false,
         },
@@ -1381,6 +1458,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "sixteen-become-eight",
             peers: (16, 8),
             costs: ["0.9", "0.9", "0.26"],
+            load: None,
             answers: true,
             applied: false,
         },
@@ -1389,6 +1467,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "no-answer",
             peers: (10, 10),
             costs: ["0.5", "0.5", "0.9"],
+            load: None,
             answers: false,
             applied: false,
         },
@@ -1397,6 +1476,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "slow-deletions",
             peers: (16, 16),
             costs: ["0.1", "0.26", "0.9"],
+            load: None,
             answers: false,
             applied: false,
         },
@@ -1404,67 +1484,44 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             name: "slow-allows",
             peers: (16, 0),
             costs: ["0.1", "2", "0.1"],
+            load: None,
             answers: true,
             applied: false,
         },
     ];
     std::thread::scope(|scope| {
         for case in cases {
-            scope.spawn(move || {
-                let (name, answers) = (case.name, case.answers);
-                let dir = tempfile::tempdir().unwrap();
-                let mut roles = settings(&dir);
-                roles.prefix = format!("many-{name}");
-                let ufw = Program::new(&roles.prefix);
-                let kernel = TestKernel::confirmed_until(move |applied, until| {
-                    if answers || applied.revision == 1 {
-                        return Ok(());
-                    }
-                    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
-                    no_answer(applied)
-                });
-                let mut host = kernel.host(&roles);
-                host.sync_ufw_cluster_lan = Program::sync;
-                host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
-                let peers = |first: u8, count: u8| {
-                    let peer = |last| lan(last, ClusterLanProtocol::Udp, 51820);
-                    (first..first + count).map(peer).collect::<Vec<_>>()
-                };
-                let first = snapshot(1, Vec::new(), peers(101, case.peers.0));
-                host.apply_snapshot(&only(first)).unwrap();
-                let (table, rules) = (kernel.ruleset(), ufw.rules());
-                assert_eq!(rules.len(), 1 + usize::from(case.peers.0));
-                for (command, cost) in [
-                    ("status", case.costs[0]),
-                    ("show", case.costs[0]),
-                    ("allow", case.costs[1]),
-                    ("--force", case.costs[2]),
-                ] {
-                    fs::write(ufw.path(&format!("cost-{command}")), cost).unwrap();
-                }
+            scope.spawn(move || case.run());
+        }
+    });
+}
 
-                let started = std::time::Instant::now();
-                let next = snapshot(2, Vec::new(), peers(201, case.peers.1));
-                let answer = host.apply_snapshot(&only(next.clone()));
-                let took = started.elapsed();
-                println!("{name}: {took:?} {answer:?}");
-                assert_eq!(answer.is_ok(), case.applied, "{name}: {answer:?}");
-                let now = ufw.rules();
-                assert!(now.contains(Program::FOREIGN), "{name}");
-                if case.applied {
-                    assert!(took < super::LIMIT, "{name}: {took:?}");
-                    assert_eq!(kernel.applied(&roles), Some(next.applied()), "{name}");
-                    assert_eq!(now.len(), 1 + usize::from(case.peers.1), "{name}");
-                    assert!(rules.intersection(&now).eq([Program::FOREIGN]), "{name}");
-                } else {
-                    assert!(took < Duration::from_secs(30), "{name}: {took:?}");
-                    assert_eq!(kernel.applied(&roles).unwrap().revision, 1, "{name}");
-                    assert_eq!(kernel.ruleset(), table, "{name}");
-                    assert_eq!(now, rules, "{name}");
-                }
-                let state = host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
-                assert!(!state.repairs_itself(), "{name}: {state:?}");
-            });
+/// The host gets busier in the middle of a change, so what `ufw` needed for the way back at first says too little.
+#[test]
+#[ignore = "waits in real time for a slow program"]
+fn a_ufw_that_slows_down_halfway_has_the_confirmed_rules_back_in_time() {
+    let none = ["0", "0", "0"];
+    let cases = [
+        Case {
+            name: "busier-while-deleting",
+            peers: (16, 0),
+            costs: none,
+            load: Some("5 0.5 1.2"),
+            answers: true,
+            applied: false,
+        },
+        Case {
+            name: "busier-while-adding",
+            peers: (16, 16),
+            costs: none,
+            load: Some("7 0.3 0.9"),
+            answers: false,
+            applied: false,
+        },
+    ];
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(move || case.run());
         }
     });
 }

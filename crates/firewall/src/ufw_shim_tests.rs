@@ -615,7 +615,6 @@ fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
 fn a_change_keeps_the_time_that_taking_it_back_needs() {
     let start = Instant::now();
     let back = start + Duration::from_secs(28);
-    let tenths = |tenths: u64| Duration::from_millis(100 * tenths);
     let rules = |count: u8| {
         let rule = |last| ClusterLanAllow {
             source: Ipv4Addr::new(192, 168, 6, last),
@@ -624,34 +623,78 @@ fn a_change_keeps_the_time_that_taking_it_back_needs() {
         };
         (1..=count).map(rule).collect::<Vec<_>>()
     };
-    for (added, deleted, allow, delete, any, needs) in [
-        (0, 0, None, None, 9, 0),
-        // Both are measured, and get a quarter more.
-        (16, 2, Some(9), Some(2), 9, (16 * 200 + 2 * 900) * 5 / 4),
-        // One is: the other is at least as slow as any command, and twice as slow as this one.
-        (0, 10, None, Some(5), 5, 10 * 1000),
-        (0, 16, None, Some(2), 9, 16 * 900),
-        (9, 0, Some(9), None, 9, 9 * 1800),
-        (1, 0, None, None, 3, 600),
-    ] {
-        let change = ClusterLanChange {
+    let change = |took: &[(Verb, u64)], any, added, deleted| {
+        let mut change = ClusterLanChange {
             added: rules(added),
             missing: rules(deleted),
-            allow: allow.map(tenths),
-            delete: delete.map(tenths),
-            any: tenths(any),
+            any: Duration::from_millis(any),
             ..ClusterLanChange::new(Vec::new(), back)
         };
-        assert_eq!(
-            change.undo_by(),
-            back.checked_sub(Duration::from_millis(needs)),
-            "{change:?}"
-        );
+        for &(verb, millis) in took {
+            let time = Duration::from_millis(millis);
+            change.took(verb, time);
+            change.any = change.any.max(time);
+        }
+        change
+    };
+    let (allow, delete) = (Verb::Allow, Verb::Delete);
+    for (took, any, added, deleted, needs) in [
+        (&[][..], 900, 0, 0, 0),
+        // Both are measured, and neither counts as faster than any command.
+        (&[(allow, 900), (delete, 900)], 100, 16, 2, 18 * 900),
+        (&[(allow, 900), (delete, 200)], 900, 16, 2, 18 * 900),
+        // One is: the other is at least as slow as any command, and twice as slow as this one.
+        (&[(delete, 500)], 500, 0, 10, 10 * 1000),
+        (&[(delete, 200)], 900, 0, 16, 16 * 900),
+        (&[(allow, 900)], 900, 9, 0, 9 * 1800),
+        (&[], 300, 1, 0, 600),
+        // The host got busier since the way back was measured: it is slower too, by as much.
+        (
+            &[(delete, 500), (allow, 500), (delete, 1200)],
+            500,
+            0,
+            10,
+            10 * 1200,
+        ),
+        (
+            &[(delete, 500), (allow, 800), (delete, 1000)],
+            500,
+            0,
+            10,
+            10 * 1600,
+        ),
+        (
+            &[(allow, 300), (delete, 600), (allow, 900)],
+            300,
+            10,
+            0,
+            10 * 1800,
+        ),
+        // A faster command in between says nothing.
+        (
+            &[(delete, 500), (allow, 800), (allow, 100), (delete, 1000)],
+            0,
+            0,
+            10,
+            10 * 1600,
+        ),
+        // Once it was measured again, that is what counts.
+        (
+            &[(delete, 500), (allow, 500), (delete, 1200), (allow, 1300)],
+            0,
+            0,
+            10,
+            10 * 1300,
+        ),
+    ] {
+        let change = change(took, any, added, deleted);
+        let needs = Duration::from_millis(needs * 5 / 4);
+        assert_eq!(change.undo_by(), back.checked_sub(needs), "{change:?}");
     }
     // It starts nothing that it could not take back.
     let change = Mutex::new(ClusterLanChange {
-        any: tenths(9),
-        ..ClusterLanChange::new(rules(2), start + tenths(20))
+        any: Duration::from_millis(900),
+        ..ClusterLanChange::new(rules(2), start + Duration::from_secs(2))
     });
     let refused = sync_cluster_lan_with(
         "/none",

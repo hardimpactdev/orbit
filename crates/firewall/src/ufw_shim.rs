@@ -157,9 +157,17 @@ pub struct ClusterLanChange {
     /// missing before.
     pub missing: Vec<ClusterLanAllow>,
     /// The longest time an `allow`, a `delete` and any command took.
-    allow: Option<Duration>,
-    delete: Option<Duration>,
+    allow: Option<Sample>,
+    delete: Option<Sample>,
     any: Duration,
+}
+
+/// The longest time one verb took.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    longest: Duration,
+    /// What the other verb took at most by then: once it takes longer, so does this one.
+    other: Option<Duration>,
 }
 
 impl ClusterLanChange {
@@ -180,19 +188,60 @@ impl ClusterLanChange {
         Some(back.checked_sub(self.undo()).unwrap_or_else(Instant::now))
     }
 
-    fn pace(&self, verb: Verb) -> Option<Duration> {
+    fn sample(&self, verb: Verb) -> Option<Sample> {
         match verb {
             Verb::Allow => self.allow,
             Verb::Delete => self.delete,
         }
     }
 
-    /// How long taking everything back takes at the pace so far, and a quarter more for a `ufw` that slows down. A verb
-    /// that did not run yet counts as twice as slow as the other one instead, and never as faster than any command was.
+    /// Notes that a command for `verb` took this long.
+    fn took(&mut self, verb: Verb, time: Duration) {
+        let (own, other) = match verb {
+            Verb::Allow => (&mut self.allow, &mut self.delete),
+            Verb::Delete => (&mut self.delete, &mut self.allow),
+        };
+        let beside = other.map(|other| other.longest);
+        let sample = match *own {
+            Some(own) if own.longest >= time => Sample {
+                other: own.other.or(beside),
+                ..own
+            },
+            _ => Sample {
+                longest: time,
+                other: beside,
+            },
+        };
+        *own = Some(sample);
+        if let Some(other) = other {
+            other.other.get_or_insert(sample.longest);
+        }
+    }
+
+    /// How long one more command for `verb` takes. A `ufw` that got slower since `verb` ran is slower at that too: its time
+    /// grows as much as that of the other verb did, and is never less than what any command took. A verb that did not run
+    /// yet counts as twice as slow as the other one.
+    fn estimate(&self, verb: Verb) -> Duration {
+        let other = self.sample(verb.back()).map(|other| other.longest);
+        let Some(sample) = self.sample(verb) else {
+            return self.any.max(2 * other.unwrap_or(self.any));
+        };
+        let grown = match (sample.other, other) {
+            (Some(was), Some(now)) if !was.is_zero() && now > was => {
+                let nanos =
+                    sample.longest.as_nanos().saturating_mul(now.as_nanos()) / was.as_nanos();
+                Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+            }
+            _ => sample.longest,
+        };
+        grown.max(self.any)
+    }
+
+    /// How long taking everything back takes, and a quarter more for a `ufw` that slows down only then.
     fn undo(&self) -> Duration {
-        let pace = |verb: Verb| match (self.pace(verb), self.pace(verb.back())) {
-            (Some(known), _) => known + known / 4,
-            (None, other) => self.any.max(2 * other.unwrap_or(self.any)),
+        let pace = |verb: Verb| {
+            let time = self.estimate(verb);
+            time.saturating_add(time / 4)
         };
         let (allow, delete) = (pace(Verb::Allow), pace(Verb::Delete));
         let times = |pace: Duration, rules: &[ClusterLanAllow]| {
@@ -549,7 +598,7 @@ impl Ufw<'_> {
                 self.record(verb, rule)?;
             }
             self.edit(verb, rule)?;
-            if measures && at + 1 == GUESSED && self.change().pace(verb.back()).is_none() {
+            if measures && at + 1 == GUESSED && self.change().sample(verb.back()).is_none() {
                 self.edit(verb.back(), rule)?;
                 self.edit(verb, rule)?;
             }
@@ -584,13 +633,7 @@ impl Ufw<'_> {
         };
         let started = Instant::now();
         let done = self.run_within(&[start, &words].concat(), limit);
-        let mut change = self.change();
-        let pace = match verb {
-            Verb::Allow => &mut change.allow,
-            Verb::Delete => &mut change.delete,
-        };
-        *pace = (*pace).max(Some(started.elapsed()));
-        drop(change);
+        self.change().took(verb, started.elapsed());
         done?.ok_or(io::ErrorKind::NotFound)?;
         Ok(())
     }
@@ -619,7 +662,10 @@ impl Ufw<'_> {
             return Ok(CHANGE_LIMIT);
         };
         let left = by.saturating_duration_since(Instant::now());
-        if left.is_zero() || left < change.pace(verb).unwrap_or(change.any) {
+        let longest = change
+            .sample(verb)
+            .map_or(change.any, |sample| sample.longest);
+        if left.is_zero() || left < longest.max(change.any) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "ufw is too slow: more changes could not be taken back in time",
