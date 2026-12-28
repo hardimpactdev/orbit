@@ -1626,6 +1626,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use orbit_proto::bulk::Carrier;
     use orbit_proto::macos_signing::{
         ALLOW_JIT_ENTITLEMENT, ApprovedChromium, CEF_FRAMEWORK_IDENTIFIER,
         CEF_FRAMEWORK_NATIVE_IDENTIFIERS, CEF_PLATFORM, CEF_PYTHON_EXPECTED_VERSION,
@@ -2270,6 +2271,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-cef00001").unwrap(),
                 sha256: Sha256Hex::parse(&sha256_bytes(upstream_bytes)).unwrap(),
                 bytes: upstream_bytes.len() as u64,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-cef0001").unwrap(),
         }
@@ -2286,6 +2288,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-cef00001").unwrap(),
                 sha256: Sha256Hex::parse(CEF_UPSTREAM_SHA256).unwrap(),
                 bytes: CEF_UPSTREAM_BYTES,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-cef0001").unwrap(),
         };

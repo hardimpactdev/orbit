@@ -5,7 +5,7 @@
 //! action module and add one arm to `dispatch`.
 
 pub(crate) mod accounts;
-mod bulk;
+pub mod bulk;
 pub mod bus;
 pub mod calls;
 mod cancellation;
@@ -96,6 +96,8 @@ pub struct Context {
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
     /// The Hub's public key this node pinned. The observer reports it.
     pub hub_key: orbit_agent::lane::HubKey,
+    /// This node's end of the bulk lane.
+    pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -130,6 +132,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
+        action::BULK_OFFER => bulk::offer(ctx, &req.params),
+        action::BULK_FETCH => bulk::fetch(ctx, &req.params),
+        action::BULK_RELEASE => bulk::release(ctx, &req.params),
         action::PING => ping::ping(ctx, &req.params).map_err(ActionError::from),
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params).map_err(ActionError::from),
@@ -183,9 +188,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_DESTROY => {
             database::server_destroy(ctx, &req.params).map_err(ActionError::from)
         }
-        action::DATABASE_SERVER_TRANSFER_EXPORT => {
+        action::DATABASE_SERVER_TRANSFER_EXPORT => bulk::require_path(&req.params).and_then(|()| {
             database::server_transfer_export(ctx, &req.params).map_err(ActionError::from)
-        }
+        }),
         action::DATABASE_SERVER_TRANSFER_IMPORT => {
             database::server_transfer_import(ctx, &req.params)
                 .map_err(database::transfer_import_error)
@@ -223,7 +228,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params).map_err(ActionError::from),
-        action::INSTANCE_TRANSFER_EXPORT => instance::transfer_export(ctx, &req.params),
+        action::INSTANCE_TRANSFER_EXPORT => bulk::require_path(&req.params)
+            .and_then(|()| instance::transfer_export(ctx, &req.params)),
         action::INSTANCE_TRANSFER_IMPORT => instance::transfer_import(ctx, &req.params),
         action::INSTANCE_TRANSFER_PUBLISH_CONN => {
             instance::transfer_publish_conn(ctx, &req.params).map_err(ActionError::from)
@@ -489,6 +495,7 @@ pub(crate) mod tests {
             ),
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
             hub_key: Default::default(),
+            lane: None,
         }
     }
 

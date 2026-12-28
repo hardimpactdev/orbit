@@ -323,16 +323,16 @@ pub fn server_destroy(
 // ---- database_server.transfer_* ----
 
 /// `database_server.transfer_export`: takes the server off the node, stops it and archives its stopped data volume.
-/// `send` writes the archive file into the node's out-bucket. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_EXPORT`].
+/// `send` sends the archive file, with its SHA-256 and size, on its way. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_EXPORT`].
 pub fn server_transfer_export(
     settings: &Settings<'_>,
     params: &Value,
-    send: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    send: impl FnOnce(&std::path::Path, &str, u64) -> Result<(), String>,
 ) -> Result<Value, String> {
     transfer::export(&transfer::Docker, settings, params, send)
 }
 
-/// `database_server.transfer_import`: `receive` reads the archive from the node's in-bucket into a new file and
+/// `database_server.transfer_import`: `receive` brings the archive into a new file and
 /// answers its SHA-256 and size; the verified archive becomes the data volume and the server runs on it as
 /// [`server_create`] runs it. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_IMPORT`].
 pub fn server_transfer_import(

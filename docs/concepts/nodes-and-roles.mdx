@@ -101,17 +101,24 @@ The Hub and every agent meet on one NATS server, which admits no anonymous clien
 - A node pulls and acknowledges only its own orders, publishes only its own receipts, and puts only its own presence and node state keys. It cannot read another node's orders or speak for another node.
 - A removed node, or a node whose credentials were replaced, is refused when its session ends, within 65 minutes.
 
-Files that move between nodes (Instance transfer exports, seed archives and database dumps) go through two buckets per node that the Hub makes. A node writes its exports into its own out-bucket and can only add to it. It reads what the Hub put in its own in-bucket only by asking the Hub, which answers on that node's private reply subject. A node has no NATS read access to any stored file, not even its own: NATS sends a read's answer wherever the request asks, so a node that could read stored bytes could send them to another node's subjects. No node can make, change or empty a bucket, or reach another node's files.
+Files that move between nodes or the Hub and a node (Instance and database server transfers, seed archives, database dumps, task branches and signed apps) use the [bulk lane](#bulk-lane) where it is ready. The others go through two buckets per node that the Hub makes. A node writes its exports into its own out-bucket and can only add to it. It reads what the Hub put in its own in-bucket only by asking the Hub, which answers on that node's private reply subject. A node has no NATS read access to any stored file, not even its own: NATS sends a read's answer wherever the request asks, so a node that could read stored bytes could send them to another node's subjects. No node can make, change or empty a bucket, or reach another node's files.
 
 Each order's params travel sealed to the node's seal key: an X25519 key pair the agent makes the first time it starts (`/var/lib/orbit/agent/seal.key`, root only). Its first presence put reports the public half and the Hub records it once. Database passwords, websocket app secrets and every other param are never plain text on NATS, and a sealed order opens only for the node, kind, order and expiry it was made for. To replace a lost seal key, call [`node:credentials`](/api/node/credentials); the node's next presence put records its new key.
 
 ### Bulk lane
 
-The Hub also has a second way to move files, the bulk lane: TCP with mutual TLS under the Fleet Root CA, outside NATS. No node uses it yet. Every transfer still goes through the NATS buckets above.
+The bulk lane moves files over TCP with mutual TLS under the Fleet Root CA, outside NATS. For each transfer the Hub looks at what every node that takes part last reported:
+
+- **Bulk lane.** Every node announces the capability `bulk.lane` and reports a `hub_public_key` that equals the Hub's signing key.
+- **NATS buckets.** No node reports another key, and at least one has no lane or has not pinned the key yet. An upgraded node is there until its next [`node:converge`](/api/node/converge). The macOS agent has no lane yet.
+- **Refused.** A node reports another key: it trusts another Hub. The transfer fails with `bulk.hub_key_mismatch` and never goes over NATS instead. Enroll the node with this Hub again. A node that refuses a ticket the Hub sent, for one because another key signed it, fails the work with the ticket's own code, such as `bulk.ticket_invalid`.
+
+An interrupted transfer resumes at the last checked block. One that fails for good leaves no partial file on either end.
+
 
 - **Tickets.** The Hub signs a ticket with its ed25519 key for each file: its name, source, destination, direction, size limit, SHA-256 when known, and an end three hours later. Both ends check it with the Hub's public key before they read or write a byte. An end that has not pinned that key, or pinned another one, takes no ticket.
 - **Certificates.** A node makes a key in memory and asks the Hub to certify it for a day, on the same NATS subject it reads objects on. The certificate names the node, so a ticket is of no use to another one. The Hub presents a certificate under the same root and looks the root up for every connection: a replaced root counts at once, and an unused lane never makes one.
-- **The Hub's artifact store.** The Hub keeps files in `artifacts` beside its database and serves them on port 4461 of its serving address. `ORBIT_BULK_LISTEN` changes where it listens and `ORBIT_BULK_ENDPOINT` what address nodes are told, both as `<ip>:<port>`. A Hub without a serving address and without `ORBIT_BULK_ENDPOINT` keeps the lane closed. A file nobody took expires after a day.
+- **The Hub's artifact store.** The Hub keeps files in `artifacts` beside its database and serves them on port 4461 of its serving address. `ORBIT_BULK_LISTEN` changes where it listens and `ORBIT_BULK_ENDPOINT` what address nodes are told, both as `<ip>:<port>`. A Hub without a serving address and without `ORBIT_BULK_ENDPOINT` keeps the lane closed: a transfer between its store and a ready node then fails with `bulk.hub_endpoint_missing` until you set one of them. Transfers between two nodes do not need it. A file nobody took expires after a day.
 - **Between two nodes.** The destination reads from port 4460 of the source, which admits only that destination and only for that transfer.
 
 A firewall deny may cover neither port (see [`firewall-rule:create`](/api/firewall-rule/create#behavior)).

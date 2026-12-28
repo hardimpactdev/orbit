@@ -2,7 +2,16 @@
 //! artifacts of its own store ([`crate::objects::artifacts`]). Artifacts between two nodes never pass through it. It also gives each node
 //! the Hub's public key to pin ([`db::hub_key`]), which each end checks a ticket with.
 //!
-//! No caller moves an artifact over the lane yet: every live transfer uses the NATS object buckets ([`crate::objects`]).
+//! [`carrier`] chooses between the lane and the NATS object buckets ([`crate::objects`]) for each transfer, from what every
+//! node that takes part last reported:
+//!
+//! - each one has the lane and pinned this Hub's key: the bulk lane.
+//! - none pinned another key, and one has no lane or pinned no key yet: NATS. A node that was just upgraded is there until
+//!   its next converge.
+//! - one pinned another key: neither. The node trusts another Hub, which NATS would hide.
+//!
+//! A Hub without an address for its lane serves no ready node from its own store: it says so ([`NO_ENDPOINT`]) and never
+//! uses NATS in the lane's place.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -11,15 +20,21 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_bulk::identity::{Identity, NodeKey, Principal};
-use orbit_bulk::ticket::{Kind, Mode, Ticket};
+pub use orbit_bulk::ticket::Kind;
+use orbit_bulk::ticket::{Mode, Ticket};
 use orbit_bulk::{Error, HUB_PORT, code, lane};
 use orbit_proto::action;
-use orbit_proto::bulk::{Direction, HUB_KEY_PARAM, Offer, Reply, Request, SignedTicket};
+pub use orbit_proto::bulk::Carrier;
+use orbit_proto::bulk::{
+    Direction, Fetch, HUB_KEY_PARAM, Offer, PEER_PATH, Release, Reply, Request, SignedTicket,
+    UNAVAILABLE,
+};
 use orbit_proto::firewall::BULK_PEER_PORT;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::operations::{JobError, db_err};
+use crate::objects::Place;
+use crate::operations::{self, JobError, db_err, load_step, record_step, send_step};
 use crate::{AppState, db, lan, pki};
 
 /// How long a ticket opens new connections: the longest order that uses one, its redelivery included. A connection that
@@ -82,6 +97,140 @@ impl Default for Settings {
     fn default() -> Self {
         Self::from_vars(|_| None, Some(Ipv4Addr::LOCALHOST.into())).expect("the defaults are valid")
     }
+}
+
+/// The refusal of a node that pinned another Hub key than this Hub signs with.
+pub const PIN_MISMATCH: &str = "bulk.hub_key_mismatch";
+
+/// The refusal of a transfer with the Hub's own store while no address of the Hub is configured for the lane.
+pub const NO_ENDPOINT: &str = "bulk.hub_endpoint_missing";
+
+/// The refusal of a transfer whose source has no private address for the destination.
+pub const NO_PATH: &str = "bulk.no_path";
+
+/// The code that `text` starts with, `<code>` or `<code>: `, when it says that an end refused the Hub's ticket.
+#[must_use]
+pub fn ticket_refusal(text: &str) -> Option<&'static str> {
+    let code = text.split_once(": ").map_or(text, |(code, _)| code);
+    code::TICKET_REFUSALS
+        .iter()
+        .copied()
+        .find(|refusal| *refusal == code)
+}
+
+/// What moves an artifact between `nodes`, or between the one of them and the Hub (see the module's rule).
+///
+/// # Errors
+/// [`PIN_MISMATCH`] when any of `nodes` pinned another Hub key, whatever the others report. Nothing may move then.
+pub async fn carrier(state: &AppState, nodes: &[&str]) -> Result<Carrier, JobError> {
+    let key = db::hub_key::public_key().await.map_err(db_err)?;
+    let mut ready = true;
+    for node in nodes {
+        let agent = state.presence.last_agent(node);
+        match agent.and_then(|agent| agent.hub_public_key) {
+            Some(pinned) if pinned != key => {
+                return Err(JobError::coded(
+                    PIN_MISMATCH,
+                    format_args!(
+                        "node {node} pinned another Hub's public key, so nothing moves to or from it; enroll it with this Hub again"
+                    ),
+                ));
+            }
+            Some(_) => {
+                let known = state.node_states.known_roles(node);
+                ready &= known.supports(orbit_proto::BULK_LANE_CAPABILITY);
+            }
+            None => ready = false,
+        }
+    }
+    Ok(if ready { Carrier::Bulk } else { Carrier::Nats })
+}
+
+/// [`carrier`] for an artifact between node `node` and the Hub's own store.
+///
+/// # Errors
+/// As [`carrier`], or [`NO_ENDPOINT`] when the node is ready and this Hub has no address for its lane.
+pub async fn hub_carrier(state: &AppState, node: &str) -> Result<Carrier, JobError> {
+    let chosen = carrier(state, &[node]).await?;
+    if chosen == Carrier::Bulk && state.bulk.endpoint.is_none() {
+        return Err(JobError::coded(
+            NO_ENDPOINT,
+            "the Hub has no address for its bulk lane; set ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS, or ORBIT_BULK_ENDPOINT",
+        ));
+    }
+    Ok(chosen)
+}
+
+/// Recorded before the source is asked to stage an export for the lane, so a rollback drops it whatever it answered.
+const STEP_EXPORT_ASKED: &str = "forward.bulk_export";
+/// Recorded before the destination is asked to fetch the artifact, so a rollback drops what it received.
+const STEP_FETCH_STARTED: &str = "forward.fetch_started";
+/// The destination holds the artifact and the source dropped it.
+const STEP_FETCHED: &str = "forward.fetched";
+const STEP_RELEASED: &str = "rollback.release";
+/// The name of the lane's own orders in their ids. One Operation, or step scope, moves one artifact.
+const ORDER: &str = "bulk";
+
+/// How the source of a transfer is asked for its export ([`peer_carrier`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask {
+    pub carrier: Carrier,
+    /// The destination has an address to read from the source at. Only asked without one when the export may be under way.
+    path: bool,
+}
+
+impl Ask {
+    /// Names the bulk lane in the export's `params`. An export over NATS names its bucket instead.
+    pub fn name_lane(self, params: &mut Value) {
+        params[Carrier::PARAM] = json!(self.carrier);
+        if !self.path {
+            params[PEER_PATH] = json!(false);
+        }
+    }
+}
+
+/// How the source `source` is asked for its export to `dest`, in the current Operation. `receipt` is the source's
+/// recorded answer, when it gave one. `under_way` says that a Hub that stopped may have sent the order already: only the
+/// caller's own steps can rule that out.
+///
+/// This is what the Hub asks for. What carries the transfer is what the source answers ([`exported_over`]): an order keeps
+/// its id over a Hub restart, so the answer may be to one that an earlier Hub release sent, for NATS.
+///
+/// # Errors
+/// [`PIN_MISMATCH`], also when the export is there, or [`NO_PATH`] when the source has no private address for the
+/// destination: both before anything stops for the transfer. An export that may be under way over NATS needs no such
+/// address, so the source itself refuses that one if it never began ([`PEER_PATH`]).
+pub async fn peer_carrier(
+    state: &AppState,
+    source: &str,
+    dest: &str,
+    receipt: Option<&Value>,
+    under_way: bool,
+) -> Result<Ask, JobError> {
+    let carrier = carrier(state, &[source, dest]).await?;
+    let ask = |carrier| Ask {
+        carrier,
+        path: true,
+    };
+    if let Some(receipt) = receipt {
+        return Ok(ask(exported_over(receipt)));
+    }
+    if carrier == Carrier::Nats {
+        return Ok(ask(carrier));
+    }
+    let path = match reachable(source, dest).await {
+        Ok(_) => true,
+        Err(error) if under_way && error.code() == NO_PATH => false,
+        Err(error) => return Err(error),
+    };
+    record_step(STEP_EXPORT_ASKED, &json!({})).await?;
+    Ok(Ask { carrier, path })
+}
+
+/// What carries the export that `receipt` answers: the lane only when the source says that it staged it there.
+#[must_use]
+pub fn exported_over(receipt: &Value) -> Carrier {
+    serde_json::from_value(receipt[Carrier::PARAM].clone()).unwrap_or_default()
 }
 
 /// What a ticket allows, apart from its id and lifetime.
@@ -175,6 +324,18 @@ async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
     Ok(found)
 }
 
+/// The addresses at which `dest` reads from `source`.
+async fn reachable(source: &str, dest: &str) -> Result<Vec<Ipv4Addr>, JobError> {
+    let found = addresses(dest, source).await?;
+    if found.is_empty() {
+        return Err(JobError::coded(
+            NO_PATH,
+            format_args!("node {source} has no private address for node {dest}"),
+        ));
+    }
+    Ok(found)
+}
+
 /// Signs the ticket for a staged artifact between two nodes. The offer goes to the source; its `ticket` also goes into the
 /// destination's order. `family` names the errors, such as `instance.transfer`.
 ///
@@ -191,20 +352,11 @@ pub async fn peer_offer(
         .transport()
         .bulk
         .unwrap_or(BULK_PEER_PORT);
-    let peer_endpoints: Vec<SocketAddr> = addresses(artifact.dest, artifact.source)
+    let peer_endpoints: Vec<SocketAddr> = reachable(artifact.source, artifact.dest)
         .await?
         .into_iter()
         .map(|ip| SocketAddr::new(ip.into(), port.get()))
         .collect();
-    if peer_endpoints.is_empty() {
-        return Err(JobError::coded(
-            "bulk.no_path",
-            format_args!(
-                "node {} has no private address for node {}",
-                artifact.source, artifact.dest
-            ),
-        ));
-    }
     let from = addresses(artifact.source, artifact.dest).await?;
     let ticket = sign(Grant {
         artifact: artifact.name,
@@ -228,9 +380,121 @@ pub async fn peer_offer(
     })
 }
 
+/// Moves a staged artifact to its destination, as steps of the current Operation: the source offers it (`bulk.offer`),
+/// the destination fetches it (`bulk.fetch`), and then the source drops its copy, so the two nodes hold it twice only
+/// while it moves. Answers the ticket for the order that uses the artifact. It is a new one each time and is recorded
+/// nowhere: any valid ticket opens what the source offers. `family` names the errors, such as `instance.transfer`.
+///
+/// # Errors
+/// As [`peer_offer`], `<family>_archive_mismatch` when the source holds or sent something else, `<family>_send_failed`
+/// when the source refused the offer, `<family>_receive_failed` when the lane did not carry the artifact, or an order's
+/// own failure.
+pub async fn deliver(
+    state: &AppState,
+    artifact: PeerArtifact<'_>,
+    family: &str,
+) -> Result<SignedTicket, JobError> {
+    let offer = peer_offer(state, artifact, family).await?;
+    let ticket = offer.ticket.clone();
+    if load_step(STEP_FETCHED).await?.is_some() {
+        return Ok(ticket);
+    }
+    let failed = |end: &'static str| {
+        move |error: JobError| {
+            let what = match error.code() {
+                code::DIGEST_MISMATCH | code::WRONG_ARTIFACT => "archive_mismatch",
+                code if code.starts_with("bulk.") => end,
+                _ => return error,
+            };
+            JobError::coded(format!("{family}_{what}"), error)
+        }
+    };
+    send_step(
+        state,
+        artifact.source,
+        action::BULK_OFFER,
+        ORDER,
+        json!(offer),
+    )
+    .await
+    .map_err(failed("send_failed"))?;
+    record_step(STEP_FETCH_STARTED, &json!({})).await?;
+    let fetch = Fetch {
+        ticket: ticket.clone(),
+        sha256: artifact.sha256.to_owned(),
+        bytes: artifact.bytes,
+    };
+    send_step(
+        state,
+        artifact.dest,
+        action::BULK_FETCH,
+        ORDER,
+        json!(fetch),
+    )
+    .await
+    .map_err(failed("receive_failed"))?;
+    release(state, artifact.source, artifact.name, ORDER).await;
+    record_step(STEP_FETCHED, &json!({})).await?;
+    Ok(ticket)
+}
+
+/// Drops artifact `name` of the current Operation's transfer, which is rolled back, wherever it is: from both nodes, whole
+/// or not, or from their buckets. `receipt` is the source's recorded answer to the export. Without one the export may
+/// have gone either way, or nowhere, so each place is looked at and none is made.
+///
+/// # Errors
+/// The step cannot be read or recorded. A node that does not answer is only logged.
+pub async fn withdraw(
+    state: &AppState,
+    source: &str,
+    dest: &str,
+    name: &str,
+    receipt: Option<&Value>,
+) -> Result<(), JobError> {
+    let copies = [Place::In(dest), Place::Out(source)];
+    match receipt.map(exported_over) {
+        Some(Carrier::Nats) => {
+            for place in copies {
+                crate::objects::delete(state, place, name).await;
+            }
+            return Ok(());
+        }
+        None => {
+            for place in copies {
+                crate::objects::delete_present(state, place, name).await;
+            }
+            if load_step(STEP_EXPORT_ASKED).await?.is_none() {
+                return Ok(());
+            }
+        }
+        Some(Carrier::Bulk) => {}
+    }
+    if load_step(STEP_RELEASED).await?.is_some() {
+        return Ok(());
+    }
+    // An order id names no node, so each node's release is a step of its own.
+    if load_step(STEP_FETCH_STARTED).await?.is_some() {
+        release(state, dest, name, "rollback-destination").await;
+    }
+    release(state, source, name, "rollback-source").await;
+    Ok(record_step(STEP_RELEASED, &json!({})).await?)
+}
+
+/// Has `node` drop what it staged or received as `name`, as the current Operation's step `step`. A node that does not
+/// answer keeps it until its ticket or age ends it: the transfer needs it no more either way.
+async fn release(state: &AppState, node: &str, name: &str, step: &str) {
+    let release = Release {
+        artifact: name.to_owned(),
+    };
+    let sent = send_step(state, node, action::BULK_RELEASE, step, json!(release));
+    if let Err(error) = operations::cancel::settling(sent).await {
+        tracing::warn!(node, artifact = name, %error, "a bulk artifact stays until it expires");
+    }
+}
+
 fn unavailable() -> Reply {
     Reply::Refused {
-        code: "bulk.unavailable".into(),
+        code: UNAVAILABLE.into(),
         message: "the Hub could not answer".into(),
     }
 }
@@ -451,6 +715,39 @@ pub async fn configure_order(kind: &str, params: &mut Value) -> Result<(), JobEr
         params[HUB_KEY_PARAM] = json!(db::hub_key::public_key().await.map_err(db_err)?);
     }
     Ok(())
+}
+
+/// Has node `node` report the bulk lane, when `lane` says so, and `pinned` as the Hub key it pinned, in tests.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn test_report(state: &AppState, node: &str, lane: bool, pinned: Option<&str>) {
+    let mut agent = state
+        .presence
+        .last_agent(node)
+        .unwrap_or_else(|| crate::presence::test_agent_state(String::new()));
+    agent.hub_public_key = pinned.map(str::to_owned);
+    state.presence.test_put_agent(node, agent, Utc::now());
+    let mut known = state.node_states.known_roles(node);
+    known
+        .capabilities
+        .retain(|c| c != orbit_proto::BULK_LANE_CAPABILITY);
+    if lane {
+        known
+            .capabilities
+            .push(orbit_proto::BULK_LANE_CAPABILITY.into());
+    }
+    state.node_states.record_known_roles(node, known);
+}
+
+/// Makes `nodes` ready for the bulk lane in tests.
+///
+/// # Panics
+/// The Hub's key cannot be read.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_ready(state: &AppState, nodes: &[&str]) {
+    let key = db::hub_key::public_key().await.expect("the Hub's key");
+    for node in nodes {
+        test_report(state, node, true, Some(&key));
+    }
 }
 
 #[cfg(test)]

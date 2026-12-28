@@ -3434,6 +3434,111 @@ fn relocate_resumes_cleanly_while_app_prod_instances_move() {
     }
 }
 
+/// A Hub restarts while a relocation moves its first Instance, whose export went over NATS. Both nodes are ready for the
+/// bulk lane by then, and the target has no address to read from the source at. The Instance under way still arrives. The
+/// next one's transfer begins in the resumed job and is refused before its export, so that Instance keeps serving.
+#[test]
+fn a_resumed_relocation_stops_no_instance_that_has_no_path() {
+    const LIVE: &str = "1111111111111111111111111111111111111111";
+    for (role, held) in [
+        ("app-dev", action::INSTANCE_TRANSFER_EXPORT),
+        ("app-prod", action::INSTANCE_TRANSFER_EXPORT),
+        ("app-dev", action::INSTANCE_TRANSFER_IMPORT),
+    ] {
+        let label = format!("{role} during {held}");
+        restart(
+            After::RolledBack,
+            Some((held, 1)),
+            async |agent, _| {
+                let now = Utc::now();
+                for (node, host) in [("src", "10.0.0.10"), ("dst", "10.0.0.11")] {
+                    db::insert_node(node, host, &[], now).await.unwrap();
+                    db::record_seal_key(node, &agent.seal_key(node))
+                        .await
+                        .unwrap();
+                    crate::presence::test_seen(node, "0.1.0", now)
+                        .await
+                        .unwrap();
+                }
+                db::set_role("src", role, "active", now).await.unwrap();
+                let artifact = format!("sha256:{}", "c".repeat(64));
+                for slug in ["shop", "blog"] {
+                    let id = orbit_hub_test_support::instance_on(
+                        "src",
+                        slug,
+                        "laravel-app",
+                        idb::status::ACTIVE,
+                    )
+                    .await;
+                    if role == "app-prod" {
+                        idb::set_production(id, id, "main", LIVE, now)
+                            .await
+                            .unwrap();
+                        let release = idb::Release {
+                            container: Some("instance-1-111111111111"),
+                            address: Some("10.253.0.9"),
+                            live: Some(LIVE),
+                            old: None,
+                            artifact: Some(&artifact),
+                        };
+                        idb::set_release(id, &release, now).await.unwrap();
+                        let route = rdb::NewRoute {
+                            domain: format!("{slug}.example.com"),
+                            publication: "public".into(),
+                            node: "src".into(),
+                            instance_id: Some(id),
+                            web_root: None,
+                            upstream: None,
+                        };
+                        let route = rdb::insert(&route, now).await.unwrap().unwrap();
+                        rdb::set_status(route, "active", now).await.unwrap();
+                    }
+                }
+                (
+                    Method::POST,
+                    format!("/api/v1/nodes/dst/roles/{role}/relocate"),
+                    Some(json!({"force": true})),
+                )
+            },
+            async |state| {
+                for node in ["src", "dst"] {
+                    crate::presence::test_seen(node, "0.1.0", Utc::now())
+                        .await
+                        .unwrap();
+                }
+                crate::bulk::test_ready(state, &["src", "dst"]).await;
+                db::sql(
+                    "UPDATE nodes SET host = '203.0.113.7', wireguard_ip = NULL, lan_ip = NULL WHERE name = 'src'",
+                )
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            },
+            async |done, runs| {
+                assert_eq!(
+                    done["error_code"], "role.relocate_incomplete",
+                    "{label}: {done}"
+                );
+                assert!(
+                    done["error"].as_str().unwrap().contains("bulk.no_path"),
+                    "{label}: {done}"
+                );
+                for (id, node) in [(1, "dst"), (2, "src")] {
+                    assert_eq!(idb::get(id).await.unwrap().unwrap().node, node, "{label}");
+                }
+                let exports: Vec<&str> = runs
+                    .iter()
+                    .filter(|r| r.kind == action::INSTANCE_TRANSFER_EXPORT)
+                    .map(|r| r.order.rsplit('.').next().unwrap())
+                    .collect();
+                assert_eq!(exports, ["i1-export"], "{label}");
+                assert!(!runs.iter().any(|r| r.kind.starts_with("bulk.")), "{label}");
+            },
+        );
+    }
+}
+
 /// Every order a `vpn` relocation carries out, once each and in order, as `<node> <order id without the Operation id>`.
 const VPN_MOVED: &[&str] = &[
     "dst hub-switch.prepare.stage-dst",

@@ -538,6 +538,9 @@ pub struct StageParams {
     pub transfer: String,
     pub sha256: String,
     pub bytes: u64,
+    /// How the export reaches this node.
+    #[serde(flatten)]
+    pub arrival: super::super::transfer::Arrival,
     /// The live commit the Hub records; the export must carry it.
     pub commit: String,
     /// The live release's artifact digest the Hub records; the release must carry it.

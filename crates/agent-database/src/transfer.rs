@@ -4,11 +4,11 @@
 //!
 //! PostgreSQL, MySQL and Valkey servers share one layout: one container and one data volume. A stopped container is
 //! the consistent write boundary for all three, so one path moves them all and no engine dumps SQL. The source takes
-//! the server off its active servers file, stops the container and archives the stopped volume; the agent writes the
-//! archive into its own out-bucket. The Hub checks it and copies it into the destination's in-bucket; the
-//! destination reads it back through the Hub's object relay, checks the same SHA-256 and size, restores the volume
-//! and runs the server as `database_server.create` does on a kept volume. The object I/O is the agent's: these actions
-//! take it as closures.
+//! the server off its active servers file, stops the container and archives the stopped volume; the agent stages the
+//! archive for the bulk lane, or writes it into its own out-bucket, from where the Hub copies it into the destination's
+//! in-bucket. The destination receives it the same way, checks the same SHA-256 and size, restores the volume and runs
+//! the server as `database_server.create` does on a kept volume. The transfer itself is the agent's: these actions take
+//! it as closures.
 //!
 //! An import that the agent's restart cut off runs again under the same order: what it finds under its own claim it
 //! discards and restores again. A finished import writes its receipt before the claim goes, so an order that comes
@@ -162,14 +162,14 @@ pub fn hex(bytes: &[u8]) -> String {
 
 // ---- database_server.transfer_export ----
 
-/// Params `{driver, slug, transfer}`; the agent checks `bucket`. Takes the server off the active servers file, so a
-/// reboot does not start it again, stops its container and archives the stopped volume. `send` writes the archive into
-/// the out-bucket. The container and its volume stay for a restore or the retire. Answers `{transfer, sha256, bytes}`.
+/// Params `{driver, slug, transfer}`; the agent checks `carrier` and `bucket`. Takes the server off the active servers
+/// file, so a reboot does not start it again, stops its container and archives the stopped volume. `send` sends the
+/// archive, of the SHA-256 and size it is told, on its way, and may move the file. The container and its volume stay for a restore or the retire. Answers `{transfer, sha256, bytes}`.
 pub(crate) fn export(
     host: &impl Host,
     settings: &Settings<'_>,
     params: &Value,
-    send: impl FnOnce(&Path) -> Result<(), String>,
+    send: impl FnOnce(&Path, &str, u64) -> Result<(), String>,
 ) -> Result<Value, String> {
     let server = named_server(settings, params)?;
     let transfer = transfer_param(params)?;
@@ -188,7 +188,7 @@ pub(crate) fn export(
                     "database.server_transfer_too_large: the volume archive holds {bytes} bytes"
                 ));
             }
-            send(&file)?;
+            send(&file, &sha256, bytes)?;
             Ok(json!({"transfer": transfer, "sha256": sha256, "bytes": bytes}))
         });
     let _ = fs::remove_file(&file);
@@ -504,7 +504,11 @@ mod tests {
                 &host,
                 &node.settings(),
                 &json!({"driver": driver, "slug": slug, "transfer": TRANSFER}),
-                |file| {
+                |file, sha256, bytes| {
+                    assert_eq!(
+                        (sha256, bytes),
+                        (&*hex(&Sha256::digest(b"volume bytes")), 12)
+                    );
                     assert!(
                         node.active().is_empty(),
                         "the server left the active file first"
@@ -538,7 +542,7 @@ mod tests {
             &host,
             &node.settings(),
             &json!({"driver": "pgsql", "slug": "main-pg", "transfer": TRANSFER}),
-            |_| Err("database.server_transfer_send_failed".into()),
+            |_, _, _| Err("database.server_transfer_send_failed".into()),
         )
         .unwrap_err();
         assert_eq!(error, "database.server_transfer_send_failed");
@@ -858,7 +862,7 @@ mod tests {
             json!({"driver": "pgsql", "slug": "../x", "transfer": TRANSFER}),
             json!({"driver": "sqlite", "slug": "main-pg", "transfer": TRANSFER}),
         ] {
-            assert!(export(&host, &node.settings(), &params, |_| Ok(())).is_err());
+            assert!(export(&host, &node.settings(), &params, |_, _, _| Ok(())).is_err());
         }
         assert!(host.events().is_empty());
         let mut bad = import_params(b"x");

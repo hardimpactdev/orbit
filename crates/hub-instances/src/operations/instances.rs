@@ -32,6 +32,7 @@ use super::attach;
 use super::processes as jobs;
 use crate::{
     AppState,
+    bulk::Carrier,
     db::{
         databases as ddb,
         instances::{self as idb, Instance, status},
@@ -544,21 +545,15 @@ async fn stage_source(node: &str) -> Result<Value, JobError> {
     Ok(json!({"project": project, "instance": instance}))
 }
 
-/// Copies an uploaded seed archive from the Hub's bucket into `node`'s in-bucket, where only that node reads it
-/// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
+/// Hands an uploaded seed archive to `node`, which alone may read it, and answers what carries it there
+/// ([`crate::objects::hand_over_seed`]). The upload stays until the create succeeded, so a retry hands it over again.
 async fn seed_archive_on_node(
     state: &AppState,
     node: &str,
     archive: &Value,
-) -> Result<(), JobError> {
-    let name = archive["name"]
-        .as_str()
-        .ok_or("seed_archive: no name")?
-        .to_owned();
-    crate::objects::hand_over(state, crate::objects::Source::SeedArchives, node, &name)
-        .await
-        .map_err(|e| JobError::coded("instance.seed_archive_missing", format_args!("{e}")))?;
-    Ok(())
+) -> Result<Carrier, JobError> {
+    let name = archive["name"].as_str().ok_or("seed_archive: no name")?;
+    crate::objects::hand_over_seed(state, node, name).await
 }
 
 async fn create_phases(
@@ -574,6 +569,7 @@ async fn create_phases(
     if let Some(template) = idb::vm_template(id).await.map_err(db_err)? {
         return create_vm(state, &i, template, files, work).await;
     }
+    let mut seed_carrier = None;
     let container_step = match load_step(STEP_CREATE_CONTAINER).await? {
         Some(saved) => {
             work.resume(&saved);
@@ -614,8 +610,13 @@ async fn create_phases(
                     .map(|t| t.token);
             let domain = instance_domain(&i).await?;
             let conn = conn_params(&i, &p, domain.as_deref()).await?;
-            if let Some(archive) = &seed_archive {
-                seed_archive_on_node(state, &i.node, archive).await?;
+            let mut seed_order = seed_archive.clone();
+            if let Some(archive) = &mut seed_order {
+                let carrier = seed_archive_on_node(state, &i.node, archive).await?;
+                if carrier == Carrier::Bulk {
+                    archive[Carrier::PARAM] = json!(carrier);
+                }
+                seed_carrier = Some(carrier);
             }
             let attachments = plan_attachments(state, &i, databases).await?;
             // The node serves the Instance's PHP and Bun minors before the container records them.
@@ -658,7 +659,7 @@ async fn create_phases(
                 // A staged default takes its seed as the default does.
                 "seed": i.is_default() || candidate,
                 "php_index": php_index_policy(&i, &p),
-                "seed_archive": seed_archive,
+                "seed_archive": seed_order,
                 "agent_home_files": files,
                 "attachments": attachments.order,
                 "conn": conn,
@@ -804,8 +805,7 @@ async fn create_phases(
     let out = with_fleet(out, &container_step["fleet"]);
     // Keep the upload available for retries until the container result and remaining create phases have succeeded.
     if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
-        crate::objects::delete(state, crate::objects::Place::In(&i.node), name).await;
-        crate::objects::delete(state, crate::objects::Place::SeedArchives, name).await;
+        crate::objects::discard_seed(state, seed_carrier, &i.node, name).await;
     }
     Ok(out)
 }

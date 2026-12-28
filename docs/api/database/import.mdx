@@ -25,10 +25,10 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
   - Both the database and its server must be `active`, and the engine must be `pgsql` or `mysql` (`422 database.import_unsupported`; Valkey `redis` connections are refused). The server must also have a recorded private address (`409 database.server_inactive`).
   - Only one import runs per database at a time. While an import holds the database, no other import, query, table read, update, user creation, or destroy is admitted (`409 operation.target_busy`).
 - **Execution**:
-  1. Streams the request body directly into the server node's in-bucket `orbit-in-<node>` (which only that node reads, through the Hub) as `<import-key>.sql` or `<import-key>.sql.gz` (24-hour bucket age limit), counting bytes and computing SHA-256 while streaming. Nothing is buffered whole in memory or written to Hub disk. If the upload cuts short (`400`), exceeds 4 GiB (`413`), or storage fails (`503`), any partial object is deleted.
-  2. Starts a `database.import` Operation with `slug`, `server`, `database`, `import`, and `dump` (`bucket`, `name`, `size`, `sha256`) in `input` (never the owner password) and returns HTTP `202 Accepted`.
+  1. Streams the request body as `<import-key>.sql` or `<import-key>.sql.gz` into the Hub's artifact store, from which only the server's node may read it over the [bulk lane](/concepts/nodes-and-roles#bulk-lane), counting bytes and computing SHA-256 while streaming. While that node is not ready for the lane, the body goes directly into its in-bucket `orbit-in-<node>` (which only that node reads, through the Hub) instead. Either expires after 24 hours, and nothing is buffered whole in memory. If the upload cuts short (`400`), exceeds 4 GiB (`413`), or storage fails (`503`), any partial object is deleted.
+  2. Starts a `database.import` Operation with `slug`, `server`, `database`, `import`, and `dump` (`carrier` or `bucket`, `name`, `size`, `sha256`) in `input` (never the owner password) and returns HTTP `202 Accepted`.
   3. Publishes one sealed `database.import` order (order ID `<operation>.database.import.0`) to NATS JetStream (`orbit.agent.<node>.orders`) with the server's private address, owner login, import key, and dump metadata, and waits up to 62 minutes for its receipt. `orbit-agent` runs the order on its own task, so other orders on the node keep running, and sends a progress acknowledgement every 10 seconds so JetStream never sends the order again while the load runs. It connects on the server's private address as the owner login, proves the database is the recorded one and the owner has no privilege beyond its own databases (the rule `database:register` applies; on MySQL this includes the global grant option, also on `USAGE`, and any grant on the `mysql` schema, and on PostgreSQL also `REPLICATION`), checks that the database has zero tables (or views), and opens the dump object, which it reads from the Hub one chunk at a time and checks against the admitted size and SHA-256. A refusal before the load answers with `database_state: unchanged`.
-  4. The load ends within a 3,600-second hard limit that includes its rollback and recount, and its result is the order's receipt. A dump stream that sends nothing for 60 seconds, or past the load's deadline, fails the load. The server fence, the database hold and the dump object stay until the receipt arrives or the 62-minute budget is spent; then the Hub deletes the dump object and releases the database hold, whatever the outcome.
+  4. The load ends within a 3,600-second hard limit that includes its rollback and recount, and its result is the order's receipt. A dump stream that sends nothing for 60 seconds (150 over the bulk lane, which outlasts a Hub restart), or past the load's deadline, fails the load. The server fence, the database hold and the dump object stay until the receipt arrives or the 62-minute budget is spent; then the Hub deletes the dump object and releases the database hold, whatever the outcome.
   5. During the load, `orbit-agent` streams the object (gunzipping `.sql.gz`) while verifying size and SHA-256 and splits statements without running `psql` or `mysql`. For PostgreSQL, the entire dump executes in one transaction (accepting `COPY ... FROM stdin` and `\restrict`/`\unrestrict` while rejecting other meta-commands and explicit transaction control) and verifies database OID and postmaster start before committing. For MySQL, statements (including `DELIMITER` and conditional comments) execute on the session while verifying `@@server_uuid`, `@@max_allowed_packet`, and `SQL_MODE` escaping.
 - **Result**:
   - On success: `{"exit_code": 0, "bytes_read", "tables"}`. No table names or row data are returned.
@@ -39,6 +39,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 | `database.not_empty` | `unchanged` | The database already holds tables. |
 | `database.import_login_failed` | `unchanged` | The owner login or database identity check failed, or a pre-load check took more than 10 seconds. |
 | `database.import_file_refused` | `unchanged` | The dump object is missing or its size differs from the admitted size. |
+| `bulk.ticket_invalid` | `unchanged` | The node refused the Hub's ticket for the dump, for one because another key signed it. Other refusals of a ticket have their own `bulk.` code. |
 | `database.import_failed` | `empty`, `partial`, or `unknown` | A statement failed, a line was refused, the SHA-256 did not match, the load timed out, or the node did not answer within the budget. |
 
 - **Recovery**: `database.import` Operations do not resume after a Hub stop. Check the table count with [`database:tables`](/api/database/tables) before retrying.
@@ -49,7 +50,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 <div className="flow-at" data-chart="database/import"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced `--file=PATH` (reading a file owned by the node's SSH user) with uploading the dump directly as the HTTP request body; the Hub streams it through the server node's own JetStream object store bucket (`orbit-in-<node>`) with SHA-256 verification, removing `database.import_path_invalid` and host file ownership checks.
+- Replaced `--file=PATH` (reading a file owned by the node's SSH user) with uploading the dump directly as the HTTP request body; the Hub streams it to the server's node over the bulk lane or through that node's own JetStream object store bucket (`orbit-in-<node>`) with SHA-256 verification, removing `database.import_path_invalid` and host file ownership checks.
 - Supports both PostgreSQL (`pg_dump` in a single transaction with `COPY ... FROM stdin`) and MySQL (`mysqldump` over TLS with `DELIMITER`, conditional comments, and `SQL_MODE` escape tracking); Valkey (`redis`) returns `422 database.import_unsupported`.
 - Replaced the CLI lane and `docker.container.read` with optional `Idempotency-Key` safe retries, and one sealed `database.import` order (`<operation>.database.import.0`) over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address and kept alive with progress acknowledgements, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 </Accordion>
@@ -65,9 +66,11 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 | `409` | `database.server_inactive` | The database server has no recorded private address yet. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `bulk.hub_key_mismatch` | The server's node pinned another Hub's public key, so it gets no dump. |
+| `503` | `bulk.hub_endpoint_missing` | The node is ready for the [bulk lane](/concepts/nodes-and-roles#bulk-lane), but the Hub has no address for it. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.import` request. |
 | `413` | `database.import_too_large` | The body is empty or larger than 4 GiB. |
 | `422` | `database.import_unsupported` | The connection is Valkey (`redis`), or the database or its server is not `active`. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
-| `503` | `database.import_store_unavailable` | The Hub could not store the dump in the JetStream object store. |
+| `503` | `database.import_store_unavailable` | The Hub could not store the dump. |

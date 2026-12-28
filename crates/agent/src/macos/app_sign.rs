@@ -6266,6 +6266,7 @@ mod tests {
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use orbit_proto::bulk::Carrier;
     use orbit_proto::macos_signing::{
         APP_RECEIPT_FIELDS, ApprovedBinary, BinarySignOrder, BinarySignReceipt,
         CEF_UPSTREAM_SHA256, CEF_VERSION, CONN_MAC_APP_RECEIPT_FIELDS, CONN_MAC_FLAT_CEF_HELPERS,
@@ -7535,6 +7536,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000001").unwrap(),
                 sha256: Sha256Hex::parse(&sha256_bytes(zip_bytes)).unwrap(),
                 bytes: zip_bytes.len() as u64,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000001").unwrap(),
         };
@@ -10362,6 +10364,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000009").unwrap(),
                 sha256: Sha256Hex::parse(&sha256_bytes(tar_gz_bytes)).unwrap(),
                 bytes: tar_gz_bytes.len() as u64,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000009").unwrap(),
         };
