@@ -2,7 +2,7 @@
 //! and only an explicit destination snapshot can become a generation.
 use super::{
     ActionError, MARK, Part, Plan, Store, Ticket, deadline, digest, incus_error, invalid,
-    nested_fleet, replica, zfs_volume_lock,
+    nested_fleet, replica, size_bytes, zfs_volume_lock,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -65,9 +65,7 @@ impl<'a> Stage<'a> {
             && self.geometry.iter().all(|(key, value)| {
                 let actual = &meta["config"][key];
                 if key == "size" {
-                    actual
-                        .as_str()
-                        .and_then(orbit_incus::parse_size_bytes)
+                    size_bytes(meta)
                         .is_some_and(|bytes| Some(bytes) == orbit_incus::parse_size_bytes(value))
                 } else {
                     actual == value
@@ -319,6 +317,14 @@ impl<'a> Stage<'a> {
             .query(&self.path(&live), deadline(30))
             .map_err(incus_error)?;
         if !self.compatible(&meta) {
+            let plan_size = &self.geometry["size"];
+            if let (Some(have), Some(want)) =
+                (size_bytes(&meta), orbit_incus::parse_size_bytes(plan_size))
+                && have < want
+            {
+                let live_size = meta["config"]["size"].as_str().unwrap_or_default();
+                tracing::warn!(volume = %live, live_size, plan_size, "inner volume is smaller than the plan until the next deployment grows it, skipping the incremental refresh");
+            }
             return Ok(false);
         }
         let snapshot = self.store.read(Part::Inner, &live, &self.plan.snapshot)?;
@@ -550,6 +556,21 @@ mod tests {
             .unwrap();
     }
 
+    /// What `run` answers and what it logs on this thread.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        use std::io::{Read as _, Seek as _};
+        let mut file = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file.try_clone().unwrap()))
+            .finish();
+        let answer = tracing::subscriber::with_default(subscriber, run);
+        let mut log = String::new();
+        file.rewind().unwrap();
+        file.read_to_string(&mut log).unwrap();
+        (answer, log)
+    }
+
     /// A default made while the inner volume's default was 30 GiB is no geometry match for the fleet's 60 GiB, so its
     /// source offers no ZFS refresh. Its fleet phase grows the volume, and the next refresh is incremental again.
     #[test]
@@ -558,7 +579,7 @@ mod tests {
         let p = plan();
         let fleet = p.nested.as_ref().unwrap();
         assert_eq!(fleet.inner_size(), "60GiB");
-        let (store, identity) = source_pair(&fake, &p);
+        let (store, _) = source_pair(&fake, &p);
         fake.insert(
             "/1.0/storage-pools/pool",
             json!({"name":"pool","driver":"zfs","config":{}}),
@@ -572,6 +593,12 @@ mod tests {
             json!({"name":"inner-1","type":"custom","content_type":"filesystem","config":config,
                 "used_by":["/1.0/instances/instance-1?project=nested"]}),
         );
+        // The seed of the smaller volume is no shrink, so the source is not refused.
+        let seed = store.path(Part::Inner, "inner-1", &p.snapshot);
+        let mut snapshot = fake.doc(&seed).unwrap();
+        snapshot["config"]["size"] = json!("30GiB");
+        fake.insert(&seed, snapshot);
+        let identity = store.source(&p).unwrap();
         let refreshes = || {
             stage
                 .source_with(identity.inner.as_deref().unwrap(), None, |volume, body| {
@@ -582,7 +609,12 @@ mod tests {
                 .unwrap()
         };
         assert!(!stage.compatible(&fake.doc(&live).unwrap()));
-        assert!(!refreshes(), "a smaller volume is sent whole");
+        let (refreshed, log) = logged(refreshes);
+        assert!(!refreshed, "a smaller volume is sent whole");
+        let warning = log.lines().find(|line| line.contains("WARN")).unwrap();
+        assert!(warning.contains(r#"live_size="30GiB""#), "{warning}");
+        assert!(warning.contains(r#"plan_size="60GiB""#), "{warning}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
 
         let inner = super::super::super::nested::Inner {
             project: store.project.clone(),
@@ -595,7 +627,9 @@ mod tests {
         assert_eq!(grown, Some(("30GiB".into(), "60GiB".into())));
 
         assert!(stage.compatible(&fake.doc(&live).unwrap()));
-        assert!(refreshes(), "the grown volume is a ZFS refresh source");
+        let (refreshed, log) = logged(refreshes);
+        assert!(refreshed, "the grown volume is a ZFS refresh source");
+        assert!(!log.contains("WARN"), "{log}");
         assert!(stage.ready_snapshots().is_ok());
     }
 
