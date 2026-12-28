@@ -42,14 +42,20 @@ pub fn session_deadline() -> Instant {
 pub const PORT: u16 = 3773;
 /// The server's environment document, which names its environment id.
 pub const ENVIRONMENT_PATH: &str = "/.well-known/conn/environment";
+/// Where a server from before [`ENVIRONMENT_PATH`], such as 0.7.5, serves the same document.
+const FORMER_ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
 /// The default answer limit. Full orchestration snapshots include thread history.
 pub const MAX_ANSWER: u64 = 1024 * 1024;
 /// The limit of one answer about the server's threads.
 const MAX_ACTIVITY_ANSWER: u64 = 32 * MAX_ANSWER;
 /// An answer is larger than its limit.
 const TOO_LARGE: &str = "conn.answer_too_large";
-/// The header the server's orchestration routes require.
-const ORCHESTRATION_PROTOCOL: (&str, &str) = ("X-Conn-Orchestration-Protocol", "2");
+/// The header the server's orchestration routes require, under its current and its former name. A server reads only the
+/// name it knows, and answers 400 without it.
+const ORCHESTRATION_PROTOCOL: [(&str, &str); 2] = [
+    ("X-Conn-Orchestration-Protocol", "2"),
+    ("X-T3-Orchestration-Protocol", "2"),
+];
 
 /// What the server's environment document names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +97,8 @@ pub fn answers(at: SocketAddrV4) -> Result<(), String> {
 const CONFIG_PATH: &str = "/api/orbit/config";
 
 /// Identify the running server with a session issued from its state folder. Only a missing config
-/// route permits reading the public document, and only after the server accepts the session.
+/// route permits reading the public document, and only after the server accepts the session. A server
+/// that does not know the document's path either is asked at the former one.
 ///
 /// # Errors
 /// Fixed reasons and HTTP statuses only, safe to log during adoption.
@@ -109,7 +116,10 @@ pub fn session_environment(at: SocketAddrV4, bearer: &str) -> Result<String, Str
         if route_json(SESSION, status, &body)?["authenticated"] != true {
             return Err("conn.unready: session not authenticated".into());
         }
-        let (status, body) = get(ENVIRONMENT_PATH, None)?;
+        let (mut status, mut body) = get(ENVIRONMENT_PATH, None)?;
+        if status == 404 {
+            (status, body) = get(FORMER_ENVIRONMENT_PATH, None)?;
+        }
         return parse_environment(status, &body)
             .map(|environment| environment.id)
             .map_err(|_| format!("conn.unready: invalid environment response ({status})"));
@@ -135,11 +145,19 @@ fn orbit_route(
 }
 
 /// An error names a refusal's status, never its body.
+fn refusal(path: &'static str, status: u16) -> String {
+    format!("conn.unready: the server answered {status} to {path}")
+}
+
+/// Whether a provider refresh failed with `error` because the server has no config route. Only a newer server has it.
+#[must_use]
+pub fn lacks_config_route(error: &str) -> bool {
+    error == refusal(CONFIG_PATH, 404)
+}
+
 fn route_json(path: &'static str, status: u16, body: &str) -> Result<Value, String> {
     if status != 200 {
-        return Err(format!(
-            "conn.unready: the server answered {status} to {path}"
-        ));
+        return Err(refusal(path, status));
     }
     serde_json::from_str(body)
         .map_err(|_| format!("conn.unready: the server answered no JSON to {path}"))
@@ -483,7 +501,7 @@ pub fn active_turns(at: SocketAddrV4, bearer: &str) -> Result<TurnActivity, Stri
         "GET",
         ORCHESTRATION_SHELL_PATH,
         Some(bearer),
-        &[ORCHESTRATION_PROTOCOL],
+        &ORCHESTRATION_PROTOCOL,
         None,
     )
     .map_err(|e| format!("conn.turn_probe: {e}"))?;
@@ -749,7 +767,7 @@ pub fn idle_for_adoption(
             "GET",
             path,
             Some(bearer),
-            &[ORCHESTRATION_PROTOCOL],
+            &ORCHESTRATION_PROTOCOL,
             None,
             Some(deadline),
         )
@@ -2128,6 +2146,121 @@ mod tests {
                 assert!(!result.unwrap_err().contains("synthetic"));
                 assert_eq!(*requests.lock().unwrap(), [CONFIG, SESSION]);
             }
+        }
+    }
+
+    /// A server of release 0.7.5 with one idle thread. It has neither the config route nor the current path of the
+    /// environment document, gives `document` at the former path, lists `thread`, and refuses a thread read without the
+    /// protocol header's former name.
+    fn serve_former_release(
+        document: (u16, &'static str),
+        thread: Value,
+    ) -> (SocketAddrV4, Arc<Mutex<Vec<String>>>) {
+        let shell = json!({"schemaVersion":2,"snapshotSequence":7,"threads":[thread],
+            "archivedThreads":[],"projects":[]});
+        let window = json!({"snapshotSequence":7,
+            "projection":projection("one", &[], &["completed"])});
+        serve_http(move |request| {
+            let path = request.split(' ').nth(1).unwrap();
+            let bearer = request.contains("\r\nAuthorization: Bearer synthetic-token\r\n");
+            assert_eq!(bearer, !path.starts_with("/.well-known/"), "{path}");
+            if path.starts_with("/api/orchestration/")
+                && !request.contains("\r\nX-T3-Orchestration-Protocol: 2\r\n")
+            {
+                return (400, r#"{"reason":"invalid_command"}"#.into());
+            }
+            match path {
+                "/api/auth/session" => (200, r#"{"authenticated":true}"#.into()),
+                FORMER_ENVIRONMENT_PATH => (document.0, document.1.into()),
+                "/api/orchestration/shell" => (200, shell.to_string()),
+                "/api/orchestration/threads/one?bounded=1" => (200, window.to_string()),
+                _ => (404, String::new()),
+            }
+        })
+    }
+
+    const FORMER_DOCUMENT: &str = r#"{"environmentId":"fixture","label":"instance","platform":{"os":"linux","arch":"x64"},"serverVersion":"0.1.10","orchestrationProtocolVersion":2}"#;
+
+    #[test]
+    fn a_former_release_is_identified_and_judged_by_the_routes_it_has() {
+        let idle = json!({"id":"one","status":"idle"});
+        let busy = json!({"id":"one","status":"running","activeRunId":"run-1"});
+        for (thread, found) in [(idle, AdoptionCheck::Idle), (busy, AdoptionCheck::Active)] {
+            let (at, requests) = serve_former_release((200, FORMER_DOCUMENT), thread);
+            assert_eq!(
+                session_environment(at, "synthetic-token"),
+                Ok("fixture".into())
+            );
+            assert_eq!(
+                *requests.lock().unwrap(),
+                [
+                    CONFIG,
+                    "GET /api/auth/session",
+                    &format!("GET {ENVIRONMENT_PATH}"),
+                    &format!("GET {FORMER_ENVIRONMENT_PATH}"),
+                ]
+            );
+            assert_eq!(
+                idle_for_adoption(at, "synthetic-token", chrono::Utc::now()),
+                Ok(found)
+            );
+        }
+    }
+
+    #[test]
+    fn a_former_release_without_a_valid_document_stays_unidentified() {
+        for (status, body) in [
+            (404, FORMER_DOCUMENT),
+            (401, FORMER_DOCUMENT),
+            (500, FORMER_DOCUMENT),
+            (200, "synthetic-private"),
+            (200, "{}"),
+        ] {
+            let (at, _) = serve_former_release((status, body), json!({"id":"one"}));
+            assert_eq!(
+                session_environment(at, "synthetic-token"),
+                Err(format!(
+                    "conn.unready: invalid environment response ({status})"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_missing_document_permits_asking_at_the_former_path() {
+        for status in [200, 401, 500] {
+            let (at, requests) =
+                serve_http(move |request| match request.split(' ').nth(1).unwrap() {
+                    CONFIG_PATH => (404, String::new()),
+                    "/api/auth/session" => (200, r#"{"authenticated":true}"#.into()),
+                    ENVIRONMENT_PATH => (status, "synthetic-private".into()),
+                    path => panic!("unexpected read {path}"),
+                });
+            assert_eq!(
+                session_environment(at, "synthetic-token"),
+                Err(format!(
+                    "conn.unready: invalid environment response ({status})"
+                ))
+            );
+            assert_eq!(requests.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn only_a_missing_config_route_marks_a_server_too_old_to_refresh() {
+        let codex = [("codex", String::new())];
+        let refresh = |replies| {
+            let (at, _) = serve_replies(replies);
+            refresh_providers_if_needed(at, "synthetic-token", &codex, true).unwrap_err()
+        };
+        assert!(lacks_config_route(&refresh(vec![(404, json!({}))])));
+        for replies in [
+            vec![(401, json!({}))],
+            vec![(500, json!({}))],
+            vec![(200, json!({"providers": []})), (404, json!({}))],
+        ] {
+            let error = refresh(replies);
+            assert!(!lacks_config_route(&error), "{error}");
         }
     }
 
