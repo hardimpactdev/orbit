@@ -89,6 +89,8 @@ struct State {
     fail_instance_deletes: bool,
     /// How the next request of this method and path fails, once.
     fail_next: Option<(String, String, Fault)>,
+    /// Config another writer stores just before the next write of that target.
+    overtakes: BTreeMap<String, Value>,
 }
 
 /// How [`Fake::fail_next`] fails a request.
@@ -212,6 +214,7 @@ impl Fake {
             muted: Vec::new(),
             fail_instance_deletes: false,
             fail_next: None,
+            overtakes: BTreeMap::new(),
         }));
         let shared = Arc::clone(&state);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -437,6 +440,20 @@ impl Fake {
     /// Panics if the internal mutex is poisoned.
     pub fn fail_next(&self, method: &str, path: &str, fault: Fault) {
         self.state.lock().expect("state").fail_next = Some((method.into(), path.into(), fault));
+    }
+
+    /// Lets another writer store the keys of `config` just before the next `PUT` or `PATCH` of `target`, which then
+    /// carries an old `ETag`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn overtake_next_write(&self, target: &str, config: Value) {
+        self.state
+            .lock()
+            .expect("state")
+            .overtakes
+            .insert(canonical_target(target), config);
     }
 
     /// Stores a guest file at the file `url` (`/1.0/instances/<name>/files?project=<p>&path=<path>`), as Incus would hold
@@ -724,6 +741,31 @@ fn answer(
     }
 }
 
+/// Incus 7.8's `checkMigrationServer`: a restricted project pushes only to a server that it lists as the authority of the
+/// operation URL.
+fn refused_migration(state: &State, query: &str, body: &Value) -> Option<FakeReply> {
+    let operation = body["target"]["operation"].as_str()?;
+    let project = query
+        .split('&')
+        .find_map(|part| part.strip_prefix("project="))?;
+    let config = &state.docs.get(&format!("/1.0/projects/{project}"))?.body["config"];
+    if config["restricted"] != "true" {
+        return None;
+    }
+    let servers = config["restricted.migrations.servers"]
+        .as_str()
+        .unwrap_or_default();
+    let host = operation.strip_prefix("https://")?.split('/').next()?;
+    let error = if servers.is_empty() {
+        "Restricted projects aren't allowed to use push mode migration".to_owned()
+    } else if crate::project::split_servers(servers).any(|name| name.eq_ignore_ascii_case(host)) {
+        return None;
+    } else {
+        format!("Migration server {host:?} isn't allowed in this project")
+    };
+    Some(FakeReply::sync(403, json!({ "error": error }), None))
+}
+
 fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
     let (collection, raw_query) = target
         .split_once('?')
@@ -741,6 +783,9 @@ fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
         }
         if !state.docs.contains_key(&canonical_target(target)) {
             return not_found();
+        }
+        if let Some(refusal) = refused_migration(state, raw_query, body) {
+            return refusal;
         }
         state.next_op += 1;
         let id = format!("00000000-0000-0000-0000-{:012x}", state.next_op);
@@ -925,9 +970,15 @@ fn write(
     if_match: Option<&str>,
 ) -> FakeReply {
     let target = canonical_target(target);
-    let Some(doc) = state.docs.get(&target) else {
+    let Some(doc) = state.docs.get_mut(&target) else {
         return not_found();
     };
+    if let Some(Value::Object(config)) = state.overtakes.remove(&target) {
+        doc.version += 1;
+        for (key, value) in config {
+            doc.body["config"][key] = value;
+        }
+    }
     if if_match != Some(tag(doc.version).as_str()) {
         return FakeReply::sync(412, json!({"error": "etag"}), None);
     }

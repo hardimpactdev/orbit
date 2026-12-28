@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::api::{parse, status, Answer, API_FAILED, MAX_ANSWER, TIMEOUT};
 use crate::exec::encoded;
+use crate::project::allow_migration_server;
 use crate::read::encode;
 use crate::NodeSystem as Client;
 use crate::{connect, not_converged, plain, resource, resources, Failure, Local, State, NAME};
@@ -694,6 +695,8 @@ impl Local {
     /// HTTPS server using Incus's native two-step push migration (`mode: "push"`, `refresh: true`,
     /// `volume_only: false`).
     ///
+    /// - Step 0 (local Unix socket): lists the target server in the source project's
+    ///   `restricted.migrations.servers`, without which Incus 7.8 refuses the push.
     /// - Step 1 (`POST` to target HTTPS): creates/refreshes the receiving migration operation and
     ///   collects its websocket secrets (`control`, `fs`).
     /// - Step 2 (`POST` to local Unix socket): instructs the local source daemon to push to the
@@ -720,6 +723,15 @@ impl Local {
             request.target_volume,
         ])?;
         let remote = RemotePeer::new(request.target, deadline)?;
+        let source_server = self.server.until(deadline);
+
+        // Step 0: let the restricted source project connect to exactly the server that step 2 names. Before step 1, so a
+        // refusal leaves no receiving operation behind.
+        allow_migration_server(
+            &source_server,
+            request.source_project,
+            &remote.target.authority,
+        )?;
 
         // Step 1: open receiving migration sink on the target HTTPS daemon.
         let target_path = format!(
@@ -762,7 +774,6 @@ impl Local {
                 "secrets": secrets,
             },
         });
-        let source_server = self.server.until(deadline);
         let source_operation = match source_server.request("POST", &source_path, Some(&source_body))
         {
             Ok(Answer::Async(op)) => Some(op),
@@ -2075,13 +2086,35 @@ mod tests {
         assert_eq!(err.code, "incus.input_invalid");
     }
 
-    #[test]
-    fn volume_push_refresh_executes_two_hop_mtls_migration_and_waits_on_both_sides() {
-        let source_fake = Fake::new();
-        source_fake.insert(
+    /// An Incus 7.8 whose restricted project holds the staging volume and lists no migration server.
+    fn push_source() -> Fake {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0",
+            json!({"api_extensions": ["projects_restricted_migrations_servers"]}),
+        );
+        fake.insert(
+            "/1.0/projects/orbit-prod",
+            json!({"name": "orbit-prod", "description": "", "config": {"restricted": "true"}}),
+        );
+        fake.insert(
             "/1.0/storage-pools/orbit-releases/volumes/custom/workspace-stage-9?project=orbit-prod",
             json!({"name": "workspace-stage-9", "type": "custom", "content_type": "filesystem"}),
         );
+        fake
+    }
+
+    /// The calls of the push itself, after those that let the project reach the target.
+    fn push_calls(fake: &Fake) -> Vec<crate::fake::Call> {
+        fake.calls()
+            .into_iter()
+            .filter(|call| call.method == "POST" || call.target.starts_with("/1.0/operations/"))
+            .collect()
+    }
+
+    #[test]
+    fn volume_push_refresh_executes_two_hop_mtls_migration_and_waits_on_both_sides() {
+        let source_fake = push_source();
         let target_fake = FakeHttpsTarget::start(202, None, None);
         let local = Local::at(&source_fake.socket());
         let peer = target_fake.peer_tls();
@@ -2138,7 +2171,7 @@ mod tests {
         );
 
         // Verify Step 2 (source Unix POST) + Step 3 (source Unix wait).
-        let source_calls = source_fake.calls();
+        let source_calls = push_calls(&source_fake);
         assert_eq!(source_calls.len(), 2, "{source_calls:?}");
         assert_eq!(source_calls[0].method, "POST");
         assert_eq!(
@@ -2177,15 +2210,52 @@ mod tests {
             "{:?}",
             source_calls[1].target
         );
+
+        // The restricted project now lists the server as the authority of that operation URL, and nothing else changed.
+        let project = source_fake
+            .doc("/1.0/projects/orbit-prod")
+            .expect("project");
+        assert_eq!(
+            project["config"],
+            json!({
+                "restricted": "true",
+                "restricted.migrations.servers":
+                    target_fake.base_url.strip_prefix("https://").expect("https"),
+            })
+        );
+    }
+
+    #[test]
+    fn volume_push_refresh_opens_no_target_operation_when_the_project_refuses_the_server() {
+        let source_fake = push_source();
+        source_fake.fail_next(
+            "PUT",
+            "/1.0/projects/orbit-prod",
+            crate::fake::Fault::Refused(403),
+        );
+        let target_fake = FakeHttpsTarget::start(202, None, None);
+        let err = Local::at(&source_fake.socket())
+            .volume_push_refresh(
+                &VolumePushRefresh {
+                    source_project: "orbit-prod",
+                    source_pool: "orbit-releases",
+                    source_volume: "workspace-stage-9",
+                    target_project: "orbit-prod",
+                    target_pool: "orbit-releases",
+                    target_volume: "workspace-stage-9",
+                    target: &target_fake.peer_tls(),
+                },
+                deadline(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, API_FAILED);
+        assert_eq!(target_fake.calls(), Vec::new());
+        assert_eq!(push_calls(&source_fake), Vec::new());
     }
 
     #[test]
     fn volume_push_refresh_rejects_pinned_cert_and_fingerprint_mismatches() {
-        let source_fake = Fake::new();
-        source_fake.insert(
-            "/1.0/storage-pools/orbit-releases/volumes/custom/workspace-stage-9?project=orbit-prod",
-            json!({"name": "workspace-stage-9", "type": "custom", "content_type": "filesystem"}),
-        );
+        let source_fake = push_source();
         let target_fake = FakeHttpsTarget::start(202, None, None);
         let local = Local::at(&source_fake.socket());
 
@@ -2268,11 +2338,7 @@ mod tests {
     #[test]
     fn volume_push_refresh_propagates_errors_cancels_target_and_scrubs_secrets() {
         // 1) Target Step 1 refusal stops immediately without calling source.
-        let source_fake = Fake::new();
-        source_fake.insert(
-            "/1.0/storage-pools/orbit-releases/volumes/custom/workspace-stage-9?project=orbit-prod",
-            json!({"name": "workspace-stage-9", "type": "custom", "content_type": "filesystem"}),
-        );
+        let source_fake = push_source();
         let refused_target = FakeHttpsTarget::start(403, Some("not authorized"), None);
         let local = Local::at(&source_fake.socket());
         let peer = refused_target.peer_tls();
@@ -2292,7 +2358,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, API_FAILED);
         assert!(err.detail.contains("not authorized"), "{err}");
-        assert_eq!(source_fake.calls(), Vec::new());
+        assert_eq!(push_calls(&source_fake), Vec::new());
 
         // 2) Source Step 2 refusal cancels dangling target op and scrubs leaked secret text.
         let target_ok = FakeHttpsTarget::start(202, None, None);
