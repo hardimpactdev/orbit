@@ -600,21 +600,27 @@ fn lan_peer_input_rule_emits_32_for_private_ipv4_and_ignores_non_private() {
     );
 }
 
+/// An address no policy names.
+pub(super) const SOMEONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+
 /// Evaluate the packet fields used by the floor against the rendered expressions, in chain order.
-struct Packet<'a> {
-    ingress: &'a str,
-    egress: &'a str,
-    destination: IpAddr,
-    protocol: Protocol,
-    dport: u16,
-    state: u32,
-    status: u32,
-    direction: u8,
-    mark: u32,
+#[derive(Clone)]
+pub(super) struct Packet<'a> {
+    pub ingress: &'a str,
+    pub egress: &'a str,
+    /// Of the family of `destination`.
+    pub source: IpAddr,
+    pub destination: IpAddr,
+    pub protocol: Protocol,
+    pub dport: u16,
+    pub state: u32,
+    pub status: u32,
+    pub direction: u8,
+    pub mark: u32,
 }
 
 impl Packet<'_> {
-    fn verdict(&self, rs: &Ruleset, chain: &str) -> V {
+    pub(super) fn verdict(&self, rs: &Ruleset, chain: &str) -> V {
         let mut network = [0; 40];
         let family = match self.destination {
             IpAddr::V4(ip) => {
@@ -628,6 +634,10 @@ impl Packet<'_> {
                 crate::nft::NFPROTO_IPV6
             }
         };
+        match self.source {
+            IpAddr::V4(ip) => network[12..16].copy_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => network[8..24].copy_from_slice(&ip.octets()),
+        }
         let mut transport = [0; 4];
         transport[2..].copy_from_slice(&self.dport.to_be_bytes());
         for rule in rs.rules.iter().filter(|r| r.chain == chain) {
@@ -656,6 +666,13 @@ impl Packet<'_> {
                     Expr::Ct {
                         key: CtKey::DST_IP, ..
                     } => reg = network[16..20].to_vec(),
+                    Expr::Ct {
+                        key: CtKey::SRC_IP, ..
+                    } => reg = network[12..16].to_vec(),
+                    Expr::Ct {
+                        key: CtKey::SRC_IP6,
+                        ..
+                    } => reg = network[8..24].to_vec(),
                     // No test packet comes from Docker's translation of another port or protocol.
                     Expr::Ct {
                         key: CtKey::PROTOCOL,
@@ -744,6 +761,7 @@ fn docker_bridge_policy_allows_replies_hairpin_dns_and_public_egress() {
     let mut packet = Packet {
         ingress: "docker0",
         egress: "eth0",
+        source: SOMEONE,
         destination: "192.168.6.1".parse().unwrap(),
         protocol: Protocol::Tcp,
         dport: 53,
@@ -842,6 +860,7 @@ fn configured_trusted_interfaces_take_precedence_over_the_docker_name_pattern() 
     let mut packet = Packet {
         ingress: "br-ci",
         egress: "br-vpn",
+        source: SOMEONE,
         destination: "192.168.6.1".parse().unwrap(),
         protocol: Protocol::Udp,
         dport: 53,
@@ -876,6 +895,7 @@ fn process_output_allows_only_inbound_replies_and_declared_destinations() {
     let mut packet = Packet {
         ingress: "",
         egress: "eth0",
+        source: SOMEONE,
         destination: "10.0.0.8".parse().unwrap(),
         protocol: Protocol::Tcp,
         dport: 443,
@@ -919,6 +939,7 @@ fn only_a_confined_docker_endpoint_can_use_a_private_grant_through_the_host_floo
     let mut packet = Packet {
         ingress: "docker0",
         egress: "wg0",
+        source: SOMEONE,
         destination: "10.44.0.1".parse().unwrap(),
         protocol: Protocol::Udp,
         dport: 53,
@@ -1065,6 +1086,7 @@ fn arrives(ingress: &'static str, protocol: Protocol, dport: u16) -> Packet<'sta
     Packet {
         ingress,
         egress: "docker0",
+        source: SOMEONE,
         destination: "192.0.2.1".parse().unwrap(),
         protocol,
         dport,

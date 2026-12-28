@@ -44,7 +44,7 @@ impl Netfilter for &Kernel {
                 present: true,
                 comment: Some(t.comment.clone()),
                 sets: t.sets.clone(),
-                elements: t.elements.iter().map(|(_, e)| e.clone()).collect(),
+                elements: t.elements.clone(),
                 chains: t.chains.clone(),
                 rules: t.rules.clone(),
                 packets: vec![Some(0); t.rules.len()],

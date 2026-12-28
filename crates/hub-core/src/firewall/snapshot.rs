@@ -23,13 +23,14 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
+use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
     Applied, Apply, ClusterLanAllow, ClusterLanProtocol, FirewallRule, Report, Snapshot, Transport,
     TransportPorts, Verdict,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::rpc::{self, FirewallList};
-use orbit_proto::{FIREWALL_SNAPSHOT_CAPABILITY, action};
+use orbit_proto::{FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action};
 use serde_json::json;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -871,7 +872,8 @@ fn wire(rule: &fdb::Rule) -> Result<FirewallRule, JobError> {
 }
 
 /// What the Hub decides about `node`, not numbered yet: the rules the last acknowledged snapshot held, with `change`
-/// carried out, the transport ports and the node's Cluster LAN peers, with `planned` in place of that Cluster's record.
+/// carried out, the transport ports and the node's Cluster LAN peers, with `planned` in place of that Cluster's record. An
+/// agent that can render strict access is told that the node has legacy access, and its LAN address.
 async fn content(
     state: &AppState,
     node: &str,
@@ -912,7 +914,17 @@ async fn content(
     // An agent from before the message bus refuses a snapshot that names its port, or, switched back to with a stored one,
     // forgets it and reports another digest for the same revision. The port is fixed, so the `bus` node knows it anyway.
     let ports = TransportPorts { bus: None, ..ports };
-    Ok(Snapshot::new(0, rules, ports, cluster_lan))
+    let mut snapshot = Snapshot::new(0, rules, ports, cluster_lan);
+    // Any other agent refuses a member it does not know.
+    let known = state.node_states.known_roles(node);
+    if known.supports(FIREWALL_STRICT_CAPABILITY) {
+        let record = nodes.iter().find(|record| record.name == node);
+        snapshot.access = Some(Access::Legacy);
+        snapshot.lan_address = record
+            .and_then(|record| record.lan_ip.as_deref())
+            .and_then(crate::lan::private_host);
+    }
+    Ok(snapshot)
 }
 
 /// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
