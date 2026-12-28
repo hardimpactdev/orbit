@@ -247,12 +247,16 @@ fn name(common: &str) -> DistinguishedName {
     dn
 }
 
-/// A P-256 TLS server leaf for a DNS name or IP address, valid for up to one year under the Fleet Root CA.
-pub fn issue_server(
+/// Signs a leaf certificate for `names`, DNS names and IP addresses, over `public_key`. It never outlives the root.
+fn sign_leaf(
     root: &Authority,
-    host: &str,
+    common: &str,
+    names: Vec<String>,
+    usages: Vec<ExtendedKeyUsagePurpose>,
+    public_key: &impl rcgen::PublicKeyData,
+    lifetime: TimeDelta,
     now: DateTime<Utc>,
-) -> Result<(String, Zeroizing<String>), Error> {
+) -> Result<String, Error> {
     let der = der_of(&root.certificate)?;
     let root_cert = parse(&der)?;
     let root_end = not_after(&root_cert)?;
@@ -262,16 +266,51 @@ pub fn issue_server(
     }
     let signer = Issuer::from_ca_cert_pem(&root.certificate, key_pair(&root.key)?)
         .map_err(|e| Error::Certificate(e.to_string()))?;
-    let pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed)?;
-    let mut params = CertificateParams::new(vec![host.to_owned()]).map_err(failed)?;
-    params.distinguished_name = name(host);
+    let mut params = CertificateParams::new(names).map_err(failed)?;
+    params.distinguished_name = name(common);
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.extended_key_usages = usages;
     params.use_authority_key_identifier_extension = true;
     params.not_before = to_time(now - BACKDATE)?;
-    params.not_after = to_time((now + TimeDelta::days(365)).min(root_end))?;
-    let cert = params.signed_by(&pair, &signer).map_err(failed)?;
-    Ok((cert.pem(), Zeroizing::new(pair.serialize_pem())))
+    params.not_after = to_time((now + lifetime).min(root_end))?;
+    let cert = params.signed_by(public_key, &signer).map_err(failed)?;
+    Ok(cert.pem())
+}
+
+/// A P-256 TLS server leaf for a DNS name or IP address, valid for up to one year under the Fleet Root CA.
+pub fn issue_server(
+    root: &Authority,
+    host: &str,
+    now: DateTime<Utc>,
+) -> Result<(String, Zeroizing<String>), Error> {
+    let pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed)?;
+    let (names, usages) = (
+        vec![host.to_owned()],
+        vec![ExtendedKeyUsagePurpose::ServerAuth],
+    );
+    let certificate = sign_leaf(root, host, names, usages, &pair, TimeDelta::days(365), now)?;
+    Ok((certificate, Zeroizing::new(pair.serialize_pem())))
+}
+
+/// A leaf certificate for a bulk lane principal under the Fleet Root CA, over the public key it holds (a PEM
+/// `PUBLIC KEY`). It serves and dials: both ends of a transfer present one.
+pub fn issue_bulk(
+    root: &Authority,
+    principal: &orbit_bulk::identity::Principal,
+    public_key: &str,
+    lifetime: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<String, Error> {
+    let public_key =
+        rcgen::SubjectPublicKeyInfo::from_pem(public_key).map_err(|e| Error::Key(e.to_string()))?;
+    let usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    // A common name holds at most 64 characters, and nothing reads it.
+    let common: String = format!("bulk {principal}").chars().take(64).collect();
+    let names = vec![principal.dns_name()];
+    sign_leaf(root, &common, names, usages, &public_key, lifetime, now)
 }
 
 /// Whether `pem` holds one TLS server leaf certificate and its matching private key, signed by
@@ -417,6 +456,11 @@ async fn stored_root() -> Result<Option<(Authority, String)>, Error> {
             r.source,
         )
     }))
+}
+
+/// The Fleet Root CA when there is one. Unlike [`root`] it never makes one, so the operator's choice stays open.
+pub async fn stored() -> Result<Option<Authority>, Error> {
+    Ok(stored_root().await?.map(|(root, _)| root))
 }
 
 /// The Fleet Root CA; the first call on a Hub without one makes it.

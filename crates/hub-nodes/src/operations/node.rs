@@ -715,6 +715,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     crate::extensions::node_removed(&node).await;
     state.presence.forget(&node);
     state.node_states.forget(&node);
+    state.artifacts.forget_node(&node);
     if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after removal failed");
     }

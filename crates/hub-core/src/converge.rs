@@ -1616,7 +1616,9 @@ fn compare_items(
 }
 
 fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> bool {
-    firewall.transport_ports != Some(ports)
+    !firewall
+        .transport_ports
+        .is_some_and(|reported| ports.held_as(reported))
 }
 
 fn firewall_item(firewall: FirewallState, ports: Option<TransportPorts>) -> Item {
@@ -2274,6 +2276,60 @@ mod tests {
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
         assert!(work.roles.is_empty());
+    }
+
+    /// An agent from before the bulk lane reports its ports without that one: it is in sync, not adrift for good.
+    #[test]
+    fn an_agent_that_knows_no_bulk_port_plans_no_converge() {
+        use std::num::NonZeroU16;
+
+        use orbit_proto::firewall::{BULK_PEER_PORT, PolicyMode};
+
+        let ports = TransportPorts {
+            bulk: Some(BULK_PEER_PORT),
+            ..TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap())
+        };
+        let desired = Desired {
+            transport_ports: Some(ports),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+        for (reported, in_sync) in [
+            (ports, true),
+            (
+                TransportPorts {
+                    bulk: None,
+                    ..ports
+                },
+                true,
+            ),
+            (
+                TransportPorts {
+                    bulk: NonZeroU16::new(4470),
+                    ..ports
+                },
+                false,
+            ),
+        ] {
+            state.firewall = Some(FirewallState {
+                mode: PolicyMode::Enforce,
+                detected_mode: Some(PolicyMode::Enforce),
+                transport_ports: Some(reported),
+                in_sync: Some(true),
+                wireguard_listen_port: None,
+            });
+            assert_eq!(
+                plan(&desired, Some(&state), None, false).is_empty(),
+                in_sync,
+                "{reported:?}"
+            );
+            assert_eq!(
+                items(&desired, Some(&state))[0].matches,
+                in_sync,
+                "{reported:?}"
+            );
+        }
     }
 
     #[test]

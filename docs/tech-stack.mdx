@@ -22,6 +22,7 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 | `crates/firewall` | `orbit-firewall` | Native Linux nftables table management over kernel netlink (with a two-rule bridge coexistence shim for shared hosts). |
 | `crates/proxy` | `orbit-proxy` | Standalone Rust HTTP/CONNECT egress proxy (`hyper` + `tokio`) enforcing socket-boundary IP and private-TLD checks for Instance containers. |
 | `crates/power` | `orbit-power` | Swap-backed freeze and prefetched wake for development Instance containers. |
+| `crates/bulk` | `orbit-bulk` | The bulk lane: signed transfer tickets, mutual TLS between two ends, resumable block transfers and the files behind them. |
 | `crates/redact` | `orbit-redact` | Shared secret redaction for logs, errors, and Operation inputs. |
 
 ### Key dependencies

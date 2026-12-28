@@ -38775,7 +38775,7 @@
             "items": {
               "$ref": "#/components/schemas/ProtectedPort"
             },
-            "description": "With `managed=true`: the ports Orbit keeps open on the node."
+            "description": "With `managed=true`: the ports Orbit uses on the node, which a deny may not cover."
           },
           "agent": {
             "$ref": "#/components/schemas/NodeAgent",

@@ -688,3 +688,37 @@ async fn renewal_drops_a_former_clusters_names_and_keeps_fleet_routes_valid(
     assert_eq!(renewed.root, pki.root);
     assert_eq!(record.domain, "orbit");
 }
+
+/// The certificate names one principal, never outlives the root, and comes with no key.
+#[test]
+fn a_bulk_certificate_names_one_principal_and_ends_with_the_root() {
+    use orbit_bulk::identity::{NodeKey, Principal};
+
+    let now = Utc::now();
+    let root = new_root(now).unwrap();
+    let key = NodeKey::generate().unwrap();
+    let long = Principal::Node("n".repeat(63));
+    for principal in [Principal::Hub, Principal::Node("a".into()), long] {
+        let issue =
+            |lifetime| issue_bulk(&root, &principal, &key.public_pem(), lifetime, now).unwrap();
+        let certificate = issue(TimeDelta::hours(24));
+        assert!(!certificate.contains("PRIVATE KEY"));
+        key.certified(&certificate, &root.certificate).unwrap();
+        let der = der_of(&certificate).unwrap();
+        let leaf = parse(&der).unwrap();
+        assert!(!leaf.is_ca());
+        assert_eq!(
+            not_after(&leaf).unwrap().timestamp(),
+            now.timestamp() + 24 * 3600
+        );
+        let chain = [der.clone().into()];
+        assert!(principal.presented(Some(&chain)));
+        assert!(!Principal::Node("b".into()).presented(Some(&chain)));
+
+        let der = der_of(&issue(TimeDelta::days(365_000))).unwrap();
+        let end = not_after(&parse(&der).unwrap()).unwrap();
+        let root_der = der_of(&root.certificate).unwrap();
+        assert_eq!(end, not_after(&parse(&root_der).unwrap()).unwrap());
+    }
+    assert!(issue_bulk(&root, &Principal::Hub, "no key", TimeDelta::hours(1), now).is_err());
+}
