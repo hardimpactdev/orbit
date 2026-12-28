@@ -57,6 +57,11 @@ pub(super) const MAX_CEF_SIGNED_ZIP_BYTES_LOCAL: u64 = MAX_CEF_SIGNED_ZIP_BYTES;
 const MAX_CEF_EXTRACTED_BYTES_LOCAL: u64 = MAX_CEF_EXTRACTED_BYTES;
 
 const SCRIPT_RECEIPT_SCHEMA_VERSION: u64 = 2;
+/// The receipt's statement that Conn's own `.app` signing is on, which a runtime receipt never says.
+const CONN_APP_SIGNING_FIELD: &str = "conn_app_signing_enabled";
+/// The name the embedded script still writes [`CONN_APP_SIGNING_FIELD`] under, until
+/// `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` writes the current one.
+const EMBEDDED_SCRIPT_APP_SIGNING_FIELD: &str = "commander_app_signing_enabled";
 const EXPECTED_SCRIPT_TARGET: &str = "conn-cef-runtime-darwin-arm64";
 const SCRIPT_IN_NAME: &str = "mini_sign_chromium_runtime.py";
 const UPSTREAM_IN_NAME: &str = "cef-upstream.tar.bz2";
@@ -481,10 +486,10 @@ fn validate_script_receipt(
             "Chromium script receipt did not confirm library_validation_intact=true",
         ));
     }
-    if req_bool("commander_app_signing_enabled")? {
+    if req_bool(CONN_APP_SIGNING_FIELD).or_else(|_| req_bool(EMBEDDED_SCRIPT_APP_SIGNING_FIELD))? {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "Chromium script receipt unexpectedly reported commander_app_signing_enabled=true",
+            "Chromium script receipt unexpectedly reported conn_app_signing_enabled=true",
         ));
     }
     let top_entitlements = obj

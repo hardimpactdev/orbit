@@ -819,8 +819,8 @@ struct ResolvedOrbitMacApp {
 
 fn builtin_orbit_macos_app_display_name(slug: &str) -> Option<&'static str> {
     match slug {
-        "commander" => Some("Conn for Mac"),
-        "station" => Some("Conn Server"),
+        "conn" => Some("Conn for Mac"),
+        "conn_server" => Some("Conn Server"),
         "orbit" => Some("Orbit"),
         "remote-control" => Some("Orbit Remote Control"),
         _ => None,
@@ -869,7 +869,7 @@ async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitMacApp
     Err(invalid(
         "tool.package_invalid",
         format!(
-            "unknown Orbit macOS app package {package:?}; expected a built-in app (commander, station, orbit, remote-control) or an enabled macos_app release pipeline"
+            "unknown Orbit macOS app package {package:?}; expected a built-in app (conn, conn_server, orbit, remote-control) or an enabled macos_app release pipeline"
         ),
     ))
 }

@@ -1044,9 +1044,6 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
                 root: node.runtime.clone(),
                 version: input.desired_version.clone().unwrap_or_default(),
                 previous: previous.clone(),
-                #[cfg(target_os = "macos")]
-                unit: launchd::target_unit(&node.unit),
-                #[cfg(not(target_os = "macos"))]
                 unit: node.unit.clone(),
                 state: node.state.clone(),
                 target_mode,

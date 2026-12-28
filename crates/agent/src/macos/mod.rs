@@ -2,7 +2,6 @@
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
 mod ai_forwarder;
-pub(crate) mod app_forwarder;
 pub(crate) mod app_install;
 pub(crate) mod app_permissions;
 pub(crate) mod app_scan;
@@ -417,14 +416,11 @@ async fn serve(
 
     // A swap a reboot cut off left its record at `Swapping`; settle it before the first heartbeat reports it.
     let install_state = PathBuf::from(&state_dir);
-    let mut relabel_pending = tokio::task::spawn_blocking(move || {
-        let install_node = launchd::node(&install_state);
-        launchd::before_connect(&install_node)?;
-        agent_install::recover_interrupted(&install_node);
-        Ok::<_, std::io::Error>(launchd::relabel_pending(&install_state))
+    tokio::task::spawn_blocking(move || {
+        agent_install::recover_interrupted(&launchd::node(&install_state));
     })
     .await
-    .context("settle an interrupted agent install")??;
+    .context("settle an interrupted agent install")?;
     let agent = AgentFacts::read();
     if agent.awaiting_fixed_path {
         tracing::info!(
@@ -800,24 +796,7 @@ async fn serve(
                     continue;
                 };
                 match kv::put(&js, presence_subj.clone(), payload).await {
-                    Ok(()) => {
-                        write_health(&state, &agent, hb.sent_at);
-                        if relabel_pending {
-                            let state = state.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                launchd::finish_relabel(&state)?;
-                                Ok::<_, std::io::Error>(launchd::relabel_pending(&state))
-                            })
-                            .await
-                            {
-                                Ok(Ok(pending)) => relabel_pending = pending,
-                                Ok(Err(err)) => {
-                                    tracing::warn!(%err, "could not retire previous launchd registration")
-                                }
-                                Err(err) => tracing::warn!(%err, "launchd cleanup task failed"),
-                            }
-                        }
-                    }
+                    Ok(()) => write_health(&state, &agent, hb.sent_at),
                     Err(err) => tracing::warn!(%err, "presence put failed"),
                 }
             }

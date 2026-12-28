@@ -13,6 +13,7 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 | `gateway.orbit` in the private zone | `crates/hub-core/src/vpn_zone.rs` (`LEGACY_HUB_NAME`) | No client asks for it. This tree's panels and TypeScript bridge ask for `hub.orbit`, so they need a Conn app that relays to it. An older installed app and `orbit-panel` still ask for the former name. Conn's own copy (`LEGACY_ORBIT_HUB_URL` in `conn/crates/conn-orbit/src/hub.rs`) keeps that name guarded and reads saved accounts; it goes with this row. |
 | `gateway.<suffix>` in `HubHosts` | `crates/hub-core/src/access.rs` | The row above is done, and no proxy, GitHub App callback or bookmark uses the name. |
 | The Hub's role recorded as `gateway` | `crates/proto/src/lib.rs` (`LEGACY_HUB_ROLE`) | No node of any fleet records the role under that name. |
+| The earlier name of `conn_app_signing_enabled` in the Chromium script's receipt | `crates/agent/src/macos/app_sign/chromium.rs` (`EMBEDDED_SCRIPT_APP_SIGNING_FIELD`) | `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` writes the current name. The Agent embeds that script, so both change in one commit. |
 
 Stays for good: the reserved DNS label `gateway`, the iPhone app's bundle ID `com.nckrtl.conn.ios` (a new one would install a second app and leave the first one's state behind), the notice in `conn/LICENSE` and the recorded sessions.
 

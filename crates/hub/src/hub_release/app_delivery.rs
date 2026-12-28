@@ -43,7 +43,7 @@ use orbit_proto::{
         is_valid_public_download_host, is_valid_release_version, redact_download_url,
     },
     macos_signing::{
-        ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
+        MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
         MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY, SignedCefRuntimeBinding,
         is_valid_bundle_identifier, is_valid_source_commit,
     },
@@ -274,11 +274,7 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
         let (target_id, scope, node_selector, restart_if_running, has_delivery_config) =
             match pipeline.delivery {
                 Some(delivery) => {
-                    // A built-in app is known here by its ledger slug, whichever name the pipeline uses.
-                    let target_id = delivery.target_id.as_str();
-                    let target_id = ApprovedMacApp::from_slug(target_id)
-                        .map_or(target_id, |app| app.slug())
-                        .to_owned();
+                    let target_id = delivery.target_id.as_str().to_owned();
                     if !delivery.enabled {
                         // Allow a config row with the same target_id to disable a built-in app's delivery.
                         specs.retain(|spec| {
@@ -916,18 +912,13 @@ async fn resolve_app_metadata(
         return Some(meta);
     }
 
-    // 2. Fallback: latest succeeded `macos.app_sign` operation for this bundle at this commit, also one recorded under
-    //    the bundle's former name.
-    let former_bundle = ApprovedBundle::from_wire_name(&spec.signing_bundle_wire)
-        .map_or(spec.signing_bundle_wire.as_str(), |bundle| {
-            bundle.former_wire_name()
-        });
+    // 2. Fallback: latest succeeded `macos.app_sign` operation for this bundle at this commit.
     if let Ok(q) = db::sql(
         "SELECT params
          FROM operations
          WHERE kind = ?1
            AND status = 'succeeded'
-           AND json_extract(params, '$.bundle') IN (?2, ?3, ?5)
+           AND json_extract(params, '$.bundle') IN (?2, ?3)
            AND json_extract(params, '$.source_commit') = ?4
          ORDER BY rowid DESC
          LIMIT 1",
@@ -936,7 +927,6 @@ async fn resolve_app_metadata(
         .bind(&spec.signing_bundle_wire)
         .bind(&spec.target_id)
         .bind(&publication.revision)
-        .bind(former_bundle)
         .select_one()
         .await
         && let Ok(params_raw) = row.try_get::<String>(0)
@@ -980,18 +970,12 @@ fn extract_meta_from_json(spec: &ManagedAppSpec, value: &Value) -> Option<AppRel
         _ => None,
     };
     let bundle_id = match (spec.builtin, value.get("bundle_id")) {
-        // Older built-in publication manifests omitted the ID.
-        (Some(app), None) => app.bundle().unrecorded_bundle_id().to_owned(),
-        (Some(app), Some(v)) => v
-            .as_str()
-            .filter(|id| app.bundle().accepts_bundle_id(id))?
-            .to_owned(),
-        (None, Some(v)) => v
-            .as_str()
-            .filter(|id| is_valid_bundle_identifier(id))?
-            .to_owned(),
-        (None, None) => return None,
-    };
+        // The publication manifest of a built-in app does not repeat its one ID.
+        (Some(app), None) => app.bundle_id(),
+        (Some(app), Some(id)) => id.as_str().filter(|id| *id == app.bundle_id())?,
+        (None, id) => id?.as_str().filter(|id| is_valid_bundle_identifier(id))?,
+    }
+    .to_owned();
     Some(AppReleaseMeta {
         bundle_id,
         release_version,

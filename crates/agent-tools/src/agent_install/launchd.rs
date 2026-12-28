@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, lchown};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, lchown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -27,13 +27,6 @@ use crate::{ToolError, write_file};
 
 /// The agent's LaunchDaemon label when `ORBIT_AGENT_UNIT` is not set.
 pub const DEFAULT_UNIT: &str = "dev.hardimpact.orbit.agent";
-/// The earlier label. A swap moves a default installation from it to [`DEFAULT_UNIT`].
-const LEGACY_UNIT: &str = "dev.hardimpact.orbit-agent";
-const NEW_UNIT: &str = DEFAULT_UNIT;
-const LEGACY_HELPER: &str = "dev.hardimpact.orbit-agent-install";
-// A hard link to the staged plist distinguishes an interrupted swap from
-// two independently installed jobs. launchd ignores this non-plist name.
-const RELABEL_STAGE: &str = ".orbit-agent-relabel";
 /// Orbit Agent's bundle identifier used for macOS Login Items & Extensions attribution.
 const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit.agent";
 /// The agent's own folder on macOS.
@@ -60,7 +53,7 @@ fn unit_override() -> Option<String> {
         .filter(|unit| valid_label(unit))
 }
 
-/// The active label may differ from the next install's default during a swap.
+/// The label this Mac's agent is installed under.
 pub fn unit() -> String {
     active_unit(Path::new(LAUNCH_DAEMONS_DIR), unit_override())
 }
@@ -69,33 +62,14 @@ fn active_unit(dir: &Path, explicit: Option<String>) -> String {
     if let Some(label) = explicit {
         return label;
     }
-    let old = plist_path(dir, LEGACY_UNIT);
-    let new = plist_path(dir, NEW_UNIT);
-    let path = if new.exists()
-        && (!old.exists() || print(NEW_UNIT).and_then(|s| s.pid) == Some(std::process::id()))
-    {
-        new
-    } else {
-        old
-    };
-    installed_label(&path).unwrap_or_else(|| DEFAULT_UNIT.into())
+    // A custom Label can live in the default-named file.
+    installed_label(&plist_path(dir, DEFAULT_UNIT)).unwrap_or_else(|| DEFAULT_UNIT.into())
 }
 
 fn installed_label(path: &Path) -> Option<String> {
     let bytes = read_regular_plist(path).ok()?;
     let xml = plist_bytes_to_xml(path, &bytes).ok()?;
     Some(plist_label(&xml).ok()?.0)
-}
-
-/// Only a default installation can follow a change in the installer target.
-pub(super) fn target_unit(active: &str) -> String {
-    unit_override().unwrap_or_else(|| {
-        if active == LEGACY_UNIT {
-            DEFAULT_UNIT.into()
-        } else {
-            active.into()
-        }
-    })
 }
 
 /// A launchd label Orbit uses: 1 to 128 of `[A-Za-z0-9._-]`, starting with a letter or digit.
@@ -148,7 +122,6 @@ pub(super) fn ready(node: &Node) -> Result<(), ToolError> {
 /// Whether an earlier swap's job still runs.
 pub(super) fn swap_running(node: &Node) -> bool {
     helper_busy(&SystemLaunchctl, &node.swap_unit)
-        || (node.unit == NEW_UNIT && helper_busy(&SystemLaunchctl, LEGACY_HELPER))
 }
 
 /// macOS activates verified Developer ID binaries at the fixed `/opt/orbit-agent/live/bin/orbit-agent`
@@ -303,7 +276,6 @@ pub(super) fn swap_host(plan: &Plan) -> LaunchdHost {
     LaunchdHost {
         control: Box::new(SystemLaunchctl),
         explicit: unit_override(),
-        relabel: false,
         job: plan.unit.clone(),
         job_path: PathBuf::new(),
         state: plan.state.clone(),
@@ -313,90 +285,8 @@ pub(super) fn swap_host(plan: &Plan) -> LaunchdHost {
     }
 }
 
-/// Before connecting to NATS, elect one daemon if a reboot loaded both
-/// plists. Only an installer-staged successor may retire the legacy job.
-pub fn before_connect(node: &Node) -> io::Result<()> {
-    check_registration(&SystemLaunchctl, Path::new(LAUNCH_DAEMONS_DIR), &node.unit)
-}
-
-fn check_registration(control: &dyn Launchctl, dir: &Path, label: &str) -> io::Result<()> {
-    if !matches!(label, LEGACY_UNIT | NEW_UNIT)
-        || !plist_path(dir, LEGACY_UNIT).try_exists()?
-        || !plist_path(dir, NEW_UNIT).try_exists()?
-    {
-        return Ok(());
-    }
-    if label != NEW_UNIT
-        || !staged_relabel(dir)
-        || control.service(label)?.and_then(|job| job.pid) != Some(std::process::id())
-    {
-        return Err(io::Error::other(
-            "conflicting Orbit Agent launchd registration",
-        ));
-    }
-    check_legacy_plist(dir)?;
-    control.unload(LEGACY_UNIT)
-}
-
-fn check_legacy_plist(dir: &Path) -> io::Result<()> {
-    if installed_label(&plist_path(dir, LEGACY_UNIT)).as_deref() != Some(LEGACY_UNIT) {
-        return Err(io::Error::other(
-            "previous LaunchDaemon label changed during migration",
-        ));
-    }
-    Ok(())
-}
-
-/// Only a successor with incomplete cleanup needs a post-heartbeat check.
-pub fn relabel_pending(state: &Path) -> bool {
-    let dir = Path::new(LAUNCH_DAEMONS_DIR);
-    plist_path(dir, NEW_UNIT).exists()
-        && (plist_path(state, LEGACY_HELPER).exists() || staged_relabel(dir))
-}
-
-/// Called after successful presence publication. The swap owns the old
-/// plist until it exits, including the entire readiness window.
-pub fn finish_relabel(state: &Path) -> io::Result<()> {
-    finish_relabel_on(&SystemLaunchctl, Path::new(LAUNCH_DAEMONS_DIR), state)
-}
-
-fn finish_relabel_on(control: &dyn Launchctl, dir: &Path, state: &Path) -> io::Result<()> {
-    let helper = plist_path(state, LEGACY_HELPER);
-    if !helper.try_exists()? && !staged_relabel(dir) {
-        return Ok(());
-    }
-    if !plist_path(dir, NEW_UNIT).try_exists()?
-        || helper_busy(control, LEGACY_HELPER)
-        || control.service(NEW_UNIT)?.and_then(|job| job.pid) != Some(std::process::id())
-        || control.service(LEGACY_UNIT)?.is_some()
-    {
-        return Ok(());
-    }
-    // A helper interrupted after bootstrap cannot commit its own swap.
-    let old = plist_path(dir, LEGACY_UNIT);
-    if staged_relabel(dir) {
-        if old.try_exists()? {
-            check_legacy_plist(dir)?;
-            fs::remove_file(old)?;
-        }
-        fs::remove_file(dir.join(RELABEL_STAGE))?;
-    } else if old.try_exists()? {
-        return Ok(());
-    }
-    if helper.try_exists()? {
-        control.unload(LEGACY_HELPER)?;
-        fs::remove_file(helper)?;
-    }
-    Ok(())
-}
-
-/// A relabel runs under the old label. Its successor owns deferred cleanup.
+/// The swap's job removes its own plist.
 pub(super) fn swap_ended(plan: &Plan) {
-    if plan.unit == NEW_UNIT
-        && print(LEGACY_HELPER).and_then(|job| job.pid) == Some(std::process::id())
-    {
-        return;
-    }
     remove_plist(&plist_path(&plan.state, &format!("{}-install", plan.unit)));
 }
 
@@ -503,7 +393,6 @@ struct PlistBackup {
 pub struct LaunchdHost {
     control: Box<dyn Launchctl>,
     explicit: Option<String>,
-    relabel: bool,
     job: String,
     job_path: PathBuf,
     state: PathBuf,
@@ -1142,9 +1031,9 @@ impl Launchctl for SystemLaunchctl {
         let Some(job) = self.service(label)? else {
             return Ok(());
         };
-        if job.pid == Some(std::process::id()) || (label == LEGACY_HELPER && !job.finished()) {
+        if job.pid == Some(std::process::id()) {
             return Err(io::Error::other(
-                "refusing to unload an active install helper",
+                "refusing to unload the job this process runs as",
             ));
         }
         quiet("launchctl", &["bootout", &format!("system/{label}")]);
@@ -1182,21 +1071,8 @@ fn helper_busy(control: &dyn Launchctl, label: &str) -> bool {
     }
 }
 
-fn staged_relabel(dir: &Path) -> bool {
-    let Ok(stage) = fs::symlink_metadata(dir.join(RELABEL_STAGE)) else {
-        return false;
-    };
-    stage.is_file()
-        && fs::symlink_metadata(plist_path(dir, NEW_UNIT))
-            .is_ok_and(|new| new.is_file() && (stage.dev(), stage.ino()) == (new.dev(), new.ino()))
-}
-
 fn replace_error(err: impl std::fmt::Display) -> ToolError {
     ToolError::new("tool.agent_replace_failed", err.to_string())
-}
-
-fn rollback_error(err: impl std::fmt::Display) -> ToolError {
-    ToolError::new("tool.agent_rollback_failed", err.to_string())
 }
 
 impl LaunchdHost {
@@ -1214,30 +1090,12 @@ impl LaunchdHost {
         }
         self.job = unit.to_owned();
         let dir = &self.launch_daemons_dir;
-        let old = plist_path(dir, LEGACY_UNIT);
-        let new = plist_path(dir, NEW_UNIT);
-        let migrate = unit == NEW_UNIT
-            && self.explicit.is_none()
-            && old.try_exists().map_err(replace_error)?;
-        let resume = migrate && staged_relabel(dir);
-        if matches!(unit, LEGACY_UNIT | NEW_UNIT)
-            && old.try_exists().map_err(replace_error)?
-            && new.try_exists().map_err(replace_error)?
-            && !resume
-        {
-            return Err(replace_error("conflicting Orbit Agent LaunchDaemon plists"));
-        }
-        let mut plist_file = if migrate { old } else { plist_path(dir, unit) };
-        // A custom Label can live in a default-named file.
-        if !matches!(unit, LEGACY_UNIT | NEW_UNIT)
-            && !plist_file.try_exists().map_err(replace_error)?
-        {
-            for name in [LEGACY_UNIT, NEW_UNIT] {
-                let path = plist_path(dir, name);
-                if installed_label(&path).as_deref() == Some(unit) {
-                    plist_file = path;
-                    break;
-                }
+        let mut plist_file = plist_path(dir, unit);
+        // A custom Label can live in the default-named file.
+        if unit != DEFAULT_UNIT && !plist_file.try_exists().map_err(replace_error)? {
+            let path = plist_path(dir, DEFAULT_UNIT);
+            if installed_label(&path).as_deref() == Some(unit) {
+                plist_file = path;
             }
         }
         self.job_path = plist_file.clone();
@@ -1261,9 +1119,8 @@ impl LaunchdHost {
         })?;
         let (installed, _) =
             plist_label(&xml).map_err(|_| replace_error("invalid LaunchDaemon plist or Label"))?;
-        let migrate = migrate && installed == LEGACY_UNIT;
-        if !migrate && installed != unit {
-            if self.explicit.is_some() || matches!(installed.as_str(), LEGACY_UNIT | NEW_UNIT) {
+        if installed != unit {
+            if self.explicit.is_some() || installed == DEFAULT_UNIT {
                 return Err(replace_error(
                     "LaunchDaemon label does not match the requested unit",
                 ));
@@ -1302,34 +1159,6 @@ impl LaunchdHost {
             )
         }
         .map_err(|_| replace_error("cannot reconcile LaunchDaemon plist"))?;
-        if migrate {
-            let mut candidate = updated_xml.unwrap_or(xml);
-            let (_, span) = plist_label(&candidate)
-                .map_err(|_| replace_error("invalid staged LaunchDaemon Label"))?;
-            candidate.replace_range(span, &format!("<string>{NEW_UNIT}</string>"));
-            if resume {
-                if read_regular_plist(&new).map_err(replace_error)? != candidate.as_bytes() {
-                    return Err(replace_error("staged LaunchDaemon does not match the swap"));
-                }
-            } else {
-                if self
-                    .control
-                    .service(NEW_UNIT)
-                    .map_err(replace_error)?
-                    .is_some()
-                {
-                    return Err(replace_error("target LaunchDaemon is already loaded"));
-                }
-                let stage = dir.join(RELABEL_STAGE);
-                write_launchd_plist_atomic(&stage, candidate.as_bytes()).map_err(replace_error)?;
-                // Publish without clobbering a competing installation.
-                fs::hard_link(stage, &new).map_err(replace_error)?;
-            }
-            self.job_path = new;
-            self.relabel = true;
-            self.pending_reload = true;
-            return Ok(true);
-        }
         let Some(updated_xml) = updated_xml else {
             return Ok(false);
         };
@@ -1370,11 +1199,7 @@ impl Host for LaunchdHost {
     fn restart(&mut self, _unit: &str) -> bool {
         if self.pending_reload {
             self.pending_reload = false;
-            // A replay can find either job registered. Establish absence before
-            // bootstrap, including when a failed bootstrap partially loaded it.
-            if self.relabel && self.control.unload(LEGACY_UNIT).is_err() {
-                return false;
-            }
+            // Establish absence before bootstrap, including when a failed bootstrap partially loaded the job.
             return self.control.unload(&self.job).is_ok()
                 && self.control.bootstrap(&self.job_path);
         }
@@ -1418,49 +1243,15 @@ impl Host for LaunchdHost {
         }
         let changed = self.reconcile_plist_file(root, unit, has_bundle)?;
         if changed {
-            if self.relabel {
-                tracing::info!(unit, "staged replacement LaunchDaemon label");
-            } else {
-                tracing::info!(
-                    unit,
-                    "updated Orbit Agent LaunchDaemon plist, reloading via bootout and bootstrap"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn commit_launch_environment(&mut self) -> Result<(), ToolError> {
-        if self.relabel {
-            if !staged_relabel(&self.launch_daemons_dir) {
-                return Err(replace_error(
-                    "staged LaunchDaemon changed during migration",
-                ));
-            }
-            check_legacy_plist(&self.launch_daemons_dir).map_err(replace_error)?;
-            fs::remove_file(plist_path(&self.launch_daemons_dir, LEGACY_UNIT))
-                .map_err(replace_error)?;
-            remove_plist(&self.launch_daemons_dir.join(RELABEL_STAGE));
-            self.relabel = false;
+            tracing::info!(
+                unit,
+                "updated Orbit Agent LaunchDaemon plist, reloading via bootout and bootstrap"
+            );
         }
         Ok(())
     }
 
     fn rollback_launch_environment(&mut self, unit: &str) -> Result<(), ToolError> {
-        if self.relabel {
-            if !staged_relabel(&self.launch_daemons_dir) {
-                return Err(rollback_error(
-                    "staged LaunchDaemon changed during migration",
-                ));
-            }
-            self.control.unload(NEW_UNIT).map_err(rollback_error)?;
-            fs::remove_file(&self.job_path).map_err(rollback_error)?;
-            remove_plist(&self.launch_daemons_dir.join(RELABEL_STAGE));
-            self.job = LEGACY_UNIT.into();
-            self.job_path = plist_path(&self.launch_daemons_dir, LEGACY_UNIT);
-            self.relabel = false;
-            self.pending_reload = true;
-        }
         if self.restore_plist_backup()? {
             tracing::warn!(
                 unit,
@@ -1749,9 +1540,9 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
-    const RUNNING: &str = "system/dev.hardimpact.orbit-agent = {
+    const RUNNING: &str = "system/dev.hardimpact.orbit.agent = {
 \tactive count = 1
-\tpath = /Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist
+\tpath = /Library/LaunchDaemons/dev.hardimpact.orbit.agent.plist
 \ttype = LaunchDaemon
 \tstate = running
 
@@ -1765,7 +1556,7 @@ mod tests {
 \t}
 
 \tendpoints = {
-\t\t\"dev.hardimpact.orbit-agent\" = {
+\t\t\"dev.hardimpact.orbit.agent\" = {
 \t\t\tport = 0x1234
 \t\t\tactive = 0
 \t\t\tstate = idle
@@ -1788,7 +1579,7 @@ mod tests {
 
     #[test]
     fn a_stopped_job_has_no_pid() {
-        let text = "system/dev.hardimpact.orbit-agent-install = {
+        let text = "system/dev.hardimpact.orbit.agent-install = {
 \tactive count = 0
 \tstate = not running
 \tlast exit code = 0
@@ -1803,7 +1594,7 @@ mod tests {
 
     #[test]
     fn a_spawning_job_is_not_running_yet() {
-        let text = "system/dev.hardimpact.orbit-agent = {
+        let text = "system/dev.hardimpact.orbit.agent = {
 \tstate = spawn scheduled
 \tpid = 0
 }
@@ -1829,7 +1620,7 @@ mod tests {
 
     #[test]
     fn labels_are_checked() {
-        for ok in [DEFAULT_UNIT, "dev.hardimpact.orbit-agent-2", "a_b"] {
+        for ok in [DEFAULT_UNIT, "dev.example.orbit-agent-2", "a_b"] {
             assert!(valid_label(ok), "{ok}");
         }
         for bad in ["", "-x", "a b", "a/b", "a\"b", &"a".repeat(129)] {
@@ -1916,12 +1707,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const LEGACY_LAUNCHDAEMON_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+    const LAUNCHDAEMON_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>dev.hardimpact.orbit-agent</string>
+    <string>dev.hardimpact.orbit.agent</string>
     <key>ProgramArguments</key>
     <array>
         <string>/opt/orbit-agent/current/bin/orbit-agent</string>
@@ -1968,7 +1759,6 @@ mod tests {
         loaded: std::collections::BTreeSet<String>,
         calls: Vec<String>,
         fail_next_bootstrap: bool,
-        helper_exited: bool,
     }
 
     impl Launchctl for FakeLaunchctl {
@@ -1979,20 +1769,14 @@ mod tests {
         }
 
         fn service(&self, label: &str) -> io::Result<Option<Service>> {
-            let jobs = self.0.borrow();
-            let stopped = label == LEGACY_HELPER && jobs.helper_exited;
-            Ok(jobs.loaded.contains(label).then(|| Service {
-                state: Some(if stopped { "not running" } else { "running" }.into()),
-                pid: (!stopped).then(std::process::id),
+            Ok(self.0.borrow().loaded.contains(label).then(|| Service {
+                state: Some("running".into()),
+                pid: Some(std::process::id()),
             }))
         }
 
         fn unload(&self, label: &str) -> io::Result<()> {
             let mut jobs = self.0.borrow_mut();
-            assert!(
-                label != LEGACY_HELPER || jobs.helper_exited,
-                "running helper booted itself out"
-            );
             if jobs.loaded.remove(label) {
                 jobs.calls.push(format!("bootout {label}"));
             }
@@ -2000,15 +1784,9 @@ mod tests {
         }
 
         fn bootstrap(&self, path: &Path) -> bool {
-            let dir = path.parent().unwrap();
             let (label, _) = plist_label(&fs::read_to_string(path).unwrap()).unwrap();
             let mut jobs = self.0.borrow_mut();
-            assert!(!jobs.loaded.contains(LEGACY_UNIT) && !jobs.loaded.contains(NEW_UNIT));
-            assert!(
-                plist_path(dir, LEGACY_UNIT).is_file(),
-                "old plist removed before readiness"
-            );
-            assert_eq!(plist_path(dir, NEW_UNIT).is_file(), label == NEW_UNIT);
+            assert!(!jobs.loaded.contains(&label));
             jobs.calls.push(format!("bootstrap {label}"));
             jobs.loaded.insert(label);
             // Even a failed command can leave a registration behind.
@@ -2023,16 +1801,11 @@ mod tests {
 
     impl SwapFixture {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("orbit-relabel-{}", Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("orbit-swap-{}", Uuid::new_v4()));
             fs::create_dir_all(dir.join("state")).unwrap();
-            fs::write(plist_path(&dir, LEGACY_UNIT), LEGACY_LAUNCHDAEMON_PLIST).unwrap();
-            fs::write(plist_path(&dir.join("state"), LEGACY_HELPER), "helper").unwrap();
+            fs::write(plist_path(&dir, DEFAULT_UNIT), LAUNCHDAEMON_PLIST).unwrap();
             let control = FakeLaunchctl::default();
-            control
-                .0
-                .borrow_mut()
-                .loaded
-                .extend([LEGACY_UNIT.into(), LEGACY_HELPER.into()]);
+            control.0.borrow_mut().loaded.insert(DEFAULT_UNIT.into());
             Self { dir, control }
         }
 
@@ -2040,8 +1813,7 @@ mod tests {
             LaunchdHost {
                 control: Box::new(self.control.clone()),
                 explicit: None,
-                relabel: false,
-                job: NEW_UNIT.into(),
+                job: DEFAULT_UNIT.into(),
                 job_path: PathBuf::new(),
                 state: self.dir.join("state"),
                 launch_daemons_dir: self.dir.clone(),
@@ -2057,55 +1829,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn process_type_and_relabel_share_one_write_and_reload() {
-        let f = SwapFixture::new();
-        let mut host = f.host();
-        PLIST_WRITES.set(0);
-        assert!(
-            host.reconcile_plist_file(Path::new(RUNTIME), NEW_UNIT, false)
-                .unwrap()
-        );
-        assert!(staged_relabel(&f.dir));
-        assert_eq!(
-            fs::read_to_string(&host.job_path).unwrap(),
-            with_interactive(LEGACY_LAUNCHDAEMON_PLIST).replace(LEGACY_UNIT, NEW_UNIT)
-        );
-        assert_eq!(
-            fs::read_to_string(plist_path(&f.dir, LEGACY_UNIT)).unwrap(),
-            LEGACY_LAUNCHDAEMON_PLIST
-        );
-        assert!(host.restart(NEW_UNIT));
-        host.commit_launch_environment().unwrap();
-        finish_relabel_on(&f.control, &f.dir, &host.state).unwrap();
-        assert_eq!(PLIST_WRITES.get(), 1);
-        let jobs = f.control.0.borrow();
-        assert_eq!(
-            jobs.calls,
-            [
-                format!("bootout {LEGACY_UNIT}"),
-                format!("bootstrap {NEW_UNIT}")
-            ]
-        );
-        assert!(jobs.loaded.contains(LEGACY_HELPER));
-    }
-
     fn assert_only_process_type_added(bundle: bool) {
         let f = SwapFixture::new();
         let mut host = f.host();
-        let custom = "dev.example.technician";
+        let custom = "dev.example.custom";
         host.explicit = Some(custom.into());
-        let path = plist_path(&f.dir, LEGACY_UNIT);
-        let mut original = LEGACY_LAUNCHDAEMON_PLIST
-            .replace(LEGACY_UNIT, custom)
-            .replace(
-                "<key>ORBIT_NODE</key>",
-                &format!(
-                    "<key>ORBIT_AGENT_UNIT</key><string>{custom}</string>
+        let path = plist_path(&f.dir, DEFAULT_UNIT);
+        let mut original = LAUNCHDAEMON_PLIST.replace(DEFAULT_UNIT, custom).replace(
+            "<key>ORBIT_NODE</key>",
+            &format!(
+                "<key>ORBIT_AGENT_UNIT</key><string>{custom}</string>
         <key>ProcessType</key><string>nested</string>
         <key>ORBIT_NODE</key>"
-                ),
-            );
+            ),
+        );
         if bundle {
             original = original
                 .replace(
@@ -2154,7 +1891,7 @@ mod tests {
 
     #[test]
     fn process_type_replaces_standard_and_adaptive_in_place() {
-        let expected = with_interactive(LEGACY_LAUNCHDAEMON_PLIST);
+        let expected = with_interactive(LAUNCHDAEMON_PLIST);
         for value in ["Standard", "Adaptive"] {
             let original = expected.replace("Interactive", value);
             let updated =
@@ -2166,22 +1903,22 @@ mod tests {
     #[test]
     fn process_type_already_interactive_only_kickstarts() {
         let f = SwapFixture::new();
-        let path = plist_path(&f.dir, LEGACY_UNIT);
-        let original = with_interactive(LEGACY_LAUNCHDAEMON_PLIST);
+        let path = plist_path(&f.dir, DEFAULT_UNIT);
+        let original = with_interactive(LAUNCHDAEMON_PLIST);
         fs::write(&path, &original).unwrap();
         let mut host = f.host();
         PLIST_WRITES.set(0);
         assert!(
             !host
-                .reconcile_plist_file(Path::new(RUNTIME), LEGACY_UNIT, false)
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
                 .unwrap()
         );
-        assert!(host.restart(LEGACY_UNIT));
+        assert!(host.restart(DEFAULT_UNIT));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
         assert_eq!(PLIST_WRITES.get(), 0);
         assert_eq!(
             f.control.0.borrow().calls,
-            [format!("kickstart -k {LEGACY_UNIT}")]
+            [format!("kickstart -k {DEFAULT_UNIT}")]
         );
     }
 
@@ -2192,24 +1929,23 @@ mod tests {
         for changed in [true, false] {
             let mut host = f.host();
             assert_eq!(
-                host.reconcile_plist_file(Path::new(RUNTIME), LEGACY_UNIT, false)
+                host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
                     .unwrap(),
                 changed
             );
-            assert!(host.restart(LEGACY_UNIT));
-            host.commit_launch_environment().unwrap();
+            assert!(host.restart(DEFAULT_UNIT));
             assert_eq!(
                 fs::read_to_string(&host.job_path).unwrap(),
-                with_interactive(LEGACY_LAUNCHDAEMON_PLIST)
+                with_interactive(LAUNCHDAEMON_PLIST)
             );
         }
         assert_eq!(PLIST_WRITES.get(), 1);
         assert_eq!(
             f.control.0.borrow().calls,
             [
-                format!("bootout {LEGACY_UNIT}"),
-                format!("bootstrap {LEGACY_UNIT}"),
-                format!("kickstart -k {LEGACY_UNIT}")
+                format!("bootout {DEFAULT_UNIT}"),
+                format!("bootstrap {DEFAULT_UNIT}"),
+                format!("kickstart -k {DEFAULT_UNIT}")
             ]
         );
     }
@@ -2219,169 +1955,92 @@ mod tests {
         let f = SwapFixture::new();
         let mut host = f.host();
         assert!(
-            host.reconcile_plist_file(Path::new(RUNTIME), LEGACY_UNIT, false)
+            host.reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, false)
                 .unwrap()
         );
         f.control.0.borrow_mut().fail_next_bootstrap = true;
-        assert!(!host.restart(LEGACY_UNIT));
-        host.rollback_launch_environment(LEGACY_UNIT).unwrap();
+        assert!(!host.restart(DEFAULT_UNIT));
+        host.rollback_launch_environment(DEFAULT_UNIT).unwrap();
         assert_eq!(
             fs::read(&host.job_path).unwrap(),
-            LEGACY_LAUNCHDAEMON_PLIST.as_bytes()
+            LAUNCHDAEMON_PLIST.as_bytes()
         );
-        assert!(host.restart(LEGACY_UNIT));
-        assert!(host.active(LEGACY_UNIT));
+        assert!(host.restart(DEFAULT_UNIT));
+        assert!(host.active(DEFAULT_UNIT));
         assert_eq!(
             f.control.0.borrow().calls,
             [
-                format!("bootout {LEGACY_UNIT}"),
-                format!("bootstrap {LEGACY_UNIT}"),
-                format!("bootout {LEGACY_UNIT}"),
-                format!("bootstrap {LEGACY_UNIT}")
+                format!("bootout {DEFAULT_UNIT}"),
+                format!("bootstrap {DEFAULT_UNIT}"),
+                format!("bootout {DEFAULT_UNIT}"),
+                format!("bootstrap {DEFAULT_UNIT}")
             ]
         );
     }
 
     #[test]
-    fn only_a_default_legacy_install_is_relabelled() {
+    fn a_custom_label_in_the_default_file_keeps_its_label() {
         let f = SwapFixture::new();
-        fs::write(
-            plist_path(&f.dir, LEGACY_UNIT),
-            with_interactive(LEGACY_LAUNCHDAEMON_PLIST),
-        )
-        .unwrap();
-        assert_eq!(target_unit(LEGACY_UNIT), "dev.hardimpact.orbit.agent");
-        assert_eq!(target_unit("dev.example.custom"), "dev.example.custom");
         let mut host = f.host();
-        let root = Path::new(RUNTIME);
-        host.explicit = Some(LEGACY_UNIT.into());
-        assert!(!host.reconcile_plist_file(root, NEW_UNIT, false).unwrap());
-        assert_eq!(host.job, LEGACY_UNIT);
         let custom = "dev.example.custom";
+        assert_eq!(active_unit(&f.dir, None), DEFAULT_UNIT);
         assert_eq!(active_unit(&f.dir, Some(custom.into())), custom);
-        let old = plist_path(&f.dir, LEGACY_UNIT);
-        fs::write(&old, LEGACY_LAUNCHDAEMON_PLIST.replace(LEGACY_UNIT, custom)).unwrap();
-        host.explicit = None;
+        let path = plist_path(&f.dir, DEFAULT_UNIT);
+        fs::write(&path, LAUNCHDAEMON_PLIST.replace(DEFAULT_UNIT, custom)).unwrap();
         assert_eq!(active_unit(&f.dir, None), custom);
-        assert!(host.reconcile_plist_file(root, NEW_UNIT, true).unwrap());
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), custom, true)
+                .unwrap()
+        );
         assert_eq!(host.job, custom);
         assert_eq!(
-            plist_label(&fs::read_to_string(old).unwrap()).unwrap().0,
+            plist_label(&fs::read_to_string(path).unwrap()).unwrap().0,
             custom
         );
-        assert!(!plist_path(&f.dir, NEW_UNIT).exists());
+        assert!(f.control.0.borrow().calls.is_empty());
+    }
+
+    /// The label before the present one is no installation of this agent: it is neither found, moved nor unloaded.
+    #[test]
+    fn an_earlier_label_is_not_adopted() {
+        const EARLIER: &str = "dev.hardimpact.orbit-agent";
+        let f = SwapFixture::new();
+        fs::remove_file(plist_path(&f.dir, DEFAULT_UNIT)).unwrap();
+        let path = plist_path(&f.dir, EARLIER);
+        let plist = LAUNCHDAEMON_PLIST.replace(DEFAULT_UNIT, EARLIER);
+        fs::write(&path, &plist).unwrap();
+        assert_eq!(active_unit(&f.dir, None), DEFAULT_UNIT);
+        assert!(
+            f.host()
+                .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), plist);
+        assert!(!plist_path(&f.dir, DEFAULT_UNIT).exists());
         assert!(f.control.0.borrow().calls.is_empty());
     }
 
     #[test]
     fn unrelated_plists_fail_closed_without_exposing_contents() {
         let f = SwapFixture::new();
-        let path = plist_path(&f.dir, NEW_UNIT);
-        let other = LEGACY_LAUNCHDAEMON_PLIST
-            .replace(LEGACY_UNIT, NEW_UNIT)
-            .replace("mini", "synthetic-private-value");
-        fs::write(&path, &other).unwrap();
-        for unit in [LEGACY_UNIT, NEW_UNIT] {
-            let err = f
-                .host()
-                .reconcile_plist_file(Path::new(RUNTIME), unit, true)
-                .unwrap_err();
-            assert!(!err.detail.contains("synthetic-private-value"));
-        }
-        assert!(check_registration(&f.control, &f.dir, NEW_UNIT).is_err());
-        assert!(f.control.0.borrow().calls.is_empty());
-        assert_eq!(fs::read_to_string(&path).unwrap(), other);
-        fs::remove_file(path).unwrap();
         fs::write(
-            plist_path(&f.dir, LEGACY_UNIT),
+            plist_path(&f.dir, DEFAULT_UNIT),
             "<plist><dict><synthetic-private-value/></dict></plist>",
         )
         .unwrap();
         let err = f
             .host()
-            .reconcile_plist_file(Path::new(RUNTIME), NEW_UNIT, true)
+            .reconcile_plist_file(Path::new(RUNTIME), DEFAULT_UNIT, true)
             .unwrap_err();
         assert!(!err.detail.contains("synthetic-private-value"));
     }
 
     #[test]
-    fn relabel_commits_only_after_health_and_retires_helper_after_exit() {
-        let f = SwapFixture::new();
-        let mut host = f.host();
-        let old = plist_path(&f.dir, LEGACY_UNIT);
-        let helper = plist_path(&host.state, LEGACY_HELPER);
-        assert!(
-            host.reconcile_plist_file(Path::new(RUNTIME), NEW_UNIT, true)
-                .unwrap()
-        );
-        assert!(staged_relabel(&f.dir));
-        assert!(f.control.0.borrow().calls.is_empty());
-        assert!(host.restart(NEW_UNIT));
-        assert_eq!(
-            f.control.0.borrow().calls,
-            [
-                format!("bootout {LEGACY_UNIT}"),
-                format!("bootstrap {NEW_UNIT}")
-            ]
-        );
-        assert!(host.active(NEW_UNIT));
-        finish_relabel_on(&f.control, &f.dir, &host.state).unwrap();
-        assert!(old.exists() && helper.exists());
-        host.commit_launch_environment().unwrap();
-        assert!(!old.exists());
-        assert_eq!(active_unit(&f.dir, None), NEW_UNIT);
-        finish_relabel_on(&f.control, &f.dir, &host.state).unwrap();
-        assert!(helper.exists());
-        f.control.0.borrow_mut().helper_exited = true;
-        finish_relabel_on(&f.control, &f.dir, &host.state).unwrap();
-        assert!(!helper.exists());
-        assert_eq!(f.control.0.borrow().loaded, [NEW_UNIT.to_owned()].into());
-    }
-
-    #[test]
-    fn interrupted_relabel_replays_and_failed_bootstrap_restores_legacy() {
-        for failed in [false, true] {
-            let f = SwapFixture::new();
-            let root = Path::new(RUNTIME);
-            f.host()
-                .reconcile_plist_file(root, NEW_UNIT, false)
-                .unwrap();
-            f.control.unload(LEGACY_UNIT).unwrap();
-            // The helper lost all in-memory state between bootout and bootstrap.
-            let mut retry = f.host();
-            retry.reconcile_plist_file(root, NEW_UNIT, false).unwrap();
-            f.control.0.borrow_mut().fail_next_bootstrap = failed;
-            assert_eq!(retry.restart(NEW_UNIT), !failed);
-            if failed {
-                retry.rollback_launch_environment(NEW_UNIT).unwrap();
-                assert!(retry.restart(NEW_UNIT));
-                assert!(retry.active(NEW_UNIT));
-                assert!(!plist_path(&f.dir, NEW_UNIT).exists());
-                assert_eq!(
-                    fs::read_to_string(plist_path(&f.dir, LEGACY_UNIT)).unwrap(),
-                    LEGACY_LAUNCHDAEMON_PLIST
-                );
-                assert!(f.control.0.borrow().loaded.contains(LEGACY_UNIT));
-            } else {
-                // A reboot loaded both before the helper committed. Only
-                // the staged successor proceeds to NATS.
-                f.control.0.borrow_mut().loaded.insert(LEGACY_UNIT.into());
-                assert!(check_registration(&f.control, &f.dir, LEGACY_UNIT).is_err());
-                check_registration(&f.control, &f.dir, NEW_UNIT).unwrap();
-                f.control.0.borrow_mut().helper_exited = true;
-                finish_relabel_on(&f.control, &f.dir, &retry.state).unwrap();
-                assert!(!plist_path(&f.dir, LEGACY_UNIT).exists());
-                assert_eq!(f.control.0.borrow().loaded, [NEW_UNIT.to_owned()].into());
-            }
-        }
-    }
-
-    #[test]
     fn reconcile_launchd_plist_updates_program_injects_bundle_id_preserves_env_and_is_idempotent() {
         let expected_prog = "/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent";
-        let updated = reconcile_launchd_plist(LEGACY_LAUNCHDAEMON_PLIST, expected_prog)
+        let updated = reconcile_launchd_plist(LAUNCHDAEMON_PLIST, expected_prog)
             .unwrap()
-            .expect("legacy plist must be reconciled");
+            .expect("plist must be reconciled");
 
         assert!(updated.contains(&format!("<string>{expected_prog}</string>")));
         assert!(!updated.contains("/opt/orbit-agent/current/bin/orbit-agent"));
@@ -2393,7 +2052,7 @@ mod tests {
         assert!(updated.contains("<string>dev.hardimpact.orbit.agent</string>"));
         // All existing keys preserved verbatim.
         assert!(
-            updated.contains("<key>Label</key>\n    <string>dev.hardimpact.orbit-agent</string>")
+            updated.contains("<key>Label</key>\n    <string>dev.hardimpact.orbit.agent</string>")
         );
         assert!(updated.contains("<key>EnvironmentVariables</key>"));
         assert!(updated.contains("<key>ORBIT_NODE</key>\n        <string>mini</string>"));
@@ -2410,7 +2069,7 @@ mod tests {
 
         // If an older AssociatedBundleIdentifiers=["dev.hardimpact.orbit"] was present,
         // dev.hardimpact.orbit.agent is prepended while keeping the old plist valid.
-        let old_assoc = LEGACY_LAUNCHDAEMON_PLIST.replace(
+        let old_assoc = LAUNCHDAEMON_PLIST.replace(
             "</dict>\n</plist>",
             "    <key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit</string>\n    </array>\n</dict>\n</plist>",
         );
@@ -2430,13 +2089,12 @@ mod tests {
         let daemons = dir.join("LaunchDaemons");
         fs::create_dir_all(&daemons).unwrap();
         let plist_path = daemons.join("dev.hardimpact.orbit.agent.plist");
-        let current = LEGACY_LAUNCHDAEMON_PLIST.replace(LEGACY_UNIT, DEFAULT_UNIT);
+        let current = LAUNCHDAEMON_PLIST.to_owned();
         fs::write(&plist_path, &current).unwrap();
 
         let mut host = LaunchdHost {
             control: Box::new(SystemLaunchctl),
             explicit: None,
-            relabel: false,
             job: DEFAULT_UNIT.into(),
             job_path: PathBuf::new(),
             state: dir.join("state"),

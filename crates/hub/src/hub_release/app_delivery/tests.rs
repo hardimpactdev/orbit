@@ -137,7 +137,7 @@ async fn publish_conn_mac_release_under(
         SIGNING_HOST,
         action::MACOS_APP_SIGN,
         json!({
-            "bundle": "conn_gpui",
+            "bundle": ApprovedMacApp::ConnMac.bundle().wire_name(),
             "bundle_id": ApprovedMacApp::ConnMac.bundle_id(),
             "release_version": release_version,
             "source_commit": commit,
@@ -271,7 +271,7 @@ async fn noop_when_s3_release_storage_is_unconfigured(app: Application) {
     assert!(report.errors.is_empty());
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     assert!(
-        tools::find_orbit_app(DELIVERY_HOST, "commander")
+        tools::find_orbit_app(DELIVERY_HOST, "conn")
             .await
             .unwrap()
             .is_none()
@@ -366,7 +366,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
         assert!(ord.expected_cef_runtime.is_some());
     }
 
-    let ledger_v1 = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let ledger_v1 = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .expect("tool row");
@@ -391,10 +391,10 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
         .await
         .unwrap()
         .unwrap();
-    // The public input and receipt name the app alike; the package keeps the ledger slug.
+    // The public input, the receipt and the ledger name the app alike.
     assert_eq!(
         (&op.input["app"], &op.input["package"]),
-        (&json!("conn"), &json!("commander"))
+        (&json!("conn"), &json!("conn"))
     );
     assert_eq!(op.result.as_ref().unwrap()["app"], op.input["app"]);
     let params_str = op.input.to_string();
@@ -429,7 +429,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     assert!(r3.next_cooldown_wake.is_none());
     assert_eq!(seen_orders.lock().expect("lock").len(), 2);
 
-    let ledger_v2 = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let ledger_v2 = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .expect("tool row");
@@ -498,10 +498,7 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     let r2 = reconcile_with_options(&app_state, &test_opts(t0 + TimeDelta::seconds(30))).await;
     assert_eq!(r2.deferred_busy, vec![DELIVERY_HOST, SIGNING_HOST]);
     for node in [DELIVERY_HOST, SIGNING_HOST] {
-        let row = tools::find_orbit_app(node, "commander")
-            .await
-            .unwrap()
-            .unwrap();
+        let row = tools::find_orbit_app(node, "conn").await.unwrap().unwrap();
         assert_eq!(row.status, "pending");
         assert_eq!(row.available_version.as_deref(), Some(COMMIT_V1));
         assert_eq!(
@@ -566,7 +563,7 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
         )
         .await;
         assert_eq!(r.failed.len(), 1);
-        let row = tools::find_orbit_app(DELIVERY_HOST, "commander")
+        let row = tools::find_orbit_app(DELIVERY_HOST, "conn")
             .await
             .unwrap()
             .unwrap();
@@ -610,7 +607,7 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
     assert_eq!(r_v2.installed, vec![DELIVERY_HOST]);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
 
-    let row = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let row = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .unwrap();
@@ -729,13 +726,13 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
         DELIVERY_HOST,
         action::MACOS_APP_INSTALL,
         json!({
-            "app": "commander",
+            "app": "conn",
             "source_commit": COMMIT_V1,
         }),
     )
     .await
     .expect("record op");
-    let tool = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, "commander", Some("Commander"), t0)
+    let tool = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, "conn", Some("Conn for Mac"), t0)
         .await
         .unwrap();
     assert!(
@@ -747,7 +744,7 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
     // Simulate Hub restart interrupting the running operation.
     operations::interrupt::release(&op).await.unwrap();
 
-    let tool_after = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let tool_after = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .unwrap();
@@ -874,7 +871,7 @@ verify_job = "Verify"
 verify_steps = ["Verify"]
 verified_artifact_prefix = "verified"
 [pipelines.signing]
-target_id = "conn_gpui"
+target_id = "conn"
 [pipelines.storage]
 artifact_key = "{storage}"
 archive_filename = "conn-macos-arm64.zip"
@@ -1041,7 +1038,8 @@ async fn publish_conn_server_release(
         SIGNING_HOST,
         action::MACOS_APP_SIGN,
         json!({
-            "bundle": "station",
+            "bundle": ApprovedMacApp::ConnServer.bundle().wire_name(),
+            "bundle_id": ApprovedMacApp::ConnServer.bundle_id(),
             "release_version": release_version,
             "source_commit": commit,
         }),
@@ -1101,7 +1099,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
 
     let t0 = Utc::now();
     configure_s3_storage().await;
-    // Publish V1 with signing_operation_id = None to verify fallback lookup by bundle='station'.
+    // Publish V1 with signing_operation_id = None to verify fallback lookup by its bundle.
     publish_conn_server_release(COMMIT_V1, "0.8.1", ARCHIVE_SHA_V1, 20_000_000, t0, false).await;
 
     setup_macos_node(
@@ -1140,7 +1138,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
             assert_eq!(ord.app, ApprovedMacApp::ConnServer);
             assert_eq!(ord.source_commit, COMMIT_V1);
             assert_eq!(ord.release_version, "0.8.1");
-            assert_eq!(ord.expected_bundle_id, "com.nckrtl.conn-server");
+            assert_eq!(ord.expected_bundle_id, "dev.hardimpact.conn.server");
             assert!(ord.expected_cef_runtime.is_none());
             assert_eq!(ord.install_scope, MacAppInstallScope::Applications);
             assert!(ord.restart_if_running);
@@ -1149,7 +1147,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
     }
 
     for node in [DELIVERY_HOST, SIGNING_HOST] {
-        let row = tools::find_orbit_app(node, "station")
+        let row = tools::find_orbit_app(node, "conn_server")
             .await
             .unwrap()
             .expect("Conn Server tool row");
@@ -1167,7 +1165,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
         .expect("Conn Server idempotency key");
         assert_eq!(
             idemp.key,
-            format!("auto:app-install:station:{node}:{COMMIT_V1}")
+            format!("auto:app-install:conn_server:{node}:{COMMIT_V1}")
         );
         let op = db::get_operation(idemp.operation_id)
             .await
@@ -1175,7 +1173,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
             .unwrap();
         assert_eq!(
             (&op.input["app"], &op.input["package"]),
-            (&json!("conn_server"), &json!("station"))
+            (&json!("conn_server"), &json!("conn_server"))
         );
         assert_eq!(op.result.as_ref().unwrap()["app"], op.input["app"]);
         let params_str = op.input.to_string();
@@ -1221,7 +1219,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
         vec![DELIVERY_HOST, SIGNING_HOST]
     );
     for node in [DELIVERY_HOST, SIGNING_HOST] {
-        let row = tools::find_orbit_app(node, "station")
+        let row = tools::find_orbit_app(node, "conn_server")
             .await
             .unwrap()
             .unwrap();
@@ -1246,7 +1244,7 @@ async fn reconciles_conn_mac_and_conn_server_independently_and_backs_off_legacy_
         if order.app == ApprovedMacApp::ConnServer {
             conn_server_attempts_c.fetch_add(1, Ordering::SeqCst);
             if reject_conn_server_c.load(Ordering::SeqCst) {
-                // Simulate an older macOS agent predating ApprovedMacApp::Station failing
+                // Simulate an older macOS agent predating ApprovedMacApp::ConnServer failing
                 // deserialization with validation.failed.
                 return Err(ActionError::coded(
                     orbit_proto::macos_app_install::error_code::VALIDATION_FAILED,
@@ -1286,7 +1284,7 @@ async fn reconciles_conn_mac_and_conn_server_independently_and_backs_off_legacy_
         "a pre-Conn Server agent rejection retries; it never pauses rollout"
     );
 
-    let cmd_row = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let cmd_row = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .unwrap();
@@ -1321,7 +1319,7 @@ async fn reconciles_conn_mac_and_conn_server_independently_and_backs_off_legacy_
         vec![DELIVERY_HOST]
     );
     assert_eq!(conn_server_attempts.load(Ordering::SeqCst), 4);
-    let sta_row = tools::find_orbit_app(DELIVERY_HOST, "station")
+    let sta_row = tools::find_orbit_app(DELIVERY_HOST, "conn_server")
         .await
         .unwrap()
         .unwrap();
@@ -1535,35 +1533,47 @@ fn extract_meta_from_json_rejects_cef_binding_on_conn_server() {
     let conn_server_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::ConnServer);
     let conn_mac_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::ConnMac);
     let conn_server_ok = json!({
+        "bundle_id": "dev.hardimpact.conn.server",
         "release_version": "0.8.1",
     });
     let meta = extract_meta_from_json(&conn_server_spec, &conn_server_ok)
         .expect("Conn Server meta without CEF must parse");
     assert_eq!(meta.release_version, "0.8.1");
-    assert_eq!(meta.bundle_id, "com.nckrtl.conn-server");
-    let mut harmonized = conn_server_ok;
-    harmonized["bundle_id"] = json!("dev.hardimpact.conn.server");
+    assert_eq!(meta.bundle_id, "dev.hardimpact.conn.server");
+    assert!(meta.expected_cef_runtime.is_none());
+    let desktop = json!({
+        "bundle_id": "dev.hardimpact.conn",
+        "release_version": "0.8.1",
+        "signed_cef_runtime": cef,
+    });
     assert_eq!(
-        extract_meta_from_json(&conn_server_spec, &harmonized)
+        extract_meta_from_json(&conn_mac_spec, &desktop)
             .unwrap()
             .bundle_id,
-        "dev.hardimpact.conn.server"
+        "dev.hardimpact.conn"
     );
-    assert!(extract_meta_from_json(&conn_mac_spec, &harmonized).is_none());
-    // A desktop manifest without an ID was published before `Conn.app` existed.
-    let desktop = json!({"release_version": "0.8.1", "signed_cef_runtime": cef});
-    let desktop_id = |value: &serde_json::Value| {
-        extract_meta_from_json(&conn_mac_spec, value)
+    // A manifest that does not repeat the ID is of the app's one identity.
+    let mut unnamed = desktop.clone();
+    unnamed.as_object_mut().unwrap().remove("bundle_id");
+    assert_eq!(
+        extract_meta_from_json(&conn_mac_spec, &unnamed)
             .unwrap()
-            .bundle_id
-    };
-    assert_eq!(desktop_id(&desktop), "com.nckrtl.conn");
-    let mut renamed = desktop;
-    renamed["bundle_id"] = json!("dev.hardimpact.conn");
-    assert_eq!(desktop_id(&renamed), "dev.hardimpact.conn");
-    assert!(meta.expected_cef_runtime.is_none());
+            .bundle_id,
+        "dev.hardimpact.conn"
+    );
+    // A release that names another app or an earlier identity of its own is not delivered.
+    for (spec, release, id) in [
+        (&conn_mac_spec, &desktop, "dev.hardimpact.conn.server"),
+        (&conn_mac_spec, &desktop, "com.nckrtl.conn"),
+        (&conn_server_spec, &conn_server_ok, "com.nckrtl.conn-server"),
+    ] {
+        let mut release = release.clone();
+        release["bundle_id"] = json!(id);
+        assert!(extract_meta_from_json(spec, &release).is_none(), "{id}");
+    }
 
     let conn_server_with_cef = json!({
+        "bundle_id": "dev.hardimpact.conn.server",
         "release_version": "0.8.1",
         "signed_cef_runtime": cef,
     });
@@ -1638,7 +1648,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
     assert_eq!(r_v4.next_cooldown_wake, Some(Duration::from_secs(3 * 60)));
 
     // Verify tool row was NOT mutated into failure/busy, records available_version, and burns zero attempts.
-    let mid_row = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let mid_row = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .expect("tool row");
@@ -1660,7 +1670,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
         vec![COMMIT_V1.to_owned(), COMMIT_V4.to_owned()],
         "must skip intermediate V2 and V3 and jump straight to latest V4"
     );
-    let final_row = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let final_row = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .expect("tool row");
@@ -1728,10 +1738,10 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     );
 
     // At t0 + 10m: publish Conn V2 and Conn Server V2.
-    // - nick/commander installed at t0      -> 5m remaining
-    // - mini/commander installed at t0 + 5m -> 10m remaining
-    // - nick/station   installed at t0 + 5m -> 10m remaining
-    // - mini/station   installed at t0 + 5m -> 10m remaining
+    // - nick/conn installed at t0      -> 5m remaining
+    // - mini/conn installed at t0 + 5m -> 10m remaining
+    // - nick/conn_server installed at t0 + 5m -> 10m remaining
+    // - mini/conn_server installed at t0 + 5m -> 10m remaining
     // Shortest wake across all deferred (node, app) pairs MUST be 5m!
     let t2 = t0 + TimeDelta::minutes(10);
     publish_conn_mac_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t2).await;
@@ -1756,7 +1766,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     );
     assert_eq!(r2.next_cooldown_wake, Some(Duration::from_secs(5 * 60)));
 
-    // At t0 + 15m: nick/commander upgrades while mini/commander and both Conn Server installs remain
+    // At t0 + 15m: nick/conn upgrades while mini/conn and both Conn Server installs remain
     // deferred for 5 more minutes!
     let third = t0 + TimeDelta::minutes(15);
     let r3 = reconcile_with_options(&app_state, &test_opts(third)).await;
@@ -1834,7 +1844,7 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
     assert!(r_forced.cooldown_deferred.is_empty());
     assert!(r_forced.next_cooldown_wake.is_none());
 
-    let row = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let row = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .expect("row");
@@ -2217,7 +2227,7 @@ async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app:
     );
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     assert!(
-        tools::find_orbit_app(DELIVERY_HOST, "commander")
+        tools::find_orbit_app(DELIVERY_HOST, "conn")
             .await
             .unwrap()
             .is_none(),
@@ -2265,7 +2275,7 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
             known_roles: None,
             capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
             apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
-            apple_signing_targets: vec!["acme-app".into(), "conn_gpui".into()],
+            apple_signing_targets: vec!["acme-app".into(), "conn".into()],
             app_install_targets: vec![],
             ios_delivery_targets: Default::default(),
         },
@@ -2364,7 +2374,7 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
 
     publish_conn_mac_release(COMMIT_V2, "0.9.5", ARCHIVE_SHA_V2, 50_000_000, t0).await;
 
-    // Node 1: `workstation-mac` — tagged `workstation`, advertises BOTH `acme-app` and `commander`.
+    // Node 1: `workstation-mac` — tagged `workstation`, advertises BOTH `acme-app` and `conn`.
     setup_macos_node(
         &app_state,
         &agent,
@@ -2384,12 +2394,12 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
             capabilities: vec!["macos.app_install".into()],
             apple_signing_team_id: None,
             apple_signing_targets: vec![],
-            app_install_targets: vec!["acme-app".into(), "commander".into()],
+            app_install_targets: vec!["acme-app".into(), "conn".into()],
             ios_delivery_targets: Default::default(),
         },
     );
 
-    // Node 2: `other-mac` — tagged `workstation` but does NOT advertise `acme-app` (only `commander`).
+    // Node 2: `other-mac` — tagged `workstation` but does NOT advertise `acme-app` (only `conn`).
     setup_macos_node(
         &app_state,
         &agent,
@@ -2409,7 +2419,7 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
             capabilities: vec!["macos.app_install".into()],
             apple_signing_team_id: None,
             apple_signing_targets: vec![],
-            app_install_targets: vec!["commander".into()],
+            app_install_targets: vec!["conn".into()],
             ios_delivery_targets: Default::default(),
         },
     );
@@ -2462,7 +2472,7 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
             .is_none()
     );
 
-    // Built-in `commander` continues delivering cleanly to both nodes advertising `commander`.
+    // Built-in `conn` continues delivering cleanly to both nodes advertising `conn`.
     let cmd_report = report
         .apps
         .get(&ApprovedMacApp::ConnMac)
@@ -2830,7 +2840,7 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
             ],
             apple_signing_team_id: None,
             apple_signing_targets: vec![],
-            app_install_targets: vec!["commander".into()],
+            app_install_targets: vec!["conn".into()],
             ios_delivery_targets: Default::default(),
         },
     );
@@ -2854,7 +2864,7 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
     assert_eq!(r1.pipelines["sample-app"].installed, vec![DELIVERY_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 
-    // Older agent without `macos.app_install.drift_scan` reporting only `orbit-agent` in
+    // Older agent without [`MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY`] reporting only `orbit-agent` in
     // `NodeState.tools["orbit"]` MUST NOT trigger false on-disk drift reinstall!
     let old_state: NodeState = serde_json::from_value(json!({
         "node": DELIVERY_HOST,
@@ -2875,7 +2885,7 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
     );
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 
-    // Upgraded agent WITH `macos.app_install.drift_scan` omitting `sample-app` proves deletion on
+    // Upgraded agent WITH [`MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY`] omitting `sample-app` proves deletion on
     // disk -> triggers immediate reinstall (bypassing 15m cooldown)!
     app_state.node_states.record_known_roles(
         DELIVERY_HOST,
@@ -2888,7 +2898,7 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
             ],
             apple_signing_team_id: None,
             apple_signing_targets: vec![],
-            app_install_targets: vec!["commander".into()],
+            app_install_targets: vec!["conn".into()],
             ios_delivery_targets: Default::default(),
         },
     );
@@ -2990,7 +3000,7 @@ async fn stale_node_state_does_not_reset_installed_at_and_succeeded_repair_key_s
             ],
             apple_signing_team_id: None,
             apple_signing_targets: vec![],
-            app_install_targets: vec!["commander".into()],
+            app_install_targets: vec!["conn".into()],
             ios_delivery_targets: Default::default(),
         },
     );
@@ -2999,13 +3009,13 @@ async fn stale_node_state_does_not_reset_installed_at_and_succeeded_repair_key_s
     let r1 = reconcile_with_options(&app_state, &test_opts(t0)).await;
     assert_eq!(r1.installed, vec![DELIVERY_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
-    let tool_v1 = tools::find_orbit_app(DELIVERY_HOST, "commander")
+    let tool_v1 = tools::find_orbit_app(DELIVERY_HOST, "conn")
         .await
         .unwrap()
         .expect("Conn tool row");
     let original_installed_at = tool_v1.installed_at.expect("installed_at recorded");
 
-    // 2. Stale pre-install NodeState (observed_at <= installed_at) omitting `commander` MUST NOT
+    // 2. Stale pre-install NodeState (observed_at <= installed_at) omitting `conn` MUST NOT
     //    trigger drift repair and MUST NOT overwrite `installed_at`.
     for stale_obs in [
         original_installed_at - TimeDelta::seconds(5),
@@ -3058,8 +3068,8 @@ async fn stale_node_state_does_not_reset_installed_at_and_succeeded_repair_key_s
         DELIVERY_HOST,
         action::MACOS_APP_INSTALL,
         json!({
-            "app": "commander",
-            "package": "commander",
+            "app": "conn",
+            "package": "conn",
             "source_commit": COMMIT_V1,
         }),
     ))

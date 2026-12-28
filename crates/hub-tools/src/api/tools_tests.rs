@@ -2963,19 +2963,22 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             .await
             .unwrap();
 
-        // Unknown Orbit macOS app package is rejected with 422 tool.package_invalid.
-        let (status, answer) = post(
-            &state,
-            "/api/v1/tools",
-            json!({
-                "node": "mac-dev",
-                "manager": "orbit",
-                "package": "unknown-app",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-        assert_eq!(answer["error"]["code"], "tool.package_invalid");
+        // Unknown Orbit macOS app packages, also the ones the built-in apps had before, are rejected with 422
+        // tool.package_invalid.
+        for package in ["unknown-app", "commander", "station"] {
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({
+                    "node": "mac-dev",
+                    "manager": "orbit",
+                    "package": package,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["error"]["code"], "tool.package_invalid", "{package}");
+        }
 
         // Supplying desired_version or release on a declarative Orbit macOS app is rejected.
         let (status, answer) = post(
@@ -2984,7 +2987,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "commander",
+                "package": "conn",
                 "desired_version": "1.0.0",
             }),
         )
@@ -2992,21 +2995,21 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"]["code"], "tool.package_invalid");
 
-        // Built-in `commander` enrolls declaratively without NATS and wakes delivery with force = true.
+        // Built-in `conn` enrolls declaratively without NATS and wakes delivery with force = true.
         let (status, answer) = post(
             &state,
             "/api/v1/tools",
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "commander",
+                "package": "conn",
             }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{answer}");
         let cmd_id = answer["data"]["id"].as_i64().unwrap();
         assert_eq!(answer["data"]["manager"], "orbit");
-        assert_eq!(answer["data"]["package"], "commander");
+        assert_eq!(answer["data"]["package"], "conn");
         assert_eq!(answer["data"]["display_name"], "Conn for Mac");
         assert_eq!(answer["data"]["status"], "pending");
         assert_eq!(answer["data"]["owned"], true);
@@ -3194,7 +3197,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(answer["data"]["package"], "canonical-pkg");
         assert_eq!(answer["data"]["display_name"], "Alias App");
 
-        // Disabled built-in override keyed via `delivery.target_id = "station"` blocks enrolling `"station"`.
+        // Disabled built-in override keyed via `delivery.target_id = "conn_server"` blocks enrolling `"conn_server"`.
         let disabled_conn_server = ReleasePipeline {
             id: TargetId::parse("conn-server-override").unwrap(),
             kind: PipelineKind::MacosApp,
@@ -3206,7 +3209,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             storage: pipeline.storage,
             delivery: Some(PipelineDelivery {
                 enabled: false,
-                target_id: TargetId::parse("station").unwrap(),
+                target_id: TargetId::parse("conn_server").unwrap(),
                 scope: MacAppInstallScope::Applications,
                 node_selector: NodeSelector::default(),
                 restart_if_running: false,
@@ -3222,7 +3225,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "station",
+                "package": "conn_server",
             }),
         )
         .await;

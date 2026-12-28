@@ -3814,7 +3814,7 @@ pub(super) mod tests {
             !report
                 .tools
                 .get("orbit")
-                .is_some_and(|m| m.contains_key("commander"))
+                .is_some_and(|m| m.contains_key("conn"))
         );
 
         // Simulate `macos.app_install` installing Conn.app right before a network event.
@@ -3824,7 +3824,7 @@ pub(super) mod tests {
         let mut dict = plist::Dictionary::new();
         dict.insert(
             "CFBundleIdentifier".into(),
-            plist::Value::String("com.example.commander".into()),
+            plist::Value::String("dev.hardimpact.conn".into()),
         );
         dict.insert(
             "OrbitSourceCommit".into(),
@@ -3842,7 +3842,7 @@ pub(super) mod tests {
             orbit_map.get("orbit-agent").map(String::as_str),
             Some("1111111111111111111111111111111111111111")
         );
-        assert_eq!(orbit_map.get("commander").map(String::as_str), Some(commit));
+        assert_eq!(orbit_map.get("conn").map(String::as_str), Some(commit));
 
         // Baseline report WITHOUT drift_scan capability must not scan /Applications on refresh.
         let mut baseline = c.fast_baseline_node_state();
@@ -3851,7 +3851,7 @@ pub(super) mod tests {
             !baseline
                 .tools
                 .get("orbit")
-                .is_some_and(|m| m.contains_key("commander")),
+                .is_some_and(|m| m.contains_key("conn")),
             "baseline without drift_scan should not scan /Applications"
         );
     }

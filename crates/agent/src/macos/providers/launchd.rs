@@ -84,7 +84,7 @@ impl Job {
             .source
             .file_stem()
             .and_then(|v| v.to_str())
-            .filter(|s| host::LAUNCHD_LABELS.contains(s))
+            .filter(|s| *s == host::LAUNCHD_LABEL)
             .ok_or(UNAVAILABLE)?;
         let target = format!("{domain}/{label}");
         let meta = fs::symlink_metadata(&conn_server.source).map_err(|_| UNAVAILABLE)?;
