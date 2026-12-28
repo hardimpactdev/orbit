@@ -92,6 +92,9 @@ test(
         });
         const good = { name: "other", environments: ["development"], spec: spec("true") };
         const operation = (bad = {}) => ({ name: "other", target_kind: "operation", spec: { operation: "provider.check", calendar: "daily", ...bad } });
+        const brief = "## Problem\n- It drifts.\n## Expected outcome\n- It is current.\n## Guardrails\n- Nothing else changes.";
+        const objectives = [{ id: "look", position: 1, title: "Look", verify_note: "Look at it." }];
+        const task = (bad = {}) => ({ name: "other", target_kind: "task", spec: { calendar: "daily", title: "Refresh", brief, objectives, ...bad } });
         refuse(
           [
             [409, "project_schedule.name_taken", "POST", own, { ...good, name: "hourly-a" }],
@@ -106,13 +109,20 @@ test(
             [422, "validation.failed", "GET", own + "/nightly-b/runs?limit=0"],
             [404, "not_found", "GET", "/projects/no-such-project/schedules"],
             [404, "not_found", "POST", "/projects/no-such-project/schedules", good],
-            ...[{ environments: [] }, { environments: ["staging"] }, { environments: ["development", "development"] }, { name: "Bad_Name" }, { spec: spec("true", "0 3 * * *") }, { spec: spec("true", "daily", 0) }, { target_kind: "task" }].map(
+            ...[{ environments: [] }, { environments: ["staging"] }, { environments: ["development", "development"] }, { name: "Bad_Name" }, { spec: spec("true", "0 3 * * *") }, { spec: spec("true", "daily", 0) }, { target_kind: "task" }, { target_kind: "workflow" }].map(
               (bad) => [422, "validation.failed", "POST", own, { ...good, ...bad }] as [number, string, string, string, object],
             ),
             // The Hub starts an operation itself, only an allowed one, and only for the Project it belongs to.
             [409, "provider.check_project_ineligible", "POST", own, operation()],
             ...[{ operation: "node.remove" }, { calendar: "*:0/15" }, { command: "true" }].map(
               (bad) => [422, "validation.failed", "POST", own, operation(bad)] as [number, string, string, string, object],
+            ),
+            // Tasks judges the task that each run would create.
+            ...[{ calendar: "*:0/15" }, { command: "true" }].map(
+              (bad) => [422, "validation.failed", "POST", own, task(bad)] as [number, string, string, string, object],
+            ),
+            ...[{ title: "" }, { objectives: [] }, { mode: "interactive" }].map(
+              (bad) => [422, "validation_failed", "POST", own, task(bad)] as [number, string, string, string, object],
             ),
           ],
           () => ok("GET", own).data,

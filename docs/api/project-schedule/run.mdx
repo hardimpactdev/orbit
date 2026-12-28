@@ -13,6 +13,7 @@ description: "Start one run of a Project schedule on each of its Instances now."
 - **Idempotency**: Send an optional `idempotency_key` (1 to 128 characters from `A-Z a-z 0-9 . _ : -`) in the body. Each Instance records at most one run per key. Repeating the request answers those runs, starts nothing on their Instances, and reaches the Instances that were `unavailable`.
 - **Concurrency**: With `concurrency: "forbid"`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run with `schedule.run_active` and the `operation_id` of the open run. With `allow`, the request waits up to 30 seconds for the Instance.
 - **Operations**: A Project schedule with `target_kind: "operation"` has one run, which ends as its Operation ends, and `unavailable` is empty. The run is `skipped` with `schedule.run_active` or `provider.check_running` while the same Operation runs, and names it in `operation_id`. A refused request records nothing.
+- **Tasks**: A Project schedule with `target_kind: "task"` has one run, which creates one automated [task](/concepts/tasks) in `todo` and names it in `task_id`. The run is `running` until the task ends. With `concurrency: "forbid"` it is `skipped` with `schedule.run_active` while an earlier task is open, and names that task. The same key answers the same run and creates no second task. A refused request records nothing.
 - **Unavailable Instances**: An Instance that cannot run it now does not fail the request. It is named in `unavailable` with its `error_code`, and no run is recorded for it.
 
 | `error_code` | Meaning |
@@ -36,5 +37,7 @@ description: "Start one run of a Project schedule on each of its Instances now."
 | `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
 | `409` | `schedule.target_unavailable` | No Instance can run it now: none has a Schedule recorded from it, or every one is unavailable. The message names each with its code. |
 | `409` | `extension.disabled`, `provider.check_project_ineligible` | For `provider.check`: Tasks is off, or the Project no longer reads Orbit's release repository through the GitHub App. |
+| `409` | `extension.disabled` | For a `task`: Tasks is off. |
+| `422` | `tasks.github_app_required`, `tasks.brief_invalid`, `validation_failed`, `validation.failed` | For a `task`: the Project or the stored `spec` no longer meets the rules of [`project:schedule:create`](/api/project-schedule/create). |
 | `422` | `validation.failed` | The key is invalid, or the body has an unknown field. |
 | `500` | `internal` | Internal database error. |

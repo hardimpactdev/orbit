@@ -20,7 +20,7 @@ sequenceDiagram
   %%> What it does:
   %%> - looks up the Project by `slug` and the Project schedule by `name` (`404 not_found` if either is absent)
   %%> - decrypts `spec` including `command`; an MCP result leaves `command` out
-  %%> - answers `target_kind`, `enabled`, `concurrency`, and `next_run_at` (when the Hub starts an enabled `operation` next; `null` for a `command`, which systemd timers run), `last_run_at`, `last_run_status` (how the newest run ended)
+  %%> - answers `target_kind`, `enabled`, `concurrency`, and `next_run_at` (when the Hub starts an enabled `operation` or `task` next; `null` for a `command`, which systemd timers run), `last_run_at`, `last_run_status` (how the newest run ended)
   %%> Not included:
   %%> - no node contact, no Operation, no JetStream order
   alt found

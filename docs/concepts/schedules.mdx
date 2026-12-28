@@ -17,11 +17,19 @@ Enabling or disabling a Project schedule also sets the timers already recorded f
 
 ### Operations the Hub starts itself
 
-A Project schedule with `target_kind: "operation"` starts a native Orbit Operation. It reaches no Instance, so it has no `environments`, and its `spec` holds only `operation` and `calendar`. The only Operation you can schedule is [`provider.check`](/api/provider/check), on a Project that reads Orbit's release repository through the GitHub App. The kinds `task` and `workflow` are reserved.
+A Project schedule with `target_kind: "operation"` starts a native Orbit Operation. It reaches no Instance, so it has no `environments`, and its `spec` holds only `operation` and `calendar`. The only Operation you can schedule is [`provider.check`](/api/provider/check), on a Project that reads Orbit's release repository through the GitHub App. The kind `workflow` is reserved.
 
 The Hub evaluates the calendar itself, in UTC: `minutely`, `hourly`, `daily`, `weekly`, or `[weekdays] [*-*-*] HH:MM[:SS] [UTC]`, where the hour and the minute may be `*`. It looks for due Project schedules every 15 seconds. `next_run_at` names the next start. If the Hub was away at one or more of those times, it makes one run when it is back.
 
 Each start is one run in [`project:schedule:runs`](/api/project-schedule/runs), with its `operation_id`, and the `task_id` of a task it created. With `concurrency: "forbid"`, a start is `skipped` while an earlier run is open. Only one `provider.check` runs at a time, also with `allow`. After a restart, the Hub ends or starts every run that was still open.
+
+### Tasks on a calendar
+
+A Project schedule with `target_kind: "task"` creates one automated [task](/concepts/tasks) for each run, on the same calendars. It has no `environments`. Its `spec` holds the `calendar`, and the `title`, `brief`, `objectives`, and optional `runner` and `excluded_changes` of the task. Orbit checks them when you save the Project schedule and again at each run, with the rules of a [`task:create`](/api/task/create) in `todo`. The Project must use the GitHub App, and Tasks must be on when it runs.
+
+The task is an ordinary one: it has no subtasks, uses the Hub's default task models, and starts, waits and publishes as every other task. Its `source_link` names the run that created it.
+
+The run is `running` until its task ends: `succeeded` when the task was completed, `failed` when it failed or was cancelled or deleted. With `concurrency: "forbid"`, a run is `skipped` and names the earlier task while that one is open, also while it needs attention or waits for its pull request to merge. A calendar time or an `idempotency_key` never creates a second task, also when the Hub restarts in between.
 
 ## What a Schedule holds
 

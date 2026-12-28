@@ -26,7 +26,7 @@ sequenceDiagram
     G->>D: Record enabled: false<br/>project_schedules
     %%> What it does:
     %%> - commits before any timer changes, so new Instances and releases no longer receive the Schedule whatever becomes of the timers
-    %%> - for an `operation`, clears `next_run_at`, so the Hub starts it no more. An Operation that runs goes on. It has no Schedules, so `timers` is empty
+    %%> - for an `operation` or a `task`, clears `next_run_at`, so the Hub starts it no more. An Operation that runs and a task that is open go on, and still end their run. It has no Schedules, so `timers` is empty
     G->>D: Load active Schedules recorded from it<br/>schedules
     loop each Schedule, side by side
       Note over G: Admit as schedule:disable<br/>or skip with its refusal code
