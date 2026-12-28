@@ -91,6 +91,11 @@ pub enum HostPanelAction {
         url: String,
     },
     OpenPullRequestsInbox,
+    /// The pull request page holds a comment or an edit that is not sent, or no longer does. While
+    /// it does, another Mac does not take the page elsewhere. Never says what the text is.
+    PullRequestDraft {
+        unsent: bool,
+    },
     #[serde(rename_all = "camelCase")]
     OpenIssue {
         project_id: String,
@@ -362,6 +367,7 @@ pub fn validate_host_action(
             Ok(())
         }
         HostPanelAction::OpenPullRequestsInbox
+        | HostPanelAction::PullRequestDraft { .. }
         | HostPanelAction::CloseTaskAgent
         | HostPanelAction::ConnectGitHub => Ok(()),
         HostPanelAction::OpenIssue { url, .. } => {
@@ -598,6 +604,20 @@ mod tests {
 
     fn bridged() -> HashSet<String> {
         HashSet::from([CAPABILITY_API_SEND.to_owned()])
+    }
+
+    /// The page says only whether it holds a draft: anything else in the message is dropped before
+    /// it reaches the app, and only a bridged page may say it.
+    #[test]
+    fn a_draft_is_told_without_its_text() {
+        let sent =
+            json!({"action": "pullRequestDraft", "unsent": true, "text": "synthetic-marker"});
+        let wire = serde_json::from_value(sent).expect("the service takes it");
+        let action = host_action_from_wire(&wire).expect("the app takes it");
+        assert_eq!(action, HostPanelAction::PullRequestDraft { unsent: true });
+        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
+        let refused = validate_host_action(&HashSet::new(), &action);
+        assert_eq!(refused.map_err(|(status, _)| status), Err(403));
     }
 
     #[test]

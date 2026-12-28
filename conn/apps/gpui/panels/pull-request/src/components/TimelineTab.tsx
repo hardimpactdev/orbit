@@ -6,6 +6,7 @@ import { ReactionsBar } from "@/components/ReactionsBar";
 import { ReviewThreadBody } from "@/components/ReviewThread";
 import type { SuperheroIconName } from "@/lib/icons";
 import { formatRelativeTime, summarizeChecks } from "@/lib/prLogic";
+import { useUnsentDraft } from "@/lib/drafts";
 import { useDismiss } from "@/lib/useDismiss";
 import type {
   IssueReactionContent,
@@ -70,6 +71,7 @@ export function TimelineTab({
   const [newestFirst, setNewestFirst] = useState(false);
   const [commentText, setCommentText] = useState("");
   const [submittingComment, setSubmittingComment] = useState(false);
+  useUnsentDraft(commentText !== "");
   const filterRef = useRef<HTMLDivElement>(null);
   const closeFilter = useCallback(() => setFilterOpen(false), []);
   useDismiss(filterOpen, filterRef, closeFilter);

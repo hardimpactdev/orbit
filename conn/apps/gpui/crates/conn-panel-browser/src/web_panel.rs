@@ -3051,6 +3051,18 @@ impl WebPanelHost {
         self.page_use.is_unsaved() || self.busy()
     }
 
+    /// Whether text typed into the page would go with what it shows now.
+    #[must_use]
+    pub fn has_unsent_text(&self) -> bool {
+        self.page_use.is_unsaved()
+    }
+
+    /// The page says whether it holds text that is not sent. Conn itself sees only that keys were
+    /// pressed, in a search field too, and not that the text was sent or removed.
+    pub fn set_unsent_text(&mut self, unsent: bool) {
+        self.page_use.set_unsaved(unsent);
+    }
+
     /// The address the page is at or loads next.
     #[cfg(any(test, feature = "test-support"))]
     pub fn page_url_for_test(&self, cx: &gpui_kit::App) -> String {

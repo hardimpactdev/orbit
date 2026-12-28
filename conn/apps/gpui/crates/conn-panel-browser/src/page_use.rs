@@ -40,6 +40,11 @@ impl PageUse {
         self.touch()
     }
 
+    /// The page says whether it holds typed text.
+    pub(crate) fn set_unsaved(&mut self, unsaved: bool) {
+        self.typed = unsaved;
+    }
+
     /// The page shows the address another Mac moved the tab to.
     pub(crate) fn follow(&mut self) {
         self.used = false;

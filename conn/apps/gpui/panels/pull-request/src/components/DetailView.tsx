@@ -14,6 +14,7 @@ import {
   formatRelativeTime,
   summarizeChecks,
 } from "@/lib/prLogic";
+import { useUnsentDraft } from "@/lib/drafts";
 import { useDismiss } from "@/lib/useDismiss";
 import type {
   DetailTab,
@@ -168,6 +169,8 @@ export function DetailView({
   const [titleDraft, setTitleDraft] = useState(detail.title);
   const [editingBody, setEditingBody] = useState(false);
   const [bodyDraft, setBodyDraft] = useState(detail.body);
+  useUnsentDraft(editingTitle && titleDraft !== detail.title);
+  useUnsentDraft(editingBody && bodyDraft !== detail.body);
   const [savingEdit, setSavingEdit] = useState(false);
 
   const actionsRef = useRef<HTMLDivElement>(null);

@@ -404,10 +404,14 @@ const PROFILE_MARK: char = '\u{1e}';
 /// for its key, so each profile has its own keys. The first profile a Mac bound has no `scope`: the
 /// pages from before it was bound are its pages.
 pub(crate) fn page_owner_key(owner: &conn_state::PanelOwner, scope: Option<i64>) -> String {
-    let (environment, thread) = (&owner.environment, &owner.thread);
+    profile_key(format!("{}:{}", owner.environment, owner.thread), scope)
+}
+
+/// `key` as the pages of the profile `scope` have it.
+fn profile_key(key: String, scope: Option<i64>) -> String {
     match scope {
-        Some(profile) => format!("{environment}:{thread}{PROFILE_MARK}{profile}"),
-        None => format!("{environment}:{thread}"),
+        Some(profile) => format!("{key}{PROFILE_MARK}{profile}"),
+        None => key,
     }
 }
 
@@ -2256,13 +2260,18 @@ impl RightPanel {
     }
 
     fn web_panel_context(&self) -> web_panel::WebPanelContext {
-        let owner_key = self
-            .owner
-            .as_ref()
-            .map(|owner| page_owner_key(owner, self.page_scope))
-            .or_else(|| self.thread_id.clone())
-            .or_else(|| self.project_id.as_ref().map(|id| format!("project:{id}")))
-            .unwrap_or_else(|| "standalone".to_owned());
+        let owner_key = match &self.owner {
+            Some(owner) => page_owner_key(owner, self.page_scope),
+            // A page that no thread owns is one profile's all the same.
+            None => {
+                let project = || self.project_id.as_ref().map(|id| format!("project:{id}"));
+                let key = self.thread_id.clone().or_else(project);
+                profile_key(
+                    key.unwrap_or_else(|| "standalone".to_owned()),
+                    self.page_scope,
+                )
+            }
+        };
         web_panel::WebPanelContext {
             #[cfg(feature = "panel-api")]
             requests_scope: self.requests_scope.clone(),
@@ -2517,11 +2526,24 @@ impl RightPanel {
         cx.subscribe_in(
             host,
             window,
-            move |this, _, event: &web_panel::WebPanelEvent, window, cx| match event {
+            move |this, host, event: &web_panel::WebPanelEvent, window, cx| match event {
+                // Its own business, whichever profile and thread show.
+                web_panel::WebPanelEvent::HostAction(
+                    web_host_bridge::HostPanelAction::PullRequestDraft { unsent },
+                ) => {
+                    host.update(cx, |page, _| page.set_unsent_text(*unsent));
+                    if this.page_scope == scope && this.owner == owner {
+                        this.show_waiting_pull_request(cx);
+                    }
+                }
                 // Another profile is bound: what this page does is not for its tabs.
                 _ if this.page_scope != scope => {}
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
+                    if this.owner == owner {
+                        // A text that held the page back went with its document.
+                        this.show_waiting_pull_request(cx);
+                    }
                     cx.emit(RightPanelEvent::BrowserNavChanged)
                 }
                 web_panel::WebPanelEvent::AddressChanged => {
@@ -4222,10 +4244,14 @@ impl RightPanel {
     }
 
     /// Goes where another Mac left the shown thread's Pull requests tab: a pull request or the
-    /// inbox. It waits while the tab does not show, so only the last place counts then, and another
-    /// thread or profile showing meanwhile does not lose it.
+    /// inbox. It waits while the tab does not show, or holds text that is not sent, so only the last
+    /// place counts then, and another thread or profile showing meanwhile does not lose it.
     fn show_waiting_pull_request(&mut self, cx: &mut Context<'_, Self>) {
         if !self.surface_visible || self.tab != RightPanelTab::PullRequests {
+            return;
+        }
+        let page = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID);
+        if page.is_some_and(|page| page.read(cx).has_unsent_text()) {
             return;
         }
         let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
@@ -4996,6 +5022,11 @@ impl RightPanel {
             return true;
         };
         self.forget_waiting(&owner, &PanelSurface::Kind(RightPanelTab::PullRequests));
+        if let Some(page) = self.addon_host_of(&owner, addons::PULL_REQUEST_ADDON_ID) {
+            // The user left whatever was typed there.
+            page.clone()
+                .update(cx, |page, _| page.set_unsent_text(false));
+        }
         if self.owner.as_ref() == Some(&owner) {
             self.pending_pr_command = None;
             self.pr_addon_last_mode = Some(mode);
@@ -5122,6 +5153,8 @@ impl RightPanel {
                 cx.notify();
             }
             web_host_bridge::HostPanelAction::CloseTaskAgent => self.close_task_agent(cx),
+            // Its page's own subscription took it, and no other page has one.
+            web_host_bridge::HostPanelAction::PullRequestDraft { .. } => {}
             web_host_bridge::HostPanelAction::OpenPullRequestCode(target) => {
                 if let Err(refusal) = self.open_pull_request_code(owner, target, cx) {
                     log::warn!(

@@ -115,6 +115,11 @@ pub enum HostPanelAction {
         url: String,
     },
     OpenPullRequestsInbox,
+    /// The pull request page holds a comment or an edit that is not sent, or no longer does. While
+    /// it does, another Mac does not take the page elsewhere. Never says what the text is.
+    PullRequestDraft {
+        unsent: bool,
+    },
     #[serde(rename_all = "camelCase")]
     OpenIssue {
         project_id: String,
@@ -334,6 +339,7 @@ pub fn validate_host_action(
             Ok(())
         }
         HostPanelAction::OpenPullRequestsInbox
+        | HostPanelAction::PullRequestDraft { .. }
         | HostPanelAction::CloseTaskAgent
         | HostPanelAction::ConnectGitHub => Ok(()),
         HostPanelAction::OpenIssue { url, .. } => {

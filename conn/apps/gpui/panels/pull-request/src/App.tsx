@@ -20,6 +20,7 @@ import {
   extractFilesFromDiffPage,
   mergeCodeFiles,
 } from "@/lib/diff";
+import { repeatDraft, watchDrafts } from "@/lib/drafts";
 import {
   canHandOff,
   CodeHandoffError,
@@ -848,7 +849,10 @@ export function App() {
   useEffect(() => {
     return bootstrapConnPanel({
       onBridge: setBridgeSynced,
-      onContext: setContextSynced,
+      onContext: (next) => {
+        setContextSynced(next);
+        repeatDraft();
+      },
       tools: toolsFactory,
     });
   }, [setBridgeSynced, setContextSynced, toolsFactory]);
@@ -874,13 +878,29 @@ export function App() {
     });
   }, []);
 
-  // The page itself has moved already; a Conn that cannot take the report loses nothing here.
-  const reportPageMoved = useCallback((next: ResolvedPullRequestTarget | null) => {
+  // What the page itself did already, told in order: a move must arrive before the news that it
+  // took a draft along. A Conn that cannot take a report loses nothing here.
+  const reportsRef = useRef<Promise<void>>(Promise.resolve());
+  const report = useCallback((action: Record<string, unknown>) => {
     const activeBridge = stateRef.current.bridge;
-    const action = pageMovedAction(next);
-    if (!action || !activeBridge || !bridgeCapabilities(activeBridge).hostActions) return;
-    void dispatchHostAction(activeBridge, action).catch(() => {});
+    if (!activeBridge || !bridgeCapabilities(activeBridge).hostActions) return;
+    reportsRef.current = reportsRef.current
+      .then(() => dispatchHostAction(activeBridge, action))
+      .catch(() => {});
   }, []);
+
+  const reportPageMoved = useCallback(
+    (next: ResolvedPullRequestTarget | null) => {
+      const action = pageMovedAction(next);
+      if (action) report(action);
+    },
+    [report],
+  );
+
+  useEffect(() => {
+    if (!hostActions) return;
+    return watchDrafts((unsent) => report({ action: "pullRequestDraft", unsent }));
+  }, [bridge, hostActions, report]);
 
   const handleBackToInbox = useCallback(() => {
     setViewModeSynced("inbox");

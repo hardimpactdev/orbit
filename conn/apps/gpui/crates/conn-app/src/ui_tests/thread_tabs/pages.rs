@@ -859,6 +859,217 @@ fn a_profile_shows_only_its_own_addon_pages_without_a_thread(cx: &mut TestAppCon
     }
 }
 
+/// With no thread on screen and one bridged add-on in both profiles, each profile has its own session
+/// in the panel service, whether both register one address or two. Going back and forth attaches to
+/// no other session and closes none, so what was typed stays where it was typed.
+#[gpui_kit::test]
+fn profiles_share_no_panel_session_without_a_thread(cx: &mut TestAppContext) {
+    use conn_panel_browser::panel_service::ShellToService;
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    for urls in [
+        ["https://radar.test/app/", "https://radar.test/app/"],
+        ["https://radar.test/app/", "https://radar-eight.test/app/"],
+    ] {
+        let service = AutoService::new();
+        cx.update(|cx| PanelSessions::install(service.clone(), None, cx));
+        let (hub, nick, _studio) = two_macs(cx);
+        for (profile, url) in [7, 8].into_iter().zip(urls) {
+            let row = json!({
+                "id": RADAR, "driver": "orbit", "name": "Radar", "url": url,
+                "needsProject": false, "capabilities": ["api.send"],
+            });
+            locked(&hub.radar).insert(profile, vec![row]);
+        }
+        nick.hear(cx);
+        nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
+        nick.pick(cx, "right-panel-add-Browser");
+        let browser = nick.active_browser(cx);
+        nick.pick(cx, "right-panel-add-addon.radar");
+        // The page that shows, loaded, with what identifies it to the service and to its scripts.
+        let shown = |cx: &mut TestAppContext| {
+            let page = live_radar(cx, &nick).expect("mounted");
+            cx.update(|cx| page.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+            render_frames(cx, nick.window);
+            let known = cx.read(|cx| {
+                let page = page.read(cx);
+                let session = page.session_id().expect("its session is open");
+                let config = page.session_config_for_test(cx);
+                let script = config.webmcp_console_prefix;
+                (
+                    session,
+                    config.owner_panel_key,
+                    script,
+                    page.bridge_for_test(),
+                )
+            });
+            (page, known)
+        };
+        let (mine, of_seven) = shown(cx);
+        nick.read(cx, nick.settings(8));
+        let (theirs, of_eight) = shown(cx);
+        assert_ne!(of_seven.0, of_eight.0, "a session each");
+        assert_ne!(of_seven.1, of_eight.1, "a key each");
+        assert_ne!(of_seven.2, of_eight.2, "a page each");
+        assert_ne!(of_seven.3, of_eight.3, "a bridge each");
+        let typed = conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: true };
+        cx.update(|cx| {
+            theirs.update(cx, |page, cx| page.surface_event_for_test(&typed, cx));
+        });
+
+        for (profile, page, known, holds) in
+            [(7, &mine, &of_seven, false), (8, &theirs, &of_eight, true)]
+        {
+            nick.read(cx, nick.settings(profile));
+            let now = live_radar(cx, &nick).expect("mounted");
+            assert_eq!(now.entity_id(), page.entity_id());
+            let (session, unsent) = cx.read(|cx| {
+                let page = now.read(cx);
+                (page.session_id(), page.has_unsent_text())
+            });
+            assert_eq!((session, unsent), (Some(known.0), holds), "{urls:?}");
+            for known in [&of_seven, &of_eight] {
+                let held = service.session(known.0).expect("its session lives");
+                assert_eq!(held.config.owner_panel_key, known.1);
+            }
+            cx.read(|cx| {
+                let tabs = nick.app.read(cx).right_panel_tabs();
+                assert_eq!(tabs.active(), Some(&addon(RADAR)));
+                assert_eq!(tabs.browser_ids().next(), Some(browser));
+            });
+        }
+        let crossed = service.sent().into_iter().find(|command| {
+            matches!(
+                command,
+                ShellToService::AttachSession { .. } | ShellToService::CloseSession { .. }
+            )
+        });
+        assert!(crossed.is_none(), "{crossed:?}");
+        assert!(page_opens_a_tab(cx, &nick, &theirs, "https://eight.test/"));
+        assert!(!page_opens_a_tab(cx, &nick, &mine, "https://seven.test/"));
+    }
+}
+
+/// Text typed into the Pull requests page here, and not sent, holds the page while another Mac goes
+/// back to the inbox and on to other pull requests. The tab itself follows, and nothing goes back.
+/// Once the text is sent, removed or left, the page goes where the tab is by then.
+#[gpui_kit::test]
+fn a_pull_request_draft_holds_its_page(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (hub, nick, studio) = two_macs(cx);
+    let owner = thread();
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(AnsweringPage),
+            loaded: true,
+        });
+    });
+    nick.hear(cx);
+    studio.hear(cx);
+    nick.update(cx, |app, cx| {
+        app.add_right_panel_tab(RightPanelTab::PullRequests, cx)
+    });
+    settle(cx);
+    studio.hear(cx);
+    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+    let says = |cx: &mut TestAppContext, mac: &Mac, action: HostPanelAction| {
+        let page = addon_page(cx, mac, &owner, PULLS);
+        cx.update(|cx| page.update(cx, |_, cx| cx.emit(WebPanelEvent::HostAction(action))));
+        settle(cx);
+    };
+    let to = |number: Option<i64>| match number {
+        Some(number) => HostPanelAction::OpenPullRequest {
+            project_id: None,
+            host: "github.com".to_owned(),
+            repository: "acme/app".to_owned(),
+            number,
+            url: format!("https://github.com/acme/app/pull/{number}"),
+        },
+        None => HostPanelAction::OpenPullRequestsInbox,
+    };
+    let nick_goes = |cx: &mut TestAppContext, number: Option<i64>| {
+        says(cx, &nick, to(number));
+        studio.hear(cx);
+        settle(cx);
+        let there = number.and_then(|n| {
+            let n = u64::try_from(n).expect("positive");
+            Destination::pull_request("github.com", "acme/app", n)
+        });
+        for mac in [&nick, &studio] {
+            assert_eq!(mac.shared(cx, &owner).tabs[0].destination, there);
+        }
+    };
+    let calls = |cx: &mut TestAppContext| -> Vec<String> {
+        let page = addon_page(cx, &studio, &owner, PULLS);
+        cx.read(|cx| page.read(cx).invoked_tools_for_test().to_vec())
+    };
+    let types = |cx: &mut TestAppContext| {
+        let typed = conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: true };
+        let page = addon_page(cx, &studio, &owner, PULLS);
+        cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&typed, cx)));
+    };
+    let holds = |cx: &mut TestAppContext| {
+        let page = addon_page(cx, &studio, &owner, PULLS);
+        cx.read(|cx| page.read(cx).has_unsent_text())
+    };
+    let draft = |unsent| HostPanelAction::PullRequestDraft { unsent };
+    nick_goes(cx, Some(7));
+    assert_eq!(calls(cx), ["open_pull_request"]);
+    let page = addon_page(cx, &studio, &owner, PULLS);
+
+    // A page that never says anything holds its place too: keys were pressed in it.
+    types(cx);
+    let writes = hub.writes();
+    nick_goes(cx, None);
+    nick_goes(cx, Some(8));
+    says(cx, &studio, draft(true));
+    nick_goes(cx, Some(9));
+    nick_goes(cx, None);
+    assert_eq!(hub.writes(), writes + 4, "only nick wrote");
+    // Neither does showing it again move it.
+    studio.update(cx, |app, cx| {
+        app.select_thread(OTHER, cx);
+        app.select_thread(THREAD, cx);
+    });
+    studio.update(cx, |app, cx| app.toggle_right_panel(cx));
+    studio.update(cx, |app, cx| app.toggle_right_panel(cx));
+    assert_eq!(calls(cx), ["open_pull_request"], "it stays");
+    assert!(holds(cx));
+    let still = addon_page(cx, &studio, &owner, PULLS);
+    assert_eq!(still.entity_id(), page.entity_id());
+
+    // The comment was sent: only the last place counts.
+    says(cx, &studio, draft(false));
+    assert_eq!(calls(cx)[1..], ["open_inbox"]);
+    nick_goes(cx, Some(8));
+    assert_eq!(
+        calls(cx)[2..],
+        ["open_pull_request"],
+        "a clean page follows"
+    );
+
+    // Text that goes with a reload holds nothing any more.
+    types(cx);
+    nick_goes(cx, None);
+    cx.update(|cx| page.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+    settle(cx);
+    assert_eq!(calls(cx)[3..], ["open_inbox"]);
+
+    // The user leaves the text for another pull request: that is a move made here.
+    nick_goes(cx, Some(8));
+    types(cx);
+    nick_goes(cx, None);
+    says(cx, &studio, to(Some(5)));
+    says(cx, &studio, draft(false));
+    nick.hear(cx);
+    let five = Destination::pull_request("github.com", "acme/app", 5);
+    for mac in [&nick, &studio] {
+        assert_eq!(mac.shared(cx, &owner).tabs[0].destination, five);
+    }
+    assert_eq!(calls(cx)[4..], ["open_pull_request"], "not sent back");
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
+}
+
 /// A profile's registrations read during an update handover still count once its tabs take over
 /// afterwards, not those it had when it was last bound.
 #[gpui_kit::test]
