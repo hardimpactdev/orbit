@@ -75,6 +75,16 @@ pub struct DirectAnswer {
     pub names: Vec<DirectName>,
 }
 
+/// An active Route a singleton role owns under a reserved name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedRoute {
+    pub domain: String,
+    pub node: String,
+    /// The active Cluster the node belongs to. That Cluster's stored answer then serves the name; without one the name
+    /// gets no record of its own, never the member's unproved address.
+    pub cluster: Option<i64>,
+}
+
 /// An imported answer: `record` or `suffix`, for everyone (`requester` empty) or one requester.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
@@ -102,9 +112,9 @@ pub struct Facts {
     pub peers: Vec<(String, Ipv4Addr)>,
     /// Served Routes (pending or active): domain and node.
     pub routes: Vec<(String, String)>,
-    /// Active Routes a singleton role owns under a reserved name, such as the fleet's Mailpit: domain and node. The node
-    /// answers its name directly for everyone, whatever its Cluster answers for the suffix.
-    pub managed: Vec<(String, String)>,
+    /// Active Routes a singleton role owns under a reserved name, such as the fleet's Mailpit. Each name wins over every
+    /// wildcard, imported answer and other Cluster.
+    pub managed: Vec<ManagedRoute>,
     pub clusters: Vec<ClusterAnswer>,
     /// Proved direct-HTTPS answers of Clusters in `direct` mode.
     pub direct: Vec<DirectAnswer>,
@@ -156,6 +166,31 @@ pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a s
             .iter()
             .find_map(|&(name, owner)| (role == owner).then_some(("record", name))),
     }
+}
+
+/// What `cluster` itself answers for the exact `name` of its member at `owner`: its Router, or in `direct` mode the
+/// owner it proved. An answer proved for an earlier owner does not count.
+fn cluster_answer(
+    facts: &Facts,
+    cluster: i64,
+    name: &str,
+    owner: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    let router = facts
+        .clusters
+        .iter()
+        .filter(|c| c.cluster_id == cluster)
+        .find(|c| c.names.iter().any(|n| normalize(n) == name))
+        .map(|c| c.router_address);
+    router.or_else(|| {
+        facts
+            .direct
+            .iter()
+            .filter(|d| d.cluster_id == cluster)
+            .flat_map(|d| &d.names)
+            .find(|n| normalize(&n.name) == name && Some(n.address) == owner)
+            .map(|n| n.address)
+    })
 }
 
 /// The `dns` part of `vpn.converge`. Requesters are the IPv4 WireGuard addresses of nodes and hub peers.
@@ -313,12 +348,18 @@ pub fn build(facts: &Facts) -> Zone {
             zone.records.insert((*name).into(), a);
         }
     }
-    for (domain, node) in &facts.managed {
-        if let Some(address) = address_of(node) {
-            let name = normalize(domain);
-            for answers in zone.overrides.values_mut() {
-                answers.remove(&name);
-            }
+    for route in &facts.managed {
+        let name = normalize(&route.domain);
+        let owner = address_of(&route.node);
+        let address = match route.cluster {
+            Some(cluster) => cluster_answer(facts, cluster, &name, owner),
+            None => owner,
+        };
+        zone.records.remove(&name);
+        for answers in zone.overrides.values_mut() {
+            answers.remove(&name);
+        }
+        if let Some(address) = address {
             zone.records.insert(name, address);
         }
     }
@@ -855,54 +896,125 @@ mod tests {
         );
     }
 
-    /// The `mail-dev` holder answers `mailpit.<suffix>` over a wildcard for the suffix, as an ordinary node and as a
-    /// member of a Cluster whose stored answers, routed or direct, know nothing of it or claim the whole suffix.
-    #[test]
-    fn the_fleet_mailpit_answers_its_holder_over_every_wildcard() {
-        let direct = DirectAnswer {
-            cluster_id: 1,
-            names: vec![DirectName {
-                name: "*.orbit".into(),
-                address: ip("10.44.0.3"),
+    /// `mailpit.orbit` on the holder `services` (10.44.0.17), member of the active Cluster `cluster`, where everything
+    /// else that can claim the suffix or the name points at `beast` (10.44.0.3).
+    fn mailpit_zone(
+        cluster: Option<i64>,
+        clusters: Vec<ClusterAnswer>,
+        direct: Vec<DirectAnswer>,
+    ) -> Zone {
+        build(&Facts {
+            domain: "mesh".into(),
+            nodes: vec![
+                node("beast", "10.44.0.3", &[("app-dev", "active")]),
+                node("ingress", "10.44.0.16", &[("ingress", "active")]),
+                node("services", "10.44.0.17", &[("mail-dev", "active")]),
+            ],
+            managed: vec![ManagedRoute {
+                domain: "mailpit.orbit".into(),
+                node: "services".into(),
+                cluster,
             }],
-        };
-        let routed = ClusterAnswer {
-            cluster_id: 1,
-            tld: Some("orbit".into()),
-            names: vec!["mailpit.orbit".into()],
-            router_address: ip("10.44.0.3"),
-        };
-        for (direct, clusters) in [
-            (vec![], vec![]),
-            (vec![direct], vec![]),
-            (vec![], vec![routed]),
+            clustered_nodes: cluster.map(|_| "services".to_owned()).into_iter().collect(),
+            imported: [
+                ("suffix", "orbit", ""),
+                ("record", "mailpit.orbit", ""),
+                ("record", "mailpit.orbit", "beast"),
+            ]
+            .map(|(kind, name, requester)| Imported {
+                kind: kind.into(),
+                name: name.into(),
+                address: ip("10.44.0.3"),
+                requester: requester.into(),
+            })
+            .into(),
+            clusters,
+            direct,
+            ..Facts::default()
+        })
+    }
+
+    fn routed(cluster_id: i64, tld: Option<&str>, names: &[&str], router: &str) -> ClusterAnswer {
+        ClusterAnswer {
+            cluster_id,
+            tld: tld.map(Into::into),
+            names: names.iter().map(|&n| n.into()).collect(),
+            router_address: ip(router),
+        }
+    }
+
+    fn proved(cluster_id: i64, name: &str, address: &str) -> DirectAnswer {
+        DirectAnswer {
+            cluster_id,
+            names: vec![DirectName {
+                name: name.into(),
+                address: ip(address),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_clustered_fleet_mailpit_answers_its_clusters_router_over_every_wildcard() {
+        let own = || routed(2, None, &["mailpit.orbit", "vault.orbit"], "10.44.0.16");
+        let dev = || routed(1, Some("orbit"), &["*.orbit"], "10.44.0.3");
+        for (clusters, direct) in [
+            (vec![own()], vec![]),
+            (vec![dev(), own()], vec![]),
+            (vec![own(), dev()], vec![]),
+            (vec![own()], vec![proved(1, "*.orbit", "10.44.0.3")]),
         ] {
-            let zone = build(&Facts {
-                domain: "mesh".into(),
-                nodes: vec![
-                    node("beast", "10.44.0.3", &[("app-dev", "active")]),
-                    node("services", "10.44.0.17", &[("mail-dev", "active")]),
-                ],
-                managed: vec![("mailpit.orbit".into(), "services".into())],
-                clustered_nodes: ["services".to_owned()].into(),
-                imported: [
-                    ("suffix", "orbit", ""),
-                    ("record", "mailpit.orbit", "beast"),
-                ]
-                .map(|(kind, name, requester)| Imported {
-                    kind: kind.into(),
-                    name: name.into(),
-                    address: ip("10.44.0.3"),
-                    requester: requester.into(),
-                })
-                .into(),
-                direct,
-                clusters,
-                ..Facts::default()
-            });
+            let zone = mailpit_zone(Some(2), clusters, direct);
+            assert_eq!(zone.suffixes["orbit"], ip("10.44.0.3"));
+            assert_eq!(zone.records["mailpit.orbit"], ip("10.44.0.16"));
+            assert!(zone.overrides.is_empty(), "{:?}", zone.overrides);
+        }
+        // In direct mode the owner the Cluster proved answers.
+        let zone = mailpit_zone(
+            Some(2),
+            vec![dev()],
+            vec![proved(2, "mailpit.orbit", "10.44.0.17")],
+        );
+        assert_eq!(zone.records["mailpit.orbit"], ip("10.44.0.17"));
+    }
+
+    #[test]
+    fn an_unclustered_fleet_mailpit_answers_its_holder_over_every_wildcard() {
+        for (clusters, direct) in [
+            (vec![], vec![]),
+            (vec![routed(1, Some("orbit"), &[], "10.44.0.3")], vec![]),
+            (vec![], vec![proved(1, "*.orbit", "10.44.0.3")]),
+        ] {
+            let zone = mailpit_zone(None, clusters, direct);
             assert_eq!(zone.suffixes["orbit"], ip("10.44.0.3"));
             assert_eq!(zone.records["mailpit.orbit"], ip("10.44.0.17"));
             assert!(zone.overrides.is_empty(), "{:?}", zone.overrides);
+        }
+    }
+
+    /// A Cluster that answers nothing for the name leaves it without a record: the member's address is not proved, and
+    /// neither another Cluster's claim nor an answer proved for an earlier holder stands in.
+    #[test]
+    fn a_clustered_fleet_mailpit_without_a_cluster_answer_has_no_record() {
+        for (clusters, direct) in [
+            (vec![], vec![]),
+            (
+                vec![routed(2, None, &["vault.orbit"], "10.44.0.16")],
+                vec![],
+            ),
+            (
+                vec![routed(1, None, &["mailpit.orbit"], "10.44.0.3")],
+                vec![],
+            ),
+            (vec![], vec![proved(2, "mailpit.orbit", "10.44.0.3")]),
+        ] {
+            let zone = mailpit_zone(Some(2), clusters, direct);
+            assert!(
+                !zone.records.contains_key("mailpit.orbit"),
+                "{:?}",
+                zone.records
+            );
+            let holder = ip("10.44.0.17");
+            assert!(!zone.suffixes.values().any(|address| *address == holder));
         }
     }
 

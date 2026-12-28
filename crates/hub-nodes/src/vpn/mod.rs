@@ -293,7 +293,14 @@ async fn zone_snapshot(
         managed: routes
             .iter()
             .filter(|r| r.fleet_mailpit)
-            .map(|r| (r.domain.clone(), r.node.clone()))
+            .map(|r| zone::ManagedRoute {
+                domain: r.domain.clone(),
+                node: r.node.clone(),
+                cluster: clusters
+                    .iter()
+                    .find(|c| c.state == db::clusters::State::Active && c.nodes.contains(&r.node))
+                    .map(|c| c.id),
+            })
             .collect(),
         clusters: answers,
         direct,

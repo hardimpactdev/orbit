@@ -454,7 +454,7 @@ pub async fn delete_direct_answer(cluster_id: i64) -> Result<bool> {
 pub struct PrivateRoute {
     pub domain: String,
     pub node: String,
-    /// The fleet's Mailpit: the holder answers it directly, also as a Cluster member.
+    /// The fleet's Mailpit, whose exact name wins over every wildcard ([`crate::vpn_zone::Facts::managed`]).
     pub fleet_mailpit: bool,
 }
 

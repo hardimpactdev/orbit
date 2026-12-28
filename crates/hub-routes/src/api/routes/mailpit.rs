@@ -9,10 +9,11 @@ use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain};
 use crate::{
     AppState,
     db::{
-        Node,
+        Node, clusters,
         routes::{self, NewRoute, Route},
+        vpn,
     },
-    operations::{JobError, db_err},
+    operations::{JobError, cluster_routes::RouteChanges, db_err},
 };
 
 pub struct Desired {
@@ -48,14 +49,33 @@ impl Desired {
     }
 
     pub async fn needs_converge(&self) -> Result<bool, JobError> {
-        Ok(!route_on(&self.node, false)
+        let published = route_on(&self.node, false)
             .await?
-            .is_some_and(|r| self.matches(&r)))
+            .is_some_and(|r| self.matches(&r));
+        Ok(!published || !self.routed().await.map_err(db_err)?)
     }
 
-    /// Publishes through the ordinary Caddy projection, then commits the acknowledged Route.
+    /// Whether the active Router of the holder's Cluster, if it has one, already answers for the Route. It does not
+    /// after a refresh that failed, or when the Route is older than its place in the Cluster.
+    async fn routed(&self) -> crate::db::Result<bool> {
+        let Some(cluster) = clusters::for_member(&self.node)
+            .await?
+            .filter(|cluster| cluster.active_router().is_some())
+        else {
+            return Ok(true);
+        };
+        let answers = vpn::cluster_answers().await?;
+        Ok(answers
+            .iter()
+            .any(|a| a.cluster_id == cluster.id && a.names.contains(&self.domain)))
+    }
+
+    /// Publishes through the ordinary Caddy projection, commits the acknowledged Route, then has the holder's Cluster
+    /// Router and private DNS follow it.
     pub async fn publish(self, state: &AppState, step: &str) -> Result<(), JobError> {
-        let _send = claim_send(state, &self.node).await?;
+        // The Cluster before the node's send, as every Route change takes them.
+        let cluster = RouteChanges::lock(state, [self.node.as_str()]).await?;
+        let send = claim_send(state, &self.node).await?;
         let conflict = || {
             JobError::coded(
                 "route.domain_conflict",
@@ -115,13 +135,14 @@ impl Desired {
                 .await
                 .map_err(db_err)?;
         }
-        Ok(())
+        drop(send);
+        cluster.refresh().await
     }
 }
 
 /// Withdraws the Route `role` owned after the agent has removed the role: the holder's with `mail-dev`, a node's own
-/// from before the fleet Mailpit with `app-dev`. When Caddy was removed with it, only the Route record remains to be
-/// deleted.
+/// from before the fleet Mailpit with `app-dev`. When Caddy was removed with it, only the Cluster Router, private DNS and
+/// the Route record are left to clear.
 pub async fn withdraw(
     state: &AppState,
     node: &str,
@@ -154,7 +175,9 @@ pub async fn retire_node_route(state: &AppState, node: &str, step: &str) -> Resu
     remove(state, node, true, true, step).await
 }
 
-/// Removes the fleet's Mailpit Route from the node, or (`own`) the node's from before it.
+/// Removes the fleet's Mailpit Route from the node, or (`own`) the node's from before it. The Cluster Router and DNS drop
+/// it while its row reads `removing`, before the row goes. A failure leaves the row `removing`: nothing publishes it
+/// again, since its Mailpit is gone, and a retry finishes it.
 async fn remove(
     state: &AppState,
     node: &str,
@@ -162,16 +185,21 @@ async fn remove(
     caddy_remains: bool,
     step: &str,
 ) -> Result<(), JobError> {
-    let _send = claim_send(state, node).await?;
+    let mut cluster = RouteChanges::lock(state, [node]).await?;
+    let send = claim_send(state, node).await?;
     let Some(route) = route_on(node, own).await? else {
         return Ok(());
     };
+    routes::set_status(route.id, "removing", Utc::now())
+        .await
+        .map_err(db_err)?;
     if caddy_remains {
-        routes::set_status(route.id, "removing", Utc::now())
-            .await
-            .map_err(db_err)?;
         converge_locked(state, node, &[], None, Some(step)).await?;
+    } else {
+        cluster = cluster.without_member_caddies();
     }
+    drop(send);
+    cluster.refresh().await?;
     routes::delete(route.id).await.map_err(db_err)?;
     Ok(())
 }

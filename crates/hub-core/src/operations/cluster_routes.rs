@@ -49,6 +49,13 @@ impl<'a> RouteChanges<'a> {
         })
     }
 
+    /// Leaves the changed nodes' own Caddies out of [`Self::refresh`]: they are gone, with the Cluster configuration they
+    /// held. The Router and DNS still drop the nodes' Routes.
+    pub fn without_member_caddies(mut self) -> Self {
+        self.members.values_mut().for_each(Vec::clear);
+        self
+    }
+
     /// Reads the committed Routes after the member Caddies are ready, then publishes the Router and DNS.
     pub async fn refresh(&self) -> Result<(), JobError> {
         if let Some(refresh) = self.state.hooks.refresh_cluster_routes {

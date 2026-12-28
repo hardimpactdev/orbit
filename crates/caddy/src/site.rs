@@ -22,7 +22,9 @@ pub struct Site {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<orbit_proto::ingress::Authorization>,
     /// The only networks whose visitors this private site answers, such as the fleet's WireGuard network. Checked on the
-    /// visitor's own address, also behind a front web server or a Cluster Router; a request without one is refused.
+    /// visitor's own address, also behind a front web server on this host; a request without one is refused. While the
+    /// node holds a Cluster rule for the site, the Router (or the proved direct clients) it admits take the place of
+    /// direct visitors: the Router checks its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<String>,
     /// A proxy that exposes only selected paths of a fleet HTTPS service.

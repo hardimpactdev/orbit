@@ -16,7 +16,17 @@ These names and ports are not those of a node's own Mailpit from before the flee
 
 The install ends only when SMTP greets on that address and the UI answers, so an `active` role is a healthy holder. The ports are fixed: the settings `mailpit_smtp_port` and `mailpit_ui_port` are gone. `mail-dev` opens no WAN port, so a node whose only web role it is serves private Routes only: a public Route is refused there (`route.executor_unavailable`), and so is removing the last other web role while public Routes remain (`node.has_routes`). The Hub protects `mailpit-smtp` (1025) and `mailpit-ui` (8026) on the holder against operator deny rules.
 
-The Hub publishes one private Route for the UI. `routes.fleet_mailpit` marks it as the role's, apart from a node's own Mailpit Route whatever its name or port. Its DNS record names the holder's WireGuard address over any wildcard, imported answer or Cluster answer for the suffix. A holder inside a Cluster answers it directly in every Cluster mode: the Route is not one of the Cluster's names, so no Router proxies it and no mode change proves it, and Caddy applies the site's own `clients` instead of the Cluster's sources.
+The Hub publishes one private Route for the UI. `routes.fleet_mailpit` marks it as the role's, apart from a node's own Mailpit Route whatever its name or port. It is otherwise an ordinary private Route of its node: in a Cluster it is one of the Cluster's names, so the Router proxies it on port 443, a mode change proves it, and an active Cluster needs a Router for it. Its exact DNS record wins over any wildcard, imported answer or other Cluster's answer for the suffix:
+
+| The holder | `mailpit.<suffix>` answers | The holder's Caddy admits |
+| --- | --- | --- |
+| Outside an active Cluster | The holder's WireGuard address | `clients` |
+| In an active Cluster in Router mode | The Router's WireGuard address | The Router's addresses (`member_sources`). The Router admits the fleet's WireGuard network. |
+| The Cluster's Router itself | Its own WireGuard address | `clients` |
+| In a Cluster in direct mode | The holder's WireGuard address, once `cluster:mode:set` proved the name | The proved direct clients: the fleet's WireGuard network |
+| In an active Cluster that does not answer for it, such as a Route published in direct mode | No record of its own, never the unproved member address | `clients` |
+
+Publishing takes the Cluster's lock, then the node's send lock. It converges the holder's Caddy, commits the Route, and refreshes the Router and DNS (`RouteChanges`). Every withdrawal, also of a node's own `mailpit.<node>.<suffix>`, sets the Route `removing`, converges the node's Caddy, refreshes the Router and DNS, and only then deletes the Route. When the role took Caddy with it, only the Router and DNS are refreshed. A failed withdrawal leaves the Route `removing`, which nothing publishes, and a retry finishes it. A converge of the holder publishes again while its Router does not answer for the name.
 
 ```json
 {"id": 31, "domain": "mailpit.orbit", "publication": "private", "upstream": "http://127.0.0.2:8026",
@@ -25,7 +35,7 @@ The Hub publishes one private Route for the UI. `routes.fleet_mailpit` marks it 
 
 `mailpit.<suffix>` is a reserved domain.
 
-`clients` is the boundary of the inbox: Caddy closes the connection of every visitor whose address is outside the fleet's WireGuard network. It matters because other roles on the holder (`websocket`, `ingress`, an app role) open Caddy's ports to every network. The check is on the visitor's address as Caddy resolves it: the connection's own for a direct client on any port, or the one a trusted front web server or Cluster Router forwarded, read from the right so a visitor cannot claim another. A front server that forwards no visitor address gets no answer.
+`clients` is the boundary of the inbox while no Cluster rule guards it: Caddy closes the connection of every visitor whose address is outside the fleet's WireGuard network. The Hub always sends it, and the holder's Caddy lets a Cluster rule take its place only while it holds one. So the inbox is never open to other networks: not before the Router's sources arrive, nor after the holder leaves its Cluster or the Cluster is deactivated. It matters because other roles on the holder (`websocket`, `ingress`, an app role) open Caddy's ports to every network. The check is on the visitor's address as Caddy resolves it: the connection's own for a direct client on any port, or the one a trusted front web server on the same host forwarded, read from the right so a visitor cannot claim another. A front server that forwards no visitor address gets no answer. Under a Cluster rule, visitors of a front server on the holder are still checked this way.
 
 On a holder with a non-default `caddy_http_port`, a front web proxy on the same host reaches the Route over Caddy's loopback HTTP site, like every private Route there.
 
@@ -141,7 +151,7 @@ It is idempotent: a second run on a healthy Instance answers `unchanged`, `alrea
 
 ## Proven
 
-The fleet Mailpit has unit tests: `roles/mailpit.rs` (binding, the stored target), `instance/mail_target.rs` (order, busy containers, reassignment, no holder), `roles/access.rs` (both guards), `instance/rebind.rs`, and on the Hub `resource_tests/mailpit.rs` (Route, cutover, repeat). Its live proof is `proofs/instance/runtime.test.ts`. The live results below are from the per-node Mailpit.
+The fleet Mailpit has unit tests: `roles/mailpit.rs` (binding, the stored target), `instance/mail_target.rs` (order, busy containers, reassignment, no holder), `roles/access.rs` (both guards), `instance/rebind.rs`, `crates/caddy/src/build/tests.rs` (who the holder's Caddy admits), and on the Hub `resource_tests/mailpit.rs` (Route, cutover, repeat), `resource_tests/clusters.rs` (Router, direct mode, withdrawal) and `vpn_zone.rs` (the DNS record). Its live proof is `proofs/instance/runtime.test.ts`. The live results below are from the per-node Mailpit.
 
 Unit tests: `instance/mail.rs` (units, socket rows, links, conflicts, the original mailer-line regression cases), `roles/mailpit.rs`, `roles/check.rs` (release drift), `roles/app_dev.rs`, `instance/phases.rs` (the `mail` phase order), `machine.rs` and `proto`.
 

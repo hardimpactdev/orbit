@@ -1469,17 +1469,28 @@ async fn a_site_for_one_network_answers_no_other_visitor() {
         .await
         .unwrap();
     assert_eq!(direct(None), "inbox");
-    // Joining a Cluster changes neither side: its member policy would refuse everyone but the Router.
+    // Behind a Cluster Router only the Router's connections are answered, whatever network they come over, and the
+    // front web server's visitors are still checked.
+    let join = async |router: String| {
+        live.caddy
+            .configure_cluster(orbit_proto::cluster::Configure {
+                cluster_id: 1,
+                config: Some(orbit_proto::cluster::Config {
+                    member_sources: vec![router],
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+    };
+    join("192.0.2.9".into()).await;
+    assert_eq!(direct(None), "", "a direct visitor");
     live.caddy
-        .configure_cluster(orbit_proto::cluster::Configure {
-            cluster_id: 1,
-            config: Some(orbit_proto::cluster::Config {
-                member_sources: vec!["192.0.2.9".into()],
-                ..Default::default()
-            }),
-        })
+        .reconcile(vec![site("10.44.0.0/24")], &[])
         .await
         .unwrap();
-    assert_eq!(direct(None), "inbox");
-    assert_eq!(front(Some("10.44.0.5")), "", "outside this site's network");
+    join(outside.to_string()).await;
+    assert_eq!(direct(None), "inbox", "the Router");
+    assert_eq!(front(Some("10.44.0.5")), "inbox");
+    assert_eq!(front(Some("192.0.2.9")), "", "a public front visitor");
 }
