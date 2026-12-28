@@ -793,7 +793,7 @@ mod tests {
                     "host":{"active":active,"healthy":healthy,"outcome":"ready"}}
             })).unwrap()
             };
-            let old = report("0.7.7-station-4ca9442a0171", true);
+            let old = report("0.7.7", true);
             let starting = report("replacement", false);
             let new = report("replacement", true);
             deliver(&state, Scope::All, &catalog).await.unwrap();

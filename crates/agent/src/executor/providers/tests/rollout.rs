@@ -2,7 +2,7 @@ use super::*;
 use orbit_proto::conn_server::{ConnServerIdentity, ConnServerPin, HostConnServerOutcome};
 use std::os::unix::fs::symlink;
 
-const OLD: &str = "0.7.7-station-4ca9442a0171";
+const OLD: &str = "0.7.7";
 const IDLE: &[&str] = &["health", "env", "shell", "stopped", "shell", "logout"];
 /// What the restarted server answers.
 const READY: &[&str] = &["env", "health"];
@@ -232,7 +232,7 @@ impl Unit {
                 bytes,
                 commit: "a".repeat(40),
             },
-            url: "https://example.test/station?signature=synthetic-private".into(),
+            url: "https://example.test/conn-server?signature=synthetic-private".into(),
         }
     }
 
@@ -281,7 +281,7 @@ impl Unit {
             converge_with_hooks(
                 &self.host(),
                 &ctx,
-                &json!({"roles":[],"host_station":pin.is_some(),"provider_cli":true,"conn_server":pin}),
+                &json!({"roles":[],"host_conn_server":pin.is_some(),"provider_cli":true,"conn_server":pin}),
                 || Ok(()),
                 |_, _| unreachable!(),
                 |_, _| Ok(()),
@@ -431,7 +431,10 @@ fn host_conn_server_cutover_verified_idle_swap_and_quiet_repeat() {
 fn host_conn_server_cutover_rejects_bad_smoke_without_exposing_the_download_url() {
     let unit = Unit::new();
     let pin = unit.pin(false);
-    assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_stage_failed"));
+    assert_eq!(
+        unit.adopt(&pin, &[]),
+        Err("conn.host_conn_server_stage_failed")
+    );
     assert!(!unit.root().join(pin.identity.sha256).exists());
     unit.unchanged();
 }
@@ -439,13 +442,13 @@ fn host_conn_server_cutover_rejects_bad_smoke_without_exposing_the_download_url(
 #[test]
 fn host_conn_server_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() {
     for (failure, code) in [
-        ("restart", "conn.host_station_restart_failed"),
-        ("startup", "conn.host_station_restart_failed"),
-        ("wrong", "conn.host_station_identity_failed"),
-        ("same", "conn.host_station_identity_failed"),
-        ("health", "conn.host_station_health_failed"),
-        ("foreign", "conn.host_station_health_failed"),
-        ("rollback", "conn.host_station_rollback_failed"),
+        ("restart", "conn.host_conn_server_restart_failed"),
+        ("startup", "conn.host_conn_server_restart_failed"),
+        ("wrong", "conn.host_conn_server_identity_failed"),
+        ("same", "conn.host_conn_server_identity_failed"),
+        ("health", "conn.host_conn_server_health_failed"),
+        ("foreign", "conn.host_conn_server_health_failed"),
+        ("rollback", "conn.host_conn_server_rollback_failed"),
     ] {
         let unit = Unit::new();
         unit.failure.set(failure);
@@ -530,7 +533,7 @@ fn host_conn_server_start_never_asks_another_owner_of_the_port() {
         let pin = unit.pin(true);
         unit.failure.set("taken");
         let (result, events) = unit.logged(|| unit.adopt(&pin, IDLE));
-        assert_eq!(result, Err("conn.host_station_rollback_failed"));
+        assert_eq!(result, Err("conn.host_conn_server_rollback_failed"));
         assert_eq!(*unit.calls.borrow(), ["try-restart", "restart"]);
         let check = if implicit { "port" } else { "port owner" };
         assert_eq!(events.matches(&format!("check=\"{check}\"")).count(), 2);
@@ -634,7 +637,7 @@ fn host_conn_server_start_failure_logs_the_check_without_any_value() {
     ] {
         unit.early.set(early);
         let (result, events) = unit.logged(|| unit.adopt(&pin, IDLE));
-        assert_eq!(result, Err("conn.host_station_rollback_failed"));
+        assert_eq!(result, Err("conn.host_conn_server_rollback_failed"));
         for step in ["upgrade", "rollback"] {
             let line = format!("step=\"{step}\" check=\"{check}\"");
             assert_eq!(events.matches(&line).count(), 1, "{line}");
@@ -1074,7 +1077,7 @@ fn host_conn_server_safety_failed_reload_repairs_without_a_swap_then_checks_idle
     unit.failure.set("reload");
     let first = unit.converge(Some(&pin), &[]);
     assert_eq!(first["provider_cli_problem"], UNAVAILABLE);
-    assert!(first["host_station_error"].is_null());
+    assert!(first["host_conn_server_error"].is_null());
     let unknown = host.observe_conn_server().unwrap();
     assert_eq!(unknown.active.as_deref(), Some(OLD));
     assert_eq!(unknown.outcome, HostConnServerOutcome::Unknown);
@@ -1094,7 +1097,7 @@ fn host_conn_server_safety_failed_reload_repairs_without_a_swap_then_checks_idle
         Some(&pin),
         &[IDLE, READY, &["env", "refresh", "logout"]].concat(),
     );
-    assert!(done["host_station_error"].is_null() && done["provider_cli_problem"].is_null());
+    assert!(done["host_conn_server_error"].is_null() && done["provider_cli_problem"].is_null());
     assert_eq!(*unit.calls.borrow(), ["try-restart"]);
     assert_eq!(
         fs::read_link(unit.current()).unwrap(),
@@ -1126,8 +1129,8 @@ fn host_conn_server_cutover_combined_order_repairs_provider_files_before_idle_re
         }
         let converge = |steps: &[&str]| unit.converge(Some(&pin), steps);
         let busy = converge(&["health", "env", "active", "logout"]);
-        assert_eq!(busy["host_station_problem"], BUSY);
-        assert!(busy["host_station_error"].is_null());
+        assert_eq!(busy["host_conn_server_problem"], BUSY);
+        assert!(busy["host_conn_server_error"].is_null());
         assert_eq!(fs::read_to_string(&config).unwrap(), expected);
         assert_eq!(unit.fixture.reloads.get(), 1);
         assert!(host.pending.exists());
@@ -1135,8 +1138,8 @@ fn host_conn_server_cutover_combined_order_repairs_provider_files_before_idle_re
 
         let done = converge(&[IDLE, READY, &["env", "refresh", "logout"]].concat());
         for key in [
-            "host_station_problem",
-            "host_station_error",
+            "host_conn_server_problem",
+            "host_conn_server_error",
             "provider_cli_problem",
         ] {
             assert!(done[key].is_null(), "{key}");
@@ -1185,7 +1188,7 @@ fn host_conn_server_cutover_adopts_pending_provider_login_on_upgrade_and_recover
         if fail_health {
             assert_eq!(
                 unit.adopt(&pin, &[IDLE, &["env", "unhealthy"], READY].concat()),
-                Err("conn.host_station_health_failed")
+                Err("conn.host_conn_server_health_failed")
             );
             assert_eq!(
                 fs::read_link(unit.current()).unwrap(),
@@ -1227,7 +1230,10 @@ fn host_conn_server_cutover_leaves_unowned_incomplete_destinations_untouched() {
     fs::create_dir(&target).unwrap();
     let sentinel = target.join("unrelated");
     fs::write(&sentinel, "preserve").unwrap();
-    assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_stage_failed"));
+    assert_eq!(
+        unit.adopt(&pin, &[]),
+        Err("conn.host_conn_server_stage_failed")
+    );
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "preserve");
     assert!(!target.join(".orbit-verified").exists());
     unit.unchanged();
@@ -1249,7 +1255,10 @@ fn host_conn_server_cutover_never_repairs_an_unverified_running_release_in_place
         assert_eq!(observed.active.as_ref(), Some(&pin.identity.sha256));
         assert!(observed.healthy);
         assert_eq!(observed.outcome, HostConnServerOutcome::Unverified);
-        assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_unverified"));
+        assert_eq!(
+            unit.adopt(&pin, &[]),
+            Err("conn.host_conn_server_unverified")
+        );
         assert!(!path.exists());
         assert_eq!(unit.pid.get(), pid);
         assert_eq!(*unit.calls.borrow(), ["try-restart"]);
@@ -1304,6 +1313,6 @@ fn host_conn_server_replay_linux_prompt_selects_matching_user_or_system_environm
     assert_eq!(unit.endpoints.borrow().len(), 2);
     assert!(matches!(
         discover(&unit.fixture),
-        Err("conn.host_station_ambiguous")
+        Err("conn.host_conn_server_ambiguous")
     ));
 }

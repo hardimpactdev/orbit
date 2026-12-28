@@ -5,9 +5,9 @@ use orbit_proto::conn_server::{
     ConnServerPin, HostConnServerObservation, HostConnServerOutcome as Outcome,
 };
 
-const HEALTH: &str = "conn.host_station_health_failed";
-const ROLLBACK: &str = "conn.host_station_rollback_failed";
-const UNVERIFIED: &str = "conn.host_station_unverified";
+const HEALTH: &str = "conn.host_conn_server_health_failed";
+const ROLLBACK: &str = "conn.host_conn_server_rollback_failed";
+const UNVERIFIED: &str = "conn.host_conn_server_unverified";
 
 // Legacy installs predate archive digests and the standalone installer.
 fn verified(process: &Process, id: &str) -> bool {
@@ -64,17 +64,11 @@ impl Host<'_> {
             return None;
         }
         let id = dir.file_name()?.to_str()?;
-        let valid = runtime::conn_server::is_conn_server_id(id)
-            || id.split_once("-station-").is_some_and(|(version, sha)| {
-                runtime::conn_server::is_semver_release(version)
-                    && (12..=40).contains(&sha.len())
-                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
-            });
-        valid.then(|| id.to_owned())
+        runtime::conn_server::is_conn_server_id(id).then(|| id.to_owned())
     }
 
     fn outcome_path(&self) -> PathBuf {
-        self.pending.with_file_name("host-station.outcome")
+        self.pending.with_file_name("host-conn-server.outcome")
     }
 
     pub(super) fn verified_release(&self, process: &Process) -> Result<String, &'static str> {
@@ -174,8 +168,8 @@ impl Host<'_> {
 
     fn adopt(&self, pin: &ConnServerPin) -> Result<(), &'static str> {
         pin.validate()
-            .map_err(|_| "conn.host_station_invalid_pin")?;
-        let service = self.standalone()?.ok_or("conn.host_station_missing")?;
+            .map_err(|_| "conn.host_conn_server_invalid_pin")?;
+        let service = self.standalone()?.ok_or("conn.host_conn_server_missing")?;
         let root = self.opt.join("conn-server");
         let meta = fs::symlink_metadata(&root).map_err(|_| UNAVAILABLE)?;
         if !meta.is_dir()
@@ -209,9 +203,9 @@ impl Host<'_> {
             Some(&pin.url),
             &archive,
         )
-        .map_err(|_| "conn.host_station_download_failed")?;
+        .map_err(|_| "conn.host_conn_server_download_failed")?;
         runtime::conn_server::install_standalone(&self.opt, id, &archive)
-            .map_err(|_| "conn.host_station_stage_failed")?;
+            .map_err(|_| "conn.host_conn_server_stage_failed")?;
 
         // Take the idle snapshot after potentially slow staging. No catalog RPC
         // is needed on the old build. A new turn can race this snapshot.
@@ -257,7 +251,7 @@ impl Host<'_> {
                     && runtime::conn_server::managed(&entry.path(), name)
                 {
                     fs::remove_dir_all(entry.path())
-                        .map_err(|_| "conn.host_station_prune_failed")?;
+                        .map_err(|_| "conn.host_conn_server_prune_failed")?;
                 }
             }
         }

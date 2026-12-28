@@ -38,9 +38,6 @@ pub const REGISTER_PATH: &str = "/api/v1/conn/environments";
 pub const HUB_TIMEOUT: Duration = Duration::from_secs(15);
 /// The state file, in the Orbit Agent's state folder, naming the last successful registration.
 pub const STATE_FILE: &str = "host-conn-registration.json";
-/// The name [`STATE_FILE`] had before. An updated Agent does not read it, so it registers once under [`ADMIN_LABEL`],
-/// which ends the session it names. It is removed then.
-const FORMER_STATE_FILE: &str = "host-station-registration.json";
 /// How long between checks once registered, absent or current.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// The first retry delay after a failed attempt; each further failure doubles it up to [`MAX_RETRY_DELAY`].
@@ -518,19 +515,11 @@ impl Registrar {
             now,
         )
         .await;
-        if let Ok(Outcome::Registered(registration)) = &result {
-            match registration.save(&self.state_path) {
-                Ok(()) => {
-                    let former = self.state_path.with_file_name(FORMER_STATE_FILE);
-                    if let Err(error) = std::fs::remove_file(&former)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::warn!(%error, path = %former.display(), "could not remove the former registration");
-                    }
-                }
-                // Hub holds the session; the next tick registers again and Hub revokes this one.
-                Err(e) => result = Err(format!("conn.registration_state: {e}")),
-            }
+        if let Ok(Outcome::Registered(registration)) = &result
+            && let Err(e) = registration.save(&self.state_path)
+        {
+            // Hub holds the session; the next tick registers again and Hub revokes this one.
+            result = Err(format!("conn.registration_state: {e}"));
         }
         match &result {
             Ok(Outcome::Absent) => {

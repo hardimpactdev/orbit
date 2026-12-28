@@ -189,8 +189,8 @@ pub struct HubTaskState {
     pub power: TaskPower,
     #[serde(default, deserialize_with = "lenient_default")]
     pub setup: TaskSetup,
-    /// Whether the task's Conn Server is usable. A Hub from before the rename, and a task saved then, say `station`.
-    #[serde(default, alias = "station", deserialize_with = "lenient_default")]
+    /// Whether the task's Conn Server is usable.
+    #[serde(default, deserialize_with = "lenient_default")]
     pub conn_server: TaskConnServer,
     /// Hub's admitted transitions in Hub order. An empty list grants nothing.
     #[serde(default, deserialize_with = "lenient_actions")]

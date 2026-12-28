@@ -133,9 +133,9 @@ pub trait HostSystem {
 /// The host Conn Server on this Node that serves `environment`.
 ///
 /// # Errors
-/// - `conn.host_station_missing` when no host Conn Server is installed, or none can be resolved;
+/// - `conn.host_conn_server_missing` when no host Conn Server is installed, or none can be resolved;
 /// - `conn.environment_mismatch` when the installed Conn Servers serve other environments;
-/// - `conn.host_station_ambiguous` when more than one serves it.
+/// - `conn.host_conn_server_ambiguous` when more than one serves it.
 pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostConnServer, String> {
     locate_with_scope(host, environment).map(|(conn_server, _)| conn_server)
 }
@@ -154,7 +154,7 @@ pub fn locate_with_scope(
     let descriptors = host.descriptors();
     if descriptors.is_empty() {
         return Err(
-            "conn.host_station_missing: no host Conn Server is installed on this node".into(),
+            "conn.host_conn_server_missing: no host Conn Server is installed on this node".into(),
         );
     }
     let mut found = Vec::new();
@@ -178,11 +178,11 @@ pub fn locate_with_scope(
             others.join(", ")
         )),
         0 => Err(format!(
-            "conn.host_station_missing: no host Conn Server on this node can be used: {}",
+            "conn.host_conn_server_missing: no host Conn Server on this node can be used: {}",
             unresolved.join("; ")
         )),
         _ => Err(format!(
-            "conn.host_station_ambiguous: {} host Conn Servers on this node serve {environment}: {}",
+            "conn.host_conn_server_ambiguous: {} host Conn Servers on this node serve {environment}: {}",
             found.len(),
             found
                 .iter()
@@ -247,8 +247,8 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostConnServer, 
 /// host Conn Server is installed. Only host service descriptors are read, so an Instance's Conn Server is never found.
 ///
 /// # Errors
-/// - `conn.host_station_missing` when Conn Servers are installed but none can be resolved;
-/// - `conn.host_station_ambiguous` when more than one resolves.
+/// - `conn.host_conn_server_missing` when Conn Servers are installed but none can be resolved;
+/// - `conn.host_conn_server_ambiguous` when more than one resolves.
 pub fn discover(host: &dyn HostSystem) -> Result<Option<HostConnServer>, String> {
     Ok(discover_with_scope(host)?.map(|(conn_server, _)| conn_server))
 }
@@ -275,11 +275,11 @@ pub fn discover_with_scope(
     match found.len() {
         1 => Ok(found.pop()),
         0 => Err(format!(
-            "conn.host_station_missing: no host Conn Server on this node can be used: {}",
+            "conn.host_conn_server_missing: no host Conn Server on this node can be used: {}",
             unresolved.join("; ")
         )),
         _ => Err(format!(
-            "conn.host_station_ambiguous: {} host Conn Servers are installed on this node: {}",
+            "conn.host_conn_server_ambiguous: {} host Conn Servers are installed on this node: {}",
             found.len(),
             found
                 .iter()
@@ -423,7 +423,7 @@ impl HostConnServer {
     /// standard output. The arguments carry no secret; the output may, so it is held zeroized.
     ///
     /// # Errors
-    /// `conn.host_station_unavailable` when the agent cannot act as the account, or the CLI fails.
+    /// `conn.host_conn_server_unavailable` when the agent cannot act as the account, or the CLI fails.
     pub fn cli(&self, args: &[&str]) -> Result<Zeroizing<String>, String> {
         let mut command = std::process::Command::new(&self.binary);
         command
@@ -444,7 +444,7 @@ impl HostConnServer {
             command.uid(self.account.uid).gid(self.account.gid);
         } else if euid != self.account.uid {
             return Err(format!(
-                "conn.host_station_unavailable: the agent runs as uid {euid} and cannot act as {}",
+                "conn.host_conn_server_unavailable: the agent runs as uid {euid} and cannot act as {}",
                 self.account.name
             ));
         }
@@ -452,7 +452,7 @@ impl HostConnServer {
         bounded.output_limit(CLI_OUTPUT_LIMIT).sensitive();
         let output = bounded.run().map_err(|e| {
             format!(
-                "conn.host_station_unavailable: {} could not run: {e}",
+                "conn.host_conn_server_unavailable: {} could not run: {e}",
                 self.binary.display()
             )
         })?;
@@ -462,7 +462,7 @@ impl HostConnServer {
         if !output.success() {
             // stderr names the failure; the CLI never writes a token there.
             return Err(format!(
-                "conn.host_station_unavailable: `{}` exited {}: {}",
+                "conn.host_conn_server_unavailable: `{}` exited {}: {}",
                 args.iter().take(3).copied().collect::<Vec<_>>().join(" "),
                 output
                     .code()
@@ -472,7 +472,7 @@ impl HostConnServer {
         }
         String::from_utf8(stdout.to_vec())
             .map(Zeroizing::new)
-            .map_err(|_| "conn.host_station_unavailable: the CLI's answer is not text".into())
+            .map_err(|_| "conn.host_conn_server_unavailable: the CLI's answer is not text".into())
     }
 }
 
@@ -534,7 +534,7 @@ pub fn session_issue_action(host: &dyn HostSystem, params: &Value) -> Result<Val
     session_issue(host, &|conn_server, args| conn_server.cli(args), &p)
 }
 
-/// An action's error with the code its message leads with (`conn.host_station_missing: …`), so a client can branch.
+/// An action's error with the code its message leads with (`conn.host_conn_server_missing: …`), so a client can branch.
 #[must_use]
 pub fn action_error(message: String) -> orbit_proto::ActionError {
     match message.split_once(": ") {

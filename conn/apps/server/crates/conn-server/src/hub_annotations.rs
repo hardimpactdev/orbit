@@ -94,7 +94,7 @@ pub(crate) fn hub_capture_id(project_id: &str, annotation_id: &str) -> String {
 ///
 /// Its `target` is, in order: an explicit `panelId`/`panel_id` (top level or `metadata`), a
 /// `conn_panel`; an explicit `appBundleId`/`app_bundle_id`, a `native_app`; the capture's
-/// `url`, or without one the Instance's `ORBIT_URL`, as a `commander_browser` origin
+/// `url`, or without one the Instance's `ORBIT_URL`, as a `conn_browser` origin
 /// `https://<host>`. A capture none of these maps is refused, never stored elsewhere.
 pub(crate) fn hub_intake(
     project_id: &str,
@@ -208,7 +208,7 @@ fn hub_target(
         ),
     })?;
     Ok(target(
-        json!({ "surface": "commander_browser", "origin": origin }),
+        json!({ "surface": "conn_browser", "origin": origin }),
     ))
 }
 

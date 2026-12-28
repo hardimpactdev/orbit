@@ -75,11 +75,11 @@ pub(crate) fn parse_runtimes(
     }
 }
 
-/// Parses optional `params.conn_server`: the dynamic Conn Server pin the Hub sends. An earlier Hub names it `station`.
+/// Parses optional `params.conn_server`: the dynamic Conn Server pin the Hub sends.
 pub(crate) fn parse_conn_server(
     params: &Value,
 ) -> Result<Option<orbit_proto::conn_server::ConnServerPin>, String> {
-    match params.get("conn_server").or_else(|| params.get("station")) {
+    match params.get("conn_server") {
         None | Some(Value::Null) => Ok(None),
         Some(val) => {
             let pin = orbit_proto::conn_server::ConnServerPin::deserialize(val)

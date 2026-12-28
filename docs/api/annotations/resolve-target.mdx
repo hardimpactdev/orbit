@@ -34,7 +34,7 @@ This operation is HTTP only. No MCP tool offers it.
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity, the browser origin check and node access grants (see [Authentication](/api/overview#authentication)). A caller needs a grant to at least one node to send the request. Whether it may see the target is decided after the lookup.
-- **Only lookup context**: The request carries the surface, its one lookup field and an optional earlier binding. `chrome` and `commander_browser` send `origin`, `native_app` sends `app_bundle_id`, and `conn_panel` sends `panel_id`. Another surface's field is refused. The request never carries capture contents, a screenshot, selected text or a full URL. Any other field is refused.
+- **Only lookup context**: The request carries the surface, its one lookup field and an optional earlier binding. `chrome` and `conn_browser` send `origin`, `native_app` sends `app_bundle_id`, and `conn_panel` sends `panel_id`. Another surface's field is refused. The request never carries capture contents, a screenshot, selected text or a full URL. Any other field is refused.
 - **Direct website**: The origin's host is matched exactly against a Route's `domain`. The Route must be `active` and name an `active` Instance on the Route's node, and that Instance's Project must serve web pages. The answer's `route` is `direct`.
 - **Public proxy**: Otherwise the host can match exactly one `active`, `public` custom proxy Route. That Route has no restricted proxy policy, is not a GitHub webhook proxy and is not owned by Mailpit. Its upstream must be `https://HOST2` or `https://HOST2:443`, and HOST2 must be a direct website as above. The answer's `route` is `public_proxy`. A proxy chain, a cycle, a private or plain-HTTP proxy, another upstream port, a path or an address never resolves.
 - **External domain**: Only when no Route answers for the host, the host is matched exactly against the Projects' `external_domains`. One declaring Project resolves with `route` `external_domain`. A Route match, an `ambiguous` Route answer included, always wins over a declared external domain.
@@ -54,10 +54,10 @@ This operation is HTTP only. No MCP tool offers it.
 
 | Field | Description |
 | --- | --- |
-| `origin` | Required for `chrome` and `commander_browser`, refused otherwise. `https://` and a lowercase host name of at least two labels of letters, digits and `-`, at most 253 characters. No port, credentials, path (even `/`), query, fragment, IP address or wildcard. |
+| `origin` | Required for `chrome` and `conn_browser`, refused otherwise. `https://` and a lowercase host name of at least two labels of letters, digits and `-`, at most 253 characters. No port, credentials, path (even `/`), query, fragment, IP address or wildcard. |
 | `app_bundle_id` | Required for `native_app`, refused otherwise. A reverse-DNS bundle ID of at least two dot-separated segments of letters, digits and `-`, at most 255 bytes. No wildcard, scheme or path. |
 | `panel_id` | Required for `conn_panel`, refused otherwise. 1 to 64 lowercase letters, digits and `-`. |
-| `surface` | Required. `chrome`, `commander_browser`, `native_app` or `conn_panel`: the surface that made the capture. |
+| `surface` | Required. `chrome`, `conn_browser`, `native_app` or `conn_panel`: the surface that made the capture. |
 | `expected_target` | Optional. `{"project_id": 3, "instance_id": 9}` from an earlier capture binding. `project_id` is a positive integer; `instance_id` is an optional positive integer. `null` is the same as leaving it out. |
 
 ## Outcomes

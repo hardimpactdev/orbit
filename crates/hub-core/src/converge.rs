@@ -221,12 +221,6 @@ impl NodeStates {
             .unwrap_or_default()
     }
 
-    /// Whether `node`'s agent said it reads the present names in orders ([`orbit_proto::PRESENT_NAMES_CAPABILITY`]).
-    pub fn reads_present_names(&self, node: &str) -> bool {
-        self.known_roles(node)
-            .supports(orbit_proto::PRESENT_NAMES_CAPABILITY)
-    }
-
     /// Returns all nodes whose latest state report advertised `capability`, sorted by node name.
     #[must_use]
     pub fn nodes_supporting(&self, capability: &str) -> Vec<String> {
@@ -1683,7 +1677,6 @@ pub struct Plan {
     pub provider_cli: bool,
     /// Update the already running standalone service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[serde(rename = "host_station")]
     pub host_conn_server: bool,
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,

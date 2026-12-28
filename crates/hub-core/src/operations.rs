@@ -7,11 +7,23 @@ pub mod instances {
 pub mod attach;
 pub mod cancel;
 pub mod conn;
-pub(crate) mod former_names;
 pub mod interrupt;
 pub mod kinds;
 pub mod power;
 pub mod progress;
+
+/// The member name a stored nested fleet keeps for its inner Hub's guest (`db::nested_fleets::set`). No order uses it.
+pub(crate) mod former_names {
+    use serde_json::Value;
+
+    pub(crate) fn fleet(fleet: &mut Value) {
+        if let Some(members) = fleet.as_object_mut()
+            && let Some(guest) = members.remove("hub")
+        {
+            members.insert("gateway".to_owned(), guest);
+        }
+    }
+}
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
@@ -1504,9 +1516,6 @@ pub async fn send_order_receipt_outcome(
     state.firewall_ports.configure_order(kind, &mut params.0)?;
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
-    if !state.node_states.reads_present_names(node) {
-        former_names::apply(kind, &mut params.0);
-    }
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
         None => return Err(format!("node {node} not found").into()),

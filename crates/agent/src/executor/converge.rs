@@ -52,7 +52,6 @@ struct Params {
     #[serde(default)]
     provider_cli: bool,
     #[serde(default)]
-    #[serde(rename = "host_station")]
     host_conn_server: bool,
     #[serde(default)]
     full: bool,
@@ -72,8 +71,8 @@ struct Params {
     /// The PHP and Bun minors the node's app roles serve: the default PHP minor and each minor an Instance selects.
     #[serde(default)]
     runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
-    /// The dynamic Conn Server pin for either or both Linux installations. An earlier Hub names it `station`.
-    #[serde(default, alias = "station")]
+    /// The dynamic Conn Server pin for either or both Linux installations.
+    #[serde(default)]
     conn_server: Option<orbit_proto::conn_server::ConnServerPin>,
     /// The provider CLI releases the Hub approved. The node keeps them and installs no other CLI; an order without them
     /// keeps the set the node holds.
@@ -443,9 +442,9 @@ pub(super) fn converge_with_hooks(
     }
     if let Some(code) = conn_server_problem {
         let field = if super::providers::defers(code) {
-            "host_station_problem"
+            "host_conn_server_problem"
         } else {
-            "host_station_error"
+            "host_conn_server_error"
         };
         result[field] = json!(code);
     }
@@ -1031,26 +1030,30 @@ mod tests {
                 "commit": "not-a-sha",
                 "sha256": "b".repeat(64),
                 "bytes": 1024,
-                "url": "https://s3.example.test/station.tar.gz?X-Amz-Signature=secret"
+                "url": "https://s3.example.test/conn-server.tar.gz?X-Amz-Signature=secret"
             }
         });
         let err = converge_for_test(&ctx, &bad_commit).unwrap_err();
         assert!(err.starts_with("invalid conn_server:"), "{err}");
         assert!(!err.contains("secret"), "{err}");
 
-        // Plaintext HTTP URL is refused, also under the name an earlier Hub gives the pin.
+        // Plaintext HTTP URL is refused.
         let bad_url = json!({
             "roles": ["gateway"],
-            "station": {
+            "conn_server": {
                 "commit": "a".repeat(40),
                 "sha256": "b".repeat(64),
                 "bytes": 1024,
-                "url": "http://s3.example.test/station.tar.gz?token=secret"
+                "url": "http://s3.example.test/conn-server.tar.gz?token=secret"
             }
         });
         let err = converge_for_test(&ctx, &bad_url).unwrap_err();
         assert!(err.starts_with("invalid conn_server:"), "{err}");
         assert!(!err.contains("secret"), "{err}");
+
+        // The pin has one name: an order that calls it anything else carries none.
+        let retired = json!({"station": bad_url["conn_server"]});
+        assert_eq!(role::parse_conn_server(&retired).unwrap(), None);
 
         // Converging a non-app-dev role with a valid ConnServerPin does not write conn-server.json
         // and NodeState.conn_server stays absent (truthful reporting: Conn Server not installed).
@@ -1060,7 +1063,7 @@ mod tests {
                 "commit": "a".repeat(40),
                 "sha256": "b".repeat(64),
                 "bytes": 1024,
-                "url": "https://s3.example.test/station.tar.gz?X-Amz-Signature=secret"
+                "url": "https://s3.example.test/conn-server.tar.gz?X-Amz-Signature=secret"
             }
         });
         let out = converge_for_test(&ctx, &valid_pin).unwrap();
@@ -1258,13 +1261,11 @@ mod tests {
         assert_eq!(ctx.roles.read_persisted_conn_server(), Some(pin_b.clone()));
         assert_eq!(*reconciled_healed.borrow(), Some(pin_b.clone()));
         assert_eq!(out["state"]["conn_server"], pin_b.digest());
-        // A Hub rolled back to before the rename reads this.
-        assert_eq!(out["state"]["station"], pin_b.digest());
 
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 
-    /// Without an approved Conn Server from the Hub's promoted release (no `station` in the order and no
+    /// Without an approved Conn Server from the Hub's promoted release (no `conn_server` in the order and no
     /// `<state>/conn-server.json`), `app-dev` plans no Conn Server at all, never an embedded version, and both a new and an
     /// existing Instance on the cold node fail closed with the named missing-release error.
     #[test]

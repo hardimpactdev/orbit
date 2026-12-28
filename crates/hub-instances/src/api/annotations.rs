@@ -136,12 +136,12 @@ const FIELDS: &[&str] = &[
 const BODY_RULE: &str =
     "only origin, app_bundle_id, panel_id, surface and expected_target may be sent";
 const ORIGIN_RULE: &str = "origin must be a canonical HTTPS origin: https:// and a host name of at least two labels, with no port, credentials, path, query or fragment";
-const ORIGIN_FORBIDDEN: &str = "origin is sent only by the chrome and commander_browser surfaces";
+const ORIGIN_FORBIDDEN: &str = "origin is sent only by the chrome and conn_browser surfaces";
 const BUNDLE_RULE: &str = "app_bundle_id must be a reverse-DNS bundle ID of at least two dot-separated segments of letters, digits and hyphens, at most 255 bytes";
 const BUNDLE_FORBIDDEN: &str = "app_bundle_id is sent only by the native_app surface";
 const PANEL_RULE: &str = "panel_id must be 1 to 64 lowercase letters, digits and hyphens";
 const PANEL_FORBIDDEN: &str = "panel_id is sent only by the conn_panel surface";
-const SURFACE_RULE: &str = "surface must be chrome, commander_browser, native_app or conn_panel";
+const SURFACE_RULE: &str = "surface must be chrome, conn_browser, native_app or conn_panel";
 const EXPECTED_RULE: &str = "expected_target must be an object with a positive integer project_id and an optional positive integer instance_id";
 
 /// The host of a canonical HTTPS origin: `https://HOST`, nothing before or after. A browser's origin serialization
@@ -218,7 +218,7 @@ fn request(body: &Map<String, Value>) -> Result<Request, Vec<(&'static str, &'st
     }
     let surface = match body.get("surface").and_then(Value::as_str) {
         Some("chrome") => Some(Surface::Chrome),
-        Some("commander_browser") => Some(Surface::ConnMacBrowser),
+        Some("conn_browser") => Some(Surface::ConnMacBrowser),
         Some("native_app") => Some(Surface::NativeApp),
         Some("conn_panel") => Some(Surface::ConnPanel),
         _ => None,
@@ -379,7 +379,7 @@ impl TargetLookup {
     pub const fn surface(&self) -> &'static str {
         match self.0.surface {
             Surface::Chrome => "chrome",
-            Surface::ConnMacBrowser => "commander_browser",
+            Surface::ConnMacBrowser => "conn_browser",
             Surface::NativeApp => "native_app",
             Surface::ConnPanel => "conn_panel",
         }
@@ -514,7 +514,7 @@ mod tests {
     fn the_body_is_strictly_typed() {
         let parse = |body: serde_json::Value| request(body.as_object().unwrap());
         let ok = parse(
-            json!({"origin": "https://app.test", "surface": "commander_browser",
+            json!({"origin": "https://app.test", "surface": "conn_browser",
             "expected_target": {"project_id": 3, "instance_id": 9}}),
         )
         .unwrap();
@@ -559,6 +559,10 @@ mod tests {
                 "surface",
             ),
             (
+                json!({"origin": "https://app.test", "surface": "commander_browser"}),
+                "surface",
+            ),
+            (
                 json!({"origin": "https://app.test", "surface": "chrome", "expected_target": 3}),
                 "expected_target",
             ),
@@ -600,7 +604,7 @@ mod tests {
                 "panel_id",
             ),
             (
-                json!({"origin": "https://app.test", "surface": "commander_browser", "app_bundle_id": "com.acme.app"}),
+                json!({"origin": "https://app.test", "surface": "conn_browser", "app_bundle_id": "com.acme.app"}),
                 "app_bundle_id",
             ),
             (json!({"surface": "native_app"}), "app_bundle_id"),

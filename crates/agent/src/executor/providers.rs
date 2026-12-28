@@ -25,16 +25,16 @@ use std::{
 };
 
 const PENDING: &str = "conn.provider_refresh_pending";
-const UNAVAILABLE: &str = "conn.host_station_unavailable";
+const UNAVAILABLE: &str = "conn.host_conn_server_unavailable";
 /// Work is running.
-const BUSY: &str = "conn.host_station_busy";
+const BUSY: &str = "conn.host_conn_server_busy";
 /// The process or its release link changed during the pass, or systemd is starting or stopping the service.
-const CHANGED: &str = "conn.host_station_changed";
+const CHANGED: &str = "conn.host_conn_server_changed";
 /// The server changed during the idle check, which proves neither idle nor running work.
-const INCONCLUSIVE: &str = "conn.host_station_check_inconclusive";
-const CHECK_FAILED: &str = "conn.host_station_check_failed";
-const RESTART: &str = "conn.host_station_restart_failed";
-const IDENTITY: &str = "conn.host_station_identity_failed";
+const INCONCLUSIVE: &str = "conn.host_conn_server_check_inconclusive";
+const CHECK_FAILED: &str = "conn.host_conn_server_check_failed";
+const RESTART: &str = "conn.host_conn_server_restart_failed";
+const IDENTITY: &str = "conn.host_conn_server_identity_failed";
 
 /// The restart waits for a later pass. Nothing failed that a person has to repair.
 pub(super) fn defers(code: &str) -> bool {
@@ -126,10 +126,10 @@ fn discover(host: &dyn HostSystem) -> Result<Option<ConnServer>, &'static str> {
         return Ok(None);
     };
     if !units.is_empty() {
-        return Err("conn.host_station_ambiguous");
+        return Err("conn.host_conn_server_ambiguous");
     }
     let unit = unit.map_err(|_| UNAVAILABLE)?;
-    let conn_server = host::resolve(host, &unit).map_err(|_| "conn.host_station_missing")?;
+    let conn_server = host::resolve(host, &unit).map_err(|_| "conn.host_conn_server_missing")?;
     let env = |name: &str| {
         unit.environment
             .iter()
@@ -939,7 +939,7 @@ impl Host<'_> {
                     fs::remove_file(&self.pending).map_err(|_| PENDING)?;
                 }
                 if requested || pending {
-                    return Err("conn.host_station_missing");
+                    return Err("conn.host_conn_server_missing");
                 }
                 return Ok(None);
             }

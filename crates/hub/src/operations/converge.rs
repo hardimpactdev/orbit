@@ -838,7 +838,7 @@ async fn apply(
                     "no verified host Conn Server pin at dispatch",
                 ));
             }
-            params["host_station"] = json!(true);
+            params["host_conn_server"] = json!(true);
         }
         if work.provider_cli {
             params["provider_cli"] = json!(true);
@@ -1044,11 +1044,11 @@ async fn drop_retired_settings(node: &str) -> Result<(), JobError> {
 }
 
 fn host_conn_server_error(receipt: &Value) -> Option<&str> {
-    receipt["host_station_error"].as_str()
+    receipt["host_conn_server_error"].as_str()
 }
 
 fn host_conn_server_problem(receipt: &Value) -> Option<&str> {
-    receipt["host_station_problem"].as_str()
+    receipt["host_conn_server_problem"].as_str()
 }
 
 /// Provider maintenance retries from the agent's next observation. Report it
@@ -1659,20 +1659,20 @@ mod tests {
     #[tokio::test]
     async fn provider_cli_host_problems_allow_agent_rollout_and_serving_host() {
         let problems = [
-            "conn.host_station_busy",
-            "conn.host_station_ambiguous",
-            "conn.host_station_missing",
-            "conn.host_station_unavailable",
-            "conn.host_station_check_inconclusive",
-            "conn.host_station_changed",
-            "conn.host_station_not_running",
-            "conn.host_station_unreachable",
-            "conn.host_station_address_invalid",
+            "conn.host_conn_server_busy",
+            "conn.host_conn_server_ambiguous",
+            "conn.host_conn_server_missing",
+            "conn.host_conn_server_unavailable",
+            "conn.host_conn_server_check_inconclusive",
+            "conn.host_conn_server_changed",
+            "conn.host_conn_server_not_running",
+            "conn.host_conn_server_unreachable",
+            "conn.host_conn_server_address_invalid",
             "conn.environment_mismatch",
-            "conn.host_station_launchd_disabled",
-            "conn.host_station_launchd_unsupported",
-            "conn.host_station_launchd_condition_unmet",
-            "conn.host_station_restart_failed",
+            "conn.host_conn_server_launchd_disabled",
+            "conn.host_conn_server_launchd_unsupported",
+            "conn.host_conn_server_launchd_condition_unmet",
+            "conn.host_conn_server_restart_failed",
             "conn.provider_refresh_pending",
             "conn.provider_install_failed",
         ];
@@ -1714,7 +1714,7 @@ mod tests {
         };
         let receipt = json!({
             "roles": {"app-dev":{"status":"failed","error":"install failed"}},
-            "provider_cli_problem":"conn.host_station_busy"
+            "provider_cli_problem":"conn.host_conn_server_busy"
         });
         let error = record_node_outcome(
             &target,

@@ -224,8 +224,8 @@ pub const NODE_CAPABILITIES: &[&str] = &[
 pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 
 /// The agent reads the names orders give the Hub, Conn, Conn Server and the Agent themselves since the rename: the
-/// `conn_server` pin of `node.converge`, and the `hub` guest of a nested fleet. It reads the former names too. The Hub
-/// sends those to an agent that does not announce this: it would ignore the present ones.
+/// `conn_server` pin of `node.converge`, and the `hub` guest of a nested fleet. This Hub sends those names to every agent.
+/// The agent still announces this for a Hub of an earlier release, which sends the former names to one that does not.
 pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 
 /// The agent pins the Hub's public key an order carries ([`bulk::HUB_KEY_PARAM`]) and reports the pinned one

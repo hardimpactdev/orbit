@@ -57,7 +57,7 @@ pub(crate) const CONN_SERVER_FLOOR_COMMIT: &str = "a89625ca6d5dfee7b1d223e574b36
 /// Presigned GET URL validity window minted at `node.converge` dispatch time (35 minutes).
 pub(crate) const CONN_SERVER_PRESIGN_TTL_SECS: u64 = 35 * 60;
 
-const AUDIT_COMMAND: &str = "hub:station-delivery:sync";
+const AUDIT_COMMAND: &str = "hub:conn-server-delivery:sync";
 const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Upper bound on tar entries inspected during Hub sanity verification.
@@ -1542,7 +1542,7 @@ async fn record_sync_audit(
         caller_node: None,
         caller_ip: None,
         target_node: None,
-        target_type: Some("linux_station_release".into()),
+        target_type: Some("linux_conn_server_release".into()),
         target_id: Some(commit.to_owned()),
         operation_id: None,
         duration_ms: 0,
@@ -1924,7 +1924,6 @@ pub(super) mod tests {
                 action::NODE_CONVERGE => {
                     let conn_server_digest = params
                         .get("conn_server")
-                        .or_else(|| params.get("station"))
                         .and_then(|v| serde_json::from_value::<ConnServerPin>(v.clone()).ok())
                         .map(|pin| pin.identity.digest());
                     Ok(json!({
@@ -2034,14 +2033,6 @@ pub(super) mod tests {
         let expected_digest = expected_identity.digest();
 
         record_node_state(&state, "dev-drifted", None, now);
-        // Its Agent reads the present names, so its order has them. The other nodes' Agents never said so.
-        state.node_states.record_known_roles(
-            "dev-drifted",
-            orbit_proto::state::KnownRoles {
-                capabilities: vec![orbit_proto::PRESENT_NAMES_CAPABILITY.into()],
-                ..Default::default()
-            },
-        );
         record_node_state(&state, "dev-converged", Some(expected_digest.clone()), now);
         record_node_state(&state, "dev-busy", None, now);
         record_node_state(&state, "dev-offline", None, now);
@@ -2359,22 +2350,23 @@ pub(super) mod tests {
                     return Ok(json!({"applied":true}));
                 }
                 assert_eq!(kind, action::NODE_CONVERGE);
-                if node == "reload" && params["host_station"] != true {
-                    assert!(params.get("station").is_none());
+                if node == "reload" && params["host_conn_server"] != true {
+                    assert!(params.get("conn_server").is_none());
                     assert_eq!(params["provider_cli"], true);
                     assert_eq!(params["roles"], json!([]));
                     return Ok(
-                        json!({"roles":{}, "provider_cli_problem":"conn.host_station_busy",
+                        json!({"roles":{}, "provider_cli_problem":"conn.host_conn_server_busy",
                             "state":{"node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
                                 "conn_server_observation":{"install":"missing","provider_cli_pending":true,
                                     "host":{"active":"older","healthy":true,"outcome":"ready"}}}
                         }),
                     );
                 }
-                let pin: ConnServerPin = serde_json::from_value(params["station"].clone()).unwrap();
+                let pin: ConnServerPin =
+                    serde_json::from_value(params["conn_server"].clone()).unwrap();
                 assert_eq!(pin.validate(), Ok(()));
                 assert_eq!(pin.identity.sha256, "8".repeat(64));
-                assert_eq!(params["host_station"], true);
+                assert_eq!(params["host_conn_server"], true);
                 let roles = if node == "mixed" {
                     assert_eq!(params["roles"], json!(["app-dev"]));
                     json!({"app-dev":{"status":"converged"}})
@@ -2396,15 +2388,17 @@ pub(super) mod tests {
                             "host":{"active":active,"healthy":true,"outcome":outcome}}
                     }});
                     if deferred {
-                        receipt["host_station_problem"] = json!("conn.host_station_busy");
+                        receipt["host_conn_server_problem"] = json!("conn.host_conn_server_busy");
                     }
                     Ok(receipt)
                 } else if node == "failed" {
                     Ok(
-                        json!({"roles":roles,"host_station_error":"conn.host_station_restart_failed"}),
+                        json!({"roles":roles,"host_conn_server_error":"conn.host_conn_server_restart_failed"}),
                     )
                 } else {
-                    Ok(json!({"roles":roles,"host_station_problem":"conn.host_station_busy"}))
+                    Ok(
+                        json!({"roles":roles,"host_conn_server_problem":"conn.host_conn_server_busy"}),
+                    )
                 }
             });
             state.bus = Arc::new(
@@ -2556,7 +2550,7 @@ pub(super) mod tests {
         let done = finished(&state, &repair.admitted_operations[0].1.to_string()).await;
         assert_eq!(
             done["result"]["nodes"]["reload"]["problems"],
-            json!(["conn.host_station_busy"])
+            json!(["conn.host_conn_server_busy"])
         );
         let wait = rollout_pass(&state, &backoff, now).await;
         assert_eq!(wait.retry_after, Some(BACKOFF_INITIAL));
@@ -2911,7 +2905,7 @@ pub(super) mod tests {
             let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
                 action::NODE_CONVERGE => {
                     let identity = params
-                        .get("station")
+                        .get("conn_server")
                         .and_then(|v| serde_json::from_value::<ConnServerPin>(v.clone()).ok())
                         .map(|pin| pin.identity)
                         .expect("Conn Server pin");
@@ -2924,7 +2918,7 @@ pub(super) mod tests {
                             "tools": {},
                             "settings": "s",
                             "role_settings": orbit_proto::RoleSettings::default().digest(),
-                            "station": identity.digest(),
+                            "conn_server": identity.digest(),
                             "conn_server_observation": {
                                 "install": "current",
                                 "active": identity.sha256,

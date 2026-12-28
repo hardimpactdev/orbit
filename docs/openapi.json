@@ -44886,12 +44886,12 @@
         "required": [
           "surface"
         ],
-        "description": "The lookup context a capture surface sends: exactly one of `origin` (`chrome`, `commander_browser`), `app_bundle_id` (`native_app`) or `panel_id` (`conn_panel`), as its `surface` requires; the others must be missing. Never capture contents, a screenshot, selected text or a full URL.",
+        "description": "The lookup context a capture surface sends: exactly one of `origin` (`chrome`, `conn_browser`), `app_bundle_id` (`native_app`) or `panel_id` (`conn_panel`), as its `surface` requires; the others must be missing. Never capture contents, a screenshot, selected text or a full URL.",
         "properties": {
           "origin": {
             "type": "string",
             "maxLength": 261,
-            "description": "Required for `chrome` and `commander_browser`, and refused otherwise. A canonical HTTPS origin: `https://` and a lowercase host name of at least two labels of letters, digits and `-`, with no port, credentials, path, query, fragment, IP address or wildcard.",
+            "description": "Required for `chrome` and `conn_browser`, and refused otherwise. A canonical HTTPS origin: `https://` and a lowercase host name of at least two labels of letters, digits and `-`, with no port, credentials, path, query, fragment, IP address or wildcard.",
             "example": "https://ludix.test"
           },
           "app_bundle_id": {
@@ -44910,7 +44910,7 @@
             "type": "string",
             "enum": [
               "chrome",
-              "commander_browser",
+              "conn_browser",
               "native_app",
               "conn_panel"
             ],
@@ -45251,14 +45251,14 @@
                 "type": "string",
                 "enum": [
                   "chrome",
-                  "commander_browser",
+                  "conn_browser",
                   "native_app",
                   "conn_panel"
                 ]
               },
               "origin": {
                 "type": "string",
-                "description": "The canonical HTTPS origin, for `chrome` and `commander_browser`."
+                "description": "The canonical HTTPS origin, for `chrome` and `conn_browser`."
               },
               "app_bundle_id": {
                 "type": "string",

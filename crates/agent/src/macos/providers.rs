@@ -25,23 +25,23 @@ use orbit_proto::provider_cli::HostUse;
 use launchd::{Job, Manager};
 
 /// Only for running work. Every other reason to leave a Conn Server alone has its own code.
-const BUSY: &str = "conn.host_station_busy";
+const BUSY: &str = "conn.host_conn_server_busy";
 /// The definition or the process is not the one this pass started with, or launchd runs another one.
-const CHANGED: &str = "conn.host_station_changed";
-const NOT_RUNNING: &str = "conn.host_station_not_running";
-const UNREACHABLE: &str = "conn.host_station_unreachable";
+const CHANGED: &str = "conn.host_conn_server_changed";
+const NOT_RUNNING: &str = "conn.host_conn_server_not_running";
+const UNREACHABLE: &str = "conn.host_conn_server_unreachable";
 /// The configured listen address is not an IPv4 address of this Mac.
-const ADDRESS: &str = "conn.host_station_address_invalid";
+const ADDRESS: &str = "conn.host_conn_server_address_invalid";
 const IDENTITY: &str = "conn.environment_mismatch";
-const DISABLED: &str = "conn.host_station_launchd_disabled";
-const UNSUPPORTED: &str = "conn.host_station_launchd_unsupported";
+const DISABLED: &str = "conn.host_conn_server_launchd_disabled";
+const UNSUPPORTED: &str = "conn.host_conn_server_launchd_unsupported";
 /// A `PathState` condition does not hold, so launchd would not start the job again.
-const CONDITION: &str = "conn.host_station_launchd_condition_unmet";
-const RESTART: &str = "conn.host_station_restart_failed";
+const CONDITION: &str = "conn.host_conn_server_launchd_condition_unmet";
+const RESTART: &str = "conn.host_conn_server_restart_failed";
 /// The server changed during the idle check, which proves neither idle nor running work.
-const INCONCLUSIVE: &str = "conn.host_station_check_inconclusive";
-const CHECK_FAILED: &str = "conn.host_station_check_failed";
-const UNAVAILABLE: &str = "conn.host_station_unavailable";
+const INCONCLUSIVE: &str = "conn.host_conn_server_check_inconclusive";
+const CHECK_FAILED: &str = "conn.host_conn_server_check_failed";
+const UNAVAILABLE: &str = "conn.host_conn_server_unavailable";
 const PENDING: &str = "conn.provider_refresh_pending";
 const INSTALL: &str = orbit_proto::provider_cli::INSTALL_FAILED;
 /// Where a Mac host's provider CLIs live.

@@ -47,24 +47,24 @@ pub fn is_valid_sha256(sha256: &str) -> bool {
 /// Returns a static error message (never echoing the URL) when validation fails.
 pub fn validate_url(url: &str) -> Result<(), &'static str> {
     if url.is_empty() || url.len() > MAX_CONN_SERVER_URL_BYTES {
-        return Err("station.url must be a non-empty HTTPS URL within the length limit");
+        return Err("conn_server.url must be a non-empty HTTPS URL within the length limit");
     }
     if url
         .bytes()
         .any(|b| !b.is_ascii() || b <= b' ' || b == 0x7f || b == b'"' || b == b'\\')
     {
-        return Err("station.url contains invalid characters");
+        return Err("conn_server.url contains invalid characters");
     }
     let Some(rest) = url.strip_prefix("https://") else {
-        return Err("station.url must use the https scheme");
+        return Err("conn_server.url must use the https scheme");
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return Err("station.url must have a host without embedded credentials");
+        return Err("conn_server.url must have a host without embedded credentials");
     }
     let (host, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
         let Some((ipv6, after)) = inner.split_once(']') else {
-            return Err("station.url has an invalid bracketed host");
+            return Err("conn_server.url has an invalid bracketed host");
         };
         if ipv6.is_empty()
             || (!after.is_empty()
@@ -72,19 +72,19 @@ pub fn validate_url(url: &str) -> Result<(), &'static str> {
                     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
                 }))
         {
-            return Err("station.url has an invalid host or port");
+            return Err("conn_server.url has an invalid host or port");
         }
         (ipv6, true)
     } else if let Some((host, port)) = authority.split_once(':') {
         if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("station.url has an invalid port");
+            return Err("conn_server.url has an invalid port");
         }
         (host, false)
     } else {
         (authority, false)
     };
     if host.is_empty() {
-        return Err("station.url must specify a host");
+        return Err("conn_server.url must specify a host");
     }
     validate_host(host, bracketed)?;
     Ok(())
@@ -93,22 +93,22 @@ pub fn validate_url(url: &str) -> Result<(), &'static str> {
 fn validate_host(host: &str, bracketed: bool) -> Result<(), &'static str> {
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() || normalized == "localhost" || normalized.ends_with(".localhost") {
-        return Err("station.url host is not allowed");
+        return Err("conn_server.url host is not allowed");
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
-            return Err("station.url host is not allowed");
+            return Err("conn_server.url host is not allowed");
         }
         return Ok(());
     }
     if bracketed {
-        return Err("station.url has an invalid IPv6 literal");
+        return Err("conn_server.url has an invalid IPv6 literal");
     }
     // Reject non-canonical numeric IPv4 forms (e.g. `127.1`, `0177.0.0.1`, `0x7f000001`,
     // `2130706433`) where the final label starts with a digit; valid DNS TLDs start with a letter.
     let last_label = normalized.rsplit('.').next().unwrap_or("");
     if last_label.starts_with(|c: char| c.is_ascii_digit()) {
-        return Err("station.url host is not allowed");
+        return Err("conn_server.url host is not allowed");
     }
     Ok(())
 }
@@ -169,14 +169,14 @@ impl ConnServerIdentity {
     /// Returns a human-readable validation message naming the failing field.
     pub fn validate(&self) -> Result<(), String> {
         if !is_valid_commit(&self.commit) {
-            return Err("station.commit must be a 40-character lowercase hex SHA".into());
+            return Err("conn_server.commit must be a 40-character lowercase hex SHA".into());
         }
         if !is_valid_sha256(&self.sha256) {
-            return Err("station.sha256 must be a 64-character lowercase hex SHA-256".into());
+            return Err("conn_server.sha256 must be a 64-character lowercase hex SHA-256".into());
         }
         if self.bytes == 0 || self.bytes > MAX_CONN_SERVER_BYTES {
             return Err(format!(
-                "station.bytes must be between 1 and {MAX_CONN_SERVER_BYTES}"
+                "conn_server.bytes must be between 1 and {MAX_CONN_SERVER_BYTES}"
             ));
         }
         Ok(())
@@ -354,7 +354,7 @@ mod tests {
             },
         );
         report.host = Some(HostConnServerObservation {
-            active: Some("0.7.7-station-4ca9442a0171".into()),
+            active: Some("0.7.7".into()),
             healthy: true,
             outcome: HostConnServerOutcome::Deferred,
         });
@@ -455,7 +455,7 @@ mod tests {
     fn pin_serializes_flat_validates_https_url_and_redacts_debug() {
         let pin = ConnServerPin {
             identity: valid_identity(),
-            url: "https://s3.example.test/builds/orbit-station.tar.gz?X-Amz-Signature=supersecret"
+            url: "https://s3.example.test/builds/conn-server.tar.gz?X-Amz-Signature=supersecret"
                 .into(),
         };
         assert_eq!(pin.validate(), Ok(()));
@@ -470,7 +470,7 @@ mod tests {
 
         let dbg = format!("{pin:?}");
         assert!(!dbg.contains("supersecret"), "{dbg}");
-        assert!(dbg.contains("https://s3.example.test/builds/orbit-station.tar.gz?[REDACTED]"));
+        assert!(dbg.contains("https://s3.example.test/builds/conn-server.tar.gz?[REDACTED]"));
 
         for bad_url in [
             "",
@@ -481,21 +481,21 @@ mod tests {
             "https://s3.example.test/has space.tar.gz",
             "https://s3.example.test/has\nnewline.tar.gz",
             "https://s3.example.test/caf\u{00e9}.tar.gz",
-            "https://localhost/station.tar.gz",
-            "https://LOCALHOST./station.tar.gz",
-            "https://sub.localhost/station.tar.gz",
-            "https://127.0.0.1/station.tar.gz",
-            "https://127.0.0.2:8443/station.tar.gz",
-            "https://127.1/station.tar.gz",
-            "https://0177.0.0.1/station.tar.gz",
-            "https://2130706433/station.tar.gz",
-            "https://0x7f000001/station.tar.gz",
-            "https://0.0.0.0/station.tar.gz",
+            "https://localhost/conn-server.tar.gz",
+            "https://LOCALHOST./conn-server.tar.gz",
+            "https://sub.localhost/conn-server.tar.gz",
+            "https://127.0.0.1/conn-server.tar.gz",
+            "https://127.0.0.2:8443/conn-server.tar.gz",
+            "https://127.1/conn-server.tar.gz",
+            "https://0177.0.0.1/conn-server.tar.gz",
+            "https://2130706433/conn-server.tar.gz",
+            "https://0x7f000001/conn-server.tar.gz",
+            "https://0.0.0.0/conn-server.tar.gz",
             "https://169.254.169.254/latest/meta-data",
-            "https://[::1]/station.tar.gz",
-            "https://[::]/station.tar.gz",
-            "https://[fe80::1]/station.tar.gz",
-            "https://[::ffff:127.0.0.1]/station.tar.gz",
+            "https://[::1]/conn-server.tar.gz",
+            "https://[::]/conn-server.tar.gz",
+            "https://[fe80::1]/conn-server.tar.gz",
+            "https://[::ffff:127.0.0.1]/conn-server.tar.gz",
             "https://[::ffff:169.254.169.254]/latest",
             &format!(
                 "https://s3.example.test/{}",
@@ -510,8 +510,8 @@ mod tests {
 
         // Public IPv4 and IPv6 HTTPS URLs remain allowed.
         for ok_url in [
-            "https://198.51.100.10/station.tar.gz",
-            "https://[2001:db8::1]:443/station.tar.gz",
+            "https://198.51.100.10/conn-server.tar.gz",
+            "https://[2001:db8::1]:443/conn-server.tar.gz",
         ] {
             let mut ok = pin.clone();
             ok.url = ok_url.to_owned();

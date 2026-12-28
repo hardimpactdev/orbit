@@ -116,19 +116,11 @@ pub struct NodeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub development_mail: Option<String>,
     /// The [`crate::conn_server::ConnServerIdentity::digest`] of the active Conn Server installed on this node, when pinned.
-    ///
-    /// A report has it as `station` too, and [`Self::conn_server_observation`] as `former_conn_server_observation`: a Hub that was
-    /// rolled back reads only those, and would take a healthy node of an updated Agent for one without a Conn Server.
-    /// An Agent that has not updated yet reports the former names alone.
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "station")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conn_server: Option<String>,
     /// The host Conn Server install state, its actual active release and each running Instance's reconciliation outcome,
     /// from an Orbit Agent that reports them. [`Self::conn_server`] stays the digest of the verified active release.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "station_observation"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conn_server_observation: Option<crate::conn_server::ConnServerObservation>,
     /// The provider CLIs this machine holds and runs, from an Agent that takes them from the Hub
     /// ([`crate::provider_cli`]). `None` on an earlier Agent and on a machine that runs no provider CLI.
@@ -263,12 +255,6 @@ impl Serialize for NodeState {
         struct Report<'a> {
             #[serde(flatten, serialize_with = "fields")]
             state: &'a NodeState,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            #[serde(rename = "station")]
-            former_conn_server: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            #[serde(rename = "station_observation")]
-            former_conn_server_observation: Option<&'a crate::conn_server::ConnServerObservation>,
             known_roles: &'static [&'static str],
             capabilities: Vec<&'a str>,
         }
@@ -280,8 +266,6 @@ impl Serialize for NodeState {
         }
         Report {
             state: self,
-            former_conn_server: self.conn_server.as_deref(),
-            former_conn_server_observation: self.conn_server_observation.as_ref(),
             known_roles: crate::ROLES,
             capabilities,
         }
@@ -291,19 +275,7 @@ impl Serialize for NodeState {
 
 impl<'de> Deserialize<'de> for NodeState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // One member under both of its names would be a duplicate: the present name wins.
-        let mut report = serde_json::Value::deserialize(deserializer)?;
-        if let Some(members) = report.as_object_mut() {
-            for (present, former) in [
-                ("conn_server", "station"),
-                ("conn_server_observation", "station_observation"),
-            ] {
-                if members.contains_key(present) {
-                    members.remove(former);
-                }
-            }
-        }
-        NodeState::deserialize(report).map_err(serde::de::Error::custom)
+        NodeState::deserialize(deserializer)
     }
 }
 
@@ -787,45 +759,52 @@ mod tests {
         let report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["conn_server"], id.digest());
         assert!(report.get("conn_server_observation").is_none());
-        assert!(report.get("station_observation").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
 
-        // An older Orbit Agent's report: `station` but no `former_conn_server_observation`, `known_roles` or `capabilities`.
+        // An older Orbit Agent's report: no `conn_server_observation`, `known_roles` or `capabilities`.
         let older: NodeState = serde_json::from_value(serde_json::json!({
             "node": "n1",
             "observed_at": "2026-01-01T00:00:00Z",
             "roles": {},
             "tools": {},
             "settings": "s",
-            "station": id.digest(),
+            "conn_server": id.digest(),
         }))
         .unwrap();
         assert_eq!(older.conn_server.as_deref(), Some(id.digest().as_str()));
         assert_eq!(older.conn_server_observation, None);
     }
 
-    /// An Agent that has not updated yet reports the former names: the same Conn Server, so no drift.
+    /// The Conn Server has one name in a report. A member under any other name is unknown and sets nothing.
     #[test]
-    fn a_report_under_the_former_names_reads_the_same() {
+    fn a_report_names_the_conn_server_once() {
         let mut s = state();
         s.conn_server = Some("d".repeat(64));
         s.conn_server_observation =
             Some(serde_json::from_value(serde_json::json!({"install": "current"})).unwrap());
         let mut report = serde_json::to_value(&s).unwrap();
         let members = report.as_object_mut().unwrap();
-        for (present, former) in [
+        let named: Vec<&String> = members
+            .iter()
+            .filter(|(_, value)| {
+                **value == serde_json::json!("d".repeat(64)) || value["install"] == "current"
+            })
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(named, ["conn_server", "conn_server_observation"]);
+
+        for (name, retired) in [
             ("conn_server", "station"),
             ("conn_server_observation", "station_observation"),
         ] {
-            // An updated Agent reports both, which is how a rolled back Hub still reads them.
-            let value = members.remove(present).expect(present);
-            assert_eq!(members[former], value, "{former}");
+            let value = members.remove(name).unwrap();
+            members.insert(retired.into(), value);
         }
-        // That Agent says so by what it does not announce.
-        members.remove("capabilities");
-        let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
-        assert!(!known.supports(crate::PRESENT_NAMES_CAPABILITY));
-        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
+        let read: NodeState = serde_json::from_value(report).unwrap();
+        assert_eq!(
+            (read.conn_server, read.conn_server_observation),
+            (None, None)
+        );
     }
 
     #[test]

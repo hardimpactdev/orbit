@@ -191,8 +191,11 @@ fn host_issue_refuses_when_no_host_conn_server_is_installed_or_usable() {
     let seal = orbit_proto::seal::SealKey::generate();
     let none = FakeHost::default();
     let error = session_issue(&none, &|s, a| script.run(s, a), &params(&seal, ENV)).unwrap_err();
-    assert!(error.starts_with("conn.host_station_missing:"), "{error}");
-    assert_eq!(action_error(error).code(), "conn.host_station_missing");
+    assert!(
+        error.starts_with("conn.host_conn_server_missing:"),
+        "{error}"
+    );
+    assert_eq!(action_error(error).code(), "conn.host_conn_server_missing");
 
     // A descriptor whose binary was pruned, one that could not be read, and one whose state folder names no
     // environment yet: none can serve.
@@ -206,7 +209,10 @@ fn host_issue_refuses_when_no_host_conn_server_is_installed_or_usable() {
         &[("CONN_HOME", "/srv/empty")],
     )));
     let error = session_issue(&broken, &|s, a| script.run(s, a), &params(&seal, ENV)).unwrap_err();
-    assert!(error.starts_with("conn.host_station_missing:"), "{error}");
+    assert!(
+        error.starts_with("conn.host_conn_server_missing:"),
+        "{error}"
+    );
     assert!(error.contains("not an executable file") && error.contains("plutil: bad"));
     assert!(script.calls.borrow().is_empty());
 }
@@ -221,7 +227,10 @@ fn host_issue_refuses_two_conn_servers_serving_one_environment() {
     host.environments
         .insert("/srv/copy/userdata".into(), ENV.to_owned());
     let error = locate(&host, ENV).unwrap_err();
-    assert!(error.starts_with("conn.host_station_ambiguous:"), "{error}");
+    assert!(
+        error.starts_with("conn.host_conn_server_ambiguous:"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -505,7 +514,7 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
         };
         let error = other.cli(&["auth"]).unwrap_err();
         assert!(
-            error.starts_with("conn.host_station_unavailable:"),
+            error.starts_with("conn.host_conn_server_unavailable:"),
             "{error}"
         );
     }
@@ -613,7 +622,10 @@ fn discovery_refuses_unusable_or_ambiguous_conn_servers() {
     let mut broken = mac_host();
     broken.environments.clear();
     let error = discover(&broken).unwrap_err();
-    assert!(error.starts_with("conn.host_station_missing"), "{error}");
+    assert!(
+        error.starts_with("conn.host_conn_server_missing"),
+        "{error}"
+    );
 
     let mut two = mac_host();
     two.descriptors.push(Ok(launch_agent(
@@ -627,7 +639,10 @@ fn discovery_refuses_unusable_or_ambiguous_conn_servers() {
     two.environments
         .insert("/Users/nick/other".into(), OTHER_ENV.to_owned());
     let error = discover(&two).unwrap_err();
-    assert!(error.starts_with("conn.host_station_ambiguous"), "{error}");
+    assert!(
+        error.starts_with("conn.host_conn_server_ambiguous"),
+        "{error}"
+    );
 }
 
 #[test]

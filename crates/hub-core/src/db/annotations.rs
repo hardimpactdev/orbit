@@ -1358,7 +1358,7 @@ mod tests {
                 comment: comment.into(),
                 payload,
             },
-            created_by: "node:station".into(),
+            created_by: "node:conn-server".into(),
             owner: owner("t1"),
             project_id,
             instance_id: None,
@@ -1368,7 +1368,7 @@ mod tests {
 
     fn key(key: &str) -> RequestKey {
         RequestKey {
-            caller: "node:station".into(),
+            caller: "node:conn-server".into(),
             key: key.into(),
         }
     }
@@ -2032,6 +2032,33 @@ mod tests {
         );
         assert_eq!(next.number, 2);
         assert!(next.id > a.id);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_capture_stored_under_the_retired_browser_surface_reads_as_the_present_one() {
+        let p = project("shop", "SHP").await;
+        let mut browser = new(p, "cap-1", "Fix");
+        browser.capture.surface = "commander_browser".into();
+        for capture in [browser, new(p, "cap-2", "Fix")] {
+            created(intake(&capture, None, &NoTasks, Utc::now()).await.unwrap());
+        }
+        sql("DELETE FROM migrations WHERE migration = '2026_12_28_210000_annotation_conn_browser'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        crate::app::migrate().await.unwrap();
+        for (number, surface) in [(1, "conn_browser"), (2, "chrome")] {
+            let stored: Option<String> =
+                sql("SELECT surface FROM annotations WHERE project_id = ?1 AND number = ?2")
+                    .unwrap()
+                    .bind(p)
+                    .bind(number)
+                    .scalar()
+                    .await
+                    .unwrap();
+            assert_eq!(stored.as_deref(), Some(surface));
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

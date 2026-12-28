@@ -167,11 +167,11 @@ mod tests {
         };
         let pin1 = orbit_proto::conn_server::ConnServerPin {
             identity: identity.clone(),
-            url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=first-secret".into(),
+            url: "https://s3.example.test/conn-server.tar.gz?X-Amz-Signature=first-secret".into(),
         };
         let pin2 = orbit_proto::conn_server::ConnServerPin {
             identity: identity.clone(),
-            url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=second-secret".into(),
+            url: "https://s3.example.test/conn-server.tar.gz?X-Amz-Signature=second-secret".into(),
         };
         let s1 = base.with_conn_server_pin(&pin1);
         // A pinned Conn Server installs on app-dev only.

@@ -627,9 +627,8 @@ mod tests {
             "Conn iOS / iOS core and Swift (macos-arm64)",
             "Conn Server checks / lint",
             "Conn checks / lint",
-            "Linux Station archive / Linux Station archive",
-            "Linux Station archive / Linux Station reproducibility",
             "Linux Conn Server archive / Linux Conn Server archive",
+            "Linux Conn Server archive / Linux Conn Server reproducibility",
         ] {
             assert!(!aggregate(name), "{name}");
         }

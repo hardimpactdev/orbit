@@ -23,7 +23,7 @@ sequenceDiagram
     %%> What it does:
     %%> - `unassigned`: the task never reserved a task instance (`backlog`, or `todo` before a start or while `start_waiting`)
     %%> - `creating`: the task reserved its task instance and creation has not finished. This includes the time after the restricted copy exists in the Project under the reserved name and before the start records it on the task: the read finds it by Project and name (same Project, restricted, not production, same node when the binding names one). A copy that failed reads `failed`, a copy being destroyed reads `removing`
-    %%> - an unbound copy grants nothing: `hub.instance_id` is null, `power`, `setup` and `station` stay `unknown`, no `wake` is offered, and `task:wake` refuses it. Reads still send nothing to the node and open no session
+    %%> - an unbound copy grants nothing: `hub.instance_id` is null, `power`, `setup` and `conn_server` stay `unknown`, no `wake` is offered, and `task:wake` refuses it. Reads still send nothing to the node and open no session
     %%> - `hub.instance_id` names the verified task instance that `instance_state` describes (the Instance bound to the task whose Project, name, node, restricted and non-production facts match). It is null for `unassigned`, `missing`, `unknown`, an unbound copy, and a caller without Hub access. The field is additive
     %%> - `asleep`: the task instance is active and recorded asleep, and no task wake is requested or running
     %%> - `waking`: a task wake is requested or its `tasks.wake` Operation runs, whether a step or `task:wake` asked for it. An Operation that holds the task instance for anything else (a sleep, a deploy, a clone) is never `waking`

@@ -48,7 +48,7 @@ impl DnsBinaryPin {
             return Err("dns.sha256 must be a 64-character lowercase hex digest".into());
         }
         crate::conn_server::validate_url(&self.url)
-            .map_err(|message| message.replacen("station.url", "dns.url", 1))
+            .map_err(|message| message.replacen("conn_server.url", "dns.url", 1))
     }
 }
 

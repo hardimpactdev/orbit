@@ -306,7 +306,7 @@ async fn annotation_on(capture_id: &str, thread: &str, task_id: Option<i64>) -> 
             )
             .unwrap(),
         },
-        created_by: "node:station".into(),
+        created_by: "node:conn-server".into(),
         owner: owner(thread),
         project_id: project,
         instance_id: None,
