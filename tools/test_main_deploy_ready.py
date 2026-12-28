@@ -62,6 +62,7 @@ class PlannerTests(unittest.TestCase):
     def setUp(self):
         self.deadline = gate.time.monotonic() + 900
         self.addCleanup(gate.releases.cache_clear)
+        self.addCleanup(gate.current_releases.cache_clear)
 
     def test_only_exact_historical_declaration_enables_releases_only(self):
         for declaration, extra in [
@@ -174,15 +175,36 @@ class PlannerTests(unittest.TestCase):
                 with fake_git({OLD: output}), self.assertRaises(error):
                     gate.releases(OLD, self.deadline)
 
+    def test_required_release_job_names_match_ci_workflow(self):
+        ci_yml = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text()
+        for job_name in (*gate.REQUIRED_RELEASE_JOBS, gate.DARWIN_AGENT_JOB):
+            with self.subTest(job_name=job_name):
+                self.assertIn(f"name: {job_name}\n", ci_yml)
+
+    def test_current_releases_returns_none_on_error_and_all_releases_fails_closed(self):
+        for completed in [
+            subprocess.CompletedProcess(["plan.py"], 1, stdout="", stderr="boom"),
+            subprocess.CompletedProcess(["plan.py"], 0, stdout="releases=not json\n", stderr=""),
+            subprocess.CompletedProcess(["plan.py"], 0, stdout="releases=[1]\n", stderr=""),
+            subprocess.CompletedProcess(["plan.py"], 0, stdout="rust=true\n", stderr=""),
+        ]:
+            with self.subTest(stdout=completed.stdout, rc=completed.returncode):
+                gate.current_releases.cache_clear()
+                with patch.object(subprocess, "run", return_value=completed):
+                    self.assertIsNone(gate.current_releases(OLD, self.deadline))
+                    self.assertEqual(gate.all_releases(OLD, self.deadline), list(gate.SUPPLEMENT_BINARIES))
+
 
 class DeploymentTests(unittest.TestCase):
     def setUp(self):
         self.recent_runs = []
         self.sha_runs = {}
+        self.run_jobs = {}
         self.release_responses = None
         self.api_paths = []
+        self.addCleanup(gate.current_releases.cache_clear)
 
-        def fake_api(path):
+        def fake_api(path, *args):
             self.api_paths.append(path)
             if path == "releases/tags/builds-main":
                 if self.release_responses is not None:
@@ -192,15 +214,28 @@ class DeploymentTests(unittest.TestCase):
                     return result
                 return {"id": 42}
             if path == "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100":
+                if isinstance(self.recent_runs, BaseException):
+                    raise self.recent_runs
                 if callable(self.recent_runs):
                     return {"workflow_runs": self.recent_runs()}
                 return {"workflow_runs": list(self.recent_runs)}
             if path.startswith("actions/workflows/ci.yml/runs?head_sha="):
                 sha = path.split("head_sha=", 1)[1].split("&", 1)[0]
                 runs = self.sha_runs.get(sha, [])
+                if isinstance(runs, BaseException):
+                    raise runs
                 if callable(runs):
                     runs = runs()
                 return {"workflow_runs": list(runs)}
+            if path.startswith("actions/runs/") and "/attempts/" in path and path.endswith("/jobs?per_page=100"):
+                parts = path.split("/")
+                key = (int(parts[2]), int(parts[4]))
+                jobs = self.run_jobs.get(key, [])
+                if isinstance(jobs, BaseException):
+                    raise jobs
+                if callable(jobs):
+                    jobs = jobs()
+                return [{"jobs": list(jobs)}]
             raise AssertionError(f"unexpected api path: {path}")
 
         self.api = self.enterContext(patch.object(gate.github, "api", side_effect=fake_api))
@@ -209,6 +244,9 @@ class DeploymentTests(unittest.TestCase):
         self.sleep = self.enterContext(patch.object(gate.time, "sleep", side_effect=self.advance))
         self.plan = self.enterContext(patch.object(gate, "releases", side_effect=lambda sha, deadline:
                                                     [HUB] if sha == OLD else []))
+        self.current_plan = self.enterContext(patch.object(
+            gate, "current_releases", side_effect=lambda sha, deadline: self.plan(sha, deadline)
+        ))
 
     def advance(self, seconds):
         self.clock.return_value += seconds
@@ -409,34 +447,260 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(gate.missing_pairs(CHAIN, archive + agent, 900), {})
         self.assertEqual(gate.missing_pairs(CHAIN, archive[:1] + pair(HUB, HEAD)[1:] + agent, 900), {HUB: 3})
 
-    def test_an_earlier_push_still_building_never_replaces_this_pushs_build(self):
-        # PARENT changed the Agent, passed its checks and is building it. HEAD changed only the Hub. Should PARENT fail
-        # after all, only HEAD can still publish an Agent for itself.
-        self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
-        self.sha_runs = {PARENT: self.recent_runs}
-        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+    def emit_plan(self, assets, env, chain=CHAIN):
+        self.assets.return_value = assets
+        out, err = io.StringIO(), io.StringIO()
+        with (patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out),
+              contextlib.redirect_stderr(err),
+              patch.object(gate.publishing, "enabled", return_value=True),
+              patch.object(subprocess, "check_output", return_value="\n".join(chain))):
+            gate.emit_supplement_plan()
+        return dict(line.split("=", 1) for line in out.getvalue().splitlines()), err.getvalue()
+
+    def test_active_compatible_ancestor_skips_redundant_supplement(self):
+        # PARENT changed orbit-agent and is actively building it across its lifecycle. HEAD changed
+        # only orbit-hub, so HEAD must not queue a redundant orbit-agent rebuild on orbit-linux-release.
         dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                for ext in ("", ".sha256")]
         env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
                "GITHUB_SHA": HEAD}
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
 
-        def plan(assets):
-            self.assets.return_value = assets
-            out = io.StringIO()
-            with (patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out),
-                  patch.object(gate.publishing, "enabled", return_value=True),
-                  patch.object(subprocess, "check_output", return_value="\n".join(CHAIN))):
-                gate.emit_supplement_plan()
-            return dict(line.split("=", 1) for line in out.getvalue().splitlines())
+        for label, status, jobs in [
+            ("queued-before-jobs", "queued", []),
+            ("building-before-verdict", "in_progress", [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": None},
+                {"name": "Build orbit-agent for macOS", "conclusion": None},
+            ]),
+            ("publishing-after-verdict", "in_progress", [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Checks verdict", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": "success"},
+                {"name": "Build orbit-agent for macOS", "conclusion": "success"},
+                {"name": "Publish main builds", "conclusion": None},
+            ]),
+        ]:
+            with self.subTest(stage=label):
+                self.api_paths.clear()
+                self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT, "status": status}]
+                self.run_jobs = {(7, 1): jobs}
+                outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [HUB])
+                self.assertEqual((outputs["hub_changed"], outputs["agent_changed"], outputs["supplement_agent_base"]),
+                                 ("true", "false", ""))
+                self.assertIn(f"skipping {AGENT} supplement; active ancestor run 7 at {PARENT}", err)
 
-        building = plan(OLD_PAIRS + dns)
-        self.assertEqual(json.loads(building["releases"]), [HUB, AGENT])
-        self.assertEqual((building["agent_changed"], building["supplement_agent_base"]), ("true", OLD))
-        self.assertFalse([p for p in self.api_paths if "runs" in p], "the plan asked for other runs")
-        # Once PARENT published its pair, it is not built again.
-        published = plan(OLD_PAIRS + dns + pair(AGENT, PARENT))
-        self.assertEqual(json.loads(published["releases"]), [HUB])
-        self.assertEqual(published["agent_changed"], "false")
+        # Once PARENT publishes its pair to builds-main, no workflow-runs lookup is needed at all.
+        self.api_paths.clear()
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns + pair(AGENT, PARENT), env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertEqual(outputs["agent_changed"], "false")
+        self.assertFalse([p for p in self.api_paths if "runs" in p])
+
+    def test_active_compatible_ancestor_skips_dns_supplement(self):
+        dns_old = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+                   for ext in ("", ".sha256")]
+        self.plan.side_effect = lambda sha, deadline: []
+        self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
+        self.recent_runs = [{"id": 12, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+        self.run_jobs = {(12, 1): [
+            {"name": "Plan", "conclusion": "success"},
+            {"name": "Build Linux release binaries", "conclusion": None},
+            {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
+        ]}
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+        outputs, err = self.emit_plan(pair(HUB, HEAD) + pair(AGENT, HEAD) + dns_old, env)
+        self.assertEqual(json.loads(outputs["releases"]), [])
+        self.assertEqual(outputs["dns_changed"], "false")
+        self.assertIn(f"skipping orbit-dns supplement; active ancestor run 12 at {PARENT}", err)
+
+    def test_self_heal_when_boundary_ancestor_failed_or_cancelled(self):
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT,
+                                     "status": "completed", "conclusion": conclusion}]
+                self.sha_runs = {PARENT: list(self.recent_runs)}
+                outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [AGENT])
+                self.assertEqual((outputs["agent_changed"], outputs["supplement_agent_base"]), ("true", OLD))
+
+    def test_active_ancestor_with_failed_release_path_job_still_supplements(self):
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+        cases = [
+            (HUB, [{"name": "Plan", "conclusion": "failure"}], True),
+            (HUB, [{"name": "Checks verdict", "conclusion": "failure"}], True),
+            (HUB, [{"name": "Checks verdict", "conclusion": "cancelled"}], True),
+            (HUB, [{"name": "Build Linux release binaries", "conclusion": "failure"}], True),
+            (HUB, [{"name": "Build Linux release binaries", "conclusion": "timed_out"}], True),
+            (HUB, [{"name": "Build Linux release binaries", "conclusion": "skipped"}], True),
+            (HUB, [{"name": "Publish main builds", "conclusion": "failure"}], True),
+            (HUB, [{"name": "Publish main builds", "conclusion": "skipped"}], True),
+            # `publish` requires release-agent-darwin to succeed or skip, so a failed Darwin build blocks Hub too.
+            (HUB, [{"name": "Build orbit-agent for macOS", "conclusion": "failure"}], True),
+            (HUB, [{"name": "Build orbit-agent for macOS", "conclusion": "cancelled"}], True),
+            # Skipped Darwin agent is normal for Hub-only pushes, but means Agent was not planned.
+            (HUB, [{"name": "Build orbit-agent for macOS", "conclusion": "skipped"}], False),
+            (AGENT, [{"name": "Build orbit-agent for macOS", "conclusion": "skipped"}], True),
+            (AGENT, [{"name": "Build orbit-agent for macOS", "conclusion": "failure"}], True),
+        ]
+        for binary, jobs, should_supplement in cases:
+            with self.subTest(binary=binary, jobs=jobs):
+                self.plan.side_effect = lambda sha, deadline, b=binary: [b] if sha == OLD else []
+                self.recent_runs = [{"id": 15, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+                self.sha_runs = {PARENT: list(self.recent_runs)}
+                self.run_jobs = {(15, 1): jobs}
+                outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [binary] if should_supplement else [])
+
+    def test_failed_ancestor_not_masked_by_newer_active_push(self):
+        # Chain: C (HEAD, docs-only) -> B (still active) -> A (changed Hub and already failed) -> OLD.
+        c, b, a, old = "c0000001", "b0000001", "a0000001", OLD
+        chain = [c, b, a, old]
+        dns = [{"name": f"orbit-dns-{c}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": c}
+
+        # Case 1: B is docs-only and still active; A changed Hub and failed. B must not mask A.
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == old else []
+        self.recent_runs = [
+            {"id": 21, "run_attempt": 1, "head_sha": b, "status": "in_progress"},
+            {"id": 20, "run_attempt": 1, "head_sha": a, "status": "completed", "conclusion": "failure"},
+        ]
+        self.sha_runs = {b: [self.recent_runs[0]], a: [self.recent_runs[1]]}
+        self.run_jobs = {(21, 1): [{"name": "Plan", "conclusion": "success"}]}
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertEqual(outputs["hub_changed"], "true")
+
+        # Case 2: B changed Agent (active and healthy) while A changed Hub (failed).
+        # C must self-heal Hub without wastefully rebuilding B's active Agent.
+        def hub_at_a_agent_at_b(sha, deadline):
+            if sha == old:
+                return [HUB, AGENT]
+            if sha == a:
+                return [AGENT]
+            return []
+
+        self.plan.side_effect = hub_at_a_agent_at_b
+        self.run_jobs = {(21, 1): [
+            {"name": "Plan", "conclusion": "success"},
+            {"name": "Build Linux release binaries", "conclusion": None},
+            {"name": "Build orbit-agent for macOS", "conclusion": None},
+        ]}
+        outputs, err = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertEqual((outputs["hub_changed"], outputs["agent_changed"], outputs["supplement_agent_base"]),
+                         ("true", "false", ""))
+        self.assertIn(f"skipping {AGENT} supplement; active ancestor run 21 at {b}", err)
+
+        # Case 3: Both A and B changed Hub; B failed while A is still active. A is incompatible with C,
+        # so C must supplement Hub.
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (old, a) else []
+        self.recent_runs = [
+            {"id": 23, "run_attempt": 1, "head_sha": b, "status": "completed", "conclusion": "failure"},
+            {"id": 22, "run_attempt": 1, "head_sha": a, "status": "in_progress"},
+        ]
+        self.sha_runs = {b: [self.recent_runs[0]], a: [self.recent_runs[1]]}
+        self.run_jobs = {(22, 1): [{"name": "Plan", "conclusion": "success"}]}
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+
+    def test_own_commit_changes_are_never_removed_by_active_ancestor(self):
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (OLD, PARENT) else []
+        self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+        env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
+               "GITHUB_SHA": HEAD}
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertEqual(outputs["hub_changed"], "true")
+        self.assertFalse([p for p in self.api_paths if "runs" in p])
+
+    def test_active_boundary_ancestor_recovered_via_head_sha_on_branch_listing_lag(self):
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+
+        # Branch listing omits PARENT completely; direct head_sha lookup recovers it.
+        self.recent_runs = []
+        self.sha_runs = {PARENT: [{"id": 9, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]}
+        self.run_jobs = {(9, 1): [{"name": "Plan", "conclusion": "success"}]}
+        outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [])
+        self.assertEqual(outputs["agent_changed"], "false")
+        self.assertIn(f"skipping {AGENT} supplement; active ancestor run 9 at {PARENT}", err)
+
+        # Branch listing only shows an unhealthy run 9; head_sha lookup finds a healthy rerun 10
+        # without re-fetching jobs for run 9.
+        self.api_paths.clear()
+        unhealthy = {"id": 9, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}
+        healthy = {"id": 10, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}
+        self.recent_runs = [unhealthy]
+        self.sha_runs = {PARENT: [unhealthy, healthy]}
+        self.run_jobs = {
+            (9, 1): [{"name": "Checks verdict", "conclusion": "failure"}],
+            (10, 1): [{"name": "Plan", "conclusion": "success"}],
+        }
+        outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [])
+        self.assertEqual(self.api_paths.count("actions/runs/9/attempts/1/jobs?per_page=100"), 1)
+        self.assertIn(f"skipping {AGENT} supplement; active ancestor run 10 at {PARENT}", err)
+
+    def test_active_ancestor_check_failures_fail_closed(self):
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+
+        # 1. recent_push_runs API error -> fails closed and supplements Hub.
+        self.recent_runs = subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)")
+        outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertIn("could not check active ancestor runs", err)
+
+        # 2. attempt_jobs malformed payload -> fails closed and supplements Hub.
+        self.recent_runs = [{"id": 30, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+        self.run_jobs = {(30, 1): gate.github.Malformed("unexpected jobs schema")}
+        outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertIn("could not check active ancestor runs", err)
+
+        # 3. current_releases returns None (planner failure) -> fails closed without raising.
+        self.run_jobs = {(30, 1): [{"name": "Plan", "conclusion": "success"}]}
+        self.current_plan.side_effect = lambda sha, deadline: None
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+
+        # 4. Active run missing valid id/attempt -> ignored, fails closed.
+        self.current_plan.side_effect = lambda sha, deadline: self.plan(sha, deadline)
+        self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
+        self.sha_runs = {PARENT: list(self.recent_runs)}
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+
+        # 5. Deadline timeout during active ancestor check -> fails closed instead of aborting Plan.
+        def expired(_chain, _candidates, _deadline):
+            raise SystemExit("builds-main: timed out checking orbit-hub")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rels, pkgs, gw, ag, dns_changed, _ = gate.supplement_plan(
+                CHAIN, OLD_PAIRS + dns, [], {}, False, False, False, 900, active_builds=expired
+            )
+        self.assertEqual(rels, [HUB])
+        self.assertEqual(pkgs, {HUB: HUB})
+        self.assertTrue(gw)
+        self.assertFalse(ag or dns_changed)
+        self.assertIn("could not check active ancestor runs", err.getvalue())
 
     def test_supplement_plan_leaves_compatible_pairs_unchanged(self):
         dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
