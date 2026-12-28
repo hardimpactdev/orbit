@@ -641,13 +641,14 @@ async fn orbit_waits_for_its_actions_aggregate_on_both_merge_paths() {
                 gh.actions = vec![PASS, ("proofs-spike", "in_progress", None), ("traffic", "completed", Some("failure"))];
             }
             let reads = github.lock().unwrap().ci_reads;
-            assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
-            // The admission read reused exactly this pass's runs and statuses.
-            assert_eq!(github.lock().unwrap().ci_reads, reads + 2);
             if direct {
-                assert_eq!(merges(&github), [(61, HEAD.to_owned())]);
-                assert!(enqueues(&github).is_empty());
+                // Without its queue even a green head never merges, and no Operation starts.
+                denied(&app, &github, task, "tasks.pr_merge.orbit_queue").await;
             } else {
+                assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
+                // The checks before the Operation reused this pass's runs and statuses. Right before the queue request
+                // they were read once more.
+                assert_eq!(github.lock().unwrap().ci_reads, reads + 4);
                 tick().await;
                 assert_eq!(enqueues(&github), [61]);
                 assert!(merges(&github).is_empty());
@@ -1457,4 +1458,563 @@ async fn reopening_same_head_clears_permanent_refusal_even_if_next_attempt_fails
         assert_eq!(after["data"]["problem"], Value::Null, "{after}");
     })
     .await;
+}
+
+/// Every way a pull request of Orbit's own repository reaches admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Manual,
+    Published,
+    Event,
+    Sweep,
+    Dependency,
+    Trusted,
+    App,
+}
+
+/// A change that must keep a pull request out: of GitHub, or of the Hub's records with the statement that ends it.
+#[derive(Clone, Copy)]
+enum Change {
+    GitHub(fn(&mut GitHub)),
+    Hub(&'static str, &'static str),
+}
+
+const AUTO_MERGE_OFF: Change = Change::Hub(
+    "UPDATE task_project_settings SET auto_merge = 'off'",
+    "UPDATE task_project_settings SET auto_merge = 'on'",
+);
+const NO_DEFAULT: Change = Change::Hub(
+    "UPDATE projects SET default_branch = NULL",
+    "UPDATE projects SET default_branch = 'main'",
+);
+const OTHER_DEFAULT: Change = Change::Hub(
+    "UPDATE projects SET default_branch = 'release'",
+    "UPDATE projects SET default_branch = 'main'",
+);
+const OTHER_REPOSITORY: Change = Change::Hub(
+    "UPDATE projects SET repository_identity = 'github.com/acme/probe-project'",
+    "UPDATE projects SET repository_identity = 'github.com/hardimpactdev/orbit'",
+);
+/// Only a reviewer's approval counts.
+const NO_APPROVAL: Change = Change::Hub(
+    "UPDATE task_agents SET role = 'implementer'",
+    "UPDATE task_agents SET role = 'reviewer'",
+);
+const HELD: Change = Change::Hub(
+    "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason)
+     SELECT p.id, n.number, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'MANUAL'
+     FROM projects p, (SELECT 61 AS number UNION SELECT 70) n WHERE true
+     ON CONFLICT (project_id, pull_request) DO UPDATE SET
+        dequeued_sha = excluded.dequeued_sha, dequeued_reason = excluded.dequeued_reason",
+    "UPDATE task_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL",
+);
+
+fn retarget(github: &mut GitHub) {
+    for pull in github.pulls.values_mut() {
+        pull["base"]["ref"] = json!("release");
+    }
+}
+
+fn redraft(github: &mut GitHub) {
+    for pull in github.pulls.values_mut() {
+        pull["draft"] = json!(true);
+    }
+}
+
+fn push(github: &mut GitHub) {
+    github.moved_green = true;
+    for pull in github.pulls.values_mut() {
+        pull["head"]["sha"] = json!(MOVED);
+    }
+}
+
+fn reopen_as_alice(github: &mut GitHub) {
+    for pull in github.pulls.values_mut() {
+        pull["user"] = json!({"id": 19, "login": "alice", "type": "User"});
+    }
+}
+
+fn no_queue(github: &mut GitHub) {
+    github.no_merge_queue = true;
+}
+
+fn other_queue(github: &mut GitHub) {
+    github.target_patch = vec![("/node/mergeQueue/id", json!("MQ_2"))];
+}
+
+async fn sql(statement: &'static str) {
+    db::sql(statement).unwrap().statement().await.unwrap();
+}
+
+struct Orbit<'a> {
+    app: &'a Application,
+    github: &'a MockGitHub,
+    s: TestState,
+    entry: Entry,
+    task: Option<i64>,
+    number: u64,
+    /// The pull requests as an eligible admission finds them.
+    pulls: HashMap<u64, Value>,
+}
+
+impl<'a> Orbit<'a> {
+    /// An eligible pull request of `hardimpactdev/orbit`, green on its approved head and not queued yet.
+    async fn new(app: &'a Application, github: &'a MockGitHub, entry: Entry) -> Self {
+        let s = state(app).await;
+        let (task, number) = match entry {
+            Entry::Trusted => {
+                standalone_without_a_queue(&s, github, owner()).await;
+                (None, 70)
+            }
+            Entry::App => {
+                standalone_without_a_queue(&s, github, app_bot()).await;
+                (None, 70)
+            }
+            Entry::Dependency => {
+                let tasks = group(&s, github, None).await.map(|(task, _)| task);
+                register(app, &tasks).await.unwrap();
+                (Some(tasks[0]), 61)
+            }
+            _ => (Some(published(&s, github).await), 61),
+        };
+        orbit_repository(github).await;
+        let pulls = {
+            let mut github = github.lock().unwrap();
+            for pull in github.pulls.values_mut() {
+                pull["mergeable"] = json!(true);
+            }
+            github.pulls.clone()
+        };
+        let orbit = Self {
+            app,
+            github,
+            s,
+            entry,
+            task,
+            number,
+            pulls,
+        };
+        orbit.restore();
+        orbit
+    }
+
+    /// Ends every change of GitHub.
+    fn restore(&self) {
+        let mut github = self.github.lock().unwrap();
+        github.pulls.clone_from(&self.pulls);
+        github.no_merge_queue = false;
+        github.moved_green = false;
+        github.target_patch.clear();
+        github.rules = None;
+        github.actions = vec![PASS];
+        github.reviews.insert(
+            70,
+            json!([{"user": owner(), "state": "APPROVED", "commit_id": HEAD}]),
+        );
+    }
+
+    /// One admission through this entry, until its Operation ended.
+    async fn admit(&self) {
+        let queue = self.app.resolve::<dyn TaskMergeQueue>().await;
+        match self.entry {
+            Entry::Manual => {
+                run(self.app, &*queue, self.task.unwrap(), self.number).await;
+            }
+            Entry::Published | Entry::Dependency => {
+                queue.task_published(self.task.unwrap()).await.unwrap();
+            }
+            Entry::Event => {
+                let payload = json!({
+                    "action": "synchronize", "repository": {"full_name": "hardimpactdev/orbit"},
+                    "pull_request": {"number": self.number, "head": {"sha": HEAD}}
+                });
+                super::webhook::deliver_signed(&self.s, "pull_request", &payload).await;
+            }
+            Entry::Sweep | Entry::Trusted | Entry::App => tick().await,
+        }
+        let host = self.app.resolve::<dyn Host>().await;
+        for kind in ["tasks.pr_merge", "tasks.dependency_merge"] {
+            for op in operations(kind).await {
+                host.wait_operation(op.id, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+        }
+        if let Some(task) = self.task {
+            crate::api::tests::task_settled(self.app, task).await;
+        }
+    }
+
+    /// Why the last admission refused. A pull request without a task only logs it.
+    async fn reason(&self) -> Option<Value> {
+        let task = self.task?;
+        Some(if self.entry == Entry::Manual {
+            json!(operations("tasks.pr_merge").await[0].error_code)
+        } else {
+            admission_refusal(&self.s, task).await
+        })
+    }
+
+    async fn apply(&self, change: Change) {
+        match change {
+            Change::GitHub(change) => change(&mut self.github.lock().unwrap()),
+            Change::Hub(statement, _) => sql(statement).await,
+        }
+    }
+
+    async fn undo(&self, change: Change) {
+        self.restore();
+        if let Change::Hub(_, statement) = change {
+            sql(statement).await;
+        }
+    }
+
+    /// Admits the pull request while `change` happens at queue read `read`: 1 is the check before the Operation, 2 the
+    /// last GitHub read before the queue request.
+    async fn interrupted(&self, read: usize, moment: Moment, change: Change) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut github = self.github.lock().unwrap();
+            github.target_reads = 0;
+            github.pause_target = Some((read, moment, Arc::clone(&started), Arc::clone(&resume)));
+        }
+        let changed = async {
+            started.notified().await;
+            self.apply(change).await;
+            resume.notify_one();
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(self.admit(), changed)
+        })
+        .await
+        .expect("the admission reached the paused read");
+    }
+}
+
+/// No entry merges Orbit directly or queues it anywhere but in the queue of `main`, whether something is wrong before
+/// admission starts or changes while it runs. Only the eligible pull request is queued, once.
+#[tokio::test]
+async fn orbit_queue_only_across_paths() {
+    const QUEUE: &str = "tasks.pr_merge.orbit_queue";
+    const PROJECT: &str = "tasks.pr_merge.orbit_project";
+    const OUTSIDE: &str = "tasks.pr_merge.outside_task";
+    let standing: [(&str, Change, &str); 14] = [
+        ("no queue", Change::GitHub(no_queue), QUEUE),
+        ("another queue", Change::GitHub(other_queue), QUEUE),
+        (
+            "a pull request without a queue",
+            Change::GitHub(|gh| gh.target_patch = vec![("/node/mergeQueue", Value::Null)]),
+            QUEUE,
+        ),
+        (
+            "main without a queue",
+            Change::GitHub(|gh| gh.target_patch = vec![("/repository/mergeQueue", Value::Null)]),
+            QUEUE,
+        ),
+        (
+            "no default branch on GitHub",
+            Change::GitHub(|gh| {
+                gh.target_patch = vec![("/repository/defaultBranchRef", Value::Null)];
+            }),
+            QUEUE,
+        ),
+        (
+            "another default branch on GitHub",
+            Change::GitHub(|gh| {
+                gh.target_patch = vec![("/repository/defaultBranchRef/name", json!("trunk"))];
+            }),
+            QUEUE,
+        ),
+        (
+            "a renamed repository",
+            Change::GitHub(|gh| {
+                gh.target_patch = vec![("/repository/nameWithOwner", json!("acme/orbit"))];
+            }),
+            QUEUE,
+        ),
+        ("a retarget", Change::GitHub(retarget), OUTSIDE),
+        (
+            "a draft",
+            Change::GitHub(redraft),
+            "tasks.pr_merge.not_ready",
+        ),
+        ("no default branch in the Project", NO_DEFAULT, PROJECT),
+        (
+            "another default branch in the Project",
+            OTHER_DEFAULT,
+            PROJECT,
+        ),
+        (
+            "auto_merge off",
+            AUTO_MERGE_OFF,
+            "tasks.pr_merge.auto_merge_off",
+        ),
+        ("a hold", HELD, "tasks.pr_merge.manually_dequeued"),
+        (
+            "another repository in the Project",
+            OTHER_REPOSITORY,
+            OUTSIDE,
+        ),
+    ];
+    // Changes after every check of the first pass, which the live reads or the Hub's own records must catch.
+    let early: [(&str, Change); 15] = [
+        ("retarget", Change::GitHub(retarget)),
+        ("push", Change::GitHub(push)),
+        ("draft", Change::GitHub(redraft)),
+        ("another author", Change::GitHub(reopen_as_alice)),
+        ("queue gone", Change::GitHub(no_queue)),
+        ("another queue", Change::GitHub(other_queue)),
+        ("checks gone", Change::GitHub(|gh| gh.actions.clear())),
+        (
+            "rules hidden",
+            Change::GitHub(|gh| gh.rules = Some((StatusCode::FORBIDDEN, String::new()))),
+        ),
+        (
+            "rules empty",
+            Change::GitHub(|gh| gh.rules = Some((StatusCode::OK, "[]".into()))),
+        ),
+        (
+            "rules failing",
+            Change::GitHub(|gh| gh.rules = Some((StatusCode::BAD_GATEWAY, String::new()))),
+        ),
+        ("auto_merge off", AUTO_MERGE_OFF),
+        ("hold", HELD),
+        ("no default branch", NO_DEFAULT),
+        ("another repository", OTHER_REPOSITORY),
+        ("another default branch", OTHER_DEFAULT),
+    ];
+    // Changes that only the last GitHub read, or the Hub's records after it, can still show.
+    let late: [(&str, Change); 9] = [
+        ("retarget", Change::GitHub(retarget)),
+        ("push", Change::GitHub(push)),
+        ("draft", Change::GitHub(redraft)),
+        ("queue gone", Change::GitHub(no_queue)),
+        ("another queue", Change::GitHub(other_queue)),
+        ("auto_merge off", AUTO_MERGE_OFF),
+        ("hold", HELD),
+        ("another default branch", OTHER_DEFAULT),
+        ("another repository", OTHER_REPOSITORY),
+    ];
+    for entry in [
+        Entry::Manual,
+        Entry::Published,
+        Entry::Event,
+        Entry::Sweep,
+        Entry::Dependency,
+        Entry::Trusted,
+        Entry::App,
+    ] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, entry).await;
+            for (name, change, code) in standing {
+                // A delivery for a repository no Project uses reaches nothing that could record a reason.
+                let unknown = entry == Entry::Event && name == "another repository in the Project";
+                orbit.apply(change).await;
+                orbit.admit().await;
+                no_writes(&github);
+                if let Some(reason) = orbit.reason().await.filter(|_| !unknown) {
+                    assert_eq!(reason, code, "{entry:?}: {name}");
+                }
+                orbit.undo(change).await;
+            }
+            let mut races: Vec<_> = early
+                .into_iter()
+                .map(|(name, change)| (name, 1, Moment::AnsweredBefore, change))
+                .chain(
+                    late.into_iter()
+                        .map(|(name, change)| (name, 2, Moment::AnsweredAfter, change)),
+                )
+                .collect();
+            if entry == Entry::App {
+                races.push((
+                    "approval gone",
+                    1,
+                    Moment::AnsweredBefore,
+                    Change::GitHub(|gh| gh.reviews.clear()),
+                ));
+            } else if entry != Entry::Trusted {
+                races.push(("approval gone", 1, Moment::AnsweredBefore, NO_APPROVAL));
+                races.push(("approval gone", 2, Moment::AnsweredAfter, NO_APPROVAL));
+            }
+            for (name, read, moment, change) in races {
+                orbit.interrupted(read, moment, change).await;
+                let writes = (enqueues(&github), merges(&github));
+                assert_eq!(
+                    writes,
+                    (Vec::new(), Vec::new()),
+                    "{entry:?}: {name} at read {read}"
+                );
+                orbit.undo(change).await;
+            }
+
+            // Nothing but those changes kept it out, and a queued pull request is left alone.
+            for _ in 0..2 {
+                orbit.admit().await;
+                assert_eq!(enqueues(&github), [orbit.number], "{entry:?}");
+            }
+            assert!(merges(&github).is_empty());
+            if entry != Entry::Manual && orbit.task.is_some() {
+                assert_eq!(orbit.reason().await, Some(Value::Null));
+            }
+        })
+        .await;
+    }
+}
+
+/// GitHub refuses the request because the queue just went: Orbit says so and never merges instead.
+#[tokio::test]
+async fn orbit_losing_its_queue_during_the_request_never_merges() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let orbit = Orbit::new(&app, &github, Entry::Sweep).await;
+        github.lock().unwrap().enqueue_error =
+            Some(json!({"message": "Merge queue is not enabled for this branch"}));
+        orbit
+            .interrupted(3, Moment::AnsweredAfter, Change::GitHub(no_queue))
+            .await;
+        assert_eq!(orbit.reason().await.unwrap(), "tasks.pr_merge.orbit_queue");
+        orbit.admit().await;
+        assert_eq!(enqueues(&github), [61]);
+        assert!(merges(&github).is_empty());
+    })
+    .await;
+}
+
+/// Green checks never stand in for rules GitHub does not show, or that do not require the queue and the aggregate.
+#[tokio::test]
+async fn orbit_policy_unreadable_blocks() {
+    const POLICY: &str = "tasks.pr_merge.orbit_policy";
+    const GITHUB: &str = "tasks.pr_merge.github";
+    let queue = json!({"type": "merge_queue", "parameters": {}});
+    let checks = |checks: Value| json!({"type": "required_status_checks", "parameters": {"required_status_checks": checks}});
+    let aggregate = |app: Value| json!([{"context": REQUIRED, "integration_id": app}]);
+    let secret = format!("Bearer {TOKEN}");
+    let rules = [
+        (StatusCode::FORBIDDEN, json!({"message": secret}), POLICY),
+        (StatusCode::NOT_FOUND, json!({"message": secret}), POLICY),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"message": secret}),
+            GITHUB,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"message": secret}),
+            GITHUB,
+        ),
+        // No list, and a rule cut off before its checks.
+        (StatusCode::OK, json!({"message": secret}), GITHUB),
+        (
+            StatusCode::OK,
+            json!([queue, {"type": "required_status_checks"}]),
+            GITHUB,
+        ),
+        (StatusCode::OK, json!([]), POLICY),
+        (StatusCode::OK, json!([queue]), POLICY),
+        (
+            StatusCode::OK,
+            json!([checks(aggregate(json!(15368)))]),
+            POLICY,
+        ),
+        (StatusCode::OK, json!([queue, checks(json!([]))]), POLICY),
+        // The aggregate of any App, of another one, and another check in its place.
+        (
+            StatusCode::OK,
+            json!([queue, checks(json!([{"context": REQUIRED}]))]),
+            POLICY,
+        ),
+        (
+            StatusCode::OK,
+            json!([queue, checks(aggregate(json!(-1)))]),
+            POLICY,
+        ),
+        (
+            StatusCode::OK,
+            json!([queue, checks(aggregate(json!(42)))]),
+            POLICY,
+        ),
+        (
+            StatusCode::OK,
+            json!([
+                queue,
+                checks(json!([{"context": "lint", "integration_id": 15368}]))
+            ]),
+            POLICY,
+        ),
+    ];
+    for entry in [Entry::Sweep, Entry::Trusted, Entry::App] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, entry).await;
+            let lint: ActionsRun = ("lint", "completed", Some("success"));
+            for (status, body, code) in &rules {
+                {
+                    let mut gh = github.lock().unwrap();
+                    gh.actions = vec![PASS, lint];
+                    gh.rules = Some((*status, body.to_string()));
+                }
+                match orbit.task {
+                    Some(task) => denied(&app, &github, task, code).await,
+                    None => {
+                        orbit.admit().await;
+                        no_writes(&github);
+                    }
+                }
+            }
+            if let Some(task) = orbit.task {
+                let op = operations("tasks.pr_merge").await.remove(0);
+                let shown = db::get_operation(op.id).await.unwrap().unwrap().error.unwrap();
+                assert!(shown.contains("`Required checks`") && shown.contains("administrator"), "{shown}");
+                let (_, shown) =
+                    call(&orbit.s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+                assert_eq!(shown["data"]["problem"]["cause"], "Rules of main are incomplete", "{shown}");
+            }
+
+            // What branch protection requires counts beside the rules. An optional failure does not.
+            let optional: ActionsRun = ("traffic", "completed", Some("failure"));
+            {
+                let mut gh = github.lock().unwrap();
+                gh.rules = None;
+                gh.required_checks = vec![json!({"context": "lint", "app_id": 15368})];
+                gh.actions = vec![PASS, optional];
+            }
+            for red in [None, Some(("lint", "in_progress", None)), Some(("lint", "completed", Some("failure")))] {
+                github.lock().unwrap().actions = [PASS, optional].into_iter().chain(red).collect();
+                match orbit.task {
+                    Some(task) if red.is_none_or(|run| run.1 != "completed") => {
+                        denied(&app, &github, task, CI).await;
+                    }
+                    // Red CI starts the task's own repair, which is not this test's.
+                    Some(_) => {}
+                    None => {
+                        orbit.admit().await;
+                        no_writes(&github);
+                    }
+                }
+            }
+            github.lock().unwrap().actions = vec![PASS, optional, lint];
+            orbit.admit().await;
+            assert_eq!(enqueues(&github), [orbit.number]);
+            assert!(merges(&github).is_empty());
+
+            // GitHub's own words about a failed queue read are kept without the credential in them.
+            if let Some(task) = orbit.task {
+                github.lock().unwrap().queue_reply = Some(json!({
+                    "data": {"repository": null, "node": null},
+                    "errors": [{"type": "FORBIDDEN", "message": format!("Queue hidden. Authorization: {secret}")}]
+                }));
+                let queue = app.resolve::<dyn TaskMergeQueue>().await;
+                let op = run(&app, &*queue, task, 61).await;
+                assert_eq!(op.error_code.as_deref(), Some(GITHUB));
+                assert_eq!(op.result.unwrap()["graphql_message"], "Queue hidden. Authorization: [REDACTED]");
+                assert_operations_hold_none_of(&[TOKEN]).await;
+            }
+        })
+        .await;
+    }
 }

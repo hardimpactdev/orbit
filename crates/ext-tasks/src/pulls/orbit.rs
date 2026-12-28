@@ -1,0 +1,263 @@
+//! The one admission guard for Orbit's own repository (`task/publish-and-merge`): its pull requests only ever enter the
+//! merge queue of its `main`. Manual, automatic, dependency group and standalone admission all queue through
+//! [`super::enqueue`], which asks [`confirm`] right before it writes, however long the admission waited.
+//!
+//! The pin is the repository's name, never something discovered: a missing queue, unreadable rules or a Project that
+//! says otherwise refuse, and nothing falls back to a direct merge. GitHub pins only the head in the queue request, so a
+//! retarget after the last read is not excluded.
+
+use orbit_extension::task_merge::{ORBIT_REPOSITORY, is_orbit};
+use serde_json::json;
+
+use super::{
+    Author, Ci, Commit, Error, GITHUB_ACTIONS_APP_ID, Host, HostResult, PullRequest, QueueState,
+    REQUIRED_CHECKS, Refusal, Repository, TaskReviews, admissible, auto_merge_enabled,
+    dependency_group, github_error, mutation_error, not_ready, outside_author, outside_task,
+    reactive, same_repository,
+};
+
+/// The default branch whose merge queue is the only way in.
+const BRANCH: &str = "main";
+
+/// The Project does not name Orbit's repository and default branch.
+pub(super) const PROJECT: &str = "tasks.pr_merge.orbit_project";
+/// `main` has no merge queue, or the pull request belongs to another one.
+pub(super) const QUEUE: &str = "tasks.pr_merge.orbit_queue";
+/// The rules of `main` are unreadable or do not require what admission relies on.
+pub(super) const POLICY: &str = "tasks.pr_merge.orbit_policy";
+
+/// Whose admission the guard decides again right before the write.
+#[derive(Clone, Copy)]
+pub(super) enum Gate<'a> {
+    /// A task's pull request, admitted as part of the dependency group `group`, or alone when that is empty.
+    Task {
+        reviews: &'a dyn TaskReviews,
+        task: i64,
+        group: &'a [i64],
+    },
+    /// A pull request no task published.
+    Standalone { reviews: &'a dyn TaskReviews },
+}
+
+/// Whether this admission is Orbit's: the connection or the Project as it is now names its repository. One of them is
+/// enough, so a Project that changed in between is refused by [`target`] instead of passing as another repository.
+pub(super) async fn protects(host: &dyn Host, repository: &Repository) -> HostResult<bool> {
+    if is_orbit(&repository.name) {
+        return Ok(true);
+    }
+    Ok(host
+        .project_by_id(repository.project)
+        .await?
+        .and_then(|project| project.github_repository)
+        .is_some_and(|name| is_orbit(&name)))
+}
+
+/// Refuses unless the connection, the Project and the pull request all name Orbit's repository and `main`.
+pub(super) async fn target(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+) -> HostResult<()> {
+    let project = host.project_by_id(repository.project).await?;
+    let pinned = is_orbit(&repository.name)
+        && project.is_some_and(|project| {
+            project.github_repository.as_deref().is_some_and(is_orbit)
+                && project.default_branch.as_deref() == Some(BRANCH)
+        });
+    if !pinned {
+        return Err(Refusal::conflict(
+            PROJECT,
+            format!(
+                "The Project does not use {ORBIT_REPOSITORY} with the default branch {BRANCH}. Whoever manages the Hub must correct the Project."
+            ),
+        ));
+    }
+    if !same_repository(pull, ORBIT_REPOSITORY) || pull.base.name != BRANCH {
+        return Err(wrong_base());
+    }
+    Ok(())
+}
+
+/// Refuses unless `ci` was read with rules of `main` that GitHub showed, and that require its merge queue and the
+/// aggregate of GitHub Actions. Whether the checks passed is [`Ci::green`]'s answer.
+pub(super) fn policy(ci: &Ci) -> HostResult<()> {
+    let gap = match &ci.ruleset {
+        _ if ci.base != BRANCH => return Err(wrong_base()),
+        None => "GitHub does not show the rules of",
+        Some(rules) if !rules.merge_queue => "No rule requires the merge queue on",
+        Some(_)
+            if !ci.required.iter().any(|check| {
+                check.context == REQUIRED_CHECKS
+                    && check.app_id.and_then(|id| u64::try_from(id).ok())
+                        == Some(GITHUB_ACTIONS_APP_ID)
+            }) =>
+        {
+            "No rule requires `Required checks` from GitHub Actions on"
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(Refusal::conflict(
+        POLICY,
+        format!(
+            "{gap} {BRANCH}. A repository administrator of {ORBIT_REPOSITORY} must repair its rules or the Orbit GitHub App's access to them."
+        ),
+    ))
+}
+
+/// Whether `pull` is in the merge queue of `main` at `head` or may enter it. Its head, base and queue and the queue of
+/// `main` come from one read. Never [`QueueState::Unavailable`]: without that queue it refuses.
+pub(super) async fn queue(
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<QueueState> {
+    let live = repository
+        .github
+        .queue_target(&pull.node_id, BRANCH)
+        .await
+        .map_err(|failure| mutation_error("queue_state", failure))?;
+    if live.head != head.as_str() {
+        return Err(head_changed());
+    }
+    if !live.open || live.draft {
+        return Err(not_ready());
+    }
+    if !live.base_repository.as_deref().is_some_and(is_orbit) || live.base_branch != BRANCH {
+        return Err(wrong_base());
+    }
+    if !is_orbit(&live.repository) || live.default_branch.as_deref() != Some(BRANCH) {
+        return Err(wrong_queue("is not the default branch on GitHub"));
+    }
+    let Some(main) = live.branch_queue else {
+        return Err(wrong_queue("has no merge queue"));
+    };
+    if live.pull_queue.as_ref() != Some(&main) {
+        return Err(wrong_queue(
+            "has another merge queue than the pull request would enter",
+        ));
+    }
+    Ok(if live.queued {
+        QueueState::Queued
+    } else {
+        QueueState::Available
+    })
+}
+
+/// Everything admission rests on, read again right before the queue request. Nothing `pull` or an earlier read showed
+/// counts, apart from the identity and `head` it must still have.
+pub(super) async fn confirm(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+    gate: Gate<'_>,
+) -> HostResult<QueueState> {
+    let live = repository.pull_any(pull.number).await?;
+    if live.node_id != pull.node_id || live.user != pull.user {
+        return Err(outside_author());
+    }
+    if live.state != "open" || live.draft || live.merged {
+        return Err(not_ready());
+    }
+    target(host, repository, &live).await?;
+    let now = Commit::parse(&live.head.sha).ok_or_else(|| github_error(Error::Response))?;
+    let ci = Ci::read(repository, BRANCH, now.clone()).await?;
+    gate.admits(host, repository, &live, &ci).await?;
+    if now != *head {
+        return Err(head_changed());
+    }
+    let queue = queue(repository, &live, head).await?;
+    // GitHub was read for the last time. What the Hub itself records can have changed meanwhile.
+    auto_merge_enabled(host, repository.project).await?;
+    target(host, repository, &live).await?;
+    gate.still_admits(host, repository, &live, &ci).await?;
+    Ok(queue)
+}
+
+impl Gate<'_> {
+    async fn admits(
+        self,
+        host: &dyn Host,
+        repository: &Repository,
+        pull: &PullRequest,
+        ci: &Ci,
+    ) -> HostResult<()> {
+        let author = repository.author(pull).await?;
+        match self {
+            Self::Task {
+                reviews,
+                task,
+                group,
+            } => {
+                if author != Author::App {
+                    return Err(outside_author());
+                }
+                if !reviews.branch(host, task).await?.is_some_and(|branch| {
+                    branch.project == repository.project && branch.name == pull.head.name
+                }) {
+                    return Err(outside_task());
+                }
+                if dependency_group(host, repository.project, task).await? != group {
+                    return Err(Refusal::conflict(
+                        "tasks.pr_merge.dependency_waiting",
+                        "The task's dependency group changed during its admission.",
+                    ));
+                }
+                admissible(host, reviews, task, repository, pull, Some(ci))
+                    .await
+                    .map(drop)
+            }
+            Self::Standalone { reviews } => {
+                reactive::unclaimed(reviews, repository.project, pull.number).await?;
+                reactive::standalone_admissible(host, repository, pull, author, ci).await
+            }
+        }
+    }
+
+    /// [`Self::admits`] from the Hub's records alone. A task's gate asks GitHub nothing twice: the App bot's account is
+    /// known, `ci` is given and verified hosted CI is recorded.
+    async fn still_admits(
+        self,
+        host: &dyn Host,
+        repository: &Repository,
+        pull: &PullRequest,
+        ci: &Ci,
+    ) -> HostResult<()> {
+        match self {
+            Self::Task { .. } => self.admits(host, repository, pull, ci).await,
+            Self::Standalone { reviews } => {
+                reactive::unclaimed(reviews, repository.project, pull.number).await?;
+                reactive::unheld(repository, pull.number, &ci.head).await
+            }
+        }
+    }
+}
+
+/// Orbit's repository reached the direct merge, which it must never do.
+pub(super) fn never_direct() -> Refusal {
+    wrong_queue("only takes pull requests through its merge queue")
+}
+
+fn wrong_base() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.outside_task",
+        format!(
+            "The pull request does not merge into {BRANCH} of {ORBIT_REPOSITORY}. Its author must retarget it."
+        ),
+    )
+}
+
+fn wrong_queue(what: &str) -> Refusal {
+    Refusal::conflict(
+        QUEUE,
+        format!(
+            "{BRANCH} {what}. A repository administrator of {ORBIT_REPOSITORY} must restore the merge queue of {BRANCH}."
+        ),
+    )
+}
+
+/// The head moved during admission. The next event or tick reads the new one.
+fn head_changed() -> Refusal {
+    github_error(Error::Response)
+        .with_details(json!({"mutation": "enqueue", "reason": "head_changed"}))
+}

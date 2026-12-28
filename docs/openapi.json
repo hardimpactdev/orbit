@@ -30878,7 +30878,7 @@
         "tags": [
           "Pull Requests"
         ],
-        "description": "Execute a pull request lifecycle action (merge, ready, draft, close, reopen, delete-branch, update-branch). Requires can_write_github on the calling device and a connected GitHub viewer on Hub.",
+        "description": "Execute a pull request lifecycle action (merge, ready, draft, close, reopen, delete-branch, update-branch). Requires can_write_github on the calling device and a connected GitHub viewer on Hub. Orbit's own repository `hardimpactdev/orbit` merges only through its merge queue: there `merge` answers 409 `pull_request.merge_queue_required` and sends nothing to GitHub.",
         "parameters": [
           {
             "name": "project",

@@ -420,13 +420,16 @@ async fn a_merge_refusal_is_a_problem_at_once_after_an_hour_or_never(_app: Appli
             | "outside_task"
             | "direct_merge_refused"
             | "enqueue_refused"
+            | "orbit_project"
+            | "orbit_queue"
+            | "orbit_policy"
             | "ci_repeated_failure" => (1, [true; 4]),
             _ => (2, [false, false, true, true]),
         };
         seen[group] += 1;
         assert_eq!(set, expected, "{code}");
     }
-    assert_eq!(seen, [4, 5, 10]);
+    assert_eq!(seen, [4, 8, 10]);
 }
 
 /// An old refusal says nothing while the task is worked on, after a new head, or once the pull request merged.

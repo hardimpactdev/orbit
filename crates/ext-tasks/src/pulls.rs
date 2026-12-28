@@ -14,17 +14,18 @@ use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
     task_merge::{
         EvictedCheck, Eviction, LivePullRequest, MergeEvent, MergedPullRequest, PullRequestState,
-        TaskMergePolicy, TaskMergeQueue, TaskReviews,
+        TaskMergePolicy, TaskMergeQueue, TaskReviews, is_orbit,
     },
 };
 use orbit_proto::instance_check::Commit;
 
 use crate::github::{
     CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueError, QueueState, Refresh,
-    RepositoryClient, RequiredCheck,
+    RepositoryClient, RequiredCheck, Ruleset,
 };
 
 mod attribution;
+mod orbit;
 mod reactive;
 mod red_ci;
 mod repairs;
@@ -518,14 +519,22 @@ async fn admit(
     repository: &Repository,
     pull: &PullRequest,
 ) -> HostResult<()> {
-    let head = admissible(reviews, task, repository, pull, None).await?;
-    match queue_state(repository, pull, &head).await? {
+    let head = admissible(host, reviews, task, repository, pull, None).await?;
+    match admission_queue(host, repository, pull, &head).await? {
         QueueState::Queued => Ok(()),
         QueueState::Unavailable => {
             check_direct_merge_base(host, repository.project, pull).await?;
             direct_merge(host, repository, pull, &head).await
         }
-        QueueState::Available => enqueue(host, repository, pull, head).await,
+        QueueState::Available => {
+            // A task of a dependency group never gets here ([`single`]).
+            let gate = orbit::Gate::Task {
+                reviews,
+                task,
+                group: &[],
+            };
+            enqueue(host, repository, pull, head, gate).await
+        }
     }
 }
 
@@ -583,6 +592,7 @@ async fn change_draft(
 
 /// Manual, automatic and dependency admission use the same review, holds and CI for the live head.
 async fn admissible(
+    host: &dyn Host,
     reviews: &dyn TaskReviews,
     task: i64,
     repository: &Repository,
@@ -590,17 +600,22 @@ async fn admissible(
     cached: Option<&Ci>,
 ) -> HostResult<Commit> {
     if pull.state != "open" || pull.draft || pull.merged {
-        return Err(Refusal::conflict(
-            "tasks.pr_merge.not_ready",
-            "The pull request must be open and ready for review.",
-        ));
+        return Err(not_ready());
     }
-    eligible(reviews, task, repository, pull, cached).await
+    let gate = if orbit::protects(host, repository).await? {
+        orbit::target(host, repository, pull).await?;
+        CiGate::Orbit
+    } else {
+        CiGate::Required
+    };
+    eligible_with(reviews, task, repository, pull, cached, gate).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CiGate {
     Required,
+    /// [`Self::Required`], under rules of the base branch that [`orbit::policy`] accepts.
+    Orbit,
     AllowNoChecks,
 }
 
@@ -668,7 +683,7 @@ async fn eligible_with(
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
-    if ci_gate == CiGate::Required || hosted {
+    if ci_gate != CiGate::AllowNoChecks || hosted {
         let read;
         let ci = match cached {
             Some(ci) if ci.head == head && ci.base == pull.base.name => ci,
@@ -677,6 +692,9 @@ async fn eligible_with(
                 &read
             }
         };
+        if ci_gate == CiGate::Orbit {
+            orbit::policy(ci)?;
+        }
         if !ci.green {
             return Err(ci_not_green());
         }
@@ -709,7 +727,7 @@ async fn eligible_with(
         project: repository.project,
         number: pull.number,
     };
-    if ci_gate == CiGate::Required {
+    if ci_gate != CiGate::AllowNoChecks {
         retry::repaired(repeated, task, &head).await?;
     }
     if let Some(hold) = retry::hold(repeated).await? {
@@ -769,6 +787,8 @@ struct Ci {
     early_failures: Vec<CheckRun>,
     /// The contexts the base branch requires; empty when every check is.
     required: Vec<RequiredCheck>,
+    /// The base branch's rules, `None` when GitHub does not show them. Only [`orbit::policy`] needs to know which.
+    ruleset: Option<Ruleset>,
     /// The workflow runs that report one of them so far.
     required_runs: BTreeSet<u64>,
 }
@@ -927,22 +947,21 @@ impl Ci {
 
     async fn read(repository: &Repository, base: &str, head: Commit) -> HostResult<Self> {
         let github = &repository.github;
-        let (runs, statuses, mut required, protection) = futures::try_join!(
+        let (runs, statuses, ruleset, protection) = futures::try_join!(
             github.check_runs(head.as_str()),
             github.commit_statuses(head.as_str()),
-            github.ruleset_checks(base),
+            github.ruleset(base),
             github.protection_checks(base),
         )
         .map_err(github_error)?;
+        let mut required = ruleset
+            .as_ref()
+            .map_or_else(Vec::new, |rules| rules.checks.clone());
         required.extend(protection);
-        Ok(Self::from_checks(
-            &repository.name,
-            base,
-            head,
-            runs,
-            statuses,
-            &required,
-        ))
+        Ok(Self {
+            ruleset,
+            ..Self::from_checks(&repository.name, base, head, runs, statuses, &required)
+        })
     }
 
     fn from_checks(
@@ -983,9 +1002,7 @@ impl Ci {
             .filter_map(CheckRun::workflow_run)
             .collect();
         let scope = match required {
-            [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
-                CiScope::AllWithAggregate
-            }
+            [] if is_orbit(repository) => CiScope::AllWithAggregate,
             [] => CiScope::All,
             _ => {
                 let matches_run = |check: &RequiredCheck, run: &CheckRun| {
@@ -1040,6 +1057,7 @@ impl Ci {
             reported,
             early_failures,
             required: required.to_vec(),
+            ruleset: None,
             required_runs,
         }
     }
@@ -1056,6 +1074,20 @@ pub(super) async fn queue_state(
         .queue_state_detailed(&pull.node_id, head.as_str())
         .await
         .map_err(|failure| mutation_error("queue_state", failure))
+}
+
+/// [`queue_state`] for an admission. [`orbit::queue`] answers for Orbit's own repository, never without a queue.
+async fn admission_queue(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<QueueState> {
+    if orbit::protects(host, repository).await? {
+        orbit::queue(repository, pull, head).await
+    } else {
+        queue_state(repository, pull, head).await
+    }
 }
 
 /// Takes the pull request out of GitHub's merge queue, if it is queued on `head`.
@@ -1095,6 +1127,9 @@ async fn direct_merge(
     pull: &PullRequest,
     head: &Commit,
 ) -> HostResult<()> {
+    if orbit::protects(host, repository).await? {
+        return Err(orbit::never_direct());
+    }
     if pull.mergeable != Some(true) {
         return Err(Refusal::conflict(
             "tasks.pr_merge.mergeability_unknown",
@@ -1280,16 +1315,23 @@ pub(super) async fn clear_merge_refused(task: i64) -> HostResult<()> {
     Ok(())
 }
 
+/// The only queue request. For Orbit's own repository [`orbit::confirm`] decides `gate` again on live reads first.
 async fn enqueue(
     host: &dyn Host,
     repository: &Repository,
     pull: &PullRequest,
     head: Commit,
+    gate: orbit::Gate<'_>,
 ) -> HostResult<()> {
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
     auto_merge_enabled(host, repository.project).await?;
+    if orbit::protects(host, repository).await?
+        && orbit::confirm(host, repository, pull, &head, gate).await? == QueueState::Queued
+    {
+        return Ok(());
+    }
     // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
     match repository
         .github
@@ -1315,11 +1357,10 @@ async fn enqueue(
                 return Err(conflicted(pull.number));
             }
             // The base branch's merge queue may have been turned off since the queue read.
-            if matches!(
-                queue_state(repository, pull, &head).await,
-                Ok(QueueState::Unavailable)
-            ) {
-                return Err(merge_queue_unavailable());
+            match admission_queue(host, repository, pull, &head).await {
+                Ok(QueueState::Unavailable) => return Err(merge_queue_unavailable()),
+                Err(refusal) if reactive::RECORDED.contains(&refusal.code) => return Err(refusal),
+                _ => {}
             }
             if is_permanent_enqueue_refusal(&failure) {
                 state::record_dequeue(
@@ -1388,7 +1429,8 @@ fn conflicted(number: u64) -> Refusal {
     )
 }
 
-/// A task enqueue can lose its queue mid-mutation. The next read finds no queue and merges directly.
+/// A task enqueue can lose its queue mid-mutation. The next read finds no queue and merges directly, except in Orbit's
+/// own repository.
 fn merge_queue_unavailable() -> Refusal {
     Refusal::conflict(
         "tasks.pr_merge.merge_queue_unavailable",
@@ -1406,6 +1448,13 @@ fn same_repository(pull: &PullRequest, repository: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn not_ready() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.not_ready",
+        "The pull request must be open and ready for review.",
+    )
 }
 
 fn ci_not_green() -> Refusal {

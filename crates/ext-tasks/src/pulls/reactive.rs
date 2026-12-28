@@ -6,18 +6,18 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use orbit_extension::{
     TaskPullRequest,
-    task_merge::{ConflictCheck, FailedCheck, MergeEvent, TaskPublicationMatch},
+    task_merge::{ConflictCheck, FailedCheck, MergeEvent, TaskPublicationMatch, is_orbit},
     task_pull_requests::TaskPullRequests,
 };
 use orbit_proto::instance_check::Commit;
 
 use super::{
     Author, Ci, Error, Host, HostLock, HostResult, PullRequest, QueueState, Refusal, Repository,
-    TASKS, TRUSTED_AUTHOR_ID, TaskReviews, admissible, auto_merge, auto_merge_enabled,
-    auto_merge_projects, check_direct_merge_base, ci_not_green, clear_merge_refused, conflicted,
-    connected_repository, default_branch, dependency_group, direct_merge, enqueue,
-    flag_merge_refused, github_error, is_permanent_merge_refusal_code, outside_author,
-    outside_task, queue_state,
+    TASKS, TRUSTED_AUTHOR_ID, TaskReviews, admissible, admission_queue, auto_merge,
+    auto_merge_enabled, auto_merge_projects, check_direct_merge_base, ci_not_green,
+    clear_merge_refused, conflicted, connected_repository, default_branch, dependency_group,
+    direct_merge, enqueue, flag_merge_refused, github_error, is_permanent_merge_refusal_code,
+    orbit, outside_author, outside_task, queue_state,
     red_ci::{Checked, Early, Red, RedCi, TrustedReviewers},
     resolve_services, state,
     state::FirstCi,
@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-pub(crate) const RECORDED: [&str; 17] = [
+pub(crate) const RECORDED: [&str; 20] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -48,6 +48,9 @@ pub(crate) const RECORDED: [&str; 17] = [
     "tasks.pr_merge.ci_infra_failure",
     super::retry::CI_RETRY,
     super::retry::CI_REPEATED,
+    orbit::PROJECT,
+    orbit::QUEUE,
+    orbit::POLICY,
 ];
 
 /// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
@@ -1441,7 +1444,7 @@ impl Admission<'_> {
         };
         let task = *target;
         let head = self.admissible(&repository, task, &pull).await?;
-        let queue = queue_state(&repository, &pull, &head).await?;
+        let queue = admission_queue(&**host, &repository, &pull, &head).await?;
         match queue {
             QueueState::Queued => {
                 crate::publish::record_queued(task, chrono::Utc::now()).await?;
@@ -1456,6 +1459,7 @@ impl Admission<'_> {
         auto_merge_enabled(&**host, project).await?;
         let worker = Arc::clone(host);
         let recorder = Arc::clone(reviews);
+        let group = self.group.to_vec();
         host.start_internal_operation(
             kind,
             lock,
@@ -1463,7 +1467,12 @@ impl Admission<'_> {
                 let result = if queue == QueueState::Unavailable {
                     direct_merge(&*worker, &repository, &pull, &head).await
                 } else {
-                    enqueue(&*worker, &repository, &pull, head.clone()).await
+                    let gate = orbit::Gate::Task {
+                        reviews: &*recorder,
+                        task,
+                        group: &group,
+                    };
+                    enqueue(&*worker, &repository, &pull, head.clone(), gate).await
                 };
                 match &result {
                     Ok(()) => {
@@ -1507,7 +1516,15 @@ impl Admission<'_> {
         {
             return Err(outside_task());
         }
-        admissible(&**reviews, task, repository, pull, self.ci.as_ref()).await
+        admissible(
+            &**self.host,
+            &**reviews,
+            task,
+            repository,
+            pull,
+            self.ci.as_ref(),
+        )
+        .await
     }
 }
 
@@ -1540,15 +1557,20 @@ async fn reconcile_standalone(
         state::closed(project, number).await?;
         return Ok(false);
     }
-    let Some(default) = default_branch(&**host, project).await? else {
+    if pull.draft {
         return Ok(false);
-    };
-    if pull.draft || pull.base.name != default {
+    }
+    // Orbit's own repository says why it admits nothing, also when its Project has no default branch.
+    let orbit = orbit::protects(&**host, repository).await?;
+    if !orbit && default_branch(&**host, project).await?.as_ref() != Some(&pull.base.name) {
         return Ok(false);
     }
     let author = repository.author(&pull).await?;
     if author == Author::Other {
         return Ok(false);
+    }
+    if orbit && let Err(refusal) = orbit::target(&**host, repository, &pull).await {
+        return standalone_refused(repository, number, refusal);
     }
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
@@ -1557,27 +1579,13 @@ async fn reconcile_standalone(
     if let Some(failed) = ci.failure() {
         state::record_failure(project, number, &head, &failed).await?;
     }
-    let refusal = if let Some(hold) = state::read(project, number).await?.hold(&head) {
-        Some(hold.code)
-    } else if pull.mergeable == Some(false) {
-        Some(conflicted(number).code)
-    } else if author == Author::App && !trusted_approval(repository, number, &head).await? {
-        Some("tasks.pr_merge.review_required")
-    } else if !ci.green {
-        Some(ci_not_green().code)
-    } else {
-        None
-    };
-    if let Some(code) = refusal {
-        tracing::debug!(
-            project,
-            pr = number,
-            code,
-            "The pull request is not admitted"
-        );
-        return Ok(false);
+    if let Err(refusal) = standalone_admissible(&**host, repository, &pull, author, &ci).await {
+        return standalone_refused(repository, number, refusal);
     }
-    let queue = queue_state(repository, &pull, &head).await?;
+    let queue = match admission_queue(&**host, repository, &pull, &head).await {
+        Err(refusal) => return standalone_refused(repository, number, refusal),
+        Ok(queue) => queue,
+    };
     match queue {
         QueueState::Queued => return Ok(false),
         // GitHub has not computed it yet: the next event or tick reads it again.
@@ -1590,18 +1598,102 @@ async fn reconcile_standalone(
     if queue == QueueState::Unavailable {
         return merge_standalone(&**host, repository, &pull, &head).await;
     }
-    enqueue_standalone(&**host, repository, &pull, head).await
+    enqueue_standalone(&**host, &**reviews, repository, &pull, head).await
+}
+
+/// The checks on one read of a pull request no task published, whose `author` may be admitted, up to green CI.
+pub(super) async fn standalone_admissible(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+    author: Author,
+    ci: &Ci,
+) -> HostResult<()> {
+    unheld(repository, pull.number, &ci.head).await?;
+    if pull.mergeable == Some(false) {
+        return Err(conflicted(pull.number));
+    }
+    match author {
+        Author::Trusted => {}
+        Author::App if trusted_approval(repository, pull.number, &ci.head).await? => {}
+        Author::App => {
+            return Err(Refusal::conflict(
+                "tasks.pr_merge.review_required",
+                "No trusted reviewer approved the pull request head.",
+            ));
+        }
+        Author::Other => return Err(outside_author()),
+    }
+    if orbit::protects(host, repository).await? {
+        orbit::policy(ci)?;
+    }
+    if !ci.green {
+        return Err(ci_not_green());
+    }
+    Ok(())
+}
+
+/// Refuses while a dequeue or a refused request holds `head`.
+pub(super) async fn unheld(repository: &Repository, number: u64, head: &Commit) -> HostResult<()> {
+    match state::read(repository.project, number).await?.hold(head) {
+        Some(hold) => Err(hold),
+        None => Ok(()),
+    }
+}
+
+/// Refuses once a task published pull request `number`: only that task admits it then.
+pub(super) async fn unclaimed(
+    reviews: &dyn TaskReviews,
+    project: i64,
+    number: u64,
+) -> HostResult<()> {
+    if unpublished(reviews, project, number).await? {
+        Ok(())
+    } else {
+        Err(Refusal::conflict(
+            "tasks.pr_merge.outside_task",
+            "A task published this pull request, so only the task admits it.",
+        ))
+    }
+}
+
+/// Ends the admission of a pull request no task published. There is no task to record a refusal on, so the log says why
+/// one of Orbit's own stays out and who can change that. Any other failure goes to the caller.
+fn standalone_refused(repository: &Repository, number: u64, refusal: Refusal) -> HostResult<bool> {
+    if !RECORDED.contains(&refusal.code) {
+        return Err(refusal);
+    }
+    let (project, code) = (repository.project, refusal.code);
+    if is_orbit(&repository.name) || code == orbit::PROJECT {
+        tracing::info!(
+            project,
+            pr = number,
+            code,
+            reason = %refusal.message,
+            "The pull request is not admitted"
+        );
+    } else {
+        tracing::debug!(
+            project,
+            pr = number,
+            code,
+            "The pull request is not admitted"
+        );
+    }
+    Ok(false)
 }
 
 /// Enqueues an admitted pull request no task published. A permanent refusal holds the head, so it is logged only once.
 async fn enqueue_standalone(
     host: &dyn Host,
+    reviews: &dyn TaskReviews,
     repository: &Repository,
     pull: &PullRequest,
     head: Commit,
 ) -> HostResult<bool> {
     let (project, pr) = (repository.project, pull.number);
-    match enqueue(host, repository, pull, head.clone()).await {
+    let gate = orbit::Gate::Standalone { reviews };
+    match enqueue(host, repository, pull, head.clone(), gate).await {
         Ok(()) => {
             tracing::info!(
                 project,
@@ -1617,6 +1709,7 @@ async fn enqueue_standalone(
                 pr,
                 head = head.as_str(),
                 code = refusal.code,
+                reason = %refusal.message,
                 "Could not enqueue a pull request no task published"
             );
             Ok(false)

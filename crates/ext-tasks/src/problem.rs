@@ -363,6 +363,18 @@ fn refusal_text(code: &str) -> Refused {
             "No merge queue",
             "GitHub has no merge queue for the branch the pull request merges into. Turn it on in the repository's settings, or merge the pull request by hand.",
         )),
+        "tasks.pr_merge.orbit_project" => Refused::AtOnce(text(
+            "Orbit's Project is set up wrong",
+            "This Project must use Orbit's own repository with the default branch main. Whoever manages the Hub must correct that; the pull request then goes on.",
+        )),
+        "tasks.pr_merge.orbit_queue" => Refused::AtOnce(text(
+            "No merge queue on main",
+            "Orbit's own pull requests merge only through the merge queue of main, and GitHub shows none for this one. A repository administrator must restore it on GitHub.",
+        )),
+        "tasks.pr_merge.orbit_policy" => Refused::AtOnce(text(
+            "Rules of main are incomplete",
+            "GitHub does not show that main requires its merge queue and its required checks. A repository administrator must repair the branch rules or the GitHub App's access to them.",
+        )),
         MAIN_RED => Refused::Stale(text(
             "Target branch is broken",
             "The pull request waits because checks also failed on the branch it merges into, and nothing is repairing them for it. Look at the checks of both, then repair what still fails.",

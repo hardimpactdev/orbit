@@ -9,6 +9,15 @@ use orbit_proto::instance_check::Commit;
 
 use crate::{Host, HostResult, OperationFacts, TaskPullRequest};
 
+/// Orbit's own repository. Only the merge queue of its default branch merges it, whatever GitHub or a Project says.
+pub const ORBIT_REPOSITORY: &str = "hardimpactdev/orbit";
+
+/// Whether `repository`, in owner/name form, is [`ORBIT_REPOSITORY`]. GitHub ignores the case of both parts.
+#[must_use]
+pub fn is_orbit(repository: &str) -> bool {
+    repository.eq_ignore_ascii_case(ORBIT_REPOSITORY)
+}
+
 /// A pull request head that moved since its approval, for the Hub to prove from Git objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseUpdate {

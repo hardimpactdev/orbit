@@ -136,8 +136,27 @@ struct GitHub {
     merge_status: StatusCode,
     break_merge_response: bool,
     enqueue_error: Option<Value>,
+    /// How GitHub answers the rules of Orbit's `main`, in place of its live ones.
+    rules: Option<(StatusCode, String)>,
+    /// Parts of the answer to a `QueueTarget` read, by JSON pointer below `data`.
+    target_patch: Vec<(&'static str, Value)>,
+    target_reads: usize,
+    /// Pauses this `QueueTarget` read, counted from one, while a test changes GitHub or the Hub.
+    pause_target: Option<(
+        usize,
+        Moment,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    )>,
     /// The published head's workflow run and those of other work.
     ci: actions::Actions,
+}
+
+/// Whether a paused read answers what GitHub showed before the change or after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    AnsweredBefore,
+    AnsweredAfter,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -192,12 +211,17 @@ fn merge_app_on(
         .route("/commits/{sha}/check-runs", get(checks))
         .route("/commits/{sha}/status", get(statuses));
     let routes = Router::new()
-        .nest("/repos/acme/probe-project", repo.clone().route("/rules/branches/{branch}", get(|| async { Json(json!([])) })))
-        .nest("/repos/hardimpactdev/orbit", repo.route("/rules/branches/main", get(|| async {
-            Json(json!([{"type":"required_status_checks","parameters":{
-                "required_status_checks":[{"context":"Required checks","integration_id":15368}]
-            }}]))
-        })))
+        .nest(
+            "/repos/acme/probe-project",
+            repo.clone().route(
+                "/rules/branches/{branch}",
+                get(|| async { Json(json!([])) }),
+            ),
+        )
+        .nest(
+            "/repos/hardimpactdev/orbit",
+            repo.route("/rules/branches/main", get(orbit_rules)),
+        )
         .route("/app/installations/5/access_tokens", post(mint))
         .route(
             "/installation/token",
@@ -645,6 +669,87 @@ async fn merge_pull(
     github.merge_status.into_response()
 }
 
+/// The live rules of Orbit's `main`.
+fn orbit_ruleset() -> Value {
+    json!([
+        {"type": "merge_queue", "parameters": {"merge_method": "MERGE", "grouping_strategy": "ALLGREEN"}},
+        {"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "Required checks", "integration_id": 15368}]
+        }}
+    ])
+}
+
+async fn orbit_rules(
+    State(github): State<MockGitHub>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    token_auth(&headers);
+    match github.lock().unwrap().rules.clone() {
+        Some(answer) => answer.into_response(),
+        None => Json(orbit_ruleset()).into_response(),
+    }
+}
+
+/// A pull request and the queue of one branch, as Orbit's admission guard reads them together.
+async fn queue_target(github: &MockGitHub, variables: &Value) -> Json<Value> {
+    let answer = || {
+        let github = github.lock().unwrap();
+        if let Some(reply) = &github.queue_reply {
+            return reply.clone();
+        }
+        assert_eq!(
+            [
+                &variables["owner"],
+                &variables["name"],
+                &variables["branch"]
+            ],
+            ["hardimpactdev", "orbit", "main"]
+        );
+        let number = pr_number(&variables["id"]);
+        let pull = &github.pulls[&number];
+        let queue = (!github.no_merge_queue).then(|| json!({"id": "MQ_1"}));
+        let pull_queue = queue.clone().filter(|_| pull["base"]["ref"] == "main");
+        let entry = github
+            .queued
+            .contains(&number)
+            .then(|| json!({"id": format!("MQE_{number}")}));
+        let mut data = json!({
+            "repository": {
+                "nameWithOwner": "hardimpactdev/orbit", "defaultBranchRef": {"name": "main"},
+                "mergeQueue": queue
+            },
+            "node": {
+                "state": pull["state"].as_str().unwrap().to_uppercase(), "isDraft": pull["draft"],
+                "headRefOid": pull["head"]["sha"], "baseRefName": pull["base"]["ref"],
+                "baseRepository": {"nameWithOwner": pull["base"]["repo"]["full_name"]},
+                "mergeQueue": pull_queue, "mergeQueueEntry": entry
+            }
+        });
+        for (pointer, value) in &github.target_patch {
+            *data.pointer_mut(pointer).unwrap() = value.clone();
+        }
+        json!({"data": data})
+    };
+    let pause = {
+        let mut github = github.lock().unwrap();
+        github.target_reads += 1;
+        let read = github.target_reads;
+        github.pause_target.take_if(|pause| pause.0 == read)
+    };
+    let Some((_, moment, started, resume)) = pause else {
+        return Json(answer());
+    };
+    let before = answer();
+    started.notify_one();
+    resume.notified().await;
+    Json(if moment == Moment::AnsweredBefore {
+        before
+    } else {
+        answer()
+    })
+}
+
 async fn graphql(
     State(github): State<MockGitHub>,
     headers: HeaderMap,
@@ -652,6 +757,9 @@ async fn graphql(
 ) -> Json<Value> {
     token_auth(&headers);
     let query = body["query"].as_str().unwrap();
+    if query.contains("query QueueTarget") {
+        return queue_target(&github, &body["variables"]).await;
+    }
     let mut github = github.lock().unwrap();
     let draft = query.contains("convertPullRequestToDraft");
     if draft || query.contains("markPullRequestReadyForReview") {
