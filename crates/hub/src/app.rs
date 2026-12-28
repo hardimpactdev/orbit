@@ -514,6 +514,8 @@ pub fn serve(
                     .start()
                     .await
                     .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+                // The bulk lane beside the NATS object buckets; it stays its own concern when it cannot open.
+                laravel::task::spawn(orbit_hub_core::bulk::serve((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
                 let progress = (*state).clone();

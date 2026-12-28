@@ -104,6 +104,17 @@ Files that move between nodes (Instance transfer exports, seed archives and data
 
 Each order's params travel sealed to the node's seal key: an X25519 key pair the agent makes the first time it starts (`/var/lib/orbit/agent/seal.key`, root only). Its first presence put reports the public half and the Hub records it once. Database passwords, websocket app secrets and every other param are never plain text on NATS, and a sealed order opens only for the node, kind, order and expiry it was made for. To replace a lost seal key, call [`node:credentials`](/api/node/credentials); the node's next presence put records its new key.
 
+### Bulk lane
+
+The Hub also has a second way to move files, the bulk lane: TCP with mutual TLS under the Fleet Root CA, outside NATS. No node uses it yet. Every transfer still goes through the NATS buckets above.
+
+- **Tickets.** The Hub signs a ticket with its ed25519 key for each file: its name, source, destination, direction, size limit, SHA-256 when known, and an end three hours later. Both ends check it with the Hub's public key before they read or write a byte. An end that has not pinned that key, or pinned another one, takes no ticket.
+- **Certificates.** A node makes a key in memory and asks the Hub to certify it for a day, on the same NATS subject it reads objects on. The certificate names the node, so a ticket is of no use to another one.
+- **The Hub's artifact store.** The Hub keeps files in `artifacts` beside its database and serves them on port 4461 of its serving address. `ORBIT_BULK_LISTEN` changes where it listens and `ORBIT_BULK_ENDPOINT` what address nodes are told, both as `<ip>:<port>`. A Hub without a serving address and without `ORBIT_BULK_ENDPOINT` keeps the lane closed. A file nobody took expires after a day.
+- **Between two nodes.** The destination reads from port 4460 of the source, which admits only that destination and only for that transfer.
+
+A firewall deny may cover neither port (see [`firewall-rule:create`](/api/firewall-rule/create#behavior)).
+
 ## Roles
 
 A **role** is a named responsibility assigned to a node. A single machine can hold one role or combine several roles depending on your hardware layout. Orbit defines these roles:

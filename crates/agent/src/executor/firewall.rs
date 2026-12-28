@@ -587,6 +587,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             realtime: ports.realtime,
             wireguard: ports.wireguard,
             broker_external: false,
+            bulk: None,
         }))
     }
 
@@ -2016,6 +2017,7 @@ pub(crate) mod tests {
             realtime: NonZeroU16::new(4254),
             wireguard: NonZeroU16::new(51821),
             broker_external: false,
+            bulk: None,
         }
     }
 
