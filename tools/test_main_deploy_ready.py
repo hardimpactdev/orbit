@@ -655,81 +655,37 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.api_paths.count("actions/runs/9/attempts/1/jobs?per_page=100"), 1)
         self.assertIn(f"skipping {AGENT} supplement; active ancestor run 10 at {PARENT}", err)
 
-    def test_partial_rerun_missing_release_jobs_still_supplements_and_full_rerun_skips(self):
+    def test_reruns_never_suppress_supplement_and_skip_attempt_jobs_lookup(self):
         dns_head = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                     for ext in ("", ".sha256")]
         dns_old = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                    for ext in ("", ".sha256")]
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
 
-        cases = [
-            # Attempt > 1 with no materialized jobs yet -> must supplement (fail-closed).
-            ("attempt2-empty", 2, HUB, [], True),
-            ("attempt2-empty-agent", 2, AGENT, [], True),
-            ("attempt2-empty-dns", 2, "orbit-dns", [], True),
-            # Partial rerun of Checks verdict only (release jobs stayed in attempt 1) -> must supplement.
-            ("attempt2-partial-no-release-jobs-hub", 2, HUB, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Checks verdict", "conclusion": None},
-            ], True),
-            ("attempt2-partial-no-release-jobs-agent", 2, AGENT, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Checks verdict", "conclusion": None},
-            ], True),
-            ("attempt2-partial-no-release-jobs-dns", 2, "orbit-dns", [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Checks verdict", "conclusion": None},
-            ], True),
-            # Partial rerun with Linux rebuilt on attempt 2 but Darwin absent (e.g. Darwin stayed on attempt 1)
-            # -> must supplement all binaries because `publish` refuses mismatched Darwin attempt when agent_changed.
-            ("attempt2-partial-missing-darwin-agent", 2, AGENT, [
-                {"name": "Build Linux release binaries", "conclusion": None},
-            ], True),
-            ("attempt2-partial-missing-darwin-hub", 2, HUB, [
-                {"name": "Build Linux release binaries", "conclusion": None},
-            ], True),
-            ("attempt2-partial-missing-darwin-dns", 2, "orbit-dns", [
-                {"name": "Build Linux release binaries", "conclusion": None},
-            ], True),
-            # Full rerun for Hub/DNS-only push: Linux running and Darwin skipped in attempt 2 -> skips Hub/DNS,
-            # still supplements Agent.
-            ("attempt2-full-hub-only-hub", 2, HUB, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Build Linux release binaries", "conclusion": None},
-                {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
-            ], False),
-            ("attempt2-full-hub-only-dns", 2, "orbit-dns", [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Build Linux release binaries", "conclusion": None},
-                {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
-            ], False),
-            ("attempt2-full-hub-only-agent", 2, AGENT, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Build Linux release binaries", "conclusion": None},
-                {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
-            ], True),
-            # Full rerun with both Linux and Darwin in attempt 2 -> skips cleanly.
-            ("attempt2-full-all-agent", 2, AGENT, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Build Linux release binaries", "conclusion": None},
-                {"name": "Build orbit-agent for macOS", "conclusion": None},
-            ], False),
-            ("attempt2-full-all-hub", 2, HUB, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Build Linux release binaries", "conclusion": "success"},
-                {"name": "Build orbit-agent for macOS", "conclusion": "success"},
-                {"name": "Publish main builds", "conclusion": None},
-            ], False),
-            # Attempt 1 still allows unmaterialized jobs (`[]`) and explicit `conclusion: None`.
-            ("attempt1-empty-hub", 1, HUB, [], False),
-            ("attempt1-pending-agent", 1, AGENT, [
-                {"name": "Plan", "conclusion": "success"},
-                {"name": "Build Linux release binaries", "conclusion": None},
-                {"name": "Build orbit-agent for macOS", "conclusion": None},
-            ], False),
+        carried_over_partial = [
+            {"name": "Plan", "conclusion": "success"},
+            {"name": "Build Linux release binaries", "conclusion": "success"},
+            {"name": "Build orbit-agent for macOS", "conclusion": "success"},
+            {"name": "Checks verdict", "conclusion": None},
         ]
-        for label, attempt, binary, jobs, should_supplement in cases:
+        full_rerun_jobs = [
+            {"name": "Plan", "conclusion": "success"},
+            {"name": "Build Linux release binaries", "conclusion": None},
+            {"name": "Build orbit-agent for macOS", "conclusion": None},
+        ]
+
+        # Any rerun (`run_attempt > 1`) fails closed without calling `attempt_jobs`, even when GitHub's
+        # attempt-2 jobs endpoint would report carried-over `success` jobs from attempt 1.
+        for label, attempt, binary, jobs in [
+            ("carried-over-partial-hub", 2, HUB, carried_over_partial),
+            ("carried-over-partial-agent", 2, AGENT, carried_over_partial),
+            ("carried-over-partial-dns", 2, "orbit-dns", carried_over_partial),
+            ("empty-attempt2-hub", 2, HUB, []),
+            ("full-rerun-attempt2-agent", 2, AGENT, full_rerun_jobs),
+            ("attempt3-hub", 3, HUB, full_rerun_jobs),
+        ]:
             with self.subTest(case=label):
+                self.api_paths.clear()
                 if binary == "orbit-dns":
                     self.plan.side_effect = lambda sha, deadline: []
                     self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
@@ -742,7 +698,27 @@ class DeploymentTests(unittest.TestCase):
                 self.sha_runs = {PARENT: list(self.recent_runs)}
                 self.run_jobs = {(18, attempt): jobs}
                 outputs, _ = self.emit_plan(assets, env)
-                self.assertEqual(json.loads(outputs["releases"]), [binary] if should_supplement else [])
+                self.assertEqual(json.loads(outputs["releases"]), [binary])
+                self.assertFalse([p for p in self.api_paths if "/jobs" in p])
+
+        # A rerun on the same SHA is ignored without calling `attempt_jobs`, while a healthy attempt-1
+        # sibling run still covers the binary.
+        self.api_paths.clear()
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
+        self.current_plan.side_effect = lambda sha, deadline: self.plan(sha, deadline)
+        rerun = {"id": 18, "run_attempt": 2, "head_sha": PARENT, "status": "in_progress"}
+        first = {"id": 19, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}
+        self.recent_runs = [rerun, first]
+        self.sha_runs = {PARENT: [rerun, first]}
+        self.run_jobs = {
+            (18, 2): carried_over_partial,
+            (19, 1): [],
+        }
+        outputs, err = self.emit_plan(OLD_PAIRS + dns_head, env)
+        self.assertEqual(json.loads(outputs["releases"]), [])
+        self.assertEqual([p for p in self.api_paths if "/jobs" in p],
+                         ["actions/runs/19/attempts/1/jobs?per_page=100"])
+        self.assertIn(f"skipping {HUB} supplement; active ancestor run 19 at {PARENT}", err)
 
     def test_malformed_run_status_and_job_records_fail_closed(self):
         dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}

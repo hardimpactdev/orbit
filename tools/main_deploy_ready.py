@@ -26,14 +26,13 @@ SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dn
 # GitHub workflow run statuses that mean a run has not finished yet.
 ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
 # Jobs in ci.yml that gate `Publish main builds` for Linux release binaries.
-LINUX_RELEASE_JOB = "Build Linux release binaries"
-DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
 REQUIRED_RELEASE_JOBS = (
     "Plan",
     "Checks verdict",
-    LINUX_RELEASE_JOB,
+    "Build Linux release binaries",
     "Publish main builds",
 )
+DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
 
 
 def released(tokens, binaries):
@@ -212,24 +211,13 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     return missing
 
 
-def run_will_publish(jobs, binary, attempt=1):
-    """Return True while no job gating `Publish main builds` for `binary` has failed, cancelled, or skipped.
-
-    On reruns (`attempt > 1`), `Publish main builds` refuses artifacts from an earlier attempt (both
-    `Build Linux release binaries` and, when `agent_changed` is true, `Build orbit-agent for macOS`),
-    so the rerun attempt itself must include both jobs (`Build orbit-agent for macOS` may be `skipped`
-    when covering a non-agent binary) before it can cover `binary`.
-    """
+def run_will_publish(jobs, binary):
+    """Return True while no job gating `Publish main builds` for `binary` has failed, cancelled, or skipped."""
     for name in REQUIRED_RELEASE_JOBS:
         if any(conclusion not in (None, "success") for conclusion in jobs.get(name, ())):
             return False
     darwin_allowed = (None, "success") if binary == "orbit-agent" else (None, "success", "skipped")
-    if any(conclusion not in darwin_allowed for conclusion in jobs.get(DARWIN_AGENT_JOB, ())):
-        return False
-    if attempt > 1:
-        if not jobs.get(LINUX_RELEASE_JOB) or not jobs.get(DARWIN_AGENT_JOB):
-            return False
-    return True
+    return not any(conclusion not in darwin_allowed for conclusion in jobs.get(DARWIN_AGENT_JOB, ()))
 
 
 def active_ancestor_builds(chain, candidates, deadline):
@@ -252,7 +240,9 @@ def active_ancestor_builds(chain, candidates, deadline):
                 continue
             run_id = run.get("id")
             attempt = run.get("run_attempt")
-            if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+            # Reruns (`run_attempt > 1`) may still list carried-over attempt-1 jobs while `Publish main builds`
+            # rejects prior-attempt artifacts, so only first attempts may suppress supplementation.
+            if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt != 1:
                 continue
             key = (run_id, attempt)
             if key not in jobs_cache:
@@ -266,7 +256,7 @@ def active_ancestor_builds(chain, candidates, deadline):
                     )
                     jobs_cache[key] = None
             jobs = jobs_cache[key]
-            if jobs is not None and run_will_publish(jobs, binary, attempt=attempt):
+            if jobs is not None and run_will_publish(jobs, binary):
                 return run_id
         return None
 
