@@ -80,7 +80,7 @@
       "crates/hub-core/src/access.rs": {"GATEWAY": 1, "Gateway": 1, "ORBIT_GATEWAY_HOSTS": 4, "gateway": 15},
       "crates/hub-core/src/db/nats_user.rs": {"gateway": 4},
       "crates/hub-core/src/nats_auth.rs": {"Gateway": 1, "gateway": 4, "gateway-host": 1},
-      "crates/hub-core/src/release_pipelines.rs": {"commander": 9, "conn_gpui": 2, "darwin_technician": 2, "station": 10},
+      "crates/hub-core/src/release_pipelines.rs": {"commander": 9, "conn_gpui": 2, "darwin_technician": 2, "station": 12},
       "crates/hub-core/src/vpn_zone.rs": {"gateway": 38},
       "crates/hub/src/api/resource_tests/node_access.rs": {"gateway": 7, "gateway-host": 1}
     }
@@ -432,7 +432,7 @@
       "crates/hub/src/core_tests/fixtures/hub-sqlite-0.4.0.sql": {"technician_slot": 1},
       "crates/hub/src/hub_release/agent_assets.rs": {"gateway": 14, "technician": 1},
       "crates/hub/src/hub_release/app_delivery.rs": {"gateway": 1},
-      "crates/hub/src/hub_release/app_delivery/tests.rs": {"commander": 4, "station": 6},
+      "crates/hub/src/hub_release/app_delivery/tests.rs": {"commander": 8, "station": 10},
       "crates/hub/src/hub_release/automation.rs": {"agent-station": 1, "commander": 1, "darwin-technician": 1},
       "crates/hub/src/hub_release/automation/fleet/tests.rs": {"gateway": 5, "host_station": 1, "host_station_error": 1, "host_station_restart_failed": 2},
       "crates/hub/src/hub_release/backup.rs": {"gateway": 5},

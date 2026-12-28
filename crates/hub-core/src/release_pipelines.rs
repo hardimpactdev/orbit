@@ -595,39 +595,30 @@ fn present_signing_target(kind: PipelineKind, name: &str) -> Option<&'static str
 }
 
 impl ReleasePipeline {
-    /// The Tool package this pipeline's releases are recorded under: `package`, else the package of the built-in Mac app
-    /// it delivers, else its `id`. An operator names a pipeline freely, so its id never names a built-in app's Tool.
+    /// What a pipeline that says no more is known by: its `id`. An operator keeps the id of a `macos_app` pipeline that is
+    /// a built-in app's former name, but the app's Tools are not recorded under that name any more.
+    fn own_name(&self) -> &str {
+        match present_app(self.id.as_str()) {
+            Some(present) if self.kind == PipelineKind::MacosApp => present,
+            _ => self.id.as_str(),
+        }
+    }
+
+    /// The Tool package this pipeline's releases are recorded under: `package`, else [`Self::own_name`].
     #[must_use]
     pub fn effective_package(&self) -> &str {
-        if let Some(package) = self.package.as_deref() {
-            return package;
-        }
-        match &self.delivery {
-            Some(delivery) if self.kind == PipelineKind::MacosApp => {
-                match ApprovedMacApp::from_slug(delivery.target_id.as_str()) {
-                    Some(app) => app.slug(),
-                    None => self.id.as_str(),
-                }
-            }
-            _ => self.id.as_str(),
-        }
+        self.package.as_deref().unwrap_or_else(|| self.own_name())
     }
 
-    /// The app a `macos_app` pipeline installs. Without a delivery section it is the built-in app `package` names, else
-    /// the pipeline's own `id`.
+    /// The app this pipeline installs: the delivery's target, else [`Self::own_name`].
     #[must_use]
     pub fn delivery_target(&self) -> &str {
-        if let Some(delivery) = &self.delivery {
-            return delivery.target_id.as_str();
-        }
-        match ApprovedMacApp::from_slug(self.effective_package()) {
-            Some(app) if self.kind == PipelineKind::MacosApp => app.slug(),
-            _ => self.id.as_str(),
-        }
+        self.delivery
+            .as_ref()
+            .map_or_else(|| self.own_name(), |delivery| delivery.target_id.as_str())
     }
 
-    /// Every field that still names a built-in by a former name. The `id` is the operator's own name and is none, but a
-    /// pipeline that is known only by such an id needs a `package`.
+    /// Every field that still names a built-in by a former name. The `id` is the operator's own name, so it is none.
     fn former_names(&self) -> Vec<FormerName> {
         let mut found = Vec::new();
         if let Some(signing) = &self.signing {
@@ -637,17 +628,11 @@ impl ReleasePipeline {
         }
         if self.kind == PipelineKind::MacosApp {
             let target = self.delivery.as_ref().map(|d| d.target_id.as_str());
-            if let Some(name) = target {
-                found.extend(FormerName::new(
-                    "delivery.target_id",
-                    name,
-                    present_app(name),
-                ));
-            }
-            // A delivery target that is upgraded names the package too.
-            if self.package.is_some() || target.and_then(present_app).is_none() {
-                let name = self.effective_package();
-                found.extend(FormerName::new("package", name, present_app(name)));
+            for (field, name) in [
+                ("delivery.target_id", target),
+                ("package", self.package.as_deref()),
+            ] {
+                found.extend(name.and_then(|name| FormerName::new(field, name, present_app(name))));
             }
         }
         found
@@ -1887,11 +1872,21 @@ max_releases = 1
         .expect("pipeline")
     }
 
-    /// A pipeline's id stays its operator's own, and never names a built-in app's package. Everything else that names a
-    /// built-in by a former name is refused, and upgraded where an earlier release accepted it.
+    /// A name a built-in had before is refused in every field, and upgraded where an earlier release accepted it. An id
+    /// stays, and stands for the built-in's present name where it is all a pipeline says. Any other name is the operator's:
+    /// what is recorded under it stays under it.
     #[test]
     fn former_names_of_built_in_targets_are_refused_and_upgraded() {
-        for (id, package, signing, delivery, changes, (present_package, present_target)) in [
+        // id, package, signing target, delivery target; the fields that change; the package and the app it installs.
+        for (id, package, signing, delivery, changes, present) in [
+            (
+                "commander",
+                Some("commander"),
+                "conn",
+                Some("commander"),
+                2,
+                ("conn", "conn"),
+            ),
             (
                 "commander",
                 None,
@@ -1901,15 +1896,6 @@ max_releases = 1
                 ("conn", "conn"),
             ),
             (
-                "commander",
-                Some("commander"),
-                "conn",
-                Some("commander"),
-                2,
-                ("conn", "conn"),
-            ),
-            ("commander", None, "conn", None, 1, ("conn", "conn")),
-            (
                 "station",
                 None,
                 "station",
@@ -1931,7 +1917,7 @@ max_releases = 1
                 "server-mac",
                 Some("station"),
                 1,
-                ("conn_server", "conn_server"),
+                ("server-mac", "conn_server"),
             ),
             (
                 "override",
@@ -1940,6 +1926,14 @@ max_releases = 1
                 Some("station"),
                 1,
                 ("custom", "conn_server"),
+            ),
+            (
+                "acme-app",
+                Some("station"),
+                "acme-app",
+                None,
+                1,
+                ("conn_server", "acme-app"),
             ),
         ] {
             let mut pipeline = former(id, "macos_app", package, signing, delivery);
@@ -1953,8 +1947,11 @@ max_releases = 1
             assert_eq!(pipeline.upgrade_former_names().len(), changes, "{id}");
             pipeline.validate().expect(id);
             assert_eq!(pipeline.id.as_str(), id);
-            assert_eq!(pipeline.effective_package(), present_package, "{id}");
-            assert_eq!(pipeline.delivery_target(), present_target, "{id}");
+            assert_eq!(
+                (pipeline.effective_package(), pipeline.delivery_target()),
+                present,
+                "{id}"
+            );
             assert!(pipeline.upgrade_former_names().is_empty(), "{id}");
         }
         let mut binary = former("agent-mac", "macos_binary", None, "darwin_technician", None);
@@ -1963,18 +1960,33 @@ max_releases = 1
         assert_eq!(binary.signing.expect("signing").target_id, "darwin_agent");
 
         // Present names, an operator's own id and a target of another kind stay as they are.
-        for (id, package, delivery, (present_package, present_target)) in [
+        for (id, package, delivery, present) in [
             ("commander", None, Some("conn"), ("conn", "conn")),
+            ("commander", None, None, ("conn", "conn")),
+            ("station", None, None, ("conn_server", "conn_server")),
             ("conn", None, None, ("conn", "conn")),
-            ("desk-conn", None, Some("conn"), ("conn", "conn")),
-            ("acme-app", None, Some("acme-app"), ("acme-app", "acme-app")),
+            (
+                "server-mac",
+                None,
+                Some("conn_server"),
+                ("server-mac", "conn_server"),
+            ),
+            (
+                "server-next",
+                Some("server-mac"),
+                Some("conn_server"),
+                ("server-mac", "conn_server"),
+            ),
             ("acme-app", None, None, ("acme-app", "acme-app")),
         ] {
             let mut pipeline = former(id, "macos_app", package, "acme-app", delivery);
             assert!(pipeline.upgrade_former_names().is_empty(), "{id}");
             pipeline.validate().expect(id);
-            assert_eq!(pipeline.effective_package(), present_package, "{id}");
-            assert_eq!(pipeline.delivery_target(), present_target, "{id}");
+            assert_eq!(
+                (pipeline.effective_package(), pipeline.delivery_target()),
+                present,
+                "{id}"
+            );
         }
         let phone = former("commander", "ios_device", None, "acme-app", None);
         assert!(phone.former_names().is_empty());

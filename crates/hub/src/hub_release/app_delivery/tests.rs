@@ -1026,19 +1026,42 @@ async fn a_file_managed_pipeline_stays_the_one_configuration_across_the_upgrade(
     assert!(!stands_for_a_product(&source, &pipeline));
 }
 
-/// How an operator configured a built-in app before the upgrade.
-struct FormerConfig {
+/// A pipeline as an operator configured it before the upgrade.
+#[derive(Clone, Copy)]
+struct FormerPipeline {
     id: &'static str,
+    enabled: bool,
     package: Option<&'static str>,
     target: &'static str,
-    app: ApprovedMacApp,
     delivers: bool,
 }
 
-/// Takes `config` through the upgrade of a Mac that runs the app's V1, pinned, under the package that release used, and
-/// through three later starts of the Hub, each importing the operator's file again before a delivery pass with V2
-/// published. Nothing installs, and the one Tool row stays the app's.
-async fn a_former_config_stays_in_force(app: Application, config: FormerConfig, saved: bool) {
+impl FormerPipeline {
+    const fn new(id: &'static str, package: Option<&'static str>, target: &'static str) -> Self {
+        Self {
+            id,
+            enabled: true,
+            package,
+            target,
+            delivers: true,
+        }
+    }
+}
+
+/// Every configuration of `app` before the upgrade, and what it recorded.
+struct FormerConfig {
+    app: ApprovedMacApp,
+    pipelines: Vec<FormerPipeline>,
+    /// How many of `pipelines` an earlier start saved. The file alone holds the others.
+    saved: usize,
+    /// The package a pinned install was recorded under, and the one it has after the upgrade.
+    row: Option<(&'static str, &'static str)>,
+}
+
+/// Takes `config` through the upgrade of a Mac that runs the app's V1, pinned, and through three starts of the Hub, which
+/// import the operator's file again before a delivery pass with V2 published. Nothing installs, and the one Tool row
+/// stays the one the configuration in force finds.
+async fn a_former_config_stays_in_force(app: Application, config: FormerConfig) {
     let agent = Agent::new(|kind, _| panic!("dispatched {kind}"));
     let app_state = hub_with_agent(&app, Arc::clone(&agent)).await;
     let t0 = Utc::now();
@@ -1054,40 +1077,44 @@ async fn a_former_config_stays_in_force(app: Application, config: FormerConfig, 
     )
     .await;
     let FormerConfig {
-        id,
-        package,
-        target,
         app,
-        delivers,
+        pipelines,
+        saved,
+        row,
     } = config;
-    let toml = conn_pipeline_toml(id, &ArtifactKey::macos_app(app).as_str(), delivers)
-        .replace(
-            "target_id = \"conn\"\n",
-            &format!("target_id = \"{target}\"\n"),
-        )
-        .replace(
-            "kind = \"macos_app\"",
-            &package.map_or_else(
-                || "kind = \"macos_app\"".to_owned(),
-                |package| format!("kind = \"macos_app\"\npackage = \"{package}\""),
-            ),
-        );
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("release-pipelines.toml");
-    std::fs::write(&file, &toml).unwrap();
+    let delivers = pipelines.iter().any(|p| p.enabled && p.delivers);
+    let pipelines: Vec<_> = pipelines
+        .into_iter()
+        .map(|former| {
+            let toml = conn_pipeline_toml(
+                former.id,
+                &ArtifactKey::macos_app(app).as_str(),
+                former.delivers,
+            );
+            let mut pipeline = toml::from_str::<release_pipelines::ReleasePipelinesFile>(&toml)
+                .unwrap()
+                .pipelines
+                .remove(0);
+            let target = orbit_proto::macos_signing::TargetId::parse(former.target).unwrap();
+            pipeline.enabled = former.enabled;
+            pipeline.package = former.package.map(str::to_owned);
+            pipeline.signing.as_mut().unwrap().target_id = target.clone();
+            pipeline.delivery.as_mut().unwrap().target_id = target;
+            pipeline
+        })
+        .collect();
 
-    let enrolled = if delivers {
-        let tool = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, package.unwrap_or(id), None, t0)
+    let mut expected = Vec::new();
+    if let Some((before, after)) = row {
+        let tool = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, before, None, t0)
             .await
             .unwrap();
         tools::mark_orbit_app_installed(tool.id, COMMIT_V1, None, false, t0)
             .await
             .unwrap();
         tools::set_pinned(tool.id, true).await.unwrap();
-        Some(tool.id)
-    } else {
-        None
-    };
+        expected.push((tool.id, after.to_owned(), Some(COMMIT_V1.to_owned()), true));
+    }
     match app {
         ApprovedMacApp::ConnMac => {
             publish_conn_mac_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 50_000_000, t0).await
@@ -1097,21 +1124,12 @@ async fn a_former_config_stays_in_force(app: Application, config: FormerConfig, 
                 .await
         }
     };
-    let pipelines = if saved {
-        toml::from_str::<release_pipelines::ReleasePipelinesFile>(&toml)
-            .unwrap()
-            .pipelines
-    } else {
-        Vec::new()
-    };
-    orbit_hub_core::testing::upgrade_mac_app_names(&pipelines).await;
+    orbit_hub_core::testing::upgrade_mac_app_names(&pipelines[..saved]).await;
 
     for start in 1..=3 {
-        // The first pass runs on what the upgrade saved, the later ones on what the file imports.
-        if start > 1 || !saved {
-            release_pipelines::import_file_from_path(&file)
-                .await
-                .expect("import");
+        // The first pass runs on what the upgrade saved, when that is everything.
+        if start > 1 || saved < pipelines.len() {
+            orbit_hub_core::testing::import_managed_pipelines(&pipelines).await;
         }
         let report =
             reconcile_with_options(&app_state, &test_opts(t0 + TimeDelta::hours(start))).await;
@@ -1126,53 +1144,179 @@ async fn a_former_config_stays_in_force(app: Application, config: FormerConfig, 
         // A disabled app is not even considered, where every other one is.
         assert_eq!(report.apps.contains_key(&app), delivers, "{report:?}");
         assert!(report.apps.contains_key(&ApprovedMacApp::Orbit));
-        let rows = tools::list_orbit_apps().await.unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|t| (
-                    t.id,
-                    t.package.as_str(),
-                    t.installed_version.as_deref(),
-                    t.pinned
-                ))
-                .collect::<Vec<_>>(),
-            enrolled
-                .map(|id| (id, app.slug(), Some(COMMIT_V1), true))
-                .into_iter()
-                .collect::<Vec<_>>()
-        );
+        let rows: Vec<_> = tools::list_orbit_apps()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.id, t.package, t.installed_version, t.pinned))
+            .collect();
+        assert_eq!(rows, expected);
         let records = release_pipelines::list_release_pipelines().await.unwrap();
-        let ids: Vec<_> = records.iter().map(|r| r.pipeline.id.as_str()).collect();
-        assert_eq!(ids, [id]);
+        let ids: BTreeSet<_> = records.iter().map(|r| r.pipeline.id.as_str()).collect();
+        assert_eq!(ids, pipelines.iter().map(|p| p.id.as_str()).collect());
     }
 }
 
-/// The names of a former configuration, a test for each.
-macro_rules! former_config_tests {
-    ($($name:ident: $id:expr, $package:expr, $target:expr, $app:ident, $delivers:expr, $saved:expr;)+) => {
-        $(
-            #[laravel::test(app = crate::app::testing)]
-            async fn $name(app: Application) {
-                let config = FormerConfig {
-                    id: $id,
-                    package: $package,
-                    target: $target,
-                    app: ApprovedMacApp::$app,
-                    delivers: $delivers,
-                };
-                a_former_config_stays_in_force(app, config, $saved).await;
-            }
-        )+
+/// A pipeline's id is its operator's. One that is an app's former name finds the app's present Tool, with or without a
+/// package, and never the retired one.
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_pipeline_with_a_former_id(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnMac,
+        pipelines: vec![FormerPipeline::new("commander", None, "conn")],
+        saved: 1,
+        row: Some(("commander", "conn")),
     };
+    a_former_config_stays_in_force(app, config).await;
 }
 
-former_config_tests! {
-    a_pin_holds_for_a_pipeline_with_a_former_id: "commander", None, "conn", ConnMac, true, true;
-    a_pin_holds_for_a_former_package: "commander", Some("commander"), "commander", ConnMac, true, true;
-    a_pin_holds_for_a_former_target: "station", Some("station"), "station", ConnServer, true, true;
-    a_pin_holds_for_a_pipeline_known_by_its_own_id: "server-mac", None, "station", ConnServer, true, true;
-    a_disabled_delivery_stays_disabled: "conn-server-override", Some("conn-server-custom"), "station", ConnServer, false, true;
-    a_disabled_delivery_only_the_file_holds_stays_disabled: "conn-server-override", Some("conn-server-custom"), "station", ConnServer, false, false;
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_pipeline_with_a_former_id_and_target(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: vec![FormerPipeline::new("station", None, "station")],
+        saved: 1,
+        row: Some(("station", "conn_server")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_former_package(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnMac,
+        pipelines: vec![FormerPipeline::new(
+            "desk-conn",
+            Some("commander"),
+            "commander",
+        )],
+        saved: 1,
+        row: Some(("commander", "conn")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_former_package_only_the_file_holds(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: vec![FormerPipeline::new(
+            "server-mac",
+            Some("station"),
+            "station",
+        )],
+        saved: 0,
+        row: Some(("station", "conn_server")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+/// An id that never named an app is its pipeline's package, and stays it.
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_pipeline_known_by_its_own_id(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: vec![FormerPipeline::new("server-mac", None, "station")],
+        saved: 1,
+        row: Some(("server-mac", "server-mac")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+/// The operator renamed a pipeline: the original is disabled, and the replacement keeps its package to keep its rows.
+fn renamed_pipelines(target: &'static str) -> Vec<FormerPipeline> {
+    vec![
+        FormerPipeline {
+            enabled: false,
+            ..FormerPipeline::new("server-mac", None, target)
+        },
+        FormerPipeline::new("server-next", Some("server-mac"), target),
+    ]
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_renamed_pipeline_that_keeps_its_package(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: renamed_pipelines("conn_server"),
+        saved: 2,
+        row: Some(("server-mac", "server-mac")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+/// The same, with the replacement added to the file while the Hub was upgraded.
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_pipeline_renamed_in_the_file_during_the_upgrade(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: renamed_pipelines("station"),
+        saved: 1,
+        row: Some(("server-mac", "server-mac")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+/// The same for a pipeline whose id and package are a former name.
+#[laravel::test(app = crate::app::testing)]
+async fn a_pin_holds_for_a_renamed_pipeline_that_keeps_a_former_package(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnMac,
+        pipelines: vec![
+            FormerPipeline {
+                enabled: false,
+                ..FormerPipeline::new("commander", None, "conn")
+            },
+            FormerPipeline::new("desk-conn", Some("commander"), "conn"),
+        ],
+        saved: 2,
+        row: Some(("commander", "conn")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+/// A disabled delivery of Conn Server that names it as the release before did, under a package of its own.
+const DISABLED_CONN_SERVER: FormerPipeline = FormerPipeline {
+    delivers: false,
+    ..FormerPipeline::new(
+        "conn-server-override",
+        Some("conn-server-custom"),
+        "station",
+    )
+};
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_disabled_delivery_stays_disabled(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: vec![DISABLED_CONN_SERVER],
+        saved: 1,
+        row: None,
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+/// An app that is installed already does not start to upgrade either.
+#[laravel::test(app = crate::app::testing)]
+async fn a_disabled_delivery_leaves_an_installed_app_alone(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: vec![DISABLED_CONN_SERVER],
+        saved: 1,
+        row: Some(("station", "conn_server")),
+    };
+    a_former_config_stays_in_force(app, config).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_disabled_delivery_only_the_file_holds_stays_disabled(app: Application) {
+    let config = FormerConfig {
+        app: ApprovedMacApp::ConnServer,
+        pipelines: vec![DISABLED_CONN_SERVER],
+        saved: 0,
+        row: None,
+    };
+    a_former_config_stays_in_force(app, config).await;
 }
 
 async fn publish_conn_server_release(

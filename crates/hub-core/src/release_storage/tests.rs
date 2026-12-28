@@ -3213,8 +3213,7 @@ async fn no_prune_touches_a_retired_key() {
 async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
     use crate::release_pipelines::{
         NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
-        PipelineStorage, RELEASE_PIPELINES_SCHEMA_VERSION, ReleasePipeline, ReleasePipelinesFile,
-        RolloutConfig, import_file_from_path,
+        PipelineStorage, ReleasePipeline,
     };
     use orbit_proto::macos_app_install::MacAppInstallScope;
     use orbit_proto::macos_signing::TargetId;
@@ -3286,17 +3285,9 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                 }),
                 ios_delivery: None,
             };
-            // The operator's file, which every start of the Hub imports again.
-            let file = tempfile::tempdir().expect("tempdir");
-            let path = file.path().join("release-pipelines.toml");
-            let config = ReleasePipelinesFile {
-                schema: RELEASE_PIPELINES_SCHEMA_VERSION,
-                rollout: RolloutConfig::default(),
-                pipelines: vec![pipeline.clone()],
-            };
-            std::fs::write(&path, toml::to_string(&config).expect("toml")).expect("write");
+            // Every start of the Hub imports the operator's file again.
             let start = async || {
-                import_file_from_path(&path).await.expect("import");
+                testing::import_managed_pipelines(std::slice::from_ref(&pipeline)).await;
             };
 
             // r0 is the rollback, r2 runs, r3 is wanted and r5 is the newest. Nothing holds r1 and r4.
@@ -3368,11 +3359,11 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
             want(3).await;
 
             // The release before recorded the installs under the pipeline's id, and `station` as the target.
-            testing::upgrade_mac_app_names(&[pipeline]).await;
+            testing::upgrade_mac_app_names(std::slice::from_ref(&pipeline)).await;
             start().await;
             assert_eq!(
                 db::tools::get(tool.id).await.unwrap().unwrap().package,
-                "conn_server"
+                "server-mac"
             );
 
             let pinned = async || {

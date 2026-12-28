@@ -1,9 +1,6 @@
-use std::collections::BTreeSet;
-
 use laravel::db::Transaction;
-use orbit_proto::macos_app_install::ApprovedMacApp;
 
-use crate::release_pipelines::{PipelineKind, ReleasePipeline};
+use crate::release_pipelines::ReleasePipeline;
 
 /// The Mac apps recorded as Tools under a former package, each with its present one and its display name.
 const APPS: [(&str, &str, &str); 2] = [
@@ -64,12 +61,8 @@ const OPERATIONS: [&str; 2] = [
        AND json_extract(params, '$.repository') = 'hardimpactdev/orbit'",
 ];
 
-/// Upgrades the names of built-in targets in every saved release pipeline, whose ids stay. Returns each id a built-in
-/// app's Tools were recorded under because its pipeline named no package, with the app.
-async fn upgrade_pipelines(
-    tx: &mut Transaction<'_>,
-) -> laravel::Result<BTreeSet<(String, ApprovedMacApp)>> {
-    let mut packages = BTreeSet::new();
+/// Upgrades the names of built-in targets in every saved release pipeline, whose ids stay.
+async fn upgrade_pipelines(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for row in tx
         .query("SELECT id, config_json FROM release_pipelines")
         .select()
@@ -80,56 +73,35 @@ async fn upgrade_pipelines(
         let Ok(mut pipeline) = serde_json::from_str::<ReleasePipeline>(&config) else {
             continue;
         };
-        let implicit = pipeline.package.is_none();
-        if !pipeline.upgrade_former_names().is_empty() {
-            let config = serde_json::to_string(&pipeline)
-                .map_err(|err| laravel::Error::msg(format!("encode release pipeline: {err}")))?;
-            tx.query("UPDATE release_pipelines SET config_json = ?2 WHERE id = ?1")
-                .bind(id.as_str())
-                .bind(config)
-                .statement()
-                .await?;
+        if pipeline.upgrade_former_names().is_empty() {
+            continue;
         }
-        if implicit
-            && pipeline.kind == PipelineKind::MacosApp
-            && ApprovedMacApp::from_slug(&id).is_none()
-            && let Some(app) = ApprovedMacApp::from_slug(pipeline.effective_package())
-        {
-            packages.insert((id, app));
-        }
+        let config = serde_json::to_string(&pipeline)
+            .map_err(|err| laravel::Error::msg(format!("encode release pipeline: {err}")))?;
+        tx.query("UPDATE release_pipelines SET config_json = ?2 WHERE id = ?1")
+            .bind(id.as_str())
+            .bind(config)
+            .statement()
+            .await?;
     }
-    Ok(packages)
+    Ok(())
 }
 
 /// Gives the Tool rows of Orbit's Mac apps their present packages, and the signing Operations of Orbit's own releases the
 /// present names of their targets. A release that is already signed is delivered from its Operation, so it has to name
-/// its target as the Hub now does. The Operations' idempotency keys and fingerprints stay. Saved release pipelines keep
-/// deciding about the same apps.
+/// its target as the Hub now does. The Operations' idempotency keys and fingerprints stay. Saved release pipelines get
+/// the same names, so each still finds the rows it recorded. A row under any other package is its pipeline's and stays.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    let mut packages: Vec<(String, &str, &str)> = APPS
-        .into_iter()
-        .map(|(former, present, name)| (former.to_owned(), present, name))
-        .collect();
-    for (id, app) in upgrade_pipelines(tx).await? {
-        let name = match app {
-            ApprovedMacApp::ConnMac => "Conn for Mac",
-            ApprovedMacApp::ConnServer => "Conn Server",
-            ApprovedMacApp::Orbit => "Orbit",
-            ApprovedMacApp::RemoteControl => "Orbit Remote Control",
-        };
-        if !packages.iter().any(|(former, ..)| *former == id) {
-            packages.push((id, app.slug(), name));
-        }
-    }
-    for (former, present, display_name) in packages {
+    for (former, present, display_name) in APPS {
         for statement in TOOLS {
-            let mut query = tx.query(statement).bind(former.as_str()).bind(present);
+            let mut query = tx.query(statement).bind(former).bind(present);
             if statement.contains("?3") {
                 query = query.bind(display_name);
             }
             query.statement().await?;
         }
     }
+    upgrade_pipelines(tx).await?;
     for (member, former, present) in TARGETS {
         for path in [format!("$.{member}"), format!("$.receipt.{member}")] {
             for statement in OPERATIONS {

@@ -3222,7 +3222,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
                 .await
                 .is_err()
         );
-        // So does a pipeline that delivers Conn for Mac under a former id and package: enrolling finds the present one.
+        // A pipeline that delivers Conn for Mac under a former id finds the present Tool, whether or not it names a package.
         let former_conn = ReleasePipeline {
             id: TargetId::parse("commander").unwrap(),
             package: Some("commander".into()),
@@ -3236,7 +3236,20 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
                 }),
             ..disabled_conn_server.clone()
         };
-        orbit_hub_core::testing::upgrade_mac_app_names(&[disabled_conn_server, former_conn]).await;
+        let implicit_conn = ReleasePipeline {
+            package: None,
+            ..former_conn.clone()
+        };
+        orbit_hub_core::testing::upgrade_mac_app_names(&[
+            disabled_conn_server.clone(),
+            former_conn,
+        ])
+        .await;
+        orbit_hub_core::testing::import_managed_pipelines(&[
+            disabled_conn_server.clone(),
+            implicit_conn,
+        ])
+        .await;
         for package in ["conn_server", "station"] {
             let (status, answer) = post(
                 &state,
@@ -3269,6 +3282,55 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             .map(|tool| tool.package)
             .collect();
         assert_eq!(packages, ["canonical-pkg", "conn"]);
+
+        // An operator renamed the pipeline `server-mac` and kept its package. The disabled original has no say in whose
+        // rows those are: enrolling Conn Server finds the pinned one.
+        orbit_hub_core::release_pipelines::delete_release_pipeline("conn-server-override")
+            .await
+            .unwrap();
+        let delivers = disabled_conn_server
+            .delivery
+            .clone()
+            .map(|delivery| PipelineDelivery {
+                enabled: true,
+                ..delivery
+            });
+        let original = ReleasePipeline {
+            id: TargetId::parse("server-mac").unwrap(),
+            enabled: false,
+            package: None,
+            delivery: delivers,
+            ..disabled_conn_server
+        };
+        let replacement = ReleasePipeline {
+            id: TargetId::parse("server-next").unwrap(),
+            enabled: true,
+            package: Some("server-mac".into()),
+            ..original.clone()
+        };
+        let pinned = tdb::ensure_orbit_app_enrolled("mac-dev", "server-mac", None, now)
+            .await
+            .unwrap();
+        tdb::mark_orbit_app_installed(pinned.id, c2, None, false, now)
+            .await
+            .unwrap();
+        tdb::set_pinned(pinned.id, true).await.unwrap();
+        let renamed = [original, replacement];
+        orbit_hub_core::testing::upgrade_mac_app_names(&renamed).await;
+        orbit_hub_core::testing::import_managed_pipelines(&renamed).await;
+        let (_, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "mac-dev",
+                "manager": "orbit",
+                "package": "conn_server",
+            }),
+        )
+        .await;
+        assert_eq!(answer["data"]["id"], pinned.id, "{answer}");
+        assert_eq!(answer["data"]["package"], "server-mac");
+        assert_eq!(answer["data"]["pinned"], true);
     })
     .await;
 }

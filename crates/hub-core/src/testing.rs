@@ -461,3 +461,21 @@ pub async fn upgrade_mac_app_names(pipelines: &[crate::release_pipelines::Releas
         .expect("forget migration");
     crate::app::migrate().await.expect("migrate");
 }
+
+/// Imports `pipelines` as a start of the Hub does from the file an operator manages.
+pub async fn import_managed_pipelines(pipelines: &[crate::release_pipelines::ReleasePipeline]) {
+    use crate::release_pipelines::{
+        RELEASE_PIPELINES_SCHEMA_VERSION, ReleasePipelinesFile, RolloutConfig,
+        import_file_from_path,
+    };
+    let file = ReleasePipelinesFile {
+        schema: RELEASE_PIPELINES_SCHEMA_VERSION,
+        rollout: RolloutConfig::default(),
+        pipelines: pipelines.to_vec(),
+    };
+    let path = std::env::temp_dir().join(format!("pipelines-{}.toml", uuid::Uuid::new_v4()));
+    std::fs::write(&path, toml::to_string(&file).expect("encode file")).expect("write file");
+    let imported = import_file_from_path(&path).await;
+    let _ = std::fs::remove_file(&path);
+    imported.expect("import file");
+}
