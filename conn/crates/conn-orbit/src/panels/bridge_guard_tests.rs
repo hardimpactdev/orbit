@@ -247,6 +247,68 @@ fn bridge_guard_screens_the_hub_by_name_address_and_routing_header() {
     assert!(!is_routing_header("Accept"));
 }
 
+/// The Hub still answers at its former host, so a credential request there is refused with no Hub
+/// address known at all: a cold start whose lookups failed must not let it through.
+#[test]
+fn bridge_guard_screens_the_former_hub_host_without_any_lookup() {
+    let hub = HubIdentity::fixed(&["https://hub.orbit"], &[]);
+    assert!(hub.addresses.lock().expect("addresses").is_empty());
+    let token = "/api/v1/github/token";
+    let shouted = FORMER_HUB_HOST.to_uppercase();
+    for base in [
+        format!("https://{FORMER_HUB_HOST}"),
+        format!("https://{shouted}."),
+        format!("http://{FORMER_HUB_HOST}:8080"),
+    ] {
+        assert_eq!(
+            screened(&hub, &format!("{base}{token}"), &[]),
+            refused("github-token"),
+            "{base}"
+        );
+        assert_eq!(
+            screened(&hub, &format!("{base}/api/v1/tasks"), &[]),
+            Screening::Hub(Ok(())),
+            "{base}"
+        );
+    }
+    let elsewhere = format!("https://example.com{token}");
+    for (name, value) in [
+        ("Host", format!("{FORMER_HUB_HOST}:443")),
+        (
+            "X-Forwarded-Host",
+            format!("example.com, {FORMER_HUB_HOST}"),
+        ),
+        (
+            "Forwarded",
+            format!("for=10.0.0.1;host=\"{FORMER_HUB_HOST}\""),
+        ),
+        ("Referer", format!("https://{FORMER_HUB_HOST}/")),
+    ] {
+        assert_eq!(
+            screened(&hub, &elsewhere, &[(name, value.as_str())]),
+            refused("github-token"),
+            "{name}: {value}"
+        );
+    }
+    let longer = format!("https://{FORMER_HUB_HOST}.example{token}");
+    assert_eq!(screened(&hub, &longer, &[]), Screening::Elsewhere);
+
+    // Every identity a client builds knows the host, and no identity is named after it.
+    for hub in [
+        HubIdentity::default(),
+        HubIdentity::configured(None),
+        HubIdentity::configured(Some("https://hub.example.com")),
+        HubIdentity::resolving(&["https://hub.orbit"]),
+        HubIdentity::fixed(&[], &[]),
+    ] {
+        assert!(hub.is_name(FORMER_HUB_HOST), "{hub:?}");
+        assert_ne!(hub.display_name(), FORMER_HUB_HOST);
+    }
+    // Once addresses are known, the host is one of the Hub's own, not an alias of it.
+    let hub = Arc::new(self::hub());
+    assert!(hub.address_guard()(FORMER_HUB_HOST, &[HUB_IP]).is_ok());
+}
+
 #[test]
 fn bridge_guard_resolver_refuses_another_name_for_a_hub_address() {
     let hub = Arc::new(hub());

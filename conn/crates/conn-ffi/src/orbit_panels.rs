@@ -583,7 +583,7 @@ mod tests {
 
     use conn_orbit::HubTransport;
     use conn_orbit::hub::{BoxFuture, HubError, HubMethod, HubRequest, HubResponse};
-    use conn_orbit::panels::bridge_guard::CAPABILITY_API_SEND;
+    use conn_orbit::panels::bridge_guard::{CAPABILITY_API_SEND, FORMER_HUB_HOST};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use crate::orbit::OrbitCore;
@@ -802,6 +802,31 @@ mod tests {
             !head.contains("hub.orbit") && !head.contains("forwarded"),
             "{head}"
         );
+    }
+
+    /// The Hub still answers at its former host. The bridge refuses credential requests there with
+    /// no Hub address known, by URL and by routing header.
+    #[test]
+    fn panel_bridge_refuses_credentials_at_the_former_hub_host_without_dns() {
+        let server = fixture(answer("200 OK", &[], &format!(r#"{{"token":"{BEARER}"}}"#)));
+        let bridge = not_hub();
+        let direct = bridge_request(&format!("https://{FORMER_HUB_HOST}/api/v1/github/token"));
+        let mut steered = bridge_request(&format!(
+            "http://127.0.0.1:{}/api/v1/github/token",
+            server.port
+        ));
+        steered.headers.push(FfiPanelBridgeHeader {
+            name: "Forwarded".to_owned(),
+            value: format!("host={FORMER_HUB_HOST}"),
+        });
+        for request in [direct, steered] {
+            let error = relay(&bridge, request).expect_err("refused");
+            assert!(
+                matches!(error, FfiPanelBridgeError::HubCredentialRefused { .. }),
+                "{error:?}"
+            );
+        }
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]

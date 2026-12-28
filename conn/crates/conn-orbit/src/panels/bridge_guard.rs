@@ -20,8 +20,8 @@
 //!   cannot bounce a request into or out of a Hub endpoint.
 //!
 //! The Hub's names and addresses come from the client's Hub configuration
-//! ([`crate::hub::DEFAULT_ORBIT_HUB_URL`] and the Hub the environment names) and what those names
-//! resolve to.
+//! ([`crate::hub::DEFAULT_ORBIT_HUB_URL`] and the Hub the environment names), the host the Hub also
+//! still answers at ([`FORMER_HUB_HOST`]) and what those names resolve to.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -40,6 +40,11 @@ const HUB_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A path segment that matches any one value, such as `{environment}`.
 const ANY: &str = "{}";
+
+/// The host the Hub had before [`crate::hub::DEFAULT_ORBIT_HUB_URL`]. Every Hub still answers there, so every
+/// [`HubIdentity`] knows it, whatever it is configured with and whatever resolves. Conn sends nothing there itself: this
+/// only keeps a panel's request to it under the same checks. It goes when the Hub stops answering at it.
+pub const FORMER_HUB_HOST: &str = "gateway.orbit";
 
 /// The segments every Hub API path starts with.
 const HUB_API_PREFIX: [&str; 2] = ["api", "v1"];
@@ -161,7 +166,7 @@ pub type AddressGuard = Arc<dyn Fn(&str, &[IpAddr]) -> Result<(), String> + Send
 
 /// The Hub's names and addresses as this client knows them.
 pub struct HubIdentity {
-    /// Lower-case host names, without a trailing dot.
+    /// Lower-case host names, without a trailing dot. [`FORMER_HUB_HOST`] is known beside them.
     names: Vec<String>,
     /// Literal addresses from the configuration plus what the names resolved to.
     addresses: Mutex<HashSet<IpAddr>>,
@@ -244,12 +249,12 @@ impl HubIdentity {
         self.names.first().map_or("the Orbit Hub", String::as_str)
     }
 
-    /// Whether `host` is one of the Hub's names, in any letter case and with or without a
-    /// trailing dot.
+    /// Whether `host` is one of the Hub's names, [`FORMER_HUB_HOST`] included, in any letter case
+    /// and with or without a trailing dot. No lookup is needed.
     #[must_use]
     pub fn is_name(&self, host: &str) -> bool {
         let host = normal_name(host);
-        self.names.contains(&host)
+        host == FORMER_HUB_HOST || self.names.contains(&host)
     }
 
     /// Whether `ip` is a known Hub address.
@@ -266,8 +271,13 @@ impl HubIdentity {
         if !self.resolve {
             return;
         }
-        for name in &self.names {
-            let lookup = tokio::net::lookup_host((name.as_str(), 0));
+        for name in self
+            .names
+            .iter()
+            .map(String::as_str)
+            .chain([FORMER_HUB_HOST])
+        {
+            let lookup = tokio::net::lookup_host((name, 0));
             if let Ok(Ok(found)) = tokio::time::timeout(HUB_LOOKUP_TIMEOUT, lookup).await {
                 self.addresses
                     .lock()

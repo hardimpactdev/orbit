@@ -33,6 +33,8 @@ fn read_golden(flavor: &str, name: &str) -> Value {
     );
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let text = with_prefix(&text, "conn", "-xai-prompt-");
+    // The runtime note's Hub host.
+    let text = with_prefix(&text, "hub", ".orbit URLs.</runtime_info>");
     let mut golden: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
     if flavor == "grok" {
         mark_session_model(&mut golden);

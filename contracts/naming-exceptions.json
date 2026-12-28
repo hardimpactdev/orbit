@@ -19,14 +19,11 @@
       "apps/remote-control/src/main.rs": {"default_gateway": 1, "gateway": 10},
       "apps/remote-control/src/server.rs": {"gateway": 2},
       "apps/remote-control/src/server_tests.rs": {"gateway": 1},
-      "conn/apps/server/crates/conn-provider-acp/src/instructions.rs": {"gateway": 2},
       "conn/apps/server/crates/conn-provider-claude/src/catalog.rs": {"gateway": 1},
-      "conn/apps/server/crates/conn-provider-claude/src/launch.rs": {"gateway": 1},
       "conn/apps/server/crates/conn-provider-claude/src/mapper/mod.rs": {"gateway": 2},
       "conn/apps/server/crates/conn-provider-claude/src/mapper/notices.rs": {"gateway-cooldown": 1},
       "conn/apps/server/crates/conn-provider-claude/src/replay_tests.rs": {"gateway": 4, "gateway-model": 4, "msg_gateway": 1},
       "conn/apps/server/crates/conn-provider-claude/src/status.rs": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": 1, "CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS": 1, "Gateway": 3, "claudeGatewayDiscoveryGraceMs": 1, "gateway": 1, "gateway-model": 3},
-      "conn/apps/server/crates/conn-provider-codex/src/context.rs": {"gateway": 1},
       "conn/apps/server/crates/conn-provider-support/src/stderr.rs": {"llm-gateway": 4},
       "conn/apps/server/helpers/sdk-host/PROTOCOL.md": {"gateway": 1},
       "conn/apps/server/helpers/sdk-host/drivers/claude.mjs": {"gateway": 2},
@@ -74,6 +71,7 @@
   "fallbacks": {
     "reason": "Transition fallbacks and the callers that still need them. naming-handoff.md says when each goes.",
     "files": {
+      "conn/crates/conn-orbit/src/panels/bridge_guard.rs": {"gateway": 1},
       "crates/agent/src/macos/policy_config.rs": {"commander": 1, "conn_gpui": 1, "darwin_technician": 1, "station": 2},
       "crates/hub-core/src/access.rs": {"GATEWAY": 1, "Gateway": 1, "ORBIT_GATEWAY_HOSTS": 4, "gateway": 15},
       "crates/hub-core/src/db/nats_user.rs": {"gateway": 4},
