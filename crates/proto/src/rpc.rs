@@ -388,6 +388,15 @@ impl Call for FirewallList {
     type Reply = crate::firewall::Report;
 }
 
+/// `firewall.audit`: reads who reaches what on the node, changing nothing ([`crate::firewall::audit`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallAudit {}
+
+impl Call for FirewallAudit {
+    const KIND: &'static str = kind::FIREWALL_AUDIT;
+    type Reply = crate::firewall::audit::Audit;
+}
+
 /// Checks whether the local Reverb accepts a signed read with the current app credentials.
 #[derive(Serialize, Deserialize)]
 pub struct WebsocketHealth(pub crate::websocket_apps::App);
@@ -764,6 +773,7 @@ pub mod kind {
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
+    pub const FIREWALL_AUDIT: &str = "firewall.audit";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const SCHEDULE_LOGS: &str = "schedule.logs";
     pub const NODE_DOCTOR: &str = "node.doctor";
@@ -787,6 +797,7 @@ pub mod kind {
         CADDY_METRICS_DISCOVERY,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
+        FIREWALL_AUDIT,
         PROCESS_LOGS,
         SCHEDULE_LOGS,
         NODE_DOCTOR,
@@ -870,6 +881,10 @@ pub trait Handler: Send + Sync + 'static {
 
     fn firewall_list(&self, _: FirewallList) -> Result<crate::firewall::Report, String> {
         Err("rpc.unknown: no firewall.list handler".into())
+    }
+
+    fn firewall_audit(&self, _: FirewallAudit) -> Result<crate::firewall::audit::Audit, String> {
+        Err("rpc.unknown: no firewall.audit handler".into())
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
@@ -1007,6 +1022,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::DOCKER_PROCESS_STATE => run!(DockerProcessState, docker_process_state),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
+        kind::FIREWALL_AUDIT => run!(FirewallAudit, firewall_audit),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::NODE_DOCTOR => run!(NodeDoctor, node_doctor),

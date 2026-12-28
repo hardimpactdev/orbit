@@ -1,0 +1,79 @@
+sequenceDiagram
+  %% command: firewall:audit
+  %% kind: firewall.audit
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Hub<br/>orbit-hub
+  participant N as Target node<br/>orbit-agent
+  %% path: observation
+  Note over N: Keep the observation table<br/>inet orbit_firewall_observe
+  %%> When:
+  %%> - at agent start and on every firewall reconcile, in `enforce` and `coexist` mode; a failure is logged and never fails either
+  %%> What it does:
+  %%> - installs a second table only when its layout version or the node's WireGuard interface differs, so the flows outlive agent restarts and every replacement of `orbit_firewall`; a reboot clears them
+  %%> - its `input` and `forward` chains run after the filter priority with `policy accept`, and hold no verdict and no log
+  %%> - records new TCP and UDP flows that enter on the WireGuard interface over IPv4: every one on `input`, and on `forward` those that Docker's DNAT sends to a Docker bridge
+  %%> - one set per chain, keyed on source, destination, protocol and destination port as the peer sent them, with a packet counter each; 1,024 flows, each kept for 30 days after its last packet in state `new`
+  %% path: main
+  C->>GW: firewall:audit<br/>GET /api/v1/nodes/{node}/firewall-audit
+  Note over GW: Check identity, node access<br/>and the node
+  %%> Requirements:
+  %%> - WireGuard peer identity and access to the node; the node exists
+  alt refused
+    GW--xC: 403 peer.identity_unknown · peer.origin_forbidden<br/>node_access.required · 404 not_found
+  else not a Linux node
+    GW-->>C: 200 unverifiable<br/>firewall_rule.platform_unsupported
+    %%> Result:
+    %%> - `audit` is null; the node is not contacted
+  else no agent online
+    %% path: agent-offline
+    GW-->>C: 200 unverifiable<br/>node.offline
+    %%> Result:
+    %%> - `audit` is null, and `agent` says since when the node is offline
+  else the agent is online
+    GW->>N: Read the node<br/>firewall.audit
+    par Policy table
+      Note over N: Mode and rule counters<br/>under the firewall lock
+      %%> What it does:
+      %%> - sums the packets of `orbit_firewall`'s rules by chain and name, the host floor first
+      %%> - no table is `absent` on a `coexist` node that needs none, and `firewall_audit.table_missing` otherwise
+    and Observation table
+      Note over N: Observed WireGuard flows<br/>latest first
+      %%> What it does:
+      %%> - gives each flow its interface, its path (`host` or `docker`), its packets in state `new` and when the last one came
+      %%> - `full` is true when a set has no room for another flow
+      %%> - no table is `firewall_audit.observation_missing`; another layout or interface is `firewall_audit.observation_outdated`
+    and procfs
+      Note over N: TCP and UDP listeners<br/>not on loopback
+      %%> What it does:
+      %%> - names each process by `/proc/<pid>/comm`, never by its command line or environment
+    and Docker
+      Note over N: Published ports of<br/>running containers
+      %%> What it does:
+      %%> - `absent` when Docker is not installed, `firewall_audit.docker_unavailable` when it does not answer
+    and ufw
+      Note over N: ufw status numbered
+      %%> What it does:
+      %%> - `absent` when `ufw` is not installed, `inactive` when it is off, `firewall_audit.ufw_failed` when it fails
+      %%> - redacts credentials, removes control characters and caps each line
+    end
+    Note over N: Collect the sections<br/>10 seconds · under 512 KiB
+    %%> What it does:
+    %%> - changes nothing on the node
+    %%> - a section that fails or is not there in time becomes an error of its own (`firewall_audit.read_failed`, `firewall_audit.timed_out`); the others are still returned
+    %%> - caps every list and marks one that was cut as `truncated`
+    alt the agent answers
+      N-->>GW: Audit
+      GW-->>C: 200 ok<br/>audit
+      %%> Result:
+      %%> - the Hub stores nothing
+    else the call fails
+      N--xGW: Error or no answer
+      GW-->>C: 200 unverifiable<br/>error code of the call
+      %%> Result:
+      %%> - `audit` is null; an agent from before this read answers `rpc.unknown`
+    end
+  end

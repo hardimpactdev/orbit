@@ -14,7 +14,8 @@ use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, HealthConfig, HostConfig, HostConfigCgroupnsModeEnum, HostConfigLogConfig,
     Mount as EngineMount, MountBindOptions, MountBindOptionsPropagationEnum, MountType,
-    PortBinding, RestartPolicy as EngineRestart, RestartPolicyNameEnum, VolumeCreateRequest,
+    PortBinding, PortSummaryTypeEnum, RestartPolicy as EngineRestart, RestartPolicyNameEnum,
+    VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
@@ -26,6 +27,7 @@ use bollard::query_parameters::{
 use bytes::Bytes;
 use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
 use orbit_proto::docker::{HOST_ROOT, HostInspection};
+use orbit_proto::firewall::audit::{Protocol, PublishedPort};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
 
@@ -289,6 +291,14 @@ fn optional<T>(result: std::result::Result<T, Error>) -> Result<Option<T>> {
         }) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// A container's own name among those listed for it; the others are its links in other containers.
+fn canonical_name(names: Option<Vec<String>>) -> Option<String> {
+    names?.into_iter().find_map(|name| {
+        let name = name.trim_start_matches('/');
+        (!name.contains('/')).then(|| name.to_owned())
+    })
 }
 
 impl Client {
@@ -594,13 +604,46 @@ impl Client {
             .await?;
         Ok(containers
             .into_iter()
-            .filter_map(|listed| {
-                listed.names?.into_iter().find_map(|name| {
-                    let name = name.trim_start_matches('/');
-                    (!name.contains('/')).then(|| name.to_owned())
-                })
-            })
+            .filter_map(|listed| canonical_name(listed.names))
             .collect())
+    }
+
+    /// The TCP and UDP ports that running containers publish on the host now, as `docker ps` shows them.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot list containers, or lists a container without a name or a published port
+    /// without its address.
+    pub async fn published(&self) -> Result<Vec<PublishedPort>> {
+        let running = ListContainersOptionsBuilder::default().all(false).build();
+        let mut out = Vec::new();
+        for container in self.0.list_containers(Some(running)).await? {
+            let name =
+                canonical_name(container.names).ok_or(Failure::new("docker.identity_missing"))?;
+            let image = container.image.unwrap_or_default();
+            for port in container.ports.unwrap_or_default() {
+                let protocol = match port.typ {
+                    Some(PortSummaryTypeEnum::TCP) => Protocol::Tcp,
+                    Some(PortSummaryTypeEnum::UDP) => Protocol::Udp,
+                    _ => continue,
+                };
+                // An exposed port that nobody published has no host port.
+                let Some(host_port) = port.public_port else {
+                    continue;
+                };
+                out.push(PublishedPort {
+                    name: name.clone(),
+                    image: image.clone(),
+                    host_address: port
+                        .ip
+                        .and_then(|ip| ip.parse().ok())
+                        .ok_or(Failure::new("docker.binding_invalid"))?,
+                    host_port,
+                    container_port: port.private_port,
+                    protocol,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Creates a named volume or verifies that the existing volume carries its owner's labels.

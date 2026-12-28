@@ -108,6 +108,7 @@ pub fn output(grants: &[EgressGrant]) -> Result<Ruleset, crate::Failure> {
     Ok(Ruleset {
         table: "orbit_process".into(),
         comment: "Process egress".into(),
+        sets: Vec::new(),
         chains: vec![Chain {
             name: "output".into(),
             base: Some((Hook::OUTPUT, -150, true)),
@@ -152,6 +153,7 @@ pub(crate) fn bridge_classifier() -> Ruleset {
     Ruleset {
         table: "orbit_process_ports".into(),
         comment: "Docker endpoint classification".into(),
+        sets: Vec::new(),
         chains: vec![Chain {
             name: "classify".into(),
             base: Some((Hook::PREROUTING, -300, false)),

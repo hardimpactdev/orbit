@@ -1,5 +1,5 @@
 //! `firewall.allow`, `firewall.deny` and `firewall.remove`: one rule to the node's agent, then the node's table read
-//! back with `firewall.list` so each rule's drift is recorded.
+//! back with `firewall.list` so each rule's drift is recorded. [`audit`] reads `firewall.audit` and stores nothing.
 //!
 //! The agent's answers map as its contract gives them: `changed: false` on an allow or deny is `rule_exists` (the table
 //! already held the rule), `removed: false` on a remove is `rule_absent` (already gone, a success). A refusal or failure
@@ -10,8 +10,8 @@ use crate::operations::JobError;
 use chrono::Utc;
 use orbit_proto::{
     action,
-    firewall::{IdentityInput, Mutation, Report, RuleInput},
-    rpc::FirewallList,
+    firewall::{IdentityInput, Mutation, Report, RuleInput, audit::Audit},
+    rpc::{Call, FirewallAudit, FirewallList},
 };
 use serde_json::{Value, json};
 
@@ -148,19 +148,35 @@ pub async fn refresh(state: &AppState, node: &str) -> std::collections::HashMap<
     }
 }
 
+/// Asks `node` one firewall read. The inner error is the code of why the node could not be read.
+async fn ask<C: Call>(
+    state: &AppState,
+    node: &str,
+    question: &C,
+) -> Result<Result<C::Reply, String>, String> {
+    Ok(match node_liveness(state, node).await? {
+        Some(Liveness::Online) => call(state, node, question)
+            .await
+            .map_err(|e| firewall::error(&e).0),
+        None | Some(Liveness::Agentless | Liveness::Offline { .. } | Liveness::NotSeen) => {
+            Err("node.offline".into())
+        }
+    })
+}
+
+/// Reads who reaches what on `node` with `firewall.audit`, or the code of why the node could not be read.
+pub async fn audit(state: &AppState, node: &str) -> Result<Result<Audit, String>, String> {
+    ask(state, node, &FirewallAudit {}).await
+}
+
 /// [`refresh`], answering also what was read.
 pub async fn read_and_record(
     state: &AppState,
     node: &str,
 ) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
-    let read = match node_liveness(state, node).await? {
-        Some(Liveness::Online) => match call(state, node, &FirewallList {}).await {
-            Ok(report) => Read::Listed(report),
-            Err(e) => Read::Unverifiable(firewall::error(&e).0),
-        },
-        None | Some(Liveness::Agentless | Liveness::Offline { .. } | Liveness::NotSeen) => {
-            Read::Unverifiable("node.offline".into())
-        }
+    let read = match ask(state, node, &FirewallList {}).await? {
+        Ok(report) => Read::Listed(report),
+        Err(code) => Read::Unverifiable(code),
     };
     let mut drifts = std::collections::HashMap::new();
     if let Read::Listed(listed) = &read {

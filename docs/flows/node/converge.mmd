@@ -246,6 +246,7 @@ sequenceDiagram
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
       %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Hub's transport ports
+      %%> - installs the observation table of `firewall:audit` when it is missing or differs; a failure there is only logged
       Note over N: Reclaim Linux runtime downloads under the role lock
       %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Conn Server archives awaiting installation and leave failed runs available for retry.
       N-->>B: Publish receipt<br/>outcomes · current state

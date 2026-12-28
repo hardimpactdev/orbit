@@ -2,7 +2,7 @@
 //! and the dumps the executor reads back.
 //!
 //! It follows the kernel UAPI headers `linux/netfilter/nf_tables.h` (`NFT_MSG_*`, `NFTA_*`, `NFT_META_*`, `NFT_CT_*`,
-//! `NFT_PAYLOAD_*`, `NFT_REG*`, `NFT_SET_*`, `NFT_CMP_*`), `linux/netfilter/nfnetlink.h` (`NFNL_SUBSYS_NFTABLES`,
+//! `NFT_PAYLOAD_*`, `NFT_REG*`, `NFT_SET_*`, `NFT_DYNSET_*`, `NFT_CMP_*`), `linux/netfilter/nfnetlink.h` (`NFNL_SUBSYS_NFTABLES`,
 //! `NFNL_MSG_BATCH_*`), `linux/netfilter.h` (`NF_DROP`, `NF_ACCEPT`, `NF_INET_*`, `NFPROTO_*`) and
 //! `linux/netfilter/nf_conntrack_common.h` (`IP_CT_*` state bits, `IPS_DST_NAT`). The comment encoding is libnftnl's
 //! user-data TLV layout (type, length, value), so `nft list` shows Orbit's comments; no library code is copied.
@@ -35,9 +35,18 @@ pub const MSG_GETCHAIN: u16 = 4;
 pub const MSG_NEWRULE: u16 = 6;
 /// `NFT_MSG_GETRULE`.
 pub const MSG_GETRULE: u16 = 7;
+/// `NFT_MSG_NEWSET`.
+pub const MSG_NEWSET: u16 = 9;
+/// `NFT_MSG_GETSET`.
+pub const MSG_GETSET: u16 = 10;
+/// `NFT_MSG_NEWSETELEM`.
+pub const MSG_NEWSETELEM: u16 = 12;
+/// `NFT_MSG_GETSETELEM`.
+pub const MSG_GETSETELEM: u16 = 13;
 
 // NFTA_TABLE_*, NFTA_CHAIN_*, NFTA_HOOK_*, NFTA_RULE_*, NFTA_LIST_ELEM,
-// NFTA_EXPR_*, NFTA_DATA_*, NFTA_VERDICT_*.
+// NFTA_EXPR_*, NFTA_DATA_*, NFTA_VERDICT_*, NFTA_SET_*, NFTA_SET_DESC_*,
+// NFTA_SET_ELEM_LIST_*, NFTA_SET_ELEM_*.
 const TABLE_NAME: u16 = 1;
 const TABLE_USERDATA: u16 = 6;
 const CHAIN_TABLE: u16 = 1;
@@ -58,6 +67,25 @@ const EXPR_DATA: u16 = 2;
 const DATA_VALUE: u16 = 1;
 const DATA_VERDICT: u16 = 2;
 const VERDICT_CODE: u16 = 1;
+const SET_TABLE: u16 = 1;
+const SET_NAME: u16 = 2;
+const SET_FLAGS: u16 = 3;
+const SET_KEY_TYPE: u16 = 4;
+const SET_KEY_LEN: u16 = 5;
+const SET_DESC: u16 = 9;
+const SET_ID: u16 = 10;
+const SET_TIMEOUT: u16 = 11;
+const SET_DESC_SIZE: u16 = 1;
+const ELEMENTS_TABLE: u16 = 1;
+const ELEMENTS_SET: u16 = 2;
+const ELEMENTS_LIST: u16 = 3;
+const ELEMENT_KEY: u16 = 1;
+const ELEMENT_EXPIRATION: u16 = 5;
+const ELEMENT_EXPR: u16 = 7;
+/// `NFT_SET_TIMEOUT | NFT_SET_EVAL`: elements expire, and rules add them.
+const SET_DYNAMIC: u32 = 0x10 | 0x20;
+/// `NFT_DYNSET_OP_UPDATE`: add the element, or restart the timeout of the one that is there.
+const DYNSET_UPDATE: u32 = 1;
 
 /// `NFT_REG_VERDICT`.
 pub const REG_VERDICT: u32 = 0;
@@ -211,6 +239,14 @@ pub enum Expr {
     },
     /// `counter`: packets and bytes.
     Counter,
+    /// `dynset`: adds the element whose key starts at register `key` to a [`Set`], or restarts its timeout, and counts
+    /// the packet on that element. A full set takes no new element, and the packet goes on either way.
+    Record {
+        /// The set's name.
+        set: String,
+        /// The first register of the key.
+        key: u32,
+    },
     /// `immediate` into the verdict register.
     Verdict(Verdict),
     /// An expression this crate does not write, read back by its name.
@@ -251,13 +287,41 @@ pub struct Rule {
     pub exprs: Vec<Expr>,
 }
 
-/// A whole table: its name, its comment (which carries the policy's identity), chains and rules in order.
+/// A set that rules fill with [`Expr::Record`]: each element has its own counter and expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Set {
+    /// The name.
+    pub name: String,
+    /// `nft`'s number for the key's type, which only tells `nft list` how to print it.
+    pub key_type: u32,
+    /// The key's length in bytes.
+    pub key_len: u32,
+    /// The most elements it holds.
+    pub size: u32,
+    /// How long an element lives after its last packet, in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// One live element of a [`Set`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Element {
+    /// The key's bytes.
+    pub key: Vec<u8>,
+    /// The packets its counter holds.
+    pub packets: u64,
+    /// The time left until it expires, in milliseconds.
+    pub expires_ms: u64,
+}
+
+/// A whole table: its name, its comment (which carries the policy's identity), sets, chains and rules in order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ruleset {
     /// The table's name in the `inet` family.
     pub table: String,
     /// The table comment.
     pub comment: String,
+    /// Sets its rules fill.
+    pub sets: Vec<Set>,
     /// Chains, in creation order.
     pub chains: Vec<Chain>,
     /// Rules, in order within each chain.
@@ -313,6 +377,7 @@ fn expr(w: &mut Writer, e: &Expr) {
         Expr::Bitwise { .. } => "bitwise",
         Expr::Ct { .. } => "ct",
         Expr::Counter => "counter",
+        Expr::Record { .. } => "dynset",
         Expr::Verdict(_) => "immediate",
         Expr::Other(name) => name.as_str(),
     };
@@ -374,6 +439,19 @@ fn expr(w: &mut Writer, e: &Expr) {
         Expr::Counter => {
             w.be64(1, 0);
             w.be64(2, 0);
+        }
+        // NFTA_DYNSET_SET_NAME 1, OP 3, SREG_KEY 4, EXPR 7.
+        Expr::Record { set, key } => {
+            w.string(1, set);
+            w.be32(3, DYNSET_UPDATE);
+            w.be32(4, *key);
+            w.open(7);
+            w.string(EXPR_NAME, "counter");
+            w.open(EXPR_DATA);
+            w.be64(1, 0);
+            w.be64(2, 0);
+            w.close();
+            w.close();
         }
         Expr::Verdict(verdict) => {
             w.be32(1, REG_VERDICT);
@@ -438,6 +516,25 @@ pub(crate) fn replace_family(
             next(),
             Some(&ruleset.comment),
         );
+        for (id, set) in (1..).zip(&ruleset.sets) {
+            w.begin(
+                SUBSYS | MSG_NEWSET,
+                nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
+                next(),
+                &nfgen(family, 0),
+            );
+            w.string(SET_TABLE, table);
+            w.string(SET_NAME, &set.name);
+            w.be32(SET_FLAGS, SET_DYNAMIC);
+            w.be32(SET_KEY_TYPE, set.key_type);
+            w.be32(SET_KEY_LEN, set.key_len);
+            w.be32(SET_ID, id);
+            w.be64(SET_TIMEOUT, set.timeout_ms);
+            w.open(SET_DESC);
+            w.be32(SET_DESC_SIZE, set.size);
+            w.close();
+            w.end();
+        }
         for chain in &ruleset.chains {
             w.begin(
                 SUBSYS | MSG_NEWCHAIN,
@@ -498,6 +595,22 @@ pub fn dump_request(kind: u16, family: u8, seq: u32, table: Option<&str>) -> Vec
     w.finish()
 }
 
+/// A dump request for the elements of one set.
+#[must_use]
+pub fn elements_request(family: u8, seq: u32, table: &str, set: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.begin(
+        SUBSYS | MSG_GETSETELEM,
+        nl::F_REQUEST | nl::F_DUMP,
+        seq,
+        &nfgen(family, 0),
+    );
+    w.string(ELEMENTS_TABLE, table);
+    w.string(ELEMENTS_SET, set);
+    w.end();
+    w.finish()
+}
+
 /// What a dump message holds, read from its attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -532,6 +645,37 @@ pub enum Dumped {
         /// The expressions, in order.
         exprs: Vec<Expr>,
     },
+    /// A set that rules fill, and the table that owns it.
+    Set {
+        /// The table.
+        table: String,
+        /// The set.
+        set: Set,
+    },
+    /// Some of a set's elements; a large set takes several messages.
+    Elements(Vec<Element>),
+}
+
+/// One element as the kernel dumps it. Every element of a [`Set`] has a key, a counter and an expiry.
+fn element(attrs: &[(u16, &[u8])]) -> Result<Element, &'static str> {
+    let counter = nl::attrs(nl::find(attrs, ELEMENT_EXPR).ok_or("a set element has no counter")?)?;
+    if nl::find(&counter, EXPR_NAME)
+        .and_then(nl::string)
+        .as_deref()
+        != Some("counter")
+    {
+        return Err("a set element has another expression than a counter");
+    }
+    let counter = nl::attrs(nl::find(&counter, EXPR_DATA).unwrap_or_default())?;
+    Ok(Element {
+        key: data_value(attrs, ELEMENT_KEY)?,
+        packets: nl::find(&counter, 2)
+            .and_then(nl::be64)
+            .ok_or("a set element's counter has no packets")?,
+        expires_ms: nl::find(attrs, ELEMENT_EXPIRATION)
+            .and_then(nl::be64)
+            .ok_or("a set element has no expiry")?,
+    })
 }
 
 /// The value of a nested `NFTA_DATA_VALUE`.
@@ -632,6 +776,20 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
             }
         }
         "counter" => Expr::Counter,
+        "dynset" if num(3) == DYNSET_UPDATE => {
+            let counter = nl::attrs(nl::find(data, 7).unwrap_or_default())?;
+            if nl::find(&counter, EXPR_NAME)
+                .and_then(nl::string)
+                .as_deref()
+                != Some("counter")
+            {
+                return Ok(Expr::Other("dynset".to_owned()));
+            }
+            Expr::Record {
+                set: nl::find(data, 1).and_then(nl::string).unwrap_or_default(),
+                key: reg(4),
+            }
+        }
         "immediate" if num(1) == REG_VERDICT => {
             let nested = nl::attrs(nl::find(data, 2).unwrap_or_default())?;
             let verdict = nl::attrs(nl::find(&nested, DATA_VERDICT).unwrap_or_default())?;
@@ -719,6 +877,30 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
                 exprs,
             })
         }
+        MSG_NEWSET => {
+            let num = |kind| nl::find(&attrs, kind).and_then(nl::be32).unwrap_or(0);
+            let desc = nl::attrs(nl::find(&attrs, SET_DESC).unwrap_or_default())?;
+            (num(SET_FLAGS) == SET_DYNAMIC).then(|| Dumped::Set {
+                table: text(SET_TABLE),
+                set: Set {
+                    name: text(SET_NAME),
+                    key_type: num(SET_KEY_TYPE),
+                    key_len: num(SET_KEY_LEN),
+                    size: nl::find(&desc, SET_DESC_SIZE)
+                        .and_then(nl::be32)
+                        .unwrap_or(0),
+                    timeout_ms: nl::find(&attrs, SET_TIMEOUT)
+                        .and_then(nl::be64)
+                        .unwrap_or(0),
+                },
+            })
+        }
+        MSG_NEWSETELEM => Some(Dumped::Elements(
+            nl::attrs(nl::find(&attrs, ELEMENTS_LIST).unwrap_or_default())?
+                .into_iter()
+                .map(|(_, value)| element(&nl::attrs(value)?))
+                .collect::<Result<_, _>>()?,
+        )),
         _ => None,
     })
 }
@@ -834,6 +1016,7 @@ mod tests {
         let ruleset = Ruleset {
             table: "t".into(),
             comment: "c".into(),
+            sets: Vec::new(),
             chains: vec![Chain {
                 name: "input".into(),
                 base: Some((Hook::INPUT, 0, true)),
@@ -977,6 +1160,103 @@ mod tests {
                 exprs: vec![Expr::Counter]
             })
         );
+    }
+
+    #[test]
+    fn a_set_and_the_rule_that_fills_it_round_trip() {
+        let ruleset = Ruleset {
+            table: "t".into(),
+            comment: "c".into(),
+            sets: vec![Set {
+                name: "flows".into(),
+                key_type: 0x1c_730d,
+                key_len: 16,
+                size: 1024,
+                timeout_ms: 2_592_000_000,
+            }],
+            chains: Vec::new(),
+            rules: vec![Rule {
+                chain: "input".into(),
+                comment: "r".into(),
+                exprs: vec![Expr::Record {
+                    set: "flows".into(),
+                    key: REG32,
+                }],
+            }],
+        };
+        let (buf, _) = replace_batch("t", Some(&ruleset), 1);
+        let read: Vec<_> = nl::messages(&buf)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match parse(m.kind, m.payload).unwrap()? {
+                Dumped::Set { table, set } => Some((table, Ok(set))),
+                Dumped::Rule { table, exprs, .. } => Some((table, Err(exprs))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("t".to_owned(), Ok(ruleset.sets[0].clone())),
+                ("t".to_owned(), Err(ruleset.rules[0].exprs.clone())),
+            ],
+            "a set comes before the rule that names it"
+        );
+    }
+
+    /// One `NFT_MSG_NEWSETELEM` as the kernel dumps it.
+    fn elements_msg(seq: u32, elements: &[Element]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.begin(SUBSYS | MSG_NEWSETELEM, 0, seq, &nfgen(FAMILY_INET, 0));
+        w.string(ELEMENTS_TABLE, "t");
+        w.string(ELEMENTS_SET, "flows");
+        w.open(ELEMENTS_LIST);
+        for element in elements {
+            w.open(LIST_ELEM);
+            data(&mut w, ELEMENT_KEY, &element.key);
+            w.open(ELEMENT_EXPR);
+            w.string(EXPR_NAME, "counter");
+            w.open(EXPR_DATA);
+            w.be64(1, 999);
+            w.be64(2, element.packets);
+            w.close();
+            w.close();
+            w.be64(ELEMENT_EXPIRATION, element.expires_ms);
+            w.close();
+        }
+        w.close();
+        w.end();
+        w.finish()
+    }
+
+    #[test]
+    fn elements_round_trip_with_their_counter_and_expiry() {
+        let elements = [
+            Element {
+                key: vec![10, 44, 0, 2, 10, 44, 0, 1, 6, 0, 0, 0, 0x15, 0x38, 0, 0],
+                packets: 7,
+                expires_ms: 2_591_999_000,
+            },
+            Element {
+                key: vec![1; 16],
+                packets: u64::MAX,
+                expires_ms: 1,
+            },
+        ];
+        // The elements of one set can span messages.
+        let mut datagram = elements_msg(5, &elements[..1]);
+        datagram.extend(elements_msg(5, &elements[1..]));
+        datagram.extend(done_msg(5, 0, 0));
+        let (_, start) = feed_datagrams(vec![vec![datagram]]);
+        assert_eq!(
+            collect_dump(|| 5, start).unwrap(),
+            elements.map(|element| Dumped::Elements(vec![element]))
+        );
+        // An element without a counter is no flow with zero packets.
+        let mut bare = Writer::new();
+        data(&mut bare, ELEMENT_KEY, &[1; 16]);
+        bare.be64(ELEMENT_EXPIRATION, 1);
+        assert!(element(&nl::attrs(&bare.finish()).unwrap()).is_err());
     }
 
     fn table_msg(seq: u32, flags: u16, name: &str) -> Vec<u8> {

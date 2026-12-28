@@ -4,8 +4,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Failure;
-use crate::nft::{self, Dumped, Ruleset};
+use crate::nft::{self, Dumped, Element, Ruleset, Set};
 use crate::nl::{self, Socket};
+use crate::policy::observe::Observer;
 use crate::store::{Live, LiveRule, Netfilter};
 
 const NETLINK_NETFILTER: i32 = 12;
@@ -119,11 +120,13 @@ impl NodeNetfilter {
                     table: owner,
                     chain,
                     comment,
+                    packets,
                     exprs,
                     ..
                 } = dumped
                     && owner == table
                 {
+                    live.packets.push(packets);
                     live.rules.push(LiveRule {
                         chain,
                         comment: comment.unwrap_or_default(),
@@ -137,11 +140,15 @@ impl NodeNetfilter {
 
     /// Dumps one kind of object and decodes each message, retrying if interrupted by a concurrent change.
     fn dump(kind: u16, family: u8, table: Option<&str>) -> Result<Vec<Dumped>, Failure> {
+        Self::ask(|seq| nft::dump_request(kind, family, seq, table))
+    }
+
+    fn ask(request: impl Fn(u32) -> Vec<u8>) -> Result<Vec<Dumped>, Failure> {
         nft::collect_dump(
             || seq(1),
             |s| {
                 let socket = Socket::open(NETLINK_NETFILTER)?;
-                socket.send(&nft::dump_request(kind, family, s, table))?;
+                socket.send(&request(s))?;
                 Ok(move |buf: &mut [u8]| socket.recv(buf))
             },
         )
@@ -161,6 +168,34 @@ impl Netfilter for NodeNetfilter {
         Self::read_family(nft::FAMILY_INET, table)
     }
 }
+
+impl Observer for NodeNetfilter {
+    fn sets(&self, table: &str) -> Result<Vec<Set>, Failure> {
+        Ok(Self::dump(nft::MSG_GETSET, nft::FAMILY_INET, Some(table))?
+            .into_iter()
+            .filter_map(|dumped| match dumped {
+                Dumped::Set { table: owner, set } if owner == table => Some(set),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn elements(&self, table: &str, set: &str) -> Result<Vec<Element>, Failure> {
+        let dumped = Self::ask(|seq| nft::elements_request(nft::FAMILY_INET, seq, table, set))?;
+        Ok(dumped
+            .into_iter()
+            .filter_map(|dumped| match dumped {
+                Dumped::Elements(elements) => Some(elements),
+                _ => None,
+            })
+            .flatten()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+#[path = "kernel_observe_tests.rs"]
+mod observe_tests;
 
 #[cfg(test)]
 mod tests {

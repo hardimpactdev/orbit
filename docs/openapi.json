@@ -17193,6 +17193,47 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/firewall-audit": {
+      "get": {
+        "operationId": "firewall-audit",
+        "summary": "Audit a node's firewall access",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Reads one Linux node live and changes nothing: its firewall mode, rule counters, the peers observed on its WireGuard interface, its listeners, published Docker ports and `ufw` rules. The Hub stores nothing. A node that cannot be read returns `status: \"unverifiable\"` with `audit: null`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The audit, or why the node could not be read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/FirewallAuditReply"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/api/v1/firewall-rules": {
       "get": {
         "operationId": "firewall-rule-list",
@@ -39514,6 +39555,467 @@
             "type": "string",
             "enum": [
               "any"
+            ]
+          }
+        }
+      },
+      "FirewallAuditReply": {
+        "type": "object",
+        "description": "One node's live firewall audit, or why it could not be read.",
+        "required": [
+          "node",
+          "agent",
+          "status",
+          "error_code",
+          "audit"
+        ],
+        "properties": {
+          "node": {
+            "type": "string"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/NodeAgent"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unverifiable"
+            ],
+            "description": "`unverifiable` when the node could not be read."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the node could not be read, such as `node.offline` or `firewall_rule.platform_unsupported`. Null when `status` is `ok`."
+          },
+          "audit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FirewallAudit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when `status` is `unverifiable`."
+          }
+        }
+      },
+      "FirewallAudit": {
+        "type": "object",
+        "description": "Who reached what on the node over WireGuard, and what else accepts traffic there. Each section has its own status.",
+        "required": [
+          "mode",
+          "rules",
+          "flows",
+          "listeners",
+          "docker_ports",
+          "ufw_rules"
+        ],
+        "properties": {
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "enforce",
+              "coexist",
+              null
+            ],
+            "description": "The node's firewall mode. Null when its configuration could not be read."
+          },
+          "rules": {
+            "type": "object",
+            "description": "The counters of Orbit's own firewall table, `floor:` rules first.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/FirewallAuditRule"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              }
+            }
+          },
+          "flows": {
+            "type": "object",
+            "description": "The peers seen on the WireGuard interface, the latest first.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated",
+              "observed_since",
+              "full"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/FirewallAuditFlow"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              },
+              "observed_since": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "Since when the node records flows. Null unless `status` is `ok`."
+              },
+              "full": {
+                "type": "boolean",
+                "description": "Whether the node has no room for another flow, so new callers go unrecorded."
+              }
+            }
+          },
+          "listeners": {
+            "type": "object",
+            "description": "TCP listeners and unconnected UDP sockets on any address except loopback.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/FirewallAuditListener"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              }
+            }
+          },
+          "docker_ports": {
+            "type": "object",
+            "description": "The TCP and UDP ports that running containers publish now.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/FirewallAuditDockerPort"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              }
+            }
+          },
+          "ufw_rules": {
+            "type": "object",
+            "description": "The rule lines of `ufw status numbered`, credentials redacted.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              }
+            }
+          }
+        }
+      },
+      "FirewallAuditRule": {
+        "type": "object",
+        "description": "The packets counted by the rules of one name in one chain since the table was last loaded. Many firewall changes load it again.",
+        "required": [
+          "chain",
+          "comment",
+          "packets"
+        ],
+        "properties": {
+          "chain": {
+            "type": "string",
+            "description": "`input` or `forward`."
+          },
+          "comment": {
+            "type": "string",
+            "description": "The rules' name in the table, such as `floor:wireguard-if` or `orbit:rule-12`."
+          },
+          "packets": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null when no rule with this name counts packets."
+          }
+        }
+      },
+      "FirewallAuditFlow": {
+        "type": "object",
+        "description": "One peer and the address and port it reached over WireGuard.",
+        "required": [
+          "source",
+          "destination",
+          "port",
+          "protocol",
+          "interface",
+          "path",
+          "new_state_packets",
+          "last_seen"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "destination": {
+            "type": "string",
+            "format": "ipv4",
+            "description": "The address the peer used."
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "The port the peer used. For a container it is the published port."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp"
+            ]
+          },
+          "interface": {
+            "type": "string",
+            "description": "The WireGuard interface the packets came in on."
+          },
+          "path": {
+            "type": "string",
+            "enum": [
+              "host",
+              "docker"
+            ],
+            "description": "`host` for the node itself, `docker` for a container's published port."
+          },
+          "new_state_packets": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Packets in conntrack state `new`, repeated attempts and unanswered UDP included. Not a number of connections and not the count of a floor rule."
+          },
+          "last_seen": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the last of those packets came. The flow is forgotten 30 days later."
+          }
+        }
+      },
+      "FirewallAuditListener": {
+        "type": "object",
+        "description": "One socket that accepts traffic from other machines.",
+        "required": [
+          "protocol",
+          "address",
+          "port",
+          "process"
+        ],
+        "properties": {
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp"
+            ]
+          },
+          "address": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "process": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The process's short name from `/proc/<pid>/comm`. Null when no process holds the socket."
+          }
+        }
+      },
+      "FirewallAuditDockerPort": {
+        "type": "object",
+        "description": "One port a running container publishes on the node.",
+        "required": [
+          "name",
+          "image",
+          "host_address",
+          "host_port",
+          "container_port",
+          "protocol"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "host_address": {
+            "type": "string"
+          },
+          "host_port": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "container_port": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp"
             ]
           }
         }

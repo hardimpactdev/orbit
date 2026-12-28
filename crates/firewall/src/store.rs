@@ -35,6 +35,9 @@ pub struct Live {
     pub chains: Vec<Chain>,
     /// Its rules, chain by chain, in order.
     pub rules: Vec<LiveRule>,
+    /// The packets each rule counted since the table was loaded, in the order of `rules`; none for a rule without a
+    /// counter. [`matches`] ignores them.
+    pub packets: Vec<Option<u64>>,
 }
 
 /// How the store reaches the kernel: the node's netlink in production, a double in the tests.
