@@ -3,7 +3,8 @@
 //!
 //! Rules follow Orbit's `ScheduleDefinitionRequest` and its actions: a name, one or two environments, and a spec
 //! `{command, calendar, timeout_seconds}` that passes the Schedule rules. An update replaces all three and keeps the
-//! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command` or `operation` and never changes.
+//! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command`, `operation` or `task` and never
+//! changes.
 //! `enable` and `disable` also set the timers of the Schedules already recorded from it, `run` starts each of them once,
 //! and `runs` lists the history. Orbit allows only `production`; Orbit's Instances are development ones, so
 //! `development` is allowed too, as for Project processes. The command is a secret: the spec is stored encrypted and a
@@ -11,6 +12,10 @@
 //!
 //! An `operation` reaches no Instance and names no environment. Its spec is `{operation, calendar}`: the Hub starts that
 //! native Operation itself ([`orbit_hub_schedules::scheduler`]), for a Project that may schedule it.
+//!
+//! A `task` names no environment either. Its spec is `{calendar, title, brief, objectives, runner, excluded_changes,
+//! mode}`: the Hub's scheduler creates one automated task for each run. The Tasks extension owns the rules of those fields
+//! and which Project may have tasks ([`TaskGroups::check_scheduled`]).
 
 use axum::{
     Json,
@@ -20,8 +25,9 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::container::Inject;
+use orbit_extension::task_groups::TaskGroups;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::find_project;
@@ -97,6 +103,29 @@ struct Spec {
     command: Option<String>,
     timeout_seconds: Option<i64>,
     operation: Option<String>,
+    title: Option<Value>,
+    brief: Option<Value>,
+    objectives: Option<Value>,
+    runner: Option<Value>,
+    excluded_changes: Option<Value>,
+    mode: Option<Value>,
+}
+
+impl Spec {
+    /// Takes the fields that only a `task` has.
+    fn take_task(&mut self) -> Map<String, Value> {
+        [
+            ("title", self.title.take()),
+            ("brief", self.brief.take()),
+            ("objectives", self.objectives.take()),
+            ("runner", self.runner.take()),
+            ("excluded_changes", self.excluded_changes.take()),
+            ("mode", self.mode.take()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+        .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,7 +140,18 @@ struct Body {
     spec: Spec,
 }
 
-/// The Project schedule as the API shows it; `with_command: false` leaves the command out (lists).
+/// The Project schedule as a list shows it: without the command, and without the long texts of a `task`.
+fn list_view(d: &ProjectSchedule) -> Value {
+    let mut listed = view(d, false);
+    if let Some(spec) = listed["spec"].as_object_mut() {
+        for long in ["brief", "objectives", "excluded_changes"] {
+            spec.remove(long);
+        }
+    }
+    listed
+}
+
+/// The Project schedule as the API shows it; `with_command: false` leaves the command out (MCP results).
 fn view(d: &ProjectSchedule, with_command: bool) -> Value {
     let mut spec = json!(d.spec);
     if !with_command && let Some(spec) = spec.as_object_mut() {
@@ -134,7 +174,7 @@ fn view(d: &ProjectSchedule, with_command: bool) -> Value {
 
 /// Checks the body and answers the Project schedule it makes: a new one, or `stored` with its optional fields kept where
 /// the body leaves them out.
-fn validate(
+async fn validate(
     b: Body,
     project_id: i64,
     stored: Option<ProjectSchedule>,
@@ -158,19 +198,20 @@ fn validate(
             check_environments(&b.environments)?;
             command_spec(&b.name, b.spec)?
         }
-        TargetKind::Operation if b.environments.is_empty() => operation_spec(b.spec)?,
-        TargetKind::Operation => {
-            return Err(ApiError::validation(
-                "environments",
-                "must be left out: an operation runs in no Instance",
-            ));
-        }
-        TargetKind::Task | TargetKind::Workflow => {
+        TargetKind::Workflow => {
             return Err(ApiError::validation(
                 "target_kind",
-                "must be command or operation; Orbit does not run the other targets yet",
+                "must be command, operation or task; Orbit does not run a workflow yet",
             ));
         }
+        TargetKind::Operation | TargetKind::Task if !b.environments.is_empty() => {
+            return Err(ApiError::validation(
+                "environments",
+                "must be left out: only a command runs in Instances",
+            ));
+        }
+        TargetKind::Operation => operation_spec(b.spec)?,
+        TargetKind::Task => task_spec(project_id, b.spec).await?,
     };
     Ok(match stored {
         Some(stored) => {
@@ -230,10 +271,14 @@ fn check_environments(envs: &[String]) -> ApiResult<()> {
     Ok(())
 }
 
-fn command_spec(name: &str, spec: Spec) -> ApiResult<ProjectScheduleSpec> {
-    let (Some(command), Some(timeout_seconds), None) =
-        (spec.command, spec.timeout_seconds, spec.operation)
-    else {
+fn command_spec(name: &str, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+    let task = spec.take_task();
+    let (Some(command), Some(timeout_seconds), None, true) = (
+        spec.command,
+        spec.timeout_seconds,
+        spec.operation,
+        task.is_empty(),
+    ) else {
         return Err(ApiError::validation(
             "spec",
             "must hold command, calendar and timeout_seconds",
@@ -249,8 +294,14 @@ fn command_spec(name: &str, spec: Spec) -> ApiResult<ProjectScheduleSpec> {
 }
 
 /// The messages never repeat what was sent: a caller that mixed up the targets may have sent a command.
-fn operation_spec(spec: Spec) -> ApiResult<ProjectScheduleSpec> {
-    let (Some(operation), None, None) = (spec.operation, spec.command, spec.timeout_seconds) else {
+fn operation_spec(mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+    let task = spec.take_task();
+    let (Some(operation), None, None, true) = (
+        spec.operation,
+        spec.command,
+        spec.timeout_seconds,
+        task.is_empty(),
+    ) else {
         return Err(ApiError::validation(
             "spec",
             "must hold operation and calendar",
@@ -262,12 +313,35 @@ fn operation_spec(spec: Spec) -> ApiResult<ProjectScheduleSpec> {
             format!("operation must be one of: {}", SCHEDULABLE.join(", ")),
         ));
     }
-    spec.calendar
-        .parse::<OnCalendar>()
-        .map_err(|(_, m)| ApiError::validation("spec", m))?;
+    check_calendar(&spec.calendar)?;
     Ok(ProjectScheduleSpec::Operation {
         operation,
         calendar: spec.calendar,
+    })
+}
+
+/// A calendar the Hub evaluates itself.
+fn check_calendar(calendar: &str) -> ApiResult<()> {
+    match calendar.parse::<OnCalendar>() {
+        Ok(_) => Ok(()),
+        Err((_, m)) => Err(ApiError::validation("spec", m)),
+    }
+}
+
+/// Refuses a Project that may not have tasks, too.
+async fn task_spec(project: i64, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+    let fields = spec.take_task();
+    if spec.command.is_some() || spec.timeout_seconds.is_some() || spec.operation.is_some() {
+        return Err(ApiError::validation(
+            "spec",
+            "must hold calendar, title, brief and objectives, and optionally runner, excluded_changes and mode",
+        ));
+    }
+    check_calendar(&spec.calendar)?;
+    let groups = laravel::resolve::<dyn TaskGroups>().await?;
+    Ok(ProjectScheduleSpec::Task {
+        calendar: spec.calendar,
+        task: groups.check_scheduled(project, &fields).await?,
     })
 }
 
@@ -302,7 +376,7 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-/// Project schedules ordered by name, without their commands.
+/// Project schedules ordered by name, each as [`list_view`] shows it.
 async fn list(
     Path(project): Path<String>,
     query: Result<Query<ListQuery>, QueryRejection>,
@@ -318,10 +392,7 @@ async fn list(
     } else {
         None
     };
-    Ok(page(
-        rows.iter().map(|d| view(d, false)).collect::<Vec<_>>(),
-        next,
-    ))
+    Ok(page(rows.iter().map(list_view).collect::<Vec<_>>(), next))
 }
 
 async fn show(
@@ -341,7 +412,7 @@ async fn create(
     crate::api::transaction(async move || {
         let p = find_project(&project).await?;
         let Json(b) = body?;
-        let d = validate(b, p.id, None)?;
+        let d = validate(b, p.id, None).await?;
         if sdb::get_project_schedule(p.id, &d.name).await?.is_some() {
             return Err(name_taken());
         }
@@ -364,7 +435,7 @@ async fn update(
         let p = find_project(&project).await?;
         let stored = find(p.id, &name).await?;
         let Json(b) = body?;
-        let d = validate(b, p.id, Some(stored))?;
+        let d = validate(b, p.id, Some(stored)).await?;
         if d.name != name && sdb::get_project_schedule(p.id, &d.name).await?.is_some() {
             return Err(name_taken());
         }
@@ -438,7 +509,7 @@ struct RunBody {
 }
 
 /// Starts one run on each linked Instance that can take it, and names the others. Refuses when it reaches none. An
-/// `operation` has one run.
+/// `operation` or a `task` has one run.
 async fn run(
     state: Inject<AppState>,
     Path((project, name)): Path<(String, String)>,

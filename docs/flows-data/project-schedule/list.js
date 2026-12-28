@@ -26,7 +26,7 @@
       "  G->>D: Load Project and Project schedules<br/>projects · project_schedules",
       "  %%> What it does:",
       "  %%> - looks up the Project by `slug` (`404 not_found` if absent)",
-      "  %%> - lists the Project's schedules ordered by `name`, omitting `spec.command`, with `target_kind`, `enabled`, `concurrency`, and the run times of `project:schedule:show`. An `operation` has `spec.operation` and `spec.calendar`",
+      "  %%> - lists the Project's schedules ordered by `name`, omitting `spec.command`, with `target_kind`, `enabled`, `concurrency`, and the run times of `project:schedule:show`. An `operation` has `spec.operation` and `spec.calendar`. A `task` leaves out `spec.brief`, `spec.objectives` and `spec.excluded_changes`",
       "  %%> Not included:",
       "  %%> - no node contact, no Operation, no JetStream order",
       "  alt allowed",

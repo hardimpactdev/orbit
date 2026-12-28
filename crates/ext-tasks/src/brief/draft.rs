@@ -184,7 +184,7 @@ fn optional(
     }
 }
 
-fn excluded(e: &mut Errors, value: Option<&Value>) -> Vec<String> {
+pub(crate) fn excluded(e: &mut Errors, value: Option<&Value>) -> Vec<String> {
     let Some(value) = value else {
         return Vec::new();
     };
@@ -437,6 +437,29 @@ pub(crate) async fn replay(
     }
 }
 
+/// Records where the new task's brief came from, in the create transaction.
+pub(crate) async fn record_provenance(
+    task: i64,
+    p: &Provenance,
+    now: DateTime<Utc>,
+) -> Result<(), Refusal> {
+    sql(
+        "INSERT INTO task_provenance (task_id, repo, base_ref, base_commit, excluded_changes, source_link, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .bind(task)
+    .bind(p.repo.as_deref())
+    .bind(p.base_ref.as_deref())
+    .bind(p.base_commit.as_deref())
+    .bind(json!(p.excluded_changes).to_string())
+    .bind(p.source_link.as_deref())
+    .bind(ts(now))
+    .statement()
+    .await
+    .map_err(store::Error::from)?;
+    Ok(())
+}
+
 /// Records the new task's provenance and submission, in the create transaction.
 pub(crate) async fn record(
     task: i64,
@@ -444,21 +467,8 @@ pub(crate) async fn record(
     draft: &Draft,
     now: DateTime<Utc>,
 ) -> Result<(), Refusal> {
-    if let Some(p) = &draft.provenance {
-        sql(
-            "INSERT INTO task_provenance (task_id, repo, base_ref, base_commit, excluded_changes, source_link, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?
-        .bind(task)
-        .bind(p.repo.as_deref())
-        .bind(p.base_ref.as_deref())
-        .bind(p.base_commit.as_deref())
-        .bind(json!(p.excluded_changes).to_string())
-        .bind(p.source_link.as_deref())
-        .bind(ts(now))
-        .statement()
-        .await
-        .map_err(store::Error::from)?;
+    if let Some(provenance) = &draft.provenance {
+        record_provenance(task, provenance, now).await?;
     }
     if let Some(id) = draft.submission {
         sql(

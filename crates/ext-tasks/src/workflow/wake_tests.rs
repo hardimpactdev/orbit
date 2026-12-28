@@ -246,6 +246,8 @@ pub(crate) struct Fake {
     /// The Task IDs of each annotation purge, in order, and how many drains ran.
     pub(crate) annotation_purges: Mutex<Vec<Vec<i64>>>,
     pub(crate) annotation_drains: std::sync::atomic::AtomicUsize,
+    /// The task ends reported to the Hub, in order.
+    pub(crate) task_ends: Mutex<Vec<(i64, orbit_extension::task_groups::TaskEnd)>>,
     /// How the Hub refuses the next annotation purges and drains, while set.
     pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
     pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
@@ -1712,6 +1714,16 @@ impl Host for Fake {
                 None => Ok(0),
             }
         })
+    }
+
+    fn task_ended(
+        &self,
+        task: i64,
+        end: orbit_extension::task_groups::TaskEnd,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        // The Fake keeps no Project schedules: it records the call.
+        self.task_ends.lock().unwrap().push((task, end));
+        Box::pin(async { Ok(()) })
     }
 }
 

@@ -14,9 +14,10 @@ description: "Replace a Project schedule."
   - `environments`: list of 1 or 2 unique values from `production` and `development`. An Instance receives a Schedule only from Project schedules that name `development`.
   - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: must satisfy the [`schedule:create`](/api/schedule/create) rules. A failed spec rule answers `422 validation_failed` with a message starting with `spec:`.
   - For `target_kind: "operation"`: leave `environments` out. `spec.operation` must be `provider.check`, and `spec.calendar` one the [Hub evaluates itself](/concepts/schedules#operations-the-hub-starts-itself). The Project must read Orbit's release repository through the GitHub App (`409 provider.check_project_ineligible`).
+  - For `target_kind: "task"`: leave `environments` out. `spec.calendar` is one the [Hub evaluates itself](/concepts/schedules#operations-the-hub-starts-itself). The other fields follow [`task:create`](/api/task/create) in `todo`: `title` (at most 160 characters), `brief` (at most 8,000 characters, with Problem, Expected outcome and Guardrails), `objectives` (at least one, each with `verify_note`, `verify_command` or both), and optionally `runner` and `excluded_changes`. `mode` is `automated`. A macOS runner, from `runner` or the Project's `task_runner`, needs a Project with a `default_branch` (`422 validation.failed`). The Project must use the GitHub App (`422 tasks.github_app_required`).
   - `target_kind`, `enabled`, `concurrency`: optional. One that is left out keeps its stored value, so an edit never turns a disabled Project schedule on. `target_kind` cannot change (`422 validation_failed`). To set existing timers too, use [`project:schedule:enable`](/api/project-schedule/enable) or [`project:schedule:disable`](/api/project-schedule/disable).
 - **Secrets**: `spec` is stored encrypted at rest with `APP_KEY`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is when the Hub starts an enabled `operation` next, and `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`. The `spec` of an `operation` has `operation` and `calendar`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is when the Hub starts an enabled `operation` or `task` next, and `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`. The `spec` of an `operation` has `operation` and `calendar`. The `spec` of a `task` has `calendar`, `title`, `brief`, `objectives`, `excluded_changes`, `mode`, and `runner` when it is set.
 
 ## Flow
 
@@ -36,4 +37,6 @@ description: "Replace a Project schedule."
 | `409` | `project_schedule.name_taken` | Another Project schedule on this Project already uses the new name. |
 | `409` | `provider.check_project_ineligible` | The Project does not read Orbit's release repository through the GitHub App, so it cannot schedule `provider.check`. |
 | `422` | `validation_failed` | A field is missing, invalid, or unknown. |
+| `422` | `tasks.brief_invalid` | The `brief` of a `task` does not meet the todo brief contract. `details.issues` lists why. |
+| `422` | `tasks.github_app_required` | The Project reads its repository through the GitHub CLI, so it cannot have tasks. |
 | `500` | `internal` | Internal database error. |

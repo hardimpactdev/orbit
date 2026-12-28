@@ -617,8 +617,8 @@ async fn admit_project_timer(
 /// What a run of a Project schedule by hand did.
 #[derive(Debug, Serialize)]
 pub struct ProjectRuns {
-    /// One run per Instance's Schedule it reached, or the one run of an `operation`: started now, `skipped`, or recorded
-    /// before under the same key.
+    /// One run per Instance's Schedule it reached, or the one run of an `operation` or a `task`: started now,
+    /// `skipped`, or recorded before under the same key.
     pub runs: Vec<ProjectScheduleRun>,
     pub unavailable: Vec<UnavailableTarget>,
 }
@@ -636,13 +636,13 @@ pub struct UnavailableTarget {
 /// Instance that cannot run it now holds up no other. With `concurrency` `forbid`, a Schedule whose earlier run by hand
 /// is still open gets a `skipped` run that links it. A Schedule with a run under `key` starts nothing.
 ///
-/// An `operation` has no Schedules: the Hub starts it itself, once ([`scheduler::run_now`]).
+/// An `operation` or a `task` has no Schedules: the Hub starts it itself, once ([`scheduler::run_now`]).
 pub async fn run_project_schedule(
     state: &AppState,
     definition: &ProjectSchedule,
     key: Option<&str>,
 ) -> ApiResult<ProjectRuns> {
-    if definition.target_kind == TargetKind::Operation {
+    if definition.target_kind != TargetKind::Command {
         return Ok(ProjectRuns {
             runs: vec![scheduler::run_now(state, definition, key).await?],
             unavailable: Vec::new(),

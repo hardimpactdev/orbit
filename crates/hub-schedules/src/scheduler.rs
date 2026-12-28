@@ -5,8 +5,8 @@
 //!
 //! 1. [`claim`] records the run as `queued` for its calendar time and moves `next_run_at` on, in one transaction. A
 //!    calendar time is claimed once. Times that passed while the Hub was away give one run, for the oldest of them.
-//! 2. [`dispatch`] starts the Operation. The Operation's record names the run, and the run links the Operation, in one
-//!    transaction. The Operation's end ends the run ([`sdb::finish_operation_run`]).
+//! 2. [`dispatch`] starts the Operation or creates the task. Its record names the run, and the run links it, in one
+//!    transaction. Its end ends the run ([`sdb::finish_operation_run`], [`sdb::finish_task_run`]).
 //!
 //! [`recover`] finishes at boot what the last Hub left between or after them. `project:schedule:run` takes the same two
 //! steps ([`run_now`]).
@@ -14,6 +14,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use orbit_extension::task_groups::{ScheduledTask, TaskEnd, TaskGroups};
 use orbit_hub_core::{api::transaction, operations::kinds::SCHEDULABLE};
 
 use crate::{
@@ -33,6 +34,10 @@ pub const TICK: Duration = Duration::from_secs(15);
 
 /// The code of a run that a Hub restart ended.
 const INTERRUPTED: &str = "schedule.interrupted";
+/// The extension that a `task` needs.
+const TASKS: &str = "tasks";
+const NOT_STARTED: &str = "The run did not start.";
+const GONE: &str = "The task of this run is gone.";
 
 /// Starts what is due, for as long as the Hub runs. [`recover`] goes first.
 pub async fn run(state: AppState) {
@@ -120,6 +125,8 @@ async fn record(
     };
     if let Some(open) = open {
         run.status = run_status::SKIPPED.into();
+        // The task of an Operation is the Operation's. A run without one created its task itself.
+        run.task_id = open.task_id.filter(|_| open.operation_id.is_none());
         run.operation_id = open.operation_id;
         run.summary = Some("An earlier run has not ended.".into());
         run.error_code = Some(RUN_ACTIVE.into());
@@ -128,24 +135,71 @@ async fn record(
     Ok(sdb::insert_project_schedule_run(&run).await?.then_some(run))
 }
 
-/// Starts the Operation of queued `run`, or skips the run when that Operation already runs for something else. A refusal
-/// leaves the run `queued` for the caller to end.
+/// Starts what queued `run` is for. A refusal leaves the run `queued` for the caller to end.
 async fn dispatch(
     state: &AppState,
     definition: &ProjectSchedule,
     run: &ProjectScheduleRun,
 ) -> ApiResult<()> {
-    let ProjectScheduleSpec::Operation { operation, .. } = &definition.spec else {
-        return Err(unsupported());
-    };
+    match &definition.spec {
+        ProjectScheduleSpec::Operation { operation, .. } => {
+            start_operation(state, definition.project_id, operation, run).await
+        }
+        ProjectScheduleSpec::Task { task, .. } => {
+            create_task(definition.project_id, task, run).await
+        }
+        ProjectScheduleSpec::Command { .. } => Err(unsupported()),
+    }
+}
+
+/// Creates the task of queued `run` and links it, in one transaction. A task that already names the run is linked
+/// instead, so a run never has two.
+async fn create_task(
+    project: i64,
+    task: &ScheduledTask,
+    run: &ProjectScheduleRun,
+) -> ApiResult<()> {
+    let groups = laravel::resolve::<dyn TaskGroups>().await?;
+    transaction(async || {
+        let id = if let Some(id) = groups.scheduled(project, &run.id).await? {
+            id
+        } else {
+            if !db::extensions::is_enabled(TASKS).await? {
+                return Err(orbit_hub_core::extensions::disabled(TASKS));
+            }
+            groups.create_scheduled(project, &run.id, task).await?
+        };
+        let now = Utc::now();
+        if !sdb::link_task_run(&run.id, id, now).await? {
+            // Takes a new task back.
+            return Err(ApiError::conflict(
+                INTERRUPTED,
+                "The run ended before its task was created.",
+            ));
+        }
+        if let Some(end) = groups.ended(id).await? {
+            sdb::finish_task_run(id, end, now).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Starts the Operation of queued `run`, or skips the run when that Operation already runs for something else.
+async fn start_operation(
+    state: &AppState,
+    project: i64,
+    operation: &str,
+    run: &ProjectScheduleRun,
+) -> ApiResult<()> {
     let Some(start) = state
         .hooks
         .start_scheduled_operation
-        .filter(|_| SCHEDULABLE.contains(&operation.as_str()))
+        .filter(|_| SCHEDULABLE.contains(&operation))
     else {
         return Err(unsupported());
     };
-    let Err(refused) = start(state, operation, definition.project_id, run).await else {
+    let Err(refused) = start(state, operation, project, run).await else {
         return Ok(());
     };
     let body = refused.body();
@@ -173,12 +227,21 @@ async fn start(state: &AppState, definition: &ProjectSchedule, run: &ProjectSche
         return;
     };
     tracing::warn!(code = refused.code, project_schedule = %definition.id, run = %run.id, "a Project schedule run did not start");
-    fail(run, refused.code, &refused.message).await;
+    fail(run, refused.code, NOT_STARTED, &refused.message).await;
 }
 
-async fn fail(run: &ProjectScheduleRun, code: &str, error: &str) {
+async fn fail(run: &ProjectScheduleRun, code: &str, summary: &str, error: &str) {
     let closed = db::transaction(async |_| {
-        sdb::close_run(run, Closing::Failed { code, error }, Utc::now()).await
+        sdb::close_run(
+            run,
+            Closing::Failed {
+                code,
+                summary,
+                error,
+            },
+            Utc::now(),
+        )
+        .await
     })
     .await;
     if let Err(error) = closed {
@@ -232,18 +295,18 @@ async fn request(
         .ok_or_else(|| ApiError::not_found("the Project schedule was destroyed"))
 }
 
-/// Brings every run the last Hub left open in line with its Operation, before the first [`tick`] and after the
+/// Brings every run the last Hub left open in line with its Operation or task, before the first [`tick`] and after the
 /// interrupted Operations ended. Without this, `forbid` would wait forever for a run nothing will end.
 pub async fn recover(state: &AppState) -> db::Result<()> {
-    for run in sdb::open_operation_runs().await? {
+    for run in sdb::open_hub_runs().await? {
         if let Err(error) = recover_run(state, &run).await {
-            tracing::error!(%error, run = %run.id, "could not recover a Project schedule run");
+            tracing::error!(code = error.code, run = %run.id, "could not recover a Project schedule run");
         }
     }
     Ok(())
 }
 
-async fn recover_run(state: &AppState, run: &ProjectScheduleRun) -> db::Result<()> {
+async fn recover_run(state: &AppState, run: &ProjectScheduleRun) -> ApiResult<()> {
     let Some(definition) = sdb::project_schedule_by_id(&run.project_schedule_id).await? else {
         return Ok(());
     };
@@ -254,27 +317,53 @@ async fn recover_run(state: &AppState, run: &ProjectScheduleRun) -> db::Result<(
         };
         match operation {
             Some(op) => db::transaction(async |_| sdb::finish_operation_run(&op).await).await?,
-            None => fail(run, INTERRUPTED, "The Operation of this run is gone.").await,
+            None => {
+                let gone = "The Operation of this run is gone.";
+                fail(run, INTERRUPTED, gone, gone).await;
+            }
         }
         return Ok(());
     }
-    if let ProjectScheduleSpec::Operation { operation, .. } = &definition.spec
-        && let Some(op) = sdb::operation_of_run(&run.id, operation).await?
-    {
-        return db::transaction(async |_| {
-            sdb::link_operation_run(&run.id, &op).await?;
-            sdb::finish_operation_run(&op).await
-        })
-        .await;
+    let mut started = false;
+    match &definition.spec {
+        ProjectScheduleSpec::Operation { operation, .. } => {
+            if let Some(op) = sdb::operation_of_run(&run.id, operation).await? {
+                return Ok(db::transaction(async |_| {
+                    sdb::link_operation_run(&run.id, &op).await?;
+                    sdb::finish_operation_run(&op).await
+                })
+                .await?);
+            }
+        }
+        ProjectScheduleSpec::Task { .. } => {
+            let groups = laravel::resolve::<dyn TaskGroups>().await?;
+            let created = groups.scheduled(definition.project_id, &run.id).await?;
+            if let Some(task) = run.task_id {
+                // A later task can have the ID of a deleted one, so the task has to name this run.
+                if created != Some(task) {
+                    fail(run, sdb::TASK_DELETED, GONE, GONE).await;
+                } else if let Some(end) = groups.ended(task).await? {
+                    finish_task(task, end).await?;
+                }
+                return Ok(());
+            }
+            // Its task is linked also while the Project schedule is disabled.
+            started = created.is_some();
+        }
+        ProjectScheduleSpec::Command { .. } => {}
     }
-    if definition.enabled {
+    if started || definition.enabled {
         start(state, &definition, run).await;
     } else {
         let error =
             "The Hub restarted before this run started, and the Project schedule is disabled.";
-        fail(run, INTERRUPTED, error).await;
+        fail(run, INTERRUPTED, NOT_STARTED, error).await;
     }
     Ok(())
+}
+
+async fn finish_task(task: i64, end: TaskEnd) -> db::Result<()> {
+    db::transaction(async |_| sdb::finish_task_run(task, end, Utc::now()).await).await
 }
 
 #[cfg(test)]

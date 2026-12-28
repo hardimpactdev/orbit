@@ -125,6 +125,7 @@ mod reservation;
 mod retries;
 mod roles;
 mod runner;
+mod scheduled;
 /// The migration that creates the start queue, for the tests of its backfill.
 #[cfg(test)]
 #[expect(dead_code, reason = "the tests run only its backfill again")]

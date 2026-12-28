@@ -5,6 +5,7 @@ use crate::realtime::{self, Record};
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_extension::task_groups::{ScheduledTask, TaskEnd};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -378,10 +379,15 @@ impl ProjectSchedule {
     /// target the Hub does not start itself.
     pub fn next_run(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match &self.spec {
-            ProjectScheduleSpec::Operation { calendar, .. } if self.enabled => calendar
-                .parse::<OnCalendar>()
-                .ok()
-                .and_then(|calendar| calendar.next_after(after)),
+            ProjectScheduleSpec::Operation { calendar, .. }
+            | ProjectScheduleSpec::Task { calendar, .. }
+                if self.enabled =>
+            {
+                calendar
+                    .parse::<OnCalendar>()
+                    .ok()
+                    .and_then(|calendar| calendar.next_after(after))
+            }
             _ => None,
         }
     }
@@ -410,12 +416,20 @@ pub enum ProjectScheduleSpec {
         /// Evaluated by the Hub itself ([`OnCalendar`]).
         calendar: String,
     },
+    Task {
+        /// Evaluated by the Hub itself ([`OnCalendar`]).
+        calendar: String,
+        #[serde(flatten)]
+        task: ScheduledTask,
+    },
 }
 
 impl ProjectScheduleSpec {
     pub fn calendar(&self) -> &str {
         match self {
-            Self::Command { calendar, .. } | Self::Operation { calendar, .. } => calendar,
+            Self::Command { calendar, .. }
+            | Self::Operation { calendar, .. }
+            | Self::Task { calendar, .. } => calendar,
         }
     }
 
@@ -597,7 +611,8 @@ pub enum RunTrigger {
 }
 
 /// How a run ended, or `skipped` when it never started. A run that an Operation carries has the status of that Operation
-/// ([`super::Status`]), so it is `queued` or `running` first and may end `cancelled`.
+/// ([`super::Status`]), so it is `queued` or `running` first and may end `cancelled`. The run of a `task` is `running`
+/// while its task is open.
 pub mod run_status {
     pub const QUEUED: &str = "queued";
     pub const SUCCEEDED: &str = "succeeded";
@@ -761,11 +776,11 @@ pub async fn open_hub_run(id: &str) -> Result<Option<ProjectScheduleRun>> {
     .transpose()
 }
 
-/// Every run of an `operation` Project schedule that has not ended, oldest first.
-pub async fn open_operation_runs() -> Result<Vec<ProjectScheduleRun>> {
+/// Every run the Hub itself starts, of any Project schedule but a `command`, that has not ended, oldest first.
+pub async fn open_hub_runs() -> Result<Vec<ProjectScheduleRun>> {
     sql(select_run!(
         "WHERE status IN ('queued', 'running')
-             AND project_schedule_id IN (SELECT id FROM project_schedules WHERE target_kind = 'operation')
+             AND project_schedule_id IN (SELECT id FROM project_schedules WHERE target_kind != 'command')
          ORDER BY created_at, id"
     ))?
     .select()
@@ -821,8 +836,8 @@ pub async fn link_operation_run(id: &str, op: &Operation) -> Result<bool> {
     Ok(linked > 0)
 }
 
-/// Ends open `run`, as it was read, without an Operation's outcome: `skipped` beside the Operation `active`, or
-/// `failed`. Does nothing when the run moved on.
+/// Ends open `run`, as it was read, without the outcome of an Operation or a task: `skipped` beside the
+/// Operation `active`, or `failed`. Does nothing when the run moved on.
 pub async fn close_run(
     run: &ProjectScheduleRun,
     closing: Closing<'_>,
@@ -834,11 +849,15 @@ pub async fn close_run(
             code,
             summary,
         } => (run_status::SKIPPED, active, code, summary, None),
-        Closing::Failed { code, error } => (
+        Closing::Failed {
+            code,
+            summary,
+            error,
+        } => (
             run_status::FAILED,
             None,
             code,
-            "The Operation did not start.",
+            summary,
             Some(run_text(None, error).await?),
         ),
     };
@@ -846,7 +865,7 @@ pub async fn close_run(
         "UPDATE project_schedule_runs
          SET status = ?3, operation_id = COALESCE(?4, operation_id), error_code = ?5, summary = ?6, error = ?7,
              finished_at = ?8
-         WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2",
+         WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2 AND task_id IS ?9",
     )?
     .bind(&run.id)
     .bind(&run.operation_id)
@@ -856,6 +875,7 @@ pub async fn close_run(
     .bind(summary)
     .bind(error)
     .bind(ts(now))
+    .bind(run.task_id)
     .update()
     .await?;
     if closed > 0 && status == run_status::FAILED {
@@ -876,6 +896,55 @@ pub async fn link_run_task(operation: uuid::Uuid, task: i64) -> Result<()> {
     Ok(())
 }
 
+/// Links queued run `id` to the task it created, in the transaction that creates the task. Answers `false` when the run
+/// started or ended before, or is gone, so its caller creates nothing twice.
+pub async fn link_task_run(id: &str, task: i64, now: DateTime<Utc>) -> Result<bool> {
+    let linked = sql(
+        "UPDATE project_schedule_runs SET task_id = ?2, status = 'running', started_at = ?3, summary = ?4
+         WHERE id = ?1 AND status = 'queued' AND operation_id IS NULL AND task_id IS NULL",
+    )?
+    .bind(id)
+    .bind(task)
+    .bind(ts(now))
+    .bind(format!("Task {task} is open."))
+    .update()
+    .await?;
+    Ok(linked > 0)
+}
+
+/// The code of a run whose task was deleted.
+pub const TASK_DELETED: &str = "tasks.deleted";
+
+/// Ends the run that created `task` as the task ended. Does nothing when no Project schedule created it, or the run has
+/// ended. A `skipped` run that only names the task stays `skipped`, and the run of an Operation ends with that Operation.
+pub async fn finish_task_run(task: i64, end: TaskEnd, now: DateTime<Utc>) -> Result<()> {
+    let (status, code, how) = match end {
+        TaskEnd::Completed => (run_status::SUCCEEDED, None, "was completed"),
+        TaskEnd::Failed => (run_status::FAILED, Some("tasks.failed"), "failed"),
+        TaskEnd::Cancelled => (run_status::FAILED, Some("tasks.cancelled"), "was cancelled"),
+        TaskEnd::Deleted => (run_status::FAILED, Some(TASK_DELETED), "was deleted"),
+    };
+    let summary = format!("Task {task} {how}.");
+    let ended = sql(
+        "UPDATE project_schedule_runs SET status = ?2, error_code = ?3, summary = ?4, error = ?5, finished_at = ?6
+         WHERE task_id = ?1 AND status IN ('queued', 'running') AND operation_id IS NULL
+         RETURNING project_schedule_id",
+    )?
+    .bind(task)
+    .bind(status)
+    .bind(code)
+    .bind(&summary)
+    .bind(code.map(|_| &summary))
+    .bind(ts(now))
+    .select()
+    .await?;
+    for run in &ended {
+        let id: String = run.try_get(0)?;
+        finish_project_schedule(&id, status, now).await?;
+    }
+    Ok(())
+}
+
 /// How [`close_run`] ends a run.
 #[derive(Debug, Clone, Copy)]
 pub enum Closing<'a> {
@@ -886,6 +955,7 @@ pub enum Closing<'a> {
     },
     Failed {
         code: &'a str,
+        summary: &'a str,
         error: &'a str,
     },
 }
