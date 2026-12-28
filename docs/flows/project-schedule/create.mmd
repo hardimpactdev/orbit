@@ -13,6 +13,7 @@ sequenceDiagram
   %%> - `POST /api/v1/projects/{project}/schedules`
   %%> - body: `name`, and for a `command` `environments` (`production`, `development`) and `spec` (`command`, `calendar`, `timeout_seconds`)
   %%> - with `target_kind: operation`: `spec` is `operation` and `calendar`, without `environments`
+  %%> - with `target_kind: task`: `spec` is `calendar`, `title` (at most 160 characters), `brief` (at most 8,000), `objectives`, and optionally `runner`, `excluded_changes` and `mode` (only `automated`), without `environments`
   %%> - optional: `target_kind` (default `command`), `enabled` (default `true`), `concurrency` (`forbid` or `allow`, default `forbid`)
   %%> - MCP: `tools/call project-schedule-create`
   Note over G: Authenticate and validate body<br/>WireGuard peer · name · environments · spec
@@ -20,16 +21,19 @@ sequenceDiagram
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions; systemd on the node judges the calendar) (`422 validation_failed`)
   %%> - for an `operation`: only `provider.check`, a calendar the Hub evaluates itself in UTC, and no `environments` (`422 validation.failed`)
-  %%> - refuses `target_kind` `task` and `workflow` (`422 validation.failed`): Orbit does not run them yet
+  %%> - for a `task`: the same kind of calendar, no `environments` (`422 validation.failed`), and the rules of a `task:create` in `todo` for the other fields: their shape (`422 validation_failed`), the brief contract (`422 tasks.brief_invalid`) and the runner (`422 validation.failed`). A refusal repeats no credential
+  %%> - the runner is the task's own, or else the Project's `task_runner`. A macOS runner needs the Project's `default_branch`. A runner node that is only offline is not refused, because a run can wait for it
+  %%> - refuses `target_kind` `workflow` (`422 validation.failed`): Orbit does not run it yet
   G->>D: Load Project and check name<br/>projects · project_schedules
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and checks `name` is free in the Project (`409 project_schedule.name_taken`) in one transaction
   %%> - for `provider.check`, checks that the Project reads Orbit's release repository through the GitHub App (`409 provider.check_project_ineligible`)
+  %%> - for a `task`, checks that the Project does not read its repository through the GitHub CLI (`422 tasks.github_app_required`), because tasks publish through the GitHub App
   alt valid and name free
     G->>D: Insert Project schedule<br/>project_schedules (spec encrypted)
     %%> What it does:
     %%> - generates a UUID, encrypts `spec` at rest with `APP_KEY`, and inserts the row
-    %%> - for an enabled `operation`, sets `next_run_at`. The Hub's scheduler starts it then (`project:schedule:runs`)
+    %%> - for an enabled `operation` or `task`, sets `next_run_at`. The Hub's scheduler starts it then (`project:schedule:runs`)
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order; `instance:create` installs matching enabled `development` Project schedules with timers disabled
     D-->>G: Saved Project schedule
@@ -37,5 +41,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 project_schedule.name_taken`, `409 provider.check_project_ineligible`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 project_schedule.name_taken`, `409 provider.check_project_ineligible`, `422 validation.failed`, `422 validation_failed`, `422 tasks.brief_invalid`, `422 tasks.github_app_required`, or `500 internal`
   end

@@ -273,6 +273,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "dns_resolution",
             "private_route",
             "agent",
+            "ai_router_direct_ready",
             "wireguard_ip",
             "lan_ip",
             "last_seen",

@@ -1,6 +1,8 @@
 //! Typed task admission and lifecycle notifications for Hub extensions.
 
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{Host, HostResult};
 
@@ -18,6 +20,43 @@ pub struct ReadyTaskGroup {
     pub items: Vec<String>,
 }
 
+/// The task a Project schedule creates on each run, as [`TaskGroups::check_scheduled`] admitted it. Its values keep the
+/// form `task:create` takes, and each run checks them again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    /// The title of each task.
+    pub title: String,
+    /// The brief of each task, ready for `todo`.
+    pub brief: String,
+    /// The objectives in position order.
+    pub objectives: Vec<Value>,
+    /// The macOS runner of each task. `None` takes the Project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<Value>,
+    /// Changes the work must not make.
+    #[serde(default)]
+    pub excluded_changes: Vec<String>,
+    /// Always `automated`.
+    pub mode: String,
+}
+
+/// How a task ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the Hub ends a run for every way a task can end"
+)]
+pub enum TaskEnd {
+    /// Its work is done.
+    Completed,
+    /// It failed.
+    Failed,
+    /// It was cancelled.
+    Cancelled,
+    /// It was deleted before it started.
+    Deleted,
+}
+
 /// Admission and completion facts owned by the Tasks extension.
 pub trait TaskGroups: Send + Sync + 'static {
     /// Creates a todo task group inside the caller's SQLite transaction.
@@ -28,6 +67,33 @@ pub trait TaskGroups: Send + Sync + 'static {
 
     /// Whether all the given groups have been completed or cancelled.
     fn all_finished<'a>(&'a self, tasks: &'a [i64]) -> BoxFuture<'a, HostResult<bool>>;
+
+    /// Checks the task a Project schedule of `project` describes with the rules of a `task:create` in `todo`. A refusal
+    /// repeats no credential.
+    fn check_scheduled<'a>(
+        &'a self,
+        project: i64,
+        fields: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, HostResult<ScheduledTask>>;
+
+    /// Creates the todo task of Project schedule run `run` inside the caller's SQLite transaction. The task names the run
+    /// in its source link, by which [`Self::scheduled`] finds it. A refusal repeats no credential.
+    fn create_scheduled<'a>(
+        &'a self,
+        project: i64,
+        run: &'a str,
+        task: &'a ScheduledTask,
+    ) -> BoxFuture<'a, HostResult<i64>>;
+
+    /// The task of `project` that [`Self::create_scheduled`] made for `run`.
+    fn scheduled<'a>(
+        &'a self,
+        project: i64,
+        run: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<i64>>>;
+
+    /// How the task ended; `None` while it is open.
+    fn ended(&self, task: i64) -> BoxFuture<'_, HostResult<Option<TaskEnd>>>;
 }
 
 /// Receives task group end notifications after their SQLite transaction commits.

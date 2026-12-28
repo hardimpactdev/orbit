@@ -14,7 +14,7 @@ use orbit_extension::{
     Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
-    TaskTurnStatus, Transactions, live::PendingEvent,
+    TaskTurnStatus, Transactions, live::PendingEvent, task_groups::TaskEnd,
 };
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
@@ -1816,6 +1816,14 @@ impl<S: Resources> Host for HubHost<S> {
             self.state
                 .screenshots
                 .drain_purged()
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn task_ended(&self, task: i64, end: TaskEnd) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::schedules::finish_task_run(task, end, chrono::Utc::now())
                 .await
                 .map_err(db_error)
         })

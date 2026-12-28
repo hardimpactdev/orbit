@@ -521,6 +521,8 @@ pub fn serve(
                     .start()
                     .await
                     .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+                // The bulk lane beside the NATS object buckets; it stays its own concern when it cannot open.
+                laravel::task::spawn(orbit_hub_core::bulk::serve((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
                 let progress = (*state).clone();
@@ -957,7 +959,7 @@ pub(crate) fn testing_on_builder(
     key: &str,
     agent: Arc<crate::bus::fake::Agent>,
     bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
-    change: fn(&mut AppState),
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
 ) -> ApplicationBuilder {
     initialize_test_database(path);
     let env = Env::from_iter([
@@ -975,6 +977,7 @@ pub(crate) fn testing_on_builder(
             let agent = Arc::clone(&agent);
             let bootstrap = Arc::clone(&bootstrap);
             let path = file.clone();
+            let change = change.clone();
             async move {
                 api::tests::seed_serving().await?;
                 let mut state = with_access_hooks(AppState::offline().await);

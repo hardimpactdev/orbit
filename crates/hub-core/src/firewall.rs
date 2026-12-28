@@ -14,7 +14,7 @@
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
-use orbit_proto::firewall::{Report, TransportPorts};
+use orbit_proto::firewall::{BULK_PEER_PORT, Report, TransportPorts};
 
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use serde::Serialize;
@@ -138,6 +138,8 @@ pub struct HubPorts {
     /// The broker runs apart from the Hub's host ([`crate::db::broker::BrokerOwner::External`]): `gateway` keeps
     /// only the client `nats` port, and the `nats` node owns the agent and WebSocket ports.
     broker_external: bool,
+    /// The TCP port the Hub serves its artifact store on. 0 is none.
+    bulk: u16,
 }
 
 impl HubPorts {
@@ -149,6 +151,7 @@ impl HubPorts {
             realtime: self.realtime,
             wireguard: Some(self.wireguard),
             broker_external: self.broker_external,
+            bulk: Some(BULK_PEER_PORT),
         }
     }
 
@@ -208,6 +211,7 @@ impl HubPorts {
                 .transpose()?,
             wireguard,
             broker_external: false,
+            bulk: orbit_bulk::HUB_PORT,
         })
     }
 }
@@ -233,6 +237,12 @@ impl HubPorts {
         )?;
         ports.broker_external = broker.owner() == crate::db::broker::BrokerOwner::External;
         Ok(ports)
+    }
+
+    /// These ports with the Hub's artifact store on `port`.
+    #[must_use]
+    pub fn with_bulk(self, port: u16) -> Self {
+        Self { bulk: port, ..self }
     }
 
     /// Whether the broker runs apart from the Hub's host.
@@ -310,6 +320,8 @@ pub fn protected(
     {
         out.push(entry("wireguard", None, port.get(), "udp"));
     }
+    // The agent opens it to one peer for one transfer, and any node may be a transfer's source.
+    out.push(entry("bulk", None, BULK_PEER_PORT.get(), "tcp"));
     // Broker transport ports already protected on this node. The Hub's role keeps its broker agent and WebSocket ports
     // until the broker cutover (`broker_external`), so a node holding both it and `nats` protects each port once.
     let mut transport = std::collections::BTreeSet::new();
@@ -332,6 +344,7 @@ pub fn protected(
                         (!hub.broker_external).then_some(hub.agent_nats),
                     ),
                     ("nats-ws", hub.realtime.filter(|_| !hub.broker_external)),
+                    ("bulk-hub", NonZeroU16::new(hub.bulk)),
                 ] {
                     if let Some(port) = port.filter(|&p| transport.insert(p)) {
                         out.push(tcp(name, port.get()));
@@ -646,6 +659,7 @@ mod tests {
         assert_eq!(
             names(&["gateway"]),
             [
+                ("bulk-hub", "4461".to_owned()),
                 ("gateway-api", "8080".to_owned()),
                 ("http", "80".to_owned()),
                 ("https", "443".to_owned()),
@@ -702,12 +716,48 @@ mod tests {
             assert_eq!(ports.agent_nats.get(), 4253);
             assert_eq!(ports.realtime.unwrap().get(), 4254);
             assert_eq!(ports.wireguard.unwrap().get(), 51821);
+            assert_eq!(ports.bulk, Some(BULK_PEER_PORT));
         }
 
         let mut params = json!({"rule": {}});
         hub.configure_order(action::FIREWALL_DENY, &mut params)
             .unwrap();
         assert_eq!(params, json!({"rule": {}}));
+    }
+
+    /// The Hub's store port is the Hub's alone; the port of transfers between nodes is every node's. A deny on either would
+    /// cut transfers off.
+    #[test]
+    fn the_bulk_ports_are_protected_where_they_serve() {
+        let ports = |roles: &[&str], hub| {
+            let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();
+            protected(&roles, hub, NodePorts::default(), &[])
+        };
+        let hub = HubPorts::default();
+        let p = ports(&["hub"], hub);
+        let store = p.iter().find(|e| e.name == "bulk-hub").unwrap();
+        assert_eq!((store.port.as_str(), store.protocol), ("4461", "tcp"));
+        assert_eq!(store.role.as_deref(), Some("hub"));
+        assert_eq!(guard(&p, "4461").map(|e| e.name), Some("bulk-hub"));
+        for roles in [&[][..], &["app-dev"], &["nats"], &["hub"]] {
+            let p = ports(roles, hub);
+            let peer = p.iter().find(|e| e.name == "bulk").unwrap();
+            assert_eq!((peer.port.as_str(), peer.protocol), ("4460", "tcp"));
+            assert_eq!(peer.role, None);
+            assert_eq!(guard(&p, "4460").map(|e| e.name), Some("bulk"));
+            assert_eq!(
+                guard(&p, "4461").is_some(),
+                roles.contains(&"hub"),
+                "{roles:?}"
+            );
+        }
+        let moved = ports(&["hub"], hub.with_bulk(5461));
+        assert_eq!(guard(&moved, "5461").map(|e| e.name), Some("bulk-hub"));
+        assert_eq!(guard(&moved, "4461"), None);
+        // The NATS ports beside them stay as they are.
+        assert_eq!(guard(&moved, "4222").map(|e| e.name), Some("nats"));
+        assert_eq!(hub.transport().nats.get(), 4222);
+        assert_eq!(hub.transport().agent_nats.get(), 4222);
     }
 
     #[test]
@@ -877,7 +927,7 @@ mod tests {
                 .map(|e| e.port.clone())
                 .collect();
             ports.sort();
-            assert_eq!(ports, ["4252", "4253", "4254", "443", "80", "8080"]);
+            assert_eq!(ports, ["4252", "4253", "4254", "443", "4461", "80", "8080"]);
             let hub_only = protected(&["gateway".into()], hub, NodePorts::default(), &[]);
             for port in ["80", "443", "4252", "4253", "4254", "8080"] {
                 assert!(guard(&both, port).is_some(), "{port}");

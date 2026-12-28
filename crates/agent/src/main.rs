@@ -502,12 +502,15 @@ async fn serve() -> anyhow::Result<()> {
     .context("settle an interrupted agent install")?;
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
+    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let direct = ai_forwarder::DirectReady::new(std::sync::Arc::clone(&changed));
     let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let facts = observer::Facts::read(
         &config.node,
         started_at,
         &config.roles,
         seal.public(),
+        direct.clone(),
         hub_key.clone(),
     );
     tokio::spawn(observer::run(
@@ -553,7 +556,6 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&runs_queued),
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
-    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
     let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
     // The orders running now; the agent's own restart also waits for the background host changes
     // that hold it.
@@ -605,6 +607,7 @@ async fn serve() -> anyhow::Result<()> {
         model_forwarding: tokio::sync::watch::Sender::new(
             executor::roles::ai_forwarder::initially_enabled(&config.roles),
         ),
+        model_access: std::sync::Arc::default(),
         roles: config.roles,
         nats: Some(executor::Nats {
             client: client.clone(),
@@ -653,6 +656,8 @@ async fn serve() -> anyhow::Result<()> {
         client.clone(),
         std::sync::Arc::clone(&ctx),
         connected,
+        std::sync::Arc::clone(&seal),
+        direct,
     ));
     let calls = {
         let (client, prefix, node, seal, ctx, running, journal) = (

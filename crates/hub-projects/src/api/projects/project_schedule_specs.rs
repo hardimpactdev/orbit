@@ -226,7 +226,7 @@ async fn project_schedules_default_on_create_and_keep_what_an_update_leaves_out(
     assert_eq!(state_of(&edited), json!(["command", false, "allow"]));
 
     for (change, field) in [
-        (json!({"target_kind": "task"}), Some("target_kind")),
+        (json!({"target_kind": "task"}), None),
         (json!({"target_kind": "workflow"}), Some("target_kind")),
         (json!({"target_kind": "cron"}), None),
         (json!({"concurrency": "queue"}), None),

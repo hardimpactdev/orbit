@@ -5,6 +5,9 @@ ROUTES is a JSON object. A key is `METHOD /path?query`, `METHOD /path`, or `*` f
 a value is `{"status": 200, "body": ..., "headers": {...}}`, where a string body goes out as it is. The file is read for
 every request, so a proof can change an answer later. Without a fitting route the answer is 404.
 
+It also keeps the list of client keys an AI router holds, at `/v8/management/config/access/api-keys`: replaced as a
+whole under `If-Match`, as CLIProxyAPI does. A route for that path comes first.
+
 `GET /__stub/requests` lists `{"method", "path"}` of every request, oldest first: no header, body or credential.
 
 usage: stub.py PORT ROUTES
@@ -22,7 +25,23 @@ def route(routes, method, path):
     return {'status': 404, 'body': {'error': 'no route'}}
 
 
+CLIENT_KEYS = '/v8/management/config/access/api-keys'
+
+
+def client_keys(keys, method, match, body):
+    """Answers a read or a conditional write of the key list `keys`, which holds every version of it."""
+    etag = f'"{len(keys)}"'
+    if method == 'PUT':
+        if match != etag:
+            return {'status': 412, 'body': {'error': 'config changed'}}
+        keys.append(json.loads(body))
+        return {'body': {'status': 'ok'}, 'headers': {'ETag': f'"{len(keys)}"'}}
+    return {'body': keys[-1], 'headers': {'ETag': etag}}
+
+
 def handler(file, seen, lock):
+    keys = [['proof-operator-key']]
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -33,7 +52,7 @@ def handler(file, seen, lock):
             # A body the service never read would be taken for the next request on a kept connection.
             if self.headers.get('Transfer-Encoding'):
                 self.close_connection = True
-            self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            sent = self.rfile.read(int(self.headers.get('Content-Length') or 0))
             if self.path == '/__stub/requests':
                 with lock:
                     answer = {'body': {'requests': list(seen)}}
@@ -41,7 +60,12 @@ def handler(file, seen, lock):
                 with lock:
                     seen.append({'method': self.command, 'path': self.path})
                 with open(file, encoding='utf-8') as routes:
-                    answer = route(json.load(routes), self.command, self.path)
+                    table = json.load(routes)
+                if self.path == CLIENT_KEYS and f'{self.command} {self.path}' not in table:
+                    with lock:
+                        answer = client_keys(keys, self.command, self.headers.get('If-Match'), sent)
+                else:
+                    answer = route(table, self.command, self.path)
             body = answer.get('body', {})
             data = (body if isinstance(body, str) else json.dumps(body)).encode()
             self.send_response(answer.get('status', 200))

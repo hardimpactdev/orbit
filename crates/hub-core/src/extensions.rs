@@ -112,6 +112,20 @@ pub async fn node_converged(node: &str) {
     }
 }
 
+/// Dispatches cleanup after a node's record is deleted, without changing the removal's outcome.
+pub async fn node_removed(node: &str) {
+    for extension in registry().iter() {
+        if let Err(error) = extension.node_removed(node).await {
+            tracing::warn!(
+                node,
+                extension = extension.slug(),
+                code = error.code,
+                "node removal hook failed"
+            );
+        }
+    }
+}
+
 /// The admission signals one Hub application spawned that its enabled extensions have not handled yet. Each
 /// application's [`crate::AppState`] holds its own, so waiting for one application's signals never waits for another's,
 /// such as a parallel test's.

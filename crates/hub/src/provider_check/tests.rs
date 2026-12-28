@@ -870,7 +870,7 @@ async fn only_an_allowed_operation_of_an_eligible_project_is_scheduled(app: Appl
             json!({"spec": {"operation": KIND, "calendar": "*:0/15"}}),
         ),
         ("environments", json!({"environments": ["production"]})),
-        ("target_kind", json!({"target_kind": "task"})),
+        ("spec", json!({"target_kind": "task"})),
         ("target_kind", json!({"target_kind": "workflow"})),
     ] {
         let mut body = valid.clone();

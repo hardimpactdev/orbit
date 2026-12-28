@@ -1490,6 +1490,10 @@ pub struct Heartbeat {
     /// The public half of the node's seal key (base64 X25519). The Hub records the first one it
     /// gets and seals every order's params to it.
     pub seal_key: String,
+    /// Whether the node sends its Instances' model requests straight to the AI router now: it holds its own router key and
+    /// a router to use it with. False from an agent that does not report it, which uses the Hub's relay.
+    #[serde(default)]
+    pub ai_router_direct_ready: bool,
     /// The Hub's ed25519 public key the agent pinned ([`bulk::HUB_KEY_VAR`]), unpadded base64url. `None` when it has
     /// pinned none yet, or is from before it could ([`HUB_KEY_PIN_CAPABILITY`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1963,6 +1967,7 @@ mod tests {
                 at: Utc::now(),
             }),
             seal_key: seal::SealKey::generate().public(),
+            ai_router_direct_ready: true,
             hub_public_key: Some("A".repeat(43)),
         };
         let back: Heartbeat = serde_json::from_slice(&serde_json::to_vec(&hb).unwrap()).unwrap();
@@ -1984,6 +1989,10 @@ mod tests {
         let hb: Heartbeat = serde_json::from_value(with_key).unwrap();
         assert_eq!(hb.runtime_version, None);
         assert_eq!(hb.install, None);
+        assert!(
+            !hb.ai_router_direct_ready,
+            "an earlier agent uses the relay"
+        );
         assert_eq!(hb.hub_public_key, None);
     }
 

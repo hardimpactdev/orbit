@@ -352,6 +352,8 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
             "gw",
             &[
                 ("gateway-api", "8452", "tcp"),
+                ("bulk-hub", "4461", "tcp"),
+                ("bulk", "4460", "tcp"),
                 ("nats", "4252", "tcp"),
                 ("nats-agent", "4253", "tcp"),
                 ("nats-ws", "443", "tcp"),
@@ -798,7 +800,16 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
         .collect();
     assert_eq!(
         managed,
-        ["ssh", "wireguard", "http", "https", "nats", "gateway-api"]
+        [
+            "ssh",
+            "wireguard",
+            "bulk",
+            "http",
+            "https",
+            "nats",
+            "gateway-api",
+            "bulk-hub"
+        ]
     );
     assert_eq!(res["data"][0]["agent"]["state"], "not_seen");
     assert_eq!(res["data"][0]["live"]["possibly_outdated"], true);

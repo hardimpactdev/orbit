@@ -1265,6 +1265,7 @@ mod tests {
             sha256: Some(DIGEST.into()),
             install,
             seal_key: String::new(),
+            ai_router_direct_ready: false,
             hub_public_key: None,
         }
     }

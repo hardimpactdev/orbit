@@ -1,4 +1,5 @@
-//! Hub model forwarding. Only this process decrypts the upstream client key.
+//! Hub model forwarding, for nodes without a router key of their own ([`crate::node_access`]). Only this process decrypts
+//! the Hub's own client key.
 //!
 //! The node's bootstrap snapshot reports `hub_credentials` when the Hub answers Fetch and Verify
 //! for it. A Mac keeps seed placeholders until this fact is true. Eligibility comes from a recorded
@@ -13,12 +14,12 @@ use std::sync::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderValue, Response, StatusCode, Uri, header},
+    http::{Response, StatusCode, Uri},
 };
 use laravel::{container::Inject, crypt::Encrypted, http::middleware::LimitBody, routing::Router};
 use orbit_ai_forwarder::{
-    CredentialDecision, CredentialRequest, Guards, RELAY_PATH, Route, Snapshot, request_headers,
-    response_headers, route,
+    CredentialDecision, CredentialRequest, Guards, RELAY_PATH, Route, Snapshot, authorize,
+    request_headers, response_headers, route,
 };
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -106,21 +107,7 @@ async fn send(
     body: Body,
 ) -> HostResult<Response<Body>> {
     let mut headers = request_headers(&parts.headers);
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| unconfigured())?;
-    bearer.set_sensitive(true);
-    headers.insert(header::AUTHORIZATION, bearer);
-    let auth_header = if matches!(route, Route::Gemini(_)) {
-        Some("x-goog-api-key")
-    } else if path.path().starts_with("/v1/messages") {
-        Some("x-api-key")
-    } else {
-        None
-    };
-    if let Some(name) = auth_header {
-        let mut value = HeaderValue::from_str(key).map_err(|_| unconfigured())?;
-        value.set_sensitive(true);
-        headers.insert(name, value);
-    }
+    authorize(&mut headers, &route, path, key).map_err(|_| unconfigured())?;
     let mut request = http
         .request(parts.method, format!("{base}{path}"))
         .headers(headers);

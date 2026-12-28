@@ -27,8 +27,8 @@ use tokio::{
 
 use super::{Authentication, Forwarder, PeerIdentity};
 use crate::{
-    CredentialDecision, Guards, InstanceCredential, Snapshot, TaskGuardDecision,
-    task_guard::{CredentialVerifier, Pending, TaskGuards},
+    CredentialDecision, CredentialVerifier, Guards, InstanceCredential, Pending, Snapshot,
+    TaskGuardDecision, TaskGuards,
 };
 
 const DEFAULT: i64 = 1;
@@ -470,9 +470,14 @@ async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() 
                 .unwrap()
                 .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
         let refused = forwarder
-            .authenticate(&headers, "10.1.0.4".parse().unwrap())
+            .authenticate(
+                &headers,
+                "10.1.0.4".parse().unwrap(),
+                super::Purpose::Models,
+            )
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert_eq!(refused.status(), *status);
     }
     let bytes = LOG.lock().unwrap();

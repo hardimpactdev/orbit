@@ -167,7 +167,7 @@ async fn delivery_resend_on_instance_awake() {
 async fn snapshot(state: &AppState) {
     let live = std::collections::HashMap::from([(
         "n1".into(),
-        std::collections::HashSet::from([presence::ConnId::new("S1", 1)]),
+        presence::Connections::from([(presence::ConnId::new("S1", 1), chrono::Utc::now())]),
     )]);
     presence::apply_connz(state, live, false, presence::DISCONNECT_GRACE).await;
 }

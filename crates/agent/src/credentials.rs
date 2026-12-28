@@ -80,6 +80,11 @@ pub fn seal_key(path: &Path) -> anyhow::Result<SealKey> {
     Ok(key)
 }
 
+/// The text the Hub sealed to this node, such as its AI router key. None when it was sealed to another key.
+pub fn open_text(key: &SealKey, sealed: &str) -> Option<String> {
+    String::from_utf8(key.open_sealed(sealed).ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
