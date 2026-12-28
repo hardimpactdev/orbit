@@ -11,7 +11,10 @@
   gap: 2px;
   box-sizing: border-box;
   width: 208px;
-  padding: 8px;
+  /* 8px from the card's edge, its border (`--shell-edge`) included: with the rows' 16px corner that
+     makes the first row concentric with the card's 24px corner. */
+  --mc-edge: 0.5px;
+  padding: calc(8px - var(--mc-edge)) 8px 8px calc(8px - var(--mc-edge));
   overflow-y: auto;
   border-right: 1px solid var(--line);
   scrollbar-width: none;
@@ -26,7 +29,7 @@
   line-height: 16px;
 }
 .mc-nav h3 {
-  padding: 10px 14px 2px;
+  padding: 10px 14px 2px calc(14px + var(--mc-edge));
 }
 .mc-nav-group {
   display: flex;
@@ -56,6 +59,17 @@
 .mc-bar-button:focus-visible {
   outline: 1px solid var(--native-focus);
   outline-offset: -1px;
+}
+/* A 1x screen draws the half pixel as a whole one. */
+@media (resolution < 2dppx) {
+  .mc-nav {
+    --mc-edge: 1px;
+  }
+}
+/* A row of the sidebar is a full pill. Its content starts where it did, 22px from the border. */
+.mc-nav .mc-nav-group button {
+  padding-inline-start: calc(14px + var(--mc-edge));
+  border-radius: 16px;
 }
 .mc-nav-group .icon,
 .mc-bar-button .icon {
