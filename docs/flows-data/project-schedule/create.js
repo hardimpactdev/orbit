@@ -28,6 +28,7 @@
       "  %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions; systemd on the node judges the calendar) (`422 validation_failed`)",
       "  %%> - for an `operation`: only `provider.check`, a calendar the Hub evaluates itself in UTC, and no `environments` (`422 validation.failed`)",
       "  %%> - for a `task`: the same kind of calendar, no `environments` (`422 validation.failed`), and the rules of a `task:create` in `todo` for the other fields: their shape (`422 validation_failed`), the brief contract (`422 tasks.brief_invalid`) and the runner (`422 validation.failed`). A refusal repeats no credential",
+      "  %%> - the runner is the task's own, or else the Project's `task_runner`. A macOS runner needs the Project's `default_branch`. A runner node that is only offline is not refused, because a run can wait for it",
       "  %%> - refuses `target_kind` `workflow` (`422 validation.failed`): Orbit does not run it yet",
       "  G->>D: Load Project and check name<br/>projects · project_schedules",
       "  %%> What it does:",

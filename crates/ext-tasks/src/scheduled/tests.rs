@@ -1,7 +1,7 @@
 use laravel::Application;
 
 use super::*;
-use crate::{lifecycle, teardown, workflow::wake_tests};
+use crate::{teardown, workflow::wake_tests};
 
 const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
 const BRIEF: &str = "**Problem:**\n- It drifts.\n\n**Expected outcome:**\n- It is current.\n\n**Guardrails:**\n- Must hold: nothing else changes.";

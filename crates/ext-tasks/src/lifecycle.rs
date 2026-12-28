@@ -483,6 +483,21 @@ pub(crate) async fn admit_start(
     Ok(())
 }
 
+/// Whether an automated task of Project `id` could enter todo with the runner `own`, or without one with the Project's.
+/// It is judged long before the task exists, so an offline node, which may be back by then, is not refused.
+pub(crate) async fn admit_later(
+    host: &dyn Host,
+    id: i64,
+    own: Option<&runner::Runner>,
+) -> HostResult<()> {
+    let project = runner::project(id).await?;
+    if let Some(runner) = project.resolve(own)? {
+        let admitted = runner::admit(host, &runner, id).await;
+        waitable(&StartAdmission::Recovery, &project, admitted.map(drop))?;
+    }
+    Ok(())
+}
+
 /// Whether a read offers a start that [`admit_start`] would admit, from the page's fleet facts.
 pub(crate) fn admits(
     fleet: &TaskPageFacts,

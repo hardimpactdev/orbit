@@ -7,6 +7,7 @@ use laravel::Application;
 use orbit_hub_schedules::scheduler;
 use serde_json::{Value, json};
 
+use super::runner::{branch_from_main, node, set_project_runner};
 use super::{READY, code, command, lifecycle_done, ready, show};
 use crate::api::tests::{TestState, call};
 use crate::db::{
@@ -418,4 +419,60 @@ async fn a_task_that_cannot_be_created_is_refused_when_saved_and_when_run(app: A
     let refused = failed[0].error_code.as_deref();
     assert_eq!(refused, Some("tasks.github_app_required"));
     assert_eq!(task_count().await, 0);
+}
+
+/// A run would be refused each time, so the Project schedule is refused when it is saved.
+#[laravel::test(app = super::linux_placement::linux_app)]
+async fn a_macos_runner_without_a_default_branch_is_refused_when_saved(app: Application) {
+    let (s, project) = ready(&app).await;
+    let kept = schedule(&s, project, "kept", json!({})).await;
+    let kept_path = format!("{SCHEDULES}/kept");
+    let own = json!({"spec": {"runner": {"vm_template": "base"}, "title": "Changed"}});
+    let inherited = json!({"spec": {"title": "Changed"}});
+    let save = async |method: Method, path: &str, name: &str, change: &Value| {
+        call(&s, method, path, Some(body(name, change.clone()))).await
+    };
+    for change in [&own, &inherited] {
+        if change == &inherited {
+            let (status, reply) = set_project_runner(&s, json!({"vm_template": "base"})).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        }
+        for (method, path, name) in [
+            (Method::POST, SCHEDULES, "new"),
+            (Method::PUT, kept_path.as_str(), "kept"),
+        ] {
+            let (status, reply) = save(method, path, name, change).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+            assert_eq!(code(&reply), "validation.failed");
+            assert!(reply.to_string().contains("default_branch"), "{reply}");
+        }
+        let stored = sdb::list_project_schedules(project, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(stored, std::slice::from_ref(&kept), "{change}");
+    }
+
+    branch_from_main().await;
+    for (name, change) in [("own", &own), ("inherited", &inherited)] {
+        let (status, reply) = save(Method::POST, SCHEDULES, name, change).await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let (status, reply) = save(Method::PUT, &kept_path, "kept", change).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        // What is saved can run.
+        assert_eq!(started(&s, name, "k").await["status"], "running");
+    }
+
+    // A node that is only offline can be back at the next run, also for a Project that declares its Macs.
+    node(&s, "nick", "macos", false).await;
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/projects/shop",
+        Some(json!({"task_execution": "mac_runner"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let offline = json!({"spec": {"runner": {"node": "nick", "vm_template": "base"}}});
+    let (status, reply) = save(Method::POST, SCHEDULES, "offline", &offline).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
 }

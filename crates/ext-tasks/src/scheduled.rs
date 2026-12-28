@@ -7,7 +7,7 @@
 
 use chrono::Utc;
 use orbit_extension::{
-    HostResult, Refusal,
+    Host, HostResult, Refusal,
     task_groups::{ScheduledTask, TaskEnd},
 };
 use orbit_hub_operations::task::TaskObjective;
@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     brief::draft,
+    lifecycle,
     model::{TaskMode, TaskStatus},
     runner::{self, Runner},
     store::{self, sql},
@@ -63,7 +64,8 @@ fn parse(fields: &Map<String, Value>) -> HostResult<Parsed> {
     })
 }
 
-/// Everything that can be judged without a task: its shape, the Project, the todo brief contract and the runner.
+/// Everything that can be judged without a task: its shape, the Project, the todo brief contract and the runner it would
+/// start on.
 pub(crate) async fn check(project: i64, fields: &Map<String, Value>) -> HostResult<ScheduledTask> {
     let checked = async {
         let task = parse(fields)?;
@@ -71,6 +73,10 @@ pub(crate) async fn check(project: i64, fields: &Map<String, Value>) -> HostResu
         if let Some(runner) = &task.runner {
             runner::check_override(project, runner).await?;
         }
+        let host = laravel::resolve::<dyn Host>()
+            .await
+            .map_err(crate::database_error)?;
+        lifecycle::admit_later(&*host, project, task.runner.as_ref()).await?;
         Ok(ScheduledTask {
             title: task.title,
             brief: task.brief,

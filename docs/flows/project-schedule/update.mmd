@@ -24,7 +24,7 @@ sequenceDiagram
   %%> - if `name` changed, checks the new name is free in the Project (`409 project_schedule.name_taken`)
   %%> - refuses another `target_kind` than the stored one, and `workflow` (`422 validation.failed`)
   %%> - for an `operation`, checks the kind, the calendar and the Project as `project:schedule:create` does (`422 validation.failed`, `409 provider.check_project_ineligible`)
-  %%> - for a `task`, checks every field and the Project as `project:schedule:create` does (`422 validation.failed`, `422 validation_failed`, `422 tasks.brief_invalid`, `422 tasks.github_app_required`)
+  %%> - for a `task`, checks every field and the Project as `project:schedule:create` does (`422 validation.failed`, `422 validation_failed`, `422 tasks.brief_invalid`, `422 tasks.github_app_required`). This includes the runner a task inherits from the Project. A refusal keeps the stored Project schedule
   alt valid and name free
     G->>D: Replace Project schedule<br/>project_schedules (spec encrypted)
     %%> What it does:
