@@ -4,19 +4,25 @@
 //!
 //! Orbit moved a host checkout: Swamp packed it on the source, copied the archive to its own node and on to the
 //! destination over pinned SSH, bound to its SHA-256 and size, and unpacked it there; container Instances were refused.
-//! Orbit's Instances are containers, so the archive is the container's Incus export, and NATS carries it in place of
-//! Swamp: the source agent writes it into its own out-bucket (`bucket`, publish only), the Hub checks it and copies
-//! it into the destination's in-bucket, and the destination agent reads it back through the Hub's object relay,
-//! checks the same SHA-256 and size, and imports it ([`orbit_proto::object`]). The bytes never enter an action's
-//! answer. The agent makes no bucket and reads none itself.
+//! Orbit's Instances are containers, so the archive is the container's Incus export. The order names what carries it
+//! ([`Carrier`]):
+//!
+//! - the bulk lane ([`orbit_agent::lane`]): the source agent stages it, immutable, the Hub signs a ticket for it, and
+//!   `bulk.fetch` has the destination agent read it from the source. The staged export goes with `bulk.release`.
+//! - NATS, when an end is not ready for the lane: the source agent writes it into its own out-bucket (`bucket`, publish
+//!   only), the Hub checks it and copies it into the destination's in-bucket, and the destination agent reads it back
+//!   through the Hub's object relay ([`orbit_proto::object`]). The agent makes no bucket and reads none itself.
+//!
+//! Either way the destination checks the same SHA-256 and size and imports it, and the bytes never enter an action's
+//! answer.
 //!
 //! The Hub runs the flow: export on the source (the container stops; downtime starts), import on the destination,
 //! `instance.start` there (units with the destination's values), the Route moved to the destination, then
 //! `instance.destroy` on the source. A failure before the Route moved runs `instance.transfer_restore` on the source.
 //!
 //! An import that the agent's restart cut off runs again under the same order. It finds the container its first run
-//! made, discards it and imports the archive again ([`clear_destination`]); the archive stays in the in-bucket until
-//! the import answers. A finished import writes its receipt ([`import_receipt`]) before it lets go of its claim, so an
+//! made, discards it and imports the archive again ([`clear_destination`]); the archive stays in the in-bucket, or as
+//! `bulk.fetch` left it, until the import answers. A finished import writes its receipt ([`import_receipt`]) before it lets go of its claim, so an
 //! order that comes back after the import finished, but before the journal stored its answer, answers the same
 //! container and address again instead of refusing the container as another's.
 //!
@@ -38,7 +44,11 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use orbit_agent::lane::Lane;
+use orbit_bulk::staging::Stored;
+use orbit_bulk::{Error, code};
 use orbit_proto::ActionError;
+use orbit_proto::bulk::{Carrier, SignedTicket};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -57,7 +67,10 @@ const MOVE_SECONDS: u64 = 3600;
 struct ExportParams {
     instance_id: u64,
     transfer: String,
-    /// This node's out-bucket, which the Hub made.
+    #[serde(default)]
+    carrier: Carrier,
+    /// This node's out-bucket, which the Hub made. Only for [`Carrier::Nats`].
+    #[serde(default)]
     bucket: String,
     /// A production export of a split Instance's web release, with its workspace volume.
     #[serde(default)]
@@ -70,11 +83,23 @@ struct ImportParams {
     transfer: String,
     sha256: String,
     bytes: u64,
+    #[serde(flatten)]
+    arrival: Arrival,
     /// Where the Instance's Conn Server is published on this node; the export's proxy names the source node.
     #[serde(default)]
     conn: Option<super::conn::Conn>,
     /// The Instance's web server, when it serves web pages: its FrankenPHP configuration is written for this node.
     web: Option<super::render::Web>,
+}
+
+/// How an export reaches the destination, in the import's params.
+#[derive(Debug, Default, Deserialize)]
+pub(in crate::executor) struct Arrival {
+    #[serde(default)]
+    carrier: Carrier,
+    /// The Hub's ticket for the source's export. Only for [`Carrier::Bulk`].
+    #[serde(default)]
+    ticket: Option<SignedTicket>,
 }
 
 /// A transfer's object name: 8 to 64 characters of letters, digits, `-` and `_` (an Operation id).
@@ -263,14 +288,29 @@ fn ready_for_export(
     unpin()
 }
 
-/// The export's name, its out-bucket and NATS, checked before any work.
+/// Where an export goes from this node.
+enum Departure<'c> {
+    /// This node's out-bucket.
+    Nats {
+        nats: &'c super::super::Nats,
+        bucket: String,
+    },
+    /// The staged artifacts of this node's end of the bulk lane.
+    Bulk(&'c Lane),
+}
+
+/// The export's name and where it goes, checked before any work.
 fn export_params<'c>(
     ctx: &'c Context,
     params: &Value,
-) -> Result<(ExportParams, &'c super::super::Nats), String> {
+) -> Result<(ExportParams, Departure<'c>), String> {
     let p: ExportParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
         return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
+    }
+    if p.carrier == Carrier::Bulk {
+        let lane = super::super::bulk::lane(ctx)?;
+        return Ok((p, Departure::Bulk(lane)));
     }
     if p.bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
         return Err("params.bucket is not this node's out-bucket".into());
@@ -279,32 +319,38 @@ fn export_params<'c>(
         .nats
         .as_ref()
         .ok_or("NATS is not available on this agent")?;
-    Ok((p, nats))
+    let bucket = p.bucket.clone();
+    Ok((p, Departure::Nats { nats, bucket }))
 }
 
-/// Checks the size of the export in `file`, sends it to this node's out-bucket as object `transfer`, and answers
-/// `{transfer, sha256, bytes}`.
-fn send_export(
-    nats: &super::super::Nats,
-    bucket: &str,
-    transfer: &str,
-    file: &Path,
-) -> Result<Value, String> {
+/// Checks the size of the export in `file`, sends it on its way as `transfer`, and answers `{transfer, sha256, bytes}`.
+fn send_export(to: &Departure<'_>, transfer: &str, file: &Path) -> Result<Value, String> {
     let (sha256, bytes) = digest(file)?;
     if bytes > BYTE_LIMIT {
         return Err(format!(
             "instance.transfer_too_large: the export holds {bytes} bytes"
         ));
     }
-    nats.runtime.block_on(async {
-        let mut reader = tokio::fs::File::open(file)
-            .await
-            .map_err(|e| format!("open export: {e}"))?;
-        let js = async_nats::jetstream::new(nats.client.clone());
-        orbit_proto::object::write(&js, bucket, transfer, &mut reader, BYTE_LIMIT)
-            .await
-            .map_err(|e| format!("instance.transfer_send_failed: {e}"))
-    })?;
+    match to {
+        Departure::Nats { nats, bucket } => nats.runtime.block_on(async {
+            let mut reader = tokio::fs::File::open(file)
+                .await
+                .map_err(|e| format!("open export: {e}"))?;
+            let js = async_nats::jetstream::new(nats.client.clone());
+            orbit_proto::object::write(&js, bucket, transfer, &mut reader, BYTE_LIMIT)
+                .await
+                .map(drop)
+                .map_err(|e| format!("instance.transfer_send_failed: {e}"))
+        })?,
+        Departure::Bulk(lane) => {
+            let stored = Stored {
+                sha256: sha256.clone(),
+                bytes,
+            };
+            lane.stage(transfer, file, &stored)
+                .map_err(|e| format!("instance.transfer_send_failed: {e}"))?;
+        }
+    }
     Ok(json!({"transfer": transfer, "sha256": sha256, "bytes": bytes}))
 }
 
@@ -318,7 +364,7 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, ActionErr
 }
 
 fn development_export(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let (p, nats) = export_params(ctx, params)?;
+    let (p, to) = export_params(ctx, params)?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
     let instance =
@@ -336,7 +382,7 @@ fn development_export(ctx: &Context, params: &Value) -> Result<Value, String> {
         orbit_incus::Local::default()
             .export_instance_zstd(&project, &name, &mut create_archive(&file)?, deadline())
             .map_err(incus::incus_error)?;
-        send_export(nats, &p.bucket, &p.transfer, &file)
+        send_export(&to, &p.transfer, &file)
     })();
     let _ = fs::remove_file(&file);
     result
@@ -486,7 +532,7 @@ fn span_reader(file: &Path, span: &Span) -> Result<std::io::Take<File>, String> 
 /// The production export: the drained live release ([`release::transfer_drain`]), with its lock held, then its
 /// manifest, shared volume and container into one tar, sent as the development export is.
 fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let (p, nats) = export_params(ctx, params)?;
+    let (p, to) = export_params(ctx, params)?;
     let drained = release::transfer_drain(ctx, p.instance_id, &p.transfer, p.split_web)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
@@ -524,7 +570,7 @@ fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError
             .finish()?
             .sync_all()
             .map_err(|e| format!("write export: {e}"))?;
-        send_export(nats, &p.bucket, &p.transfer, &file)
+        send_export(&to, &p.transfer, &file)
     })();
     let _ = fs::remove_file(&file);
     Ok(result?)
@@ -572,6 +618,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         incus::exists(&project, container)
     })? {
         let _ = fs::remove_file(&claim);
+        discard_received(ctx, p.arrival.carrier, &p.transfer);
         return Ok(answer);
     }
     clear_destination(
@@ -586,12 +633,15 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let _ = fs::remove_file(&file);
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
     let result = (|| {
-        let (sha256, bytes) =
-            nats.runtime
-                .block_on(receive(ctx, &nats.client, &p.transfer, &file, p.bytes))?;
-        if sha256 != p.sha256 || bytes != p.bytes {
-            return Err("instance.transfer_archive_mismatch: the received export is not the one that was sent".into());
-        }
+        receive_export(
+            ctx,
+            nats,
+            &p.arrival,
+            &p.transfer,
+            &p.sha256,
+            p.bytes,
+            &file,
+        )?;
         crate::egress_policy::before_import(ctx, nats, p.instance_id)?;
         // The Instance's own ACL exists on the destination before the import: the exported container's eth0 names it
         // (`16de962`), and `instance.connection_environment` fills its egress rules right after. The export reserves
@@ -670,6 +720,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     })();
     let _ = fs::remove_file(&file);
+    discard_received(ctx, p.arrival.carrier, &p.transfer);
     // The claim stays only while this import may have left a container behind.
     if result.is_ok() || matches!(incus::exists(&project, &name), Ok(false)) {
         let _ = fs::remove_file(&claim);
@@ -697,6 +748,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
         incus::exists(&project, container)
     })? {
         let _ = fs::remove_file(&claim);
+        discard_received(ctx, p.arrival.carrier, &p.transfer);
         return Ok(answer);
     }
     clear_destination(
@@ -710,12 +762,15 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
     let result = (|| -> Result<Value, ActionError> {
-        let (sha256, bytes) =
-            nats.runtime
-                .block_on(receive(ctx, &nats.client, &p.transfer, &file, p.bytes))?;
-        if sha256 != p.sha256 || bytes != p.bytes {
-            return Err(mismatch("the received export is not the one that was sent").into());
-        }
+        receive_export(
+            ctx,
+            nats,
+            &p.arrival,
+            &p.transfer,
+            &p.sha256,
+            p.bytes,
+            &file,
+        )?;
         let spans = bundle_spans(&file, p.split_web)?;
         let mut text = Vec::new();
         span_reader(&file, &spans.manifest)?
@@ -760,6 +815,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
         answer
     })();
     let _ = fs::remove_file(&file);
+    discard_received(ctx, p.arrival.carrier, &p.transfer);
     // The claim stays only while this import may have left something behind.
     if result.is_ok() || matches!(release::transfer_present(ctx, id, &name), Ok(false)) {
         let _ = fs::remove_file(&claim);
@@ -829,13 +885,15 @@ fn development_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
     Ok(json!({"container": name, "address": address}))
 }
 
-/// A seed archive: the export of a container that becomes a Project's default, read through the Hub's object relay
-/// from this node's in-bucket, where the Hub copied it.
+/// A seed archive: the export of a container that becomes a Project's default. This node reads it from the Hub's
+/// artifact store over the bulk lane, or through the Hub's object relay from its own in-bucket, where the Hub copied it.
 #[derive(Debug, Deserialize)]
 pub(super) struct SeedArchive {
     pub name: String,
     pub sha256: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub carrier: Carrier,
 }
 
 impl SeedArchive {
@@ -866,14 +924,27 @@ pub(super) fn import_seed_archive(
         .ok_or("NATS is not available on this agent")?;
     let file = archive(ctx, &format!("seed-{}", uuid::Uuid::new_v4()))?;
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
-    let received = nats.runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(MOVE_SECONDS),
-            receive(ctx, &nats.client, &seed.name, &file, seed.bytes),
-        )
-        .await
-        .map_err(|_| "instance.seed_archive_receive_timeout: download exceeded its deadline")?
-    });
+    let limit = std::time::Duration::from_secs(MOVE_SECONDS);
+    let received = match seed.carrier {
+        Carrier::Nats => nats.runtime.block_on(async {
+            tokio::time::timeout(
+                limit,
+                receive(ctx, &nats.client, &seed.name, &file, seed.bytes),
+            )
+            .await
+            .map_err(|_| "instance.seed_archive_receive_timeout: download exceeded its deadline")?
+        }),
+        Carrier::Bulk => super::super::bulk::lane(ctx).and_then(|lane| {
+            let expected = Stored {
+                sha256: seed.sha256.clone(),
+                bytes: seed.bytes,
+            };
+            lane.download(&seed.name, &expected, limit)
+                .map_err(|e| arrival_error("instance.seed_archive", "mismatch", &e))
+                .and_then(|received| share(&received, &file))
+                .map(|()| (expected.sha256, expected.bytes))
+        }),
+    };
     let imported = received.and_then(|received| {
         import_verified_seed(
             &orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, deadline()),
@@ -888,6 +959,7 @@ pub(super) fn import_seed_archive(
         )
     });
     let _ = fs::remove_file(&file);
+    discard_received(ctx, seed.carrier, &seed.name);
     imported.map(|()| "archive")
 }
 
@@ -954,6 +1026,65 @@ pub(super) fn own_seed_workspace(
     ])
     .map(drop)
     .map_err(|error| format!("adopted workspace ownership: {error}"))
+}
+
+/// Brings the export of an import's params into `file`, whole and with the digest and size the Hub recorded.
+fn receive_export(
+    ctx: &Context,
+    nats: &super::super::Nats,
+    arrival: &Arrival,
+    transfer: &str,
+    sha256: &str,
+    bytes: u64,
+    file: &Path,
+) -> Result<(), String> {
+    if arrival.carrier == Carrier::Nats {
+        let received = nats
+            .runtime
+            .block_on(receive(ctx, &nats.client, transfer, file, bytes))?;
+        if received != (sha256.to_owned(), bytes) {
+            return Err(mismatch("the received export is not the one that was sent"));
+        }
+        return Ok(());
+    }
+    let ticket = arrival
+        .ticket
+        .as_ref()
+        .ok_or("params.ticket is missing for an export over the bulk lane")?;
+    let expected = Stored {
+        sha256: sha256.to_owned(),
+        bytes,
+    };
+    let limit = std::time::Duration::from_secs(MOVE_SECONDS);
+    let received = super::super::bulk::lane(ctx)?
+        .receive(ticket, &expected, limit)
+        .map_err(|e| arrival_error("instance.transfer", "archive_mismatch", &e))?;
+    share(&received, file)
+}
+
+/// The failure of a download over the bulk lane, as the import names it: `<family>_<mismatch>` for other content than
+/// the Hub recorded, else `<family>_receive_failed`.
+fn arrival_error(family: &str, mismatch: &str, error: &Error) -> String {
+    let what = match error.code() {
+        Some(code::DIGEST_MISMATCH | code::WRONG_ARTIFACT) => mismatch,
+        _ => "receive_failed",
+    };
+    format!("{family}_{what}: {error}")
+}
+
+/// Names the received artifact `file` too, without copying its bytes. The lane keeps its own name for a run of the order
+/// after this one, until [`discard_received`].
+fn share(received: &Path, file: &Path) -> Result<(), String> {
+    fs::hard_link(received, file).map_err(|e| format!("link {}: {e}", file.display()))
+}
+
+/// Removes what the bulk lane received as `name`: the order that used it answers now, whatever became of it.
+fn discard_received(ctx: &Context, carrier: Carrier, name: &str) {
+    if carrier == Carrier::Bulk
+        && let Some(lane) = &ctx.lane
+    {
+        lane.discard(name);
+    }
 }
 
 /// Reads object `transfer` from this node's in-bucket through the Hub's object relay into `file`, at most `limit`
@@ -1488,6 +1619,7 @@ mod tests {
             name: "seed-archive-0001".into(),
             sha256: "a".repeat(64),
             bytes: 1,
+            carrier: Carrier::Nats,
         };
         assert!(ok.check().is_ok());
         let bad = SeedArchive {
@@ -1503,6 +1635,7 @@ mod tests {
             name: "seed-archive-0001".into(),
             sha256: "x".into(),
             bytes: 1,
+            carrier: Carrier::Nats,
         };
         assert!(
             bad.check()
@@ -1513,6 +1646,7 @@ mod tests {
             name: "seed-archive-0001".into(),
             sha256: "a".repeat(64),
             bytes: 0,
+            carrier: Carrier::Nats,
         };
         assert!(
             bad.check()
@@ -1538,6 +1672,7 @@ mod tests {
             name: "test-archive".into(),
             sha256: format!("{:x}", Sha256::digest(contents)),
             bytes: contents.len() as u64,
+            carrier: Carrier::Nats,
         };
         let incus = orbit_incus::NodeSystem::new(
             &socket,

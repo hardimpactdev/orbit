@@ -1,12 +1,18 @@
-//! Connects database actions to the node's bridge, firewall policy and object store.
+//! Connects database actions to the node's bridge, firewall policy, bulk lane and object store.
 
 use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::Arc;
 
-use orbit_agent_database::{LanListener, Settings, import::ImportNode};
+use orbit_agent_database::import::{Download, ImportNode};
+use orbit_agent_database::{LanListener, Settings};
+use orbit_bulk::code;
+use orbit_bulk::staging::Stored;
 use orbit_firewall::policy::LanDatabase;
 use orbit_proto::ActionError;
+use orbit_proto::bulk::{Carrier, SignedTicket};
+use serde::Deserialize as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -46,9 +52,33 @@ fn set_lan(
     firewall::set_lan_database(&ctx.roles, slug, listener).map(|bound| bound.map(|at| at.address))
 }
 
-/// `database_server.transfer_export`: the archive goes into this node's out-bucket `bucket` (publish only), which the
-/// Hub made, as object `transfer`.
+/// What the order says carries its archive: `params.carrier`, NATS when it names none.
+fn carrier(params: &Value) -> Result<Carrier, String> {
+    params
+        .get(Carrier::PARAM)
+        .map_or(Ok(Carrier::Nats), Carrier::deserialize)
+        .map_err(|_| "params.carrier is nats or bulk".into())
+}
+
+/// `database_server.transfer_export`: the archive is staged for the destination as artifact `transfer`, or goes into this
+/// node's out-bucket `bucket` (publish only), which the Hub made.
 pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if carrier(params)? == Carrier::Bulk {
+        let lane = super::bulk::lane(ctx)?;
+        let transfer = params["transfer"].as_str().unwrap_or_default();
+        return orbit_agent_database::server_transfer_export(
+            &settings(ctx),
+            params,
+            |file, sha256, bytes| {
+                let stored = Stored {
+                    sha256: sha256.to_owned(),
+                    bytes,
+                };
+                lane.stage(transfer, file, &stored)
+                    .map_err(|e| format!("database.server_transfer_send_failed: {e}"))
+            },
+        );
+    }
     let bucket = params["bucket"].as_str().unwrap_or_default();
     if bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
         return Err("params.bucket is not this node's out-bucket".into());
@@ -58,7 +88,7 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
         .nats
         .as_ref()
         .ok_or("NATS is not available on this agent")?;
-    orbit_agent_database::server_transfer_export(&settings(ctx), params, |file| {
+    orbit_agent_database::server_transfer_export(&settings(ctx), params, |file, _, _| {
         nats.runtime.block_on(async {
             let mut reader = tokio::fs::File::open(file)
                 .await
@@ -82,8 +112,12 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
     })
 }
 
-/// `database_server.transfer_import`: the archive comes from this node's in-bucket through the Hub's object relay.
+/// `database_server.transfer_import`: the archive is the one `bulk.fetch` brought with the Hub's `ticket`, or comes from
+/// this node's in-bucket through the Hub's object relay.
 pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if carrier(params)? == Carrier::Bulk {
+        return bulk_transfer_import(ctx, params);
+    }
     let nats = ctx
         .nats
         .as_ref()
@@ -107,6 +141,42 @@ pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, St
         || access::bridge_gateway(&ctx.roles),
         |slug, listener| set_lan(ctx, slug, listener),
     )
+}
+
+fn bulk_transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let lane = super::bulk::lane(ctx)?;
+    let ticket = SignedTicket::deserialize(&params["ticket"])
+        .map_err(|_| "params.ticket is missing for an archive over the bulk lane")?;
+    let expected = Stored {
+        sha256: params["sha256"].as_str().unwrap_or_default().to_owned(),
+        bytes: params["bytes"].as_u64().unwrap_or_default(),
+    };
+    let imported = orbit_agent_database::server_transfer_import(
+        &settings(ctx),
+        params,
+        |file| {
+            let received = lane
+                .receive(
+                    &ticket,
+                    &expected,
+                    orbit_proto::database_limits::SERVER_TRANSFER,
+                )
+                .map_err(|e| match e.code() {
+                    Some(code::DIGEST_MISMATCH | code::WRONG_ARTIFACT) => {
+                        format!("database.server_transfer_archive_mismatch: {e}")
+                    }
+                    _ => format!("database.server_transfer_receive_failed: {e}"),
+                })?;
+            // The lane keeps its own name of the file for a run of the order after this one.
+            std::fs::hard_link(&received, file)
+                .map_err(|e| format!("link the volume archive: {e}"))?;
+            Ok((expected.sha256.clone(), expected.bytes))
+        },
+        || access::bridge_gateway(&ctx.roles),
+        |slug, listener| set_lan(ctx, slug, listener),
+    );
+    lane.discard(params["transfer"].as_str().unwrap_or_default());
+    imported
 }
 
 /// The node refusals of `database_server.transfer_import` the Hub and its clients branch on: a slug the node already
@@ -181,8 +251,17 @@ async fn receive(
 }
 
 pub fn import(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let download = ctx.lane.as_ref().map(|lane| {
+        let lane = Arc::clone(lane);
+        let download: Download = Arc::new(move |name, dump, sink| {
+            lane.stream(name, dump, orbit_proto::database_limits::IMPORT_LOAD, sink)
+                .map_err(|e| e.to_string())
+        });
+        download
+    });
     orbit_agent_database::import::import(
         &ImportNode {
+            download,
             nats: ctx.nats.as_ref().map(|nats| (&nats.client, &nats.runtime)),
             subject_prefix: &ctx.subject_prefix,
             node: &ctx.node,

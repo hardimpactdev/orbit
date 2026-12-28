@@ -1,5 +1,5 @@
-//! The Hub's artifact store for the bulk lane ([`crate::bulk`]): files under `<data dir>/artifacts`, never in NATS. No
-//! caller moves an artifact through it yet; every live transfer uses the NATS object buckets of [`super`].
+//! The Hub's artifact store for the bulk lane ([`crate::bulk`]): files under `<data dir>/artifacts`, never in NATS. A
+//! transfer with a node that is not ready for the lane uses the NATS object buckets of [`super`].
 //!
 //! - [`Place::In`]: what the Hub hands one node. Only that node gets a ticket to read it.
 //! - [`Place::Out`]: what one node hands the Hub. The Hub first says which name it expects ([`Store::expect`]); a node
@@ -230,6 +230,30 @@ impl Store {
         let kind = read_json(&shelf.dir(name)?.join(KIND))?;
         kind.zip(shelf.get(name)?)
             .ok_or_else(|| Error::refused(code::MISSING, "the Hub keeps no such artifact"))
+    }
+
+    /// Opens the whole artifact `name` for the Hub itself.
+    ///
+    /// # Errors
+    /// [`code::MISSING`] when it is absent, incomplete or expired, or [`Error::Local`].
+    pub fn open(&self, place: Place<'_>, name: &str) -> Result<(File, Stored), Error> {
+        self.shelf(place).open(name)
+    }
+
+    /// Stores `bytes` as if `node` had uploaded them under the name the Hub expects.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn uploaded(&self, node: &str, name: &str, bytes: &[u8]) {
+        self.expected(node, name).expect("an expected upload");
+        let stored = Stored {
+            sha256: HEXLOWER.encode(&Sha256::digest(bytes)),
+            bytes: bytes.len() as u64,
+        };
+        let shelf = self.shelf(Place::Out(node));
+        let mut upload = shelf.incoming(name, stored).expect("a new upload");
+        upload
+            .accept(Block::new(bytes.to_vec()))
+            .and_then(|()| upload.finish())
+            .expect("a stored upload");
     }
 
     /// Lets `node` read the seed archive `name` too, without copying its bytes.

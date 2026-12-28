@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use crate::bulk::Carrier;
 use crate::object;
 
 /// Node capability advertised by a macOS agent with a valid root-owned `apple-signing.toml`.
@@ -1841,6 +1842,9 @@ pub struct InputArchive {
     pub sha256: Sha256Hex,
     /// Exact byte size of the unsigned input archive.
     pub bytes: u64,
+    /// How the input and the signed output move. The Hub names the bulk lane only to an agent that announces it.
+    #[serde(default, skip_serializing_if = "Carrier::is_nats")]
+    pub carrier: Carrier,
 }
 
 /// Target `.app` bundle identifier for [`AppSignOrder`] and [`AppSignReceipt`].
@@ -3041,6 +3045,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000001").expect("valid key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
                 bytes: 4096,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000001").expect("valid key"),
         }
@@ -4243,6 +4248,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000002").expect("valid key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
                 bytes: 8192,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000002").expect("valid key"),
         }
@@ -4259,6 +4265,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000003").expect("valid key"),
                 sha256: Sha256Hex::parse(CEF_UPSTREAM_SHA256).expect("pinned sha"),
                 bytes: CEF_UPSTREAM_BYTES,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000003").expect("valid key"),
         }
@@ -4748,6 +4755,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000004").expect("valid key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
                 bytes: 4096,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000004").expect("valid key"),
         }
@@ -4915,6 +4923,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000010").expect("key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
                 bytes: 4096,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000010").expect("key"),
         };
@@ -4958,6 +4967,7 @@ mod tests {
                 object: ObjectKey::parse("sign-in-00000011").expect("key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
                 bytes: 2048,
+                carrier: Carrier::Nats,
             },
             output_object: ObjectKey::parse("sign-out-0000011").expect("key"),
         };

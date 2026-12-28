@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane O icon=database pill=stores tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
-  %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to JetStream object store instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
+  %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to the Hub's artifact store, or to the JetStream object store while the node is not ready for the bulk lane, instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-hub and one long JetStream database.import order dialing server private address replace docker.container.read and database.dump.load.* (ADR 0271)
   participant G as Hub<br/>orbit-hub
@@ -27,6 +27,7 @@ sequenceDiagram
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
   %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   %%> - engine is `pgsql` or `mysql` and both database and server are `active` (Valkey `redis` or inactive returns `422 database.import_unsupported`); server has a private address (`409 database.server_inactive`)
+  %%> - the node reports no other `hub_public_key` than the Hub's signing key (`409 bulk.hub_key_mismatch`)
   alt refused before upload
     G--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:
@@ -34,7 +35,7 @@ sequenceDiagram
   else admitted
     G->>O: Stream body as {import}.sql[.gz]<br/>sniff gzip · count bytes · SHA-256
     %%> What it does:
-    %%> - streams chunks straight into the server node's in-bucket `orbit-in-{node}` without buffering whole in memory or writing to disk
+    %%> - streams chunks into the Hub's artifact store, which only that node gets a ticket to read, when the node announces `bulk.lane` and has pinned the Hub's key; else straight into its in-bucket `orbit-in-{node}`; never buffers the dump whole in memory
     alt upload or store fails
       G->>O: Delete partial object
       G--xC: Error reply<br/>400 · 413 · 503
@@ -47,14 +48,14 @@ sequenceDiagram
       %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
       G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes one sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (62-minute budget)
+      %%> - publishes one sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`carrier` or `bucket`, `name`, `size`, `sha256`) (62-minute budget)
       %%> - the agent runs it on its own order task and sends a progress acknowledgement every 10 s, so the order is never sent again while it loads and other orders on the node keep running
       A->>PG: Verify login, identity and emptiness<br/>PG: owner & OID · MySQL TLS: UUID & sql_mode
       %%> Checks:
       %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)
       %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges, roles or grants on the `mysql` schema, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
-      %%> - opens the dump object through the Hub's object relay (`orbit.agent.{node}.object`), which answers only on the node's own inbox; a missing object is `database.import_file_refused`
-      A->>O: Stream dump through the Hub relay into the statement splitter<br/>gunzip · verify size and SHA-256
+      %%> - opens the dump with a ticket it asks the Hub for, or through the Hub's object relay (`orbit.agent.{node}.object`), which answers only on the node's own inbox; a missing object is `database.import_file_refused`
+      A->>O: Stream dump over the bulk lane or the Hub relay into the statement splitter<br/>gunzip · verify size and SHA-256
       A->>PG: Load statements<br/>PG: 1 tx + COPY · MySQL: DELIMITER + sql_mode
       %%> Rules:
       %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`

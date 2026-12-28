@@ -975,6 +975,64 @@ fn archive() -> Value {
     json!({"name": "seed-0123456789abcdef", "sha256": "ab".repeat(32), "bytes": 4096})
 }
 
+/// Where the Hub keeps a seed archive, and what carries it to the node: from the Hub's own store over the bulk lane or
+/// through the node's in-bucket, and for an archive an earlier Hub release took from its seed bucket. A node with another
+/// Hub's key gets none.
+#[laravel::test(app = answering_agent)]
+async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Application) {
+    use crate::bulk::{Carrier, Kind};
+    use crate::objects::{Place, discard_seed, hand_over_seed};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let p = s.subject_prefix.clone();
+    let store = |name: &'static str| {
+        let state = (*s).clone();
+        async move {
+            let (place, kind) = (Place::SeedArchives, Kind::SeedArchive);
+            let data = &mut &b"seed"[..];
+            state
+                .artifacts
+                .put(place, name, kind, data, 9)
+                .await
+                .unwrap();
+        }
+    };
+    store("seed-bulk-0001").await;
+    let carried = hand_over_seed(&s, Carrier::Bulk, "dev", "seed-bulk-0001").await;
+    assert_eq!(carried, Ok(Carrier::Bulk));
+    assert!(s.artifacts.open(Place::In("dev"), "seed-bulk-0001").is_ok());
+    discard_seed(&s, Some(Carrier::Bulk), "dev", "seed-bulk-0001").await;
+    for place in [Place::In("dev"), Place::SeedArchives] {
+        assert!(s.artifacts.open(place, "seed-bulk-0001").is_err());
+    }
+    assert!(agent.object_moves().is_empty());
+
+    store("seed-nats-0001").await;
+    let carried = hand_over_seed(&s, Carrier::Nats, "dev", "seed-nats-0001").await;
+    assert_eq!(carried, Ok(Carrier::Nats));
+    let in_bucket = format!("{p}-in-dev");
+    assert_eq!(
+        agent.get_object(&in_bucket, "seed-nats-0001").as_deref(),
+        Some(&b"seed"[..])
+    );
+    discard_seed(&s, Some(Carrier::Nats), "dev", "seed-nats-0001").await;
+    assert_eq!(agent.stored_object_count(), 0);
+
+    let before = agent.object_moves().len();
+    let carried = hand_over_seed(&s, Carrier::Bulk, "dev", "seed-former-01").await;
+    assert_eq!(carried, Ok(Carrier::Nats));
+    discard_seed(&s, Some(Carrier::Nats), "dev", "seed-former-01").await;
+    assert_eq!(
+        agent.object_moves()[before..],
+        [
+            format!("{p}-seed-archives -> {in_bucket}: seed-former-01"),
+            format!("{in_bucket} -> deleted: seed-former-01"),
+            format!("{p}-seed-archives -> deleted: seed-former-01"),
+        ]
+    );
+}
+
 /// An adopted seed: the default's container comes from the archive, and its `.env` keeps its own key, so the default
 /// records none and its copies render none.
 #[laravel::test(app = answering_agent)]
@@ -1051,16 +1109,15 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
     assert_eq!(made.params["seed"], true);
     assert_eq!(made.params["base_branch"], "main");
     assert_eq!(made.params["mail"], "mailpit");
-    // The archive went to the node's in-bucket before the create, and left both buckets once the create succeeded.
+    // The archive waited in the Hub's store. This node has no bulk lane, so it went to the node's in-bucket before the
+    // create, and left both places once the create succeeded.
     let name = archive["name"].as_str().unwrap();
     let p = &s.subject_prefix;
     assert_eq!(
         s.bus.agent().unwrap().object_moves(),
         vec![
-            format!("{p}-seed-archives: {name} ({upload_size} bytes)"),
-            format!("{p}-seed-archives -> {p}-in-dev: {name}"),
+            format!("{p}-in-dev: {name} ({upload_size} bytes)"),
             format!("{p}-in-dev -> deleted: {name}"),
-            format!("{p}-seed-archives -> deleted: {name}"),
         ]
     );
     let content = made.params["environment"]["content"].as_str().unwrap();

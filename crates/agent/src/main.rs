@@ -587,6 +587,24 @@ async fn serve() -> anyhow::Result<()> {
         facts,
         connected.clone(),
     ));
+    // The bulk lane: the offers a former run stored go on, and peers with a ticket may dial in. No order runs yet.
+    let lane = orbit_agent::lane::Lane::new(
+        &config.node,
+        orbit_agent::lane::over_nats(client.clone(), &config.subject_prefix, &config.node),
+        hub_key.clone(),
+        std::path::Path::new(&config.roles.state),
+    );
+    {
+        let (lane, roles) = (std::sync::Arc::clone(&lane), config.roles.clone());
+        tokio::task::spawn_blocking(move || executor::bulk::resume(&lane, &roles))
+            .await
+            .context("resume the bulk offers")?;
+    }
+    lane.keep_swept();
+    orbit_bulk::runtime().spawn(executor::bulk::serve(
+        std::sync::Arc::clone(&lane),
+        config.roles.clone(),
+    ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);
     // Reconcile any interrupted owned CI runner containers by durable exact identity only.
@@ -624,6 +642,7 @@ async fn serve() -> anyhow::Result<()> {
         deferred_conn_servers,
         lan_peers_trigger,
         hub_key,
+        lane: Some(lane),
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;

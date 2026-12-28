@@ -1444,6 +1444,200 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
     }
 }
 
+/// Instance 1 on node `a`, and node `b` to move it to.
+async fn movable(s: &TestState) {
+    let agent = s.bus.agent().unwrap().clone();
+    dev_node("a", "10.0.0.5", true).await;
+    dev_node("b", "10.0.0.6", true).await;
+    for node in ["a", "b"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+    }
+    assert_eq!(instance_on("a", "shop", "laravel-app", "active").await, 1);
+}
+
+/// What a transfer named `name` of Instance 1 from `a` to `b` did: its Operation, and the orders it sent.
+async fn transferred(s: &TestState, name: &str) -> (db::Operation, Vec<crate::bus::fake::Run>) {
+    use crate::operations::transfer::{Plan, TRANSFER, transfer};
+
+    let agent = s.bus.agent().unwrap().clone();
+    let id = 1;
+    let plan = Plan {
+        instance_id: id,
+        source: "a".into(),
+        destination: "b".into(),
+        transfer: name.into(),
+        container: "instance-1".into(),
+        address: "10.253.0.20".into(),
+        conn_from: None,
+        conn_to: None,
+        production: None,
+    };
+    let op = operations::record("a", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::run(s, op.clone(), move |st| transfer(st, plan));
+    super::tests::settle(s, &json!({"id": op.id.to_string()})).await;
+    let done = db::get_operation(op.id).await.unwrap().unwrap();
+    let runs = agent.runs().into_iter();
+    let own = runs.filter(|r| r.order.starts_with(&op.id.to_string()));
+    (done, own.collect())
+}
+
+fn kinds(runs: &[crate::bus::fake::Run]) -> Vec<(&str, &str)> {
+    runs.iter()
+        .map(|r| (r.node.as_str(), r.kind.as_str()))
+        .collect()
+}
+
+/// Between two nodes that are ready for it the export moves over the bulk lane, and nothing touches an object bucket. The
+/// signed ticket goes to the two nodes alone.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_transfer_between_ready_nodes_uses_the_bulk_lane(app: Application) {
+    let s = state(&app).await;
+    movable(&s).await;
+    crate::bulk::test_ready(&s, &["a", "b"]).await;
+    let (op, runs) = transferred(&s, "bulk-transfer-1").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    assert_eq!(
+        kinds(&runs)[..5],
+        [
+            ("a", action::INSTANCE_TRANSFER_EXPORT),
+            ("a", action::BULK_OFFER),
+            ("b", action::BULK_FETCH),
+            ("a", action::BULK_RELEASE),
+            ("b", action::INSTANCE_TRANSFER_IMPORT),
+        ]
+    );
+    let (export, offer, fetch, import) = (&runs[0], &runs[1], &runs[2], &runs[4]);
+    assert_eq!(export.params["carrier"], "bulk");
+    assert!(export.params.get("bucket").is_none());
+    let ticket = offer.params["ticket"].as_str().unwrap();
+    assert_eq!(fetch.params["ticket"], ticket);
+    assert_eq!(import.params["ticket"], ticket);
+    assert_eq!(import.params["carrier"], "bulk");
+    assert_eq!(runs[3].params, json!({"artifact": "bulk-transfer-1"}));
+    assert!(s.bus.agent().unwrap().object_moves().is_empty());
+    assert!(!format!("{op:?}").contains(ticket), "{op:?}");
+}
+
+/// An upgraded node reports the lane before its next converge pins the key: the transfer goes over NATS as before.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_transfer_with_an_unpinned_node_falls_back_to_nats(app: Application) {
+    let s = state(&app).await;
+    movable(&s).await;
+    let key = db::hub_key::public_key().await.unwrap();
+    for (n, (a, b)) in [(Some(&*key), None), (None, Some(&*key))]
+        .into_iter()
+        .enumerate()
+    {
+        if n == 1 {
+            idb::move_to(1, "a", "instance-1", "10.253.0.20", Utc::now())
+                .await
+                .unwrap();
+        }
+        crate::bulk::test_report(&s, "a", true, a);
+        crate::bulk::test_report(&s, "b", true, b);
+        let name = format!("nats-transfer-{n}");
+        let (op, runs) = transferred(&s, &name).await;
+        assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+        assert!(
+            !kinds(&runs)
+                .iter()
+                .any(|(_, kind)| kind.starts_with("bulk."))
+        );
+        assert!(runs[0].params["bucket"].is_string() && runs[0].params.get("carrier").is_none());
+        let p = &s.subject_prefix;
+        let copied = format!("{p}-out-a -> {p}-in-b (kept): {name}");
+        assert!(s.bus.agent().unwrap().object_moves().contains(&copied));
+    }
+}
+
+/// A node that pinned another Hub's key ends the transfer before anything is exported, on either end, and nothing goes
+/// over NATS instead.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_transfer_with_a_conflicting_pin_moves_nothing(app: Application) {
+    let s = state(&app).await;
+    movable(&s).await;
+    let other = "A".repeat(43);
+    for (n, (conflicting, fine)) in [("a", "b"), ("b", "a")].into_iter().enumerate() {
+        for (m, other_end_ready) in [true, false].into_iter().enumerate() {
+            if other_end_ready {
+                crate::bulk::test_ready(&s, &[fine]).await;
+            } else {
+                crate::bulk::test_report(&s, fine, false, None);
+            }
+            crate::bulk::test_report(&s, conflicting, true, Some(&other));
+            let (op, runs) = transferred(&s, &format!("refused-transfer-{n}{m}")).await;
+            assert_eq!(op.status, db::Status::Failed);
+            assert_eq!(op.error_code.as_deref(), Some(crate::bulk::PIN_MISMATCH));
+            assert!(!kinds(&runs).iter().any(|(_, kind)| {
+                kind.starts_with("bulk.")
+                    || matches!(
+                        *kind,
+                        action::INSTANCE_TRANSFER_EXPORT | action::INSTANCE_TRANSFER_IMPORT
+                    )
+            }));
+            assert!(s.bus.agent().unwrap().object_moves().is_empty());
+            assert_eq!(idb::get(1).await.unwrap().unwrap().node, "a");
+        }
+    }
+}
+
+fn failing_fetch_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_TRANSFER_EXPORT => {
+                Ok(json!({"transfer": params["transfer"], "sha256": "a".repeat(64), "bytes": 1024}))
+            }
+            // The node checks the ticket itself. Its refusal is final, as is a connection that never came back.
+            action::BULK_OFFER if params["ticket"].is_string() => Ok(json!({})),
+            action::BULK_FETCH => Err(orbit_proto::ActionError::from_parts(
+                "bulk.ticket_invalid: another key signed the ticket".into(),
+                Some("bulk.ticket_invalid".into()),
+                None,
+            )),
+            action::INSTANCE_TRANSFER_RESTORE => {
+                Ok(json!({"container": "instance-1", "address": "10.253.0.20"}))
+            }
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A refused or interrupted fetch fails the transfer: both nodes drop what they hold, the source comes back, and NATS
+/// carries nothing.
+#[laravel::test(app = failing_fetch_app)]
+async fn a_failed_fetch_releases_both_nodes_and_never_uses_nats(app: Application) {
+    let s = state(&app).await;
+    movable(&s).await;
+    crate::bulk::test_ready(&s, &["a", "b"]).await;
+    let (op, runs) = transferred(&s, "bulk-transfer-1").await;
+    assert_eq!(op.status, db::Status::Failed);
+    let error = op.error.unwrap();
+    assert!(
+        error.starts_with("instance.transfer_receive_failed: ")
+            && error.contains("bulk.ticket_invalid"),
+        "{error}"
+    );
+    assert!(!error.contains(runs[1].params["ticket"].as_str().unwrap()));
+    assert_eq!(
+        kinds(&runs),
+        [
+            ("a", action::INSTANCE_TRANSFER_EXPORT),
+            ("a", action::BULK_OFFER),
+            ("b", action::BULK_FETCH),
+            ("b", action::BULK_RELEASE),
+            ("a", action::BULK_RELEASE),
+            ("a", action::INSTANCE_TRANSFER_RESTORE),
+            ("a", action::INSTANCE_WAKE),
+        ]
+    );
+    assert!(s.bus.agent().unwrap().object_moves().is_empty());
+}
+
 /// A sleep sends the recorded upstream along: the agent reserves it on the NIC, and so does a wake that boots.
 #[laravel::test(app = crate::app::testing)]
 async fn sleep_and_wake_carry_the_recorded_address(_app: Application) {

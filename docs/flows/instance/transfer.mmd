@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:transfer
   %% kind: instance.transfer
   %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
-  %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Hub copy, destination in-bucket read through the Hub relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
+  %% deviation: Incus container export/import over the bulk lane (destination reads from the source with a Hub-signed ticket), or through the nodes' own JetStream object store buckets while a node is not ready for the lane (source out-bucket, Hub copy, destination in-bucket read through the Hub relay), replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
   %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch)
   %% deviation: production Instances move between app-prod nodes with the same orders (flavor production), carrying the live release container, the instance-{id}-shared volume and the release state in one export; old, preparation and built snapshots stay behind
@@ -70,6 +70,14 @@ sequenceDiagram
       Note over GW: Pause Schedule triggers<br/>hold source and destination Route writes
     end
     GW-->>C: 202 Accepted<br/>instance.transfer Operation · poll_after_seconds
+    Note over GW: Choose what carries the export<br/>bulk lane when both nodes are ready · else NATS
+    %%> Rules:
+    %%> - a node is ready when its last report announces `bulk.lane` and a `hub_public_key` that equals the Hub's signing key; the bulk lane needs both nodes ready
+    %%> - NATS when no node reports another key, and one does not announce `bulk.lane` or has pinned no key yet
+    %%> - a node that reports another key fails the transfer before anything stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)
+    %%> - the choice is recorded: a Hub restart goes on with it, and a transfer an earlier Hub release began goes on over NATS
+    %% outcome: pin-mismatch | GW | failed | bulk.hub_key_mismatch | A Node pinned another Hub's public key.
+    %% outcome: no-path | GW | failed | bulk.no_path | The source has no private address for the destination.
     %% outcome: address-changed | S | failed | instance.address_changed | The restored source did not regain its recorded address.
     %% outcome: oversize | S | failed | instance.transfer_too_large | The export exceeds the size limit.
     %% outcome: send-failed | S | failed | instance.transfer_send_failed | The source could not send the export.
@@ -81,13 +89,20 @@ sequenceDiagram
       %%> What it does:
       %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
       %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
-      %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its out-bucket `orbit-out-{source}`, publish only
+      %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) and stages it, or over NATS writes it into its out-bucket `orbit-out-{source}`, publish only
       S-->>GW: Receipt · sha256 · bytes
-      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      alt bulk lane
+        GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this export and this destination
+        GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the export from the source, port 4460
+        %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
+        GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy
+      else NATS
+        Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      end
       %%> A restart between the copy and its record finds the source copy again, and keeps a destination copy whose size and digest match.
       GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       %%> What it does:
-      %%> - reads the export from `orbit-in-{dest}` through the Hub's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
+      %%> - takes the export `bulk.fetch` brought, or reads it from `orbit-in-{dest}` through the Hub's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
       %%> - before the first start, writes the destination's bridge gateway and stored development mail target into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
@@ -120,7 +135,7 @@ sequenceDiagram
         end
       else a step before cutover failed
         %% outcome: development-abort | D | failed | instance.transfer_archive_mismatch | The destination refused the import and the source recovered.
-        Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>let go of the held Conn ports
+        Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved · drop the export from both nodes or buckets<br/>let go of the held Conn ports
         opt the import made a container
           GW->>D: instance.destroy order
         end
@@ -142,15 +157,22 @@ sequenceDiagram
       %%> What it does:
       %%> - drains the `live` release: disables its Schedule timers, waits for running Schedule runs to end, and stops its Processes
       %%> - points the Instance's `upstream` at no release, so its public Routes answer `503` and no visit wakes it (downtime starts), then wakes a sleeping `live` through the power path, stops it, and clears its `boot.autostart`
-      %%> - exports into its out-bucket `orbit-out-{source}`, as one object of at most 16 GiB (`instance.transfer_too_large`): the `live` release container, the shared volume `instance-{id}-shared`, and the release state (`live` link, `.release/inventory.json`, the live release's `.release/<container>.json`)
+      %%> - exports into a staged artifact, or over NATS into its out-bucket `orbit-out-{source}`, as one object of at most 16 GiB (`instance.transfer_too_large`): the `live` release container, the shared volume `instance-{id}-shared`, and the release state (`live` link, `.release/inventory.json`, the live release's `.release/<container>.json`)
       %%> - leaves every source container and the shared volume in place; `old`, `prepare-instance-{id}`, `built-*` snapshots, and the bare mirror do not move
       S-->>GW: Receipt · sha256 · bytes
-      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      alt bulk lane
+        GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this export and this destination
+        GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the export from the source, port 4460
+        %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
+        GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy
+      else NATS
+        Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      end
       GW->>D: instance.transfer_import order (flavor: production)<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
       %%> What it does:
-      %%> - reads the export through the Hub's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
+      %%> - takes the export `bulk.fetch` brought, or reads it through the Hub's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
       %%> - imports `instance-{id}-shared` into the releases pool and the `live` release container into `orbit-releases`, writes `/var/lib/orbit/production/{id}/` with the `live` link, `.release/inventory.json` (with no `old`), and `.release/<container>.json`, and verifies the release's artifact digest against it
       %%> - writes the `.env` rendered for the destination node, installs the production Process units and Schedule timers disabled, starts the release, and reserves the address the destination's bridge gives it
       %%> - checks readiness: `HEAD` equals the live commit, FrankenPHP runs without PCOV or PHP Data Bridge, and `/up` or `/` answers three consecutive exact `200`s within 60 s (`deployment.not_ready`)
@@ -212,7 +234,14 @@ sequenceDiagram
       %%> - checks the web release (staging and workspace volumes, workspace and shared mounts, no Processes or Schedules of its own), then drains it as for a single-node release
       %%> - exports the release container, `instance-{id}-shared`, the writable `workspace-{id}-<short sha>` volume, and the release state as one object of at most 16 GiB
       S-->>GW: Receipt · sha256 · bytes
-      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      alt bulk lane
+        GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this export and this destination
+        GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the export from the source, port 4460
+        %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
+        GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy
+      else NATS
+        Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      end
       GW->>W: instance.split_worker_cutover order (quiesce_previous, exposed_services)<br/><op>.instance.split-worker-cutover.worker-rebind
       %%> What it does:
       %%> - binds the worker's SSR and Nightwatch proxy devices to its address toward the destination with the same host ports, and points their LAN firewall rules at the destination only

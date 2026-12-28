@@ -293,6 +293,12 @@ add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject 
   expect(update?.status).toBe(op.status);
   expect(update?.node).toBe(source);
   expect(update?.kind).toBe(op.kind);
+  // Both Nodes pinned the Hub's key when they joined, so the destination reads the export from the source itself.
+  const carried = exec(w, destination, ["journalctl", "-u", "orbit-agent", "-o", "cat", "--no-pager"])
+    .split("\n")
+    .filter((line) => line.includes("bulk download done") && line.includes(op.input.transfer));
+  facts.push({ carried: carried.length });
+  expect(carried).toHaveLength(1);
   const after = placement(abort ? source : destination);
   expect(after.route).toBe(before.route);
   if (abort) {

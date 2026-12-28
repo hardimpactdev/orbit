@@ -78,6 +78,9 @@ impl std::fmt::Debug for SignedTicket {
     }
 }
 
+/// The [`Reply::Refused`] code of a Hub that cannot answer now. Asking again may help.
+pub const UNAVAILABLE: &str = "bulk.unavailable";
+
 /// What the Hub answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +99,32 @@ pub enum Reply {
     },
 }
 
-/// What a source node needs to let the ticket's destination read a staged artifact.
+/// What moves an artifact between the Hub and a node or between two nodes. The Hub chooses it for each transfer from what
+/// every node that takes part reports: [`crate::BULK_LANE_CAPABILITY`] and the Hub key it pinned. An order that names none
+/// is for the NATS object buckets, the only way there is on an agent that does not announce the capability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Carrier {
+    /// The NATS object buckets ([`crate::object`]).
+    #[default]
+    Nats,
+    /// The bulk lane, with a signed ticket.
+    Bulk,
+}
+
+impl Carrier {
+    /// The member of an order's params, or of the object in them that describes the artifact, that names its carrier.
+    pub const PARAM: &str = "carrier";
+
+    /// Whether an order leaves the carrier out.
+    #[must_use]
+    pub const fn is_nats(&self) -> bool {
+        matches!(self, Self::Nats)
+    }
+}
+
+/// The params of [`crate::action::BULK_OFFER`]: what a source node needs to let the ticket's destination read a staged
+/// artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub ticket: SignedTicket,
@@ -105,8 +133,8 @@ pub struct Offer {
     pub from: Vec<Ipv4Addr>,
 }
 
-/// What a destination node needs to read the artifact of `ticket`, `bytes` bytes of SHA-256 `sha256`, and keep it for the
-/// order that uses it.
+/// The params of [`crate::action::BULK_FETCH`]: what a destination node needs to read the artifact of `ticket`, `bytes`
+/// bytes of SHA-256 `sha256`, and keep it for the order that uses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fetch {
     pub ticket: SignedTicket,
@@ -114,8 +142,8 @@ pub struct Fetch {
     pub bytes: u64,
 }
 
-/// What a node staged or received under the name goes, with its offer and firewall rules. An artifact that is not there
-/// is released already.
+/// The params of [`crate::action::BULK_RELEASE`]: what a node staged or received under the name goes, with its offer and
+/// firewall rules. An artifact that is not there is released already.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub artifact: String,
@@ -211,6 +239,24 @@ mod tests {
             assert_eq!(read(payload), ObjectRequest::Malformed);
         }
         assert_eq!(ObjectRequest::read(b"no json"), ObjectRequest::Malformed);
+    }
+
+    /// An agent from before the bulk lane reads no carrier, and an order without one keeps its meaning.
+    #[test]
+    fn an_order_names_its_carrier_only_when_it_is_the_bulk_lane() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Order {
+            #[serde(default, skip_serializing_if = "Carrier::is_nats")]
+            carrier: Carrier,
+        }
+        for (carrier, wire) in [
+            (Carrier::Nats, json!({})),
+            (Carrier::Bulk, json!({"carrier": "bulk"})),
+        ] {
+            let order = Order { carrier };
+            assert_eq!(serde_json::to_value(&order).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<Order>(wire).unwrap(), order);
+        }
     }
 
     #[test]

@@ -233,14 +233,21 @@ pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 /// ([`state::AgentState::hub_public_key`]). It tells an agent that has pinned none yet from one that cannot.
 pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
 
+/// The agent serves, reads and uploads artifacts over the bulk lane ([`action::BULK_OFFER`], [`action::BULK_FETCH`],
+/// [`action::BULK_RELEASE`] and orders of [`bulk::Carrier::Bulk`]). It needs the Hub's public key too, which it reports
+/// once it pinned it ([`HUB_KEY_PIN_CAPABILITY`]): the capability alone does not make a node ready.
+pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[
     DNS_CONVERGE_CAPABILITY,
     PRESENT_NAMES_CAPABILITY,
-    // The macOS agent pins no key yet, so it does not say it does.
+    // The macOS agent pins no key and has no bulk lane yet, so it does not say it does.
     #[cfg(not(target_os = "macos"))]
     HUB_KEY_PIN_CAPABILITY,
+    #[cfg(not(target_os = "macos"))]
+    BULK_LANE_CAPABILITY,
 ];
 
 /// The role of the Hub's own node.
@@ -539,14 +546,23 @@ pub mod action {
     pub const DATABASE_USER_CREATE: &str = "database_user.create";
     /// Params `{"driver", "slug"}`. Removes the server container; its data volume stays.
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
+    /// Params [`super::bulk::Offer`]. Lets the ticket's destination read the artifact this node staged from this node's
+    /// bulk port, until the ticket expires or [`BULK_RELEASE`]. Answers `{artifact}`.
+    pub const BULK_OFFER: &str = "bulk.offer";
+    /// Params [`super::bulk::Fetch`]. Reads the ticket's artifact from the node that offers it, resuming where a broken
+    /// connection stopped, and holds it for the order that uses it. A failed fetch leaves nothing. Answers `{bytes}`.
+    pub const BULK_FETCH: &str = "bulk.fetch";
+    /// Params [`super::bulk::Release`]. Drops what this node staged or received under the name, whole or not.
+    pub const BULK_RELEASE: &str = "bulk.release";
     /// Params `{"driver", "slug", "transfer", "bucket"}`. Takes the server off the node's active servers file, stops its
     /// container (the cold write boundary for every engine) and writes the archive of the stopped data volume
-    /// `<prefix>-<slug>-data` into this node's out-bucket `bucket` as object `transfer`. The container and the volume
-    /// stay. Answers `{transfer, sha256, bytes}`.
+    /// `<prefix>-<slug>-data` into this node's out-bucket `bucket` as object `transfer`, or, with `"carrier": "bulk"` in
+    /// place of `bucket`, stages it for [`BULK_OFFER`]. The container and the volume stay. Answers
+    /// `{transfer, sha256, bytes}`.
     pub const DATABASE_SERVER_TRANSFER_EXPORT: &str = "database_server.transfer_export";
     /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer", "sha256", "bytes"}`. Refuses when the node already holds
     /// the server's container or volume (`database.server_transfer_destination_exists`), reads object `transfer`
-    /// through the Hub's object relay, checks its SHA-256 and size (`database.server_transfer_archive_mismatch`),
+    /// through the Hub's object relay, or with `{"carrier": "bulk", "ticket"}` what [`BULK_FETCH`] brought, checks its SHA-256 and size (`database.server_transfer_archive_mismatch`),
     /// restores the data volume and runs the server as [`DATABASE_SERVER_CREATE`] does: started, admin login and
     /// version verified, recorded active. A failed import removes what it made. Answers as [`DATABASE_SERVER_CREATE`].
     pub const DATABASE_SERVER_TRANSFER_IMPORT: &str = "database_server.transfer_import";
@@ -658,13 +674,14 @@ pub mod action {
     /// Params `{"instance_id", "application", "lines"}`. The newest lines of the Instance's application log, redacted.
     pub const INSTANCE_LOGS: &str = "instance.logs";
     /// Params `{"instance_id", "transfer"}`. Wakes a sleeping container through the power path, stops it and sends its
-    /// export to the transfer object store as object `transfer`. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
+    /// export to this node's out-bucket `bucket` as object `transfer`, or, with `"carrier": "bulk"` in place of `bucket`,
+    /// stages it for [`BULK_OFFER`]. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
     /// With `"flavor": "production"` it drains and stops the single-node live release (its Processes, Schedule timers
     /// and upstream) and exports the live release, `instance-<id>-shared` and the release state as one object of at
     /// most 16 GiB; every source container and the volume stay.
     pub const INSTANCE_TRANSFER_EXPORT: &str = "instance.transfer_export";
-    /// Params `{"instance_id", "transfer", "sha256", "bytes"}`. Receives object `transfer`, checks it, imports the
-    /// container, starts it and deletes the object. With `"flavor": "production"` it also takes `{commit, artifact,
+    /// Params `{"instance_id", "transfer", "sha256", "bytes"}`. Receives object `transfer`, or with
+    /// `{"carrier": "bulk", "ticket"}` takes what [`BULK_FETCH`] brought, checks it, imports the container and starts it. With `"flavor": "production"` it also takes `{commit, artifact,
     /// application, web, routes, health_path, environment, processes, schedules, access}`: imports the shared volume
     /// and the live release, checks the artifact, installs this node's `.env` and units, checks readiness, records the
     /// upstream and starts the work. Answers `{container, address, artifact}`.
@@ -886,6 +903,9 @@ pub mod action {
     /// Every action kind the Hub sends to an agent.
     pub const ALL: &[&str] = &[
         PING,
+        BULK_OFFER,
+        BULK_FETCH,
+        BULK_RELEASE,
         ROLE_ADD,
         ROLE_REMOVE,
         NODE_REMOVE,

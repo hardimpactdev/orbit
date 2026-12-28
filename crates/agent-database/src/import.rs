@@ -2,12 +2,13 @@
 //! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on the Rust migration branch.
 //!
 //! One long order: the action checks the input, logs in as the owner, proves the database is the one Orbit recorded and
-//! empty, opens the dump through the Hub's object relay, loads it and answers the result as the order's receipt. It
+//! empty, opens the dump the Hub keeps for this node, loads it and answers the result as the order's receipt. It
 //! runs on its own order task, which keeps the order alive with progress acknowledgements, so a load of up to an hour
 //! never holds up another order on the node. A refusal before the load answers with `database_state: unchanged`.
 //!
-//! The dump streams from the object store through the statement splitter into the session: no copy is held in memory
-//! or written to disk. Its size and SHA-256 must match what the Hub admitted; a mismatch at the end fails the load
+//! The dump streams over the bulk lane, or from the object store through the Hub's object relay when the order names no
+//! carrier, through the statement splitter into the session: no copy is held in memory or written to disk. A bulk
+//! connection that breaks resumes at the last block the load took. Its size and SHA-256 must match what the Hub admitted; a mismatch at the end fails the load
 //! before the commit. The load is one transaction with a hard limit of [`LOAD_LIMIT`], its rollback and recount
 //! included, so it always ends with a result. The result carries counts and an error code and line, never names, text
 //! or data.
@@ -17,6 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use orbit_bulk::Error;
+use orbit_bulk::session::{Block, Sink};
+use orbit_bulk::staging::Stored;
+use orbit_proto::bulk::Carrier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,11 +50,20 @@ const CHUNKS: usize = 16;
 /// How long the object stream may send no chunk before the load stops: the load reads it on its own thread, where the
 /// load's deadline cannot interrupt a wait.
 const STALL: Duration = Duration::from_secs(60);
+/// The same waits on the bulk lane, whose blocks are larger and whose transfer outlasts a Hub restart: for the first
+/// block, ticket and connection included, for each later one, and how many wait for the load.
+const BULK_OPEN: Duration = Duration::from_secs(60);
+const BULK_STALL: Duration = Duration::from_secs(150);
+const BULK_BLOCKS: usize = 1;
 
-/// Where the Hub put the dump: an object in this node's in-bucket (`bucket`, which the agent reads only through the
-/// Hub's object relay), its size and its SHA-256 (hex).
+/// Where the Hub put the dump, its size and its SHA-256 (hex): an artifact the Hub keeps for this node, or an object in
+/// this node's in-bucket (`bucket`), which the agent reads only through the Hub's object relay.
 #[derive(Deserialize)]
 struct DumpObject {
+    #[serde(default)]
+    carrier: Carrier,
+    /// Only for [`Carrier::Nats`].
+    #[serde(default)]
     bucket: String,
     name: String,
     size: u64,
@@ -195,7 +209,8 @@ fn check(input: &StartInput) -> Result<Driver, String> {
         return Err("params.username is not a valid login".into());
     }
     session::check_password(driver, &input.password)?;
-    if !valid_bucket(&dump.bucket) || !valid_object(&dump.name) || !valid_sha256(&dump.sha256) {
+    let placed = dump.carrier == Carrier::Bulk || valid_bucket(&dump.bucket);
+    if !placed || !valid_object(&dump.name) || !valid_sha256(&dump.sha256) {
         return Err("params.dump is not one object with its SHA-256".into());
     }
     if dump.size == 0 || dump.size > DUMP_MAX {
@@ -206,8 +221,13 @@ fn check(input: &StartInput) -> Result<Driver, String> {
     Ok(driver)
 }
 
+/// Downloads the artifact of a name, size and digest over the bulk lane into a sink. It blocks until the sink holds it all.
+pub type Download = Arc<dyn Fn(&str, &Stored, DumpSink) -> Result<(), String> + Send + Sync>;
+
 /// Node settings for a database import.
 pub struct ImportNode<'a> {
+    /// This node's end of the bulk lane; none on an agent without one.
+    pub download: Option<Download>,
     pub nats: Option<(&'a async_nats::Client, &'a tokio::runtime::Handle)>,
     pub subject_prefix: &'a str,
     pub node: &'a str,
@@ -221,14 +241,23 @@ pub fn import(node: &ImportNode<'_>, params: &Value) -> Result<Value, String> {
         "params must hold import, address, database, username, password and dump".to_string()
     })?;
     let driver = check(&input)?;
-    let (client, runtime) = node
-        .nats
-        .ok_or("the agent has no NATS connection for the dump")?;
-    let source = DumpSource {
-        client: client.clone(),
-        runtime: runtime.clone(),
-        prefix: node.subject_prefix.to_owned(),
-        node: node.node.to_owned(),
+    let source = match input.dump.carrier {
+        Carrier::Bulk => DumpSource::Bulk(
+            node.download
+                .clone()
+                .ok_or("the agent has no bulk lane for the dump")?,
+        ),
+        Carrier::Nats => {
+            let (client, runtime) = node
+                .nats
+                .ok_or("the agent has no NATS connection for the dump")?;
+            DumpSource::Relay {
+                client: client.clone(),
+                runtime: runtime.clone(),
+                prefix: node.subject_prefix.to_owned(),
+                node: node.node.to_owned(),
+            }
+        }
     };
     let address = session::address(&json!({"address": input.address}))?;
     let port = input.port.unwrap_or(match driver {
@@ -243,7 +272,7 @@ pub fn import(node: &ImportNode<'_>, params: &Value) -> Result<Value, String> {
     Ok(run_load(&input, target, &source, Instant::now() + LOAD_LIMIT).json())
 }
 
-/// The dump as the object store streams it: chunks from a download thread, checked against the admitted size and
+/// The dump as its carrier streams it: chunks from a download thread, checked against the admitted size and
 /// SHA-256. A mismatch is a read error at the end, before the load commits.
 struct ObjectReader {
     chunks: mpsc::Receiver<Result<Vec<u8>, ()>>,
@@ -256,8 +285,9 @@ struct ObjectReader {
     /// The end was reached and checked.
     done: bool,
     read: Arc<AtomicU64>,
-    /// No chunk is waited for past this point, and none longer than [`STALL`].
+    /// No chunk is waited for past this point, and none longer than `stall`.
     deadline: Instant,
+    stall: Duration,
 }
 
 impl Read for ObjectReader {
@@ -266,7 +296,7 @@ impl Read for ObjectReader {
             let wait = self
                 .deadline
                 .saturating_duration_since(Instant::now())
-                .min(STALL);
+                .min(self.stall);
             match self.chunks.recv_timeout(wait) {
                 Ok(Ok(chunk)) => {
                     self.seen += chunk.len() as u64;
@@ -307,31 +337,135 @@ impl Read for ObjectReader {
     }
 }
 
-/// Where the dump comes from: this node's in-bucket, read through the Hub's object relay as this node.
-struct DumpSource {
-    client: async_nats::Client,
-    runtime: tokio::runtime::Handle,
-    prefix: String,
-    node: String,
+/// Where the dump comes from.
+enum DumpSource {
+    /// This node's in-bucket, read through the Hub's object relay as this node.
+    Relay {
+        client: async_nats::Client,
+        runtime: tokio::runtime::Handle,
+        prefix: String,
+        node: String,
+    },
+    /// What the Hub keeps for this node in its artifact store.
+    Bulk(Download),
 }
 
-/// Opens the object through the Hub's object relay on the agent's runtime and streams it from a thread of its own.
-/// Answers once the relay answered with the first chunk. The reader checks the admitted size and SHA-256 and waits for
-/// no chunk past `deadline`.
+/// The chunks of a dump that downloads on a thread of its own, and whether the first one came.
+struct Opened {
+    chunks: mpsc::Receiver<Result<Vec<u8>, ()>>,
+    first: mpsc::Receiver<bool>,
+}
+
+/// Hands each verified block of the dump to the load. The load stops reading when it ends.
+pub struct DumpSink {
+    blocks: mpsc::SyncSender<Result<Vec<u8>, ()>>,
+    opened: Option<mpsc::Sender<bool>>,
+    taken: u64,
+}
+
+impl Sink for DumpSink {
+    fn offset(&self) -> u64 {
+        self.taken
+    }
+
+    fn accept(&mut self, block: Block) -> Result<(), Error> {
+        if let Some(opened) = self.opened.take() {
+            let _ = opened.send(true);
+        }
+        let length = block.bytes.len() as u64;
+        self.blocks
+            .send(Ok(block.bytes))
+            .map_err(|_| Error::Local("the load ended".into()))?;
+        self.taken += length;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        // The reader checks the whole dump's size and digest before the load commits.
+        Ok(())
+    }
+}
+
+/// Downloads the dump over the bulk lane on a thread of its own.
+fn open_bulk(download: &Download, dump: &DumpObject) -> Result<Opened, ()> {
+    let (opened, first) = mpsc::channel();
+    let (blocks, chunks) = mpsc::sync_channel(BULK_BLOCKS);
+    let sink = DumpSink {
+        blocks: blocks.clone(),
+        opened: Some(opened),
+        taken: 0,
+    };
+    let (download, name) = (Arc::clone(download), dump.name.clone());
+    let stored = Stored {
+        sha256: dump.sha256.clone(),
+        bytes: dump.size,
+    };
+    std::thread::Builder::new()
+        .name("database-dump".to_owned())
+        .spawn(move || {
+            if let Err(error) = download(&name, &stored, sink) {
+                tracing::warn!(%error, "the database dump download failed");
+                let _ = blocks.send(Err(()));
+            }
+        })
+        .map_err(drop)?;
+    Ok(Opened { chunks, first })
+}
+
+/// Opens the dump at `source` and answers once its first chunk arrived. The reader checks the admitted size and SHA-256
+/// and waits for no chunk past `deadline`.
 fn open_object(
     source: &DumpSource,
     dump: &DumpObject,
     deadline: Instant,
 ) -> Result<(ObjectReader, Arc<AtomicU64>), ()> {
-    let (opened, open_result) = mpsc::channel();
+    let (Opened { chunks, first }, open, stall) = match source {
+        DumpSource::Bulk(download) => (open_bulk(download, dump)?, BULK_OPEN, BULK_STALL),
+        DumpSource::Relay {
+            client,
+            runtime,
+            prefix,
+            node,
+        } => (
+            open_relayed(client, runtime, prefix, node, dump)?,
+            CHECK + Duration::from_secs(1),
+            STALL,
+        ),
+    };
+    if first.recv_timeout(open) != Ok(true) {
+        return Err(());
+    }
+    let read = Arc::new(AtomicU64::new(0));
+    Ok((
+        ObjectReader {
+            chunks,
+            current: Vec::new(),
+            at: 0,
+            size: dump.size,
+            sha256: dump.sha256.clone(),
+            seen: 0,
+            digest: Sha256::new(),
+            done: false,
+            read: Arc::clone(&read),
+            deadline,
+            stall,
+        },
+        read,
+    ))
+}
+
+/// Opens the object through the Hub's object relay on the agent's runtime and streams it from a thread of its own.
+fn open_relayed(
+    client: &async_nats::Client,
+    runtime: &tokio::runtime::Handle,
+    prefix: &str,
+    node: &str,
+    dump: &DumpObject,
+) -> Result<Opened, ()> {
+    let (opened, first) = mpsc::channel();
     let (sender, chunks) = mpsc::sync_channel(CHUNKS);
-    let client = source.client.clone();
-    let runtime = source.runtime.clone();
-    let (prefix, node, name) = (
-        source.prefix.clone(),
-        source.node.clone(),
-        dump.name.clone(),
-    );
+    let (client, runtime) = (client.clone(), runtime.clone());
+    let (prefix, node, name) = (prefix.to_owned(), node.to_owned(), dump.name.clone());
     std::thread::Builder::new()
         .name("database-dump".to_owned())
         .spawn(move || {
@@ -362,25 +496,7 @@ fn open_object(
             });
         })
         .map_err(drop)?;
-    if open_result.recv_timeout(CHECK + Duration::from_secs(1)) != Ok(true) {
-        return Err(());
-    }
-    let read = Arc::new(AtomicU64::new(0));
-    Ok((
-        ObjectReader {
-            chunks,
-            current: Vec::new(),
-            at: 0,
-            size: dump.size,
-            sha256: dump.sha256.clone(),
-            seen: 0,
-            digest: Sha256::new(),
-            done: false,
-            read: Arc::clone(&read),
-            deadline,
-        },
-        read,
-    ))
+    Ok(Opened { chunks, first })
 }
 
 #[derive(Clone, Copy)]
@@ -991,7 +1107,56 @@ mod tests {
             done: false,
             read: Arc::new(AtomicU64::new(0)),
             deadline,
+            stall: STALL,
         }
+    }
+
+    /// The bulk lane's blocks reach the load in order and are checked at the end. A download that fails, before its first
+    /// block or after it, never reads as a whole dump.
+    #[test]
+    fn a_dump_over_the_bulk_lane_reads_whole_or_fails() {
+        let dump = |bytes: &[u8]| DumpObject {
+            carrier: Carrier::Bulk,
+            bucket: String::new(),
+            name: "shop.sql".into(),
+            size: bytes.len() as u64,
+            sha256: hex(bytes),
+        };
+        let whole = b"SELECT 1;SELECT 2;";
+        let open = |sent: &'static [&'static [u8]], ends: Result<(), String>| {
+            let download: Download = Arc::new(move |name, stored, mut sink| {
+                assert_eq!((name, stored.bytes), ("shop.sql", 18));
+                for block in sent {
+                    sink.accept(Block::new(block.to_vec())).unwrap();
+                }
+                ends.clone()
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            open_object(&DumpSource::Bulk(download), &dump(whole), deadline)
+        };
+        let read = |opened: Result<(ObjectReader, Arc<AtomicU64>), ()>| {
+            let mut bytes = Vec::new();
+            opened.unwrap().0.read_to_end(&mut bytes).map(|_| bytes)
+        };
+        let halves: &[&[u8]] = &[b"SELECT 1;", b"SELECT 2;"];
+        assert_eq!(read(open(halves, Ok(()))).unwrap(), whole);
+        assert!(read(open(&halves[..1], Err("the source is gone".into()))).is_err());
+        assert!(read(open(&[b"SELECT 1;", b"SELECT 3;"], Ok(()))).is_err());
+        assert!(open(&[], Err("bulk.artifact_missing".into())).is_err());
+    }
+
+    /// The order names one of two places. Neither works as the other.
+    #[test]
+    fn a_dump_names_its_carrier() {
+        let mut bulk = params();
+        bulk["dump"].as_object_mut().unwrap().remove("bucket");
+        let refused = "params.dump is not one object with its SHA-256";
+        assert_eq!(import(&ctx(), &bulk), Err(refused.into()));
+        bulk["dump"]["carrier"] = json!("bulk");
+        assert_eq!(
+            import(&ctx(), &bulk),
+            Err("the agent has no bulk lane for the dump".into())
+        );
     }
 
     /// A stream that stops sending fails the read at the load's deadline instead of blocking the load past it.
@@ -1056,6 +1221,7 @@ mod tests {
 
     fn ctx() -> ImportNode<'static> {
         ImportNode {
+            download: None,
             nats: None,
             subject_prefix: "orbit",
             node: "test",

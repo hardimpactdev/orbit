@@ -598,6 +598,73 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
     assert_eq!(hub_caller(&s).await.expect("hub caller"), serving);
 }
 
+/// What carries a signing's archives follows the signing node. A ready one gets them from the Hub's store and uploads
+/// there; one that pinned no key goes on over NATS; one with another Hub's key signs nothing.
+#[laravel::test(app = crate::testing::testing)]
+async fn signing_archives_take_the_way_the_signing_node_is_ready_for(app: Application) {
+    let store = state(&app).await.artifacts.clone();
+    let over_nats = happy_mini_handler("orbit", SIGNED_ZIP);
+    let agent = make_agent({
+        let store = store.clone();
+        move |agent, node, order| {
+            if order.input.carrier == Carrier::Nats {
+                return over_nats(agent, node, order);
+            }
+            let input = store.open(Place::In(node), order.input.object.as_str());
+            assert_eq!(input.expect("a staged input").1.bytes, order.input.bytes);
+            store.uploaded(node, order.output_object.as_str(), SIGNED_ZIP);
+            let receipt = AppSignReceipt {
+                bundle: order.bundle.clone(),
+                bundle_id: order.expected_bundle_id.clone(),
+                team_id: TRUSTED_TEAM_ID.into(),
+                signed_helpers: order.helpers.clone(),
+                signed_cef_runtime: order.signed_cef_runtime.clone(),
+                sha256: sha256_hex(SIGNED_ZIP),
+                bytes: SIGNED_ZIP.len() as u64,
+                output: OutputObjectRef {
+                    bucket: object::out_bucket("orbit", node),
+                    object: order.output_object.clone(),
+                },
+            };
+            Ok(serde_json::to_value(receipt).expect("serialize receipt"))
+        }
+    });
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let sign =
+        async |key: &str| sign_release_bytes(&s, &caller, sample_request(key), UNSIGNED_ZIP).await;
+
+    crate::bulk::test_ready(&s, &[SIGNING_HOST]).await;
+    assert_eq!(
+        sign("over-bulk-1").await.expect("signed").archive,
+        SIGNED_ZIP
+    );
+    assert!(agent.object_moves().is_empty());
+    let order: AppSignOrder = serde_json::from_value(agent.runs()[0].params.clone()).unwrap();
+    for (place, name) in [
+        (Place::In(SIGNING_HOST), order.input.object.as_str()),
+        (Place::Out(SIGNING_HOST), order.output_object.as_str()),
+    ] {
+        assert!(s.artifacts.open(place, name).is_err(), "{place:?}");
+    }
+
+    crate::bulk::test_report(&s, SIGNING_HOST, true, None);
+    assert_eq!(
+        sign("over-nats-1").await.expect("signed").archive,
+        SIGNED_ZIP
+    );
+    assert!(agent.runs()[1].params["input"].get("carrier").is_none());
+    let moves = agent.object_moves();
+    assert!(!moves.is_empty());
+
+    crate::bulk::test_report(&s, SIGNING_HOST, true, Some(&"A".repeat(43)));
+    let error = sign("refused-1").await.unwrap_err();
+    assert_eq!(error.code(), crate::bulk::PIN_MISMATCH);
+    assert_eq!(agent.runs().len(), 2);
+    assert_eq!(agent.object_moves(), moves);
+}
+
 #[laravel::test(app = crate::testing::testing)]
 async fn conn_server_signing_sends_release_metadata_cleans_objects_and_rejects_repeats_with_non_2xx(
     app: Application,
@@ -1794,6 +1861,7 @@ fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
         object: ObjectKey::parse("in-object").unwrap(),
         sha256: digest.clone(),
         bytes: UNSIGNED_TAR_GZ.len() as u64,
+        carrier: Carrier::Nats,
     };
     let mut order = build_sign_order(&artifact, input, ObjectKey::parse("out-object").unwrap());
     validate_sign_order(&artifact, &order).unwrap();
@@ -3663,6 +3731,7 @@ fn conn_mac_release_binds_exactly_one_helper_layout_into_order_and_operation_inp
         object: ObjectKey::parse("in-object").expect("key"),
         sha256: sha256_hex(UNSIGNED_ZIP),
         bytes: UNSIGNED_ZIP.len() as u64,
+        carrier: Carrier::Nats,
     };
     let output = ObjectKey::parse("out-object").expect("key");
     for layout in [

@@ -371,3 +371,64 @@ async fn a_running_listener_follows_a_replaced_root(app: laravel::Application) {
     assert!(offered.get("artifact").is_some(), "{offered}");
     assert!(answered(&retired).await.is_err());
 }
+
+/// The key of another Hub, as a node would report it.
+fn other_key() -> String {
+    "A".repeat(43)
+}
+
+/// The bulk lane takes every end: the capability and this Hub's own key. An end without either falls back to NATS, and an
+/// end with another key ends the transfer, whatever the other one reports and in whichever order they are asked.
+#[laravel::test(app = crate::testing::testing)]
+async fn every_end_decides_what_carries_an_artifact(app: laravel::Application) {
+    let state = (*crate::testing::state(&app).await).clone();
+    let (own, other) = (db::hub_key::public_key().await.unwrap(), other_key());
+    let ready = (true, Some(&*own));
+    let ends = [
+        (ready, Some(Carrier::Bulk)),
+        // Upgraded, but not converged since.
+        ((true, None), Some(Carrier::Nats)),
+        ((false, Some(&*own)), Some(Carrier::Nats)),
+        ((false, None), Some(Carrier::Nats)),
+        ((true, Some(&*other)), None),
+        ((false, Some(&*other)), None),
+    ];
+    // A node that never reported is as an old one.
+    assert_eq!(carrier(&state, &["never"]).await.unwrap(), Carrier::Nats);
+    for (a, alone) in ends {
+        test_report(&state, "a", a.0, a.1);
+        let one = carrier(&state, &["a"]).await;
+        assert_eq!(one.as_ref().ok().copied(), alone, "{a:?}");
+        assert_eq!(hub_carrier(&state, "a").await.ok(), alone, "{a:?}");
+        for (b, other_end) in ends {
+            test_report(&state, "b", b.0, b.1);
+            let expected = match (alone, other_end) {
+                (Some(Carrier::Bulk), Some(Carrier::Bulk)) => Some(Carrier::Bulk),
+                (Some(_), Some(_)) => Some(Carrier::Nats),
+                _ => None,
+            };
+            for nodes in [["a", "b"], ["b", "a"]] {
+                match (carrier(&state, &nodes).await, expected) {
+                    (Ok(chosen), Some(expected)) => assert_eq!(chosen, expected, "{a:?} {b:?}"),
+                    (Err(error), None) => {
+                        assert_eq!(error.code(), PIN_MISMATCH);
+                        let shown = error.to_string();
+                        assert!(!shown.contains(&own) && !shown.contains(&other), "{shown}");
+                    }
+                    (chosen, _) => panic!("{a:?} {b:?}: {chosen:?}"),
+                }
+            }
+        }
+    }
+
+    // A Hub that serves no lane has none for its own store. A conflicting pin still counts.
+    let mut closed = state.clone();
+    closed.bulk.endpoint = None;
+    test_ready(&closed, &["a"]).await;
+    assert_eq!(hub_carrier(&closed, "a").await.unwrap(), Carrier::Nats);
+    test_report(&closed, "a", true, Some(&other));
+    assert_eq!(
+        hub_carrier(&closed, "a").await.unwrap_err().code(),
+        PIN_MISMATCH
+    );
+}

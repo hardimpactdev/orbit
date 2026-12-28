@@ -11,8 +11,12 @@
 //! the server node's in-bucket. No node can read another node's objects, make or change a bucket, or have stored bytes
 //! sent to a subject of its choosing.
 //!
-//! The relay's subject also takes a node's requests for bulk lane certificates and tickets ([`crate::bulk`]), for the
-//! artifacts of the Hub's file store ([`artifacts`]). No caller moves an artifact that way yet.
+//! These buckets carry what the bulk lane cannot yet: transfers with a node that is not ready for it
+//! ([`crate::bulk::carrier`]). The others move through the Hub's file store ([`artifacts`]) or between the two nodes. The
+//! relay's subject also takes a node's requests for the lane's certificates and tickets ([`crate::bulk`]).
+//!
+//! An uploaded seed archive waits in the file store until its create names the node ([`hand_over_seed`]). One that an
+//! earlier Hub release put into `<prefix>-seed-archives` is still handed over from there.
 
 pub mod artifacts;
 pub mod screenshots;
@@ -29,6 +33,7 @@ use orbit_proto::bulk::ObjectRequest;
 use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
+use crate::bulk::{Carrier, Kind};
 
 /// An object nobody took leaves its bucket after a day (an abandoned transfer, a Hub that stopped mid-import).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -43,7 +48,7 @@ const RELAY_CONCURRENCY: usize = 16;
 const WINDOW_CHUNKS: u32 = 16;
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
-/// `<prefix>-seed-archives`: the Hub's own bucket for uploaded seed archives. No node may use it.
+/// `<prefix>-seed-archives`: the Hub's own bucket for the seed archives an earlier Hub release took. No node may use it.
 pub fn seed_archive_bucket(prefix: &str) -> String {
     format!("{prefix}-seed-archives")
 }
@@ -75,23 +80,114 @@ pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), Strin
         .map(drop)
 }
 
-/// Stores an upload in the Hub's seed archive bucket.
-pub async fn put_seed_archive(
+/// Lets node `node` alone read the seed archive `name`, and answers what carries it there. `ready` is what the node is
+/// ready for ([`crate::bulk::hub_carrier`]). The upload stays for another create until [`discard_seed`].
+///
+/// # Errors
+/// There is no such archive, or it could not be handed over.
+pub async fn hand_over_seed(
     state: &AppState,
+    ready: Carrier,
+    node: &str,
     name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(), String> {
-    let source = seed_archive_bucket(&state.subject_prefix);
-    #[cfg(any(test, feature = "test-fixtures"))]
-    if let Some(agent) = state.bus.agent() {
-        let bytes = tokio::io::copy(data, &mut tokio::io::sink())
-            .await
-            .map_err(|error| error.to_string())?;
-        agent.object_moved(format!("{source}: {name} ({bytes} bytes)"));
-        return Ok(());
+) -> Result<Carrier, String> {
+    let kept = state.artifacts.open(Place::SeedArchives, name);
+    match (kept, ready) {
+        (Ok(_), Carrier::Bulk) => {
+            state
+                .artifacts
+                .link_seed(node, name)
+                .map_err(|e| e.to_string())?;
+            Ok(Carrier::Bulk)
+        }
+        (Ok((file, _)), Carrier::Nats) => {
+            put_for_node(state, node, name, &mut tokio::fs::File::from_std(file)).await?;
+            Ok(Carrier::Nats)
+        }
+        // An earlier Hub release took it. Every node still reads its in-bucket.
+        (Err(error), _) if error.code() == Some(orbit_bulk::code::MISSING) => {
+            hand_over(state, Source::SeedArchives, node, name).await?;
+            Ok(Carrier::Nats)
+        }
+        (Err(error), _) => Err(error.to_string()),
     }
-    let store = bucket(&state.nats, source).await?;
-    put(&store, name, data).await
+}
+
+/// Removes the seed archive `name` once node `node` imported it. `carried` is what [`hand_over_seed`] answered; none when
+/// an earlier run of the create handed it over.
+pub async fn discard_seed(state: &AppState, carried: Option<Carrier>, node: &str, name: &str) {
+    let stored = state.artifacts.open(Place::SeedArchives, name).is_ok();
+    for place in [Place::In(node), Place::SeedArchives] {
+        discard(state, Carrier::Bulk, place, name).await;
+    }
+    if carried != Some(Carrier::Bulk) {
+        delete(state, Place::In(node), name).await;
+        if !stored {
+            delete(state, Place::SeedArchives, name).await;
+        }
+    }
+}
+
+/// Stores 1 to `limit` bytes of `data` as `name` for node `node` alone, where `carrier` reads it from.
+///
+/// # Errors
+/// `data` or the store failed. Nothing stays then.
+pub async fn stage_for_node(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    name: &str,
+    kind: Kind,
+    data: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: u64,
+) -> Result<object::Written, String> {
+    match carrier {
+        Carrier::Nats => put_verified_for_node(state, node, name, data, limit).await,
+        Carrier::Bulk => state
+            .artifacts
+            .put(Place::In(node), name, kind, data, limit)
+            .await
+            .map(|stored| object::Written {
+                bytes: stored.bytes,
+                sha256: stored.sha256,
+            })
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Lets node `node` send the Hub one object `name` of at most `limit` bytes over `carrier`. With `write_once` the first
+/// upload over the bulk lane uses the name up; over NATS the node itself refuses a second one.
+///
+/// # Errors
+/// The bucket could not be made, or the name was used before.
+pub async fn expect_from_node(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    name: &str,
+    kind: Kind,
+    limit: u64,
+    write_once: bool,
+) -> Result<(), String> {
+    match carrier {
+        Carrier::Nats => ensure_out_bucket(state, node).await,
+        Carrier::Bulk => state
+            .artifacts
+            .expect(node, name, kind, limit, write_once)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Removes object `name` from where `carrier` keeps `place`. A failure is only logged: it expires in a day.
+pub async fn discard(state: &AppState, carrier: Carrier, place: Place<'_>, name: &str) {
+    match carrier {
+        Carrier::Nats => delete(state, place, name).await,
+        Carrier::Bulk => {
+            if let Err(error) = state.artifacts.remove(place, name) {
+                tracing::warn!(%error, artifact = name, "an artifact stays until it expires");
+            }
+        }
+    }
 }
 
 /// Stores `data` as object `name` in node `node`'s in-bucket, in chunks the relay has sent to it.
@@ -388,6 +484,43 @@ pub async fn copy_export(
         ));
     }
     Ok(())
+}
+
+/// [`take_verified_node_object`] for an object that `carrier` brought from node `node`.
+///
+/// # Errors
+/// As there.
+pub async fn take_verified(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    name: &str,
+    expected: Expected<'_>,
+    limit: u64,
+) -> Result<Vec<u8>, TakeVerifiedError> {
+    if carrier == Carrier::Nats {
+        return take_verified_node_object(state, node, name, expected, limit).await;
+    }
+    let (bytes, stored) =
+        state
+            .artifacts
+            .take(node, name, limit)
+            .await
+            .map_err(|error| match error.code() {
+                Some(orbit_bulk::code::DIGEST_MISMATCH) => {
+                    TakeVerifiedError::Mismatch(error.to_string())
+                }
+                Some(orbit_bulk::code::TOO_LARGE) => TakeVerifiedError::Refused(error.to_string()),
+                _ => TakeVerifiedError::Unavailable(error.to_string()),
+            })?;
+    if stored.bytes != expected.bytes
+        || !crate::api::constant_time_eq(stored.sha256.as_bytes(), expected.sha256.as_bytes())
+    {
+        return Err(TakeVerifiedError::Mismatch(format!(
+            "artifact {name} of {node} did not match expected size/digest"
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Whether `info` describes a whole, plain object `name` of the expected size and SHA-256.

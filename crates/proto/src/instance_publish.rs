@@ -5,12 +5,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::bulk::Carrier;
 use crate::instance_check::Commit;
 
 /// Matches the Git primitive's bounded guest export.
 pub const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Time allowed to write the bundle to the node's out-bucket.
+/// Time allowed to send the bundle from the node.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Time allowed for the complete node order, including guest verification.
@@ -30,7 +31,7 @@ pub struct TaskCheckout {
     pub commit: Commit,
 }
 
-/// An export of the reviewed task branch into the host node's out-bucket.
+/// An export of the reviewed task branch from the host node to the Hub.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Export {
     /// The branch and reviewed commit to export.
@@ -40,6 +41,9 @@ pub struct Export {
     pub object: Uuid,
     /// The commit the task Instance was cloned from. The Hub fetches it from origin.
     pub base: Commit,
+    /// Whether the bundle goes into the node's out-bucket or up the bulk lane.
+    #[serde(default, skip_serializing_if = "Carrier::is_nats")]
+    pub carrier: Carrier,
 }
 
 /// Updates the task checkout's tracking ref for the default branch. The read grant stays on the node.

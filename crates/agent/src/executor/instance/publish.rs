@@ -1,8 +1,12 @@
 //! The host exports only committed Git objects. The guest sees no credential.
 
+use std::path::Path;
+
+use orbit_agent::lane::Lane;
 use orbit_git::{At, BundleInput, Failure, FetchInput, NodeSystem, bundle_ensure, verify_checkout};
 use orbit_proto::{
     ActionError,
+    bulk::Carrier,
     instance_publish::{
         Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT,
     },
@@ -66,6 +70,7 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
         checkout,
         object,
         base,
+        carrier,
     } = parse(params)?;
     let failed = || {
         ActionError::coded(
@@ -73,7 +78,7 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
             "Could not transfer the reviewed branch from its node.",
         )
     };
-    let nats = ctx.nats.as_ref().ok_or_else(failed)?;
+    let sender = Sender::of(ctx, carrier).ok_or_else(failed)?;
     let system = NodeSystem::new();
     let at = git_at(
         &project_of(&ctx.roles, checkout.instance_id)?,
@@ -94,25 +99,57 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
     .map_err(git_failure)?;
     bundle_ensure(&system, &input).map_err(git_failure)?;
     checked(&system, &at, &checkout)?;
-    nats.runtime.block_on(async {
-        let mut reader = tokio::fs::File::open(&bundle).await.map_err(|_| failed())?;
-        let js = async_nats::jetstream::new(nats.client.clone());
-        let bucket = object::out_bucket(&ctx.subject_prefix, &ctx.node);
-        tokio::time::timeout(
-            UPLOAD_TIMEOUT,
-            object::write(
-                &js,
-                &bucket,
-                &object.to_string(),
-                &mut reader,
-                MAX_BUNDLE_BYTES,
-            ),
-        )
-        .await
-        .map_err(|_| failed())?
-        .map_err(|_| failed())?;
-        Ok(Value::Null)
-    })
+    sender.send(&object.to_string(), &bundle).map_err(|error| {
+        tracing::warn!(%error, "send a reviewed branch to the Hub");
+        failed()
+    })?;
+    Ok(Value::Null)
+}
+
+/// What takes a bundle from this node to the Hub.
+enum Sender<'c> {
+    /// This node's out-bucket.
+    Nats {
+        nats: &'c crate::executor::Nats,
+        bucket: String,
+    },
+    /// The upload the Hub's artifact store expects.
+    Bulk(&'c Lane),
+}
+
+impl<'c> Sender<'c> {
+    /// None when this agent has no such carrier.
+    fn of(ctx: &'c Context, carrier: Carrier) -> Option<Self> {
+        Some(match carrier {
+            Carrier::Nats => Self::Nats {
+                nats: ctx.nats.as_ref()?,
+                bucket: object::out_bucket(&ctx.subject_prefix, &ctx.node),
+            },
+            Carrier::Bulk => Self::Bulk(ctx.lane.as_ref()?),
+        })
+    }
+
+    fn send(&self, name: &str, bundle: &Path) -> Result<(), String> {
+        match self {
+            Self::Nats { nats, bucket } => nats.runtime.block_on(async {
+                let mut reader = tokio::fs::File::open(bundle)
+                    .await
+                    .map_err(|e| format!("open the bundle: {e}"))?;
+                let js = async_nats::jetstream::new(nats.client.clone());
+                tokio::time::timeout(
+                    UPLOAD_TIMEOUT,
+                    object::write(&js, bucket, name, &mut reader, MAX_BUNDLE_BYTES),
+                )
+                .await
+                .map_err(|_| "the upload exceeded its deadline")?
+                .map(drop)
+            }),
+            Self::Bulk(lane) => lane
+                .upload(name, bundle, MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT)
+                .map(drop)
+                .map_err(|e| e.to_string()),
+        }
+    }
 }
 
 pub(in crate::executor) fn fetch_merge_base(

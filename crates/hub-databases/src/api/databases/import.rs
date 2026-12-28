@@ -1,7 +1,7 @@
 //! `database:import`: the caller uploads a PostgreSQL or MySQL dump (`.sql` or gzipped) as the request body; the
-//! Hub streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only that node
-//! reads (through the Hub's object relay), computing its SHA-256 and size as it goes, then sends one long
-//! `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
+//! Hub streams it into its artifact store, from which only the server's node gets a ticket to read it, or, while that node
+//! is not ready for the bulk lane ([`crate::bulk`]), into its in-bucket `<prefix>-in-<node>` ([`crate::objects`]). It
+//! computes the SHA-256 and size as it goes, then sends one long `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
 //! acknowledgements, and answers the load's result as the receipt. The job holds the server fence, the database and the
 //! object until the receipt arrives or the import's budget is spent; the object is deleted at the end, whatever the
 //! outcome.
@@ -9,7 +9,7 @@
 //! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
 //! `{"exit_code": 0, "bytes_read", "tables"}`; a refusal or failure is `database.not_empty`,
 //! `database.import_login_failed`, `database.import_file_refused` or `database.import_failed`, its message ending in
-//! the `database_state`. The dump is never held whole in memory or written to the Hub's disk.
+//! the `database_state`. The dump is never held whole in memory, and the node writes it to no disk.
 
 use crate::operations::JobError;
 
@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::{claim_server, ensure_no_running_server_op, find, kind, settled};
+use crate::bulk::{Carrier, Kind};
 use crate::locks::{Claim, Key, ResourceKind};
 use crate::{
     AppState,
@@ -192,6 +193,14 @@ pub(super) async fn import(
             format!("database {slug} is importing"),
         )
     })?;
+    let carrier = crate::bulk::hub_carrier(&state, &server.node)
+        .await
+        .map_err(|error| match error.code() {
+            crate::bulk::PIN_MISMATCH => {
+                ApiError::conflict(crate::bulk::PIN_MISMATCH, error.message())
+            }
+            _ => store_unavailable(error.to_string()),
+        })?;
     let mut upload = Upload::new(body.into_data_stream());
     let gzip = match upload.sniff().await {
         Ok(Some(gzip)) => gzip,
@@ -200,10 +209,8 @@ pub(super) async fn import(
     };
     let import = uuid::Uuid::new_v4().simple().to_string();
     let object = format!("{import}{}", if gzip { ".sql.gz" } else { ".sql" });
-    let bucket = orbit_proto::object::in_bucket(&state.subject_prefix, &server.node);
-    if let Err(err) = crate::objects::put_for_node(&state, &server.node, &object, &mut upload).await
-    {
-        // A partial object went with the failed put, or leaves with the bucket's age limit.
+    if let Err(err) = store(&state, carrier, &server.node, &object, &mut upload).await {
+        // A partial dump went with the failed upload.
         return Err(if upload.too_large {
             too_large()
         } else if upload.failed {
@@ -213,7 +220,16 @@ pub(super) async fn import(
         });
     }
     let (size, sha256) = (upload.size, upload.sha256_hex());
-    let dump = json!({"bucket": bucket, "name": object, "size": size, "sha256": sha256});
+    let mut dump = json!({"name": object, "size": size, "sha256": sha256});
+    match carrier {
+        Carrier::Nats => {
+            dump["bucket"] = json!(orbit_proto::object::in_bucket(
+                &state.subject_prefix,
+                &server.node
+            ));
+        }
+        Carrier::Bulk => dump[Carrier::PARAM] = json!(carrier),
+    }
     params["import"] = json!(import);
     params["dump"] = dump.clone();
     let input = json!({
@@ -231,14 +247,37 @@ pub(super) async fn import(
     {
         Ok(pair) => pair,
         Err(err) => {
-            crate::objects::delete(&state, crate::objects::Place::In(&server.node), &object).await;
+            let place = crate::objects::Place::In(&server.node);
+            crate::objects::discard(&state, carrier, place, &object).await;
             return Err(err);
         }
     };
     operations::run_held(&state, op.clone(), claim, move |s| async move {
-        job(s, node, hold, object, params).await
+        job(s, node, hold, carrier, object, params).await
     });
     Ok(accepted(op))
+}
+
+/// Stores the upload as `object` for `node` alone, where `carrier` reads it from. A failed one leaves nothing.
+async fn store(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    object: &str,
+    upload: &mut (impl AsyncRead + Unpin),
+) -> Result<(), String> {
+    match carrier {
+        Carrier::Nats => crate::objects::put_for_node(state, node, object, upload).await,
+        Carrier::Bulk => {
+            let place = crate::objects::Place::In(node);
+            state
+                .artifacts
+                .put(place, object, Kind::DatabaseDump, upload, DUMP_MAX)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn upload_failed() -> ApiError {
@@ -262,11 +301,12 @@ async fn job(
     state: AppState,
     node: String,
     hold: Claim,
+    carrier: Carrier,
     object: String,
     params: Value,
 ) -> JobResult {
     let res = load(&state, &node, params).await;
-    crate::objects::delete(&state, crate::objects::Place::In(&node), &object).await;
+    crate::objects::discard(&state, carrier, crate::objects::Place::In(&node), &object).await;
     drop(hold);
     res
 }
@@ -479,6 +519,49 @@ mod tests {
         assert_operations_hold_none_of(&["shop-secret"]).await;
     }
 
+    /// A ready node's dump waits in the Hub's own store, and goes with the receipt. A node that pinned another Hub's key
+    /// gets no dump and no order.
+    #[laravel::test(app = loading_agent)]
+    async fn a_dump_for_a_ready_node_moves_over_the_bulk_lane(app: Application) {
+        use crate::objects::Place;
+
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let agent = s.bus.agent().unwrap().clone();
+        crate::bulk::test_ready(&s, &["db"]).await;
+        agent.hold_kind(action::DATABASE_IMPORT);
+        let dump = b"CREATE TABLE orders (id bigint);\n";
+        let op = upload(&s, dump).await;
+        agent.wait_for_held_receipt().await;
+        let order = &agent.runs()[0].params["dump"];
+        let name = order["name"].as_str().unwrap();
+        assert_eq!(
+            order,
+            &json!({"carrier": "bulk", "name": name, "size": dump.len(), "sha256": hex(dump)})
+        );
+        let (_, stored) = s.artifacts.open(Place::In("db"), name).unwrap();
+        assert_eq!(
+            (stored.bytes, stored.sha256),
+            (dump.len() as u64, hex(dump))
+        );
+        s.bus.release_held();
+        let done = finished(&s, op["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(s.artifacts.open(Place::In("db"), name).is_err());
+        assert!(agent.object_moves().is_empty());
+
+        crate::bulk::test_report(&s, "db", true, Some(&"A".repeat(43)));
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/shop/import")
+            .body(dump.to_vec())
+            .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(res.text().contains(crate::bulk::PIN_MISMATCH));
+        assert_eq!(agent.runs().len(), 1);
+        assert!(agent.object_moves().is_empty());
+    }
+
     fn refusing_agent() -> Application {
         crate::app::testing_with(|s| {
             // A gzipped dump reaches the load and is malformed; the node fails before it loads a plain one.
@@ -556,10 +639,14 @@ mod tests {
             (&mut oversized, (true, false)),
             (&mut broken, (false, true)),
         ] {
-            crate::objects::put_for_node(&s, "db", "dump.sql", upload)
-                .await
-                .unwrap_err();
-            assert_eq!((upload.too_large, upload.failed), flags);
+            for carrier in [Carrier::Nats, Carrier::Bulk] {
+                store(&s, carrier, "db", "dump.sql", upload)
+                    .await
+                    .unwrap_err();
+                assert_eq!((upload.too_large, upload.failed), flags, "{carrier:?}");
+            }
+            let place = crate::objects::Place::In("db");
+            assert!(s.artifacts.open(place, "dump.sql").is_err());
         }
         let agent = s.bus.agent().unwrap();
         assert_eq!(agent.stored_object_count(), 0);

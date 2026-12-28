@@ -32,8 +32,10 @@
 //! [`ApprovedRelease`], [`ApprovedBinaryRelease`], or [`ApprovedChromiumRelease`] binding an
 //! immutable `expected_input_sha256`.
 //!
-//! Artifacts travel exclusively through the existing JetStream object channels (`<prefix>-in-<node>`
-//! and `<prefix>-out-<node>`) with immutable byte-count and SHA-256 verification on both ends.
+//! Artifacts travel over the bulk lane, or through the JetStream object channels (`<prefix>-in-<node>`
+//! and `<prefix>-out-<node>`) while the signing node is not ready for the lane, with immutable
+//! byte-count and SHA-256 verification on both ends. [`crate::bulk::hub_carrier`] chooses once per
+//! signing, and a node that pinned another Hub's key signs nothing.
 //! Sealed [`SignOrder`] payloads and SQLite `operations` records never store raw archive bytes.
 //!
 //! Two delivery modes share the exact same authorization, policy, locking, idempotency, and
@@ -91,6 +93,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::access::{self, Caller};
 use crate::api::{ApiError, constant_time_eq};
+use crate::bulk::{Carrier, Kind};
 use crate::db::{self, Operation, Status, idempotency as idb};
 use crate::locks::{Claim, Key, ResourceKind};
 use crate::objects::{self, Expected, Place, TakeVerifiedError};
@@ -4339,7 +4342,7 @@ where
         try_acquire_idempotency_key(state, &caller.idempotency_scope, &request.idempotency_key)
             .await?;
 
-    // Check idempotency before touching NATS object storage, retained storage creation, or node locks.
+    // Check idempotency before touching object storage, retained storage creation, or node locks.
     if let Some(existing) = idb::find(
         &caller.idempotency_scope,
         action::MACOS_APP_SIGN,
@@ -4368,9 +4371,18 @@ where
     let signing_team_id = target.team_id;
     let format = request.artifact.archive_format();
     ensure_signing_node_ready(state, &signing_node).await?;
+    let carrier = crate::bulk::hub_carrier(state, &signing_node)
+        .await
+        .map_err(|err| match err.code() {
+            crate::bulk::PIN_MISMATCH => SignError::NodeUnavailable {
+                code: crate::bulk::PIN_MISMATCH,
+                message: err.to_string(),
+            },
+            _ => SignError::Internal(err.to_string()),
+        })?;
 
     // Validate/prepare the caller-supplied Hub private storage root before claiming the signing
-    // node or staging bytes into NATS so unsafe or unwritable roots fail fast without side effects.
+    // node or staging bytes for it so unsafe or unwritable roots fail fast without side effects.
     if let Some(root) = storage_root {
         let root_owned = root.to_path_buf();
         match tokio::time::timeout(
@@ -4409,6 +4421,7 @@ where
     let mut staging_guard = StagingCleanupGuard {
         state: state.clone(),
         node: signing_node.clone(),
+        carrier,
         object: Some(input_object.clone()),
         timeout: timeouts.cleanup,
     };
@@ -4419,10 +4432,12 @@ where
         .unwrap_or_else(|| format.max_input_bytes());
     let written = match tokio::time::timeout(timeouts.transfer, async {
         let mut checked_input = sniff_archive_reader(input, format).await?;
-        objects::put_verified_for_node(
+        objects::stage_for_node(
             state,
+            carrier,
             &signing_node,
             input_object.as_str(),
+            Kind::MacosSigning,
             &mut checked_input,
             input_limit,
         )
@@ -4444,6 +4459,7 @@ where
         Ok(Err(err)) => {
             delete_object_bounded(
                 state,
+                carrier,
                 Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
@@ -4455,6 +4471,7 @@ where
         Err(_) => {
             delete_object_bounded(
                 state,
+                carrier,
                 Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
@@ -4473,6 +4490,7 @@ where
     {
         delete_object_bounded(
             state,
+            carrier,
             Place::In(&signing_node),
             input_object.as_str(),
             timeouts.cleanup,
@@ -4494,6 +4512,7 @@ where
     ) {
         delete_object_bounded(
             state,
+            carrier,
             Place::In(&signing_node),
             input_object.as_str(),
             timeouts.cleanup,
@@ -4508,7 +4527,15 @@ where
 
     match tokio::time::timeout(
         timeouts.transfer,
-        objects::ensure_out_bucket(state, &signing_node),
+        objects::expect_from_node(
+            state,
+            carrier,
+            &signing_node,
+            output_object.as_str(),
+            Kind::MacosSigning,
+            format.max_output_bytes(),
+            true,
+        ),
     )
     .await
     {
@@ -4516,6 +4543,7 @@ where
         Ok(Err(err)) => {
             delete_object_bounded(
                 state,
+                carrier,
                 Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
@@ -4530,6 +4558,7 @@ where
         Err(_) => {
             delete_object_bounded(
                 state,
+                carrier,
                 Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
@@ -4537,7 +4566,7 @@ where
             .await;
             staging_guard.disarm();
             return Err(SignError::TimedOut(format!(
-                "timed out preparing signing out-bucket after {}s",
+                "timed out preparing the signed output's place after {}s",
                 timeouts.transfer.as_secs()
             )));
         }
@@ -4549,12 +4578,14 @@ where
             object: input_object.clone(),
             sha256: input_sha256.clone(),
             bytes: written.bytes,
+            carrier,
         },
         output_object.clone(),
     );
     if let Err(err) = validate_sign_order(&request.artifact, &order) {
         delete_object_bounded(
             state,
+            carrier,
             Place::In(&signing_node),
             input_object.as_str(),
             timeouts.cleanup,
@@ -4593,6 +4624,7 @@ where
         Err(err) => {
             delete_object_bounded(
                 state,
+                carrier,
                 Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
@@ -4650,6 +4682,7 @@ where
         // Always clean up both transfer objects on success, failure, timeout, or caller disconnect.
         delete_object_bounded(
             &s,
+            carrier,
             Place::In(&job_signing_node),
             order_input(&job_order).object.as_str(),
             timeouts.cleanup,
@@ -4657,6 +4690,7 @@ where
         .await;
         delete_object_bounded(
             &s,
+            carrier,
             Place::Out(&job_signing_node),
             order_output_object(&job_order).as_str(),
             timeouts.cleanup,
@@ -5099,6 +5133,7 @@ const fn receipt_bytes(receipt: &SignReceipt) -> u64 {
 struct StagingCleanupGuard {
     state: AppState,
     node: String,
+    carrier: Carrier,
     object: Option<ObjectKey>,
     timeout: Duration,
 }
@@ -5116,24 +5151,31 @@ impl Drop for StagingCleanupGuard {
         };
         let state = self.state.clone();
         let node = self.node.clone();
-        let timeout = self.timeout;
+        let (carrier, timeout) = (self.carrier, self.timeout);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                delete_object_bounded(&state, Place::In(&node), object.as_str(), timeout).await;
+                delete_object_bounded(&state, carrier, Place::In(&node), object.as_str(), timeout)
+                    .await;
             });
         }
     }
 }
 
-async fn delete_object_bounded(state: &AppState, place: Place<'_>, name: &str, timeout: Duration) {
-    if tokio::time::timeout(timeout, objects::delete(state, place, name))
+async fn delete_object_bounded(
+    state: &AppState,
+    carrier: Carrier,
+    place: Place<'_>,
+    name: &str,
+    timeout: Duration,
+) {
+    if tokio::time::timeout(timeout, objects::discard(state, carrier, place, name))
         .await
         .is_err()
     {
         tracing::warn!(
             object = name,
             timeout_secs = timeout.as_secs(),
-            "timed out deleting macOS signing transfer object; it will expire by bucket max_age"
+            "timed out deleting macOS signing transfer object; it will expire in a day"
         );
     }
 }
@@ -6095,8 +6137,9 @@ async fn execute_signing_job(
 
     let archive = tokio::time::timeout(
         transfer_timeout,
-        objects::take_verified_node_object(
+        objects::take_verified(
             state,
+            order_input(order).carrier,
             signing_node,
             receipt_output_object(&receipt).as_str(),
             Expected {
@@ -6302,6 +6345,7 @@ fn validate_receipt_fields(
                     object: expected_output_object.clone(),
                     sha256: release.expected_input_sha256().clone(),
                     bytes: 1,
+                    carrier: Carrier::Nats,
                 },
                 output_object: expected_output_object.clone(),
             };
@@ -6323,6 +6367,7 @@ fn validate_receipt_fields(
                     object: expected_output_object.clone(),
                     sha256: release.expected_input_sha256().clone(),
                     bytes: 1,
+                    carrier: Carrier::Nats,
                 },
                 output_object: expected_output_object.clone(),
             };
@@ -6346,6 +6391,7 @@ fn validate_receipt_fields(
                     object: expected_output_object.clone(),
                     sha256: release.expected_input_sha256().clone(),
                     bytes: release.expected_input_bytes(),
+                    carrier: Carrier::Nats,
                 },
                 output_object: expected_output_object.clone(),
             };
@@ -6375,6 +6421,7 @@ fn validate_receipt_fields(
                     object: expected_output_object.clone(),
                     sha256: release.expected_input_sha256().clone(),
                     bytes: 1,
+                    carrier: Carrier::Nats,
                 },
                 output_object: expected_output_object.clone(),
             };
@@ -6395,6 +6442,7 @@ fn validate_receipt_fields(
                     object: expected_output_object.clone(),
                     sha256: release.expected_input_sha256().clone(),
                     bytes: 1,
+                    carrier: Carrier::Nats,
                 },
                 output_object: expected_output_object.clone(),
             };
