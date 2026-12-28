@@ -2154,6 +2154,17 @@ impl BrowserPanel {
         self.page_use.type_text();
     }
 
+    /// Shows the menu Chromium asks for on a right-click, as the view's callback does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_context_menu_for_test(
+        &mut self,
+        request: conn_web::ContextMenuRequest,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.context_menu = Some(OpenMenu::new(request));
+        cx.notify();
+    }
+
     /// Stands in for the page's title changing to `title`, which a test has no view for.
     #[cfg(any(test, feature = "test-support"))]
     pub fn title_changed_for_test(&mut self, title: &str, cx: &mut Context<'_, Self>) {
@@ -2980,12 +2991,8 @@ impl BrowserPanel {
                 }
             }
             "enter" => {
-                if self
-                    .context_menu
-                    .as_ref()
-                    .is_some_and(OpenMenu::choose_cursor)
-                {
-                    self.context_menu = None;
+                if let Some(index) = self.context_menu.as_ref().and_then(OpenMenu::cursor) {
+                    self.run_context_row(index, cx);
                 }
             }
             _ => return,
@@ -2999,14 +3006,25 @@ impl BrowserPanel {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self
-            .context_menu
-            .as_ref()
-            .is_some_and(|menu| menu.choose(index))
-        {
-            self.context_menu = None;
-            cx.notify();
+        self.run_context_row(index, cx);
+    }
+
+    /// Runs the command of row `index` and closes the menu. One that edits the page's text counts as
+    /// typing: nothing else tells that a form was filled that way.
+    fn run_context_row(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(menu) = &self.context_menu else {
+            return;
+        };
+        let edits = menu.edits_text(index);
+        if !menu.choose(index) {
+            return;
         }
+        self.context_menu = None;
+        if edits {
+            let first = self.page_use.type_text();
+            self.use_page(first, cx);
+        }
+        cx.notify();
     }
 
     fn hover_context_row(&mut self, index: usize, cx: &mut Context<'_, Self>) {

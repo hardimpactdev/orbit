@@ -88,7 +88,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use conn_client::Connection;
-use conn_state::thread_tabs::Destination;
+use conn_state::thread_tabs::{Destination, TabId};
 use conn_state::{AnnotationRecord, BrowserTabId, PanelSurface, RightPanelTab, RightPanelTabs};
 use conn_theme::Tokens;
 use gpui_kit::TestSupportExt as _;
@@ -4547,12 +4547,12 @@ impl RightPanel {
     pub(crate) fn displayed_surface(
         &self,
         requested: PanelSurface,
-        tabs: &[PanelSurface],
+        tabs: &[(TabId, PanelSurface)],
         cx: &gpui_kit::App,
     ) -> PanelSurface {
         if matches!(requested, PanelSurface::File(_))
             && let Some(held) = self.files.read(cx).held_file()
-            && let Some(tab) = tabs.iter().find(|tab| matches!(tab, PanelSurface::File(path) if file_path::split_line_suffix(path).0 == held))
+            && let Some((_, tab)) = tabs.iter().find(|(_, tab)| matches!(tab, PanelSurface::File(path) if file_path::split_line_suffix(path).0 == held))
         {
             return tab.clone();
         }
@@ -4574,9 +4574,9 @@ impl RightPanel {
         }
     }
 
-    /// Forgets a tab the shell closed; a browser tab's Chromium view closes with it.
+    /// Forgets what a tab the shell closed showed; a browser tab's Chromium view closes with it. The
+    /// shell's own tabs ([`Self::set_tabs`]) are without it already.
     pub fn close_surface(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
-        self.tabs.close(surface);
         self.drop_closed_web_panel(surface, cx);
         self.drop_browser(surface, cx);
         self.release_closed_file(surface, cx);
@@ -4644,14 +4644,17 @@ impl RightPanel {
     }
 
     /// Closes an open tab if more than one tab is open, activating an adjacent tab if needed.
-    pub fn close_tab(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
+    pub fn close_tab(&mut self, id: &TabId, cx: &mut Context<'_, Self>) {
         if self.tabs.tabs().len() <= 1 {
             return;
         }
-        if let Some(closed) = self.tabs.close(surface) {
-            self.drop_closed_web_panel(surface, cx);
-            self.drop_browser(surface, cx);
-            self.release_closed_file(surface, cx);
+        let Some(surface) = self.tabs.surface(id).cloned() else {
+            return;
+        };
+        if let Some(closed) = self.tabs.close_id(id) {
+            self.drop_closed_web_panel(&surface, cx);
+            self.drop_browser(&surface, cx);
+            self.release_closed_file(&surface, cx);
             if let Some(next) = closed.activated {
                 self.set_surface(&next, cx);
             }
@@ -4696,23 +4699,28 @@ impl RightPanel {
         let callbacks = PanelHeaderCallbacks {
             on_select_tab: {
                 let entity = entity.clone();
-                Rc::new(move |surface: PanelSurface, _, cx| {
-                    entity.update(cx, |this, cx| this.set_surface(&surface, cx));
+                Rc::new(move |id: TabId, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.tabs.select(&id)
+                            && let Some(surface) = this.tabs.active().cloned()
+                        {
+                            this.set_surface(&surface, cx);
+                        }
+                    });
                 })
             },
             on_close_tab: Some({
                 let entity = entity.clone();
-                Rc::new(move |surface: PanelSurface, _, cx| {
-                    entity.update(cx, |this, cx| this.close_tab(&surface, cx));
+                Rc::new(move |id: TabId, _, cx| {
+                    entity.update(cx, |this, cx| this.close_tab(&id, cx));
                 })
             }),
             on_move_tab: Rc::new({
                 let entity = entity.clone();
-                move |surface, onto, _, cx| {
+                move |id, onto, _, cx| {
                     entity.update(cx, |this, cx| {
-                        let place = this.tabs.tabs().iter().position(|tab| *tab == onto);
-                        if let (Some(id), Some(place)) = (this.tabs.id_of(&surface).cloned(), place)
-                        {
+                        let place = this.tabs.ids().position(|tab| *tab == onto);
+                        if let Some(place) = place {
                             this.tabs.move_tab(&id, place);
                             cx.notify();
                         }
@@ -4753,7 +4761,9 @@ impl RightPanel {
             on_open_settings: Rc::new(|_, _| {}),
         };
 
-        let active = self.displayed_surface(self.surface(), self.tabs.tabs(), cx);
+        let tabs = self.tabs.identified();
+        let tabs: Vec<_> = tabs.map(|(id, tab)| (id.clone(), tab.clone())).collect();
+        let active = self.displayed_surface(self.surface(), &tabs, cx);
         let browser_titles = self.browser_titles(self.tabs.browser_ids(), cx);
         let terminal_machine = self.terminal_machine(cx);
         let mut available_tabs: Vec<RightPanelTab> =
@@ -4763,9 +4773,9 @@ impl RightPanel {
         }
         render_panel_header(
             PanelHeaderProps {
-                open_tabs: self.tabs.tabs(),
+                open_tabs: &tabs,
                 browser_titles: &browser_titles,
-                active_tab: &active,
+                active_tab: self.tabs.id_of(&active),
                 maximized: self.maximized,
                 owns_window_leading_edge: false,
                 panel_open: true,
@@ -5996,7 +6006,8 @@ mod right_panel_bridge_tests {
                 if shell_close {
                     panel.close_surface(&orbit, cx);
                 } else {
-                    panel.close_tab(&orbit, cx);
+                    let id = panel.tabs.id_of(&orbit).cloned().expect("open");
+                    panel.close_tab(&id, cx);
                 }
                 assert!(!panel.addon_hosts.contains_key("fleet-tools"));
             });

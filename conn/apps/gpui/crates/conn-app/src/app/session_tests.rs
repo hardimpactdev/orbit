@@ -20,7 +20,7 @@ use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection,
 use crate::theme::apply_kit_theme;
 use crate::update_check::AvailableUpdate;
 
-fn mount_with_session(
+pub(crate) fn mount_with_session(
     cx: &mut TestAppContext,
     session: SessionState,
     session_path: Option<PathBuf>,
@@ -132,7 +132,7 @@ fn shell_synchronized() -> ShellStreamItem {
     .expect("valid synchronized item")
 }
 
-fn deliver_synced_shell(
+pub(crate) fn deliver_synced_shell(
     app: &mut ConnMacApp,
     threads: &[(&str, &str, &str)],
     cx: &mut gpui_kit::Context<'_, ConnMacApp>,
@@ -720,7 +720,7 @@ fn composer_selection(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> std:
     })
 }
 
-fn composer_focused(
+pub(crate) fn composer_focused(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     app: &Entity<ConnMacApp>,

@@ -127,6 +127,18 @@ impl RightPanelTabs {
         self.surface(self.active.as_ref()?)
     }
 
+    /// The open tabs with their identities, in strip order. Two can have equal surfaces: files that
+    /// open only on the device that opened them.
+    pub fn identified(&self) -> impl Iterator<Item = (&TabId, &PanelSurface)> {
+        self.ids().zip(&self.tabs)
+    }
+
+    /// Whether the last tab was closed, here or on another device, as opposed to none ever opened.
+    #[must_use]
+    pub fn emptied(&self) -> bool {
+        self.emptied
+    }
+
     /// The open tabs' identities, in strip order.
     pub fn ids(&self) -> impl Iterator<Item = &TabId> {
         self.views.iter().map(|view| &view.id)

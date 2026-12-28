@@ -73,7 +73,7 @@ mod send_pending;
 mod send_pending_tests;
 mod session;
 #[cfg(test)]
-mod session_tests;
+pub(crate) mod session_tests;
 #[cfg(test)]
 mod shell_event_tests;
 mod sidebar_keys;

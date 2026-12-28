@@ -6,6 +6,7 @@
 
 use conn_theme::Tokens;
 use conn_web::{ContextMenuReply, ContextMenuRequest, MenuEntry};
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels,
     Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, div, px,
@@ -96,9 +97,14 @@ impl OpenMenu {
         }
     }
 
-    /// Runs the highlighted row's command.
-    pub(super) fn choose_cursor(&self) -> bool {
-        self.cursor.is_some_and(|index| self.choose(index))
+    /// The highlighted row.
+    pub(super) fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    /// Whether row `index` can change text in the page.
+    pub(super) fn edits_text(&self, index: usize) -> bool {
+        self.entries.get(index).is_some_and(MenuEntry::edits_text)
     }
 }
 
@@ -168,6 +174,7 @@ pub(super) fn render_context_menu<T: 'static>(
                 let fg = if highlighted { highlight.fg } else { fg };
                 let mut row = div()
                     .id(SharedString::from(format!("browser-context-menu-{index}")))
+                    .test_support()
                     .a11y(
                         gpui_kit::Role::MenuItem,
                         format!("browser.context-menu.item.{command_id}"),
@@ -280,6 +287,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_edit_commands_change_text() {
+        // Back, copy, select all, "no suggestions", add to dictionary and Conn's own "Inspect".
+        let others = [100, 113, 117, 205, 206, 26_500];
+        let edits = [110, 111, 112, 114, 115, 116, 200, 204];
+        for (ids, edit) in [(&others[..], false), (&edits[..], true)] {
+            for id in ids {
+                let (open, _) = menu(vec![item(*id, true), item(*id, false)]);
+                assert_eq!(open.edits_text(0), edit, "{id}");
+                assert!(!open.edits_text(1), "{id} cannot be chosen");
+            }
+        }
+    }
+
+    #[test]
     fn disabled_rows_headings_and_separators_cannot_be_chosen() {
         let (open, answers) = menu(vec![
             MenuEntry::Heading {
@@ -341,7 +362,7 @@ mod tests {
         assert_eq!(open.cursor, Some(1));
         open.step(false);
         assert_eq!(open.cursor, Some(4));
-        assert!(open.choose_cursor());
+        assert!(open.cursor().is_some_and(|index| open.choose(index)));
         assert_eq!(answered(&answers), vec![MenuAnswer::Choose(3)]);
     }
 
@@ -355,6 +376,6 @@ mod tests {
         open.hover(0);
         assert_eq!(open.cursor, Some(0));
         assert_eq!(open.position(), (10, 20));
-        assert!(!menu(vec![]).0.choose_cursor());
+        assert_eq!(menu(vec![]).0.cursor(), None);
     }
 }

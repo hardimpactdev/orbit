@@ -411,7 +411,7 @@ impl ConnMacApp {
             PanelHeaderProps {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
-                active_tab: &active_surface,
+                active_tab: self.right_panel_tabs.id_of(&active_surface),
                 maximized: self.right_panel_maximized,
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
@@ -429,7 +429,7 @@ impl ConnMacApp {
                     Rc::new(move |tab, _, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
-                            this.select_right_panel_surface(tab, cx);
+                            this.select_open_tab(&tab, cx);
                         });
                     })
                 },
@@ -438,7 +438,7 @@ impl ConnMacApp {
                     Rc::new(move |tab, _, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
-                            this.close_right_panel_tab(&tab, cx);
+                            this.close_open_tab(&tab, cx);
                         });
                     })
                 }),

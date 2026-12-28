@@ -58,6 +58,21 @@ impl MenuEntry {
     pub fn is_actionable(&self) -> bool {
         matches!(self, Self::Item { enabled: true, .. })
     }
+
+    /// Whether choosing this row can change text in the page: Chromium's undo, redo, cut, paste,
+    /// paste without style and delete (`MENU_ID_UNDO` to `MENU_ID_DELETE`, without
+    /// `MENU_ID_COPY`), and its spelling suggestions.
+    #[must_use]
+    pub fn edits_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Item {
+                command_id: 110..=112 | 114..=116 | 200..=204,
+                enabled: true,
+                ..
+            }
+        )
+    }
 }
 
 #[cfg(any(all(target_os = "macos", feature = "cef"), test))]

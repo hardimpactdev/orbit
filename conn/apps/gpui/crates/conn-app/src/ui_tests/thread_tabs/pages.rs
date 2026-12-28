@@ -1827,3 +1827,300 @@ fn a_failed_open_closes_no_other_macs_file(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// Chooses the row for Chromium's `command` in the menu a right-click on browser page `page` opens,
+/// with the mouse. The command reaches Chromium.
+fn choose_in_page_menu(
+    cx: &mut TestAppContext,
+    mac: &Mac,
+    page: &Entity<conn_panel_browser::browser::BrowserPanel>,
+    command: i32,
+) {
+    let chosen = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&chosen);
+    let item = |command_id, label: &str| conn_web::MenuEntry::Item {
+        command_id,
+        label: label.to_owned(),
+        enabled: true,
+        checked: None,
+        depth: 0,
+    };
+    let request = conn_web::ContextMenuRequest {
+        x: 40,
+        y: 40,
+        entries: vec![item(100, "Back"), item(113, "Copy"), item(114, "Paste")],
+        reply: conn_web::ContextMenuReply::new(move |answer| *locked(&sink) = Some(answer)),
+    };
+    let row = match command {
+        100 => "browser-context-menu-0",
+        113 => "browser-context-menu-1",
+        114 => "browser-context-menu-2",
+        other => panic!("no row for {other}"),
+    };
+    cx.update(|cx| page.update(cx, |page, cx| page.open_context_menu_for_test(request, cx)));
+    render_frames(cx, mac.window);
+    let clicked = cx.update_window(mac.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row, cx);
+    });
+    clicked.expect("the window is open");
+    cx.run_until_parked();
+    assert_eq!(
+        *locked(&chosen),
+        Some(conn_web::MenuAnswer::Choose(command))
+    );
+}
+
+/// Text pasted with the page's own menu, without a key, is unsaved work: another Mac moving the tab
+/// on, or closing it, leaves the page here. Going back or copying there is no edit, so that page
+/// follows. In both browsers.
+#[gpui_kit::test]
+fn text_pasted_from_the_page_menu_stays(cx: &mut TestAppContext) {
+    const NEXT: &str = "https://trapkast.test/next";
+    for declarative in [false, true] {
+        let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
+        for (command, closes) in [
+            (114, false),
+            (114, true),
+            (100, false),
+            (113, false),
+            (113, true),
+        ] {
+            let case = format!("{command}, closes: {closes}, declarative: {declarative}");
+            let (hub, nick, studio) = two_macs(cx);
+            let owner = thread();
+            let id = share_a_page(cx, &nick, &studio, TRAPKAST);
+            studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+            render_frames(cx, studio.window);
+            let theirs = studio.browser(cx, &owner, &id);
+            let form = studio.page(cx, theirs);
+            choose_in_page_menu(cx, &studio, &form, command);
+            let edited = command == 114;
+            assert_eq!(cx.read(|cx| form.read(cx).has_unsaved_text()), edited);
+            settle(cx);
+            nick.hear(cx);
+
+            let mine = nick.browser(cx, &owner, &id);
+            if closes {
+                let surface = PanelSurface::Browser(mine);
+                nick.update(cx, |app, cx| app.close_right_panel_tab(&surface, cx));
+            } else {
+                type_url(cx, &nick, mine, NEXT);
+            }
+            settle(cx);
+            studio.hear(cx);
+            settle(cx);
+            let open = studio.tabs(cx, &owner);
+            let open = open.contains(&PanelSurface::Browser(theirs));
+            assert_eq!(open, edited || !closes, "{case}");
+            if open {
+                let page = studio.page(cx, theirs);
+                assert_eq!(page.entity_id(), form.entity_id(), "{case}");
+                let at = cx.read(|cx| page.read(cx).target_url().to_owned());
+                assert_eq!(at, if edited { TRAPKAST } else { NEXT }, "{case}");
+                assert_eq!(cx.read(|cx| page.read(cx).has_unsaved_text()), edited);
+            }
+            let stored = hub.thread(7, &owner).expect("stored");
+            let place = stored.tab(&id).map(|tab| tab.destination.clone());
+            assert_eq!(place, (!closes).then(|| url(NEXT)), "{case}");
+            assert_eq!(nick.shared(cx, &owner).tabs, stored.tabs, "{case}");
+        }
+    }
+}
+
+/// Two files outside the workspace are open on nick. Their paths stay there, so studio has two tabs
+/// that look alike. Its strip still tells them apart: one shows as selected, each moves on its own,
+/// and closing the one behind closes that file, on both Macs.
+#[gpui_kit::test]
+fn files_without_a_shared_path_stay_apart(cx: &mut TestAppContext) {
+    let (hub, nick, studio) = two_macs(cx);
+    let owner = thread();
+    nick.hear(cx);
+    studio.hear(cx);
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = |name: &str| {
+        let path = folder.path().join(format!("{MARKER}-{name}.md"));
+        std::fs::write(&path, name).expect("written");
+        path.to_str().expect("UTF-8").to_owned()
+    };
+    let [first, second] = [path("first"), path("second")];
+    for path in [&first, &second] {
+        let location = conn_contract::source::SourceLocation {
+            path: path.clone(),
+            lines: None,
+        };
+        nick.update(cx, |app, cx| app.show_source_location(&location, cx));
+    }
+    settle(cx);
+    studio.hear(cx);
+    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+    render_frames(cx, studio.window);
+    let ids = |cx: &mut TestAppContext, mac: &Mac| -> Vec<TabId> {
+        let tabs = mac.shared(cx, &owner).tabs;
+        tabs.into_iter().map(|tab| tab.id).collect()
+    };
+    let [a, b]: [TabId; 2] = ids(cx, &nick).try_into().expect("two tabs");
+    let source = |cx: &mut TestAppContext, id: &TabId| {
+        cx.read(|cx| nick.app.read(cx).right_panel_tabs().surface(id).cloned())
+    };
+    assert_eq!(source(cx, &a), Some(PanelSurface::File(first)));
+    assert_eq!(source(cx, &b), Some(PanelSurface::File(second.clone())));
+    let alike = PanelSurface::Kind(RightPanelTab::File);
+    assert_eq!(studio.tabs(cx, &owner), [alike.clone(), alike.clone()]);
+
+    let selected = |cx: &mut TestAppContext| -> Vec<bool> {
+        render_frames(cx, studio.window);
+        let ids = ids(cx, &studio);
+        let strip = cx.update_window(studio.window, |_, window, cx| {
+            window.render_frame(cx);
+            let names = ids.iter().enumerate();
+            names
+                .map(|(at, id)| {
+                    let name = format!("right-panel-tab-{at}-file.{}", id.as_str());
+                    window.find(name).selected() == Some(true)
+                })
+                .collect()
+        });
+        strip.expect("the window is open")
+    };
+    let name = |at: usize, id: &TabId| format!("right-panel-tab-{at}-file.{}", id.as_str());
+    let both = |cx: &mut TestAppContext| {
+        settle(cx);
+        nick.hear(cx);
+        assert_eq!(nick.shared(cx, &owner), studio.shared(cx, &owner));
+    };
+    assert_eq!(selected(cx), [false, true]);
+
+    // A click on the first selects that one alone, on both Macs.
+    let press = |cx: &mut TestAppContext, name: String| {
+        let pressed = cx.update_window(studio.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(name, cx);
+        });
+        pressed.expect("the window is open");
+        render_frames(cx, studio.window);
+    };
+    press(cx, name(0, &a));
+    assert_eq!(selected(cx), [true, false]);
+    both(cx);
+    assert_eq!(nick.shared(cx, &owner).selected.as_ref(), Some(&a));
+    press(cx, name(1, &b));
+    assert_eq!(selected(cx), [false, true]);
+
+    // Either moves past the other.
+    for order in [[&b, &a], [&a, &b]] {
+        let drag = [name(0, order[1]), name(1, order[0])];
+        let dragged = cx.update_window(studio.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(drag[0].clone(), drag[1].clone(), cx);
+        });
+        dragged.expect("the window is open");
+        assert_eq!(ids(cx, &studio), order.map(Clone::clone));
+        both(cx);
+    }
+
+    // The close button of the first, behind the second, closes that file.
+    press(cx, name(1, &b));
+    press(cx, "right-panel-tab-close-0".to_owned());
+    both(cx);
+    assert_eq!(ids(cx, &nick), std::slice::from_ref(&b));
+    assert_eq!(source(cx, &b), Some(PanelSurface::File(second)));
+    assert_eq!(studio.tabs(cx, &owner), [alike]);
+    assert_eq!(selected(cx), [true]);
+    let patches = locked(&hub.patches);
+    assert!(patches.iter().all(|patch| !patch.contains(MARKER)));
+}
+
+/// Nick quits with only Files open, and studio closes it meanwhile. A launch with a saved Orbit
+/// session reads the profile before its server says which threads there are, and then restores the
+/// thread. The saved session still names Files, and must not bring it back. Without any word of the
+/// thread's tabs, the saved session is all there is, and counts.
+#[gpui_kit::test]
+fn a_cold_launch_brings_no_closed_tab_back(cx: &mut TestAppContext) {
+    use crate::app::session_tests::{composer_focused, deliver_synced_shell, mount_with_session};
+    use crate::session_state::FocusedSurface;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Known {
+        /// Its panels are saved here, as usual.
+        Panels,
+        /// Only the profile knows that the thread has no tabs.
+        Profile,
+        Nothing,
+    }
+    cx.executor().allow_parking();
+    for known in [Known::Panels, Known::Profile, Known::Nothing] {
+        let (hub, nick, studio) = two_macs(cx);
+        let owner = thread();
+        let files = PanelSurface::Kind(RightPanelTab::Files);
+        if known != Known::Nothing {
+            nick.hear(cx);
+        }
+        nick.pick(cx, "right-panel-add-Files");
+        settle(cx);
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("thread-panels.json");
+        nick.update(cx, |app, cx| {
+            app.save_thread_panels_as_for_test(path.clone(), cx);
+        });
+        let mut session = cx.read(|cx| nick.app.read(cx).session_state_for_test(cx));
+        assert_eq!(session.right_panel_tab, Some(RightPanelTab::Files));
+        session.selected_thread_id = Some(THREAD.to_owned());
+        session.focused_surface = Some(FocusedSurface::Composer);
+        nick.go_online(false);
+        if known != Known::Nothing {
+            studio.hear(cx);
+            studio.update(cx, |app, cx| {
+                app.select_thread(THREAD, cx);
+                app.close_right_panel_tab(&files, cx);
+            });
+            settle(cx);
+            assert!(hub.thread(7, &owner).expect("stored").tabs.is_empty());
+        }
+
+        crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
+        let (window, app) = mount_with_session(cx, session, None);
+        crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(false);
+        let again = Mac::new(window, app, &hub);
+        let client = again.client();
+        again.update(cx, |app, cx| {
+            app.await_orbit_launch_for_test(cx);
+            if known == Known::Panels {
+                app.set_thread_panels_path_for_test(path.clone(), cx);
+            }
+            app.set_tab_client_for_test(client);
+        });
+        assert_eq!(again.selected_thread(cx), None);
+        again.hear(cx);
+        // Now its server is there.
+        again.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test(NICK, cx);
+            deliver_synced_shell(app, &[(THREAD, "Shared", "2026-12-17T12:05:00Z")], cx);
+        });
+        render_frames(cx, again.window);
+        assert_eq!(again.selected_thread(cx).as_deref(), Some(THREAD));
+        assert!(composer_focused(cx, again.window, &again.app), "{known:?}");
+        let expected = if known == Known::Nothing {
+            vec![files.clone()]
+        } else {
+            Vec::new()
+        };
+        let writes = hub.writes();
+        for _ in 0..3 {
+            let open = cx.read(|cx| again.app.read(cx).right_panel_tabs().tabs().to_vec());
+            assert_eq!(open, expected, "{known:?}");
+            let shows = cx.read(|cx| again.app.read(cx).layout().right_panel_open);
+            assert_eq!(shows, known == Known::Nothing, "{known:?}");
+            settle(cx);
+            again.hear(cx);
+        }
+        settle(cx);
+        let stored = hub.thread(7, &owner);
+        assert_eq!(stored.map_or(0, |stored| stored.tabs.len()), expected.len());
+        if known != Known::Nothing {
+            assert_eq!(hub.writes(), writes, "{known:?}");
+            studio.hear(cx);
+            assert!(studio.tabs(cx, &owner).is_empty());
+        }
+    }
+}

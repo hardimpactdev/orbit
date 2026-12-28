@@ -85,11 +85,16 @@ impl ThreadTabsSync {
     /// The tab that shows in a thread on the user's devices, as last shared.
     #[must_use]
     pub fn selected(&self, environment: &str, thread: &str) -> Option<&TabId> {
-        let mut shared = self.shared.iter();
-        let shared = shared.find(|shared| {
+        self.shared(environment, thread)?.selected.as_ref()
+    }
+
+    /// A thread's tabs as last shared; `None` when the profile never said anything of them. Known to
+    /// have none is not that.
+    #[must_use]
+    pub fn shared(&self, environment: &str, thread: &str) -> Option<&ThreadTabs> {
+        self.shared.iter().find(|shared| {
             shared.environment_id.as_str() == environment && shared.thread_id.as_str() == thread
-        });
-        shared?.selected.as_ref()
+        })
     }
 
     /// This state for a device that starts with only the threads of `local`. A thread it no longer
