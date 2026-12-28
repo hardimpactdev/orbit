@@ -1964,13 +1964,45 @@ mod tests {
     }
 
     fn check_replacement_and_teardown() {
+        // The route refuses to open again beneath a wildcard listener, and lets go of its sockets.
+        #[cfg(target_os = "macos")]
+        {
+            let foreign = |at: SocketAddrV4| StdListener::bind((Ipv4Addr::UNSPECIFIED, at.port()));
+            let (at, _) = replacement_and_teardown(|at| foreign(at).ok()).expect_err("refused");
+            UdpSocket::bind(at).expect("private UDP endpoint released");
+        }
+        // Any other process can take the port on a wildcard address while the route is open, as an
+        // ephemeral `0.0.0.0:0` does on macOS. That says nothing of the route's own sockets, so the
+        // case starts over on another port.
+        let mut taken = Vec::new();
+        for _ in 0..CLAIM_ATTEMPTS {
+            match replacement_and_teardown(|_| None) {
+                Ok(()) => return,
+                Err(conflict) => taken.push(conflict),
+            }
+        }
+        panic!("another socket took the port in {CLAIM_ATTEMPTS} attempts: {taken:?}");
+    }
+
+    /// Opens a route again on its own endpoint, with what `meanwhile` holds, and closes it.
+    ///
+    /// # Errors
+    /// The endpoint, when a wildcard socket holds its port by then. No socket of the route is one, so
+    /// everything the route itself failed to release still fails the test at once.
+    fn replacement_and_teardown(
+        meanwhile: impl FnOnce(SocketAddrV4) -> Option<StdListener>,
+    ) -> Result<(), (SocketAddrV4, String)> {
         let test = UdpTest::new();
         let key = Key::remote_control(7);
         let at = test.open(7, VM);
         let generation = test.routes.state().open[&key].generation;
         let viewer = datagrams();
         let old = test.request(&viewer, at, b"old");
-        test.routes.open(key, at).unwrap();
+        let _foreign = meanwhile(at);
+        match test.routes.open(key, at) {
+            Err(e) if e.starts_with("conn.listen_conflict: a socket on ") => return Err((at, e)),
+            opened => opened.unwrap(),
+        }
         let _released = UdpSocket::bind(old).expect("old upstream closed");
         assert!(!test.routes.close_if_generation(key, generation));
         test.wait(7, |p| p.target.is_some() && p.packets == 0);
@@ -1979,6 +2011,7 @@ mod tests {
         assert!(test.routes.peers.lock().live.is_empty());
         UdpSocket::bind(new).expect("replacement upstream closed");
         UdpSocket::bind(at).expect("private UDP endpoint released");
+        Ok(())
     }
 
     #[test]

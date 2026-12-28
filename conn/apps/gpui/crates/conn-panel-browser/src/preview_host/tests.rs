@@ -108,6 +108,37 @@ impl FakeServer {
     pub fn closed(&self) -> Vec<String> {
         self.closed.lock().unwrap().clone()
     }
+    /// Sends an agent's `operation` on server tab `record`, as its tool call does.
+    pub fn agent_asks(&self, record: &str, operation: PreviewAutomationOperation, input: Value) {
+        let registered = self.registrations();
+        let at = registered.iter().rposition(|(_, tab)| tab == record);
+        let at = at.unwrap();
+        let connection = format!("connection-{}", at + 1);
+        let streams = self.streams.lock().unwrap();
+        let (_, stream, _) = streams.iter().find(|(id, ..)| *id == connection).unwrap();
+        let request = conn_contract::PreviewAutomationStreamEventRequest {
+            r#type: lit::Request,
+            connection_id: connection,
+            request: PreviewAutomationRequest {
+                request_id: format!("agent-{record}"),
+                thread_id: registered[at].0.clone(),
+                tab_id: Some(record.to_owned()),
+                tab_id_explicit: None,
+                agent_session_id: None,
+                operation,
+                input,
+                timeout_ms: 5000,
+            },
+        };
+        stream
+            .send(PreviewAutomationStreamEvent::Request(request))
+            .unwrap();
+    }
+    /// The answers to [`Self::agent_asks`] so far, each with whether it succeeded.
+    pub fn agent_answers(&self) -> Vec<bool> {
+        let responses = self.responses.lock().unwrap();
+        responses.iter().map(|response| response.ok).collect()
+    }
     /// Lists `record` as `thread`'s record, hosted by `host` if any.
     pub fn list_record(&self, thread: &str, record: &str, host: Option<&str>) {
         self.orphans

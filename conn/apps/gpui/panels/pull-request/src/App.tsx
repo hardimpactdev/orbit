@@ -20,6 +20,7 @@ import {
   extractFilesFromDiffPage,
   mergeCodeFiles,
 } from "@/lib/diff";
+import { holdsDraft, tellDrafts, watchDrafts } from "@/lib/drafts";
 import {
   canHandOff,
   CodeHandoffError,
@@ -31,8 +32,10 @@ import {
   buildFixFailingChecksPrompt,
   buildFixReviewThreadsPrompt,
   isSafeExternalUrl,
+  pageMovedAction,
   parsePullRequestUrl,
   resolveThreadPullRequestTarget,
+  shownPullRequest,
   summarizeChecks,
 } from "@/lib/prLogic";
 import type {
@@ -702,7 +705,7 @@ export function App() {
             setExplicitTargetSynced(next);
           }
           setViewModeSynced("detail");
-          return { ok: true, viewMode: "detail", repository, number };
+          return { ok: true, viewMode: "detail", repository, number, host };
         },
       },
       {
@@ -760,7 +763,8 @@ export function App() {
         inputSchema: { type: "object", properties: {} },
         execute: async () => {
           setViewModeSynced("detail");
-          return { ok: true, viewMode: "detail", activeTab: stateRef.current.activeTab };
+          const { activeTab, target } = stateRef.current;
+          return { ok: true, viewMode: "detail", activeTab, ...shownPullRequest(target) };
         },
       },
       {
@@ -827,7 +831,7 @@ export function App() {
           }
           setViewModeSynced("detail");
           setActiveTabSynced(tab);
-          return { ok: true, activeTab: tab };
+          return { ok: true, activeTab: tab, ...shownPullRequest(stateRef.current.target) };
         },
       },
       {
@@ -842,13 +846,42 @@ export function App() {
     ];
   }, [clearPerPrState, handleRefresh, setActiveTabSynced, setExplicitTargetSynced, setViewModeSynced]);
 
+  // Goes where the tab is by now, moved by another Mac or left by a restart: a pull request, or the
+  // inbox. Whether it holds a draft and going there are one step, so no draft can come in between.
+  // When the tab is closed, only says whether the page can go with it.
+  const followTab = useCallback(
+    async (args: Record<string, unknown>): Promise<{ followed: boolean }> => {
+      if (args.closed) return { followed: !holdsDraft() };
+      const place = args.pullRequest as Record<string, unknown> | null | undefined;
+      const { viewMode: mode, target: at } = stateRef.current;
+      const shown = mode === "detail" ? shownPullRequest(at) : null;
+      const there = place
+        ? shown?.host === place.host &&
+          shown?.repository === place.repository &&
+          shown?.number === place.number
+        : mode === "inbox";
+      if (there) return { followed: true };
+      if (holdsDraft()) return { followed: false };
+      const name = place ? "open_pull_request" : "open_inbox";
+      await toolsFactory()
+        .find((tool) => tool.name === name)
+        ?.execute(place ?? {});
+      return { followed: true };
+    },
+    [toolsFactory],
+  );
+
   useEffect(() => {
     return bootstrapConnPanel({
       onBridge: setBridgeSynced,
-      onContext: setContextSynced,
+      onContext: (next) => {
+        setContextSynced(next);
+        tellDrafts();
+      },
       tools: toolsFactory,
+      followTab,
     });
-  }, [setBridgeSynced, setContextSynced, toolsFactory]);
+  }, [followTab, setBridgeSynced, setContextSynced, toolsFactory]);
 
   const handleOpenExternal = useCallback((rawUrl: string) => {
     const activeBridge = stateRef.current.bridge;
@@ -871,9 +904,34 @@ export function App() {
     });
   }, []);
 
+  // What the page itself did already, told in order: a move must arrive before the news that it
+  // took a draft along. A Conn that cannot take a report loses nothing here.
+  const reportsRef = useRef<Promise<void>>(Promise.resolve());
+  const report = useCallback((action: Record<string, unknown>) => {
+    const activeBridge = stateRef.current.bridge;
+    if (!activeBridge || !bridgeCapabilities(activeBridge).hostActions) return;
+    reportsRef.current = reportsRef.current
+      .then(() => dispatchHostAction(activeBridge, action))
+      .catch(() => {});
+  }, []);
+
+  const reportPageMoved = useCallback(
+    (next: ResolvedPullRequestTarget | null) => {
+      const action = pageMovedAction(next);
+      if (action) report(action);
+    },
+    [report],
+  );
+
+  useEffect(() => {
+    if (!hostActions) return;
+    return watchDrafts((unsent) => report({ action: "pullRequestDraft", unsent }));
+  }, [bridge, hostActions, report]);
+
   const handleBackToInbox = useCallback(() => {
     setViewModeSynced("inbox");
-  }, [setViewModeSynced]);
+    reportPageMoved(null);
+  }, [reportPageMoved, setViewModeSynced]);
 
   const handleOpenFromInbox = useCallback(
     (next: ResolvedPullRequestTarget) => {
@@ -884,8 +942,15 @@ export function App() {
       setExplicitTargetSynced(next);
       setViewModeSynced("detail");
       setActiveTabSynced("description");
+      reportPageMoved(next);
     },
-    [clearPerPrState, setActiveTabSynced, setExplicitTargetSynced, setViewModeSynced],
+    [
+      clearPerPrState,
+      reportPageMoved,
+      setActiveTabSynced,
+      setExplicitTargetSynced,
+      setViewModeSynced,
+    ],
   );
 
   const handleRunAction = useCallback(

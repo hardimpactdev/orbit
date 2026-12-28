@@ -21,6 +21,9 @@ use crate::app::ConnMacApp;
 
 type Requests = std::sync::mpsc::Receiver<(String, Value)>;
 
+/// What every file holds.
+const FILE_TEXT: &str = "# Agents\nsecond\nthird\n";
+
 /// The folder `agent` runs its No project threads in (`--scratch-dir`).
 const AGENT_HOME: &str = "/home/orbit";
 const THREAD_TITLE: &str = "Orchestrator-Only Work Routing";
@@ -83,8 +86,8 @@ fn spawn_files_server(files: &'static [&'static str]) -> (url::Url, Requests) {
                                 }),
                                 "projects.readFile" => json!({
                                     "relativePath": req.payload["relativePath"],
-                                    "contents": "# Agents\n",
-                                    "byteLength": 9,
+                                    "contents": FILE_TEXT,
+                                    "byteLength": FILE_TEXT.len(),
                                     "truncated": false,
                                 }),
                                 _ => continue,
@@ -897,4 +900,81 @@ fn a_no_project_draft_browses_the_scratch_folder_before_the_shell_lists_it(
         tree(cx, &app).0.as_deref(),
         Some("/Users/nick/.conn/scratch")
     );
+}
+
+/// Another Mac opens a file at a line in the thread on screen while its panel is closed, then at
+/// another line. When the panel shows, the file is at the last one, and the keyboard never moved.
+#[gpui_kit::test]
+fn a_line_from_another_mac_waits_for_the_panel_to_show(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (url, _requests) = spawn_files_server(&["notes.txt"]);
+    let server = crate::live::StartupServer {
+        config: config(url),
+        orbit_server_id: None,
+        label: None,
+    };
+    let (window, app) = mount_app_with_server(cx, Some(server));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = kitchen_sink_shell();
+            shell.synchronized = true;
+            app.set_shell(shell, cx);
+            app.learn_primary_environment_for_test("env", cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    render_frames(cx, window);
+    let open_at = |cx: &mut TestAppContext, version: i64, line: u32| {
+        let mut fetch = crate::orbit_sync::tests::panel_fetch(7, version, json!([]));
+        let tabs = json!({"schema": 1, "threads": [{
+            "environmentId": "env", "threadId": "thread-selected", "selected": "notes",
+            "tabs": [{"id": "notes", "kind": "file",
+                "destination": {"type": "file", "path": "notes.txt", "line": line}}],
+        }]});
+        let settings = fetch.settings.as_mut().expect("settings");
+        settings.document.insert("threadTabs".to_owned(), tabs);
+        cx.update(|cx| app.update(cx, |app, cx| app.finish_orbit_fetch_for_test(fetch, cx)));
+        render_frames(cx, window);
+    };
+    let marked = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let panel = app.read(cx).right_panel_for_test().read(cx);
+            panel.files_for_test().read(cx).marked_text_for_test(cx)
+        })
+    };
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| window.focused(cx))
+            .expect("the window is open")
+    };
+    let wait_for_mark = |cx: &mut TestAppContext, line: &str| {
+        for _ in 0..300 {
+            render_frames(cx, window);
+            if marked(cx).is_some_and(|text| text.trim_end() == line) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("`{line}` was not marked: {:?}", marked(cx));
+    };
+    let toggle = |cx: &mut TestAppContext| {
+        cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+        render_frames(cx, window);
+    };
+    // The user is writing a message.
+    super::type_into_composer(cx, window, &app, "hello");
+    let keyboard = focused(cx);
+    assert!(keyboard.is_some());
+    open_at(cx, 2, 3);
+    open_at(cx, 3, 2);
+    assert!(!cx.read(|cx| app.read(cx).layout().right_panel_open));
+    assert_eq!(marked(cx), None);
+    assert_eq!(focused(cx), keyboard);
+    toggle(cx);
+    wait_for_mark(cx, "second");
+    assert_eq!(focused(cx), keyboard);
+    // Shown again it stays where the reader is; the next line from elsewhere counts.
+    toggle(cx);
+    open_at(cx, 4, 3);
+    toggle(cx);
+    wait_for_mark(cx, "third");
 }

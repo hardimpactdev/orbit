@@ -48,6 +48,7 @@ use super::browser_inline_logins::{
 };
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
 use super::declarative_browser::icon_asset;
+use crate::page_use::{PageNote, PageUse, same_address};
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets};
 use conn_panel_proto::{ColorScheme, IconName, opens_in_system_browser};
@@ -307,6 +308,17 @@ pub struct BrowserPanel {
     /// The user has asked for a page (typed an address, used back, forward or reload, or clicked
     /// in the page), so a load is theirs and the reload button may spin.
     user_load: bool,
+    /// The page's title in a test, which has no view.
+    #[cfg(any(test, feature = "test-support"))]
+    title_for_test: Option<String>,
+    /// Whether the page's address is one the user or an agent chose here ([`Self::note`]).
+    page_use: PageUse,
+    /// How many addresses the user or an agent asked this tab for ([`PageNote::asked`]).
+    asked: u32,
+    /// Where another Mac moved this tab while the page stayed for its typed text.
+    moved_to: Option<String>,
+    /// The address the page showed when [`Self::url`] was asked for, until a document starts.
+    leaving: Option<String>,
     /// The project history this panel feeds: the addresses it opens, and their titles.
     visits: VisitTracker,
     /// Redraws the new-tab page when any panel changes the app's history. Dropping it stops it.
@@ -496,6 +508,12 @@ impl BrowserPanel {
             polling_runtime: false,
             context_menu: None,
             user_load: false,
+            #[cfg(any(test, feature = "test-support"))]
+            title_for_test: None,
+            page_use: PageUse::default(),
+            asked: 0,
+            moved_to: None,
+            leaving: None,
             visits: VisitTracker::default(),
             _history_changes: history_task,
             shown_history_revision: Cell::new(0),
@@ -692,6 +710,11 @@ impl BrowserPanel {
         let view = self.view.borrow();
         match view.as_ref() {
             Some(view) => conn_state::browser_tab_title(&view.title(), &view.url()),
+            #[cfg(any(test, feature = "test-support"))]
+            None if self.title_for_test.is_some() => conn_state::browser_tab_title(
+                self.title_for_test.as_deref().unwrap_or(""),
+                &self.url,
+            ),
             None => conn_state::browser_tab_title("", &self.url),
         }
     }
@@ -817,6 +840,7 @@ impl BrowserPanel {
             self.url = url;
             self.user_load = !is_blank_page(&self.url);
         }
+        self.page_use.touch();
         self.report_title(cx);
         cx.notify();
     }
@@ -1020,6 +1044,12 @@ impl BrowserPanel {
     fn on_load_start(&mut self, cx: &mut Context<'_, Self>) {
         // A new document has no focused field yet; its watcher reports one once the bridge is in.
         self.inline_logins.reset();
+        let by_itself = self.page_use.document_started();
+        self.leaving = None;
+        if let Some(url) = self.moved_to.take().filter(|_| by_itself) {
+            // The form went without the user, on a timer or a sign-out.
+            self.restore(url, cx);
+        }
         self.visits.load_started();
         // The page that asked for a passkey is gone: end its ceremony and close the pipe to Vault.
         self.cancel_passkey(cx);
@@ -2051,10 +2081,117 @@ impl BrowserPanel {
         self.load(url, Navigation::Restore, cx);
     }
 
+    /// Goes where another Mac moved this tab. A page with typed text stays: loading over it would
+    /// lose the text.
+    pub fn follow(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        if self.leaving.is_none() && same_address(&normalize_url(url), &self.current_url()) {
+            self.page_use.follow();
+            self.moved_to = None;
+        } else if self.page_use.is_unsaved() {
+            self.page_use.stay_behind();
+            self.moved_to = Some(normalize_url(url));
+        } else {
+            self.restore(url, cx);
+        }
+    }
+
+    /// Where the page is or was asked to go, with its title. Until the asked-for page starts, the
+    /// view still names the one before it.
+    fn place(&self) -> (String, String) {
+        let shown = self.current_url();
+        if self.leaving.as_ref() == Some(&shown) {
+            let title = conn_state::browser_tab_title("", &self.url);
+            return (self.url.clone(), title);
+        }
+        (shown, self.tab_title())
+    }
+
+    /// What the page shows. `None` for a blank page, and for one that stayed behind while another
+    /// Mac moved its tab on.
+    #[must_use]
+    pub fn note(&self) -> Option<PageNote> {
+        if self.page_use.is_left_behind() {
+            return None;
+        }
+        let (url, title) = self.place();
+        (!is_blank_page(&url)).then(|| PageNote {
+            url,
+            title,
+            asked: self.asked,
+            used: self.page_use.is_used(),
+        })
+    }
+
+    /// Whether the user or an agent here used this page.
+    #[must_use]
+    pub fn is_used(&self) -> bool {
+        self.page_use.is_used()
+    }
+
+    /// The address this tab comes back with once its page is gone. Typed text goes with the page,
+    /// so a page that stayed behind for it comes back where its tab is.
+    #[must_use]
+    pub fn saved_url(&self) -> String {
+        self.moved_to.clone().unwrap_or_else(|| self.place().0)
+    }
+
+    /// The user used the page. The host hears of the first time, when the tab becomes theirs.
+    fn use_page(&mut self, first: bool, cx: &mut Context<'_, Self>) {
+        if first {
+            cx.emit(BrowserTabEvent::AddressChanged);
+        }
+    }
+
+    /// Whether closing this tab could lose text typed into its page.
+    #[must_use]
+    pub fn has_unsaved_text(&self) -> bool {
+        self.page_use.is_unsaved()
+    }
+
+    /// Stands in for typing into the page, which a test has no view for.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn type_text_for_test(&mut self) {
+        self.page_use.type_text();
+    }
+
+    /// Shows the menu Chromium asks for on a right-click, as the view's callback does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_context_menu_for_test(
+        &mut self,
+        request: conn_web::ContextMenuRequest,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.context_menu = Some(OpenMenu::new(request));
+        cx.notify();
+    }
+
+    /// Stands in for the page's title changing to `title`, which a test has no view for.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn title_changed_for_test(&mut self, title: &str, cx: &mut Context<'_, Self>) {
+        self.title_for_test = Some(title.to_owned());
+        self.report_title(cx);
+    }
+
+    /// Stands in for a click in the page.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn click_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
+    }
+
+    /// Stands in for the page's committed address changing to `url`, a late callback included.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn address_changed_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        self.leaving = None;
+        url.clone_into(&mut self.url);
+        self.report_title(cx);
+    }
+
     fn load(&mut self, url: impl Into<String>, source: Navigation, cx: &mut Context<'_, Self>) {
         let target = normalize_url(&url.into());
         trace_browser(&format!(
-            "navigate to {target} ({source:?}, runtime {:?}, view {})",
+            "navigate scheme={} ({source:?}, runtime {:?}, view {})",
+            conn_web::trace_scheme(&target),
             runtime_warmup::state(),
             if self.view.borrow().is_some() {
                 "ready"
@@ -2075,6 +2212,15 @@ impl BrowserPanel {
             // it is neither a visit nor an address whose title follows.
             Navigation::Restore => self.visits.restored(),
         }
+        self.page_use = match source {
+            Navigation::User => {
+                self.asked = self.asked.wrapping_add(1);
+                PageUse::opened_here()
+            }
+            Navigation::Restore => PageUse::default(),
+        };
+        self.moved_to = None;
+        self.leaving = self.view.borrow().as_ref().map(BrowserView::url);
         self.url = target;
         self.user_load = true;
         self.context_menu = None;
@@ -2110,6 +2256,8 @@ impl BrowserPanel {
 
     pub fn go_back(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_back();
             cx.notify();
@@ -2118,6 +2266,8 @@ impl BrowserPanel {
 
     pub fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_forward();
             cx.notify();
@@ -2126,6 +2276,8 @@ impl BrowserPanel {
 
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         if let Some(view) = self.view.borrow().as_ref() {
             view.reload();
             cx.notify();
@@ -2753,6 +2905,8 @@ impl crate::web_pointer::WebPointer for BrowserPanel {
     ) {
         window.focus(&self.focus_handle, cx);
         self.user_load = true;
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
@@ -2837,12 +2991,8 @@ impl BrowserPanel {
                 }
             }
             "enter" => {
-                if self
-                    .context_menu
-                    .as_ref()
-                    .is_some_and(OpenMenu::choose_cursor)
-                {
-                    self.context_menu = None;
+                if let Some(index) = self.context_menu.as_ref().and_then(OpenMenu::cursor) {
+                    self.run_context_row(index, cx);
                 }
             }
             _ => return,
@@ -2856,14 +3006,25 @@ impl BrowserPanel {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self
-            .context_menu
-            .as_ref()
-            .is_some_and(|menu| menu.choose(index))
-        {
-            self.context_menu = None;
-            cx.notify();
+        self.run_context_row(index, cx);
+    }
+
+    /// Runs the command of row `index` and closes the menu. One that edits the page's text counts as
+    /// typing: nothing else tells that a form was filled that way.
+    fn run_context_row(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(menu) = &self.context_menu else {
+            return;
+        };
+        let edits = menu.edits_text(index);
+        if !menu.choose(index) {
+            return;
         }
+        self.context_menu = None;
+        if edits {
+            let first = self.page_use.type_text();
+            self.use_page(first, cx);
+        }
+        cx.notify();
     }
 
     fn hover_context_row(&mut self, index: usize, cx: &mut Context<'_, Self>) {
@@ -2906,6 +3067,12 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
+        let first = if crate::web_keyboard::edits_text(&event.keystroke) {
+            self.page_use.type_text()
+        } else {
+            self.page_use.touch()
+        };
+        self.use_page(first, cx);
         let guard = self.view.borrow();
         let Some(view) = guard.as_ref() else {
             return;
@@ -4046,6 +4213,35 @@ mod surface_tests {
     use super::*;
     use gpui_kit::{Modifiers as GpuiModifiers, point};
     use std::time::Instant;
+
+    /// A form that another Mac moved its tab on from is where its tab is again once that Mac comes
+    /// back to it.
+    #[gpui_kit::test]
+    fn a_form_is_in_place_again_when_its_tab_returns(cx: &mut gpui_kit::TestAppContext) {
+        const FORM: &str = "https://example.test/form";
+        const NEXT: &str = "https://example.test/next";
+        let (_, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = crate::shots::tokens_for("dark-ocean");
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+            })
+            .expect("a window")
+        });
+        let saved = cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.address_changed_for_test(FORM, cx);
+                panel.type_text_for_test();
+                [NEXT, FORM].map(|url| {
+                    panel.follow(url, cx);
+                    assert_eq!(panel.target_url(), FORM, "the form stays");
+                    panel.saved_url()
+                })
+            })
+        });
+        assert_eq!(saved, [NEXT, FORM]);
+    }
 
     #[gpui_kit::test]
     fn legacy_toolbar_exposes_only_inline_actions_and_gates_clicks(

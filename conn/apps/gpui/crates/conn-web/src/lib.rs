@@ -80,7 +80,9 @@ pub use load_error::{
 pub use popup::NewTabRequest;
 pub use profile::{BrowserProfile, PANEL_PROFILE_PREFIX, ProfileStatus, panel_profile_dir};
 pub use request_policy::{RequestKind, RequestPolicy};
-pub use trace::{LOG_PATH as TRACE_LOG_PATH, trace};
+#[cfg(any(test, feature = "test-support"))]
+pub use trace::capture_for_test as capture_trace_for_test;
+pub use trace::{LOG_PATH as TRACE_LOG_PATH, trace, trace_scheme};
 pub use wheel::{WheelAccumulator, WheelPhase};
 
 pub use menu::{

@@ -410,13 +410,13 @@ pub(super) fn store_config(root: &Path, environment: &str, project: &str) -> Ses
 // Scenarios
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn older_services_are_replaced_by_a_v5_client() {
+pub(super) fn older_services_are_replaced_by_a_v6_client() {
     assert_eq!(
         conn_panel_service_proto::PANEL_SERVICE_PROTOCOL_VERSION,
-        5,
-        "this client speaks v5"
+        6,
+        "this client speaks v6"
     );
-    for version in ["1", "2", "3", "4"] {
+    for version in ["1", "2", "3", "4", "5"] {
         let dir = scratch();
         let mut old = start_direct(
             Path::new(SERVICE),
@@ -427,7 +427,7 @@ pub(super) fn older_services_are_replaced_by_a_v5_client() {
         assert_ne!(
             client.service_pid(),
             old_pid,
-            "a v5 service replaces v{version}"
+            "a v6 service replaces v{version}"
         );
         let status = old
             .wait_timeout(Duration::from_secs(10))

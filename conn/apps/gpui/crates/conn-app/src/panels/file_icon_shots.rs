@@ -115,10 +115,12 @@ fn header(tokens: &Tokens) -> gpui_kit::AnyElement {
         PanelSurface::File("package.json".into()),
         PanelSurface::Kind(RightPanelTab::Files),
     ];
+    let tabs = tabs.map(|tab| (conn_state::thread_tabs::random_tab_id(), tab));
     let noop = || Rc::new(|_: &mut Window, _: &mut gpui_kit::App| {});
     let callbacks = PanelHeaderCallbacks {
         on_select_tab: Rc::new(|_, _, _| {}),
         on_close_tab: None,
+        on_move_tab: Rc::new(|_, _, _, _| {}),
         on_toggle_add_menu: noop(),
         on_add_tab: Rc::new(|_, _, _| {}),
         on_toggle_maximize: noop(),
@@ -130,7 +132,7 @@ fn header(tokens: &Tokens) -> gpui_kit::AnyElement {
         PanelHeaderProps {
             open_tabs: &tabs,
             browser_titles: &[],
-            active_tab: &tabs[1],
+            active_tab: Some(&tabs[1].0),
             maximized: false,
             owns_window_leading_edge: false,
             panel_open: true,

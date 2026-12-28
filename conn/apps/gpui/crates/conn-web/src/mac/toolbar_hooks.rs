@@ -58,12 +58,16 @@ pub(crate) fn admit(policy: Option<&dyn crate::RequestPolicy>, request: &Request
     if resource_class(request.resource_type()) == ResourceClass::Worker
         && !crate::popup::admits_worker_script(policy)
     {
-        super::view::trace(&format!("worker script refused {url}"));
+        super::view::trace(&crate::load_trace::refused("worker script", "", &url));
         return false;
     }
     let admitted = crate::popup::admits_request(policy, kind, &url);
     if !admitted {
-        super::view::trace(&format!("request refused {kind:?} {url}"));
+        super::view::trace(&crate::load_trace::refused(
+            "request",
+            &format!("{kind:?}"),
+            &url,
+        ));
     }
     admitted
 }
@@ -82,7 +86,11 @@ pub(crate) fn hold_redirect(
     let (kind, _) = request_kind(request);
     let to = new_url.to_string();
     if !crate::popup::admits_redirect(policy, kind, &to) {
-        super::view::trace(&format!("redirect refused {kind:?} {to}"));
+        super::view::trace(&crate::load_trace::refused(
+            "redirect",
+            &format!("{kind:?}"),
+            &to,
+        ));
         *new_url = CefString::from(crate::popup::REFUSED_REDIRECT_URL);
     }
 }

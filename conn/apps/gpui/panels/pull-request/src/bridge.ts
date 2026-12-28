@@ -771,6 +771,8 @@ export interface HostBootstrapCallbacks {
   onBridge: (bridge: ConnPanelBridgeConfig) => void;
   onContext: (context: ConnPanelContext) => void;
   tools: () => WebMcpTool[];
+  /** Conn's own `follow_tab` call. It is no tool: agents do not see it. */
+  followTab?: (args: Record<string, unknown>) => Promise<{ followed: boolean }>;
 }
 
 export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): () => void {
@@ -830,7 +832,10 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): () => voi
       if (!isValidContext(context)) return;
       callbacks.onContext(context);
     },
-    handleToolCall: (toolName: string, args: unknown) => executeTool(toolName, args),
+    handleToolCall: (toolName: string, args: unknown) =>
+      toolName === "follow_tab" && callbacks.followTab
+        ? callbacks.followTab((args ?? {}) as Record<string, unknown>)
+        : executeTool(toolName, args),
   };
   window.__connPanel = api;
 

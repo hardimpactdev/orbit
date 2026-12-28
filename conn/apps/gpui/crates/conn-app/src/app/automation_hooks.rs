@@ -479,7 +479,7 @@ impl ConnMacApp {
         let mut state = self.right_panel.read(cx).spike_files_state(window, cx);
         if let PanelSurface::File(path) = self.right_panel.read(cx).displayed_surface(
             self.right_panel_surface(),
-            self.right_panel_tabs.tabs(),
+            &self.visible_right_panel_tabs(),
             cx,
         ) {
             state["displayedTab"] = path.into();

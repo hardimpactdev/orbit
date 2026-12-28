@@ -565,6 +565,14 @@ impl FilesPanel {
         cx.notify();
     }
 
+    /// Test helper: the source text a line request marked.
+    #[doc(hidden)]
+    pub fn marked_text_for_test(&self, cx: &App) -> Option<String> {
+        let editor = self.editor.as_ref()?.read(cx);
+        let range = self.highlight.as_ref()?.get_ranges(cx).first()?.clone();
+        editor.value().get(range).map(str::to_owned)
+    }
+
     /// Test helper: the error the preview shows, with its path.
     #[doc(hidden)]
     pub fn preview_error_for_test(&self) -> Option<(String, String)> {

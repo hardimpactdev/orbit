@@ -81,6 +81,34 @@ function hostFromUrl(raw: string | undefined | null): string | undefined {
   }
 }
 
+/** The pull request a target names, with its host from the target or its address. */
+export function shownPullRequest(
+  target: ResolvedPullRequestTarget | null,
+): { host: string; repository: string; number: number; url: string | null } | null {
+  if (!target) return null;
+  const { repository, number } = target.reference;
+  const url = target.url ? isSafeExternalUrl(target.url) : null;
+  const named = (target.reference.host ?? "").trim().toLowerCase();
+  const host = named || (url ? parsePullRequestUrl(url)?.host : undefined);
+  return host && repository ? { host, repository, number, url } : null;
+}
+
+/**
+ * The host action that tells Conn where the user took the page: the pull request `target`, or the
+ * inbox for `null`. Conn shares the tab with the user's other Macs. `null` when the target names no
+ * forge, so no other Mac could open it.
+ */
+export function pageMovedAction(
+  target: ResolvedPullRequestTarget | null,
+): Record<string, unknown> | null {
+  if (!target) return { action: "openPullRequestsInbox" };
+  const shown = shownPullRequest(target);
+  if (!shown) return null;
+  const { host, repository, number } = shown;
+  const url = shown.url ?? `https://${host}/${repository}/pull/${number}`;
+  return { action: "openPullRequest", host, repository, number, url };
+}
+
 export function parsePullRequestUrl(raw: string): ParsedPullRequestUrl | null {
   try {
     const parsed = new URL(raw.trim());

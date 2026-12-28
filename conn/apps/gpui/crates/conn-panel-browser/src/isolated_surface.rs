@@ -189,7 +189,10 @@ pub enum SurfaceEvent {
     Message(Value),
     /// The reader pressed a mouse button or key in the surface. Owners use it to allow
     /// actions that need a recent user gesture, such as opening a link.
-    UserInput,
+    UserInput {
+        /// The key may have changed text in the page.
+        typed: bool,
+    },
     /// A surface held to one origin asked to show a link in a browser tab: a user's click off
     /// that origin, or a new-tab link.
     OpenTab(conn_web::NewTabRequest),
@@ -813,6 +816,12 @@ impl IsolatedSurface {
         answer
     }
 
+    /// The address the page is at or loads next.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_url_for_test(&self) -> &str {
+        &self.page_url
+    }
+
     /// The host page's address and origin.
     #[cfg(any(test, feature = "test-support"))]
     pub fn host_page_for_test(&self) -> Option<(String, String)> {
@@ -837,6 +846,23 @@ impl IsolatedSurface {
         }
         // The page went with its host: make a new one.
         self.start_runtime(cx);
+    }
+
+    /// Loads `url` in place of the host page's address, which it becomes, now or when the page is
+    /// first made. Whether a new document loads: another part of the shown one loads none.
+    pub fn open_address(&mut self, url: String) -> bool {
+        let document = |url: &str| url.split('#').next().map(str::to_owned);
+        let within = document(&url) == document(&self.page_url);
+        self.page_url = url;
+        let view = self.view.borrow();
+        let Some(view) = view.as_ref() else {
+            return true;
+        };
+        if !within {
+            self.load_state.begin_attempt();
+        }
+        view.load_url(&self.page_url);
+        !within
     }
 
     fn start_runtime(&mut self, cx: &mut Context<'_, Self>) {
@@ -1345,7 +1371,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
             );
         }
         conn_ui::activity::note_user_input();
-        cx.emit(SurfaceEvent::UserInput);
+        cx.emit(SurfaceEvent::UserInput { typed: false });
     }
 
     fn handle_mouse_up(&mut self, event: &MouseUpEvent) {
@@ -1463,7 +1489,9 @@ impl IsolatedSurface {
             return;
         }
         conn_ui::activity::note_user_input();
-        cx.emit(SurfaceEvent::UserInput);
+        cx.emit(SurfaceEvent::UserInput {
+            typed: crate::web_keyboard::edits_text(&event.keystroke),
+        });
         let guard = self.view.borrow();
         let Some(view) = guard.as_ref() else {
             return;
@@ -1751,7 +1779,7 @@ mod tests {
         let _subscription = ctx.update(|cx| {
             let inputs = inputs.clone();
             cx.subscribe(&surface, move |_, event: &SurfaceEvent, _| {
-                if matches!(event, SurfaceEvent::UserInput) {
+                if matches!(event, SurfaceEvent::UserInput { .. }) {
                     inputs.set(inputs.get() + 1);
                 }
             })

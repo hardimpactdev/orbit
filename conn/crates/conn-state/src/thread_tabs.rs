@@ -6,6 +6,12 @@
 
 pub use conn_hub_api::contract::thread_tabs::*;
 
+/// An id no other tab on any device has.
+#[must_use]
+pub fn random_tab_id() -> TabId {
+    TabId::from_random(uuid::Uuid::new_v4().as_u128())
+}
+
 /// Merges `local` with `remote`, both changed from `base`, the last state this device shared.
 ///
 /// - **Open or closed:** the side that changed it wins, so a close beats an edit of the same tab. A

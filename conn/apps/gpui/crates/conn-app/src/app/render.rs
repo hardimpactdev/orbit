@@ -347,10 +347,7 @@ impl ConnMacApp {
             self.right_panel
                 .read(cx)
                 .displayed_surface(self.right_panel_surface(), &open_tabs, cx);
-        let browser_titles = self
-            .right_panel
-            .read(cx)
-            .browser_titles(self.right_panel_tabs.browser_ids(), cx);
+        let browser_titles = self.browser_tab_titles(cx);
         let terminal_machine = self.right_panel.read(cx).terminal_machine(cx);
         let active_route_addon = self.route_addon_for_surface(&active_surface);
         let active_route_default = active_route_addon
@@ -414,7 +411,7 @@ impl ConnMacApp {
             PanelHeaderProps {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
-                active_tab: &active_surface,
+                active_tab: self.right_panel_tabs.id_of(&active_surface),
                 maximized: self.right_panel_maximized,
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
@@ -432,7 +429,7 @@ impl ConnMacApp {
                     Rc::new(move |tab, _, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
-                            this.select_right_panel_surface(tab, cx);
+                            this.select_open_tab(&tab, cx);
                         });
                     })
                 },
@@ -441,10 +438,16 @@ impl ConnMacApp {
                     Rc::new(move |tab, _, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
-                            this.close_right_panel_tab(&tab, cx);
+                            this.close_open_tab(&tab, cx);
                         });
                     })
                 }),
+                on_move_tab: {
+                    let app = app.clone();
+                    Rc::new(move |tab, onto, _, cx| {
+                        app.update(cx, |this, cx| this.move_right_panel_tab(&tab, &onto, cx));
+                    })
+                },
                 on_toggle_add_menu: {
                     let app = app.clone();
                     Rc::new(move |window, cx| {

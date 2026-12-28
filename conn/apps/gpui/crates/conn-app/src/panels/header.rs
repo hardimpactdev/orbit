@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use conn_state::thread_tabs::TabId;
 use conn_state::{PanelSurface, RightPanelTab};
 use conn_theme::{Appearance, Tokens};
 use gpui_kit::TestSupportExt as _;
@@ -101,8 +102,10 @@ pub(crate) fn surface_label(surface: &PanelSurface, addons: &[PanelAddon]) -> St
 /// The AX id segment of an open tab (`panel.tab.<slug>`): its label, or `browser.<id>` for a
 /// browser tab, whose title changes with the page and may repeat.
 #[must_use]
-pub(crate) fn surface_ax_slug(surface: &PanelSurface, label: &str) -> String {
+pub(crate) fn surface_ax_slug(id: &TabId, surface: &PanelSurface, label: &str) -> String {
     match surface {
+        // Nothing but its identity tells one such file from another.
+        PanelSurface::Kind(RightPanelTab::File) => format!("file.{}", id.as_str()),
         PanelSurface::Browser(id) => format!("browser.{id}"),
         PanelSurface::OrbitDocument(document) => {
             format!("orbit-document.{}.{}", document.project(), document.entry())
@@ -285,10 +288,10 @@ pub(crate) struct PanelRouteSwitcher<'a> {
 
 /// State passed to [`render_panel_header`].
 pub(crate) struct PanelHeaderProps<'a> {
-    pub(crate) open_tabs: &'a [PanelSurface],
+    pub(crate) open_tabs: &'a [(TabId, PanelSurface)],
     /// Each open browser tab's title (`surfaceTitle`).
     pub(crate) browser_titles: &'a [(conn_state::BrowserTabId, String)],
-    pub(crate) active_tab: &'a PanelSurface,
+    pub(crate) active_tab: Option<&'a TabId>,
     pub(crate) maximized: bool,
     /// The panel is maximized while the sidebar is collapsed, so the header owns the window's
     /// top-left corner: it clears the macOS traffic lights (`90px`) and shows the `PanelLeft`
@@ -314,8 +317,10 @@ pub(crate) struct PanelHeaderProps<'a> {
 /// Callbacks emitted by [`render_panel_header`].
 #[derive(Clone)]
 pub(crate) struct PanelHeaderCallbacks {
-    pub(crate) on_select_tab: Rc<dyn Fn(PanelSurface, &mut Window, &mut App)>,
-    pub(crate) on_close_tab: Option<Rc<dyn Fn(PanelSurface, &mut Window, &mut App)>>,
+    pub(crate) on_select_tab: Rc<dyn Fn(TabId, &mut Window, &mut App)>,
+    pub(crate) on_close_tab: Option<Rc<dyn Fn(TabId, &mut Window, &mut App)>>,
+    /// A tab was dropped on another one, whose place it takes.
+    pub(crate) on_move_tab: Rc<dyn Fn(TabId, TabId, &mut Window, &mut App)>,
     pub(crate) on_toggle_add_menu: Rc<dyn Fn(&mut Window, &mut App)>,
     pub(crate) on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
     pub(crate) on_toggle_maximize: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -324,6 +329,30 @@ pub(crate) struct PanelHeaderCallbacks {
     pub(crate) on_open_sidebar: Rc<dyn Fn(&mut Window, &mut App)>,
     /// Opens Settings (shown beside Show sidebar when [`PanelHeaderProps::owns_window_leading_edge`]).
     pub(crate) on_open_settings: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+/// A tab dragged along the strip, and what follows the pointer.
+#[derive(Clone)]
+struct TabDrag {
+    id: TabId,
+    label: SharedString,
+    text: Hsla,
+    fill: Hsla,
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .max_w(px(TAB_MAX_WIDTH_PX))
+            .px(px(8.0))
+            .rounded(px(TAB_RADIUS_PX))
+            .bg(self.fill)
+            .text_color(self.text)
+            .text_size(px(TAB_FONT_SIZE_PX))
+            .line_height(px(TAB_LINE_HEIGHT_PX))
+            .truncate()
+            .child(self.label.clone())
+    }
 }
 
 /// Renders Conn's 44px right-panel glass header: open tabs, `+` add-panel launcher with
@@ -346,8 +375,8 @@ pub(crate) fn render_panel_header(
         .gap(px(4.0))
         .overflow_x_scroll();
 
-    for (idx, tab) in props.open_tabs.iter().enumerate() {
-        let active = tab == props.active_tab;
+    for (idx, (id, tab)) in props.open_tabs.iter().enumerate() {
+        let active = Some(id) == props.active_tab;
         let text_color = if active { fg } else { muted };
         let base_label = match tab {
             PanelSurface::Browser(id) => props
@@ -361,7 +390,7 @@ pub(crate) fn render_panel_header(
             _ => surface_label(tab, props.addons),
         };
         // The AX id stays `terminal`; only the title names the machine.
-        let ax_slug = surface_ax_slug(tab, &base_label);
+        let ax_slug = surface_ax_slug(id, tab, &base_label);
         let label = match tab {
             PanelSurface::Kind(RightPanelTab::Terminal) => {
                 super::terminal_target::header_title(&base_label, props.terminal_machine)
@@ -378,6 +407,7 @@ pub(crate) fn render_panel_header(
         // `PanelTabCloseButton`: the surface icon, swapped for an `X` while the tab is hovered.
         let close_slot = div()
             .id(SharedString::from(format!("right-panel-tab-close-{idx}")))
+            .test_support()
             .a11y_button(format!("panel.tab.{ax_slug}.close"), format!("Close {label}"))
             .relative()
             .flex()
@@ -389,11 +419,11 @@ pub(crate) fn render_panel_header(
             .cursor_pointer()
             .hover(move |s| s.bg(close_hover))
             .on_mouse_down(MouseButton::Left, {
-                let tab = tab.clone();
+                let id = id.clone();
                 move |_, window, cx| {
                     cx.stop_propagation();
                     if let Some(close) = &on_close {
-                        close(tab.clone(), window, cx);
+                        close(id.clone(), window, cx);
                     }
                 }
             })
@@ -426,6 +456,7 @@ pub(crate) fn render_panel_header(
             .id(SharedString::from(format!(
                 "right-panel-tab-{idx}-{ax_slug}"
             )))
+            .test_support()
             .a11y_tab(tab_ax_id, label.clone(), active)
             .group(group)
             .h(px(TAB_HEIGHT_PX))
@@ -445,18 +476,34 @@ pub(crate) fn render_panel_header(
                 el.hover(move |s| s.bg(highlight).text_color(fg))
             })
             .on_mouse_down(MouseButton::Left, {
-                let tab = tab.clone();
+                let id = id.clone();
                 move |_, window, cx| {
                     cx.stop_propagation();
-                    on_select(tab.clone(), window, cx);
+                    on_select(id.clone(), window, cx);
                 }
             })
             .on_mouse_down(MouseButton::Middle, {
-                let tab = tab.clone();
+                let id = id.clone();
                 move |_, window, cx| {
                     if let Some(close) = &on_close_middle {
-                        close(tab.clone(), window, cx);
+                        close(id.clone(), window, cx);
                     }
+                }
+            })
+            .on_drag(
+                TabDrag {
+                    id: id.clone(),
+                    label: label.clone().into(),
+                    text: fg,
+                    fill: highlight,
+                },
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
+            .drag_over::<TabDrag>(move |style, _, _, _| style.bg(highlight))
+            .on_drop({
+                let (id, on_move) = (id.clone(), callbacks.on_move_tab.clone());
+                move |drag: &TabDrag, window, cx| {
+                    on_move(drag.id.clone(), id.clone(), window, cx);
                 }
             })
             .child(close_slot)

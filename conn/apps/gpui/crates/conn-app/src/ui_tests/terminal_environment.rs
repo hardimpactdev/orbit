@@ -18,7 +18,7 @@ use super::{
 };
 use crate::live::RT;
 use crate::panels::terminal::TerminalPanel;
-use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalTarget};
+use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalStart, TerminalTarget};
 
 type Requests = std::sync::mpsc::Receiver<(String, Value)>;
 
@@ -102,6 +102,7 @@ fn target(environment: Option<&str>, thread: &str, cwd: &str, remote: bool) -> T
         folder: TerminalFolder::Unbound,
         label: environment.map(str::to_owned),
         remote,
+        start: TerminalStart::Start,
     }
 }
 
@@ -150,14 +151,17 @@ enum Control {
     Output(String),
     /// The shell exits.
     Exit,
+    /// The server starts over without the terminal, and closes every open socket.
+    Restart,
 }
 
-/// A loopback server that plays a terminal: it answers `terminal.attach` with a snapshot of the
+/// A loopback server that plays a terminal: like the real one it starts it for an attach that names
+/// a folder, and refuses one that names none when it has no terminal. It answers `terminal.attach` with a snapshot of the
 /// shell's history, then streams what `Control::Output` prints. It reports each `terminal.*`
 /// request with the number of the socket that sent it.
-struct ScriptedServer {
+pub(super) struct ScriptedServer {
     /// Where it listens, for an app that connects to it as its primary server.
-    url: url::Url,
+    pub(super) url: url::Url,
     connection: Connection,
     control: tokio::sync::broadcast::Sender<Control>,
     heard: std::sync::mpsc::Receiver<(usize, String, Value)>,
@@ -166,10 +170,10 @@ struct ScriptedServer {
 }
 
 impl ScriptedServer {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let (control, _) = tokio::sync::broadcast::channel::<Control>(16);
         let (heard_tx, heard) = std::sync::mpsc::channel();
-        let history = std::sync::Arc::new(std::sync::Mutex::new("agent$ ".to_owned()));
+        let history = std::sync::Arc::new(std::sync::Mutex::new(Some("agent$ ".to_owned())));
         let sockets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let addr = RT.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0")
@@ -217,6 +221,11 @@ impl ScriptedServer {
         }
     }
 
+    /// Its shell is gone, as after a restart of the server.
+    pub(super) fn lose_shell(&self) {
+        self.tell(Control::Restart);
+    }
+
     fn tell(&self, control: Control) {
         self.control
             .send(control)
@@ -224,7 +233,7 @@ impl ScriptedServer {
     }
 
     /// Every `terminal.*` request heard so far, as (socket number, tag, payload).
-    fn requests(&mut self) -> &[(usize, String, Value)] {
+    pub(super) fn requests(&mut self) -> &[(usize, String, Value)] {
         while let Ok(request) = self.heard.try_recv() {
             self.seen.push(request);
         }
@@ -260,7 +269,7 @@ async fn scripted_socket(
     sockets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mut control: tokio::sync::broadcast::Receiver<Control>,
     heard: std::sync::mpsc::Sender<(usize, String, Value)>,
-    history: std::sync::Arc<std::sync::Mutex<String>>,
+    history: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 ) {
     use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
     use futures::SinkExt as _;
@@ -289,14 +298,32 @@ async fn scripted_socket(
                         continue;
                     }
                     let _ = heard.send((socket, req.tag.clone(), req.payload.clone()));
-                    if req.tag == "terminal.attach" {
+                    let folder = req.payload.get("cwd").is_some();
+                    let screen = {
+                        let mut history = history.lock().expect("history");
+                        if history.is_none() && folder {
+                            *history = Some("agent$ ".to_owned());
+                        }
+                        history.clone()
+                    };
+                    if req.tag == "terminal.attach" && screen.is_none() {
+                        let refusal = serde_json::json!({
+                            "_tag": "TerminalSessionLookupError",
+                            "threadId": "thread-a", "terminalId": "term-1"
+                        });
+                        let reply = FromServer::Exit {
+                            request_id: req.id,
+                            exit: Exit::fail(refusal),
+                        };
+                        let _ = ws.send(Message::Text(encode_server_frame(&reply).into())).await;
+                    } else if req.tag == "terminal.attach" {
                         attach_id = Some(req.id.clone());
                         let snapshot = serde_json::json!({
                             "type": "snapshot",
                             "snapshot": {
                                 "threadId": "thread-a", "terminalId": "term-1",
                                 "cwd": "/srv/a", "worktreePath": null, "status": "running",
-                                "pid": 1, "history": history.lock().expect("history").clone(),
+                                "pid": 1, "history": screen,
                                 "exitCode": null, "exitSignal": null, "label": "zsh",
                                 "updatedAt": "2026-11-26T10:00:00.000Z"
                             }
@@ -316,8 +343,15 @@ async fn scripted_socket(
                     let _ = ws.close(None).await;
                     return;
                 }
+                Ok(Control::Restart) => {
+                    *history.lock().expect("history") = None;
+                    let _ = ws.close(None).await;
+                    return;
+                }
                 Ok(Control::Output(data)) => {
-                    history.lock().expect("history").push_str(&data);
+                    if let Some(history) = history.lock().expect("history").as_mut() {
+                        history.push_str(&data);
+                    }
                     if let Some(id) = attach_id.clone() {
                         let event = terminal_event("output", serde_json::json!({ "data": data }));
                         let _ = ws.send(chunk(id, event)).await;
@@ -462,6 +496,109 @@ fn a_dropped_connection_reattaches_the_same_terminal_and_never_restarts_it(
         !cx.read(|cx| panel.read(cx).exited_for_test()),
         "the terminal did not end"
     );
+}
+
+/// A Terminal tab another Mac opened joins the shell that runs. Once the server has none it says
+/// so and starts nothing, until the user asks for one here.
+#[gpui_kit::test]
+fn a_terminal_another_mac_opened_is_joined_and_never_started(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let panel = new_panel(cx);
+    let joined = |start| TerminalTarget {
+        start,
+        ..target(Some("agent"), "thread-a", "/srv/a", true)
+    };
+    show(
+        cx,
+        &panel,
+        joined(TerminalStart::Join),
+        Some(server.connection.clone()),
+    );
+    wait_until(cx, "the running shell", |cx| {
+        first_row(cx, &panel) == "agent$"
+    });
+
+    server.tell(Control::Restart);
+    wait_until(cx, "the refusal", |cx| failure(cx, &panel).is_some());
+    let heard = server.requests();
+    assert!(
+        heard
+            .iter()
+            .all(|(_, tag, payload)| tag == "terminal.attach" && payload.get("cwd").is_none()),
+        "nothing starts, writes to or closes a shell: {heard:?}"
+    );
+
+    // A tab that names another terminal asks the server for nothing at all.
+    let attaches = server.count("terminal.attach");
+    let mut elsewhere = joined(TerminalStart::Never);
+    elsewhere.key.thread = Some("thread-b".to_owned());
+    show(cx, &panel, elsewhere, Some(server.connection.clone()));
+    assert!(failure(cx, &panel).is_some());
+    assert_eq!(server.count("terminal.attach"), attaches);
+
+    show(
+        cx,
+        &panel,
+        joined(TerminalStart::Join),
+        Some(server.connection.clone()),
+    );
+    restart(cx, &panel);
+    wait_until(cx, "the shell the user asked for", |cx| {
+        first_row(cx, &panel) == "agent$"
+    });
+    assert_eq!(server.count("terminal.close"), 0, "there was none to end");
+
+    // Opening the terminal here after such a refusal starts it too.
+    let mut opened = joined(TerminalStart::Asked(1));
+    opened.key.thread = Some("thread-b".to_owned());
+    show(cx, &panel, opened, Some(server.connection.clone()));
+    assert_eq!(failure(cx, &panel), None);
+}
+
+/// One request starts one shell. When the server loses it, neither the reconnect, nor a new
+/// connection, nor drawing the terminal again starts another: the user asks for the next one.
+#[gpui_kit::test]
+fn a_reconnect_starts_no_shell_the_user_did_not_ask_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let panel = new_panel(cx);
+    let asked = |request| TerminalTarget {
+        start: TerminalStart::Asked(request),
+        ..target(Some("agent"), "thread-a", "/srv/a", true)
+    };
+    let folders = |server: &mut ScriptedServer| {
+        let heard = server.requests().iter();
+        let attaches = heard.filter(|(_, tag, _)| tag == "terminal.attach");
+        attaches
+            .filter(|(_, _, payload)| payload.get("cwd").is_some())
+            .count()
+    };
+    show(cx, &panel, asked(1), Some(server.connection.clone()));
+    wait_until(cx, "the shell", |cx| first_row(cx, &panel) == "agent$");
+    assert_eq!(folders(&mut server), 1);
+
+    server.tell(Control::Restart);
+    wait_until(cx, "the loss", |cx| failure(cx, &panel).is_some());
+    for _ in 0..20 {
+        show(cx, &panel, asked(1), Some(server.connection.clone()));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+    }
+    assert_eq!(folders(&mut server), 1, "nobody asked again");
+
+    // The same terminal over a renewed connection, from another server that has none either.
+    let mut renewed = ScriptedServer::start();
+    renewed.tell(Control::Restart);
+    show(cx, &panel, asked(1), Some(renewed.connection.clone()));
+    wait_until(cx, "the refusal", |cx| failure(cx, &panel).is_some());
+    assert_eq!(folders(&mut renewed), 0);
+
+    show(cx, &panel, asked(2), Some(renewed.connection.clone()));
+    wait_until(cx, "the shell asked for", |cx| {
+        first_row(cx, &panel) == "agent$"
+    });
+    assert_eq!(folders(&mut renewed), 1);
 }
 
 #[gpui_kit::test]
@@ -1104,6 +1241,7 @@ fn a_remote_bound_thread_sends_its_folder_unchanged_and_reattaches(cx: &mut Test
     assert!(!cx.read(|cx| panel.read(cx).checking_folder_for_test()));
     assert_eq!(failure(cx, &panel), None);
 
+    wait_until(cx, "the shell", |cx| first_row(cx, &panel) == "agent$");
     server.tell(Control::Drop);
     wait_until(cx, "the reattach", |_| server.count("terminal.attach") == 2);
     let attaches: Vec<Value> = server
@@ -1112,8 +1250,10 @@ fn a_remote_bound_thread_sends_its_folder_unchanged_and_reattaches(cx: &mut Test
         .filter(|(_, tag, _)| tag == "terminal.attach")
         .map(|(_, _, payload)| payload.clone())
         .collect();
+    assert_eq!(attaches[0]["cwd"], remote_folder, "forwarded unchanged");
+    // The shell is there, so the second one only joins it.
+    assert_eq!(attaches[1].get("cwd"), None);
     for attach in &attaches {
-        assert_eq!(attach["cwd"], remote_folder, "forwarded unchanged");
         assert_eq!(attach["threadId"], "thread-a");
         assert_eq!(attach["terminalId"], "term-1");
     }

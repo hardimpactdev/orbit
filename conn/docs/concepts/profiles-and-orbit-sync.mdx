@@ -3,7 +3,7 @@ title: "Profiles & Orbit Sync"
 description: "How crates/conn-orbit synchronizes workspaces, themes, desktop preferences, and web panels across Desktop and iPhone using WireGuard HTTPS, optimistic locking, and Orbit NATS WebSockets."
 ---
 
-When your Mac and iPhone belong to an **Orbit** tailnet, Conn keeps your **workspaces**, **themes**, **desktop preferences**, and **Orbit-hosted web panels** synchronized automatically without login passwords, static bearer tokens, or separate sync code for macOS vs. iOS.
+When your Mac and iPhone belong to an **Orbit** tailnet, Conn keeps your **workspaces**, **themes**, **desktop preferences**, **Orbit-hosted web panels**, and (on Macs) each **thread's right-panel tabs** synchronized automatically without login passwords, static bearer tokens, or separate sync code for macOS vs. iOS.
 
 All sync networking, optimistic merge rules, and realtime invalidation live in one GPUI-free crate: **`crates/conn-orbit`** (shared directly by `apps/gpui` and via UniFFI `crates/conn-ffi` by `apps/ios`).
 
@@ -42,6 +42,23 @@ The core that lets Macs share a thread's right-panel tabs is `crates/conn-state`
 - **Later merges:** each side keeps its own changes since the last shared state. A close beats an edit of the same tab. When both changed the same title or destination, the later writer wins. Moves of different tabs all count. Where moves contradict each other, the order shared first stands. A strip with tabs always has one selected.
 - **Missing is not closed:** only the thread's `closed` list closes a tab elsewhere.
 - **Full section:** a push evicts the threads that changed longest ago, then by id. Every device keeps the evicted tabs and shares them again only after another change to that thread. A thread that is too large waits the same way and does not hold up the others.
+
+### On a Mac
+
+`apps/gpui/crates/conn-app/src/app/tab_sync.rs` shares the tabs of every thread, whether the user or an agent changed them and whether the thread shows or not.
+
+- **What stays local:** the thread on screen, keyboard focus, whether the panel is open, its width, and the page itself. A thread that had no tabs here opens its panel with the new ones when the user next shows it.
+- **Following is not using:** a page that only went where another Mac moved it, or came back after a restart, does not share where it ended up. Its redirects, sign-in screens and late callbacks stay local until someone uses the page here. After a restart a browser tab opens where the tab points, not where its page had ended up. Until then agents also keep driving it on the Mac that has it, even while it shows on both.
+- **Only changes are news:** a page used on both Macs shares its address or title when that changes there. The strip shows whichever title changed last, so two Macs with different unread counts do not answer each other.
+- **Agent closes:** `conn_preview_close` closes a Browser or add-on tab on every Mac, whether its thread shows or not.
+- **Pull requests:** the tab goes to a pull request or back to its inbox with the page's own controls and with an agent's successful tool call. Only the last place counts for a Mac that shows it later.
+- **Terminals:** a Terminal tab from another Mac, from another Mac's selection or from a restart joins the shell that runs on the thread's server. When there is none it says so. Only asking for it on this Mac starts one: **Restart**, the `+` menu, the terminal drawer, or selecting a Terminal tab that was opened here. Each request starts one shell. When the server loses that shell, a reconnect says so instead of starting another.
+- **Unsaved text:** when another Mac closes or moves on a page that holds text typed or pasted here, from the page's own menu too, the page stays. A closed tab then belongs to this Mac alone and is gone after a restart. A moved one comes back where the other Mac took it, and goes there when the page moves on by itself. Pages with typed text are not among the hidden pages Conn closes to save memory. The Pull requests page decides itself: Conn asks it to go where the tab is, and it refuses while it holds a comment or an edit that is not sent, also after Conn restarted around it. Text in its search field holds nothing. It tells Conn when the text is gone, never what it says, and Conn asks again with the latest place. It decides the same way when another Mac closes the tab: the tab is closed everywhere else, and here once the page says that it holds nothing. What the page told Conn before closes nothing, and without its answer the tab stays.
+- **No thread selected:** tabs opened in an empty workspace belong to no thread and no profile. They stay on this Mac, are not shared and stay open when the profile changes. An add-on's page does not: each profile makes its own, with its own panel session, from its own registration, and gets it back, typed text included, while the tab is open. An add-on the profile lacks says so in its tab.
+- **Unavailable targets:** a tab whose add-on is missing, or whose address or path could not be shared, keeps its place and shows nothing. It works again once the target is there. An add-on's route is applied below the address this Mac has registered for it.
+- **Each profile has its own tabs and add-on pages:** binding another profile puts its own in place and keeps the current ones for when it is bound again. What a page does meanwhile, or an agent call that ends then, is not recorded in the other profile. The first profile a Mac binds takes the tabs it already had.
+- **Saved together:** `thread-panels.json` holds the tabs and what they last shared, so changes made offline survive a restart. A push is noted there before it goes out: when its answer is lost, the next read shows whether the Hub took it. Each push leaves a random mark among the `closed` ids of the threads it writes, and only that mark proves it arrived: a file has the same tab id on every Mac, so finding the tab proves nothing. A tab closed since then does not come back, and a tab another Mac opened alike stays. Tabs saved before they were shared bring their safe addresses along.
+- **`localhost` is each Mac's own:** a tab at a loopback address loads that address on the Mac that shows it.
 
 ## Realtime invalidation via Orbit NATS WSS
 
