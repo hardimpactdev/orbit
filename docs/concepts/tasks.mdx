@@ -189,7 +189,7 @@ The round invalidates the old head's approval for merging at once, and the new h
 
 ### A waiting task gives its room back
 
-Orbit parks an automated task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. The task stays `waiting_for_review` and keeps its checkout, branch and receipts.
+Orbit parks an automated task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. An approved draft whose CI still runs parks too, with status `reviewing`: only red CI wakes it. Otherwise the task stays `waiting_for_review`. It keeps its checkout, branch and receipts.
 
 An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt`, `turn_failed` or the `unsaved_work` of a handoff. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic retry of a stalled or failed turn, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
 

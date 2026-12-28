@@ -107,6 +107,10 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "created_at": n.created_at,
         "nats_key": n.nats_key,
         "seal_key": n.seal_key,
+        // What the agent last said it can do, and the Hub key it last said it pinned: an agent without `hub_key.pin`
+        // cannot pin one, unlike one that has yet to.
+        "capabilities": state.node_states.known_roles(&n.name).capabilities,
+        "hub_public_key": state.presence.last_agent(&n.name).and_then(|agent| agent.hub_public_key),
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
         "wireguard_ip": n.wireguard_ip,
@@ -957,6 +961,7 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
         "online": state.presence.is_online(&n.name),
         "nats_url": state.broker.agent_url(),
         "subject_prefix": state.subject_prefix.as_ref(),
+        "hub_public_key": db::hub_key::public_key().await?,
     })))
 }
 
@@ -1058,6 +1063,7 @@ async fn self_enroll(
             "agent": updated.agent,
             "nats_url": state.broker.agent_url(),
             "subject_prefix": state.subject_prefix.as_ref(),
+            "hub_public_key": db::hub_key::public_key().await?,
         }),
         &nats_seed,
     ))
@@ -1955,6 +1961,53 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn node_views_tell_a_pinned_hub_key_from_an_unpinned_and_an_unable_agent(
+        app: Application,
+    ) {
+        use orbit_hub_test_support::HubRequests as _;
+
+        let state = laravel::container::resolve::<crate::AppState>()
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let key = "A".repeat(43);
+        let pins = [orbit_proto::HUB_KEY_PIN_CAPABILITY];
+        for (name, capabilities, pinned) in [
+            ("old", &[][..], None),
+            ("unpinned", &pins[..], None),
+            ("pinned", &pins[..], Some(key)),
+        ] {
+            crate::db::insert_node(name, "10.0.0.1", &[], now)
+                .await
+                .unwrap();
+            let mut beat = crate::presence::test_beat(name);
+            beat.hub_public_key.clone_from(&pinned);
+            state.presence.test_put(beat, now);
+            state.node_states.record_known_roles(
+                name,
+                orbit_proto::state::KnownRoles {
+                    capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+                    ..Default::default()
+                },
+            );
+            let shown = app.get(format!("/api/v1/nodes/{name}")).await;
+            shown.assert_ok();
+            let shown: serde_json::Value = shown.json();
+            let listed: serde_json::Value = app.get("/api/v1/nodes").await.json();
+            let listed = listed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["name"] == name)
+                .unwrap();
+            for view in [&shown["data"], listed] {
+                assert_eq!(view["capabilities"], json!(capabilities), "{view}");
+                assert_eq!(view["hub_public_key"], json!(pinned), "{view}");
+            }
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn whoami_and_self_enroll_work_for_linux_and_macos_peers(app: Application) {
         use orbit_hub_test_support::HubRequests as _;
         use std::net::Ipv4Addr;
@@ -2001,6 +2054,8 @@ mod tests {
         assert_eq!(who_json["data"]["ip"], "10.44.0.42");
         assert_eq!(who_json["data"]["platform"], "macos");
         assert_eq!(who_json["data"]["agent"], false);
+        let hub_key = crate::db::hub_key::public_key().await.unwrap();
+        assert_eq!(who_json["data"]["hub_public_key"], hub_key);
         // An env-only Hub tells peers the agent URL it always did.
         assert_eq!(who_json["data"]["nats_url"], "nats://127.0.0.1:4222");
 
@@ -2029,6 +2084,7 @@ mod tests {
             assert_eq!(enrolled_json["data"]["node"], name);
             assert_eq!(enrolled_json["data"]["agent"], true);
             assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
+            assert_eq!(enrolled_json["data"]["hub_public_key"], hub_key);
             let seed = enrolled_json["credentials"]["nats_seed"].as_str().unwrap();
             assert!(seed.starts_with("SU"), "{name}");
             let stored = crate::db::get_node(name).await.unwrap().unwrap();

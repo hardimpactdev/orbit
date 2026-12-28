@@ -2238,4 +2238,19 @@ mod tests {
                 .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
+
+    #[laravel::test(app = testing)]
+    async fn agent_assets_have_no_route_at_the_former_path(app: Application) {
+        record_serving().await;
+        let commit = "a".repeat(40);
+        for path in [
+            format!("{commit}?platform=darwin-arm64"),
+            format!("{commit}/download?platform=darwin-arm64"),
+        ] {
+            app.get(format!("/api/v1/gateway/agent-assets/{path}"))
+                .with_ip(SERVING_IP)
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+        }
+    }
 }

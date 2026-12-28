@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn codes() {
-        assert_eq!(suggest_code("orbit-gateway", &[]).unwrap(), "ORB");
+        assert_eq!(suggest_code("orbit-hub", &[]).unwrap(), "ORB");
         assert_eq!(suggest_code("a1", &[]).unwrap(), "AXX");
         assert_eq!(suggest_code("orbit", &["ORB".into()]).unwrap(), "AAA");
         assert_eq!(

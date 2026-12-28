@@ -81,6 +81,10 @@ struct State {
     fail_next_start: Option<String>,
     /// When set, the next `POST .../exec` whose `argv[0]` matches returns `status_code: 103` on `/wait`.
     timeout_next_exec_argv0: Option<String>,
+    /// When set, the next exec with this `argv[0]` never gets its standard output websocket's handshake answered.
+    mute_next_exec_argv0: Option<String>,
+    /// The execs whose standard output websocket stays unanswered, by id.
+    muted: Vec<String>,
     /// When true, `DELETE /1.0/instances/...` fails with HTTP 500 instead of deleting the document.
     fail_instance_deletes: bool,
     /// How the next request of this method and path fails, once.
@@ -204,6 +208,8 @@ impl Fake {
             exec_stdins: Vec::new(),
             fail_next_start: None,
             timeout_next_exec_argv0: None,
+            mute_next_exec_argv0: None,
+            muted: Vec::new(),
             fail_instance_deletes: false,
             fail_next: None,
         }));
@@ -402,6 +408,16 @@ impl Fake {
     /// Panics if the internal mutex is poisoned.
     pub fn timeout_next_exec(&self, argv0: impl Into<String>) {
         self.state.lock().expect("state").timeout_next_exec_argv0 = Some(argv0.into());
+    }
+
+    /// Makes the next exec whose `argv[0]` is `argv0` stall while it connects: its standard output websocket gets no
+    /// handshake, so the command never starts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn mute_next_exec(&self, argv0: impl Into<String>) {
+        self.state.lock().expect("state").mute_next_exec_argv0 = Some(argv0.into());
     }
 
     /// Makes subsequent `DELETE /1.0/instances/...` calls fail with HTTP 500 instead of removing
@@ -1343,6 +1359,10 @@ fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
         json!({"status": "Success", "status_code": 200, "metadata": {"return": reply.code}})
     };
     let (id, operation) = next_operation(state, wait_body);
+    if state.mute_next_exec_argv0.is_some() && state.mute_next_exec_argv0.as_ref() == argv.first() {
+        state.mute_next_exec_argv0 = None;
+        state.muted.push(id.clone());
+    }
     let mut fds = serde_json::Map::new();
     for (fd, channel) in [
         ("control", Channel::Control),
@@ -1396,6 +1416,11 @@ fn websocket(mut stream: UnixStream, target: &str, key: Option<String>, state: &
         let _ = stream.write_all(b"HTTP/1.0 404 X\r\nContent-Length: 0\r\n\r\n");
         return;
     };
+    if channel == Channel::Stdout && state.lock().expect("state").muted.contains(&id) {
+        // Until the client gives up.
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        return;
+    }
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     let _ = write!(
         stream,

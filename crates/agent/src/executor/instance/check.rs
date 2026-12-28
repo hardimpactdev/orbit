@@ -37,7 +37,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The command's launcher: `$1` is the runtime's login-shell file; the command travels over stdin and runs in a child,
 /// with its standard error in its standard output, and its status is the launcher's.
-const LAUNCH: &str = r#"
+pub(super) const LAUNCH: &str = r#"
 IFS= read -r -d '' script || :
 code=0
 (
@@ -240,13 +240,13 @@ impl Steps for Instance<'_> {
 
 /// The runtime's login-shell file in the container, which `roles::instances` writes beside its systemd
 /// `DefaultEnvironment` drop-in.
-fn runtime_profile(prefix: &str) -> String {
+pub(super) fn runtime_profile(prefix: &str) -> String {
     format!("/etc/profile.d/90-{prefix}-runtime.sh")
 }
 
-/// `runuser` into `agent` with its groups and a fresh environment of Conn Server's unit variables and `agent`'s names,
-/// then `/bin/bash -ec script args`.
-fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
+/// `runuser` into `agent` with its groups and a fresh environment of Conn Server's unit variables and `agent`'s names.
+/// The program to run follows.
+pub(super) fn agent_prefix() -> Vec<String> {
     let mut argv: Vec<String> = [RUNUSER, "-u", "agent", "--", "/usr/bin/env", "-i"]
         .map(str::to_owned)
         .into();
@@ -260,6 +260,12 @@ fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
             ])
             .map(|(key, value)| format!("{key}={value}")),
     );
+    argv
+}
+
+/// [`agent_prefix`], then `/bin/bash -ec script args`.
+pub(super) fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = agent_prefix();
     argv.extend(["/bin/bash", "-ec", script].map(str::to_owned));
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
     argv
@@ -319,7 +325,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
 }
 
 /// The last `limit` bytes of the output.
-fn output_tail(reader: &mut dyn BufRead, limit: usize) -> io::Result<Vec<u8>> {
+pub(super) fn output_tail(reader: &mut dyn BufRead, limit: usize) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(limit.min(OUTPUT_BYTES));
     let mut chunk = [0; 8192];
     loop {

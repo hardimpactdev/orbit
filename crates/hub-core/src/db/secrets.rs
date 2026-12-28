@@ -37,6 +37,7 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("github_oauth_states", &[Text("pkce_verifier")]),
     EncryptedTable::new("fleet_ca", &[Text("private_key")]),
     EncryptedTable::new("node_pki", &[Text("private_key")]),
+    EncryptedTable::new("hub_signing_key", &[Text("private_key")]),
     EncryptedTable::new("project_schedules", &[Json("spec")]),
     EncryptedTable::new("apt_repositories", &[Json("auth")]),
     EncryptedTable::new("processes", &[Json("spec")]),
@@ -375,6 +376,42 @@ mod tests {
         }));
     }
 
+    /// The nodes pinned the Hub's public key: a rotation keeps the signing key behind it.
+    #[test]
+    fn the_hub_signing_key_moves_to_the_new_key_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let first = hub(&path, &old, None);
+        let pinned = laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            db::hub_key::public_key().await.unwrap()
+        }));
+
+        // The new key alone neither reads the signing key nor makes another.
+        let without_old = hub(&path, &new, None);
+        laravel::testing::__run(without_old.scope(async || {
+            assert!(db::hub_key::public_key().await.is_err());
+        }));
+
+        let rotated = hub(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert_eq!(reencrypt().await.unwrap(), 1);
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = hub(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            assert_eq!(db::hub_key::public_key().await.unwrap(), pinned);
+            let key = db::hub_key::signing_key().await.unwrap();
+            assert_eq!(
+                orbit_proto::bulk::parse_hub_key(&pinned),
+                Some(key.verifying_key().to_bytes())
+            );
+        }));
+    }
+
     #[test]
     fn a_rotated_key_still_reads_and_the_values_move_to_the_new_key() {
         let dir = std::env::temp_dir().join(format!("orbit-hub-rotate-{}", std::process::id()));
@@ -546,7 +583,7 @@ mod tests {
             crate::db::instances::save_setup_steps(p, &[setup])
                 .await
                 .unwrap();
-            let spec = sdb::ProjectScheduleSpec {
+            let spec = sdb::ProjectScheduleSpec::Command {
                 command: "z".into(),
                 calendar: "daily".into(),
                 timeout_seconds: 1,

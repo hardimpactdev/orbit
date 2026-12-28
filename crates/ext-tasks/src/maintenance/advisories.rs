@@ -119,7 +119,7 @@ async fn lookup_at(url: &str, packages: &[Package]) -> HostResult<Vec<Option<BTr
     }
 
     let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(8))
-        .user_agent("orbit-gateway")
+        .user_agent("orbit-hub")
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|_| unavailable())?;

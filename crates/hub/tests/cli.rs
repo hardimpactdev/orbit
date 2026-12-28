@@ -19,6 +19,11 @@ fn key(byte: u8) -> String {
 /// Runs `orbit-hub` in `dir` with a configuration that boots as far as the migrations, on a database that does not
 /// exist yet. Nothing listens at its NATS URL.
 fn orbit_hub(dir: &Path, args: &[OsString]) -> Output {
+    orbit_hub_with(dir, args, &[])
+}
+
+/// [`orbit_hub`] with more settings.
+fn orbit_hub_with(dir: &Path, args: &[OsString], settings: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_orbit-hub"))
         .args(args)
         .current_dir(dir)
@@ -29,6 +34,7 @@ fn orbit_hub(dir: &Path, args: &[OsString]) -> Output {
         .env("ORBIT_NATS_SEED", key(7))
         .env("ORBIT_NATS_URL", "nats://127.0.0.1:1")
         .env("ORBIT_WIREGUARD_CIDR", "10.44.0.0/24")
+        .envs(settings.iter().copied())
         .output()
         .unwrap()
 }
@@ -71,4 +77,91 @@ fn bare_and_serve_boot_and_migrate() {
         assert!(!output.status.success(), "{args:?}: {output:?}");
         assert!(dir.path().join("orbit.db").exists(), "{args:?}: {output:?}");
     }
+}
+
+/// `fleet-ca` on the stopped database of an earlier Hub, with only the settings it needs, leaves the upgrade to the Hub.
+/// So the Hub's own Agent pins, desired and confirmed, still move when it starts with its release origin.
+#[test]
+fn fleet_ca_leaves_the_upgrade_of_an_existing_database_to_the_hub() {
+    use orbit_hub_core::{app::agent_slot_migration::RENAMES, db::hub_names};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orbit.db");
+    let show = || {
+        let output = orbit_hub(dir.path(), &["fleet-ca".into(), "show".into()]);
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let made = orbit_hub(dir.path(), &["fleet-ca".into(), "generate".into()]);
+    assert!(made.status.success(), "a new database: {made:?}");
+
+    let own = |api: &str| {
+        let commit = "a".repeat(40);
+        format!("https://releases.example.com/api/v1/{api}/agent-assets/{commit}/download")
+    };
+    let mirror = own("gateway").replace("releases.example.com", "mirror.example");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    for (_, undo) in RENAMES {
+        db.execute_batch(undo).unwrap();
+    }
+    let forgotten = db
+        .execute(
+            "DELETE FROM migrations WHERE migration = ?1",
+            [hub_names::MIGRATION],
+        )
+        .unwrap();
+    assert_eq!(forgotten, 1);
+    for (node, url) in [("own", own("gateway")), ("mirror", mirror.clone())] {
+        db.execute(
+            "INSERT INTO nodes (name, host, created_at) VALUES (?1, '10.0.0.1', 't')",
+            [node],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tools (node, manager, package, status, release, confirmed_intent, created_at, updated_at)
+             VALUES (?1, 'agent', 'orbit-agent', 'installed', json_object('url', ?2, 'source', ?2),
+                json_object('release', json_object('url', ?2)), 't', 't')",
+            [node, &url],
+        )
+        .unwrap();
+    }
+    let pins = || -> Vec<[String; 3]> {
+        db.prepare(
+            "SELECT release ->> '$.url', release ->> '$.source', confirmed_intent ->> '$.release.url'
+             FROM tools ORDER BY node DESC",
+        )
+        .unwrap()
+        .query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let upgraded = || -> bool {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM migrations WHERE migration = ?1)",
+            [hub_names::MIGRATION],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let before = pins();
+
+    assert_eq!(show(), made.stdout);
+    assert!(!upgraded(), "the command leaves the database as it was");
+    assert_eq!(pins(), before);
+
+    // Without a broker the boot ends once the Hub has migrated.
+    let origin = ("ORBIT_HUB_RELEASE_URL", "https://releases.example.com");
+    let output = orbit_hub_with(dir.path(), &["serve".into()], &[origin]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(upgraded(), "{output:?}");
+    assert_eq!(
+        pins(),
+        [
+            [own("hub"), own("gateway"), own("hub")],
+            [mirror.clone(), mirror.clone(), mirror],
+        ]
+    );
+    assert_eq!(show(), made.stdout);
 }

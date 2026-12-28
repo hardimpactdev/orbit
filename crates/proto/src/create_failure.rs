@@ -2,7 +2,8 @@
 
 use crate::{ACTION_FAILED, ActionError};
 
-/// The create phases that end before the Project's checkout. Nothing of the Project ran yet, so a failure is the node's.
+/// The create phases before the Project's checkout whose failures can confirm a cause: nothing of the Project ran yet, so
+/// a failure is the node's. A container that runs but gets or keeps no address (`address`, `pin`) confirms nothing.
 const NODE_PHASES: [&str; 2] = ["container", "access"];
 
 /// The failed step of an action whose failure site read that the node lacks the seed snapshot itself. Its code alone,
@@ -105,6 +106,8 @@ mod tests {
             ActionError::coded("instance.replica_capacity", "unknown").in_phase("container"),
             ActionError::coded("instance.replica_conflict", "other").with_step(SNAPSHOT_MISSING),
             ActionError::coded("params.steps", "bad step"),
+            plain("address", "incus.operation_failed: no lease"),
+            plain("pin", "incus.operation_failed: device"),
             plain("checkout", "the origin has no branch main"),
             plain("steps", "incus.operation_failed: step"),
             ActionError::coded("instance.setup_step_failed", "exit 1").in_phase("steps"),

@@ -91,6 +91,7 @@ test(
           expect(ok("POST", own + "/hourly-a/enable").data).toMatchObject({ enabled: true, timers: [] });
         });
         const good = { name: "other", environments: ["development"], spec: spec("true") };
+        const operation = (bad = {}) => ({ name: "other", target_kind: "operation", spec: { operation: "provider.check", calendar: "daily", ...bad } });
         refuse(
           [
             [409, "project_schedule.name_taken", "POST", own, { ...good, name: "hourly-a" }],
@@ -107,6 +108,11 @@ test(
             [404, "not_found", "POST", "/projects/no-such-project/schedules", good],
             ...[{ environments: [] }, { environments: ["staging"] }, { environments: ["development", "development"] }, { name: "Bad_Name" }, { spec: spec("true", "0 3 * * *") }, { spec: spec("true", "daily", 0) }, { target_kind: "task" }].map(
               (bad) => [422, "validation.failed", "POST", own, { ...good, ...bad }] as [number, string, string, string, object],
+            ),
+            // The Hub starts an operation itself, only an allowed one, and only for the Project it belongs to.
+            [409, "provider.check_project_ineligible", "POST", own, operation()],
+            ...[{ operation: "node.remove" }, { calendar: "*:0/15" }, { command: "true" }].map(
+              (bad) => [422, "validation.failed", "POST", own, operation(bad)] as [number, string, string, string, object],
             ),
           ],
           () => ok("GET", own).data,

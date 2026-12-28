@@ -359,7 +359,6 @@ async fn rolls_out_combined_agent_only_and_hub_only_releases(app: Application) {
     let fleet = &status["data"]["fleet"];
     assert_eq!(fleet["last_rolled_out_hub_sha"], NEXT);
     assert_eq!(fleet["latest"]["hub_sha"], NEXT);
-    assert!(fleet["latest"].get("gateway_sha").is_none());
     assert_eq!(fleet["last_rolled_out_agent_sha"], NEXT);
     assert_eq!(fleet["latest"]["operation_id"], id.to_string());
     assert_eq!(fleet["latest"]["status"], "succeeded");
@@ -3059,7 +3058,7 @@ async fn a_restart_between_attempts_resumes_from_the_stored_retry_time(app: Appl
 #[laravel::test(app = testing)]
 async fn a_rollout_stored_before_retries_still_reads(_app: Application) {
     let stored = json!({
-        "status": "failed", "operation_id": null, "gateway_sha": HUB, "agent_sha": AGENT,
+        "status": "failed", "operation_id": null, "hub_sha": HUB, "agent_sha": AGENT,
         "nodes": ["prod1"], "started_at": Utc::now(), "finished_at": Utc::now(),
         "error_code": "tool.agent_health_check_failed", "message": "failed",
     });

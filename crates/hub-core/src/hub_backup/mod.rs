@@ -298,8 +298,7 @@ pub struct Manifest {
     pub integrity_check: String,
     /// Always [`CIPHER`].
     pub cipher: String,
-    /// The Hub version that took the snapshot. A manifest from before the rename calls it `gateway_version`.
-    #[serde(alias = "gateway_version")]
+    /// The Hub version that took the snapshot.
     pub hub_version: String,
     /// The serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`) the snapshot was taken
     /// on, so a restore compares it with the new host instead of guessing. `None` when the Hub

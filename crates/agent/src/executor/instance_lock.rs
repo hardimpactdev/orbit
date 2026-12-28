@@ -28,7 +28,7 @@ static HELD: LazyLock<Held> = LazyLock::new(|| Held {
 
 /// The Instance whose state the order mutates: lifecycle, power, transfer, setup, mail, environment/access changes
 /// (including release environment refreshes), `schedule.*` changes, and `process.*` changes of an Instance's Process.
-/// None for reads and node-owned Processes.
+/// None for reads, node-owned Processes and `instance.exec`, which takes its own bounded hold ([`hold_within`]).
 pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
     let changes = matches!(
         kind,
@@ -102,6 +102,21 @@ pub fn hold(id: u64) -> Guard {
         id,
         previous,
         record_activity: true,
+    }
+}
+
+/// Holds Instance `id` once no other order does, or answers `None` when one still does after `limit`.
+pub fn hold_within(id: u64, limit: Duration) -> Option<Guard> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(guard) = try_hold(id) {
+            return Some(guard);
+        }
+        let ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(ids.get(&id), Some(Activity::Held)) {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            drop(HELD.freed.wait_timeout(ids, left));
+        }
     }
 }
 
@@ -262,6 +277,23 @@ mod tests {
             None
         );
         assert_eq!(instance_of(action::INSTANCE_LOGS, &i), None);
+    }
+
+    #[test]
+    fn a_bounded_hold_gives_up_on_a_long_order_and_takes_a_freed_instance() {
+        // `instance.exec` takes this hold itself, so dispatch does not wait for it.
+        assert_eq!(
+            instance_of(action::INSTANCE_EXEC, &json!({"instance_id": 7})),
+            None
+        );
+        let id = 900_007;
+        let order = hold(id);
+        assert!(hold_within(id, Duration::from_millis(50)).is_none());
+        let waiting =
+            std::thread::spawn(move || hold_within(id, Duration::from_secs(30)).is_some());
+        std::thread::sleep(Duration::from_millis(50));
+        drop(order);
+        assert!(waiting.join().unwrap());
     }
 
     #[test]

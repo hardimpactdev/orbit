@@ -261,7 +261,7 @@ fn changes(body: &Value) -> Result<(Vec<Change>, Vec<Lookup>)> {
         v.fail(
             "sections",
             format!(
-                "Unknown section: {}. A section is workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels, or devices.<type>.",
+                "Unknown section: {}. A section is workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels, threadTabs, or devices.<type>.",
                 unknown.join(", ")
             ),
         );

@@ -4058,7 +4058,6 @@ pub(super) mod tests {
 
     /// Runs [`SERVICE_ENVIRONMENT_SCRIPT`] against a live process that holds `quic` in its environment.
     pub(in super::super) fn live_environment_is_current(quic: Option<&str>) -> bool {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = "/opt/orbit-runtime";
         let mut server = std::process::Command::new("/bin/sleep");
         server
@@ -4070,14 +4069,16 @@ pub(super) mod tests {
             server.env("CONN_QUIC", value);
         }
         let mut server = server.spawn().unwrap();
-        let bin = tempfile::tempdir().unwrap();
-        let systemctl = bin.path().join("systemctl");
-        std::fs::write(&systemctl, format!("#!/bin/sh\necho {}\n", server.id())).unwrap();
-        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A function, not a file on `PATH`: a parallel test's fork can hold a new file open for writing, and the shell
+        // then skips it as busy and asks the host's own `systemctl`.
+        let stub = format!("systemctl() {{ echo {}; }}", server.id());
         let answer = service_environment_with(root, |argv| {
-            let out = std::process::Command::new(argv[0])
-                .args(&argv[1..])
-                .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            let [shell, flag, script, args @ ..] = argv else {
+                panic!("not a shell script: {argv:?}");
+            };
+            let out = std::process::Command::new(shell)
+                .args([*flag, &format!("{stub}\n{script}")])
+                .args(args)
                 .output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {

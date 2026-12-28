@@ -28,7 +28,9 @@ sequenceDiagram
     %%> - when the node comes online or its agent restarts, Orbit reconciles active turns and checks each open task on that node for parking again
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
     alt automated task with no attention flag
-      G->>D: Require waiting_for_review on the approved published head<br/>no feedback pending
+      G->>D: Require the approved published head<br/>waiting_for_review with no feedback pending · or a draft without a CI result
+      %%> Checks:
+      %%> - a draft parks once its reviewer approved and its turn ended, while hosted CI still runs. A change request or red CI, also one recorded before every check ended, keeps it awake for the repair. Green CI marks it Ready through GitHub without a wake
     else automated task with attention
       G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>turn_failed, missing_receipt or handoff unsaved_work
     end

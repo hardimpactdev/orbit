@@ -130,6 +130,20 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         expect(outcome(await converge(name, {}), name).status).toBe("unchanged");
         expect(serving()).toBe(steady);
 
+        // As a Node from before the pin: its agent runs without one, and a converge pins the Hub's key in place.
+        const env = "/etc/orbit/agent.env";
+        const { hub_public_key: pinned, nats_key: credentials } = node(name);
+        expect(pinned).toMatch(/^[\w-]{43}$/);
+        script(w, name, `sed -i '/^ORBIT_HUB_PUBLIC_KEY=/d' ${env}; systemctl restart orbit-agent`);
+        await until("a report without a pinned Hub key", 60, () => node(name).hub_public_key === null);
+        await online(name);
+        expect(node(name).capabilities).toContain("hub_key.pin");
+        expect(outcome(await converge(name, {}), name).status).toBe("converged");
+        await until("the pinned Hub key", 60, () => node(name).hub_public_key === pinned);
+        expect(script(w, name, `grep ^ORBIT_HUB_PUBLIC_KEY= ${env}`)).toBe("ORBIT_HUB_PUBLIC_KEY=" + pinned);
+        expect(node(name).nats_key).toBe(credentials);
+        expect(serving()).toBe(steady);
+
         const unit = sum(caddy);
         exec(w, name, ["tee", "-a", caddy], "# proof operator edit\n");
         await health(name, "drifted");

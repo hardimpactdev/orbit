@@ -242,6 +242,9 @@ pub struct AgentState {
     pub install: Option<crate::InstallRecord>,
     /// The public half of the node's seal key (base64 X25519).
     pub seal_key: String,
+    /// The Hub's ed25519 public key the agent pinned, unpadded base64url ([`crate::Heartbeat::hub_public_key`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_public_key: Option<String>,
 }
 
 impl Serialize for NodeState {
@@ -1050,6 +1053,7 @@ mod tests {
                 at: started_at,
             }),
             seal_key: "base64-seal-key".into(),
+            hub_public_key: Some("A".repeat(43)),
         });
         s.boot_id = Some(boot_id);
         s.seq = 7;
@@ -1060,6 +1064,14 @@ mod tests {
         assert_eq!(report["agent"]["version"], "0.1.0");
         assert_eq!(report["agent"]["runtime_version"], "v42");
         assert_eq!(report["agent"]["seal_key"], "base64-seal-key");
+        assert_eq!(report["agent"]["hub_public_key"], "A".repeat(43));
+        let mut unpinned = report.clone();
+        unpinned["agent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hub_public_key");
+        let unpinned: NodeState = serde_json::from_value(unpinned).unwrap();
+        assert_eq!(unpinned.agent.unwrap().hub_public_key, None);
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 

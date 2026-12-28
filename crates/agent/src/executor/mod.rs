@@ -5,6 +5,7 @@
 //! action module and add one arm to `dispatch`.
 
 pub(crate) mod accounts;
+mod bulk;
 pub mod bus;
 pub mod calls;
 mod cancellation;
@@ -36,7 +37,8 @@ pub mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
+use orbit_proto::{ActionError, ActionRequest, ActionResult, action, phases::Phases};
+use serde_json::Value;
 
 use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
@@ -90,6 +92,8 @@ pub struct Context {
     pub deferred_conn_servers: std::sync::Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
     /// Wakes the event-driven WireGuard LAN peer controller after `node.wireguard_converge`.
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
+    /// The Hub's public key this node pinned. The observer reports it.
+    pub hub_key: orbit_agent::lane::HubKey,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -114,18 +118,13 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let _span = create.then(|| {
         tracing::info_span!("create", instance = req.params["instance_id"].as_u64()).entered()
     });
-    let start = std::time::Instant::now();
-    let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
-    if create {
-        tracing::info!(
-            instance_lock_ms = start.elapsed().as_millis(),
-            "create lock acquired"
-        );
-    } else if req.kind == action::INSTANCE_DESTROY {
-        tracing::info!(order = %req.id, instance_id = req.params["instance_id"].as_u64(), phase = "lock", elapsed_ms = start.elapsed().as_millis(), "instance.destroy");
-    }
-    let result = match req.kind.as_str() {
+    let phases = Phases::default();
+    let _instance = phases.time("lock", || {
+        instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold)
+    });
+    let mut result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
+        action::INSTANCE_EXEC => instance::exec::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
@@ -139,7 +138,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_APT_UPGRADE => {
             crate::host_maintenance::upgrade(&req.params).map_err(ActionError::from)
         }
-        action::NODE_CONVERGE => converge::converge(ctx, &req.params).map_err(ActionError::from),
+        action::NODE_CONVERGE => converge::converge(ctx, &req.params),
         action::CONN_MESSAGE => message::send(ctx, &req.params),
         action::PKI_RENEW => pki::renew(ctx, &req.params).map_err(ActionError::from),
         action::CLUSTER_ROUTER_PREPARE => pki::prepare(ctx, &req.params).map_err(ActionError::from),
@@ -333,34 +332,38 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 .with_code("action.unknown"))
         }
     };
-    // A failed order may still have started or removed a container.
-    if matches!(
-        req.kind.as_str(),
-        action::INSTANCE_CREATE
-            | action::INSTANCE_DESTROY
-            | action::INSTANCE_DEPLOY
-            | action::INSTANCE_ROLLBACK
-            | action::INSTANCE_TRANSFER_EXPORT
-            | action::INSTANCE_TRANSFER_IMPORT
-            | action::INSTANCE_TRANSFER_RESTORE
-            | action::INSTANCE_SPLIT_WORKER_PREPARE
-            | action::INSTANCE_SPLIT_WEB_DEPLOY
-            | action::INSTANCE_SPLIT_WORKER_CUTOVER
-            | action::NODE_CONVERGE
-    ) {
-        let refresh = std::time::Instant::now();
-        roles::egress::owners::refresh(&ctx.roles);
-        if create {
-            tracing::info!(
-                owner_ms = refresh.elapsed().as_millis(),
-                action_ms = start.elapsed().as_millis(),
-                "create refreshed"
-            );
-        } else if req.kind == action::INSTANCE_DESTROY {
-            tracing::info!(order = %req.id, phase = "egress", elapsed_ms = refresh.elapsed().as_millis(), "instance.destroy");
-        }
+    match instance::owner_refresh(&ctx.roles, &req.kind, &req.params, result.is_ok()) {
+        instance::OwnerRefresh::Skip => {}
+        instance::OwnerRefresh::Instance { project, name } => phases.time("egress", || {
+            roles::egress::owners::refresh_instance(&ctx.roles, &project, &name);
+        }),
+        instance::OwnerRefresh::Full => phases.time("egress", || {
+            roles::egress::owners::refresh(&ctx.roles);
+        }),
+    }
+    if create || req.kind == action::INSTANCE_DESTROY {
+        add_order_phases(&mut result, req, &phases);
     }
     finalize(req.id, &req.kind, result)
+}
+
+/// Adds the phases around an order's work, its wait for the Instance (`lock`) and the egress refresh after it, to the
+/// phases it answers.
+fn add_order_phases(result: &mut Result<Value, ActionError>, req: &ActionRequest, phases: &Phases) {
+    match result {
+        Ok(answer) => {
+            phases.merge(&answer["phases"]);
+            answer["phases"] = phases.to_value();
+        }
+        Err(error) => tracing::info!(
+            order = %req.id,
+            kind = req.kind,
+            instance_id = req.params["instance_id"].as_u64(),
+            code = error.code(),
+            phases = %phases.to_value(),
+            "instance order failed"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +432,7 @@ pub(crate) mod tests {
                 orbit_agent::conn_guest::DeferredConnServerSet::default(),
             ),
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
+            hub_key: Default::default(),
         }
     }
 
@@ -454,6 +458,26 @@ pub(crate) mod tests {
         );
         assert!(res.output["agent_uptime_secs"].is_number());
         assert!(res.error.is_none());
+    }
+
+    #[test]
+    fn an_orders_lock_and_egress_join_the_phases_it_answers() {
+        let phases = Phases::default();
+        phases.time("lock", || ());
+        phases.time("egress", || ());
+        let container = json!({"state": "done", "seconds": 1.0, "ms": 1000});
+        let answer = json!({"removed": true, "phases": {"container": container}});
+        let mut result = Ok(answer);
+        add_order_phases(&mut result, &req(action::INSTANCE_DESTROY), &phases);
+        let answer = result.unwrap();
+        assert_eq!(answer["removed"], true);
+        assert_eq!(answer["phases"]["container"], container);
+        for phase in ["lock", "egress"] {
+            assert!(answer["phases"][phase]["ms"].is_u64(), "{phase}");
+        }
+        let mut failed = Err(ActionError::coded("instance.nested_detach_unsafe", "no"));
+        add_order_phases(&mut failed, &req(action::INSTANCE_DESTROY), &phases);
+        assert_eq!(failed.unwrap_err().code(), "instance.nested_detach_unsafe");
     }
 
     fn req_with(kind: &str, params: serde_json::Value) -> ActionRequest {

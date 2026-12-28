@@ -29,6 +29,8 @@
       "    G->>D: Delete Project schedule<br/>project_schedules",
       "    %%> What it does:",
       "    %%> - deletes the Project schedule row; existing Instance Schedules stay with `project_schedule_id` set to `null`",
+      "    %%> - its runs go with it. An Operation that runs goes on",
+      "    %%> - the Hub records `provider-nightly-check` again at its next start, or when another Project becomes Orbit's own, if no `provider.check` is left. Disable it to stop the nightly check",
       "    %%> Not included:",
       "    %%> - no node contact, no Operation, no JetStream order",
       "    D-->>G: Deleted",

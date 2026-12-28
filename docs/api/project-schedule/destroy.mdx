@@ -9,7 +9,7 @@ description: "Delete a Project schedule."
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Deletes the Project schedule record from the Hub database and returns `200 OK` with the deleted record (including `spec.command`). Makes no node contact and starts no Operation. Schedules already recorded from it stay on their Instances with `project_schedule_id` set to `null`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is when the Hub starts an enabled `operation` next, and `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`. The `spec` of an `operation` has `operation` and `calendar`.
 
 ## Flow
 

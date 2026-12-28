@@ -32,6 +32,9 @@ pub fn error(op: &Operation) -> String {
         Some(task) if op.kind.starts_with("tasks.") => format!(
             "{CODE}: the Hub restarted while this Operation ran for task {task}; Orbit reconciles the task on its own, so check it with task:show before you run this again"
         ),
+        _ if op.kind == kinds::INSTANCE_EXEC => format!(
+            "{CODE}: the Hub restarted while this Operation ran; the command may still run or have finished, so check its effect before you start another"
+        ),
         _ => ERROR.to_owned(),
     }
 }
@@ -277,7 +280,7 @@ pub async fn release(op: &Operation) -> db::Result<()> {
             }
         }
         // A database restore ends the Operation without `finish_operation`.
-        schedules::RUN => sdb::finish_operation_run(op).await?,
+        schedules::RUN | kinds::PROVIDER_CHECK => sdb::finish_operation_run(op).await?,
         firewall::ALLOW | firewall::DENY | firewall::REMOVE => {
             if let Some(id) = int("rule_id") {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;

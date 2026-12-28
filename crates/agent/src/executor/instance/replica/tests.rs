@@ -710,6 +710,7 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
     let mode = Some(InnerTransfer::ZfsRefresh);
     ticket.inner_transfer = mode;
     let mut offer = Offer {
+        zfs_lock: None,
         stage_inner: false,
         inner_transfer: mode,
         operation: ticket.operation.clone(),
@@ -886,6 +887,25 @@ pub(super) fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshot
             json!({"name":snapshot,"created_at":format!("2026-01-{day:02}T00:00:00Z"),"config":{}}),
         );
     }
+}
+
+#[test]
+fn an_answer_carries_only_lock_stats_that_are_not_zero() {
+    let lock = replica::ZfsLock {
+        wait_ms: 0,
+        hold_ms: 7,
+    };
+    let answer = json!({"generation": "g"});
+    assert_eq!(
+        with_zfs_lock(answer.clone(), lock)["zfs_lock"],
+        json!({"wait_ms": 0, "hold_ms": 7})
+    );
+    assert_eq!(
+        with_zfs_lock(answer.clone(), replica::ZfsLock::default()),
+        answer
+    );
+    // A plain probe answers an address, which has no room for them.
+    assert_eq!(with_zfs_lock(json!("192.0.2.1"), lock), "192.0.2.1");
 }
 
 #[test]

@@ -113,10 +113,8 @@ pub(super) fn exclusive() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// Match the Linux executor's phase receipts, rounded to tenths of a second.
 fn done(elapsed: Duration) -> Value {
-    let seconds = (elapsed.as_secs_f64() * 10.0).round() / 10.0;
-    serde_json::json!({"state": "done", "seconds": seconds})
+    orbit_proto::phases::entry(orbit_proto::phases::State::Done, elapsed)
 }
 
 /// Runs a macOS `instance.create` order. `run_as` is the `primary_user`'s uid under the root daemon. `model` admits the
@@ -832,7 +830,7 @@ mod tests {
     fn phases_match_linux_receipts_to_the_nearest_tenth() {
         assert_eq!(
             done(Duration::from_millis(1260)),
-            json!({"state": "done", "seconds": 1.3})
+            json!({"state": "done", "seconds": 1.3, "ms": 1260})
         );
     }
 

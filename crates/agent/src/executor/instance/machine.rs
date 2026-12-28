@@ -1332,8 +1332,20 @@ impl Machine for Container<'_> {
             project: &self.project,
             name: &self.name,
         };
-        task.rollback(&self.ctx.roles, &inner, fleet, &mut outer, None)?;
-        super::forget_development(self.ctx, self.id, &self.project, &self.name)
+        let phases = orbit_proto::phases::Phases::default();
+        let cleaned = task
+            .rollback(&self.ctx.roles, &inner, fleet, &mut outer, None, &phases)
+            .and_then(|()| {
+                super::forget_development(self.ctx, self.id, &self.project, &self.name, &phases)
+            });
+        // The create fails whatever the cleanup does, so no answer carries these.
+        tracing::info!(
+            instance_id = self.id,
+            ok = cleaned.is_ok(),
+            phases = %phases.to_value(),
+            "task copy cleanup"
+        );
+        cleaned
     }
 
     fn start_container(&mut self) -> Result<(), ActionError> {

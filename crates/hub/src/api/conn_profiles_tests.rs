@@ -730,6 +730,7 @@ async fn conn_profile_answers_match_the_shared_contract_fixture(app: Application
         ("settings_show", Method::GET, settings.as_str()),
         ("settings_patch", Method::PATCH, settings.as_str()),
         ("settings_conflict", Method::PATCH, settings.as_str()),
+        ("thread_tabs_patch", Method::PATCH, settings.as_str()),
     ] {
         let case = &fixture[name];
         let body = case.get("request").cloned();
@@ -742,6 +743,179 @@ async fn conn_profile_answers_match_the_shared_contract_fixture(app: Application
         pin_updated_at(&mut answer, expected);
         assert_eq!(answer, case["answer"], "{name}");
     }
+}
+
+/// Thread tabs keep the settings' own semantics: one optional section per profile, its version, its notice, and all or
+/// nothing on a refusal.
+#[laravel::test(app = crate::app::testing)]
+async fn thread_tabs_settings_round_trip(app: Application) {
+    const OFFICE: &str = "/api/v1/conn/profiles/office/settings";
+    let s = state(&app).await;
+    enable(&s).await;
+    let id = create(&s).await;
+    let (status, body) = call(&s, Method::POST, PROFILES, Some(json!({"name": "office"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let patch = |section: &str, version: i64, value: Value| json!({"sections": {section: {"version": version, "value": value}}});
+
+    // An absent section stays absent through an older client's writes.
+    let appearance = json!({"schema": 1, "mode": "dark", "contrast": 100});
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        PATCH,
+        Some(patch("appearance", 0, appearance.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["data"]["settings"].get("threadTabs").is_none());
+    events(&s).await;
+
+    // One thread id on two environments is two threads. The add-on is configured nowhere on this Hub.
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../contracts/conn-profiles.json")).unwrap();
+    let mut tabs =
+        fixture["thread_tabs_patch"]["request"]["sections"]["threadTabs"]["value"].clone();
+    let mut elsewhere = tabs["threads"][0].clone();
+    elsewhere["environmentId"] = json!("env-2");
+    elsewhere["selected"] = json!("files");
+    tabs["threads"].as_array_mut().unwrap().push(elsewhere);
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        PATCH,
+        Some(patch("threadTabs", 0, tabs.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["threadTabs"], tabs);
+    let notices = events(&s).await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].1["data"],
+        json!({"profile_id": id, "version": 3})
+    );
+
+    // The same thread in another profile is its own.
+    let mut office = tabs.clone();
+    office["threads"].as_array_mut().unwrap().truncate(1);
+    office["threads"][0]["selected"] = json!("terminal");
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        OFFICE,
+        Some(patch("threadTabs", 0, office.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    events(&s).await;
+
+    // A stale or unsafe write changes nothing, the valid section beside it included, and sends no notice.
+    let before = call(&s, Method::GET, PATCH, None).await;
+    let (status, stale) = call(
+        &s,
+        Method::PATCH,
+        PATCH,
+        Some(patch("threadTabs", 0, office.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(
+        stale["error"]["details"],
+        json!({"current_version": 3, "sections": {"threadTabs": 1}})
+    );
+    let mut unsafe_tabs = tabs.clone();
+    unsafe_tabs["threads"][0]["tabs"][0]["destination"]["url"] =
+        json!("https://app.example.test/?token=synthetic-marker");
+    let mut unselected = tabs.clone();
+    unselected["threads"][1]["selected"] = json!("synthetic-marker");
+    let mut twice = tabs.clone();
+    twice["threads"][1]["environmentId"] = json!("env-1");
+    let mut large = tabs.clone();
+    large["threads"][0]["tabs"] = json!(
+        (0..101)
+            .map(|n| json!({"id": format!("tab-{n}"), "kind": "browser"}))
+            .collect::<Vec<_>>()
+    );
+    let mut unsafe_link = tabs.clone();
+    unsafe_link["threads"][0]["tabs"][0]["destination"]["url"] =
+        json!("https://app.example.test/reset?reset%5Fkey=synthetic-marker");
+    let mut unsafe_query = tabs.clone();
+    unsafe_query["threads"][0]["tabs"][5]["destination"]["route"] =
+        json!("/run?query=SELECT%20synthetic-marker");
+    let mut unsafe_thread = tabs.clone();
+    unsafe_thread["threads"][0]["threadId"] = json!("https://sam:synthetic-marker@example.test/");
+    let mut unsafe_environment = tabs.clone();
+    unsafe_environment["threads"][1]["environmentId"] = json!("token=synthetic-marker");
+    // Over 32 KiB only through its nulls, which the Hub would store.
+    let nulls = json!({"schema": 1, "threads": [{"environmentId": "env", "threadId": "t", "tabs":
+        (0..100).map(|n| json!({"id": format!("{n:080}"), "kind": "browser", "title": "x".repeat(200),
+            "destination": null})).collect::<Vec<_>>()
+    }]});
+    let mut numbered_key = tabs.clone();
+    numbered_key["threads"][0]["tabs"][0]["destination"]["url"] =
+        json!("https://app.example.test/console?api%4Bey1=synthetic-marker");
+    let mut joined_name = tabs.clone();
+    joined_name["threads"][1]["tabs"][5]["destination"]["route"] =
+        json!("/sign-in?codeverifier=synthetic-marker");
+    let mut unsafe_title = tabs.clone();
+    unsafe_title["threads"][0]["tabs"][0]["title"] = json!("Console apiKey1=synthetic-marker");
+    let mut labelled_thread = tabs.clone();
+    labelled_thread["threads"][0]["threadId"] = json!("apiKey1:synthetic-marker");
+    for (value, at) in [
+        (unsafe_tabs, "threads.0"),
+        (numbered_key, "threads.0"),
+        (joined_name, "threads.1"),
+        (unsafe_title, "threads.0"),
+        (labelled_thread, "threads.0"),
+        (unsafe_link, "threads.0"),
+        (unsafe_query, "threads.0"),
+        (unsafe_thread, "threads.0"),
+        (unsafe_environment, "threads.1"),
+        (nulls, "threads.0"),
+        (unselected, "threads.1.selected"),
+        (twice, "threads.1"),
+        (large, "threads.0.tabs"),
+    ] {
+        let mut body = patch("threadTabs", 1, value);
+        body["sections"]["appearance"] = json!({"version": 1, "value": null});
+        let (status, refused) = call(&s, Method::PATCH, PATCH, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(
+            refused["error"]["details"]
+                .get(format!("sections.threadTabs.value.{at}"))
+                .is_some(),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains("synthetic-marker"));
+    }
+    assert_eq!(call(&s, Method::GET, PATCH, None).await, before);
+    assert!(events(&s).await.is_empty());
+
+    // An older client's write leaves the section alone. Null removes it and keeps its version counting.
+    let (_, body) = call(
+        &s,
+        Method::PATCH,
+        PATCH,
+        Some(patch("appearance", 1, appearance)),
+    )
+    .await;
+    assert_eq!(body["data"]["settings"]["threadTabs"], tabs);
+    assert_eq!(body["data"]["sections"]["threadTabs"]["version"], 1);
+    let (_, body) = call(
+        &s,
+        Method::PATCH,
+        PATCH,
+        Some(patch("threadTabs", 1, Value::Null)),
+    )
+    .await;
+    assert!(
+        body["data"]["settings"].get("threadTabs").is_none(),
+        "{body}"
+    );
+    assert_eq!(body["data"]["sections"]["threadTabs"]["version"], 2);
+    let (_, body) = call(&s, Method::GET, OFFICE, None).await;
+    assert_eq!(body["data"]["settings"]["threadTabs"], office);
+    assert_redacted().await;
 }
 
 /// Stores a profile's settings, document version and section versions as an older Hub wrote them.

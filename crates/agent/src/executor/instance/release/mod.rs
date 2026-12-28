@@ -362,14 +362,16 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 }
 
 /// `instance.destroy` of a production Instance: its containers, volume, mirror and node files.
-pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+pub fn destroy(
+    ctx: &Context,
+    params: &Value,
+    phases: &orbit_proto::phases::Phases,
+) -> Result<Value, ActionError> {
     let p: InstanceParams = parse(params)?;
     if p.flavor.as_deref() != Some("production") {
         return Err("params.flavor must be production".into());
     }
-    let removed = super::destroy_phase(p.instance_id, "releases", || {
-        node::destroy(&ctx.roles, p.instance_id)
-    })?;
+    let removed = phases.run("releases", || node::destroy(&ctx.roles, p.instance_id))?;
     // A transfer's import claim or receipt goes with the Instance.
     super::transfer::forget_import_state(&ctx.roles.state, p.instance_id);
     Ok(removed)

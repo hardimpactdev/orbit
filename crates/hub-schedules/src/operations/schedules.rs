@@ -384,12 +384,20 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
             && d.target_kind == TargetKind::Command
             && d.environments.iter().any(|e| e == environment)
     }) {
+        let sdb::ProjectScheduleSpec::Command {
+            command,
+            calendar,
+            timeout_seconds,
+        } = d.spec
+        else {
+            continue;
+        };
         let now = Utc::now();
         let s = match sdb::by_name(i.id, &d.name).await.map_err(db_err)? {
             Some(s) if s.project_schedule_id.as_deref() == Some(d.id.as_str()) => Schedule {
-                calendar: d.spec.calendar,
-                command: d.spec.command,
-                timeout_seconds: d.spec.timeout_seconds,
+                calendar,
+                command,
+                timeout_seconds,
                 updated_at: now,
                 ..s
             },
@@ -410,9 +418,9 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
                 user: None,
                 project_schedule_id: Some(d.id),
                 name: d.name,
-                calendar: d.spec.calendar,
-                command: d.spec.command,
-                timeout_seconds: d.spec.timeout_seconds,
+                calendar,
+                command,
+                timeout_seconds,
                 desired_timer_state: desired::DISABLED.into(),
                 status: status::PROVISIONING.into(),
                 failed_step: None,
@@ -552,7 +560,7 @@ mod tests {
             target_kind: TargetKind::Command,
             enabled: true,
             concurrency: Default::default(),
-            spec: ProjectScheduleSpec {
+            spec: ProjectScheduleSpec::Command {
                 command: "php artisan schedule:run --no-interaction".into(),
                 calendar: "minutely".into(),
                 timeout_seconds: 60,
