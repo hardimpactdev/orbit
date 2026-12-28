@@ -100,9 +100,12 @@ enum WebLink {
     }
 
     /// Where an address ends: at a space, a quote or an unbalanced closing bracket, less trailing
-    /// sentence punctuation and the closing half of a quote or style mark opened before it.
+    /// sentence punctuation and the closing half of a style mark opened before it.
     private static func addressEnd(in text: String, of scheme: Range<String.Index>) -> String.Index {
         let start = scheme.upperBound
+        let line = text[..<scheme.lowerBound].lastIndex(where: \.isNewline).map(text.index(after:)) ?? text.startIndex
+        let before = text[line..<scheme.lowerBound]
+        let quoted = opensQuote(before)
         var end = start
         var parens = 0
         var brackets = 0
@@ -118,6 +121,8 @@ enum WebLink {
                 if brackets == 0 { break scan }
                 brackets -= 1
             case "<", ">", "\"", "`", "“", "”": break scan
+            // Without a quote to close, an apostrophe is the address's own.
+            case "'" where quoted: break scan
             default:
                 if character.isWhitespace { break scan }
             }
@@ -128,8 +133,7 @@ enum WebLink {
             let last = text[text.index(before: end)]
             if ".,;:!?…’".contains(last) {
                 end = text.index(before: end)
-            } else if "*_~'".contains(last), closed.insert(last).inserted,
-                      let length = openMark(last, in: text, before: scheme.lowerBound),
+            } else if "*_~".contains(last), closed.insert(last).inserted, let length = openMark(last, in: before),
                       text[start..<end].reversed().prefix(while: { $0 == last }).count >= length {
                 end = text.index(end, offsetBy: -length)
             } else {
@@ -139,25 +143,46 @@ enum WebLink {
         return end
     }
 
-    /// The length of the `mark` (`**` is 2) still open on this line where an address starts. Without
-    /// one, a mark that ends the address is its own: `…/item_`, `…#object.__init__`.
-    private static func openMark(_ mark: Character, in text: String, before address: String.Index) -> Int? {
-        let line = text[..<address].lastIndex(where: \.isNewline).map(text.index(after:)) ?? text.startIndex
+    /// Whether a single quote is still open at the end of `line`, where an address starts:
+    /// `URL='`, `CMD='curl `. An apostrophe inside a word (`don't`) is no quote, unless the word is
+    /// a string prefix (`f'`).
+    private static func opensQuote(_ line: Substring) -> Bool {
+        var open = false
+        for index in line.indices where line[index] == "'" {
+            let next = line.index(after: index)
+            // A quote right before the address holds it.
+            if next == line.endIndex { return true }
+            let word = line[..<index].reversed().prefix { $0.isLetter || $0.isNumber }
+            let inWord = !word.isEmpty && (line[next].isLetter || line[next].isNumber)
+            let prefixed = word.count == 1 && "bfruBFRU".contains(word.first!)
+            if !inWord || (prefixed && !open) { open.toggle() }
+        }
+        return open
+    }
+
+    /// The length of the `mark` (`**` is 2) still open at the end of `line`, where an address
+    /// starts. Without one, a mark that ends the address is its own: `…/item_`, `…#object.__init__`.
+    private static func openMark(_ mark: Character, in line: Substring) -> Int? {
         var open: [Int] = []
-        var at = line
-        while let first = text[at..<address].firstIndex(of: mark) {
-            let after = text[first..<address].firstIndex { $0 != mark } ?? address
-            let length = text.distance(from: first, to: after)
-            let before = first > line ? text[text.index(before: first)] : " "
-            // The address itself follows a mark right before it.
-            let next = text[after]
+        var at = line.startIndex
+        while let first = line[at...].firstIndex(of: mark) {
+            let after = line[first...].firstIndex { $0 != mark } ?? line.endIndex
+            let length = line.distance(from: first, to: after)
+            let before = first > line.startIndex ? line[line.index(before: first)] : " "
+            at = after
+            if after == line.endIndex {
+                // Right before the address, the mark wraps it.
+                return before.isLetter || before.isNumber ? open.last : length
+            }
+            // Names start with these (`_id`, `__dirname`, `~user`): further away they open nothing.
+            if mark == "_" || (mark == "~" && length == 1) { continue }
+            let next = line[after]
             let word = next.isLetter || next.isNumber
             if !before.isWhitespace, !word, let match = open.lastIndex(of: length) {
                 open.removeSubrange(match...)
             } else if before.isWhitespace || "([{\"'“‘*_~".contains(before), word || "([{\"'“‘*_~`".contains(next) {
                 open.append(length)
             }
-            at = after
         }
         return open.last
     }

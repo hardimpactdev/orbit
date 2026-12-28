@@ -154,19 +154,44 @@ final class MarkdownCacheTests: XCTestCase {
     /// A mark at the end of an address is part of it unless one opened before the address.
     func testAddressesKeepTheirOwnTrailingMarks() throws {
         for address in ["https://a.test/item_", "https://docs.test/api#object.__init__", "https://a.test/g*", "https://a.test/x~"] {
-            for source in [address, "See \(address)", "See \(address) now", "some_name, *note* \(address)", "https://a.test/_x \(address)"] {
+            for source in [address, "See \(address)", "See \(address) now", "some_name, *note* \(address)", "https://a.test/_x \(address)",
+                           "URL=\(address)"] {
                 for end in ["", ".", ",", "?!", ")", "].", ")."] {
                     for text in [WebLink.markdown(source + end), WebLink.verbatim(source + end)] {
                         XCTAssertEqual(try links(text).last, "\(address) -> \(address)", source + end)
                     }
                 }
             }
+            // In the user's own text a name's underscore opens nothing; in Markdown it is emphasis.
+            let names = "_private, __dirname and ~user: \(address)"
+            XCTAssertEqual(try links(WebLink.verbatim(names)), ["\(address) -> \(address)"], names)
         }
         for (source, address) in [("**https://a.test/x**.", "https://a.test/x"), ("*https://a.test/item_*", "https://a.test/item_"),
                                   ("_https://a.test/x_", "https://a.test/x"), ("**see https://a.test/x**!", "https://a.test/x"),
                                   ("~~https://a.test/x~~", "https://a.test/x"), ("'https://a.test/x',", "https://a.test/x")] {
             XCTAssertEqual(try links(WebLink.markdown(source)), ["\(address) -> \(address)"], source)
             XCTAssertEqual(try links(WebLink.verbatim(source)), ["\(address) -> \(address)"], source)
+        }
+    }
+
+    /// A single quote opened before an address ends it; other apostrophes are the address's own.
+    func testQuotedAddressesEndAtTheirQuote() throws {
+        let address = "http://localhost:3000/app"
+        for source in ["URL='\(address)'", "export URL='\(address)';", "URL='\(address)';export X='1'", "url:'\(address)', then",
+                       "CMD='curl \(address)'", "curl -H 'X: 1' '\(address)'", "{'url':'\(address)','b':'c'}", "fetch('\(address)')",
+                       "f'\(address)'", "print(f'Open \(address)')", "don't open '\(address)'.", "'\(address)'", "'--url=\(address)'"] {
+            let text = WebLink.verbatim(source)
+            XCTAssertEqual(String(text.characters), source)
+            XCTAssertEqual(try links(text), ["\(address) -> \(address)"], source)
+            XCTAssertEqual(try links(WebLink.markdown(source)), ["\(address) -> \(address)"], source)
+        }
+        XCTAssertEqual(try links(WebLink.verbatim("A='https://a.test/item_' B='https://docs.test/api#object.__init__'")),
+                       ["https://a.test/item_ -> https://a.test/item_",
+                        "https://docs.test/api#object.__init__ -> https://docs.test/api#object.__init__"])
+        for own in ["https://a.test/foldl'", "https://a.test/it's"] {
+            for source in [own, "See \(own).", "I don't know \(own)", "'x' is \(own), ok"] {
+                XCTAssertEqual(try links(WebLink.verbatim(source)), ["\(own) -> \(own)"], source)
+            }
         }
     }
 
