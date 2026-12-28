@@ -33,7 +33,6 @@
 .pr-list-filters {
   gap: 8px;
 }
-.pr-list-pill,
 .pr-list-search {
   display: inline-flex;
   align-items: center;
@@ -42,35 +41,13 @@
   border-radius: 999px;
   background: var(--raised);
 }
-.pr-list-pill {
-  flex: 0 1 auto;
-  gap: 6px;
-  min-width: 0;
-  padding: 0 11px;
-  color: var(--muted);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.pr-list-pill:has(> .icon:last-child) {
-  padding-inline-end: 8px;
-}
-.pr-list-pill > .icon {
-  width: 14px;
-  height: 14px;
+/* The toolbar's pills are quiet until they are in use. */
+.pr-list-tools .lab-pill:not([data-active]) {
   color: var(--muted);
 }
-.pr-list-pill > .icon:last-child {
-  width: 12px;
-  height: 12px;
-}
-.pr-list-pill:is(:hover, [aria-expanded="true"]) {
-  background: linear-gradient(var(--hover), var(--hover)), var(--raised);
-}
-.pr-list-pill[data-active] {
+.pr-list-tools .lab-pill[data-active] {
   background: linear-gradient(var(--selected), var(--selected)), var(--raised);
-  color: var(--ink);
 }
-.pr-list-pill:focus-visible,
 .pr-list-clear:focus-visible,
 .pr-list-search:focus-within {
   outline: 1px solid var(--native-focus);
@@ -448,16 +425,16 @@
 }
 /* An unused filter is a round icon-only button; a used one keeps only its value. */
 @container pr-list (max-width: 399.98px) {
-  .pr-list-pill.pr-list-filter:not([data-active]) {
+  .lab-pill.pr-list-filter:not([data-active]) {
     flex: none;
     justify-content: center;
     width: 32px;
     padding: 0;
   }
-  .pr-list-pill.pr-list-filter:not([data-active]) > :not(.icon:first-child) {
+  .lab-pill.pr-list-filter:not([data-active]) > :not(.icon:first-child) {
     display: none;
   }
-  .pr-list-pill.pr-list-filter[data-active] {
+  .lab-pill.pr-list-filter[data-active] {
     padding-inline: 10px;
   }
   .pr-list-filter[data-active] > .icon {

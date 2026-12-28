@@ -20,6 +20,7 @@ import {
 import { CheckList } from "./MissionControlChecks";
 import { Code, MarkdownBody, Reactions, Timeline } from "./MissionControlPullRequest";
 import { plainStatus } from "./missionControlStatus";
+import { PillButton, PillGroup } from "./PillButton";
 import { taskRecord } from "./missionControlTasks";
 import {
   checksSummary,
@@ -61,9 +62,9 @@ function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType
   const [method, setMethod] = useState<Method>("squash");
   const hold = mergeHold(pr);
   return (
-    <div className="mc-merge" data-hold={hold ? "" : undefined}>
-      <button
-        type="button"
+    <PillGroup>
+      <PillButton
+        className="mc-merge"
         // Stays focusable, so the reason can be read with the keyboard too.
         aria-disabled={hold !== undefined}
         aria-label={hold ? `Merge. ${hold}` : methods[method].choice}
@@ -79,10 +80,10 @@ function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType
       >
         <Icon name="merge" />
         Merge
-      </button>
+      </PillButton>
       <Menu
         label="Merge method"
-        className="mc-merge-method"
+        look={{}}
         disabled={hold !== undefined}
         entries={Object.entries(methods).map(([id, entry]) => ({
           label: entry.choice,
@@ -92,7 +93,7 @@ function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType
       >
         <Icon name="chevron-down" />
       </Menu>
-    </div>
+    </PillGroup>
   );
 }
 
@@ -117,9 +118,10 @@ const allReviewers = [...new Set(PULL_REQUESTS.flatMap((pr) => pr.reviewers))].s
 function CopyBranch({ name }: { name: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <button
-      type="button"
-      className="mc-copy"
+    <PillButton
+      variant="ghost"
+      size="mini"
+      round
       aria-label="Copy branch name"
       data-tip={copied ? "Copied" : "Copy branch name"}
       onClick={async () => setCopied(await copyFeedText(name))}
@@ -127,7 +129,7 @@ function CopyBranch({ name }: { name: string }) {
       onBlur={() => setCopied(false)}
     >
       <Icon name={copied ? "check" : "copy"} />
-    </button>
+    </PillButton>
   );
 }
 
@@ -276,10 +278,12 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
                 if (event.key === "Escape") setTitleDraft(null);
               }}
             />
-            <button type="submit">Save</button>
-            <button type="button" onClick={() => setTitleDraft(null)}>
+            <PillButton type="submit" size="small">
+              Save
+            </PillButton>
+            <PillButton size="small" onClick={() => setTitleDraft(null)}>
               Cancel
-            </button>
+            </PillButton>
           </form>
         )
       }
@@ -338,7 +342,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               )}
               <Menu
                 label="Request reviewers"
-                className="mc-menu-button mc-menu-edit"
+                look={{ variant: "ghost", size: "mini", round: true }}
                 align="start"
                 open={adding === "reviewers"}
                 onClose={() => setAdding(null)}
@@ -377,7 +381,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               {labels.length > 0 && <FittingPills names={labels} />}
               <Menu
                 label="Edit labels"
-                className="mc-menu-button mc-menu-edit"
+                look={{ variant: "ghost", size: "mini", round: true }}
                 align="start"
                 open={adding === "labels"}
                 onClose={() => setAdding(null)}
@@ -416,7 +420,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               <Reactions />
             </div>
           ) : (
-            <div className="mc-detail-plain mc-pr-edit-body">
+            <div className="mc-detail-plain">
               <textarea
                 rows={12}
                 className="mc-pr-field mc-pr-field-mono"
@@ -426,21 +430,19 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
                 onChange={(event) => setBodyDraft(event.target.value)}
               />
               <div className="mc-pr-edit-actions">
-                <button type="button" className="mc-pr-pill" data-size="small" onClick={() => setBodyDraft(null)}>
+                <PillButton size="small" onClick={() => setBodyDraft(null)}>
                   Cancel
-                </button>
-                <button
-                  type="button"
-                  className="mc-pr-pill"
-                  data-size="small"
-                  data-variant="primary"
+                </PillButton>
+                <PillButton
+                  size="small"
+                  variant="primary"
                   onClick={() => {
                     setBody(bodyDraft);
                     setBodyDraft(null);
                   }}
                 >
                   Save
-                </button>
+                </PillButton>
               </div>
             </div>
           ))}

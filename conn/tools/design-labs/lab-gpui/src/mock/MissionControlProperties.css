@@ -109,7 +109,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.mc-properties dd > :is(.mc-menu-button, .mc-copy) {
+.mc-properties dd > .lab-pill {
   margin-block: -2px;
   margin-inline-start: -2px;
 }
@@ -119,9 +119,9 @@
   gap: 6px;
   min-width: 0;
   height: 24px;
-  margin-inline: -4px;
-  padding: 0 4px;
-  border-radius: 6px;
+  margin-inline: -8px;
+  padding: 0 8px;
+  border-radius: 999px;
 }
 .mc-property-link:hover {
   background: var(--hover);

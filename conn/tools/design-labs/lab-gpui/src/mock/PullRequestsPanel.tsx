@@ -4,6 +4,7 @@ import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type Reac
 import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
+import { PillButton } from "./PillButton";
 import { prProjectMark } from "./pullRequestBadge";
 import {
   checksSummary,
@@ -66,9 +67,8 @@ function MenuPill({
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button
-        type="button"
-        className={className ? `pr-list-pill ${className}` : "pr-list-pill"}
+      <PillButton
+        className={className}
         data-active={active || undefined}
         aria-label={label}
         aria-haspopup="menu"
@@ -79,7 +79,7 @@ function MenuPill({
         {icon && <Icon name={icon} />}
         {children}
         <Icon name="chevron-down" />
-      </button>
+      </PillButton>
       <div
         id={id}
         ref={popover}
@@ -379,15 +379,9 @@ export function PullRequestsPanel({
             <span className="pr-list-pill-label">{openView.pill}</span>
             <span className="pr-list-count">{PULL_REQUESTS.filter(openView.matches).length}</span>
           </MenuPill>
-          <button
-            type="button"
-            className="pr-list-pill"
-            data-active={closed || undefined}
-            aria-pressed={closed}
-            onClick={() => onView("closed")}
-          >
+          <PillButton data-active={closed || undefined} aria-pressed={closed} onClick={() => onView("closed")}>
             Closed
-          </button>
+          </PillButton>
         </div>
         <label className="pr-list-search">
           <Icon name="search" />

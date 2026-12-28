@@ -4,6 +4,7 @@ import { Icon } from "./Icon";
 import { Menu } from "./MissionControlMenu";
 import { StateIcon, type StateName } from "./MissionControlProperties";
 import type { CheckRun, CheckStatus } from "./pullRequestFixture";
+import { PillButton } from "./PillButton";
 import "./MissionControlChecks.css";
 
 const states: Record<CheckStatus, StateName> = {
@@ -34,10 +35,10 @@ export function CheckList({ checks }: { checks: readonly CheckRun[] }) {
             : `${shown.length} ${filter.toLowerCase()}`}
         </span>
         {having("Failed").length > 0 && (
-          <button type="button" className="mc-pr-pill" data-size="small">
+          <PillButton size="small">
             <Icon name="ai" />
             Fix failing checks
-          </button>
+          </PillButton>
         )}
         <Menu
           label="Filter checks"

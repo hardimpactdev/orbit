@@ -1,0 +1,123 @@
+/* The pill of the pull request overview's toolbar, for every action button. */
+.lab-pill {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.lab-pill[data-size="small"] {
+  height: 28px;
+}
+.lab-pill:where(:has(> .icon:last-child)) {
+  padding-inline-end: 8px;
+}
+.lab-pill > .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.lab-pill > .icon[data-glyph="chevron-down"] {
+  width: 12px;
+  height: 12px;
+}
+.lab-pill:is(:hover, [aria-expanded="true"]) {
+  background: linear-gradient(var(--hover), var(--hover)), var(--raised);
+}
+.lab-pill:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 0;
+}
+.lab-pill:disabled,
+.lab-pill[aria-disabled="true"] {
+  background: var(--raised);
+  color: color-mix(in srgb, var(--muted) 75%, transparent);
+  cursor: default;
+  opacity: 1;
+}
+.lab-pill:is(:disabled, [aria-disabled="true"]) > .icon {
+  color: inherit;
+}
+
+.lab-pill[data-variant="primary"]:enabled {
+  border-color: transparent;
+  background: var(--native-messageAction);
+  color: var(--native-messageActionForeground);
+}
+.lab-pill[data-variant="danger"]:enabled {
+  border-color: transparent;
+  background: light-dark(#c10007, #a4161a);
+  color: #fff;
+}
+.lab-pill:is([data-variant="primary"], [data-variant="danger"]):enabled:hover {
+  background-image: linear-gradient(rgb(255 255 255 / 0.1), rgb(255 255 255 / 0.1));
+}
+.lab-pill:is([data-variant="primary"], [data-variant="danger"]):enabled > .icon {
+  color: inherit;
+}
+.lab-pill[data-variant="ghost"] {
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+}
+.lab-pill[data-variant="ghost"]:is(:hover, [aria-expanded="true"]) {
+  background: var(--hover);
+  color: var(--ink);
+}
+.lab-pill[data-variant="ghost"] > .icon {
+  color: inherit;
+}
+
+.lab-pill[data-round] {
+  flex: none;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+}
+.lab-pill[data-round] > .icon {
+  width: 16px;
+  height: 16px;
+}
+.lab-pill[data-round][data-size="small"] {
+  width: 28px;
+}
+.lab-pill[data-round][data-size="mini"] {
+  width: 24px;
+  height: 24px;
+}
+.lab-pill[data-round][data-size="mini"] > .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* One pill of several buttons: only the outer ends are round, and neighbours share their hairline. */
+.lab-pill-group {
+  display: inline-flex;
+  flex: none;
+}
+.lab-pill-group > .lab-pill {
+  position: relative;
+}
+.lab-pill-group > .lab-pill:not(:first-of-type) {
+  margin-inline-start: -1px;
+  padding-inline: 8px 10px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+.lab-pill-group > .lab-pill:not(:last-of-type) {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.lab-pill-group > .lab-pill:focus-visible {
+  z-index: 1;
+}

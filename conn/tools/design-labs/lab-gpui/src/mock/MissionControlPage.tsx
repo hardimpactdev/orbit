@@ -3,6 +3,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
+import { PillButton } from "./PillButton";
 import "./DetailTabs.css";
 import "./MissionControlPage.css";
 
@@ -143,26 +144,24 @@ export function usePrompt() {
           <textarea id={field} rows={3} autoFocus value={words} onChange={(event) => setWords(event.target.value)} />
         )}
         <div>
-          <button
+          <PillButton
             type="submit"
-            data-danger={prompt.danger || undefined}
+            {...(prompt.danger ? { variant: "danger" as const } : {})}
             autoFocus={!prompt.field}
             disabled={prompt.field && !words.trim()}
           >
             {prompt.confirm}
-          </button>
-          <button type="button" onClick={() => setPrompt(null)}>
-            Not now
-          </button>
+          </PillButton>
+          <PillButton onClick={() => setPrompt(null)}>Not now</PillButton>
         </div>
       </form>
     ) : result ? (
       <p className="mc-prompt-result" role="status">
         <Icon name="check" />
         <span>{result}</span>
-        <button type="button" aria-label="Dismiss" onClick={() => setResult(null)}>
+        <PillButton variant="ghost" size="mini" round aria-label="Dismiss" onClick={() => setResult(null)}>
           <Icon name="close" />
-        </button>
+        </PillButton>
       </p>
     ) : null,
   };

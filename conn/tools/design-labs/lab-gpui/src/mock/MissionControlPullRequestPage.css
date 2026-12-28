@@ -1,65 +1,6 @@
-/* The merge button and its method menu: one control, level with the title's first line. */
-.mc-merge {
-  display: inline-flex;
-  align-items: stretch;
-  height: 28px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--raised);
-}
-.mc-merge > button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 10px 0 8px;
-  border-radius: 7px 0 0 7px;
-  font-weight: 500;
-}
-.mc-merge > .mc-merge-method {
-  padding: 0 6px;
-  border-left: 1px solid var(--line);
-  border-radius: 0 7px 7px 0;
-  color: var(--muted);
-}
-.mc-merge:not([data-hold]) > button:hover {
-  background: var(--hover);
-}
-.mc-merge > button:focus-visible {
-  outline: 1px solid var(--native-focus);
-  outline-offset: 0;
-}
-.mc-merge > button > .icon {
-  width: 14px;
-  height: 14px;
-}
-.mc-merge:not([data-hold]) > button:first-child > .icon {
+/* Merge is green while it can be used. */
+.mc-merge:not([aria-disabled="true"]) > .icon {
   color: var(--mc-good);
-}
-.mc-merge[data-hold] > button {
-  color: color-mix(in srgb, var(--muted) 75%, transparent);
-  cursor: default;
-}
-.mc-copy {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border-radius: 6px;
-  color: var(--muted);
-}
-.mc-copy:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.mc-copy:focus-visible {
-  outline: 1px solid var(--native-focus);
-}
-.mc-copy .icon {
-  width: 14px;
-  height: 14px;
 }
 .mc-title-form {
   display: flex;
@@ -75,13 +16,6 @@
   border-radius: 6px;
   background: var(--raised);
   font-size: 14px;
-}
-.mc-title-form button {
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--raised);
 }
 /* The shipped tabs stand on this page's inset, at every width. */
 .mc-page .mc-detail .mc-pr.mc-detail-tab {
@@ -108,4 +42,32 @@
 }
 .mc-page .mc-detail-tab .mc-pr-events > li > .mc-state-icon {
   margin-top: 2px;
+}
+/* The shipped tabs' last square buttons: the file list toggle, and the pill beside the filter. */
+.mc-page .mc-detail-tab .mc-pr-toolbar .tool {
+  border-radius: 50%;
+}
+.mc-page .mc-detail-tab .mc-pr-toolbar > button:not(.tool) {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+/* The shipped pills keep one line, and the order stands on the page's inset. */
+.mc-page .mc-detail-tab .mc-pr-timeline {
+  --order-width: 132px;
+}
+.mc-page .mc-detail-tab .mc-pr-timeline-order {
+  right: var(--page-pad);
+  width: auto;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.mc-page .mc-detail-tab .mc-pr-thread-resolve {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }

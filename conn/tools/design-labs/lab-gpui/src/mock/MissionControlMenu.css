@@ -1,31 +1,4 @@
-.mc-menu-button {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: 8px;
-  color: var(--muted);
-}
-.mc-menu-button:is(:hover, [aria-expanded="true"]) {
-  background: var(--hover);
-  color: var(--ink);
-}
-.mc-menu-button:focus-visible {
-  outline: 1px solid var(--native-focus);
-}
-/* The edit pencil in a property row: small, and quiet until the row is used. */
-.mc-menu-button.mc-menu-edit {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-}
-.mc-menu-edit .icon {
-  width: 14px;
-  height: 14px;
-}
+/* The pages' menus: under their button, on the raised menu surface. */
 .mc-menu:popover-open {
   position: fixed;
   inset: calc(anchor(bottom) + 4px) anchor(right) auto auto;

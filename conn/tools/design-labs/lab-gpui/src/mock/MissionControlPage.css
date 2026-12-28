@@ -60,9 +60,9 @@
   flex: none;
   align-items: center;
   gap: 4px;
-  margin-block: -2px;
-  /* The "⋯" glyph, not its button, ends on the page's right inset. */
-  margin-inline-end: -6px;
+  /* 32px buttons on a 24px line; the "⋯" glyph, not its circle, ends on the page's right inset. */
+  margin-block: -4px;
+  margin-inline-end: -10px;
 }
 
 .panel .mc-detail-notice {
@@ -107,22 +107,6 @@
   display: flex;
   gap: 8px;
 }
-.mc-prompt button {
-  height: 28px;
-  padding: 0 12px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
-  font-weight: 500;
-}
-.mc-prompt button:hover:enabled {
-  background: linear-gradient(var(--hover), var(--hover)), var(--bg);
-}
-.mc-prompt button[data-danger] {
-  border-color: transparent;
-  background: light-dark(#c10007, #a4161a);
-  color: #fff;
-}
 .panel .mc-prompt-result {
   display: flex;
   align-items: center;
@@ -131,23 +115,11 @@
   padding: 0;
   color: var(--muted);
 }
-.mc-prompt-result .icon {
+.mc-prompt-result > .icon {
   width: 14px;
   height: 14px;
-}
-.mc-prompt-result > .icon {
   color: var(--mc-good);
 }
-.mc-prompt-result button {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 4px;
-}
-.mc-prompt-result button:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-
 /* The tabs stay in reach under the 49px breadcrumbs while a long tab scrolls. */
 .mc-detail .detail-tabs {
   position: sticky;

@@ -1,6 +1,7 @@
 // The one menu of Mission Control's detail pages: "⋯", the merge method, labels and reviewers.
 import { useId, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { Icon } from "./Icon";
+import { PillButton, type PillLook } from "./PillButton";
 import "./MissionControlMenu.css";
 
 export type MenuEntry =
@@ -23,7 +24,7 @@ export function Menu({
   align = "end",
   open: startOpen = false,
   onClose,
-  className = "mc-menu-button",
+  look = { variant: "ghost", round: true },
   disabled = false,
   children = <Icon name="more-horizontal" />,
 }: {
@@ -33,7 +34,7 @@ export function Menu({
   /** Opens with the page, for a row that a menu entry just added. */
   open?: boolean;
   onClose?: () => void;
-  className?: string;
+  look?: PillLook;
   disabled?: boolean;
   children?: ReactNode;
 }) {
@@ -51,9 +52,8 @@ export function Menu({
   }
   return (
     <>
-      <button
-        type="button"
-        className={className}
+      <PillButton
+        {...look}
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -63,7 +63,7 @@ export function Menu({
         style={{ anchorName: anchor } as CSSProperties}
       >
         {children}
-      </button>
+      </PillButton>
       <div
         id={id}
         ref={(element) => {
