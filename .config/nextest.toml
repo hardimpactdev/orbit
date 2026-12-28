@@ -1,2 +1,5 @@
 [profile.ci]
 default-filter = "not package(orbit-slice6-proof)"
+# A test that hangs fails as a timeout after 3 minutes. Otherwise the job runs into its own limit, and GitHub cancels it
+# without a failed test to repair. The slowest test takes under 40 seconds in CI.
+slow-timeout = { period = "60s", terminate-after = 3 }
