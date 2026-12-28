@@ -632,6 +632,26 @@ extension TaskRecordTabsTests {
         XCTAssertNotEqual(livePlan.pngData(), savedPlan.pngData())
     }
 
+    func testMessageLinksRouteByScheme() throws {
+        var opened: [ThreadLink] = []
+        var pages: [String] = []
+        let live = MessageActions(openLink: { opened.append($0) }, openWebURL: { pages.append($0.absoluteString) })
+        func route(_ text: String, _ actions: MessageActions) throws -> MessageActions.LinkOutcome {
+            actions.route(try XCTUnwrap(URL(string: text), text))
+        }
+        let web = ["https://menbasic.test", "http://localhost:3000/app", "HTTPS://menbasic.test"]
+        let threads = ["conn://thread/env/one", "orbit://thread/env/two"]
+        let other = ["mailto:a@b.test", "javascript:alert(1)", "data:text/html,hi", "file:///etc/hosts", "https:nohost"]
+        for url in web + threads { XCTAssertEqual(try route(url, live), .handled, url) }
+        XCTAssertEqual(pages, web)
+        XCTAssertEqual(opened.map(\.threadId), ["one", "two"])
+        for url in other { XCTAssertEqual(try route(url, live), .system, url) }
+        for url in web + threads + other { XCTAssertEqual(try route(url, .inert), .discarded, url) }
+        XCTAssertEqual(pages.count, web.count, "nothing else reaches the browser")
+        XCTAssertEqual(opened.count, threads.count)
+        XCTAssertFalse(MessageActions(openWebURL: { _ in }).isInert)
+    }
+
     private func assistantRow(_ markdown: String, streaming: Bool, status: FfiItemStatus) throws -> UIImage {
         try render(TimelineEntryRow(
             threadId: "t", entry: .assistant(id: "a1", markdown: markdown, streaming: streaming,
