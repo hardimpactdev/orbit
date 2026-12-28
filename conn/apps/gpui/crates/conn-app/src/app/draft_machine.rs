@@ -340,6 +340,7 @@ impl ConnMacApp {
         draft.machine_pick = draft.machine_pick.wrapping_add(1);
         draft.scratch_requested = false;
         draft.awaits_fleet = false;
+        draft.unproven_project = false;
         draft.project_id = project_id;
         draft.model_instance_id = instance;
         draft.model_slug = model;
@@ -362,9 +363,35 @@ impl ConnMacApp {
     /// Orbit named it, and into the machine's General project once it is connected. Runs after
     /// every change to the fleet or a connection, and starts no connection of its own.
     pub(super) fn advance_draft_machine(&mut self, cx: &mut Context<'_, Self>) {
+        self.settle_unproven_project();
         self.settle_awaited_agent(cx);
         self.find_draft_general(cx);
         self.sync_machine_picker(cx);
+    }
+
+    /// The machine of an unproven project draft said which project is General. If it is this one,
+    /// the draft is a General draft like any other fresh one, and goes to the fleet's agent.
+    fn settle_unproven_project(&mut self) {
+        let Some(draft) = self
+            .draft
+            .as_ref()
+            .filter(|draft| draft.unproven_project && !draft.launching)
+        else {
+            return;
+        };
+        let environment = self.linked_environment_of_draft(draft);
+        let environment = environment.as_deref();
+        // Its own row says where the project is; without it nothing is settled.
+        if !self.general_is_known(environment)
+            || self.project_on(environment, &draft.project_id).is_none()
+        {
+            return;
+        }
+        let general = self.is_general_project(environment, &draft.project_id);
+        if let Some(draft) = self.draft.as_mut() {
+            draft.unproven_project = false;
+            draft.awaits_fleet |= general;
+        }
     }
 
     /// A General draft opened before Orbit answered moves to the agent Orbit names. Files it
@@ -565,6 +592,14 @@ impl ConnMacApp {
             && (connection.is_none() || self.connection_state(home_id) == MachineState::TurnedOff)
         {
             return Err(machine_problem(&home.label, self.connection_state(home_id)));
+        }
+        // Settled as soon as its machine says which project is General.
+        if draft.unproven_project {
+            let label = draft.home.as_ref().map_or_else(
+                || self.primary_environment_label(),
+                |home| home.label.clone(),
+            );
+            return Err(machine_problem(&label, MachineState::Connecting));
         }
         connection
             .map(|connection| LaunchTarget {

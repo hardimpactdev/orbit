@@ -856,6 +856,9 @@ impl ConnMacApp {
         if change.any() {
             self.push_server_config(cx);
         }
+        if change.config_changed {
+            self.advance_draft_machine(cx);
+        }
     }
 
     /// Gives the chat and an open Settings window the current server config.

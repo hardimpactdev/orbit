@@ -62,6 +62,10 @@ pub(crate) struct DraftThreadState {
     /// restart does not turn the wait into a choice of the primary connection.
     #[serde(default)]
     pub(crate) awaits_fleet: bool,
+    /// A project draft opened beside a saved thread, whose machine has not said yet whether that
+    /// project is General. It launches only once that is settled.
+    #[serde(default)]
+    pub(crate) unproven_project: bool,
     #[serde(skip)]
     pub(crate) launching: bool,
     /// Optimistic in-memory timeline rendered at 0 ms while `orchestration.launchThread` is in
@@ -363,6 +367,7 @@ mod tests {
             machine_pick: 0,
             scratch_requested: false,
             awaits_fleet: false,
+            unproven_project: false,
             launching: false,
             launching_timeline: None,
         }

@@ -1189,6 +1189,7 @@ mod prewarm {
             machine_pick: 0,
             scratch_requested: false,
             awaits_fleet: false,
+            unproven_project: false,
             launching: false,
             launching_timeline: None,
         }

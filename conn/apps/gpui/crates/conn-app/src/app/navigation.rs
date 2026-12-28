@@ -358,27 +358,30 @@ impl ConnMacApp {
         match conn_state::next_after_settle(&ordered, thread_id, |id| parked.contains(id)) {
             Some(next) => ForwardNavigation::Thread(next.to_owned()),
             // General has no project to stay in: its next draft starts on the fleet's agent,
-            // whichever machine this thread is on.
-            None => ForwardNavigation::NewThread(
-                self.shell
-                    .find_thread(thread_id)
-                    .filter(|t| {
-                        !self.is_general_project(
-                            self.linked_environment_of_thread(thread_id),
-                            &t.project_id,
-                        )
-                    })
-                    .map(|t| t.project_id.clone()),
-            ),
+            // whichever machine this thread is on. So does a thread whose machine does not list
+            // its project (any more).
+            None => {
+                let environment = self.linked_environment_of_thread(thread_id);
+                ForwardNavigation::NewThread(
+                    self.shell
+                        .find_thread(thread_id)
+                        .map(|t| t.project_id.clone())
+                        .filter(|project| {
+                            self.project_on(environment, project).is_some()
+                                && !self.is_general_project(environment, project)
+                        })
+                        .map(|project| (project, environment.map(str::to_owned))),
+                )
+            }
         }
     }
 
     pub(super) fn go_forward(&mut self, forward: ForwardNavigation, cx: &mut Context<'_, Self>) {
         match forward {
             ForwardNavigation::Thread(next) => self.select_thread(next, cx),
-            ForwardNavigation::NewThread(project_id) => {
-                if let Some(project) = project_id {
-                    self.open_project_draft(project, None, cx);
+            ForwardNavigation::NewThread(project) => {
+                if let Some((project, environment)) = project {
+                    self.open_draft_beside(project, environment.as_deref(), None, cx);
                 } else {
                     self.start_general_draft(None, cx).detach();
                 }

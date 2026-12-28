@@ -1012,6 +1012,24 @@ fn new_thread_from_general_on_another_machine_starts_on_the_agent(cx: &mut TestA
         })
     });
     on_agent(cx, "deleting the last thread");
+
+    // Listed again after its link was off, the shell is still saved with its General folder,
+    // which studio's config named before.
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("studio", false, cx);
+            app.set_linked_environment_enabled("studio", true, cx);
+            app.add_linked_shell_for_test("studio", "studio", general_on_studio(), cx);
+        })
+    });
+    let saved = cx
+        .read(|cx| ui.app.read(cx).linked_snapshot_for_test("studio"))
+        .and_then(|bytes| conn_state::environments::LinkedShellSnapshot::from_json(&bytes))
+        .expect("a saved shell");
+    assert_eq!(
+        saved.scratch_workspace_root.as_deref(),
+        Some("/scratch/studio")
+    );
 }
 
 /// An agent Node nobody can reach: New thread still opens on it, Send says so by name and
@@ -1422,10 +1440,73 @@ fn new_thread_refuses_the_last_machine_orbit_removed(cx: &mut TestAppContext) {
     assert!(agent.launches().is_empty());
 }
 
+/// How a saved shell lists the project of its one thread.
+#[derive(Clone, Copy)]
+struct SavedProject {
+    title: &'static str,
+    folder: &'static str,
+    icon: Option<&'static str>,
+    repository: bool,
+    /// The General folder saved with the shell; none in a file of an older version.
+    scratch_root: Option<&'static str>,
+}
+
+const PLAIN: SavedProject = SavedProject {
+    title: "Odds and ends",
+    folder: "/srv/studio",
+    icon: None,
+    repository: false,
+    scratch_root: None,
+};
+
+/// Lists studio from a saved shell only, as a start does before studio answers, and opens its
+/// one thread.
+fn open_saved_thread(ui: &FleetApp, cx: &mut TestAppContext, project: SavedProject) {
+    let mut shell = kitchen_sink_shell();
+    let mut row = conn_contract::to_json(&shell.projects[0]);
+    row["id"] = json!("studio-project");
+    row["title"] = json!(project.title);
+    row["workspaceRoot"] = json!(project.folder);
+    if let Some(icon) = project.icon {
+        row["projectIcon"] = json!({"kind": "lucide", "name": icon, "color": "gray"});
+    }
+    if project.repository {
+        row["repositoryIdentity"] = json!({
+            "canonicalKey": "github.com/acme/studio",
+            "locator": {
+                "source": "git-remote",
+                "remoteName": "origin",
+                "remoteUrl": "https://github.com/acme/studio.git",
+            },
+        });
+    }
+    shell.projects = vec![conn_contract::from_json(row).expect("a project row")];
+    shell.threads.retain(|t| t.id == "thread-selected");
+    shell.threads[0].project_id = "studio-project".to_owned();
+    let mut saved =
+        conn_state::environments::LinkedShellSnapshot::capture("studio", "studio", &shell);
+    saved.scratch_workspace_root = project.scratch_root.map(str::to_owned);
+    let bytes = saved.to_json().expect("serializes");
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("studio", false, cx);
+            app.set_linked_environment_enabled("studio", true, cx);
+            app.set_shell(conn_state::ShellState::default(), cx);
+            app.restore_linked_snapshot_for_test(&bytes, cx);
+            app.select_thread("thread-selected", cx);
+            assert_eq!(
+                app.linked_environment_of_thread("thread-selected"),
+                Some("studio")
+            );
+        })
+    });
+    cx.run_until_parked();
+}
+
 /// A start lists studio's saved threads while studio is away, so its config is not known. A
-/// General thread there still leads New thread to the agent, told by the saved scratch folder,
-/// or in a file from before it was saved by the name Conn Server gives General. A project's
-/// thread leads to its project.
+/// General thread there leads New thread to the agent, told by the saved scratch folder or, in a
+/// file of an older version, by any mark the server gave General, also after a rename. A
+/// project's thread leads to its project. The same holds after the last such thread is deleted.
 #[gpui_kit::test]
 fn new_thread_from_a_cached_general_thread_starts_on_the_agent(cx: &mut TestAppContext) {
     let (nick, agent, studio) = (
@@ -1442,67 +1523,129 @@ fn new_thread_from_a_cached_general_thread_starts_on_the_agent(cx: &mut TestAppC
         ],
         &["agent"],
     );
-    let open_cached = |cx: &mut TestAppContext, title: &str, root: Option<&str>| {
-        let mut shell = kitchen_sink_shell();
-        shell.projects[0].id = "studio-project".to_owned();
-        shell.projects[0].title = title.to_owned();
-        shell.projects[0].workspace_root = "/scratch/studio".to_owned();
-        shell.threads.retain(|t| t.id == "thread-selected");
-        shell.threads[0].project_id = "studio-project".to_owned();
-        let mut saved =
-            conn_state::environments::LinkedShellSnapshot::capture("studio", "studio", &shell);
-        saved.scratch_workspace_root = root.map(str::to_owned);
-        let bytes = saved.to_json().expect("serializes");
-        cx.update(|cx| {
-            ui.app.update(cx, |app, cx| {
-                // As a start: nothing of studio but its saved shell.
-                app.set_linked_environment_enabled("studio", false, cx);
-                app.set_linked_environment_enabled("studio", true, cx);
-                app.set_shell(conn_state::ShellState::default(), cx);
-                app.restore_linked_snapshot_for_test(&bytes, cx);
-                app.select_thread("thread-selected", cx);
-                assert_eq!(
-                    app.linked_environment_of_thread("thread-selected"),
-                    Some("studio")
-                );
-            })
-        });
-        cx.run_until_parked();
-    };
-    let on_agent = |cx: &mut TestAppContext, how: &str| {
-        ui.wait_for_project(cx, "agent-scratch");
-        assert_eq!(ui.chip(cx).as_deref(), Some("agent"), "{how}");
-    };
-    for (title, root) in [
-        ("Odds and ends", Some("/scratch/studio")),
-        ("No project", None),
-    ] {
-        open_cached(cx, title, root);
-        ui.click(cx, &format!("New thread in {title}"));
-        on_agent(cx, "New thread in the header");
-        open_cached(cx, title, root);
-        cx.update(|cx| {
-            ui.app.update(cx, |app, cx| {
-                app.delete_thread_for_test("thread-selected", cx)
-            })
-        });
-        on_agent(cx, "after the last thread");
-    }
-
-    for (title, root) in [
-        ("Odds and ends", None),
-        ("No project", Some("/scratch/other")),
-    ] {
-        open_cached(cx, title, root);
-        ui.click(cx, &format!("New thread in {title}"));
-        assert_eq!(
-            ui.draft(cx).map(|(_, project)| project).as_deref(),
-            Some("studio-project"),
-            "{title} is a project of its own"
-        );
-        assert_eq!(ui.chip(cx).as_deref(), Some("studio, not connected"));
+    let general = [
+        SavedProject {
+            scratch_root: Some("/srv/studio"),
+            ..PLAIN
+        },
+        SavedProject {
+            title: "No project",
+            ..PLAIN
+        },
+        // Renamed, with the icon the server gave it, or in the server's default folder.
+        SavedProject {
+            icon: Some("message-square-dashed"),
+            ..PLAIN
+        },
+        SavedProject {
+            folder: "/Users/studio/.conn/scratch",
+            ..PLAIN
+        },
+    ];
+    let projects = [
+        PLAIN,
+        SavedProject {
+            title: "No project",
+            scratch_root: Some("/scratch/other"),
+            ..PLAIN
+        },
+        SavedProject {
+            folder: "/Users/studio/code/scratch",
+            repository: true,
+            ..PLAIN
+        },
+    ];
+    for (saved, is_general) in general
+        .into_iter()
+        .map(|saved| (saved, true))
+        .chain(projects.into_iter().map(|saved| (saved, false)))
+    {
+        for from_header in [true, false] {
+            open_saved_thread(&ui, cx, saved);
+            if from_header {
+                ui.click(cx, &format!("New thread in {}", saved.title));
+            } else {
+                cx.update(|cx| {
+                    ui.app.update(cx, |app, cx| {
+                        app.delete_thread_for_test("thread-selected", cx)
+                    })
+                });
+            }
+            let (project, chip) = if is_general {
+                ("agent-scratch", "agent")
+            } else {
+                ("studio-project", "studio, not connected")
+            };
+            ui.wait_for_project(cx, project);
+            assert_eq!(
+                ui.chip(cx).as_deref(),
+                Some(chip),
+                "{} in {}, header {from_header}",
+                saved.title,
+                saved.folder
+            );
+        }
     }
     assert_eq!(studio.saw("projects.ensureScratch"), 0);
+}
+
+/// An older file whose project bears no mark at all: its draft can't launch before studio says
+/// which project is General. If it is this one, the draft goes to the agent with its text;
+/// otherwise it stays in its project and launches there.
+#[gpui_kit::test]
+fn new_thread_beside_an_unproven_project_settles_once_its_machine_answers(cx: &mut TestAppContext) {
+    for (folder, is_general) in [("/scratch/studio", true), ("/srv/studio", false)] {
+        let (nick, agent, studio) = (
+            Machine::start("nick"),
+            Machine::start("agent"),
+            Machine::start("studio"),
+        );
+        let ui = FleetApp::mount(
+            cx,
+            &[
+                ("nick", &nick, false),
+                ("agent", &agent, true),
+                ("studio", &studio, false),
+            ],
+            &["agent"],
+        );
+        open_saved_thread(&ui, cx, SavedProject { folder, ..PLAIN });
+        ui.click(cx, "New thread in Odds and ends");
+        let draft = ui.draft_id(cx);
+        ui.type_text(cx, "Wait for studio");
+        ui.send(cx);
+        ui.assert_refused(cx, "studio", &draft, "Wait for studio");
+
+        // Studio answers. Its config names `/scratch/studio` as General's folder.
+        cx.update(|cx| {
+            ui.app.update(cx, |app, cx| {
+                app.connect_linked_for_test("studio", studio.config(), cx)
+            })
+        });
+        ui.wait(cx, "studio's config", |app, _| {
+            app.linked_connected_for_test("studio")
+                && app
+                    .environment_catalog(Some("studio"))
+                    .is_some_and(|catalog| catalog.default_model().is_some())
+        });
+        let (on, elsewhere, project) = if is_general {
+            (&agent, &studio, "agent-scratch")
+        } else {
+            (&studio, &agent, "studio-project")
+        };
+        ui.wait_for_project(cx, project);
+        assert_eq!(ui.chip(cx).as_deref(), Some(on.name));
+        assert_eq!(ui.draft_id(cx), draft, "the same draft");
+        assert_eq!(ui.text(cx), "Wait for studio");
+        ui.send(cx);
+        assert!(
+            pump_until(cx, |_| on.launches().len() == 1),
+            "launched on {}",
+            on.name
+        );
+        assert_eq!(on.launches()[0]["projectId"], project);
+        assert!(elsewhere.launches().is_empty() && nick.launches().is_empty());
+    }
 }
 
 /// Turning off the link behind a project draft takes the project off the list, not the draft off

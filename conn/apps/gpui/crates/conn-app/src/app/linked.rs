@@ -1643,6 +1643,12 @@ impl ConnMacApp {
                 changed = true;
             }
         }
+        // The General folder too: a shell listed again since its config arrived lacks it.
+        for (target, root) in &self.linked.scratch_roots {
+            if self.linked.shells.set_scratch_root(target, Some(root)) {
+                self.linked.dirty.insert(target.clone());
+            }
+        }
         changed
     }
 

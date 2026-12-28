@@ -219,8 +219,9 @@ impl ThreadUndoKind {
 enum ForwardNavigation {
     /// The next thread.
     Thread(String),
-    /// A new thread in this project, when no thread is left.
-    NewThread(Option<String>),
+    /// A new thread when no thread is left: in this project of this linked environment (`None`:
+    /// the primary one), else in General.
+    NewThread(Option<(String, Option<String>)>),
 }
 
 /// What `Undo` and `⌘Z` bring back.

@@ -9,8 +9,32 @@ use crate::drafts::{DraftContent, DraftThreadState, new_draft_id, now_ms};
 use super::draft_machine::LaunchTarget;
 use super::{ConnMacApp, DiscardedDraft, draft_workspace_strategy};
 
-/// The title Conn Server gives the General project it makes (`projects.ensureScratch`).
-const GENERAL_PROJECT_TITLE: &str = "No project";
+/// What Conn Server gives the General project it makes (`projects.ensureScratch`): its title, its
+/// icon, and the name of its folder unless another one is configured.
+const GENERAL_TITLE: &str = "No project";
+const GENERAL_ICON: &str = "message-square-dashed";
+const GENERAL_FOLDER: &str = "scratch";
+
+/// Whether `project` carries what Conn Server gives General. The user can rename General, so any
+/// one of the marks counts; a repository is a project of its own.
+fn looks_like_general(project: &conn_state::ProjectShell) -> bool {
+    if project
+        .repository_identity
+        .as_ref()
+        .is_some_and(Option::is_some)
+    {
+        return false;
+    }
+    let icon = project
+        .project_icon
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(conn_contract::to_json);
+    let folder = std::path::Path::new(&project.workspace_root).file_name();
+    project.title == GENERAL_TITLE
+        || icon.is_some_and(|icon| icon["name"] == GENERAL_ICON)
+        || folder.is_some_and(|folder| folder == GENERAL_FOLDER)
+}
 
 impl ConnMacApp {
     /// Sets the runtime mode (`approval-required`, `full-access`, ...) for the active draft.
@@ -118,11 +142,12 @@ impl ConnMacApp {
         let environment = match self.layout.selected_thread_id.as_deref() {
             Some(thread_id) => self.linked_environment_of_thread(thread_id),
             None => self.linked_environment_of_project(&project_id),
-        };
-        if self.is_general_project(environment, &project_id) {
+        }
+        .map(str::to_owned);
+        if self.is_general_project(environment.as_deref(), &project_id) {
             self.start_general_draft(Some(window), cx).detach();
         } else {
-            self.open_project_draft(project_id, Some(window), cx);
+            self.open_draft_beside(project_id, environment.as_deref(), Some(window), cx);
         }
     }
 
@@ -216,6 +241,7 @@ impl ConnMacApp {
             machine_pick: 0,
             scratch_requested: false,
             awaits_fleet: false,
+            unproven_project: false,
             launching: false,
             launching_timeline: None,
         }
@@ -722,27 +748,69 @@ impl ConnMacApp {
         }
     }
 
+    /// Whether `environment`'s server has said which folder is General's, now or when its shell
+    /// was saved.
+    pub(super) fn general_is_known(&self, environment: Option<&str>) -> bool {
+        match environment {
+            Some(environment) => {
+                self.linked_scratch_root(environment).is_some()
+                    || self
+                        .linked_server_config(environment)
+                        .is_some_and(conn_state::providers::ServerConfigState::is_loaded)
+            }
+            None => self.scratch_workspace_root.is_some() || self.server_config.is_loaded(),
+        }
+    }
+
+    /// `project_id` as `environment` itself lists it; another machine can hold the same id.
+    pub(super) fn project_on(
+        &self,
+        environment: Option<&str>,
+        project_id: &str,
+    ) -> Option<&conn_state::ProjectShell> {
+        match environment {
+            Some(environment) => self
+                .linked
+                .shell_for_cache(environment)?
+                .project(project_id),
+            None => self.shell.project(project_id),
+        }
+    }
+
     /// Whether `project_id` is General in `environment`, to tell where New thread goes. Before that
-    /// environment's server said which folder is General's (its config can be slower than its
-    /// shell, and an older saved shell lacks it), the name its server gives the project decides.
-    /// Nothing launches into a project on that name alone.
+    /// environment's server named General's folder (its config can be slower than its shell, and
+    /// a shell saved by an older version lacks it), what the server gave the project decides
+    /// ([`looks_like_general`]). Nothing launches into a project on those looks.
     pub(super) fn is_general_project(&self, environment: Option<&str>, project_id: &str) -> bool {
         if self.is_scratch_project_in_environment(environment, project_id, None) {
             return true;
         }
-        let (root, project) = match environment {
-            Some(environment) => (
-                self.linked_scratch_root(environment),
-                self.linked
-                    .shell_for_cache(environment)
-                    .and_then(|shell| shell.project(project_id)),
-            ),
-            None => (
-                self.scratch_workspace_root.as_deref(),
-                self.shell.project(project_id),
-            ),
+        let root = match environment {
+            Some(environment) => self.linked_scratch_root(environment),
+            None => self.scratch_workspace_root.as_deref(),
         };
-        root.is_none() && project.is_some_and(|project| project.title == GENERAL_PROJECT_TITLE)
+        root.is_none()
+            && self
+                .project_on(environment, project_id)
+                .is_some_and(looks_like_general)
+    }
+
+    /// Opens `project_id`'s draft for New thread beside a thread of `environment`. While that
+    /// environment has not said which project is General, this one is unproven: the draft waits
+    /// with its launch, and goes to the fleet's agent if it turns out to be General
+    /// ([`Self::advance_draft_machine`]).
+    pub(super) fn open_draft_beside(
+        &mut self,
+        project_id: String,
+        environment: Option<&str>,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let unproven = !self.general_is_known(environment);
+        self.open_project_draft(project_id, window, cx);
+        if let Some(draft) = self.draft.as_mut().filter(|d| d.machine.is_none()) {
+            draft.unproven_project = unproven;
+        }
     }
 
     /// Toggles whether the active new-thread draft launches in a fresh git worktree or local root.
