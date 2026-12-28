@@ -28,7 +28,7 @@ test(
           w,
           node,
           `nft 'add table inet proof_cut; add chain inet proof_cut out { type filter hook output priority 0; };
-           add rule inet proof_cut out ip daddr ${w.ips.gateway} tcp dport 4222 ct state new drop'`,
+           add rule inet proof_cut out tcp dport 4222 ct state new drop'`,
         );
       const mend = () => script(w, node, "nft delete table inet proof_cut 2>/dev/null || true");
       const forget = async () => {
