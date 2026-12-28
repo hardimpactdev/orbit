@@ -533,6 +533,7 @@ struct SeedTimings {
     inventory: Option<u128>,
     stop_units: u128,
     stop_guests: u128,
+    trim: u128,
     sync: u128,
     inner_snapshot: u128,
     root_snapshot: u128,
@@ -549,6 +550,7 @@ impl SeedTimings {
                 inventory_ms,
                 stop_units_ms = self.stop_units,
                 stop_guests_ms = self.stop_guests,
+                trim_ms = self.trim,
                 sync_ms = self.sync,
                 inner_snapshot_ms = self.inner_snapshot,
                 root_snapshot_ms = self.root_snapshot,
@@ -2197,6 +2199,19 @@ fi
         }
     }
 
+    fn trim_target(&mut self) -> Result<Value, ActionError> {
+        let start = Instant::now();
+        let trimmed = super::fleet::trim(
+            &mut super::fleet::Container {
+                project: &self.project,
+                name: &self.name,
+            }
+            .session(),
+        );
+        self.seed.trim = start.elapsed().as_millis();
+        trimmed
+    }
+
     fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError> {
         let started = Instant::now();
         let at = git_at(&self.project, &self.name)?;
@@ -2703,6 +2718,9 @@ mod tests {
         }
         fn resume_units(&mut self, _units: &[String]) -> Result<(), ActionError> {
             Ok(())
+        }
+        fn trim_target(&mut self) -> Result<Value, ActionError> {
+            unreachable!("deploy tests nest no fleet")
         }
         fn write_manifest(&mut self, _commit: &str) -> Result<(), ActionError> {
             let state = read_worktree(&orbit_git::NodeSystem::new(), &self.worktree, None)?;

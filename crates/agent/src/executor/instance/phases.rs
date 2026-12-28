@@ -193,6 +193,9 @@ pub trait Machine {
     fn stop_units(&mut self) -> Result<Vec<String>, ActionError>;
     /// Starts `units` again and waits until they are active.
     fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError>;
+    /// Trims the workspace's compilation intermediates before a nested seed's snapshot ([`super::fleet::trim`]); only
+    /// called when [`Self::nested`]. Answers what it did, also when a running build made it leave everything.
+    fn trim_target(&mut self) -> Result<Value, ActionError>;
     /// Writes the seed manifest right before the snapshot.
     fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError>;
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError>;
@@ -223,6 +226,13 @@ fn fleet(
     phases
         .run("fleet", || m.check_fleet(commit).map(Outcome::Done))
         .map(Some)
+}
+
+/// Adds what the seed take's trim did to the `fleet` answer, which the Hub carries whole into the Operation's result.
+fn report_trim(fleet: &mut Option<Value>, seed: &Value) {
+    if let (Some(fleet), Some(trim)) = (fleet, seed.get("target_trim")) {
+        fleet["target_trim"] = trim.clone();
+    }
 }
 
 /// What each phase took and its outcome, reported as progress while the action runs and returned in its answer.
@@ -367,7 +377,7 @@ fn create_phases(
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
     // A copy boots its inner fleet as well: the create checks it, as the default's did before its seed.
-    let fleet = fleet(m, phases, &commit).map_err(|error| {
+    let mut fleet = fleet(m, phases, &commit).map_err(|error| {
         if from.is_some()
             && error.code() == super::fleet::UNHEALTHY
             && let Err(cleanup) = m.rollback_fresh_task()
@@ -381,9 +391,11 @@ fn create_phases(
     })?;
     let seed = if plan.seed {
         let indexed = php_index(m, phases, plan.instance_id, plan.php_index)?;
-        Some(phases.run("seed", || {
+        let seed = phases.run("seed", || {
             seed(m, &commit, false, plan.attachments, indexed)
-        })?)
+        })?;
+        report_trim(&mut fleet, &seed);
+        Some(seed)
     } else {
         None
     };
@@ -519,9 +531,10 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         let mut proved = None;
         if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
             proved = fleet(m, &mut phases, &commit)?;
-            phases.run("seed", || {
+            let seed = phases.run("seed", || {
                 seed(m, &commit, false, plan.attachments, Some(indexed))
             })?;
+            report_trim(&mut proved, &seed);
         }
         return Ok(json!({
             "deployed": false,
@@ -550,9 +563,10 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
     // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
     phases.run("check", || m.check(&commit).map(Outcome::Done))?;
-    let fleet = fleet(m, &mut phases, &commit)?;
+    let mut fleet = fleet(m, &mut phases, &commit)?;
     let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
     let seed = phases.run("seed", || seed(m, &commit, true, plan.attachments, indexed))?;
+    report_trim(&mut fleet, &seed);
     Ok(json!({
         "deployed": true,
         "commit": commit,
@@ -760,6 +774,8 @@ fn promote(
 /// `retake` takes a new seed although `seed-<commit>` exists (every deploy); a create keeps it. Older seeds go last.
 /// `detach` takes the attachments out for the snapshot ([`Machine::detach`]) and gives them back before any
 /// unit starts again.
+/// A nested take trims the workspace's compilation intermediates first ([`Machine::trim_target`]); a trim that fails is
+/// a failed take.
 fn seed(
     m: &mut impl Machine,
     commit: &str,
@@ -795,10 +811,17 @@ fn seed(
     {
         m.snapshot_delete(stale)?;
     }
+    let mut trimmed = None;
     let take = indexed.is_some() || (!finished_earlier && (retake || !names.contains(&seed)));
     if take {
         let units = m.stop_units()?;
         let taken = (if detach { m.detach() } else { Ok(()) })
+            .and_then(|()| {
+                if m.nested() {
+                    trimmed = Some(m.trim_target()?);
+                }
+                Ok(())
+            })
             .and_then(|()| {
                 let t = Instant::now();
                 let result = m.write_manifest(commit);
@@ -859,7 +882,10 @@ fn seed(
     {
         tracing::warn!(%commit, %error, "could not mark the Phpactor index as seeded");
     }
-    let out = json!({"snapshot": seed, "commit": commit});
+    let mut out = json!({"snapshot": seed, "commit": commit});
+    if let Some(trimmed) = trimmed {
+        out["target_trim"] = trimmed;
+    }
     Ok(if take || finished_earlier {
         Outcome::Done(out)
     } else {
@@ -907,6 +933,8 @@ mod tests {
         calls: Vec<String>,
         /// A nested-fleet Instance: the `fleet` phase gates its seed.
         nested: bool,
+        /// What a nested take's trim answers.
+        trim: Value,
         replica: Option<Box<fleet_failure::ReplicaCopy>>,
         /// Its development mail path, when a test follows it.
         mail: Option<super::super::mail_target::tests::Created>,
@@ -1112,6 +1140,10 @@ mod tests {
             self.call("resume_units")?;
             self.units_active = true;
             Ok(())
+        }
+        fn trim_target(&mut self) -> Result<Value, ActionError> {
+            self.call("trim_target")?;
+            Ok(self.trim.clone())
         }
         fn write_manifest(&mut self, _commit: &str) -> Result<(), ActionError> {
             self.call("write_manifest")
@@ -1652,6 +1684,93 @@ mod tests {
         assert!(out["fleet"].is_null());
         let out = deploy(&mut plain, &deploy_plan(&steps)).unwrap();
         assert!(out["fleet"].is_null());
+    }
+
+    /// Every nested take trims between the stopped units and the snapshot and answers the outcome in `fleet`; a plain
+    /// Instance and a nested copy, which takes no seed, never trim.
+    #[test]
+    fn only_a_nested_seed_take_trims_the_target_and_reports_it() {
+        let skipped = json!({"state": "skipped", "held": "release/.cargo-lock"});
+        let mut m = Fake {
+            nested: true,
+            trim: skipped.clone(),
+            ..fresh()
+        };
+        let at = |m: &Fake, call: &str| m.calls.iter().position(|c| c == call).expect(call);
+        let out = create(&mut m, &attaching(&[])).unwrap();
+        assert_eq!(out["fleet"]["target_trim"], skipped);
+        assert!(at(&m, "stop_guests") < at(&m, "trim_target"));
+        assert!(at(&m, "detach") < at(&m, "trim_target"));
+        assert!(at(&m, "trim_target") < at(&m, "inner_snapshot:next-c1"));
+
+        m.calls.clear();
+        m.origin = "c2".into();
+        m.trim = json!({"state": "trimmed", "freed_bytes": 7});
+        let out = deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert_eq!(out["fleet"]["target_trim"], m.trim);
+        assert!(at(&m, "stop_guests") < at(&m, "trim_target"));
+        assert!(at(&m, "trim_target") < at(&m, "inner_snapshot:next-c2"));
+
+        // No seed, no trim: an unchanged deploy and a copy.
+        m.calls.clear();
+        let out = deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert_eq!(out["deployed"], false);
+        assert!(!m.calls.contains(&"trim_target".into()));
+        let mut copy = Fake {
+            nested: true,
+            ..fresh()
+        };
+        let feature = CreatePlan {
+            source_instance_id: Some(1),
+            seed: false,
+            ..plan(&[])
+        };
+        create(&mut copy, &feature).unwrap();
+        assert!(!copy.calls.contains(&"trim_target".into()));
+
+        let mut plain = fresh();
+        let created = create(&mut plain, &plan(&[])).unwrap();
+        plain.origin = "c2".into();
+        let deployed = deploy(&mut plain, &deploy_plan(&[])).unwrap();
+        assert_eq!(plain.snapshots, ["seed-c1", "seed-c2"]);
+        assert!(!plain.calls.contains(&"trim_target".into()));
+        for out in [created, deployed] {
+            assert!(out["fleet"].is_null());
+            assert!(out["seed"].get("target_trim").is_none());
+        }
+    }
+
+    #[test]
+    fn a_failed_trim_keeps_the_previous_seed_and_resumes_the_attachments_and_units() {
+        let mut m = Fake {
+            nested: true,
+            attached: true,
+            snapshots: vec!["seed-c1".into()],
+            fail_at: Some("trim_target".into()),
+            ..fresh()
+        };
+        let Err(err) = seed(&mut m, "c1", true, true, None) else {
+            panic!("the trim failed");
+        };
+        assert_eq!(err.code(), "instance.container_seed_failed");
+        assert!(err.message().contains("trim_target broke"), "{err}");
+        assert!(err.message().contains("The old seed stays."), "{err}");
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert!(m.attached && m.units_active);
+        assert_eq!(
+            m.calls,
+            [
+                "stop_units",
+                "stop_guests",
+                "detach",
+                "trim_target",
+                "attach",
+                "snapshot_delete:next-c1",
+                "resume_units",
+            ]
+        );
+        seed(&mut m, "c1", true, true, None).unwrap();
+        assert_eq!(m.snapshots, ["seed-c1"]);
     }
 
     #[test]
