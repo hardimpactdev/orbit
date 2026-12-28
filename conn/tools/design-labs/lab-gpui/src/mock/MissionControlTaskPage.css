@@ -4,7 +4,7 @@
   height: auto;
   padding: 18px var(--page-pad) 32px;
 }
-.mc-detail :is(.td-brief, .td-objectives, .mc-evidence, .mc-agent-list) {
+.mc-detail :is(.td-brief, .mc-objectives, .mc-evidence, .mc-agent-list) {
   max-width: 760px;
 }
 .panel .mc-detail-missing {
@@ -64,4 +64,32 @@
 }
 .mc-detail .mc-agent-list [data-tone="bad"] {
   color: var(--mc-bad);
+}
+/* Icons stand in the property icons' column, the text where the property labels start. */
+.mc-objectives {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 0 -2.5px;
+  padding: 0;
+  font-size: 14px;
+  list-style: none;
+}
+.mc-objectives li {
+  display: flex;
+  gap: 6px;
+}
+.mc-objectives .mc-state-icon {
+  margin-top: 2px;
+}
+.mc-objectives small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.panel .mc-objectives-note {
+  margin: 16px 0 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
 }

@@ -1,0 +1,70 @@
+/* A check's icon stands in the property icons' column and its name where the property labels start;
+   the dividers start with the drawn icon, on the page's inset. */
+.mc-checks {
+  padding: 10px var(--page-pad) 24px;
+}
+.mc-checks > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  min-height: 0;
+  margin-bottom: 4px;
+  padding: 0;
+  border: 0;
+  color: var(--muted);
+}
+.mc-checks > header > span {
+  flex: 1;
+  min-width: 0;
+}
+.mc-checks ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mc-checks li + li {
+  border-top: 1px solid var(--line);
+}
+.mc-checks li > button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 12px 0 12px;
+  font-size: 14px;
+  line-height: 20px;
+  text-align: left;
+}
+.mc-checks li > button > .mc-state-icon {
+  margin-inline-start: -2.5px;
+}
+.mc-check-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-checks li > button:hover .mc-check-name {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.mc-checks li > button:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.mc-checks :is(small, time) {
+  flex: none;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.mc-checks time {
+  margin-inline-start: auto;
+}
+.panel .mc-checks-none {
+  margin: 0;
+  padding: 18px var(--page-pad);
+  color: var(--muted);
+}

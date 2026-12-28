@@ -13,10 +13,12 @@ import {
   Property,
   PropertyLink,
   PropertyList,
+  SlotIcon,
   StateIcon,
   StatePill,
 } from "./MissionControlProperties";
-import { Checks, Code, MarkdownBody, Reactions, Timeline } from "./MissionControlPullRequest";
+import { CheckList } from "./MissionControlChecks";
+import { Code, MarkdownBody, Reactions, Timeline } from "./MissionControlPullRequest";
 import { plainStatus } from "./missionControlStatus";
 import { taskRecord } from "./missionControlTasks";
 import {
@@ -95,9 +97,9 @@ function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType
 }
 
 const reviews = {
-  approved: { text: "Approved", icon: "check", tone: "good" },
-  "changes-requested": { text: "Changes requested", icon: "error-circle", tone: "warning" },
-  "review-required": { text: "Review required", icon: "circle", tone: "quiet" },
+  approved: { text: "Approved", state: "passed" },
+  "changes-requested": { text: "Changes requested", state: "attention" },
+  "review-required": { text: "Review required", state: "waiting" },
 } as const;
 
 const toggled = (list: readonly string[], name: string) =>
@@ -300,9 +302,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
           {task && taskStatus && (
             <Property icon="checklist" label="Task">
               <PropertyLink onClick={() => onTask(task.id)} tip={taskStatus.text}>
-                {taskStatus.icon && (
-                  <StateIcon name={taskStatus.icon} tone={taskStatus.tone} turns={taskStatus.turns ?? false} />
-                )}
+                {taskStatus.state && <StateIcon state={taskStatus.state} />}
                 <span>{taskKey(task)}</span>
               </PropertyLink>
             </Property>
@@ -313,10 +313,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
                 onClick={() => onSection("checks")}
                 tip={`${checks.passed} of ${checks.total} checks passed`}
               >
-                <StateIcon
-                  name={{ passed: "check", running: "circle-dashed-dot", failed: "error-circle" }[checks.result]}
-                  tone={({ passed: "good", running: "busy", failed: "bad" } as const)[checks.result]}
-                />
+                <StateIcon state={checks.result} />
                 <span>
                   {checks.result === "failed"
                     ? `${checks.failed} failed`
@@ -329,7 +326,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
             <Property icon="users" label="Review">
               {review && (
                 <>
-                  <StateIcon name={review.icon} tone={review.tone} />
+                  <StateIcon state={review.state} />
                   <span>{review.text}</span>
                 </>
               )}
@@ -447,8 +444,21 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               </div>
             </div>
           ))}
-        {active === "checks" && <Checks checks={pr.checks ?? []} />}
-        {active === "timeline" && <Timeline pr={pr} onJump={(path) => onSection("code", path)} />}
+        {active === "checks" && <CheckList checks={pr.checks ?? []} />}
+        {active === "timeline" && (
+          <Timeline
+            pr={pr}
+            onJump={(path) => onSection("code", path)}
+            // What happened keeps its own sign; the last line shows the state it is in now.
+            renderIcon={(name, isState) =>
+              isState ? (
+                <StateIcon state={pr.state === "open" ? (checks?.result ?? "open") : pr.state} />
+              ) : (
+                <SlotIcon name={name} />
+              )
+            }
+          />
+        )}
         {active === "code" && <Code pr={pr} file={file} onFile={(path) => onSection("code", path)} />}
       </div>
     </DetailPage>

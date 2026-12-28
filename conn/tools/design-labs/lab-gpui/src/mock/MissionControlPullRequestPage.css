@@ -95,7 +95,17 @@
 .mc-detail-tab .mc-detail-plain .mc-pr-markdown > :first-child {
   margin-top: 0;
 }
-/* A failure is red here too, as on the rest of the page. */
-.mc-page .mc-detail-tab .mc-pr-check-indicator[data-status="Failed"] {
-  color: var(--mc-bad);
+/* The timeline's signs stand in the property icons' column, its text where the labels start. */
+.mc-page .mc-detail-tab .mc-pr-events {
+  margin-inline-start: -2.5px;
+}
+.mc-page .mc-detail-tab .mc-pr-events > li {
+  gap: 6px;
+}
+.mc-page .mc-detail-tab .mc-pr-events > li > .mc-slot-icon {
+  margin-top: 2px;
+  color: var(--muted);
+}
+.mc-page .mc-detail-tab .mc-pr-events > li > .mc-state-icon {
+  margin-top: 2px;
 }

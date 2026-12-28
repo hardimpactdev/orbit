@@ -25,6 +25,10 @@
   align-items: center;
   color: var(--muted);
 }
+/* The first shape starts on the page's inset. */
+.mc-stages li:first-child .mc-state-icon {
+  margin-inline-start: -2px;
+}
 /* The hairline between two stages gives way before a label does. */
 .mc-stages .mc-stage-rule {
   flex: 0 1 28px;

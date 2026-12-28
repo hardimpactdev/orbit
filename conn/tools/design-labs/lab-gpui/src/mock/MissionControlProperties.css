@@ -1,17 +1,19 @@
 /* The slot keeps its place whatever is drawn in it. */
-.mc-property-icon {
+.mc-slot-icon {
   position: relative;
   flex: none;
   width: 16px;
   height: 16px;
-  color: var(--muted);
 }
-.mc-property-icon > .icon {
+.mc-slot-icon > .icon {
   position: absolute;
   inset: 0;
   width: var(--size);
   height: var(--size);
   margin: auto;
+}
+.mc-property-icon {
+  color: var(--muted);
 }
 /* `middle` puts the slot's centre half an x-height above the baseline: on the lowercase letters. */
 .mc[data-property-icons="balanced"] dl dt:has(> .mc-property-icon) {
@@ -132,9 +134,9 @@
   flex: none;
   color: var(--muted);
 }
-.mc-state-icon .icon {
-  width: 14px;
-  height: 14px;
+/* The drawn shape, not its slot, starts where a value without an icon does. */
+.mc-properties .mc-state-icon {
+  margin-inline-start: -2px;
 }
 .panel .mc-state-icon[data-tone="good"] {
   color: var(--mc-good);

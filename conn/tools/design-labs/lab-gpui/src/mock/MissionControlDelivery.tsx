@@ -1,7 +1,7 @@
 // A task's way from review to a verified deployment, as one quiet line of stages.
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
-import { StateIcon, type Tone } from "./MissionControlProperties";
+import { StateIcon, toneOf, type StateName } from "./MissionControlProperties";
 import { STAGES, type Revision, type StageState, type TaskRecord } from "./missionControlTasks";
 import { checksSummary, formatAge, type PullRequestRecord } from "./pullRequestFixture";
 import "./MissionControlDelivery.css";
@@ -15,12 +15,12 @@ interface Stage {
   readonly tip: string;
 }
 
-const looks: Record<Stage["state"], { icon: string; tone: Tone }> = {
-  passed: { icon: "check", tone: "good" },
-  active: { icon: "circle-dashed-dot", tone: "busy" },
-  failed: { icon: "error-circle", tone: "bad" },
-  blocked: { icon: "error-circle", tone: "warning" },
-  pending: { icon: "circle", tone: "quiet" },
+const looks: Record<Stage["state"], StateName> = {
+  passed: "passed",
+  active: "running",
+  failed: "failed",
+  blocked: "attention",
+  pending: "waiting",
 };
 
 /** A stage that is under way, failed or blocked says so in words. */
@@ -122,10 +122,10 @@ function StageLine({
         const open = onStage?.(stage.name);
         const content = (
           <>
-            <StateIcon name={look.icon} tone={look.tone} />
+            <StateIcon state={look} tick />
             <span className="mc-stage-label">{stage.name}</span>
             {speaks(stage) && (
-              <span className="mc-stage-word" data-tone={look.tone}>
+              <span className="mc-stage-word" data-tone={toneOf(look)}>
                 {stage.word}
               </span>
             )}

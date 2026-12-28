@@ -10,7 +10,7 @@ import { taskRecord, type AgentRecord, type TaskRecord } from "./missionControlT
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { Icon } from "./Icon";
 import { findPullRequest, formatAge } from "./pullRequestFixture";
-import { Brief, ObjectivesList } from "./TaskDetailPanel";
+import { Brief } from "./TaskDetailPanel";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
 import {
   BOARD_NOW,
@@ -21,6 +21,7 @@ import {
   taskKey,
   taskPullRequest,
   type BoardTask,
+  type TaskObjective,
 } from "./tasksFixture";
 import "./TaskDetailPanel.css";
 import "./MissionControlTaskPage.css";
@@ -111,7 +112,7 @@ function Properties({
   return (
     <PropertyList>
       <Property icon="circle" label="Status">
-        {status.icon && <StateIcon name={status.icon} tone={status.tone} turns={status.turns ?? false} />}
+        {status.state && <StateIcon state={status.state} />}
         <span className="mc-cut">{status.text}</span>
       </Property>
       {record.attention && (
@@ -143,10 +144,7 @@ function Properties({
       {pr && (
         <Property icon="pull-request" label="Pull request">
           <PropertyLink onClick={() => onPr(pr.id)}>
-            <StateIcon
-              name={{ open: "pull-request", merged: "merge", closed: "pull-request-closed" }[pr.state]}
-              tone={{ open: "good", merged: "merged", closed: "bad" }[pr.state] as "good" | "merged" | "bad"}
-            />
+            <StateIcon state={pr.state} />
             <span>#{pr.number}</span>
             <span className="mc-quiet">{{ open: "Open", merged: "Merged", closed: "Closed" }[pr.state]}</span>
           </PropertyLink>
@@ -174,6 +172,34 @@ function Properties({
   );
 }
 
+function Objectives({ objectives }: { objectives: readonly TaskObjective[] }) {
+  return (
+    <>
+      <ol className="mc-objectives">
+        {[...objectives]
+          .sort((a, b) => a.position - b.position)
+          .map((objective) => (
+            <li key={objective.id}>
+              <StateIcon
+                state={objective.checked ? "passed" : "waiting"}
+                label={objective.checked ? "Checked" : "Not checked"}
+              />
+              <span>
+                {objective.title}
+                {(objective.area || objective.verify_note) && (
+                  <small>{[objective.area, objective.verify_note].filter(Boolean).join(" · ")}</small>
+                )}
+              </span>
+            </li>
+          ))}
+      </ol>
+      <p className="mc-objectives-note">
+        Checked means the implementer reported it done. The reviewer verifies each objective.
+      </p>
+    </>
+  );
+}
+
 /** What an agent asks, or why it failed, stands under the page's title; the row says who it was. */
 function Agents({ agents }: { agents: readonly AgentRecord[] }) {
   if (!agents.length) return <p className="td-empty">No agent has started.</p>;
@@ -195,7 +221,7 @@ function Agents({ agents }: { agents: readonly AgentRecord[] }) {
               </small>
             </span>
             <span className="mc-agent-now" data-tone={asks ? "warning" : agent.state === "Failed" ? "bad" : undefined}>
-              {agent.state === "Working" && <StateIcon name="circle-dashed-dot" tone="busy" turns />}
+              {agent.state === "Working" && <StateIcon state="working" />}
               {asks ? "Needs an answer" : agent.state}
             </span>
           </li>
@@ -287,7 +313,7 @@ export function MissionControlTaskPage({
     >
       <div className="td td-tabpanel mc-detail-plain">
         {active === "brief" && <Brief source={task.brief} />}
-        {active === "objectives" && <ObjectivesList objectives={task.objectives} />}
+        {active === "objectives" && <Objectives objectives={task.objectives} />}
         {active === "agents" && <Agents agents={record.agents} />}
         {active === "evidence" &&
           (evidence || record.deliveries.length ? (

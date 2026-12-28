@@ -327,7 +327,16 @@ function statusLine(pr: PullRequestRecord) {
   return { failed: "Checks failed", running: "Checks running", passed: "Checks passed" }[checks.result];
 }
 
-export function Timeline({ pr, onJump }: { pr: PullRequestRecord; onJump: (path: string) => void }) {
+export function Timeline({
+  pr,
+  onJump,
+  renderIcon = (name) => <Icon name={name} />,
+}: {
+  pr: PullRequestRecord;
+  onJump: (path: string) => void;
+  /** Draws an event's sign; `isState` marks the closing line. */
+  renderIcon?: (name: string, isState: boolean) => ReactNode;
+}) {
   const [filter, setFilter] = useState<"all" | "unresolved" | "comments" | "commits">("all");
   const [newestFirst, setNewestFirst] = useState(false);
   const [draft, setDraft] = useState("");
@@ -465,7 +474,7 @@ export function Timeline({ pr, onJump }: { pr: PullRequestRecord; onJump: (path:
           <ol className="mc-pr-events">
             {events.map((event) => (
               <li key={event.key}>
-                <Icon name={event.icon} />
+                {renderIcon(event.icon, event.key === "status")}
                 <div>{event.content}</div>
               </li>
             ))}
