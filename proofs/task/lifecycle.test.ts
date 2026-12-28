@@ -119,6 +119,30 @@ test(
         expect([kinds("tasks.check"), kinds("tasks.publish"), kinds("tasks.sync")]).toEqual([[], [], []]);
       });
 
+      await section(observations, "a command in the copy", async () => {
+        const at = `/instances/${copy.id}/exec`, of = { kind: "instance.exec", seconds: 60 };
+        const done = await run("POST", at, { command: "pwd; id -un; echo API_SECRET=proof-value >&2; exit 7" }, of);
+        matches(done.result, { exit_code: 7, timed_out: false, truncated: false, stdout: "/srv/workspace\nagent\n", stderr: "API_SECRET=[REDACTED]\n" });
+        expect(JSON.stringify(done)).not.toContain("proof-value");
+        // Out of time, the command and what it started are gone from the copy, also when it ignores SIGTERM.
+        const late = steps.admit("POST", at, { command: "trap '' TERM; echo begun; sleep 4242", timeout_seconds: 1 }, of);
+        matches(await wait(late.id, 60), { status: "failed", error_code: "instance.exec_timeout", result: { exit_code: null, timed_out: true, stdout: "begun\n" } });
+        expect(inside(w, node, copy.container, "pgrep -xfc 'sleep 4242' || true").trim()).toBe("0");
+        // A command keeps its own status, also one that `timeout` uses.
+        expect((await run("POST", at, { command: "exit 124", timeout_seconds: 5 }, of)).result).toMatchObject({ exit_code: 124, timed_out: false });
+        // Once the cancel is reported, nothing the command started writes any more, and the copy takes the next one at once.
+        const file = "/tmp/orbit-proof-exec", loop = `trap "" TERM; while :; do echo x >> ${file}; sleep 0.05; done`;
+        const held = steps.admit("POST", at, { command: `setsid bash -c '${loop}' & ${loop}` }, of);
+        const size = () => Number(inside(w, node, copy.container, `stat -c %s ${file} 2>/dev/null || echo 0`));
+        await until("the command to write", 30, () => size() > 0);
+        ok("POST", `/operations/${held.id}/cancel`, undefined, { status: 202 });
+        expect((await wait(held.id, 90)).status).toBe("cancelled");
+        const written = size();
+        await run("POST", at, { command: "sleep 1" }, of);
+        expect(size()).toBe(written);
+        refuse([[409, "instance.restricted_required", "POST", `/instances/${copy.home.id}/exec`, { command: "true" }]]);
+      });
+
       await section(observations, "asleep and restarted", async () => {
         const before = task(web).interactive;
         // A sleeping copy gives up its place. The Node takes no new task meanwhile, so the next one keeps waiting.

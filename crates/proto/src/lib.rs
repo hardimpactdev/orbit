@@ -39,6 +39,7 @@ pub mod host_link;
 pub mod hub_switch;
 pub mod instance;
 pub mod instance_check;
+pub mod instance_exec;
 pub mod instance_inventory;
 pub mod instance_publish;
 pub mod ios_delivery;
@@ -594,6 +595,9 @@ pub mod action {
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
     /// Verify a candidate and run a Project check in a restricted Instance.
     pub const INSTANCE_CHECK: &str = "instance.check";
+    /// Params [`crate::instance_exec::Exec`]. Runs one bounded command as `agent` inside a restricted task Instance's
+    /// container, at most once, and answers [`crate::instance_exec::Executed`].
+    pub const INSTANCE_EXEC: &str = "instance.exec";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
     pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
@@ -920,6 +924,7 @@ pub mod action {
         INSTANCE_DEPLOY,
         INSTANCE_DESTROY,
         INSTANCE_CHECK,
+        INSTANCE_EXEC,
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
         INSTANCE_TASK_MERGE_BASE,
@@ -1807,6 +1812,12 @@ mod tests {
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
             "schedule.install_instance_definitions"
         );
+    }
+
+    #[test]
+    fn instance_exec_kind() {
+        assert_eq!(action::INSTANCE_EXEC, "instance.exec");
+        assert!(action::ALL.contains(&action::INSTANCE_EXEC));
     }
 
     #[test]

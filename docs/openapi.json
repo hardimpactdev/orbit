@@ -23037,6 +23037,97 @@
         }
       }
     },
+    "/api/v1/instances/{instance}/exec": {
+      "post": {
+        "operationId": "instance-exec",
+        "summary": "Run a bounded command in a restricted task Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux task Instance, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. When the node cannot confirm that everything it started has stopped, the Operation fails with `instance.exec_failed` and keeps the `result`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "command"
+                ],
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16384,
+                    "writeOnly": true,
+                    "description": "The Bash script to run, at most 16384 bytes of UTF-8 without NUL characters. It may hold secrets: the Operation keeps only its SHA-256 digest and its length."
+                  },
+                  "cwd": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "default": ".",
+                    "maxLength": 4096,
+                    "description": "The folder to run in, relative to the workspace `/srv/workspace`. It cannot leave the workspace."
+                  },
+                  "timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "default": 600,
+                    "description": "How long the command may run."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.exec` Operation, or the original one for a repeated `Idempotency-Key`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is not a restricted Linux task Instance (`instance.restricted_required`), it is not active and awake (`instance.exec_unavailable`), another Operation holds it (`operation.target_busy`), its node is offline (`node.offline`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/setup": {
       "post": {
         "operationId": "instance-setup",
@@ -33719,6 +33810,47 @@
                 "const": "plausible_ce"
               }
             }
+          }
+        }
+      },
+      "InstanceExecResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "How a command of `instance-exec` ended.",
+        "required": [
+          "exit_code",
+          "timed_out",
+          "stdout",
+          "stderr",
+          "truncated",
+          "duration_ms"
+        ],
+        "properties": {
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The command's exit status; null when it ran out of time."
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "stdout": {
+            "type": "string",
+            "description": "The redacted end of standard output, at most 32768 bytes."
+          },
+          "stderr": {
+            "type": "string",
+            "description": "The redacted end of standard error, at most 32768 bytes."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether either output held more than its end shown here."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

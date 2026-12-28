@@ -11,6 +11,7 @@ mod deploy_steps;
 mod deployment_source;
 mod deployments;
 mod environment;
+mod exec;
 mod logs;
 mod mailpit;
 pub mod node_services;
@@ -76,6 +77,9 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/instances/{instance}/setup",
         setup::start,
     );
+    route.post("instance:exec", "/instances/{instance}/exec", exec::start);
+    // A model runs commands in its own checkout; this route serves the Hub's own callers.
+    route.http_only("instance:exec");
     route.post(
         "instance:mailpit:setup",
         "/instances/{instance}/mailpit/setup",
@@ -1839,6 +1843,12 @@ async fn record(id: &str) -> ApiResult<Value> {
     full_view(i, &p).await
 }
 
+/// Whether `i` is a task's own copy: restricted, and neither production nor any of the Project's defaults (`nested` is
+/// `Some(true)` for a staged one, `previous` for one a promotion replaced).
+fn task_copy(i: &Instance, nested: Option<bool>, previous: bool, restricted: bool) -> bool {
+    !i.is_production() && !i.is_default() && nested != Some(true) && !previous && restricted
+}
+
 /// [`view`] with the Instance's Conn environment, task classification (`is_task`, `purpose`), and
 /// its nested-fleet standing: whether it runs a nested fleet, is the Project's staged default, or
 /// is the default the Project's last promotion replaced.
@@ -1846,9 +1856,7 @@ async fn full_view(i: Instance, p: &Project) -> ApiResult<Value> {
     let conn = cdb::get(i.id).await?;
     let nested = db::nested_fleets::instance(i.id).await?;
     let previous = db::nested_fleets::previous_default(p.id).await? == Some(i.id);
-    let restricted = idb::restricted_guest(i.id).await?;
-    let is_task =
-        !i.is_production() && !i.is_default() && nested != Some(true) && !previous && restricted;
+    let is_task = task_copy(&i, nested, previous, idb::restricted_guest(i.id).await?);
     let purpose = if i.is_production() {
         "production"
     } else if i.is_default() || nested == Some(true) || previous {

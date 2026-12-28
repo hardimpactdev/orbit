@@ -1325,6 +1325,38 @@ mod tests {
         assert!(err.starts_with("operation.cancel_failed:"), "{err}");
     }
 
+    /// A cancel before an `instance.exec` starts fences it for good; one while it runs signals its exec; and one after
+    /// the agent stopped in the middle never makes the command run again.
+    #[test]
+    fn an_instance_exec_is_fenced_signalled_or_left_interrupted_by_a_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let running = Running::default();
+        let kind = action::INSTANCE_EXEC;
+        let cancel = |id: &str| {
+            let call = rpc::CancelOrder {
+                id: id.into(),
+                kind: kind.into(),
+            };
+            running.cancel(&journal, call).unwrap()
+        };
+        let answered = |id: &str| match journal.recall(id, kind).unwrap() {
+            crate::executor::journal::Recall::Answer(result) => result.error_code.unwrap(),
+            other => panic!("{id} would run: {other:?}"),
+        };
+
+        assert_eq!(cancel("op.0"), rpc::CancelOrderReply::Fenced);
+        assert_eq!(answered("op.0"), rpc::CANCELLED);
+
+        journal.start("op.1", kind).unwrap();
+        let active = running.claim("op.1").unwrap();
+        assert_eq!(cancel("op.1"), rpc::CancelOrderReply::Signaled);
+        assert!(active.signal.is_cancelled());
+        drop(active);
+        assert_eq!(cancel("op.1"), rpc::CancelOrderReply::Recovering);
+        assert_eq!(answered("op.1"), "instance.exec_interrupted");
+    }
+
     #[test]
     fn stop_self_runs_only_for_a_succeeded_node_remove() {
         let ok = ActionResult::success(Uuid::nil(), serde_json::json!({"stopping": true}));

@@ -36,6 +36,8 @@ pub const INPUT_FIELDS: &[(&str, &[&str])] = &[
     ),
     ("project:schedule:create", &["name"]),
     ("project:schedule:update", &["name"]),
+    // Never the command: it may hold a secret.
+    ("instance:exec", &["cwd", "timeout_seconds"]),
     ("instance:setup-step:create", &["name", "timeout_seconds"]),
     ("instance:setup-step:update", &["timeout_seconds"]),
     (

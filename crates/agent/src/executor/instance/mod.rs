@@ -28,6 +28,7 @@ pub(super) mod dependencies;
 pub(super) mod dev_env;
 mod env;
 mod environment;
+pub(super) mod exec;
 mod fleet;
 pub(crate) mod github;
 pub(super) mod incus;

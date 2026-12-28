@@ -308,6 +308,18 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.text().contains("node_access.required"));
+    // It reads an Instance there, and runs no command in it.
+    let status = crate::db::instances::status::ACTIVE;
+    let id = orbit_hub_test_support::instance_on("sabre", "shop", "laravel-app", status).await;
+    let uri = format!("/api/v1/instances/{id}");
+    assert_eq!(from(&app, mini, Method::GET, &uri).await.0, StatusCode::OK);
+    let response = app
+        .post(format!("{uri}/exec"))
+        .with_ip(mini)
+        .json(json!({"command": "true"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.text().contains("node_access.required"));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -711,6 +723,15 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         scope(
             &Method::POST,
             "/api/v1/instances/{instance}/transfer",
+            &instance
+        ),
+        Scope::Hub
+    );
+    // A grant to the Instance's node does not run commands in it.
+    assert_eq!(
+        scope(
+            &Method::POST,
+            "/api/v1/instances/{instance}/exec",
             &instance
         ),
         Scope::Hub
