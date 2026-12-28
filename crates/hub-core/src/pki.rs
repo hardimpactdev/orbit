@@ -458,6 +458,11 @@ async fn stored_root() -> Result<Option<(Authority, String)>, Error> {
     }))
 }
 
+/// The Fleet Root CA when there is one. Unlike [`root`] it never makes one, so the operator's choice stays open.
+pub async fn stored() -> Result<Option<Authority>, Error> {
+    Ok(stored_root().await?.map(|(root, _)| root))
+}
+
 /// The Fleet Root CA; the first call on a Hub without one makes it.
 pub async fn root() -> Result<Authority, Error> {
     if let Some((root, _)) = stored_root().await? {

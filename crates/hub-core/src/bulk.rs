@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use orbit_bulk::identity::{Identity, NodeKey, Principal};
 use orbit_bulk::ticket::{Kind, Mode, Ticket};
 use orbit_bulk::{Error, HUB_PORT, code, lane};
@@ -17,6 +17,7 @@ use orbit_proto::action;
 use orbit_proto::bulk::{Direction, HUB_KEY_PARAM, Offer, Reply, Request, SignedTicket};
 use orbit_proto::firewall::BULK_PEER_PORT;
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::operations::{JobError, db_err};
 use crate::{AppState, db, lan, pki};
@@ -26,8 +27,10 @@ use crate::{AppState, db, lan, pki};
 const TICKET_LIFETIME: TimeDelta = TimeDelta::hours(3);
 /// How long a node's certificate lasts. Its agent asks for a new one well before.
 const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
-/// How long the Hub's certificate lasts. Each start of the Hub makes a new one.
-const SERVICE_CERTIFICATE: TimeDelta = TimeDelta::days(365);
+/// How long the Hub's certificate lasts, and how long the Hub uses it. A replaced Fleet Root CA ends it at once
+/// ([`HubIdentity`]).
+const SERVICE_CERTIFICATE: TimeDelta = TimeDelta::days(30);
+const SERVICE_IDENTITY_AGE: TimeDelta = TimeDelta::days(1);
 /// How long the Hub waits before it opens its listener again.
 const REOPEN: Duration = Duration::from_secs(60);
 
@@ -225,17 +228,6 @@ pub async fn peer_offer(
     })
 }
 
-/// The certificate and Fleet Root CA certificate for `principal` over `public_key`.
-async fn certify(
-    principal: &Principal,
-    public_key: &str,
-    lifetime: TimeDelta,
-) -> Result<(String, String), pki::Error> {
-    let root = pki::root().await?;
-    let certificate = pki::issue_bulk(&root, principal, public_key, lifetime, Utc::now())?;
-    Ok((certificate, root.certificate))
-}
-
 fn unavailable() -> Reply {
     Reply::Refused {
         code: "bulk.unavailable".into(),
@@ -260,10 +252,16 @@ pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Reques
         match request {
             Request::Certify { public_key } => {
                 let me = Principal::Node(node.to_owned());
-                let (certificate, root) = certify(&me, &public_key, NODE_CERTIFICATE)
-                    .await
-                    .map_err(|e| Error::Local(e.to_string()))?;
-                Ok(Reply::Certificate { certificate, root })
+                let failed = |e: pki::Error| Error::Local(e.to_string());
+                // A node needs the root now, so a Hub without one makes it here.
+                let root = pki::root().await.map_err(failed)?;
+                let now = Utc::now();
+                let certificate = pki::issue_bulk(&root, &me, &public_key, NODE_CERTIFICATE, now)
+                    .map_err(failed)?;
+                Ok(Reply::Certificate {
+                    certificate,
+                    root: root.certificate,
+                })
             }
             Request::Ticket {
                 artifact,
@@ -350,40 +348,94 @@ pub async fn serve(state: AppState) {
     tokio::join!(swept, served);
 }
 
-/// Opens the Hub's bulk listener and answers the task that serves it on the bulk lane's own runtime, until it ends.
+/// The Hub's own identity under the Fleet Root CA that is stored now. The operator may choose the root after the Hub
+/// started, or replace it with another process (`orbit-hub fleet-ca`), so every connection asks again.
+#[derive(Default)]
+struct HubIdentity(Option<Issued>);
+
+struct Issued {
+    identity: Identity,
+    /// The root certificate it was issued under, PEM.
+    root: String,
+    until: DateTime<Utc>,
+}
+
+impl HubIdentity {
+    /// The identity under the stored root, issued anew when that is another one. It never makes a root: a listener nobody
+    /// uses must not choose one for the operator.
+    ///
+    /// # Errors
+    /// There is no root yet, in which case no node holds a certificate either, or it could not be read or used.
+    async fn current(&mut self) -> Result<Identity, String> {
+        let stored = db::pki::root_certificate().await.map_err(db_err)?;
+        let now = Utc::now();
+        if let Some(issued) = &self.0
+            && stored.as_ref() == Some(&issued.root)
+            && now < issued.until
+        {
+            return Ok(issued.identity.clone());
+        }
+        self.0 = None;
+        let failed = |e: pki::Error| e.to_string();
+        let root = pki::stored()
+            .await
+            .map_err(failed)?
+            .ok_or("the Hub has no Fleet Root CA yet")?;
+        let key = NodeKey::generate()?;
+        let (me, public_key) = (Principal::Hub, key.public_pem());
+        let certificate =
+            pki::issue_bulk(&root, &me, &public_key, SERVICE_CERTIFICATE, now).map_err(failed)?;
+        let identity = key.certified(&certificate, &root.certificate)?;
+        self.0 = Some(Issued {
+            identity: identity.clone(),
+            root: root.certificate,
+            until: now + SERVICE_IDENTITY_AGE,
+        });
+        Ok(identity)
+    }
+}
+
+/// Opens the Hub's bulk listener and answers what serves it until it ends. The connections run on the bulk lane's own
+/// runtime; only what the caller polls here reads the database, for the Hub's identity.
 ///
 /// # Errors
-/// The address is taken, or the Hub could not make its certificate or key.
+/// The address is taken, or the Hub's signing key cannot be read.
 async fn open(state: &AppState) -> anyhow::Result<impl Future<Output = String> + Send + 'static> {
     let hub_key = db::hub_key::signing_key()
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .verifying_key()
         .to_bytes();
-    let key = NodeKey::generate().map_err(anyhow::Error::msg)?;
-    let (certificate, root) =
-        certify(&Principal::Hub, &key.public_pem(), SERVICE_CERTIFICATE).await?;
-    let identity = key
-        .certified(&certificate, &root)
-        .map_err(anyhow::Error::msg)?;
     let address = state.bulk.listen;
     let listener = std::net::TcpListener::bind(address)
         .with_context(|| format!("listen on ORBIT_BULK_LISTEN {address}"))?;
     listener.set_nonblocking(true)?;
     let server = lane::Server::new(Principal::Hub, hub_key, Arc::new(state.artifacts.clone()));
+    let (asks, mut asked) = mpsc::channel::<oneshot::Sender<Result<Identity, String>>>(1);
     let serve = orbit_bulk::runtime().spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(listener) {
             Ok(listener) => listener,
             Err(error) => return format!("open the bulk listener: {error}"),
         };
-        server
-            .listen(listener, move || {
-                std::future::ready(Ok::<Identity, String>(identity.clone()))
-            })
-            .await;
+        let identity = move || {
+            let asks = asks.clone();
+            async move {
+                let stopped = "the Hub is stopping";
+                let (answer, answered) = oneshot::channel();
+                asks.send(answer).await.map_err(|_| stopped)?;
+                answered.await.map_err(|_| stopped)?
+            }
+        };
+        server.listen(listener, identity).await;
         "the bulk listener ended".to_owned()
     });
     Ok(async move {
+        // Ends with the listener, which holds the other end.
+        let mut held = HubIdentity::default();
+        while let Some(answer) = asked.recv().await {
+            // A connection that is gone needs no answer.
+            let _ = answer.send(held.current().await);
+        }
         serve
             .await
             .unwrap_or_else(|error| format!("the bulk listener ended: {error}"))

@@ -206,13 +206,9 @@ async fn only_the_orders_that_configure_a_node_carry_the_hub_key(_app: laravel::
     }
 }
 
-/// The Hub's own listener: a node downloads what is kept for it and uploads what is expected from it, with tickets it
-/// checks against the key it pinned.
-#[laravel::test(app = crate::testing::testing)]
-async fn a_node_moves_its_artifacts_through_the_hubs_listener(app: laravel::Application) {
-    use orbit_bulk::staging::Shelf;
-
-    let mut state = (*crate::testing::state(&app).await).clone();
+/// A Hub that serves its lane as it does from its start, on a free loopback port.
+async fn serving(app: &laravel::Application) -> AppState {
+    let mut state = (*crate::testing::state(app).await).clone();
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = free.local_addr().unwrap();
     drop(free);
@@ -220,57 +216,158 @@ async fn a_node_moves_its_artifacts_through_the_hubs_listener(app: laravel::Appl
         listen: address,
         endpoint: Some(address),
     };
-    let _served = open(&state).await.unwrap();
+    laravel::task::spawn(serve(state.clone()));
+    let open = async {
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), open)
+        .await
+        .expect("the listener opens");
+    state
+}
 
-    let me = Principal::Node("a".into());
+/// A key of node `a`, with the certificate the Hub gives it now and the root that comes with it.
+async fn certified(state: &AppState) -> (NodeKey, String, String) {
     let key = NodeKey::generate().unwrap();
-    let certify = Request::Certify {
+    let request = Request::Certify {
         public_key: key.public_pem(),
     };
-    let Reply::Certificate { certificate, root } = answer(Some(&state), "a", certify).await else {
+    let Reply::Certificate { certificate, root } = answer(Some(state), "a", request).await else {
         panic!("a node gets its certificate");
     };
-    let identity = key.certified(&certificate, &root).unwrap();
-    let ticket = async |artifact: &str, direction| {
-        let request = Request::Ticket {
-            artifact: artifact.into(),
-            direction,
-        };
-        let Reply::Ticket { ticket } = answer(Some(&state), "a", request).await else {
-            panic!("a node gets its ticket");
-        };
-        checked(&ticket).await
-    };
+    (key, certificate, root)
+}
 
+async fn hub_ticket_for_a(state: &AppState, artifact: &str, direction: Direction) -> Verified {
+    let request = Request::Ticket {
+        artifact: artifact.into(),
+        direction,
+    };
+    let Reply::Ticket { ticket } = answer(Some(state), "a", request).await else {
+        panic!("a node gets its ticket");
+    };
+    checked(&ticket).await
+}
+
+/// Node `a` downloads what the Hub keeps for it and uploads what the Hub expects from it, under names that end in `run`.
+async fn moves_both_ways(state: &AppState, identity: &Identity, run: &str) {
+    use orbit_bulk::staging::Shelf;
+
+    let me = Principal::Node("a".into());
     let dir = tempfile::tempdir().unwrap();
     let shelf = Shelf::new(dir.path().to_owned());
+    let (dump, bundle) = (format!("dump-{run}"), format!("bundle-{run}"));
+    let (place, kind) = (Place::In("a"), Kind::DatabaseDump);
     let kept = state
         .artifacts
-        .put(
-            Place::In("a"),
-            "dump-0001",
-            Kind::DatabaseDump,
-            &mut &b"dump"[..],
-            9,
-        )
+        .put(place, &dump, kind, &mut &b"dump"[..], 9)
         .await
         .unwrap();
-    let download = ticket("dump-0001", Direction::Download).await;
-    let sink = shelf.incoming("dump-0001", kept.clone()).unwrap();
-    let (sink, _) = lane::pull(&download, &me, &kept, &identity, sink)
+    let download = hub_ticket_for_a(state, &dump, Direction::Download).await;
+    let sink = shelf.incoming(&dump, kept.clone()).unwrap();
+    let pulled = lane::pull(&download, &me, &kept, identity, sink);
+    let (sink, _) = tokio::time::timeout(Duration::from_secs(20), pulled)
         .await
+        .expect("the download ends")
         .unwrap();
     assert_eq!(std::fs::read(sink.path()).unwrap(), b"dump");
 
     state
         .artifacts
-        .expect("a", "bundle-0001", Kind::TaskBundle, 9, false)
+        .expect("a", &bundle, Kind::TaskBundle, 9, false)
         .unwrap();
-    let upload = ticket("bundle-0001", Direction::Upload).await;
+    let upload = hub_ticket_for_a(state, &bundle, Direction::Upload).await;
     let open = || std::fs::File::open(sink.path());
-    lane::push(&upload, &me, &kept, &identity, open)
+    let pushed = lane::push(&upload, &me, &kept, identity, open);
+    tokio::time::timeout(Duration::from_secs(20), pushed)
+        .await
+        .expect("the upload ends")
+        .unwrap();
+    let taken = state.artifacts.take("a", &bundle, 9).await.unwrap();
+    assert_eq!(taken, (b"dump".to_vec(), kept));
+}
+
+/// A listener nobody uses leaves the root to the operator, whose first import needs no replacement. The lane then works
+/// under that root without a restart.
+#[laravel::test(app = crate::testing::testing)]
+async fn an_idle_listener_never_chooses_the_root(app: laravel::Application) {
+    use tokio::io::AsyncReadExt as _;
+
+    let state = serving(&app).await;
+    // A connection that comes before there is a root is closed and makes none.
+    let mut early = tokio::net::TcpStream::connect(state.bulk.listen)
         .await
         .unwrap();
-    let taken = state.artifacts.take("a", "bundle-0001", 9).await.unwrap();
-    assert_eq!(taken, (b"dump".to_vec(), kept));
+    let mut byte = [0; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(20), early.read(&mut byte));
+    assert!(matches!(
+        closed.await.expect("it is closed"),
+        Ok(0) | Err(_)
+    ));
+    assert_eq!(db::pki::root_certificate().await.unwrap(), None);
+
+    let chosen = pki::new_root(Utc::now()).unwrap();
+    let summary = pki::import(&chosen.certificate, &chosen.key, false)
+        .await
+        .unwrap();
+    assert_eq!(summary.source, "imported");
+    let (key, certificate, root) = certified(&state).await;
+    assert_eq!(root, summary.certificate);
+    let identity = key.certified(&certificate, &root).unwrap();
+    moves_both_ways(&state, &identity, "0001").await;
+}
+
+/// The first node that asks for a certificate needs a root, so the Hub makes it, and the listener that ran before takes it.
+#[laravel::test(app = crate::testing::testing)]
+async fn the_listener_takes_the_root_the_first_certificate_makes(app: laravel::Application) {
+    let state = serving(&app).await;
+    assert_eq!(db::pki::root_certificate().await.unwrap(), None);
+    let (key, certificate, root) = certified(&state).await;
+    assert_eq!(
+        db::pki::root_certificate().await.unwrap(),
+        Some(root.clone())
+    );
+    let identity = key.certified(&certificate, &root).unwrap();
+    moves_both_ways(&state, &identity, "0001").await;
+}
+
+/// A replaced root counts from the next connection on, on both ends of it, without a restart.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_running_listener_follows_a_replaced_root(app: laravel::Application) {
+    let state = serving(&app).await;
+    let (old_key, old_certificate, old_root) = certified(&state).await;
+    let old = old_key.certified(&old_certificate, &old_root).unwrap();
+    moves_both_ways(&state, &old, "0001").await;
+
+    pki::generate(true).await.unwrap();
+    let (key, certificate, root) = certified(&state).await;
+    assert_ne!(root, old_root);
+    let identity = key.certified(&certificate, &root).unwrap();
+    moves_both_ways(&state, &identity, "0002").await;
+
+    // The Hub proves itself under the new root alone.
+    let address = state.bulk.listen;
+    let hub = Principal::Hub;
+    assert!(orbit_bulk::net::dial(address, &hub, &old).await.is_err());
+    // It takes no certificate of the old one either, from a node that trusts the new root and holds a good ticket.
+    let retired = old_key.certified(&old_certificate, &root).unwrap();
+    let kind = Kind::DatabaseDump;
+    let dump = &mut &b"dump"[..];
+    state
+        .artifacts
+        .put(Place::In("a"), "dump-0003", kind, dump, 9)
+        .await
+        .unwrap();
+    let ticket = hub_ticket_for_a(&state, "dump-0003", Direction::Download).await;
+    let pull = json!({"pull": {"ticket": ticket.text()}});
+    let answered = async |identity: &Identity| {
+        let mut io = orbit_bulk::net::dial(address, &hub, identity).await?;
+        orbit_bulk::net::send(&mut *io, &pull).await?;
+        orbit_bulk::net::receive::<Value>(&mut *io, Duration::from_secs(10)).await
+    };
+    let offered = answered(&identity).await.unwrap();
+    assert!(offered.get("artifact").is_some(), "{offered}");
+    assert!(answered(&retired).await.is_err());
 }
