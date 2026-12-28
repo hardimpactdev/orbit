@@ -178,12 +178,12 @@ impl VisitTracker {
     }
 
     /// The user loads `url`, the page they are on, again. Where the opened address failed, its
-    /// visit is waited for again.
+    /// visit is waited for again. After a network failure that page is Chromium's error page.
     pub(super) fn retried(&mut self, url: &str) {
         self.load_asked();
         if let Some(opened) = self.opened.as_mut()
             && let Answer::Stopped(Some(failed)) = &opened.answer
-            && same_address(failed, url)
+            && (same_address(failed, url) || url.starts_with("chrome-error:"))
         {
             opened.answer = Answer::Waiting;
         }
@@ -577,6 +577,11 @@ mod tests {
         );
         // Loaded again where it failed, it is the visit's answer after all. Going back is not.
         tracker.retried(LOGIN);
+        report(&mut tracker, LoadSignal::Started);
+        assert!(report(&mut tracker, finished(LOGIN, 200)).is_some());
+        tracker.opened(OPENED, 2);
+        report(&mut tracker, failed(LOGIN, -102, true));
+        tracker.retried("chrome-error://chromewebdata/");
         report(&mut tracker, LoadSignal::Started);
         assert!(report(&mut tracker, finished(LOGIN, 200)).is_some());
         tracker.opened(OPENED, 2);
