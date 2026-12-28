@@ -110,7 +110,7 @@ Each order's params travel sealed to the node's seal key: an X25519 key pair the
 The bulk lane moves files over TCP with mutual TLS under the Fleet Root CA, outside NATS. For each transfer the Hub looks at what every node that takes part last reported:
 
 - **Bulk lane.** Every node announces the capability `bulk.lane` and reports a `hub_public_key` that equals the Hub's signing key.
-- **NATS buckets.** No node reports another key, and at least one has no lane or has not pinned the key yet. An upgraded node is there until its next [`node:converge`](/api/node/converge). The macOS agent has no lane yet.
+- **NATS buckets.** No node reports another key, and at least one has no lane or has not pinned the key yet. An upgraded node is there until its next [`node:converge`](/api/node/converge). The Hub starts that itself for each online Mac that can pin the key, also one without Remote Control or Simulators.
 - **Refused.** A node reports another key: it trusts another Hub. The transfer fails with `bulk.hub_key_mismatch` and never goes over NATS instead. Enroll the node with this Hub again. A node that refuses a ticket the Hub sent, for one because another key signed it, fails the work with the ticket's own code, such as `bulk.ticket_invalid`.
 
 An interrupted transfer resumes at the last checked block. One that fails for good leaves no partial file on either end.

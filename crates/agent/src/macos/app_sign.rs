@@ -69,13 +69,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
+use orbit_agent::lane::Lane;
+use orbit_bulk::staging::Stored;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
-    BinarySignOrder, BinarySignReceipt, BundleIdentity, HelperIdentity, MAX_ARCHIVE_BYTES,
-    MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES,
-    OutputObjectRef, RemoteControlLaunchAgent, Sha256Hex, SignOrder, TRANSFER_TIMEOUT,
-    designated_requirement_for, error_code,
+    BinarySignOrder, BinarySignReceipt, BundleIdentity, HelperIdentity, InputArchive,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES,
+    MAX_EXTRACTED_BYTES, OutputObjectRef, RemoteControlLaunchAgent, Sha256Hex, SignOrder,
+    TRANSFER_TIMEOUT, designated_requirement_for, error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -288,18 +290,31 @@ impl ToolRunner for SystemToolRunner {
     }
 }
 
-/// Shared NATS JetStream object channels for `macos.app_sign` (in-bucket read, out-bucket write).
+/// Where `macos.app_sign` reads its input and writes its output once: the places the Hub keeps for this node, over the
+/// carrier the order names ([`orbit_proto::bulk::Carrier`]).
 pub(crate) trait ObjectChannel {
     /// Returns the out-bucket name (`<prefix>-out-<node>`) reported in the receipt.
     fn out_bucket(&self) -> String;
 
-    /// Streams `object` from `<prefix>-in-<node>` into `dest`, capping at `limit` bytes, returning
-    /// `(bytes_written, sha256_hex)`.
-    fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String>;
+    /// Reads `object`, which the order describes as `expected`, into the new file `dest`, and returns what that file
+    /// holds as `(bytes_written, sha256_hex)`.
+    fn download(
+        &self,
+        object: &str,
+        dest: &Path,
+        expected: &Stored,
+    ) -> Result<(u64, String), String>;
 
-    /// Streams `src` into `<prefix>-out-<node>` under `object`, capping at `limit` bytes, returning
-    /// `(bytes_written, sha256_hex)`.
+    /// Sends `src`, at most `limit` bytes, to the Hub under `object`, returning `(bytes_written, sha256_hex)`.
     fn upload(&self, object: &str, src: &Path, limit: u64) -> Result<(u64, String), String>;
+}
+
+/// What the order says its input archive holds.
+fn expected_input(input: &InputArchive) -> Stored {
+    Stored {
+        sha256: input.sha256.as_str().to_owned(),
+        bytes: input.bytes,
+    }
 }
 
 /// Synchronous file adapter for `orbit_proto::object::write_once` without requiring `tokio`'s `fs`
@@ -334,6 +349,7 @@ pub(crate) struct JetStreamObjectChannel {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<JetStreamObjectChannel>();
+    assert_send_sync::<LaneObjectChannel>();
     assert_send_sync::<SystemToolRunner>();
     assert_send_sync::<RunControls>();
 };
@@ -343,14 +359,14 @@ impl ObjectChannel for JetStreamObjectChannel {
         object::out_bucket(&self.prefix, &self.node)
     }
 
-    fn download(&self, name: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dest)
-            .map_err(|_| "failed to create local input archive file".to_owned())?;
+    fn download(
+        &self,
+        name: &str,
+        dest: &Path,
+        expected: &Stored,
+    ) -> Result<(u64, String), String> {
+        let limit = expected.bytes;
+        let mut out = create_input(dest)?;
         let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
         let mut hasher = Sha256::new();
         let mut total = 0u64;
@@ -382,24 +398,7 @@ impl ObjectChannel for JetStreamObjectChannel {
     }
 
     fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(src)
-            .map_err(|_| "failed to open signed archive before upload".to_owned())?;
-        let meta = file
-            .metadata()
-            .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
-        if !meta.file_type().is_file() {
-            return Err("signed archive is not a regular file".into());
-        }
-        if meta.len() == 0 || meta.len() > limit {
-            return Err(format!(
-                "signed archive size {} is outside 1..={limit}",
-                meta.len()
-            ));
-        }
-        let mut reader = SyncFileReader(file);
+        let mut reader = SyncFileReader(open_output(src, limit)?);
         let js = async_nats::jetstream::new(self.client.clone());
         let bucket = self.out_bucket();
         let written = self.runtime.block_on(async {
@@ -414,6 +413,87 @@ impl ObjectChannel for JetStreamObjectChannel {
             })
         })?;
         Ok((written.bytes, written.sha256))
+    }
+}
+
+/// Creates the private input file at `dest`, which must not exist.
+fn create_input(dest: &Path) -> Result<File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)
+        .map_err(|_| "failed to create local input archive file".to_owned())
+}
+
+/// Opens the signed archive at `src`, a regular file of 1 to `limit` bytes.
+fn open_output(src: &Path, limit: u64) -> Result<File, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(src)
+        .map_err(|_| "failed to open signed archive before upload".to_owned())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
+    if !meta.file_type().is_file() {
+        return Err("signed archive is not a regular file".into());
+    }
+    if meta.len() == 0 || meta.len() > limit {
+        return Err(format!(
+            "signed archive size {} is outside 1..={limit}",
+            meta.len()
+        ));
+    }
+    Ok(file)
+}
+
+/// The Hub's artifact store over the bulk lane, for an order that names it.
+pub(crate) struct LaneObjectChannel {
+    pub(crate) lane: Arc<Lane>,
+    pub(crate) prefix: String,
+    pub(crate) node: String,
+}
+
+impl ObjectChannel for LaneObjectChannel {
+    /// The store keeps this node's artifacts under the names of its buckets.
+    fn out_bucket(&self) -> String {
+        object::out_bucket(&self.prefix, &self.node)
+    }
+
+    fn download(
+        &self,
+        name: &str,
+        dest: &Path,
+        expected: &Stored,
+    ) -> Result<(u64, String), String> {
+        let mut out = create_input(dest)?;
+        let received = self
+            .lane
+            .download(name, expected, TRANSFER_TIMEOUT)
+            .map_err(|e| format!("failed to download the input archive: {e}"))?;
+        let copied = File::open(received).and_then(|mut file| {
+            io::copy(&mut file, &mut out)?;
+            out.sync_all()
+        });
+        self.lane.discard(name);
+        copied.map_err(|_| "failed to write local input archive".to_owned())?;
+        let held = File::open(dest)
+            .map_err(|_| "failed to read local input archive".to_owned())
+            .and_then(|mut file| {
+                Stored::of(&mut file, expected.bytes).map_err(|e| format!("input archive: {e}"))
+            })?;
+        Ok((held.bytes, held.sha256))
+    }
+
+    fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
+        open_output(src, limit)?;
+        // The Hub takes one upload under this name, ever.
+        self.lane
+            .upload(name, src, limit, TRANSFER_TIMEOUT)
+            .map(|stored| (stored.bytes, stored.sha256))
+            .map_err(|e| format!("signed archive upload failed (send a fresh signing order): {e}"))
     }
 }
 
@@ -5451,7 +5531,7 @@ fn run_app_sign_body(
         .download(
             order.input.object.as_str(),
             &scratch.in_zip,
-            order.input.bytes,
+            &expected_input(&order.input),
         )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
@@ -5915,7 +5995,11 @@ fn run_binary_sign_body(
     // 3. Stream input tar.gz into root-owned immutable `in/input.tar.gz` and verify size + SHA-256.
     check_not_fenced(controls)?;
     let (downloaded_bytes, downloaded_sha) = objects
-        .download(order.input.object.as_str(), &in_tar, order.input.bytes)
+        .download(
+            order.input.object.as_str(),
+            &in_tar,
+            &expected_input(&order.input),
+        )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
         return Err(ActionError::coded(
@@ -6914,13 +6998,18 @@ mod tests {
             "orbit-out-mini".to_owned()
         }
 
-        fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+        fn download(
+            &self,
+            object: &str,
+            dest: &Path,
+            expected: &Stored,
+        ) -> Result<(u64, String), String> {
             *self.download_calls.borrow_mut() += 1;
             let data = self
                 .in_bucket
                 .get(object)
                 .ok_or_else(|| format!("missing input object {object}"))?;
-            if data.len() as u64 > limit {
+            if data.len() as u64 > expected.bytes {
                 return Err("over limit".to_owned());
             }
             fs::write(dest, data).map_err(|e| e.to_string())?;

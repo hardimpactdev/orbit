@@ -234,8 +234,9 @@ pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
 
 /// The agent serves, reads and uploads artifacts over the bulk lane ([`action::BULK_OFFER`], [`action::BULK_FETCH`],
-/// [`action::BULK_RELEASE`] and orders of [`bulk::Carrier::Bulk`]). It needs the Hub's public key too, which it reports
-/// once it pinned it ([`HUB_KEY_PIN_CAPABILITY`]): the capability alone does not make a node ready.
+/// [`action::BULK_RELEASE`] and orders of [`bulk::Carrier::Bulk`]). A macOS agent exchanges artifacts with the Hub's store
+/// alone, so it takes only the last of these. The agent needs the Hub's public key too, which it reports once it pinned it
+/// ([`HUB_KEY_PIN_CAPABILITY`]): the capability alone does not make a node ready.
 pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
 
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
@@ -243,10 +244,7 @@ pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
 pub const CAPABILITIES: &[&str] = &[
     DNS_CONVERGE_CAPABILITY,
     PRESENT_NAMES_CAPABILITY,
-    // The macOS agent pins no key and has no bulk lane yet, so it does not say it does.
-    #[cfg(not(target_os = "macos"))]
     HUB_KEY_PIN_CAPABILITY,
-    #[cfg(not(target_os = "macos"))]
     BULK_LANE_CAPABILITY,
 ];
 

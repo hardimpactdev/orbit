@@ -28,6 +28,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use orbit_bulk::staging::Stored;
 use orbit_proto::ActionError;
 use orbit_proto::ios_delivery::{
     CLEANUP_MARGIN, IosDeliveryOrder, IosDeliveryReceipt, IosDeliveryStatus, IosObjectInput,
@@ -2661,7 +2662,14 @@ fn run_prepare(
     check_not_fenced(tools.controls)?;
     let in_zip_path = scratch.in_file_path("input.zip");
     let (downloaded_bytes, downloaded_sha) = objects
-        .download(input.object_key.as_str(), &in_zip_path, input.bytes)
+        .download(
+            input.object_key.as_str(),
+            &in_zip_path,
+            &Stored {
+                sha256: input.sha256.as_str().to_owned(),
+                bytes: input.bytes,
+            },
+        )
         .map_err(|err| {
             ActionError::coded(
                 error_code::UNAVAILABLE,
@@ -3798,12 +3806,17 @@ mod tests {
             "orbit-out-delivery".into()
         }
 
-        fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+        fn download(
+            &self,
+            object: &str,
+            dest: &Path,
+            expected: &Stored,
+        ) -> Result<(u64, String), String> {
             let data = self
                 .objects
                 .get(object)
                 .ok_or_else(|| format!("missing object {object}"))?;
-            if data.len() as u64 > limit {
+            if data.len() as u64 > expected.bytes {
                 return Err("object exceeds limit".into());
             }
             fs::write(dest, data).map_err(|err| format!("write dest: {err}"))?;

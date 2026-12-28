@@ -33,7 +33,7 @@ use super::{
     ARCHIVE_TOOL_TIMEOUT, DITTO_PATH, EMBEDDED_MINI_SIGN_CHROMIUM_PY, EntryKind,
     MAX_CENTRAL_DIR_BYTES, MKDIR_PATH, ObjectChannel, PLUTIL_PATH, QUICK_TOOL_TIMEOUT, RunControls,
     SigningScratch, ToolContext, ToolOutput, TreeEntry, bounded_label, check_not_fenced,
-    check_unix_mode, hex_digest, is_arm64_macho, is_disallowed_nested_bundle_dir,
+    check_unix_mode, expected_input, hex_digest, is_arm64_macho, is_disallowed_nested_bundle_dir,
     is_keychain_interaction_refused, is_macho_header, parse_top_level_plist_strings, path_str,
     scan_user_extracted_bundle, u32_le, validate_member_path, verify_signed_target,
 };
@@ -1396,7 +1396,7 @@ pub(super) fn run_chromium_sign_body(
         .download(
             order.input.object.as_str(),
             &upstream_in_path,
-            order.input.bytes,
+            &expected_input(&order.input),
         )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != pin.bytes || downloaded_sha != pin.sha256 {
@@ -1626,6 +1626,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use orbit_bulk::staging::Stored;
     use orbit_proto::bulk::Carrier;
     use orbit_proto::macos_signing::{
         ALLOW_JIT_ENTITLEMENT, ApprovedChromium, CEF_FRAMEWORK_IDENTIFIER,
@@ -1727,13 +1728,18 @@ mod tests {
             "orbit-out-mini".to_owned()
         }
 
-        fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+        fn download(
+            &self,
+            object: &str,
+            dest: &Path,
+            expected: &Stored,
+        ) -> Result<(u64, String), String> {
             *self.download_calls.borrow_mut() += 1;
             let data = self
                 .in_bucket
                 .get(object)
                 .ok_or_else(|| format!("missing input object {object}"))?;
-            if data.len() as u64 > limit {
+            if data.len() as u64 > expected.bytes {
                 return Err("over limit".to_owned());
             }
             fs::write(dest, data).map_err(|e| e.to_string())?;

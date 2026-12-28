@@ -1,13 +1,16 @@
-//! `instance.task_export`: the reviewed task branch as a Git bundle in the node's NATS JetStream out-bucket.
+//! `instance.task_export`: the reviewed task branch as a Git bundle, in the Hub's artifact store over the bulk lane or in
+//! the node's NATS JetStream out-bucket, as the order says ([`orbit_proto::bulk::Carrier`]).
 //!
 //! Git builds the bundle inside the guest and `vmpal cp` brings it to a private host folder. The host then holds the bundle
 //! to the Linux executor's rules before anything leaves the node: at most 16 MiB, a header that names the task branch at
 //! the reviewed commit, and a guest checkout that still matches before and after. The Hub's `task_publish.rs` reads
-//! the object unchanged. The host folder and the guest copy are removed on every path.
+//! the bundle unchanged. The host folder and the guest copy are removed on every path.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 
+use orbit_agent::lane::Lane;
 use orbit_git::bundle_header;
 use orbit_proto::ActionError;
 use orbit_proto::instance_publish::{Export, MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT};
@@ -32,13 +35,17 @@ size=$(( $(/usr/bin/wc -c < "$out") ))
 [ "$size" -le "$4" ]
 "#;
 
-/// Where a verified bundle goes: the node's JetStream out-bucket.
+/// Where a verified bundle goes.
 pub(crate) trait BundleSink {
     /// Stores `bundle` as the object `object`.
     ///
     /// # Errors
-    /// The upload failed or timed out.
-    fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), String>;
+    /// `tasks.bundle_failed` when the upload failed or timed out.
+    fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), ActionError>;
+}
+
+fn not_transferred(detail: impl std::fmt::Display) -> ActionError {
+    bundle_failed(NOT_TRANSFERRED, detail)
 }
 
 /// The node's out-bucket, written from a blocking order thread.
@@ -50,19 +57,44 @@ pub(crate) struct JetStreamSink {
 }
 
 impl BundleSink for JetStreamSink {
-    fn upload(&self, name: &str, bundle: &[u8]) -> Result<(), String> {
+    fn upload(&self, name: &str, bundle: &[u8]) -> Result<(), ActionError> {
         let js = async_nats::jetstream::new(self.client.clone());
         let bucket = object::out_bucket(&self.prefix, &self.node);
         let mut reader = bundle;
-        self.runtime.block_on(async {
-            tokio::time::timeout(
-                UPLOAD_TIMEOUT,
-                object::write(&js, &bucket, name, &mut reader, MAX_BUNDLE_BYTES),
-            )
-            .await
-            .map_err(|_| "the upload timed out".to_owned())?
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    UPLOAD_TIMEOUT,
+                    object::write(&js, &bucket, name, &mut reader, MAX_BUNDLE_BYTES),
+                )
+                .await
+                .map_err(|_| "the upload timed out".to_owned())?
+                .map(drop)
+            })
+            .map_err(not_transferred)
+    }
+}
+
+/// The Hub's artifact store, written over the bulk lane from a blocking order thread.
+pub(crate) struct LaneSink(pub(crate) Arc<Lane>);
+
+impl BundleSink for LaneSink {
+    /// A refused ticket keeps its own code: the bundle is fine, but this node and the Hub do not trust each other.
+    fn upload(&self, name: &str, bundle: &[u8]) -> Result<(), ActionError> {
+        // The verified bytes in a private file, never the copy the guest wrote.
+        let mut file = tempfile::NamedTempFile::new().map_err(not_transferred)?;
+        file.write_all(bundle).map_err(not_transferred)?;
+        self.0
+            .upload(name, file.path(), MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT)
             .map(drop)
-        })
+            .map_err(|error| {
+                if !error.refuses_ticket() {
+                    return not_transferred(error);
+                }
+                tracing::warn!(%error, "the ticket for a reviewed branch was refused");
+                let code = error.code().map(str::to_owned);
+                ActionError::from_parts(error.to_string(), code, None)
+            })
     }
 }
 
@@ -123,11 +155,10 @@ pub(crate) fn run(
         base,
         ..
     } = parse("instance.task_export", params)?;
-    let failed = |detail: &dyn std::fmt::Display| bundle_failed(NOT_TRANSFERRED, detail);
     let guest = GuestVm::new(host, checkout.instance_id);
     checked(&guest, &checkout)?;
 
-    let scratch = Scratch::new(owner).map_err(|e| failed(&e))?;
+    let scratch = Scratch::new(owner).map_err(not_transferred)?;
     let file = GuestFile::new("export");
     let local = scratch.file(file.name());
     let reference = format!("refs/heads/{}", checkout.branch);
@@ -149,13 +180,12 @@ pub(crate) fn run(
         .and_then(|()| guest.take(&file, &local));
     // The guest's copy goes whether or not the export worked.
     guest.discard(&file);
-    built.map_err(|e| failed(&e))?;
+    built.map_err(not_transferred)?;
 
-    let bytes = read_capped(&local).map_err(|e| failed(&e))?;
-    verify_receipt(&bytes, &reference, checkout.commit.as_str()).map_err(|e| failed(&e))?;
+    let bytes = read_capped(&local).map_err(not_transferred)?;
+    verify_receipt(&bytes, &reference, checkout.commit.as_str()).map_err(not_transferred)?;
     checked(&guest, &checkout)?;
-    sink.upload(&object.to_string(), &bytes)
-        .map_err(|e| failed(&e))?;
+    sink.upload(&object.to_string(), &bytes)?;
     Ok(Value::Null)
 }
 
@@ -175,9 +205,9 @@ mod tests {
     }
 
     impl BundleSink for Sink {
-        fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), String> {
+        fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), ActionError> {
             if self.fails {
-                return Err("nats down".into());
+                return Err(not_transferred("the carrier is down"));
             }
             self.uploads
                 .borrow_mut()
