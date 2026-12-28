@@ -245,7 +245,7 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.full)
 
     def test_contracts_workspace_edges(self):
-        for path in ("contracts/check_boundaries.py", "contracts/Cargo.toml", "contracts/gateway/v1/x.rs",
+        for path in ("contracts/check_boundaries.py", "contracts/Cargo.toml", "contracts/hub/v1/x.rs",
                      "contracts/rust-toolchain.toml"):
             with self.subTest(path):
                 result = self.select(path)
@@ -770,7 +770,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(mixed.jobs(), {"macos-ipc", "tooling"})
         everything = surfaces.everything(self.root, "all")
         self.assertTrue(everything.macos_ipc and everything.static_php)
-        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "station-linux"})
+        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs"})
         self.assertFalse(self.select("apps/other/x.txt").macos_ipc)
 
     def test_every_workflow_file_runs_the_release_tool_suite(self):
@@ -999,7 +999,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_everything_selects_every_conn_job(self):
         jobs = everything(self.root, "").jobs()
-        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "station-linux"})
+        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs"})
 
     def test_ios_swift_only_skips_rust_bindings_while_rust_or_project_edits_run_them(self):
         for path in ("conn/apps/ios/Conn/ThreadView.swift",

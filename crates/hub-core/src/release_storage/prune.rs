@@ -313,18 +313,6 @@ pub async fn run_prune_with_config(
     // even if S3 storage is not yet configured — strictly scoped to `options.artifact_keys` (when
     // specified) and excluding any artifact key whose ledger query failed.
     if let Some(local_root) = options.local_storage_root {
-        // A retained directory belongs to both keys of a renamed product, so a ledger that failed for
-        // one of them blocks the other as well.
-        for keys in [
-            ArtifactKey::macos_conn_keys(),
-            ArtifactKey::macos_conn_server_keys(),
-            ArtifactKey::macos_agent_keys(),
-        ] {
-            let keys = keys.map(|key| key.as_str());
-            if keys.iter().any(|key| failed_artifact_keys.contains(key)) {
-                failed_artifact_keys.extend(keys);
-            }
-        }
         let allowed_artifact_keys: Option<BTreeSet<String>> = match &options.artifact_keys {
             Some(requested) => Some(
                 requested
@@ -533,10 +521,14 @@ async fn resolve_artifact_keys(
     errors: &mut Vec<String>,
 ) -> Result<Vec<ArtifactKey>, String> {
     if let Some(explicit) = &options.artifact_keys {
-        return Ok(explicit.clone());
+        return Ok(explicit
+            .iter()
+            .filter(|key| !key.is_retired())
+            .cloned()
+            .collect());
     }
     let mut keys: Vec<ArtifactKey> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = super::RETIRED_KEYS.map(str::to_owned).into();
 
     let db_keys = config::list_active_artifact_keys()
         .await
@@ -623,8 +615,8 @@ pub(crate) async fn collect_protected_pins(
     }
 
     // Node-reported Conn Server digests (`NodeState.conn_server`) and the host releases nodes actually run
-    // (`NodeState.conn_server_observation`), traced back to `linux/conn-server` and `linux/station`
-    // publications during pruning so no revision active on any known host is ever deleted.
+    // (`NodeState.conn_server_observation`), traced back to `linux/conn-server` publications
+    // during pruning so no revision active on any known host is ever deleted.
     if let Some(node_states) = options.node_states {
         pins.conn_server_digests
             .extend(node_states.reported_conn_server_digests());
@@ -746,9 +738,9 @@ pub(crate) async fn collect_protected_pins(
     // Protect every revision currently installed, in-flight, or rollback-eligible (`desired_version`,
     // `installed_version`, `previous_version`) on any enrolled node.
     // Collect ALL configured `storage.artifact_key` values per `delivery.target_id`, pipeline `id`,
-    // and `effective_package()` (plus any built-in fallback key) so multiple pipelines sharing a
+    // and `effective_package()` (plus the built-in app's own key) so multiple pipelines sharing a
     // target/package never overwrite each other's protection pins. The delivery target, not the package
-    // an install is recorded under, decides whether a renamed built-in app's second key counts.
+    // an install is recorded under, says which built-in app a pipeline delivers.
     let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
         match crate::release_pipelines::list_release_pipelines().await {
             Ok(records) => {
@@ -765,7 +757,9 @@ pub(crate) async fn collect_protected_pins(
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
                         let target_id = delivery_target.unwrap_or_else(|| pipeline_id.clone());
-                        let keys = key.delivery_keys(ApprovedMacApp::from_slug(&target_id));
+                        let builtin = ApprovedMacApp::from_slug(&target_id);
+                        let mut keys = BTreeSet::from([key.delivered(builtin)]);
+                        keys.extend(builtin.map(ArtifactKey::macos_app));
                         for name in [target_id, effective_pkg, pipeline_id] {
                             map.entry(name).or_default().extend(keys.iter().cloned());
                         }
@@ -824,16 +818,14 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare orbit app tools prune query: {err}")),
     }
 
-    // 7. The newest active Linux Conn Server publication under each of its keys.
-    for key in ArtifactKey::linux_conn_server_keys() {
-        let key = key.as_str();
-        match config::latest_active_publication(&key).await {
-            Ok(Some(active)) => pins.insert_scoped(&key, active.revision),
-            Ok(None) => {}
-            Err(err) => errors.push(format!(
-                "read active {key} publication for prune pins: {err}"
-            )),
-        }
+    // 7. The newest active Linux Conn Server publication.
+    let key = ArtifactKey::linux_conn_server().as_str();
+    match config::latest_active_publication(&key).await {
+        Ok(Some(active)) => pins.insert_scoped(&key, active.revision),
+        Ok(None) => {}
+        Err(err) => errors.push(format!(
+            "read active {key} publication for prune pins: {err}"
+        )),
     }
 
     if !errors.is_empty() {
@@ -851,12 +843,11 @@ fn delivery_app_id_artifact_keys(
         .get(app_id)
         .cloned()
         .unwrap_or_default();
-    match app_id {
-        "commander" | "conn" => keys.extend(ArtifactKey::macos_conn_keys()),
-        "station" | "conn-server" => keys.extend(ArtifactKey::macos_conn_server_keys()),
-        "technician" | "agent" => keys.extend(ArtifactKey::macos_agent_keys()),
-        other => keys.extend(ArtifactKey::macos(other).ok()),
-    }
+    // `tools.package` holds a built-in app's slug, which is not the name of its key.
+    keys.extend(match ApprovedMacApp::from_slug(app_id) {
+        Some(app) => Some(ArtifactKey::macos_app(app)),
+        None => ArtifactKey::macos(app_id).ok(),
+    });
     keys
 }
 

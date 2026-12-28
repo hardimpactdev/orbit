@@ -4071,7 +4071,7 @@ async fn lookup_retained_darwin_agent_verifies_archive_vs_binary_digest_signatur
     let store = temp.path().join("tech-lookup-store");
 
     // Sign and durably retain Darwin Agent for SAMPLE_COMMIT.
-    let req = sample_agent_request("auto:darwin-technician:lookup-valid");
+    let req = sample_agent_request("auto:darwin-agent:lookup-valid");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
         .await
         .expect("retained Orbit Agent signing succeeds");
@@ -4382,7 +4382,7 @@ async fn lookup_retained_darwin_agent_handles_environmental_and_crash_recovery(a
 
     // 1. Environmental recovery across bounded slots: slot 0 -> session_unavailable,
     //    slot :r1 -> identity_unavailable, slot :r2 -> succeeded & retained.
-    let key0 = format!("auto:darwin-technician:{SAMPLE_COMMIT}");
+    let key0 = format!("auto:darwin-agent:{SAMPLE_COMMIT}");
     let key1 = format!("{key0}:r1");
     let key2 = format!("{key0}:r2");
 
@@ -4525,7 +4525,7 @@ async fn lookup_retained_darwin_agent_rejects_byte_corruption_tampering_and_bad_
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("corrupt-lookup-store");
 
-    let req = sample_agent_request("auto:darwin-technician:corrupt-check");
+    let req = sample_agent_request("auto:darwin-agent:corrupt-check");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
         .await
         .expect("initial retained signing");
@@ -4740,7 +4740,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
     let retained_1 = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_agent_request("auto:darwin-technician:conflict-1"),
+        sample_agent_request("auto:darwin-agent:conflict-1"),
         UNSIGNED_TAR_GZ,
         &store,
     )
@@ -4888,7 +4888,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
             sha256_hex(other_unsigned),
         )
         .expect("second release"),
-        "auto:darwin-technician:conflict-2",
+        "auto:darwin-agent:conflict-2",
     )
     .expect("second req");
     sign_artifact_retained_bytes(&s, &caller, req_2, other_unsigned, &store)

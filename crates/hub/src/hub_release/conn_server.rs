@@ -4,17 +4,14 @@
 //! Architecture & invariants:
 //! - Runs strictly error-isolated, non-blocking, and single-flight coalesced so Conn Server sync
 //!   errors never delay or pause Hub, Agent, macOS Signing, or Polar automation.
-//! - Discovers newer green Linux Conn Server builds (`conn-server-<sha>-linux-x86_64.tar.gz` + `.sha256`,
-//!   or the older `orbit-station-<sha>` pair of a build that has no other) on `builds-main`
-//!   independently of Hub/Agent commits, so a Conn Server-only
+//! - Discovers newer green Linux Conn Server builds (`conn-server-<sha>-linux-x86_64.tar.gz` + `.sha256`)
+//!   on `builds-main` independently of Hub/Agent commits, so a Conn Server-only
 //!   merge on `main` rolls out automatically without rebuilding `orbit-agent` or restarting Hub.
 //! - Verifies exact byte count, streaming SHA-256 against the `.sha256` sidecar, and archive
 //!   structure (`gzip` + `tar`, single top-level directory containing executable `conn-server`,
 //!   `chrome.json`, `sdk-host/index.mjs`, with zero symlinks, hard links, or path traversal)
 //!   before streaming to UpCloud S3 (`ArtifactKey::linux_conn_server()`) and pruning to max-5 revisions
-//!   while protecting active and node-reported pins. Releases mirrored earlier under
-//!   `ArtifactKey::former_linux_conn_server()` stay selectable, presigned, protected and pruned; the newest
-//!   publication across both keys is the active one.
+//!   while protecting active and node-reported pins.
 //! - Mints ephemeral 35-minute (`2100`s) SigV4 presigned GET URLs strictly at `node.converge`
 //!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
 //!   `operation_steps`, `activities`) or emitted in logs.
@@ -995,7 +992,7 @@ async fn publish_and_prune_linux_conn_server(
         Some(storage_cfg),
         Some(http),
         &PruneOptions {
-            artifact_keys: Some(ArtifactKey::linux_conn_server_keys().to_vec()),
+            artifact_keys: Some(vec![ArtifactKey::linux_conn_server()]),
             newly_published: Some((ArtifactKey::linux_conn_server(), verified.commit.clone())),
             now: current_time(fixed_now),
             node_states: Some(&app_state.node_states),
@@ -3010,24 +3007,6 @@ pub(super) mod tests {
         )
     }
 
-    /// Records a publication an earlier Hub mirrored under `linux/station`.
-    fn seed_legacy_conn_server_publication(
-        commit: &str,
-        sha_char: char,
-        bytes: u64,
-        at: DateTime<Utc>,
-    ) -> impl Future<Output = PublicationRecord> {
-        let filename = format!("orbit-station-{commit}-linux-x86_64.tar.gz");
-        seed_publication(
-            ArtifactKey::former_linux_conn_server(),
-            filename,
-            commit,
-            sha_char,
-            bytes,
-            at,
-        )
-    }
-
     fn seed_publication(
         key: ArtifactKey,
         filename: String,
@@ -3100,29 +3079,26 @@ pub(super) mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn mint_presigns_the_newest_release_under_either_storage_key(_app: Application) {
+    async fn mint_presigns_the_newest_release_under_its_own_storage_key(_app: Application) {
         let now = Utc::now();
-        let (old, new) = (commit_sha(0x24), commit_sha(0x25));
+        let (selected, other) = (commit_sha(0x24), commit_sha(0x25));
         seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
 
-        // Only an earlier Hub's mirror exists: it stays selected and presigned where it is.
-        seed_legacy_conn_server_publication(&old, '4', 1024, now - TimeDelta::hours(1)).await;
-        let pin = mint_active_conn_server_pin_at(now, async |_| Ok(true))
+        // A newer release under any other key is never selected, alone or beside the product's own.
+        let key = ArtifactKey::linux("other-server").unwrap();
+        seed_publication(key, "server.tar.gz".into(), &other, '4', 1024, now).await;
+        let err = mint_active_conn_server_pin_at(now, async |_| Ok(true))
             .await
-            .expect("pin an existing linux/station release");
-        assert_eq!(pin.identity.commit, old);
-        assert!(pin.url.contains(&format!(
-            "/linux/station/{old}/orbit-station-{old}-linux-x86_64.tar.gz?"
-        )));
+            .expect_err("no Conn Server publication");
+        assert_eq!(err, ConnServerPinError::NotPublished);
 
-        // The next mirrored release is newer and takes over from its own key.
-        seed_conn_server_publication(&new, '5', 2048, now).await;
+        seed_conn_server_publication(&selected, '5', 2048, now - TimeDelta::hours(1)).await;
         let pin = mint_active_conn_server_pin_at(now, async |_| Ok(true))
             .await
-            .expect("pin the newer linux/conn-server release");
-        assert_eq!(pin.identity.commit, new);
+            .expect("pin the linux/conn-server release");
+        assert_eq!(pin.identity.commit, selected);
         assert!(pin.url.contains(&format!(
-            "/linux/conn-server/{new}/conn-server-{new}-linux-x86_64.tar.gz?"
+            "/linux/conn-server/{selected}/conn-server-{selected}-linux-x86_64.tar.gz?"
         )));
     }
 
@@ -3144,8 +3120,7 @@ pub(super) mod tests {
             .unwrap();
         record_node_state(&state, "dev-drifted", None, now);
 
-        // A carried-forward release under the older `linux/station` key is checked like any other.
-        seed_legacy_conn_server_publication(&carried, '4', 1024, now - TimeDelta::hours(1)).await;
+        seed_conn_server_publication(&carried, '4', 1024, now - TimeDelta::hours(1)).await;
         seed_conn_server_publication(&selected, '5', 2048, now).await;
 
         let backoff = Mutex::new(RolloutBackoff::default());
@@ -3438,7 +3413,7 @@ pub(super) mod tests {
                 sha256: "a".repeat(64),
                 bytes: 1234,
             },
-            url: "https://s3.nl-ams1.upcloudobjects.com/orbit-releases/linux/station/a/file.tar.gz?X-Amz-Signature=topsecret123".into(),
+            url: "https://s3.nl-ams1.upcloudobjects.com/orbit-releases/linux/conn-server/a/file.tar.gz?X-Amz-Signature=topsecret123".into(),
         };
         let dbg = format!("{pin:?}");
         assert!(!dbg.contains("topsecret123"), "{dbg}");

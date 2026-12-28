@@ -376,8 +376,7 @@ export function checksumLine(text, name) {
 //
 // conn-server-linux.yml publishes the linux tarball's bytes unchanged, keyed by the main commit, to
 // Orbit's rolling builds-main release (monorepo/README.md, "Linux Conn Server on builds-main").
-// The same checks run on the build's output and, after upload, on the anonymous download. github.py
-// also publishes the same bytes as orbit-station-<sha> for Hubs and nodes from before the rename.
+// The same checks run on the build's output and, after upload, on the anonymous download.
 
 export const CONN_SERVER_PLATFORM = "linux-x86_64";
 /** The only package the SDK host ships (release-tarball.mjs). */

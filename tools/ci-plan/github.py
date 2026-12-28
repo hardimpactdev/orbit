@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,15 +38,6 @@ class LinuxServerWorkflow:
     verify: str
 
 
-FORMER_CONN_SERVER = LinuxServerWorkflow(
-    ".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml",
-    "Linux Station archive",
-    ("Linux Station archive / Linux Station archive",
-     "Linux Station archive / Linux Station archive (reproduce)",
-     "Linux Station archive / Linux Station reproducibility",
-     "Linux Station archive / Release selection graphs"),
-    "Select Linux Station", "Verify Linux Station archive",
-)
 CONN_SERVER = LinuxServerWorkflow(
     ".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml",
     "Linux Conn Server archive",
@@ -57,8 +47,6 @@ CONN_SERVER = LinuxServerWorkflow(
      "Linux Conn Server archive / Release selection graphs"),
     "Select Linux Conn Server", "Verify Linux Conn Server archive",
 )
-# CONN_SERVER is the live workflow. STATION names the runs of commits before the rename.
-SERVER_WORKFLOWS = {spec.path: spec for spec in (CONN_SERVER, FORMER_CONN_SERVER)}
 
 # Every input that defines what a run checks and how Required checks judges it: the root
 # workflow, each workflow it calls, the selector and gate (tools/ci-plan), the import record and
@@ -101,16 +89,13 @@ TRUSTED_EXCLUDED = _trusted_excluded()
 TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
-# Only Linux publishes a Hub or orbit-dns. The Hub's one build is published under both HUB_NAMES: `orbit-hub`, which
-# Hubs and Agents resolve first, and `orbit-gateway`, which those from before the rename still need.
+# Only Linux publishes a Hub or orbit-dns.
 # The agent also builds for Apple silicon Macs, whose pre-signing
 # `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
 # rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
-FORMER_HUB_NAME = "orbit-gateway"
-HUB_NAMES = ("orbit-hub", FORMER_HUB_NAME)
 ASSET = re.compile(
-    r"(?!orbit-(?:hub|gateway|dns)-[0-9a-f]{40}-darwin)"
-    r"(?P<binary>orbit-hub|orbit-gateway|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
+    r"(?!orbit-(?:hub|dns)-[0-9a-f]{40}-darwin)"
+    r"(?P<binary>orbit-hub|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
     r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz|\.zip)?(?:\.sha256)?"
 )
 PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
@@ -609,10 +594,7 @@ def asset_created_at(asset):
 
 def prunable_builds(rows, published_commit, *, now=None):
     """Keep the newest complete binary and checksum pairs for each package and platform,
-    and prune stale orphaned `starter` assets for other commits.
-
-    HUB_NAMES are one build: a commit in the window of either name keeps its pair under both, also
-    when an interrupted publish left one name a pair ahead."""
+    and prune stale orphaned `starter` assets for other commits."""
     if now is None:
         now = time.time()
     builds = defaultdict(dict)
@@ -626,9 +608,7 @@ def prunable_builds(rows, published_commit, *, now=None):
             pair[asset["name"]] = asset
         elif match["commit"] != published_commit and stale_starter(asset, now):
             stale_starters.append(asset)
-    pairs, windows = [], defaultdict(set)
-    for (binary, platform), commits in builds.items():
-        window = windows["orbit-hub" if binary in HUB_NAMES else binary, platform]
+    for commits in builds.values():
         complete = []
         for commit, pair in commits.items():
             binaries = [name for name in pair if not name.endswith(".sha256")]
@@ -638,11 +618,9 @@ def prunable_builds(rows, published_commit, *, now=None):
             key=lambda build: (max(asset["created_at"] for asset in build[1]), build[0]),
             reverse=True,
         )
-        window.update(commit for commit, _ in complete[:KEEP_BUILDS])
-        pairs.extend((window, commit, pair) for commit, pair in complete)
-    for window, commit, pair in pairs:
-        if commit not in window and commit != published_commit:
-            yield pair
+        for commit, pair in complete[KEEP_BUILDS:]:
+            if commit != published_commit:
+                yield pair
     for asset in stale_starters:
         yield [asset]
 
@@ -777,29 +755,6 @@ def prune(repo, groups):
         print(f"::warning::{len(left)} old build assets were not pruned: {', '.join(left)}", file=sys.stderr)
 
 
-def published_hub_bytes(repo, files, existing, channel):
-    """Give both of the Hub's staged assets the bytes `channel` already holds under either name.
-
-    A retry may produce different bytes, and an earlier attempt may have stopped between the two names.
-    Published bytes are immutable, so the missing name takes them from the published one."""
-    published = [existing[file.name] for file in files
-                 if file.name in existing and existing[file.name]["state"] == "uploaded"]
-    if len(published) == 2 and published[0].get("digest") != published[1].get("digest"):
-        raise ValueError(f"published Hub assets hold different bytes: {', '.join(file.name for file in files)}")
-    if len(published) != 1 or published[0].get("digest") == f"sha256:{file_sha256(files[0])}":
-        return
-    name = published[0]["name"]
-    with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", channel.tag, "--repo", repo, "--pattern", name, "--dir", folder)
-        download = Path(folder, name)
-        digest = file_sha256(download)
-        if published[0].get("digest") != f"sha256:{digest}":
-            raise ValueError(f"the download's SHA-256 is not the published one: {name}")
-        for file in files:
-            shutil.copyfile(download, file)
-            file.with_name(f"{file.name}.sha256").write_text(f"{digest}  {file.name}\n")
-
-
 def publish(directory, sha, packages, *, channel=MAIN):
     # Reviewed opt-in before any write (publishing.py): refuses while this channel's own switch is
     # off (builds-main for production, builds-rehearsal for a rehearsal).
@@ -815,8 +770,6 @@ def publish(directory, sha, packages, *, channel=MAIN):
                 f"{package}-{sha}-linux-x86_64.tar.gz",
                 f"{package}-{sha}-darwin-arm64.zip",
             }
-        elif package == "orbit-hub":
-            expected |= {f"{name}-{sha}-linux-x86_64" for name in HUB_NAMES}
         else:
             expected.add(f"{package}-{sha}-linux-x86_64")
     if (not binaries or binaries != expected or len(names) != len(files)
@@ -828,10 +781,6 @@ def publish(directory, sha, packages, *, channel=MAIN):
     for binary in sorted(binaries):
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
         subprocess.run(["sha256sum", "--check", "--strict", checksum.name], cwd=checksum.parent, check=True)
-    hub_files = [next(file for file in files if file.name == f"{name}-{sha}-linux-x86_64")
-                 for name in HUB_NAMES if "orbit-hub" in packages]
-    if len({file_sha256(file) for file in hub_files}) > 1:
-        raise ValueError("the Hub's two assets must hold the same bytes")
 
     # Only Linux Agent/Hub/DNS binaries and checksums upload publicly to builds-main.
     # The pre-signing Darwin Agent archive is validated above and consumed by apple-signing-inputs.yml.
@@ -843,8 +792,6 @@ def publish(directory, sha, packages, *, channel=MAIN):
 
     release_id = rolling_release(repo, sha, channel=channel)
     existing = {asset["name"]: asset for asset in assets(release_id)}
-    if hub_files:
-        published_hub_bytes(repo, hub_files, existing, channel)
 
     def publish_pair(binary):
         # The checksum goes last: with it, the pair looks deployable.
@@ -868,13 +815,10 @@ def publish(directory, sha, packages, *, channel=MAIN):
         else:
             upload(repo, checksum, old_checksum, channel=channel)
 
-    # The current names first, side by side, so nothing the older Hub name needs can delay them.
-    former = [binary for binary in public_binaries if ASSET.fullmatch(binary)["binary"] == FORMER_HUB_NAME]
-    for wave in ([binary for binary in public_binaries if binary not in former], former):
-        with ThreadPoolExecutor(max_workers=PUBLISH_WORKERS) as pool:
-            pairs = [pool.submit(publish_pair, binary) for binary in wave]
-        for pair in pairs:  # Every pair has ended; the first failure in name order is raised.
-            pair.result()
+    with ThreadPoolExecutor(max_workers=PUBLISH_WORKERS) as pool:
+        pairs = [pool.submit(publish_pair, binary) for binary in public_binaries]
+    for pair in pairs:  # Every pair has ended; the first failure in name order is raised.
+        pair.result()
 
 
 def prune_builds(sha, *, channel=MAIN):
@@ -892,22 +836,15 @@ def prune_builds(sha, *, channel=MAIN):
 # conn-server-linux.yml publishes the Linux Conn Server to the same rolling release, through its own
 # path: its own allowlist, pair validation, lock and retention. Nothing here touches a Hub or
 # Agent asset, and publish()/prunable_builds() above never match a Conn Server name.
-#
-# Each build is published under two names with the same bytes: `conn-server-<sha>`, which the Hub
-# resolves first, and `orbit-station-<sha>`, which Hubs and nodes from before the rename still need.
 
 CONN_SERVER_REPOSITORY = "hardimpactdev/orbit"
 CONN_SERVER_WORKFLOW = CONN_SERVER.path
 CONN_SERVER_PLATFORM = "linux-x86_64"
-# The name the build stages and verifies, then the older name co-published from the same bytes.
-CONN_SERVER_PRODUCTS = ("conn-server", "orbit-station")
 CONN_SERVER_ASSET = re.compile(
-    rf"(?P<product>{'|'.join(CONN_SERVER_PRODUCTS)})-(?P<commit>[0-9a-f]{{40}})-{CONN_SERVER_PLATFORM}"
-    r"\.tar\.gz(?P<sidecar>\.sha256)?")
-# GitHub enforces uniqueness per filename. Check both names before and after creating
-# the current lock, then bind the mutation and cleanup to the uploaded asset ID.
-CONN_SERVER_LOCK_NAMES = ("conn-server-publish.lock", "orbit-station-publish.lock")
-CONN_SERVER_LOCK = CONN_SERVER_LOCK_NAMES[0]
+    rf"conn-server-(?P<commit>[0-9a-f]{{40}})-{CONN_SERVER_PLATFORM}\.tar\.gz(?P<sidecar>\.sha256)?")
+# GitHub enforces uniqueness per filename. Check the lock before and after creating it, then
+# bind the mutation and cleanup to the uploaded asset ID.
+CONN_SERVER_LOCK = "conn-server-publish.lock"
 LOCK_WAIT_SECONDS = 25 * 60
 LOCK_POLL_SECONDS = 15
 # Longer than every Conn Server mutation job's timeout: a lock this old was left by a dead job.
@@ -924,14 +861,10 @@ class ConnServerError(ValueError):
     """The Conn Server publication refused, before any write or leaving every existing file unchanged."""
 
 
-def conn_server_names(sha, product=CONN_SERVER_PRODUCTS[0]):
-    archive = f"{product}-{sha}-{CONN_SERVER_PLATFORM}.tar.gz"
+def conn_server_names(sha):
+    """The published (archive, sidecar) pair of a commit."""
+    archive = f"conn-server-{sha}-{CONN_SERVER_PLATFORM}.tar.gz"
     return archive, f"{archive}.sha256"
-
-
-def conn_server_pairs(sha):
-    """Both published (archive, sidecar) pairs of a commit, the staged name first."""
-    return [conn_server_names(sha, product) for product in CONN_SERVER_PRODUCTS]
 
 
 def conn_server_sidecar(digest, name):
@@ -948,7 +881,7 @@ def file_sha256(path):
 
 
 def conn_server_trusted_run(sha, environ=None):
-    """Refuse anything but a push to main of the canonical repository, from a trusted publisher, for `sha`."""
+    """Refuse anything but a push to main of the canonical repository, from the trusted publisher, for `sha`."""
     environ = os.environ if environ is None else environ
     if not COMMIT.fullmatch(sha or ""):
         raise ConnServerError(f"not a full lowercase commit: {sha!r}")
@@ -961,10 +894,8 @@ def conn_server_trusted_run(sha, environ=None):
     for key, value in wanted.items():
         if environ.get(key) != value:
             raise ConnServerError(f"{key} is {environ.get(key)!r}, not {value!r}: only a main push publishes the Conn Server")
-    for spec in SERVER_WORKFLOWS.values():
-        if environ.get("GITHUB_WORKFLOW_REF") == f"{CONN_SERVER_REPOSITORY}/{spec.path}@refs/heads/{BRANCH}":
-            return spec
-    raise ConnServerError("GITHUB_WORKFLOW_REF is not a trusted Linux Conn Server publisher on main")
+    if environ.get("GITHUB_WORKFLOW_REF") != f"{CONN_SERVER_REPOSITORY}/{CONN_SERVER.path}@refs/heads/{BRANCH}":
+        raise ConnServerError("GITHUB_WORKFLOW_REF is not the trusted Linux Conn Server publisher on main")
 
 
 VERDICT = "Checks verdict"
@@ -1070,14 +1001,14 @@ def published_digest(asset):
 
 
 def conn_server_actions(rows, sha, digests, channel=MAIN):
-    """What to write for this commit's two pairs, given the release's assets: [("delete", asset) |
+    """What to write for this commit's pair, given the release's assets: [("delete", asset) |
     ("upload", name)], archive before sidecar. `digests` maps each name to its verified SHA-256.
 
     A published (uploaded) member must equal the verified rebuild byte for byte, so verified bytes
     stay immutable: a mismatch refuses everything before any write. A member GitHub never finished
-    (`starter`) is deleted and uploaded again; a missing one is uploaded. Complete matching pairs
-    need nothing."""
-    names = [name for pair in conn_server_pairs(sha) for name in pair]
+    (`starter`) is deleted and uploaded again; a missing one is uploaded. A complete matching pair
+    needs nothing."""
+    names = conn_server_names(sha)
     existing = {}
     for asset in rows:
         if asset.get("name") in names:
@@ -1122,15 +1053,12 @@ def conn_server_lock_payload(holder):
     return f"{holder}\n".encode("ascii")
 
 
-def conn_server_locks(rows):
-    """Validate all locks before recovering or releasing either spelling."""
-    locks = [a for a in rows if a.get("name") in CONN_SERVER_LOCK_NAMES]
-    if len({lock["name"] for lock in locks}) != len(locks):
+def conn_server_lock(rows):
+    """The validated lock and its creation time, or None. Only a single lock can authorize a mutation."""
+    locks = [a for a in rows if a.get("name") == CONN_SERVER_LOCK]
+    if len(locks) > 1:
         raise ConnServerError("ambiguous Conn Server publication locks")
-    checked = [(lock, conn_server_lock_timestamp(lock)) for lock in locks]
-    if len({lock["id"] for lock in locks}) != len(locks):
-        raise ConnServerError("ambiguous Conn Server publication lock IDs")
-    return checked
+    return (locks[0], conn_server_lock_timestamp(locks[0])) if locks else None
 
 
 def conn_server_lock_timestamp(lock):
@@ -1148,16 +1076,7 @@ def conn_server_lock_timestamp(lock):
 
 
 def owns_conn_server_lock(lock, holder, asset_id=None):
-    return (lock["name"] == CONN_SERVER_LOCK and lock["label"] == holder
-            and (asset_id is None or lock["id"] == asset_id))
-
-
-def conn_server_lock(rows):
-    """Only a single validated lock can authorize a mutation."""
-    locks = conn_server_locks(rows)
-    if len(locks) > 1:
-        raise ConnServerError("ambiguous Conn Server publication locks")
-    return locks[0] if locks else None
+    return lock["label"] == holder and (asset_id is None or lock["id"] == asset_id)
 
 
 def conn_server_locked_assets(release_id, holder, asset_id=None):
@@ -1174,8 +1093,8 @@ def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS
     body = conn_server_lock_payload(holder)
     deadline = now() + wait
     while True:
-        locks = conn_server_locks(assets(release_id))
-        if not locks:
+        current = conn_server_lock(assets(release_id))
+        if current is None:
             try:
                 with tempfile.TemporaryDirectory() as tmp:
                     payload = Path(tmp) / CONN_SERVER_LOCK
@@ -1188,8 +1107,7 @@ def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS
                 if "(HTTP 422)" not in error.stderr:
                     raise
                 continue  # another job created it first
-            # GitHub arbitrates one filename at a time. Bind cleanup to this POST's
-            # asset ID even if the listing fails, lags, or contains both spellings.
+            # Bind cleanup to this POST's asset ID even if the listing fails or lags.
             uploaded = json.loads(response)
             asset_id = field(uploaded, "id")
             if type(asset_id) is not int or asset_id <= 0:
@@ -1200,16 +1118,8 @@ def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS
                 gh_delete_asset(repo, uploaded)
                 raise
             return asset_id
-        # A crashed pair of publishers can leave both names behind. Recover one
-        # verified stale asset at a time, then take a fresh snapshot.
-        stale = next((lock for lock, stamp in locks if now() - stamp > LOCK_STALE_SECONDS), None)
-        if stale is not None:
-            gh_delete_asset(repo, stale)
-            continue
-        if len(locks) > 1:
-            raise ConnServerError("ambiguous Conn Server publication locks")
-        lock, _ = locks[0]
-        if owns_conn_server_lock(lock, holder):
+        lock, stamp = current
+        if now() - stamp > LOCK_STALE_SECONDS or owns_conn_server_lock(lock, holder):
             gh_delete_asset(repo, lock)
             continue
         if now() >= deadline:
@@ -1218,9 +1128,9 @@ def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS
 
 
 def release_conn_server_lock(repo, release_id, holder, asset_id=None):
-    for lock, _ in conn_server_locks(assets(release_id)):
-        if owns_conn_server_lock(lock, holder, asset_id):
-            gh_delete_asset(repo, lock)
+    current = conn_server_lock(assets(release_id))
+    if current is not None and owns_conn_server_lock(current[0], holder, asset_id):
+        gh_delete_asset(repo, current[0])
 
 
 def lock_holder(job, environ=None):
@@ -1230,7 +1140,7 @@ def lock_holder(job, environ=None):
 
 def conn_server_publish(directory, sha, *, expected=None, environ=None, channel=MAIN):
     """Upload this commit's verified Conn Server bytes to the channel's release (builds-main by
-    default) under both names, in one locked pass; return the accepted SHA-256."""
+    default) in one locked pass; return the accepted SHA-256."""
     # Reviewed opt-in before any write (publishing.py): refuses while the channel's switch is off.
     require_channel(channel)
     conn_server_trusted_run(sha, environ)
@@ -1239,44 +1149,33 @@ def conn_server_publish(directory, sha, *, expected=None, environ=None, channel=
         raise ConnServerError(f"{archive.name}: the staged archive is not the one the build verified "
                            f"({digest} against {expected})")
     repo = os.environ["GITHUB_REPOSITORY"]
-    with tempfile.TemporaryDirectory() as staging:
-        files = {}
-        for archive_name, sidecar_name in conn_server_pairs(sha):
-            # The verified archive itself under each name, never a second build.
-            files[archive_name] = Path(staging) / archive_name
-            shutil.copyfile(archive, files[archive_name])
-            files[sidecar_name] = Path(staging) / sidecar_name
-            files[sidecar_name].write_bytes(conn_server_sidecar(digest, archive_name))
-        digests = {name: file_sha256(path) for name, path in files.items()}
-        if any(digests[name] != digest for name, _ in conn_server_pairs(sha)):
-            raise ConnServerError(f"{archive.name}: the staged archive changed while it was copied")
-        release_id = rolling_release(repo, sha, channel=channel)
-        holder = lock_holder("publish", environ)
-        lock_id = acquire_conn_server_lock(repo, release_id, holder)
-        try:
-            rows = conn_server_locked_assets(release_id, holder, lock_id)
-            for action, target in conn_server_actions(rows, sha, digests, channel):
-                if action == "delete":
-                    gh_delete_asset(repo, target)
-                else:
-                    gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
-            # Read back: every member uploaded with exactly the verified digests.
-            if conn_server_actions(conn_server_locked_assets(release_id, holder, lock_id), sha, digests, channel):
-                raise ConnServerError(f"{archive.name}: a pair is still incomplete on {channel.tag} after the upload")
-        finally:
-            release_conn_server_lock(repo, release_id, holder, lock_id)
+    files = {archive.name: archive, sidecar.name: sidecar}
+    digests = {archive.name: digest, sidecar.name: file_sha256(sidecar)}
+    release_id = rolling_release(repo, sha, channel=channel)
+    holder = lock_holder("publish", environ)
+    lock_id = acquire_conn_server_lock(repo, release_id, holder)
+    try:
+        rows = conn_server_locked_assets(release_id, holder, lock_id)
+        for action, target in conn_server_actions(rows, sha, digests, channel):
+            if action == "delete":
+                gh_delete_asset(repo, target)
+            else:
+                gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
+        # Read back: every member uploaded with exactly the verified digests.
+        if conn_server_actions(conn_server_locked_assets(release_id, holder, lock_id), sha, digests, channel):
+            raise ConnServerError(f"{archive.name}: the pair is still incomplete on {channel.tag} after the upload")
+    finally:
+        release_conn_server_lock(repo, release_id, holder, lock_id)
     return digest
 
 
 def conn_server_prunable(rows, history, protected, *, now=None):
-    """The Conn Server pairs of the commits outside every name's window, sidecar first, plus stale
-    orphaned `starter` Conn Server assets for unprotected commits.
+    """The complete Conn Server pairs outside the window, sidecar first, plus stale orphaned `starter`
+    Conn Server assets for unprotected commits.
 
-    `history` is main's first-parent history, newest first. Each name's window is its own newest
-    KEEP_BUILDS complete pairs by that history, so an upload interrupted between the names never
-    costs the other name a rollback pair. A commit in either window keeps both its names. A commit
-    not in `history` (a later push, or history this run cannot see) and every `protected` commit is
-    never pruned as a complete pair."""
+    `history` is main's first-parent history, newest first. The window is the newest KEEP_BUILDS
+    complete pairs by that history. A commit not in `history` (a later push, or history this run
+    cannot see) and every `protected` commit is never pruned as a complete pair."""
     if now is None:
         now = time.time()
     published = defaultdict(dict)
@@ -1290,16 +1189,12 @@ def conn_server_prunable(rows, history, protected, *, now=None):
         elif match["commit"] not in protected and stale_starter(asset, now):
             stale_starters.append(asset)
     rank = {commit: index for index, commit in enumerate(history)}
-    complete = {commit: [pair for pair in conn_server_pairs(commit) if all(name in found for name in pair)]
-                for commit, found in published.items() if commit in rank}
-    ranked = sorted(complete, key=rank.get)
-    kept = set(protected)
-    for product in CONN_SERVER_PRODUCTS:
-        kept.update([commit for commit in ranked if conn_server_names(commit, product) in complete[commit]][:KEEP_BUILDS])
-    for commit in ranked:
-        if commit not in kept:
-            for archive, sidecar in complete[commit]:
-                yield [published[commit][sidecar], published[commit][archive]]
+    complete = sorted((commit for commit, found in published.items() if commit in rank and len(found) == 2),
+                      key=rank.get)
+    for commit in complete[KEEP_BUILDS:]:
+        if commit not in protected:
+            archive, sidecar = conn_server_names(commit)
+            yield [published[commit][sidecar], published[commit][archive]]
     for asset in stale_starters:
         yield [asset]
 
@@ -1313,8 +1208,8 @@ def first_parent_history(sha):
 
 
 def conn_server_prune(sha, *, environ=None, channel=MAIN):
-    """Retention after the verified download: keep KEEP_BUILDS complete pairs under each name on
-    the channel's own release."""
+    """Retention after the verified download: keep KEEP_BUILDS complete pairs on the
+    channel's own release."""
     require_channel(channel)
     conn_server_trusted_run(sha, environ)
     history = first_parent_history(sha)

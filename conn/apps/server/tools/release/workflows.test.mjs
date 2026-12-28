@@ -592,8 +592,8 @@ test("conn-server: hosted runners, pinned actions, no persisted credentials, wri
   NodeAssert.doesNotMatch(jobs.verify, /GH_TOKEN|github\.token/);
   NodeAssert.match(jobs.verify, /releases\/download\/builds-main\/\$name/);
   NodeAssert.match(jobs.verify, /tools\/release\/conn-server-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
-  NodeAssert.match(jobs.verify, /for product in conn-server orbit-station; do/);
-  NodeAssert.match(jobs.verify, /printf '%s {2}%s\\n' "\$SHA256" "\$archive" \| cmp - "\$archive\.sha256"/);
+  NodeAssert.match(jobs.verify, /archive="conn-server-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);
+  NodeAssert.equal([...jobs.verify.matchAll(/\bcurl\b/g)].length, 1, "one pair is downloaded");
   NodeAssert.match(connServer, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
   NodeAssert.doesNotMatch(connServer, /^concurrency:/m);
 });

@@ -31,7 +31,7 @@
       "    else Deploy without a staged pair or retained version",
       "      G->>H: Look up both uploads for this SHA on builds-main",
       "      %%> Requirements:",
-      "      %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64.tar.gz`, else `orbit-hub-<sha>-linux-x86_64`, else `orbit-gateway-<sha>-linux-x86_64`",
+      "      %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64.tar.gz`, else `orbit-hub-<sha>-linux-x86_64`",
       "      alt Binary or checksum missing",
       "        G--xC: 409 hub.release_not_ready",
       "      else Cannot establish publication",

@@ -738,27 +738,14 @@ pub async fn latest_active_publication(
     row.as_ref().map(parse_publication_row).transpose()
 }
 
-/// Returns the newest unpruned Linux Conn Server publication under any of
-/// [`super::ArtifactKey::linux_conn_server_keys`], ordered by `(published_at DESC, id DESC)`.
+/// Returns the newest unpruned Linux Conn Server publication.
 pub async fn latest_active_linux_conn_server() -> Result<Option<PublicationRecord>, LedgerError> {
-    let mut newest: Option<PublicationRecord> = None;
-    for key in super::ArtifactKey::linux_conn_server_keys() {
-        newest = newest
-            .into_iter()
-            .chain(latest_active_publication(&key.as_str()).await?)
-            .max_by_key(|record| (record.published_at, record.id));
-    }
-    Ok(newest)
+    latest_active_publication(&super::ArtifactKey::linux_conn_server().as_str()).await
 }
 
-/// Lists every unpruned Linux Conn Server publication under
-/// [`super::ArtifactKey::linux_conn_server_keys`].
+/// Lists every unpruned Linux Conn Server publication.
 pub async fn list_active_linux_conn_server() -> Result<Vec<PublicationRecord>, LedgerError> {
-    let mut records = Vec::new();
-    for key in super::ArtifactKey::linux_conn_server_keys() {
-        records.extend(list_active_publications(&key.as_str()).await?);
-    }
-    Ok(records)
+    list_active_publications(&super::ArtifactKey::linux_conn_server().as_str()).await
 }
 
 /// Lists all unpruned (`pruned_at IS NULL`) publications for `artifact_key` ordered newest-first

@@ -782,9 +782,7 @@ class ConnServerLinuxOfflineTests(unittest.TestCase):
         return rs.conn_server_linux(ROOT, list(paths), graph=no_graph, **options)
 
     def test_its_own_workflows_and_verifier_select_it(self):
-        # A diff from before the rename still carries the station-linux names.
-        for path in (".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml",
-                     ".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml"):
+        for path in (".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml"):
             result = self.conn_server(path)
             self.assertTrue(result["selected"], path)
             self.assertTrue(any(reason.startswith(f"{path}:") for reason in result["reasons"]), result)

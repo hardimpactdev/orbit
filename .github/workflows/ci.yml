@@ -1580,14 +1580,6 @@ jobs:
           BINARIES: ${{ needs.plan.outputs.releases }}
         run: |
           set -euo pipefail
-          # github.py publishes the Hub under both of its HUB_NAMES. Copy the former name here, so the build hands
-          # over one binary instead of two.
-          hub=$(find assets -type f -name "orbit-hub-$GITHUB_SHA-linux-x86_64")
-          if [[ -n "$hub" ]]; then
-            former="orbit-gateway-$GITHUB_SHA-linux-x86_64"
-            cp "$hub" "${hub%/*}/$former"
-            (cd "${hub%/*}" && sha256sum "$former" > "$former.sha256")
-          fi
           python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
 
   apple-signing-inputs:

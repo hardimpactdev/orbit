@@ -14,7 +14,6 @@ import main_deploy_ready as gate
 
 HEAD, PARENT, OLD = CHAIN = ["bd01a9e4", "6c4f1016", "91abb4f2"]
 HUB, AGENT = gate.BINARIES
-FORMER = "orbit-gateway"
 
 
 def pair(binary, sha):
@@ -86,27 +85,18 @@ class PlannerTests(unittest.TestCase):
                 if package == "orbit-dns":
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
-    def test_former_hub_assets_and_planner_tokens_count_as_the_hub(self):
-        old_agent = pair(AGENT, OLD)
-        for tokens, expected in [([], {}), ([HUB], {HUB: 2}), ([FORMER], {HUB: 2}),
-                                 (["orbit-dns"], {})]:
-            for hub in (pair(HUB, OLD), pair(FORMER, OLD)):
-                with self.subTest(tokens=tokens, asset=hub[0]["name"]), fake_git({OLD: planner(tokens)}):
-                    gate.releases.cache_clear()
-                    self.assertEqual(gate.missing_pairs(CHAIN, hub + old_agent, self.deadline), expected)
-        # The newest pair under either name decides, and a pair never spans two names.
-        with fake_git({OLD: planner([HUB])}):
-            gate.releases.cache_clear()
-            newest = pair(HUB, HEAD) + pair(FORMER, OLD) + pair(AGENT, HEAD)
-            self.assertEqual(gate.missing_pairs(CHAIN, newest, self.deadline), {})
-            mixed = [pair(HUB, HEAD)[0], pair(FORMER, HEAD)[1]] + pair(AGENT, HEAD)
-            self.assertEqual(gate.missing_pairs(CHAIN, mixed, self.deadline), {HUB: 3})
+    def test_only_its_own_name_counts_as_the_hub(self):
+        for token, expected in [(HUB, {HUB: 2}), ("orbit-other", {})]:
+            with self.subTest(token=token), fake_git({OLD: planner([token])}):
+                gate.releases.cache_clear()
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), expected)
+        others = pair("orbit-other", HEAD) + pair(AGENT, HEAD)
+        self.assertEqual(gate.missing_pairs(CHAIN, others, self.deadline), {HUB: 3})
 
-    def test_supplement_selects_the_hub_only_without_a_pair_under_either_name(self):
+    def test_supplement_selects_the_hub_only_without_its_pair(self):
         others = pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
-        for name in (HUB, FORMER):
-            plan = gate.supplement_plan(CHAIN, pair(name, HEAD) + others, [], {}, False, False, False, self.deadline)
-            self.assertEqual(plan, ([], {}, False, False, False, ""))
+        plan = gate.supplement_plan(CHAIN, pair(HUB, HEAD) + others, [], {}, False, False, False, self.deadline)
+        self.assertEqual(plan, ([], {}, False, False, False, ""))
         plan = gate.supplement_plan(CHAIN, others, [], {}, False, False, False, self.deadline)
         self.assertEqual(plan, ([HUB], {HUB: "orbit-hub"}, True, False, False, ""))
 

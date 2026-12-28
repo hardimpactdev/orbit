@@ -87,7 +87,6 @@ class PlannerTests(unittest.TestCase):
             with self.subTest(path=path):
                 result = plan(current, base, {path})
                 self.assertIn("orbit-hub", result.packages)
-                self.assertNotIn("orbit-gateway", result.packages + result.releases)
                 self.assertEqual(result.releases, expected)
                 out = outputs(result, surfaces.Selection())
                 self.assertEqual(json.loads(out["release_packages"]), planner.RELEASE_PACKAGES)
@@ -286,7 +285,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_contract_checkers_and_crates_release_nothing(self):
         for path in ("contracts/check-hub-api.sh", "contracts/check_boundaries.py",
-                     "contracts/target-notices/src/lib.rs", "contracts/gateway/v1.json"):
+                     "contracts/target-notices/src/lib.rs", "contracts/hub/v1.json"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual(result.packages, [])
