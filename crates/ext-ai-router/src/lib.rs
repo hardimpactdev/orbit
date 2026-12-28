@@ -16,7 +16,6 @@ mod quota;
 mod router_keys;
 mod runtime;
 mod snapshot;
-mod task_guard;
 pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
 #[cfg(feature = "test-fixtures")]
@@ -115,7 +114,7 @@ impl Extension for AiRouter {
     }
 
     fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(task_guard::teardown(instance_id))
+        Box::pin(credentials::teardown(instance_id))
     }
 
     fn node_removed<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
@@ -150,7 +149,7 @@ impl Extension for AiRouter {
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
         services.instance(node_access::NodeAccess::default());
-        services.instance(forwarding::GuardResponder::default());
+        services.instance(forwarding::ForwardingResponder::default());
         #[cfg(feature = "test-fixtures")]
         services.instance(orbit_hub_core::testing::NodeAccessFixture {
             state: |host, node| Box::pin(node_access::current_state(host, node)),
@@ -169,14 +168,6 @@ impl Extension for AiRouter {
                 ))
             },
             reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
-            serve: |host, requests, stop| {
-                Box::pin(forwarding::serve_credentials(
-                    host,
-                    requests,
-                    std::sync::Arc::default(),
-                    stop,
-                ))
-            },
         });
     }
 
@@ -205,7 +196,7 @@ impl Extension for AiRouter {
             let collector = laravel::resolve::<runtime::Collector>()
                 .await
                 .map_err(lifecycle::database_error)?;
-            let responder = laravel::resolve::<forwarding::GuardResponder>()
+            let responder = laravel::resolve::<forwarding::ForwardingResponder>()
                 .await
                 .map_err(lifecycle::database_error)?;
             let forwarding = responder.reconcile(host.clone()).await;

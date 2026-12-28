@@ -8,7 +8,7 @@
     "instance_id": 7,
     "credential": {
       "digest": "a9NxFufTZpIguJA5OiibyKB9D34GKMdsxIUQAii7uA4",
-      "guarded": true
+      "guarded": false
     }
   }
 }

@@ -9,7 +9,7 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The Hub's record of per-Instance credentials, behind [`CredentialClient`] on a node.
 pub trait CredentialVerifier: Send + Sync {
-    /// Which Instance holds `credential`, and whether the Hub tagged it as guarded.
+    /// Which Instance holds `credential`.
     fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision>;
 }
 
@@ -74,31 +74,37 @@ pub enum CredentialRequest {
 }
 
 /// The Hub's answer to a [`CredentialRequest`].
+///
+/// No Instance is guarded any more, so `guarded` is always false and nobody reads it. The Hub keeps sending it, because an
+/// agent at `60f6ad36` does not decode an answer without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CredentialDecision {
-    /// The Instance's current credential and its guard tag.
+    /// The Instance's current credential.
     Issued {
         /// The Instance the credential belongs to.
         instance_id: i64,
         /// The credential to provision into the container.
         credential: InstanceCredential,
-        /// The Hub tagged the container as guarded: every model request goes through its task guard.
+        /// Always false.
+        #[serde(default)]
         guarded: bool,
     },
     /// The presented credential is the Instance's current one.
     Verified {
         /// The Instance the credential belongs to.
         instance_id: i64,
-        /// The Hub tagged the container as guarded. An untagged development or feature Instance can use every model.
+        /// Always false.
+        #[serde(default)]
         guarded: bool,
     },
     /// Read-only verification found no issued credential. This does not authenticate the key.
     Unissued {
         /// The Instance served by this node.
         instance_id: i64,
-        /// Whether the Instance must pass the task guard.
+        /// Always false.
+        #[serde(default)]
         guarded: bool,
     },
     /// The Instance's credential was revoked. Only an explicit reissue restores access.
@@ -201,6 +207,47 @@ mod tests {
                 None,
                 "{shape}"
             );
+        }
+    }
+
+    /// The answers of a Hub at `60f6ad36` byte for byte, as its agents need them: they have no default for `guarded`. The
+    /// next Hub can leave it out.
+    #[test]
+    fn answers_keep_the_guard_an_agent_of_the_previous_release_needs() {
+        let secret = "instance-7.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for (decision, wire) in [
+            (
+                CredentialDecision::Issued {
+                    instance_id: 7,
+                    credential: InstanceCredential::new(secret.into()),
+                    guarded: false,
+                },
+                format!(
+                    r#"{{"decision":"issued","instance_id":7,"credential":"{secret}","guarded":false}}"#
+                ),
+            ),
+            (
+                CredentialDecision::Verified {
+                    instance_id: 7,
+                    guarded: false,
+                },
+                r#"{"decision":"verified","instance_id":7,"guarded":false}"#.into(),
+            ),
+            (
+                CredentialDecision::Unissued {
+                    instance_id: 7,
+                    guarded: false,
+                },
+                r#"{"decision":"unissued","instance_id":7,"guarded":false}"#.into(),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&decision).unwrap(), wire);
+            for wire in [wire.clone(), wire.replace(r#","guarded":false"#, "")] {
+                assert_eq!(
+                    serde_json::from_str::<CredentialDecision>(&wire).unwrap(),
+                    decision
+                );
+            }
         }
     }
 }

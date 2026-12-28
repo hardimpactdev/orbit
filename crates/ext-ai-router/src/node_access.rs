@@ -24,11 +24,10 @@ use uuid::Uuid;
 
 use crate::{
     collector::router_origin,
-    credentials::InstanceCredentials,
+    credentials::{InstanceCredentials, lock_key},
     forwarding::{configured, linux_app_dev},
     lifecycle::database_error,
     router_keys::{self, Settled},
-    task_guard::lock_key,
 };
 
 /// This Hub application's one sequence of states and updates for its nodes.

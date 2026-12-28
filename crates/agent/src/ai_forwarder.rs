@@ -358,26 +358,16 @@ mod tests {
             Box::pin(std::future::ready(
                 orbit_ai_forwarder::CredentialDecision::Verified {
                     instance_id: 7,
-                    guarded: true,
+                    guarded: false,
                 },
             ))
         }
     }
 
-    /// An agent and its door on a node that just started, beside a Hub at `437e9493`: the recorded documents name no
-    /// origin and tag the Instance as guarded. Models still go straight to the router, and the Hub's address for the other
-    /// routes comes from the internet policy. A Hub that names its origin wins over that file.
-    #[tokio::test]
-    async fn a_cold_start_beside_the_previous_hub_keeps_direct_models_and_the_hub_routes() {
-        use crate::proxy_checks::testing::{self, Site, annotation, devices, model};
-
-        let (router, hub, next) = (
-            Site::start().await,
-            Site::start().await,
-            Site::start().await,
-        );
-        let root = tempfile::tempdir().unwrap();
-        let owners = root.path().join("proxy");
+    /// A node's folders: the bridge owners say that this address is Instance 7, and the internet policy names `hub`. The
+    /// owners stay valid while the file is held.
+    fn node(root: &Path, hub: std::net::SocketAddr) -> (PathBuf, std::fs::File) {
+        let owners = root.join("proxy");
         std::fs::create_dir(&owners).unwrap();
         for (name, body) in [
             ("owners.revision", "1"),
@@ -388,13 +378,49 @@ mod tests {
         }
         let marker = std::fs::File::open(owners.join("owners.revision")).unwrap();
         marker.try_lock().unwrap();
-        let policy = serde_json::json!({"revision":1,"origin":hub.address,"instances":{}});
-        std::fs::write(root.path().join("egress.json"), policy.to_string()).unwrap();
+        let policy = serde_json::json!({"revision":1,"origin":hub,"instances":{}});
+        std::fs::write(root.join("egress.json"), policy.to_string()).unwrap();
+        (owners, marker)
+    }
 
+    async fn serve(door: Forwarder) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(door.serve(listener, |_| true));
+        address
+    }
+
+    fn this_door(root: &Path, owners: &Path) -> Forwarder {
+        let mut config = orbit_proxy::Config::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.0/8".parse().unwrap(),
+        );
+        config.owner_dir = owners.to_owned();
+        config.policy_dir = root.to_owned();
+        services(&config).unwrap()
+    }
+
+    /// This agent on a node that just started, beside a Hub at `60f6ad36`, behind its own door and behind the door of that
+    /// release, which stays until the agent proved healthy. Models go straight to the router. Until the Hub names its
+    /// origin, its address for the other routes comes from the internet policy.
+    #[tokio::test]
+    async fn this_agent_serves_its_own_door_and_the_previous_one_beside_the_previous_hub() {
+        use crate::proxy_checks::testing::{
+            self, PreviousDoor, Site, annotation, devices, model, revoked_model,
+        };
+
+        let (router, hub, next) = (
+            Site::start().await,
+            Site::start().await,
+            Site::start().await,
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (owners, _marker) = node(root.path(), hub.address);
         let access = Arc::new(orbit_ai_forwarder::Access::default());
-        let state = testing::previous_state(router.address);
-        assert!(state.origin.is_none());
-        assert!(access.replace(state, &testing::open));
+        assert!(access.replace(
+            testing::previous_state(router.address, None),
+            &testing::open
+        ));
         let checks = Checks {
             credentials: Hub,
             upstreams: Arc::clone(&access),
@@ -402,29 +428,56 @@ mod tests {
             active: || std::future::ready(true),
         };
         tokio::spawn(checks.serve(UnixListener::bind(socket_path(&owners)).unwrap()));
-        let mut config = orbit_proxy::Config::new(
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.0/8".parse().unwrap(),
-        );
-        config.owner_dir = owners;
-        config.policy_dir = root.path().to_owned();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let door = listener.local_addr().unwrap();
-        tokio::spawn(services(&config).unwrap().serve(listener, |_| true));
+        let previous = PreviousDoor(socket_path(&owners))
+            .open(root.path().to_owned(), "signed")
+            .with_peer_identity(peer_resolver(owners.clone()))
+            .with_devices();
+        let doors = [
+            serve(this_door(root.path(), &owners)).await,
+            serve(previous).await,
+        ];
+        for door in doors {
+            model(door, 'A', &router).await;
+            annotation(door, 'A', &hub, "signed").await;
+            devices(door, 'A', &hub, "signed").await;
+        }
+        assert!(access.apply(testing::previous_issued(), &testing::open));
+        for door in doors {
+            model(door, 'B', &router).await;
+        }
+        assert!(access.apply(testing::revoked(), &testing::open));
+        for door in doors {
+            revoked_model(door, 'B').await;
+        }
+        let named = testing::previous_state(router.address, Some(next.address));
+        assert!(access.replace(named, &testing::open));
+        for door in doors {
+            annotation(door, 'A', &next, "signed").await;
+            devices(door, 'A', &next, "signed").await;
+        }
+    }
 
+    /// A rollback puts the previous agent back first, so this door runs beside it for a while.
+    #[tokio::test]
+    async fn this_door_serves_beside_an_agent_of_the_previous_release() {
+        use crate::proxy_checks::testing::{self, Site, annotation, devices, model};
+
+        let (router, hub) = (Site::start().await, Site::start().await);
+        let root = tempfile::tempdir().unwrap();
+        let (owners, _marker) = node(root.path(), hub.address);
+        testing::previous_agent(
+            UnixListener::bind(socket_path(&owners)).unwrap(),
+            &format!("http://{}/router", router.address),
+            "node-secret",
+            Some(hub.address),
+        );
+        let door = serve(this_door(root.path(), &owners)).await;
         model(door, 'A', &router).await;
         annotation(door, 'A', &hub, "signed").await;
         devices(door, 'A', &hub, "signed").await;
-        assert!(access.apply(testing::previous_issued(), &testing::open));
-        model(door, 'B', &router).await;
-
-        let mut upgraded = testing::previous_state(router.address);
-        upgraded.origin = Some(next.address);
-        access.replace(upgraded, &testing::open);
-        annotation(door, 'A', &next, "signed").await;
     }
 
-    /// The order of an agent update, with the `437e9493` proxy itself: the agent is replaced first and has to stay healthy
+    /// The order of an agent update, with the `60f6ad36` proxy itself: the agent is replaced first and has to stay healthy
     /// beside the proxy it found, and only then the proxy is replaced too. `ORBIT_TEST_PREVIOUS_AGENT` names an
     /// `orbit-agent` built from that commit.
     #[tokio::test]
@@ -512,7 +565,10 @@ mod tests {
 
         // This agent replaces the socket, as `run` does.
         let access = Arc::new(orbit_ai_forwarder::Access::default());
-        assert!(access.replace(testing::previous_state(router.address), &testing::open));
+        assert!(access.replace(
+            testing::previous_state(router.address, None),
+            &testing::open
+        ));
         let checks = Checks {
             credentials: Hub,
             upstreams: Arc::clone(&access),
