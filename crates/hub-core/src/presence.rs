@@ -1224,6 +1224,7 @@ async fn record_state(
     let templates_changed = node.platform == "macos"
         && previous.as_ref().is_none_or(|before| {
             before.vm_templates != observed.vm_templates
+                || before.running_vm_templates != observed.running_vm_templates
                 || before.vm_template_clis != observed.vm_template_clis
         });
     let clis_failed = |state: &NodeState| {
@@ -1890,6 +1891,7 @@ mod tests {
             devices: None,
             device_settings: None,
             vm_templates: Vec::new(),
+            running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent,
@@ -2455,6 +2457,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(templates(&state), ["orbit-macos-a1", "orbit-macos-b2"]);
+        test_report(
+            &state,
+            report(json!({"running_vm_templates": ["studio-vm"]})),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(templates(&state).is_empty());
+        assert_eq!(
+            state
+                .node_states
+                .reported("studio")
+                .unwrap()
+                .running_vm_templates,
+            ["studio-vm"]
+        );
     }
 
     #[test]
@@ -2721,9 +2739,15 @@ mod tests {
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
 
+        // running_vm_templates change emits node.updated.
+        s.running_vm_templates = vec!["studio-vm".into()];
+        s.seq = 10;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(drain_node_updates(&state).await, 1);
+
         // instance_power change emits node.updated.
         s.instance_power.insert(7, orbit_proto::PowerState::Asleep);
-        s.seq = 10;
+        s.seq = 11;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
 

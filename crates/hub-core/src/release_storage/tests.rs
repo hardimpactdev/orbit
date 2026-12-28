@@ -2689,6 +2689,7 @@ async fn conn_server_prune(standalone: bool) {
                 devices: None,
                 device_settings: None,
                 vm_templates: Vec::new(),
+                running_vm_templates: Vec::new(),
                 vm_template_clis: None,
                 lan_addresses: Vec::new(),
                 agent: None,

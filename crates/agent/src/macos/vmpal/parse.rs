@@ -27,6 +27,18 @@ impl VmEntry {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
     }
+
+    /// Whether `vmpal list --json` reported this VM in a live or transitioning state
+    /// (`running`, `starting`, `stopping`, `paused`, `suspended`).
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("running")
+                || s.eq_ignore_ascii_case("starting")
+                || s.eq_ignore_ascii_case("stopping")
+                || s.eq_ignore_ascii_case("paused")
+                || s.eq_ignore_ascii_case("suspended")
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -223,6 +235,26 @@ pub(crate) fn templates(listed: &[VmEntry]) -> Vec<String> {
         .collect()
 }
 
+/// Non-ephemeral VMs in `listed` that are currently running (or otherwise active and not stopped), sorted and
+/// deduplicated. Names that also appear as stopped in `listed` are excluded so stopped and running template sets stay
+/// disjoint.
+pub(crate) fn running_templates(listed: &[VmEntry]) -> Vec<String> {
+    let stopped: HashSet<&str> = listed
+        .iter()
+        .filter(|vm| vm.is_stopped() && !is_ephemeral_clone(&vm.name))
+        .map(|vm| vm.name.as_str())
+        .collect();
+    listed
+        .iter()
+        .filter(|vm| {
+            vm.is_active() && !is_ephemeral_clone(&vm.name) && !stopped.contains(vm.name.as_str())
+        })
+        .map(|vm| vm.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +364,48 @@ mod tests {
         ];
         assert_eq!(templates(&listed), ["mac-base", "orbit-macos-b"]);
         assert!(templates(&[]).is_empty());
+    }
+
+    #[test]
+    fn running_templates_are_active_non_ephemeral_vms_excluded_from_stopped_templates() {
+        let vm = |name: &str, state: &str| VmEntry {
+            name: name.into(),
+            id: None,
+            state: Some(state.into()),
+        };
+        let listed = [
+            vm("studio-vm", "running"),
+            vm("studio-vm", "Running"),
+            vm("starting-vm", "starting"),
+            vm("stopping-vm", "stopping"),
+            vm("paused-vm", "paused"),
+            vm("suspended-vm", "suspended"),
+            vm("mac-base", "stopped"),
+            vm("orbit-task-3", "running"),
+            vm("orbit-converge-work-1", "running"),
+            vm("orbit-converge-verify-1", "starting"),
+            VmEntry {
+                name: "unknown".into(),
+                id: None,
+                state: None,
+            },
+            vm("empty-state", ""),
+            // Duplicate name where one entry is stopped: stopped takes precedence so sets stay disjoint.
+            vm("dup-vm", "stopped"),
+            vm("dup-vm", "running"),
+        ];
+        assert_eq!(templates(&listed), ["dup-vm", "mac-base"]);
+        assert_eq!(
+            running_templates(&listed),
+            [
+                "paused-vm",
+                "starting-vm",
+                "stopping-vm",
+                "studio-vm",
+                "suspended-vm"
+            ]
+        );
+        assert!(running_templates(&[]).is_empty());
     }
 
     #[test]

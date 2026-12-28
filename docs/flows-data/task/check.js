@@ -22,6 +22,7 @@
       "    %%> What it does:",
       "    %%> - Skip notes. Reject symlink escapes. Check for checkout drift between commands and at the end. Stop at the first failure, including a failed Project check. Keep Project timings on objective failure. In the same physical directory, reuse an identical command or equivalent standalone root task script with zero seconds and a coverage note.",
       "    %%> - A failing objective fails tasks.check even without a Project command. A timeout, launch error or incomplete or inconsistent evidence cannot pass.",
+      "    %%> - On Linux the launcher reports each command's exit status apart from its output, so exit 126 (cannot execute) and 127 (not found) are command results like any other. A launcher that ends without a status is `instance.exec_failed`. A failed Incus exec keeps its code with generic text; Incus's detail goes only to the Agent's log, redacted and bounded.",
       "  end",
       "  I-->>G: Project result and ordered results through the first failure",
       "  G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds",

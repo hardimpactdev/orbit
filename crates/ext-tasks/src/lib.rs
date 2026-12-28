@@ -1575,6 +1575,7 @@ mod tests {
             roles: vec![],
             task_vm_count: 0,
             vm_templates: vec![],
+            running_vm_templates: vec![],
             ready_templates: None,
             task_priority: 0,
             max_concurrent_vms: 1,

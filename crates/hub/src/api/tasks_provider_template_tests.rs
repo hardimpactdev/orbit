@@ -595,11 +595,21 @@ async fn report_templates(s: &TestState, templates: &[&str]) {
 
 /// As [`report_templates`], from an agent that knows which approved set each template is verified for.
 async fn report_verified(s: &TestState, templates: &[&str], clis: Option<Value>) {
+    report_templates_with_running(s, templates, &[], clis).await;
+}
+
+async fn report_templates_with_running(
+    s: &TestState,
+    templates: &[&str],
+    running_templates: &[&str],
+    clis: Option<Value>,
+) {
     let now = Utc::now();
     let state = serde_json::from_value(json!({
         "vm_template_clis": clis,
         "node": MAC, "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
         "vm_templates": templates,
+        "running_vm_templates": running_templates,
         "agent": {
             "version": "0.1.0", "started_at": now,
             "seal_key": s.bus.agent().unwrap().seal_key(MAC),
@@ -1058,4 +1068,44 @@ fn provider_template_that_is_not_verified_holds_back_the_model_release() {
         assert_eq!(finished(&s, &id.to_string()).await["status"], "succeeded");
         assert!(released());
     }));
+}
+
+/// A template VM left running on the Mac is neither clone-ready nor refresh-eligible, and queued
+/// tasks report that the template is running and must be stopped instead of blaming missing CLIs.
+#[laravel::test(app = template_app)]
+async fn running_vmpal_template_surfaces_running_wait_reason_and_starts_once_stopped(
+    app: Application,
+) {
+    let (s, project) = setup(&app).await;
+    rolled_out().await;
+    report_templates_with_running(&s, &[], &["mac-base"], Some(json!({}))).await;
+
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(
+        shown["start_waiting"]["message"],
+        "Template mac-base is currently running and must be stopped before tasks can clone from it or refresh it (place 1)."
+    );
+
+    // Running template must not be cloned or refreshed.
+    let mut retries = Default::default();
+    assert_eq!(rollout(&s, &mut retries, 0).await, Vec::<Value>::new());
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_REFRESH), 0);
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 0);
+
+    // Stopping the template moves it back into vm_templates and wakes the queued start.
+    report_templates_with_running(
+        &s,
+        &["mac-base"],
+        &[],
+        Some(json!({"mac-base": approved()})),
+    )
+    .await;
+    created(&s, 1).await;
+    assert_eq!(
+        creates(&s)[0].params["vm_template"],
+        json!({"name": "mac-base", "provider_clis": approved()})
+    );
 }

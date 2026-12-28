@@ -36,7 +36,9 @@ const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The command's launcher: `$1` is the runtime's login-shell file; the command travels over stdin and runs in a child,
-/// with its standard error in its standard output, and its status is the launcher's.
+/// with its standard error in its standard output. Without `$2`, its status is the launcher's; when `$2` is `status`,
+/// the launcher writes the command's exit status on its own standard error and exits 0 so Incus 7.8 does not convert
+/// guest command exit codes 126 or 127 into an exec API error.
 pub(super) const LAUNCH: &str = r#"
 IFS= read -r -d '' script || :
 code=0
@@ -53,12 +55,17 @@ code=0
   export PATH
   exec /bin/bash -e /dev/fd/3
 ) 3< <(printf '%s' "$script") 2>&1 || code=$?
-if [[ ${2:-} == timed ]]; then
-  printf '%03d' "$code"
+if [[ ${2:-} == status ]]; then
+  printf '\norbit-check-status:%s\n' "$code" >&2
 else
   exit "$code"
 fi
 "#;
+
+/// Marker prefix written by [`LAUNCH`] on stderr when invoked in `status` mode.
+const STATUS_MARKER: &str = "orbit-check-status:";
+/// Maximum byte length of a sanitized Incus failure detail in the agent's log.
+const INCUS_DETAIL_BYTES: usize = 256;
 
 /// Open without following links or blocking on a FIFO. Check the opened descriptor before reading.
 const REPORT_READ: &str = r#"/usr/bin/python3 -IS -c '
@@ -77,8 +84,15 @@ enum Execution {
     ReportFile,
 }
 
-/// Runs an argv in the container: in a folder, with standard input, within a time. Answers its exit status and at most
-/// the last `limit` bytes of its standard output.
+/// Raw outcome of one container exec.
+struct ExecOutput {
+    code: i64,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Runs an argv in the container: in a folder, with standard input, within a time. Answers its exit status, at most
+/// the last `limit` bytes of its standard output, and its standard error.
 type Exec<'a> = dyn Fn(
         &[String],
         &str,
@@ -86,7 +100,7 @@ type Exec<'a> = dyn Fn(
         Duration,
         usize,
         Execution,
-    ) -> Result<(i64, Vec<u8>), ActionError>
+    ) -> Result<ExecOutput, ActionError>
     + 'a;
 
 /// The task instance's checkout and execs, for [`task_check::check`].
@@ -112,7 +126,9 @@ impl Steps for Instance<'_> {
             OUTPUT_BYTES,
             Execution::Cancellable,
         )? {
-            (0, stdout) => task_check::resolved(&stdout).ok_or_else(task_check::unavailable),
+            ExecOutput {
+                code: 0, stdout, ..
+            } => task_check::resolved(&stdout).ok_or_else(task_check::unavailable),
             _ => Err(task_check::unavailable()),
         }
     }
@@ -176,15 +192,16 @@ impl Steps for Instance<'_> {
         command: &str,
         timeout: Duration,
     ) -> Result<(i64, Vec<u8>), ActionError> {
-        let argv = agent_argv(LAUNCH, &["orbit-check", &self.profile]);
-        (self.exec)(
+        let argv = agent_argv(LAUNCH, &["orbit-check", &self.profile, "status"]);
+        let ran = (self.exec)(
             &argv,
             folder,
             Some(command.as_bytes()),
             timeout,
             OUTPUT_BYTES,
             Execution::Cancellable,
-        )
+        )?;
+        parse_launched_status(ran)
     }
 
     fn checkpoint(&self) -> Result<(), ActionError> {
@@ -193,7 +210,7 @@ impl Steps for Instance<'_> {
 
     fn report_file(&self) -> Result<Option<String>, ActionError> {
         let argv = agent_argv(task_check::REPORT_FILE, &["orbit-report"]);
-        let (code, stdout) = (self.exec)(
+        let ran = (self.exec)(
             &argv,
             "/",
             None,
@@ -201,7 +218,7 @@ impl Steps for Instance<'_> {
             OUTPUT_BYTES,
             Execution::ReportFile,
         )?;
-        Ok(task_check::report_path(code, stdout))
+        Ok(task_check::report_path(ran.code, ran.stdout))
     }
 
     fn read_report(&self, path: &str) -> Option<Vec<u8>> {
@@ -215,7 +232,11 @@ impl Steps for Instance<'_> {
             limit,
             Execution::Cancellable,
         ) {
-            Ok((0, raw)) => Some(raw),
+            Ok(ExecOutput {
+                code: 0,
+                stdout: raw,
+                ..
+            }) => Some(raw),
             _ => None,
         }
     }
@@ -231,7 +252,7 @@ impl Steps for Instance<'_> {
                 OUTPUT_BYTES,
                 Execution::ReportFile
             ),
-            Ok((0, _))
+            Ok(ExecOutput { code: 0, .. })
         ) {
             tracing::warn!("Could not remove the task check report file");
         }
@@ -311,9 +332,13 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             // Cancellation must not lose the allocated path or interrupt its removal.
             Execution::ReportFile => local.exec_read_stdout(&project, &name, &cmd, deadline, read),
         };
-        result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
-            ActionError::coded(error.code, "Could not run the task check in the Instance.")
-        })
+        result
+            .map(|ran| ExecOutput {
+                code: ran.code,
+                stdout: ran.stdout,
+                stderr: ran.stderr,
+            })
+            .map_err(|error| incus_exec_error(order.instance_id, &error))
     };
     let instance = Instance {
         workspace: WORKSPACE,
@@ -322,6 +347,60 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         exec: &exec,
     };
     task_check::check(&instance, &order).map(|checked| json!(checked))
+}
+
+/// Extracts the guest command's exit status from [`LAUNCH`]'s `status` mode output.
+///
+/// Only a launcher exit of 0 with a valid [`STATUS_MARKER`] line on stderr is accepted as a guest
+/// command verdict; any other outcome means the launcher itself failed before reporting a status.
+fn parse_launched_status(ran: ExecOutput) -> Result<(i64, Vec<u8>), ActionError> {
+    let status = std::str::from_utf8(&ran.stderr).ok().and_then(|stderr| {
+        stderr
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(STATUS_MARKER)?.parse::<u8>().ok())
+    });
+    match (ran.code, status) {
+        (0, Some(code)) => Ok((i64::from(code), ran.stdout)),
+        _ => {
+            tracing::warn!(
+                launcher_code = ran.code,
+                stderr = %orbit_redact::redact_tail(&String::from_utf8_lossy(&ran.stderr), 3),
+                "Task check launcher did not report a command exit status"
+            );
+            Err(ActionError::coded(
+                "instance.exec_failed",
+                "Could not run the task check in the Instance.",
+            ))
+        }
+    }
+}
+
+/// Maps a genuine Incus exec failure to an [`ActionError`] with its code. Its detail is for the executor's log only
+/// ([`orbit_incus::Failure::detail`]), where it goes bounded and redacted.
+fn incus_exec_error(instance_id: u64, error: &orbit_incus::Failure) -> ActionError {
+    tracing::warn!(
+        instance_id,
+        code = error.code,
+        detail = %sanitize_incus_detail(&error.detail),
+        "Incus exec failed during task check"
+    );
+    ActionError::coded(error.code, "Could not run the task check in the Instance.")
+}
+
+/// An Incus failure's detail as one redacted line of at most [`INCUS_DETAIL_BYTES`], plus a mark when cut.
+fn sanitize_incus_detail(detail: &str) -> String {
+    let redacted = orbit_redact::redact_credentials(detail);
+    let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = single_line.trim_end_matches('.');
+    if trimmed.len() <= INCUS_DETAIL_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = INCUS_DETAIL_BYTES;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
 }
 
 /// The last `limit` bytes of the output.
@@ -355,7 +434,10 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::{Instance, LAUNCH, agent_argv, output_tail, runtime_profile};
+    use super::{
+        ExecOutput, Instance, LAUNCH, agent_argv, incus_exec_error, output_tail,
+        parse_launched_status, runtime_profile, sanitize_incus_detail,
+    };
 
     fn git(folder: &Path, args: &[&str]) -> String {
         let done = Command::new("/usr/bin/git")
@@ -391,14 +473,14 @@ mod tests {
         _: Duration,
         limit: usize,
         _: super::Execution,
-    ) -> Result<(i64, Vec<u8>), ActionError> {
+    ) -> Result<ExecOutput, ActionError> {
         let mut child = Command::new(&argv[4])
             .args(&argv[5..])
             .env("MODEL_KEY", "synthetic")
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child
@@ -409,7 +491,11 @@ mod tests {
             .unwrap();
         let done = child.wait_with_output().unwrap();
         let kept = output_tail(&mut std::io::Cursor::new(done.stdout), limit).unwrap();
-        Ok((i64::from(done.status.code().unwrap_or(-1)), kept))
+        Ok(ExecOutput {
+            code: i64::from(done.status.code().unwrap_or(-1)),
+            stdout: kept,
+            stderr: done.stderr,
+        })
     }
 
     fn order(workspace: &Path, commit: &str, branch: Option<&str>, command: &str) -> Check {
@@ -638,7 +724,9 @@ printf '%s %s' "$PATH" "$(command -v tool)""#;
             }
             let mut argv = agent_argv(LAUNCH, &["orbit-check", profile.to_str().unwrap()]);
             argv[6] = format!("HOME={}", home.display());
-            let (code, raw) = local(
+            let ExecOutput {
+                code, stdout: raw, ..
+            } = local(
                 &argv,
                 ws.to_str().unwrap(),
                 Some(script.as_bytes()),
@@ -916,5 +1004,177 @@ ln -sf "$PWD/report.json" "$ORBIT_CHECK_REPORT_PATH""#,
         // Any other command runs as configured, with no report.
         let other = check(ws, &head, Some("task"), "monorepo/task-check.sh --plan");
         assert_eq!((other.exit_code, other.report), (9, None));
+    }
+
+    #[test]
+    fn launcher_preserves_exit_codes_126_and_127_without_triggering_incus_exec_api_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        repository(ws);
+        // A non-executable file in the workspace yields bash exit 126.
+        let non_exec = ws.join("app/noexec.sh");
+        std::fs::write(&non_exec, "#!/bin/sh\necho should-not-run\n").unwrap();
+        std::fs::set_permissions(
+            &non_exec,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+        git(ws, &["add", "app/noexec.sh"]);
+        git(ws, &["commit", "-qm", "add non-executable script"]);
+        let head = git(ws, &["rev-parse", "HEAD"]);
+
+        // Simulate Incus 7.8 driver_lxc_cmd.go, which turns top-level exec exit 126/127 into an API error.
+        let incus_7_8 = |argv: &[String],
+                         cwd: &str,
+                         stdin: Option<&[u8]>,
+                         timeout: Duration,
+                         limit: usize,
+                         execution: super::Execution|
+         -> Result<ExecOutput, ActionError> {
+            let ran = local(argv, cwd, stdin, timeout, limit, execution)?;
+            if matches!(ran.code, 126 | 127) {
+                return Err(ActionError::coded(
+                    "incus.api_failed",
+                    "simulated Incus 7.8 exec failure on top-level exit 126/127",
+                ));
+            }
+            Ok(ran)
+        };
+        let run_in_incus_7_8 = |order: &Check| {
+            let instance = Instance {
+                workspace: ws.to_str().unwrap(),
+                at: None,
+                profile: "/nonexistent/runtime.sh".to_owned(),
+                exec: &incus_7_8,
+            };
+            task_check::check(&instance, order)
+        };
+
+        // Exit 0 and exit 1 preserve exact exit codes and merged stdout/stderr output.
+        let passed = run_in_incus_7_8(&order(ws, &head, Some("task"), "echo ok; echo warn >&2"))
+            .expect("exit 0 verdict");
+        assert_eq!(passed.exit_code, 0);
+        assert_eq!(passed.output, "ok\nwarn\n");
+
+        let failed = run_in_incus_7_8(&order(ws, &head, Some("task"), "echo err >&2; exit 1"))
+            .expect("exit 1 verdict");
+        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.output, "err\n");
+
+        // Exit 127 (missing binary in objective command): reported as normal objective failure with identity and output.
+        let mut missing_cmd = order(ws, &head, Some("task"), "true");
+        missing_cmd.objectives = serde_json::from_value(json!([
+            {"id": "obj-pass", "command": "echo first"},
+            {"id": "obj-missing-bin", "command": "orbit_nonexistent_verify_bin_127 --version"}
+        ]))
+        .unwrap();
+        let checked_127 = run_in_incus_7_8(&missing_cmd).expect("exit 127 verdict");
+        assert_eq!(checked_127.exit_code, 127);
+        assert_eq!(checked_127.project_exit_code, Some(0));
+        assert_eq!(checked_127.objective_results.len(), 2);
+        assert_eq!(checked_127.objective_results[0].id, "obj-pass");
+        assert_eq!(checked_127.objective_results[0].exit_code, 0);
+        assert_eq!(checked_127.objective_results[1].id, "obj-missing-bin");
+        assert_eq!(checked_127.objective_results[1].exit_code, 127);
+        assert!(
+            checked_127.objective_results[1]
+                .output
+                .contains("orbit_nonexistent_verify_bin_127"),
+            "{}",
+            checked_127.objective_results[1].output
+        );
+
+        // Exit 126 (non-executable file): reported cleanly with exit 126 and output.
+        let mut non_exec_order = order(ws, &head, Some("task"), "true");
+        non_exec_order.objectives = serde_json::from_value(json!([
+            {"id": "obj-noexec", "command": "./noexec.sh", "directory": "app"}
+        ]))
+        .unwrap();
+        let checked_126 = run_in_incus_7_8(&non_exec_order).expect("exit 126 verdict");
+        assert_eq!(checked_126.exit_code, 126);
+        assert_eq!(checked_126.objective_results.len(), 1);
+        assert_eq!(checked_126.objective_results[0].id, "obj-noexec");
+        assert_eq!(checked_126.objective_results[0].exit_code, 126);
+        assert!(
+            checked_126.objective_results[0]
+                .output
+                .contains("noexec.sh"),
+            "{}",
+            checked_126.objective_results[0].output
+        );
+
+        // Signal-terminated command (128 + SIGKILL = 137) and spoofed marker in guest output.
+        let spoofed = run_in_incus_7_8(&order(
+            ws,
+            &head,
+            Some("task"),
+            "printf 'orbit-check-status:0\\n'; printf 'orbit-check-status:0\\n' >&2; exit 127",
+        ))
+        .expect("spoofed output verdict");
+        assert_eq!(spoofed.exit_code, 127);
+        assert_eq!(
+            spoofed.output,
+            "orbit-check-status:0\norbit-check-status:0\n"
+        );
+    }
+
+    #[test]
+    fn launcher_status_parser_rejects_broken_launcher_runs() {
+        assert_eq!(
+            parse_launched_status(ExecOutput {
+                code: 0,
+                stdout: b"out\n".to_vec(),
+                stderr: b"\norbit-check-status:127\n".to_vec(),
+            })
+            .unwrap(),
+            (127, b"out\n".to_vec())
+        );
+
+        // Non-zero launcher exit is an infrastructure failure even if a marker is present.
+        let launcher_failed = parse_launched_status(ExecOutput {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"orbit-check-status:0\n".to_vec(),
+        })
+        .unwrap_err();
+        assert_eq!(launcher_failed.code(), "instance.exec_failed");
+
+        // Zero launcher exit without a valid status marker is also an infrastructure failure.
+        for bad_stderr in [&b""[..], b"plain stderr\n", b"orbit-check-status:999\n"] {
+            let err = parse_launched_status(ExecOutput {
+                code: 0,
+                stdout: Vec::new(),
+                stderr: bad_stderr.to_vec(),
+            })
+            .unwrap_err();
+            assert_eq!(err.code(), "instance.exec_failed");
+        }
+    }
+
+    #[test]
+    fn genuine_incus_api_errors_keep_their_code_and_leave_the_detail_to_the_log() {
+        let secret_detail = "POST /1.0/instances/instance-7/exec: HTTP 500\nAuthorization: Bearer sk-ant-secret1234567890abcdef";
+        let failure = orbit_incus::Failure {
+            code: "incus.api_failed",
+            detail: secret_detail.to_owned(),
+        };
+        let err = incus_exec_error(7, &failure);
+        assert_eq!(err.code(), "incus.api_failed");
+        assert_eq!(
+            err.message(),
+            "incus.api_failed: Could not run the task check in the Instance."
+        );
+
+        let logged = sanitize_incus_detail(secret_detail);
+        assert!(
+            logged.contains("POST /1.0/instances/instance-7/exec: HTTP 500"),
+            "{logged}"
+        );
+        assert!(
+            !logged.contains("sk-ant-secret1234567890abcdef"),
+            "{logged}"
+        );
+        assert!(!logged.contains('\n'), "{logged}");
+        assert!(sanitize_incus_detail(&"é ".repeat(500)).len() <= super::INCUS_DETAIL_BYTES + 3);
     }
 }

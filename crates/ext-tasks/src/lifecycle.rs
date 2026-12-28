@@ -2505,7 +2505,7 @@ async fn admit_slot(
         match store::admit(id, runner, &nodes, now).await? {
             Admission::Slot(node) => Ok((SlotAdmission::Admitted(node), freed)),
             Admission::Queued { position } => {
-                let message = format!("{} (place {position}).", runner.waits_for(&nodes));
+                let message = runner.queued_wait(&nodes, position);
                 store::wait(id, INSTANCE_VM_LIMIT_REACHED, &message, now).await?;
                 if reserved == Reserved::Unmaterialized {
                     store::return_to_queue(id).await?;

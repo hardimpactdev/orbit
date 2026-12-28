@@ -1723,6 +1723,7 @@ pub(super) mod tests {
                 devices: None,
                 device_settings: None,
                 vm_templates: Vec::new(),
+                running_vm_templates: Vec::new(),
                 vm_template_clis: None,
                 lan_addresses: Vec::new(),
                 agent: None,
