@@ -4,10 +4,21 @@
 #   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-hub -p orbit-agent'
 #
 #   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/nats-server}, current       mounted at /opt/orbit-runtime in gateway
-#   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
+#   /srv/orbit-agent/<id>/{VERSION,bin/orbit-agent}, current                        mounted at /opt/orbit-agent in every guest
 #
-# Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Hub's node:add copies the agent from
-# /opt/orbit-agent to each node's own agent folder; fanout-fleet.py join brings a new agent to joined nodes.
+# Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. Every mount is read-only and every guest
+# runs these files themselves, so a build stays while any process runs it.
+#
+#   orbit-runtime-refresh                    publish. It never changes an app guest's mount: an orbit-agent from before
+#                                            the shared mount runs this script and then writes to the guest's own folder.
+#   orbit-runtime-refresh agents [node...]   each node mounts /srv/orbit-agent and runs its current agent. Converts a node
+#                                            that still has its own /opt/orbit-agent, which stays as /opt/orbit-agent.local
+#                                            until `collect`. Prints `converted <node>` while that is unfinished, and
+#                                            `switched <node> <time the old agent had stopped>` for each restarted agent.
+#   orbit-runtime-refresh collect [node...]  after the fleet is proved: finish the conversions and delete each build that
+#                                            nothing uses. Prints `deferred <build>` for one that is still in use.
+#
+# At rest each folder holds one build, and two from a publish until `collect`. A third is refused.
 set -euo pipefail
 RT=/srv/orbit-runtime
 AG=/srv/orbit-agent
@@ -17,6 +28,415 @@ GW_ENV=/etc/orbit/hub.env
 GW_UNIT=/etc/systemd/system/orbit-hub.service
 NATS_CONF=/etc/nats/nats.conf
 NATS_AUTH=/etc/nats/nats-auth.conf
+# The publish that is not proved yet (crates/agent, instance/fleet/runtime.rs `Pending`).
+PENDING=/var/lib/orbit/nested-fleet-runtime.pending
+LOCK=/run/lock/orbit-runtime-refresh.lock
+
+# The builds in both folders, and the guests that run them.
+# shellcheck disable=SC2016 # Python and the guests' shell expand it
+BUILDS='
+from concurrent.futures import ThreadPoolExecutor
+import hashlib, json, os, re, shutil, stat, subprocess, sys, time
+
+RUNTIME, AGENT, PENDING, MODE, *ARGS = sys.argv[1:]
+PROC = "/proc"
+HUB = "gateway"
+DRAIN_WAIT = 60
+MOUNTS = {"runtime": (RUNTIME, "/opt/orbit-runtime"), "agent": (AGENT, "/opt/orbit-agent")}
+
+
+class Failed(Exception):
+    pass
+
+
+def incus(*argv):
+    # Its own output can quote a guest configuration, so an error never carries it.
+    return subprocess.run(["incus", *argv], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+
+def run(guest, what, script, *args):
+    """Runs a script in the guest. It explains a failure in one `failed <words>` line."""
+    done = incus("exec", guest, "--", "sh", "-c", PRELUDE + script, "sh", *args)
+    if done.returncode:
+        words = [line[7:] for line in done.stdout.splitlines() if line.startswith("failed ")]
+        reason = words[-1] if words else f"exit {done.returncode}"
+        raise Failed(f"{guest}: {what} failed: {reason}")
+    return done.stdout
+
+
+# ---- the mounts
+
+def devices():
+    done = incus("query", "/1.0/instances?recursion=1")
+    try:
+        return {guest["name"]: guest["expanded_devices"] for guest in json.loads(done.stdout)}
+    except (KeyError, TypeError, ValueError):
+        raise Failed("cannot read the inner guests") from None
+
+
+def mounted(guest, held, name):
+    """Whether the guest has the mount. One that is anything but the read-only outer folder is refused."""
+    source, path = MOUNTS[name]
+    found = {key: device for key, device in held.items() if key == name or device.get("path") == path}
+    if not found:
+        return False
+    wanted = {"type": "disk", "source": source, "path": path, "readonly": "true", "shift": "false"}
+    if found != {name: wanted}:
+        raise Failed(f"{guest}: its {name} device is not {source} at {path} with readonly=true and shift=false")
+    return True
+
+
+def attach(guest, name):
+    source, path = MOUNTS[name]
+    if incus("config", "device", "add", guest, name, "disk", f"source={source}", f"path={path}",
+             "readonly=true", "shift=false").returncode:
+        raise Failed(f"{guest}: cannot attach the {name} device")
+
+
+# ---- the builds in a folder
+
+def builds(root):
+    return {e.name for e in os.scandir(root) if re.fullmatch("[0-9a-f]{12}", e.name) and e.is_dir(follow_symlinks=False)}
+
+
+def current(root):
+    name = os.readlink(f"{root}/current") if os.path.lexists(f"{root}/current") else None
+    if name is not None and name not in builds(root):
+        raise Failed(f"{root}/current names no build")
+    return name
+
+
+def link(root, name):
+    staged = f"{root}/.current.new"
+    if os.path.lexists(staged):
+        os.unlink(staged)
+    os.symlink(name, staged)
+    os.lchown(staged, 1000000, 1000000)
+    os.rename(staged, f"{root}/current")
+
+
+def digest(path):
+    total = hashlib.sha256()
+    with open(path, "rb") as file:
+        while block := file.read(1 << 20):
+            total.update(block)
+    return total.hexdigest()
+
+
+def remove(root, name):
+    # One rename takes the build away, so an interrupted deletion never leaves half of one under its name.
+    os.rename(f"{root}/{name}", f"{root}/.gone-{name}")
+    shutil.rmtree(f"{root}/.gone-{name}")
+
+
+def clear(root):
+    """What an interrupted deletion left. The lock keeps the one of a live run out."""
+    for entry in list(os.scandir(root)):
+        if entry.name.startswith(".gone-"):
+            shutil.rmtree(entry.path)
+
+
+def executable(pid):
+    for _ in range(20):
+        try:
+            info = os.stat(f"{PROC}/{pid}/exe")
+            return info.st_dev, info.st_ino
+        except (FileNotFoundError, ProcessLookupError):
+            # An ended process and a zombie run nothing. One that is just ending is read again.
+            try:
+                with open(f"{PROC}/{pid}/stat", "rb") as file:
+                    if file.read().rsplit(b") ", 1)[-1][:1] in (b"Z", b"X"):
+                        return None
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+            time.sleep(0.05)
+    raise Failed(f"cannot read the executable of process {pid}")
+
+
+def used(root):
+    """The builds that a process runs or the publish that is not proved yet names. This container sees the processes of
+    every guest, a draining proxy included, and each mount shows the same files, so the file itself tells the build."""
+    files = {}
+    for name in builds(root):
+        for entry in os.scandir(f"{root}/{name}/bin"):
+            info = entry.stat(follow_symlinks=False)
+            files.setdefault((info.st_dev, info.st_ino), set()).add(name)
+    found = set()
+    try:
+        for pid in filter(str.isdecimal, os.listdir(PROC)):
+            found |= files.get(executable(pid), set())
+    except OSError as error:
+        raise Failed(f"cannot read the running processes ({type(error).__name__})") from None
+    return found | pending(root)
+
+
+def pending(root):
+    binary, field = ("orbit-hub", "gateway_sha256") if root == RUNTIME else ("orbit-agent", "agent_sha256")
+    try:
+        with open(PENDING, opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW)) as file:
+            wanted = json.load(file)[field]
+        if not re.fullmatch("[0-9a-f]{64}", wanted):
+            raise ValueError
+    except FileNotFoundError:
+        return set()
+    except (OSError, KeyError, TypeError, ValueError):
+        raise Failed(f"cannot read the pending publish {PENDING}") from None
+    paths = {name: f"{root}/{name}/bin/{binary}" for name in builds(root)}
+    return {name for name, path in paths.items() if os.path.isfile(path) and digest(path) == wanted}
+
+
+def sweep(root, keep):
+    """Deletes every build that is not kept, not current and not used, and returns the ones that stay for their use."""
+    for name in sorted(builds(root) - keep):
+        # Read again for each one: a process can start while an earlier build is deleted.
+        if name not in used(root) and name != current(root):
+            remove(root, name)
+    return builds(root) - keep
+
+
+def reserve(root, new, guests):
+    """Room for the build `new`: at most one other build stays."""
+    clear(root)
+    # At rest the only other build is current, and nothing has to be read.
+    if len(builds(root) - {new}) < 2 or len(sweep(root, {new})) < 2:
+        return
+    now, busy = current(root), used(root)
+    others = builds(root) - {new}
+    if len(others) == 2 and now in others and now not in busy:
+        # An earlier publish failed before anything ran it. The build that runs takes its place again.
+        link(root, *(others - {now}))
+        remove(root, now)
+        return
+    # An earlier switch stopped halfway, so units still run the predecessor. Nothing else would ever move them: the
+    # deploy that left them there is over. Then wait for the last connections of a draining proxy.
+    units = ["nats-server", "orbit-hub"] if root == RUNTIME else ["orbit-agent", "orbit-proxy"]
+    for guest in guests:
+        run(guest, "the switch to the current build", SWITCH, *units)
+    deadline = time.monotonic() + DRAIN_WAIT
+    while len(others := sweep(root, {new})) > 1:
+        if time.monotonic() >= deadline:
+            names = " and ".join(sorted(others))
+            raise Failed(f"{root} already holds {names}, both in use: no third build")
+        time.sleep(1)
+
+
+# ---- the guests
+
+PRELUDE = r"""
+A=/opt/orbit-agent; B=/opt/orbit-agent.local
+fail() { echo "failed $1"; exit 1; }
+loaded() { [ "$(systemctl show --value -p LoadState "$1")" = loaded ]; }
+wanted() { case "$1" in orbit-agent | orbit-proxy) readlink -f "$A/current/bin/orbit-agent" ;; *) readlink -f "/opt/orbit-runtime/current/bin/$1" ;; esac; }
+services() { for u in orbit-agent.service orbit-proxy.socket orbit-proxy.service; do ! loaded "$u" || echo "$u"; done; }
+"""
+
+# Restarts each unit that runs another file than its current one. Prints `switched <unit> <time>`, the time read once
+# the old process is gone: only a heartbeat after it comes from the new one.
+SWITCH = r"""
+for unit do
+  systemctl is-enabled -q "$unit.service" 2>/dev/null || systemctl is-active -q "$unit.service" 2>/dev/null || continue
+  want=$(wanted "$unit"); [ -x "$want" ] || fail "no current binary for $unit"
+  i=0
+  while :; do
+    pid=$(systemctl show --value -p MainPID "$unit.service")
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
+    case "${exe% (deleted)}" in */bin/orbit-agent | */bin/"$unit") break ;; esac
+    # Between fork and exec the main process is still systemd-executor: give it 5 s.
+    [ "$i" -lt 50 ] && systemctl is-active -q "$unit.service" 2>/dev/null || break
+    i=$((i + 1)); sleep 0.1
+  done
+  [ "$exe" != "$want" ] || continue
+  systemctl stop "$unit.service" >/dev/null 2>&1 || fail "cannot stop $unit"
+  stamp=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+  systemctl start "$unit.service" >/dev/null 2>&1 || fail "cannot start $unit"
+  echo "switched $unit $stamp"
+done
+"""
+
+# Moves the local folder aside. An interrupted conversion left it there already; a folder that an earlier orbit-agent
+# filled since then is newer and replaces it, unless that was cut off too.
+ASIDE = r"""
+[ ! -L "$A" ] && [ ! -L "$B" ] || fail "$A or $B is a link"
+units=$(services)
+[ -z "$units" ] || systemctl stop $units >/dev/null 2>&1 || fail "cannot stop orbit-agent and orbit-proxy"
+if [ -n "$(ls -A "$A" 2>/dev/null)" ]; then
+  if [ ! -e "$B" ]; then mv -T "$A" "$B"
+  elif [ -x "$A/current/bin/orbit-agent" ]; then rm -rf "$B" && mv -T "$A" "$B"
+  else rm -rf "$A"
+  fi || fail "cannot move $A aside"
+fi
+mkdir -p "$A"
+"""
+
+# What the guest really sees: a read-only mount with the outer current build. Prints whether a conversion is unfinished.
+VALIDATE = r"""
+options=$(awk -v path="$A" "\$5 == path { found = \$6 } END { print found }" /proc/self/mountinfo)
+case ",$options," in *,ro,*) ;; *) fail "$A is not mounted read-only" ;; esac
+[ "$(readlink "$A/current")" = "$1" ] && [ -x "$A/current/bin/orbit-agent" ] || fail "$A does not show the current build"
+[ "$(sha256sum <"$A/current/bin/orbit-agent" | cut -d" " -f1)" = "$2" ] || fail "$A shows another orbit-agent"
+[ ! -e "$B" ] || echo unfinished
+"""
+
+START = r"""
+units=
+for u in $(services); do ! systemctl is-enabled -q "$u" 2>/dev/null || units="$units $u"; done
+[ -z "$units" ] || systemctl start $units >/dev/null 2>&1 || fail "cannot start orbit-agent and orbit-proxy"
+"""
+
+STOP = r"""
+units=$(services)
+[ -z "$units" ] || systemctl stop $units >/dev/null 2>&1 || fail "cannot stop orbit-agent and orbit-proxy"
+"""
+
+RESTORE = r"""
+if [ -e "$B" ]; then
+  [ ! -d "$A" ] || rmdir "$A" || fail "$A is not empty"
+  mv -T "$B" "$A" || fail "cannot move $B back"
+fi
+""" + START
+
+# Every unit of the arguments runs the current file itself, not a copy or a deleted one.
+ATTEST = r"""
+for unit do
+  if ! loaded "$unit.service"; then [ "$unit" = orbit-proxy ] && continue; fail "$unit is not installed"; fi
+  pid=$(systemctl show --value -p MainPID "$unit.service")
+  [ "${pid:-0}" -gt 0 ] || fail "$unit has no main process"
+  exe=$(readlink "/proc/$pid/exe") || fail "cannot read the executable of $unit"
+  want=$(wanted "$unit")
+  [ "$exe" = "$want" ] && [ "/proc/$pid/exe" -ef "$want" ] || fail "$unit does not run the current build"
+done
+"""
+
+FINISH = r"""
+for exe in /proc/[0-9]*/exe; do
+  case "$(readlink "$exe" 2>/dev/null)" in "$B"/*) fail "a process still runs from $B" ;; esac
+done
+[ ! -e "$B" ] || mv -T "$B" "$B.done" || fail "cannot remove $B"
+rm -rf "$B.done" || fail "cannot remove $B"
+"""
+
+
+def share(node, held):
+    """Mounts the outer agent folder in the node, whose own folder moves aside first. Puts it back when that fails."""
+    build = current(AGENT)
+    if build is None:
+        raise Failed(f"{AGENT} has no current build")
+    checked = (build, digest(f"{AGENT}/{build}/bin/orbit-agent"))
+    attached = mounted(node, held, "agent")
+    try:
+        if not attached:
+            run(node, "moving /opt/orbit-agent aside", ASIDE)
+            attach(node, "agent")
+        unfinished = "unfinished" in run(node, "the check of the shared agent", VALIDATE, *checked)
+        if unfinished or not attached:
+            run(node, "the start on the shared agent", START)
+        return unfinished
+    except Failed as error:
+        if attached and not backup(node):
+            raise
+        restore(node)
+        raise Failed(f"{error}; its own /opt/orbit-agent is back") from None
+
+
+def backup(node):
+    return "yes" in run(node, "reading /opt", "[ ! -e \"$B\" ] || echo yes")
+
+
+def restore(node):
+    run(node, "the stop before the restore", STOP)
+    if mounted(node, devices()[node], "agent") and incus("config", "device", "remove", node, "agent").returncode:
+        raise Failed(f"{node}: cannot detach the agent device after a failed conversion; run this again")
+    run(node, "restoring /opt/orbit-agent", RESTORE)
+
+
+def every(nodes, step):
+    """Runs the step on all nodes at once, also when one fails, and names each failure."""
+    def attempt(node):
+        try:
+            return step(node), None
+        except Failed as error:
+            return None, str(error)
+    with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        results = list(pool.map(attempt, nodes))
+    return [r for r, _ in results], [e for _, e in results if e]
+
+
+def agents(nodes):
+    held = devices()
+    absent = [node for node in nodes if node not in held]
+    if absent:
+        raise Failed("no guest " + ", ".join(absent))
+
+    def step(node):
+        lines = [f"converted {node}"] if share(node, held[node]) else []
+        switched = run(node, "the switch to the current agent", SWITCH, "orbit-agent")
+        return lines + [f"switched {node} {line.split()[2]}" for line in switched.splitlines() if line.startswith("switched ")]
+    results, errors = every(nodes, step)
+    for line in (line for lines in results if lines for line in lines):
+        print(line)
+    if errors:
+        raise Failed("; ".join(errors))
+
+
+def collect(nodes):
+    held = devices()
+
+    def step(guest):
+        names, units = (MOUNTS, ("nats-server", "orbit-hub")) if guest == HUB else (("agent",), ("orbit-agent", "orbit-proxy"))
+        for name in names:
+            if not mounted(guest, held.get(guest, {}), name):
+                raise Failed(f"{guest}: no {name} device")
+        run(guest, "the check of its running binaries", ATTEST, *units)
+        if guest != HUB:
+            run(guest, "finishing its conversion", FINISH)
+    _, errors = every([HUB, *nodes], step)
+    if errors:
+        raise Failed("; ".join(errors))
+    for root in (RUNTIME, AGENT):
+        clear(root)
+        for name in sorted(sweep(root, {current(root)})):
+            print(f"deferred {root}/{name}")
+
+
+def main():
+    if MODE == "agents":
+        agents(ARGS)
+    elif MODE == "collect":
+        collect(ARGS)
+    elif MODE == "mounts":
+        held = devices()
+        for guest in held:
+            for name in MOUNTS if guest == HUB else ("agent",):
+                if not mounted(guest, held[guest], name) and guest == HUB:
+                    attach(guest, name)
+    elif MODE == "reserve":
+        shared = [guest for guest, held in devices().items() if mounted(guest, held, "agent")]
+        reserve(RUNTIME, ARGS[0], [HUB])
+        reserve(AGENT, ARGS[1], [guest for guest in shared if guest != HUB])
+
+
+try:
+    main()
+except (Failed, OSError) as error:
+    # An OSError names only a path under the two folders.
+    sys.exit(f"orbit-runtime-refresh: {error}")
+'
+builds() { python3 -I -c "$BUILDS" "$RT" "$AG" "$PENDING" "$@"; }
+
+# One run at a time: a publish and a collection must not see each other's half.
+exec 9>"$LOCK"
+flock -w 300 9 || { echo "orbit-runtime-refresh: another run holds $LOCK" >&2; exit 1; }
+case "${1:-}" in
+  "") ;;
+  agents | collect)
+    mode=$1; shift
+    [ $# -gt 0 ] || set -- app-dev app-prod
+    builds "$mode" "$@"
+    exit
+    ;;
+  *) echo "usage: orbit-runtime-refresh [agents|collect [node...]]" >&2; exit 2 ;;
+esac
+
 install -d -m 755 "$RT" "$RT/cache" "$AG"
 NATS="$RT/cache/nats-server-v$NATS_VERSION"
 if [ ! -x "$NATS" ]; then
@@ -35,56 +455,50 @@ incus exec gateway -- test -f "$GW_UNIT" </dev/null \
   || { echo "orbit-runtime-refresh: the inner gateway has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
 commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
 
-# publish <folder> <stage>: moves the stage to <folder>/<id> (or drops it when that version exists), flips current, and
-# prints the id. Inner root is uid 1000000 in the base's Incus, so this owner shows as root:root in the inner guests.
+# Both gateway mounts, and any app guest's agent mount, are right before anything moves.
+builds mounts
+
+# Stage both builds, and make room for them, before either folder switches.
+rm -rf "$RT"/.stage-* "$AG"/.stage-*
+trap 'rm -rf "$RT"/.stage-* "$AG"/.stage-*' EXIT
+rt_stage=$(mktemp -d "$RT/.stage-XXXXXX")
+install -d -m 755 "$rt_stage/bin"
+install -m 755 "$SRC/orbit-hub" "$rt_stage/bin/"
+install -m 755 "$NATS" "$rt_stage/bin/nats-server"
+printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$rt_stage/VERSION"
+ag_stage=$(mktemp -d "$AG/.stage-XXXXXX")
+install -d -m 755 "$ag_stage/bin"
+install -m 755 "$SRC/orbit-agent" "$ag_stage/bin/"
+printf 'commit=%s\n' "$commit" > "$ag_stage/VERSION"
+build_id() { (cd "$1" && sha256sum bin/* | sha256sum | cut -c1-12); }
+rt=$(build_id "$rt_stage")
+ag=$(build_id "$ag_stage")
+builds reserve "$rt" "$ag"
+
+# publish <folder> <stage> <id>: moves the stage to <folder>/<id> (or drops it when that version exists) and flips
+# current. Inner root is uid 1000000 in the base's Incus, so this owner shows as root:root in the inner guests.
 publish() {
-  local folder=$1 stage=$2 id
-  id=$(cd "$stage" && sha256sum bin/* | sha256sum | cut -c1-12)
+  local folder=$1 stage=$2 id=$3
   chmod 755 "$stage"
+  chmod 644 "$stage/VERSION"
   # A version that exists holds the same binaries: it takes this build's VERSION, so it names the commit built last.
   if [ -d "$folder/$id" ]; then mv -f "$stage/VERSION" "$folder/$id/VERSION"; rm -rf "$stage"; else mv "$stage" "$folder/$id"; fi
   ln -sfn "$id" "$folder/.current.new"
   chown -hR 1000000:1000000 "$folder"
   mv -T "$folder/.current.new" "$folder/current"
-  # Keep the 3 newest versions.
-  (cd "$folder" && ls -1t | grep -E '^[0-9a-f]{12}$' | tail -n +4 | grep -v "^$id\$" | xargs -r rm -rf) || true
-  echo "$id"
 }
-
-stage=$(mktemp -d "$RT/.stage-XXXXXX")
-install -d -m 755 "$stage/bin"
-install -m 755 "$SRC/orbit-hub" "$stage/bin/"
-install -m 755 "$NATS" "$stage/bin/nats-server"
-printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$stage/VERSION"
-old_nats=$(sha256sum "$RT/current/bin/nats-server" 2>/dev/null | cut -d' ' -f1 || true)
-old_gw=$(sha256sum "$RT/current/bin/orbit-hub" 2>/dev/null | cut -d' ' -f1 || true)
-rt=$(publish "$RT" "$stage")
-new_nats=$(sha256sum "$RT/$rt/bin/nats-server" | cut -d' ' -f1)
-new_gw=$(sha256sum "$RT/$rt/bin/orbit-hub" | cut -d' ' -f1)
-nats_changed=0; gw_changed=0
-[[ $old_nats == "$new_nats" ]] || nats_changed=1
-[[ $old_gw == "$new_gw" ]] || gw_changed=1
-
-stage=$(mktemp -d "$AG/.stage-XXXXXX")
-install -d -m 755 "$stage/bin"
-install -m 755 "$SRC/orbit-agent" "$stage/bin/"
-printf 'commit=%s\n' "$commit" > "$stage/VERSION"
-ag=$(publish "$AG" "$stage")
+publish "$RT" "$rt_stage" "$rt"
+publish "$AG" "$ag_stage" "$ag"
 echo "runtime current -> $rt, agent current -> $ag ($commit)"
 
-# The gateway guest mounts both folders (inner-setup.sh); keep the mounts in place.
-incus config device get gateway runtime source >/dev/null 2>&1 \
-  || incus config device add gateway runtime disk source="$RT" path=/opt/orbit-runtime readonly=true shift=false </dev/null
-incus config device get gateway agent source >/dev/null 2>&1 \
-  || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
 # Re-render the inner broker auth config with the new current orbit-hub (before restarting services),
-# then restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.
+# then restart the services that run from the runtime folder, where they exist: each one that does not run the file in
+# current itself. An unchanged nats-server moves too, so it never holds the predecessor. `agents` restarts the nodes.
 incus exec gateway -- sh -eu -c '
-  nats_changed=$1
-  gw_changed=$2
-  gw_env=$3
-  nats_conf=$4
-  nats_auth=$5
+  gw_env=$1
+  nats_conf=$2
+  nats_auth=$3
+  nats_changed=0
   gw_bin=/opt/orbit-runtime/current/bin/orbit-hub
   nats_bin=/opt/orbit-runtime/current/bin/nats-server
   sq="'\''"
@@ -167,9 +581,9 @@ incus exec gateway -- sh -eu -c '
     fi
   fi
 
-  set -- "$nats_changed" "$gw_changed"
   for u in nats-server orbit-hub; do
-    changed=$1; shift
+    changed=0
+    [ "$u" = orbit-hub ] || changed=$nats_changed
     systemctl is-enabled -q "$u" 2>/dev/null || continue
     if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
       # A previous publish may have flipped current but stopped before restarting the unit. A main process read
@@ -181,10 +595,10 @@ incus exec gateway -- sh -eu -c '
         case "${link% (deleted)}" in */bin/"$u") break ;; esac
         i=$((i + 1)); sleep 0.1
       done
-      if cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u"; then
+      if [ "$link" = "$(readlink -f "/opt/orbit-runtime/current/bin/$u")" ]; then
         continue
       fi
     fi
     systemctl restart "$u"
   done
-' sh "$nats_changed" "$gw_changed" "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" </dev/null
+' sh "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" </dev/null

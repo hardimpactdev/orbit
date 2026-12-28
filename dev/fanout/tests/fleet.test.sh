@@ -9,9 +9,12 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 
 # fanout-proof.sh's side of the attestation: a stale or unobservable running binary refuses the proof.
 bash "$HERE/tests/proof.test.sh"
+# The shared agent folder, its conversion, and which builds stay.
+bash "$HERE/tests/builds.test.sh"
 
 python3 - "$HERE/fanout-fleet.py" <<'PY'
 import contextlib
+import hashlib
 import os
 import http.server
 import io
@@ -266,6 +269,7 @@ class FleetRemoveTest(unittest.TestCase):
         with (patch.object(fleet, "inspect_guest", wraps=fleet.inspect_guest) as agent,
               patch.object(fleet, "node", side_effect=online) as node,
               patch.object(fleet, "api", return_value=(200, {"data": []})) as api,
+              patch.object(fleet, "share_agents", return_value=({}, False)),
               patch.object(fleet, "wait_online", side_effect=AssertionError("duplicate poll"))):
             self.assertEqual(fleet.join(), 0)
             self.assertEqual(agent.call_args_list.count(call(fleet.HUB_GUEST)), 1)
@@ -303,18 +307,6 @@ class FleetRemoveTest(unittest.TestCase):
             self.assertTrue(fleet.settle("app-dev"))
             follow.assert_called_once_with("conv-1", fleet.ROLE_WAIT, "app-dev earlier node.converge", must_succeed=False)
 
-    def test_agents_reuses_only_stable_inspections(self):
-        def online(name):
-            return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
-
-        for switched in (False, True):
-            with (self.subTest(switched=switched),
-                  patch.object(fleet, "node", side_effect=online),
-                  patch.object(fleet, "agent_current", side_effect=[False, switched]),
-                  patch.object(fleet, "inspect_fleet", wraps=fleet.inspect_fleet) as inspect):
-                self.assertEqual(fleet.agents(), 0)
-                self.assertEqual(inspect.call_count, 2 if switched else 1)
-
     def test_join_discards_attestation_after_waiting_for_work(self):
         def online(name):
             return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
@@ -327,6 +319,7 @@ class FleetRemoveTest(unittest.TestCase):
             return result
 
         with (patch.object(fleet, "settle", side_effect=[False, True]) as settled,
+              patch.object(fleet, "share_agents", return_value=({}, False)),
               patch.object(fleet, "inspect_guest", side_effect=inspect),
               patch.object(fleet, "node", side_effect=online),
               patch.object(fleet, "wait_online", side_effect=lambda name, bound: online(name))):
@@ -336,8 +329,8 @@ class FleetRemoveTest(unittest.TestCase):
         active = {"online": True, "roles": [{"role": "app", "status": "active"}]}
         inactive = {"online": True, "roles": [{"role": "app", "status": "failed"}]}
         with (patch.object(fleet, "NODES", {"app": {"roles": ["app"]}}),
-              patch.object(fleet, "agent_current", return_value=True),
-              patch.object(fleet, "settle"), patch.object(fleet, "node", return_value=active),
+              patch.object(fleet, "share_agents", return_value=({"app": None}, False)),
+              patch.object(fleet, "settle", return_value=False), patch.object(fleet, "node", return_value=active),
               patch.object(fleet, "wait_online", side_effect=[inactive, inactive, active]),
               patch.object(fleet, "api", return_value=(202, {"data": {"id": "repair"}})) as api,
               patch.object(fleet, "follow")):
@@ -380,9 +373,9 @@ class FleetRemoveTest(unittest.TestCase):
 
         old_nodes = fleet.NODES
         old_guest = fleet.guest
-        old_agent_current = fleet.agent_current
+        old_share = fleet.share_agents
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _hub, _running: False
+        fleet.share_agents = lambda: ({}, False)
 
         def fake_guest(_name, *argv, check=True):
             if argv[0] == "ssh-keygen":
@@ -400,7 +393,7 @@ class FleetRemoveTest(unittest.TestCase):
         finally:
             fleet.NODES = old_nodes
             fleet.guest = old_guest
-            fleet.agent_current = old_agent_current
+            fleet.share_agents = old_share
 
         self.assertEqual(rc, 0)
         deletes = [r for r in gw.requests if r["method"] == "DELETE"]
@@ -416,16 +409,16 @@ class FleetRemoveTest(unittest.TestCase):
             raise AssertionError(f"unexpected request: {req}")
 
         old_nodes = fleet.NODES
-        old_agent_current = fleet.agent_current
+        old_share = fleet.share_agents
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _hub, _running: False
+        fleet.share_agents = lambda: ({}, False)
         try:
             with MockHub(handle) as gw:
                 with self.assertRaises(SystemExit) as ctx:
                     fleet.join()
         finally:
             fleet.NODES = old_nodes
-            fleet.agent_current = old_agent_current
+            fleet.share_agents = old_share
 
         self.assertIn("node.has_instances", str(ctx.exception))
         self.assertEqual([r["method"] for r in gw.requests if r["method"] != "GET"], ["DELETE"])
@@ -447,9 +440,9 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-add", "kind": "node.add", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        def fake_agent_current(name, gateway, running):
-            events.append(f"agent {name}")
-            return True
+        def fake_share():
+            events.append("agent app-prod")
+            return {"app-prod": None}, False
 
         def fake_guest(_name, *argv, check=True):
             if argv[0] == "ssh-keygen":
@@ -460,15 +453,15 @@ class FleetRemoveTest(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, "1000\n", "")
             raise AssertionError(f"unexpected guest call: {argv}")
 
-        saved = (fleet.NODES, fleet.guest, fleet.agent_current)
+        saved = (fleet.NODES, fleet.guest, fleet.share_agents)
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = fake_agent_current
+        fleet.share_agents = fake_share
         fleet.guest = fake_guest
         try:
             with MockHub(handle):
                 rc = fleet.join()
         finally:
-            fleet.NODES, fleet.guest, fleet.agent_current = saved
+            fleet.NODES, fleet.guest, fleet.share_agents = saved
 
         self.assertEqual(rc, 0)
         self.assertEqual(events[0], "agent app-prod")
@@ -500,49 +493,18 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-role", "kind": "node.role.add", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        saved = (fleet.NODES, fleet.agent_current)
+        saved = (fleet.NODES, fleet.share_agents)
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _hub, _running: False
+        fleet.share_agents = lambda: ({}, False)
         try:
             with MockHub(handle, running={"app-prod": [{"id": "op-old", "kind": "node.add", "status": "running"}]}) as gw:
                 rc = fleet.join()
         finally:
-            fleet.NODES, fleet.agent_current = saved
+            fleet.NODES, fleet.share_agents = saved
 
         self.assertEqual(rc, 0)
         self.assertEqual(events, ["old running", "old failed", "role"])
         self.assertEqual([r["path"] for r in gw.requests if r["method"] == "POST"], ["/api/v1/nodes/app-prod/roles"])
-
-
-    def test_agent_current_guards_restart_when_service_not_installed(self):
-        payload = b"fake-orbit-agent-binary"
-        digest = fleet.sha256(payload)
-        guest_cmds = []
-
-        def fake_run(argv, **kwargs):
-            if argv[:3] == ["incus", "file", "pull"]:
-                return subprocess.CompletedProcess(argv, 0, payload, b"")
-            if argv[:3] == ["incus", "file", "push"]:
-                return subprocess.CompletedProcess(argv, 0, b"", b"")
-            raise AssertionError(f"unexpected subprocess.run: {argv}")
-
-        def fake_guest(name, *argv, check=True, input_text=None):
-            guest_cmds.append((name, argv))
-            return subprocess.CompletedProcess(argv, 0, "", "")
-
-        saved = (fleet.subprocess.run, fleet.guest)
-        fleet.subprocess.run = fake_run
-        fleet.guest = fake_guest
-        try:
-            changed = fleet.agent_current("app-dev", ("abc123456789", digest), {"agent": (None, None)})
-        finally:
-            fleet.subprocess.run, fleet.guest = saved
-
-        self.assertTrue(changed)
-        self.assertEqual(len(guest_cmds), 1)
-        cmd = guest_cmds[0][1][-1]
-        self.assertIn("systemctl is-enabled -q orbit-agent.service", cmd)
-        self.assertIn("systemctl restart orbit-agent.service", cmd)
 
 
 GW_BIN = "a" * 64
@@ -564,8 +526,6 @@ class FakeGuests:
             values = ["v1", self.files.get((name, agent), ""), self.files.get((name, staged), ""),
                       pid, self.files.get((name, f"/proc/{pid}/exe"), "")]
             return subprocess.CompletedProcess(argv, 0, "\n".join(values) + "\n", "")
-        if argv[0] == "systemctl" and argv[1] == "restart":
-            return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected guest call in {name}: {argv}")
 
 
@@ -636,7 +596,7 @@ class AttestTest(unittest.TestCase):
 
                     fields, hashes = inspect()
                     self.assertEqual(hashes, ["/proc/self/fd/3"])
-                    self.assertEqual(fields[4], fleet.sha256(binary.read_bytes()))
+                    self.assertEqual(fields[4], hashlib.sha256(binary.read_bytes()).hexdigest())
                     self.assertEqual(inspect("stat() { return 1; }\n")[1], ["/proc/self/fd/3", exe])
                     binary.unlink()
                     binary.write_bytes(b"replacement")
@@ -775,220 +735,76 @@ class AttestTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("FAIL  app-dev", out.getvalue())
 
-    def test_agent_current_restarts_a_stale_running_agent_when_current_matches(self):
-        pids, files = healthy_guests()
-        files[("app-dev", "/proc/202/exe")] = STALE_BIN
-        fleet.guest = FakeGuests(pids, files)
-        changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN), fleet.inspect_guest("app-dev"))
-        self.assertTrue(changed)
-        self.assertIn(("app-dev", ("systemctl", "restart", "orbit-agent.service")), fleet.guest.calls)
 
-    def test_agent_current_leaves_a_matching_running_agent_alone(self):
-        fleet.guest = FakeGuests(*healthy_guests())
-        changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN), fleet.inspect_guest("app-dev"))
-        self.assertFalse(changed)
-        self.assertFalse([c for c in fleet.guest.calls if c[1][:2] == ("systemctl", "restart")])
+class ShareTest(unittest.TestCase):
+    """join and agents around `orbit-runtime-refresh agents`, whose own tests are builds.test.sh."""
 
+    STOPPED = "2026-01-01T00:00:00.123456789Z"
 
-spec = importlib.util.spec_from_file_location("retention", Path(sys.argv[1]).with_name("agent-retention.py"))
-retention = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(retention)
+    def run_mode(self, command, output="", code=0, online=True, **kwargs):
+        calls, waits = [], []
 
+        def tool(argv, **_):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, code, output, "orbit-runtime-refresh: app-dev: its agent device is wrong")
 
-class RetentionTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        base = Path(tmp.name)
-        self.root, self.state, self.proc = base / "agent", base / "state", base / "proc"
-        self.state.mkdir()
-        self.ids = [f"{i:012x}" for i in range(96)]
-        for idx, name in enumerate(self.ids):
-            binary = self.root / name / "bin/orbit-agent"
-            binary.parent.mkdir(parents=True)
-            binary.write_bytes(b"synthetic executable")
-            binary.chmod(0o755)
-            os.utime(binary.parents[1], (idx, idx))
-        (self.root / "current").symlink_to(self.ids[0])
-        self.process(100, 0)
-        self.pid = self.enterContext(patch.object(retention.subprocess, "check_output", return_value="100\n"))
+        def wait(name, _bound, *, after=None):
+            waits.append((name, after and after.isoformat()))
+            return state if online else None
 
-    def process(self, pid, idx):
-        exe = self.proc / str(pid) / "exe"
-        exe.parent.mkdir(parents=True)
-        exe.symlink_to(self.root / self.ids[idx] / "bin/orbit-agent")
-
-    def prune(self):
-        retention.prune(*self.ids[:2], self.root, self.state, self.proc)
-
-    def remaining(self):
-        return [i for i, name in enumerate(self.ids) if (self.root / name).is_dir()]
-
-    def test_limit_with_old_agent_proxy_rollback_and_newest(self):
-        self.process(200, 2)
-        # As in the disposable Swamp fleet, obsolete builds can share an executable.
-        other = self.root / self.ids[5] / "bin/orbit-agent"
-        other.unlink()
-        other.hardlink_to(self.root / self.ids[4] / "bin/orbit-agent")
-        (self.state / "agent-install.json").write_text(json.dumps({"version": self.ids[0], "previous": self.ids[3]}))
-        os.utime(self.root / self.ids[94], (95, 95))
-        self.prune()
-        self.prune()
-        self.assertEqual(self.remaining(), [0, 1, 2, 3, 94])
-
-    def test_protections_can_exceed_limit(self):
-        (self.root / "current").unlink()
-        (self.root / "current").symlink_to(self.ids[2])
-        self.process(201, 3)
-        (self.state / "agent-install-plan-123.json").write_text(json.dumps(
-            {"version": self.ids[4], "previous": self.ids[5], "recovery_version": self.ids[6]}))
-        self.prune()
-        self.assertEqual(self.remaining(), list(range(7)))
-
-    def test_links_incomplete_entries_and_unrelated_files(self):
-        outside = self.root.parent / "other"
-        outside.mkdir()
-        marker = outside / "marker"
-        marker.touch()
-        (self.root / self.ids[4] / "extra").symlink_to(outside)
-        os.utime(self.root / self.ids[4], (4, 4))
-        (self.root / "aaaaaaaaaaaa").symlink_to(outside)
-        (self.root / "bbbbbbbbbbbb").mkdir()
-        (self.root / "bbbbbbbbbbbb/bin").symlink_to(self.root / self.ids[0] / "bin")
-        (self.root / "cccccccccccc/bin").mkdir(parents=True)
-        (self.root / "cccccccccccc/bin/orbit-agent").symlink_to(self.root / self.ids[0] / "bin/orbit-agent")
-        (self.root / "dddddddddddd").touch()
-        (self.root / "eeeeeeeeeeee").mkdir()
-        for name in ("ffffffffffff", "ABCDEF123456", ".stage", "0123456789abc"):
-            shutil.copytree(self.root / self.ids[0], self.root / name)
-        (self.root / "ffffffffffff/bin/orbit-agent").chmod(0o644)
-        unrelated = set(self.root.iterdir()) - {self.root / name for name in self.ids}
-        self.prune()
-        self.assertTrue(marker.exists())
-        self.assertTrue(unrelated.issubset(self.root.iterdir()))
-        self.assertEqual(self.remaining(), [0, 1, 93, 94, 95])
-        retention.prune(*self.ids[:2], outside / "missing", self.state, self.proc)
-        link = outside / "link"
-        link.symlink_to(self.root)
-        with self.assertRaises(OSError):
-            retention.prune(*self.ids[:2], link, self.state, self.proc)
-
-    def test_uncertain_protections_leave_every_build(self):
-        current = self.root / "current"
-        for bad in ("../other", "abcdefabcdef", None):
-            current.unlink()
-            if bad:
-                current.symlink_to(bad)
-            with self.assertRaises((ValueError, OSError)):
-                self.prune()
-            if bad:
-                current.unlink()
-            current.symlink_to(self.ids[0])
-        plan = self.state / "agent-install-plan.json"
-        plan.write_text("{")
-        with self.assertRaises(ValueError):
-            self.prune()
-        plan.unlink()
-        (self.proc / "202").mkdir()
-        with self.assertRaises(OSError):
-            self.prune()
-        self.assertEqual(len(self.remaining()), 96)
-
-    def test_a_surviving_proxy_cannot_stand_in_for_the_agent(self):
-        self.process(201, 3)
-        for pid in ("0", "999", "unknown"):
-            self.pid.return_value = pid
-            with self.assertRaises(ValueError):
-                self.prune()
-            self.assertEqual(len(self.remaining()), 96)
-
-    def test_recheck_before_each_deletion(self):
-        original = shutil.rmtree
-        def change(name, **kwargs):
-            original(name, **kwargs)
-            if name == self.ids[2]:
-                self.process(203, 3)
-                current = self.root / "current"
-                current.unlink()
-                current.symlink_to(self.ids[4])
-                (self.root / self.ids[5] / "bin/orbit-agent").chmod(0o644)
-        with patch.object(retention.shutil, "rmtree", side_effect=change):
-            self.prune()
-        self.assertEqual(self.remaining(), [0, 1, 3, 4, 5, 93, 94, 95])
-
-
-class PublishTest(unittest.TestCase):
-    def publish(self, command, failure=None, defer=False):
-        before, new = "0123456789ab", "123456789abc"
-        payload = b"synthetic build"
-        digest = fleet.sha256(payload)
-        online = {"online": True, "roles": [{"role": "app-dev", "status": "active"}]}
-        calls = []
-
-        def inspect(nodes):
-            live = digest if calls and failure != "attest" else STALE_BIN
-            return {"gateway": {"agent": (new, digest), "digest": GW_BIN, "staged": GW_BIN, "pid": 1},
-                    "app-dev": {"agent": (new, digest) if calls else ("stale", STALE_BIN), "digest": live, "pid": 2}}
-
-        def guest(name, *argv, **kwargs):
-            self.assertEqual(name, "app-dev")
-            if argv[0] == "sh":
-                self.assertLess(argv[-1].index("readlink -n current"), argv[-1].index("mv -T"))
-                calls.append("switch")
-                if failure == "switch":
-                    raise subprocess.CalledProcessError(1, ["switch"])
-                return subprocess.CompletedProcess(argv, 0, before, "")
-            self.assertEqual(argv[:3], ("python3", "-I", "-c"))
-            self.assertEqual(argv[3], Path(retention.__file__).read_text())
-            self.assertEqual(argv[4:], (new, before))
-            calls.append("cleanup")
-            if failure == "cleanup":
-                raise OSError("private diagnostic")
-
-        output = io.StringIO()
+        state = {"online": True, "roles": [{"role": "app-dev", "status": "active"}]}
         with (patch.object(fleet, "NODES", {"app-dev": {"roles": ["app-dev"]}}),
-              patch.object(fleet, "inspect_fleet", side_effect=inspect),
-              patch.object(fleet, "node", return_value=online),
-              patch.object(fleet, "settle", return_value=False),
+              patch.object(fleet.subprocess, "run", side_effect=tool), patch.object(fleet, "node", return_value=state),
+              patch.object(fleet, "settle", return_value=False), patch.object(fleet, "wait_online", side_effect=wait),
               patch.object(fleet, "add"),
-              patch.object(fleet, "wait_online", return_value=None if failure == "heartbeat" else online),
-              patch.object(fleet.time, "sleep"), patch.object(fleet, "guest", side_effect=guest),
-              patch.object(fleet.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, payload)),
-              contextlib.redirect_stdout(output)):
-            if failure in ("heartbeat", "switch"):
-                with self.assertRaises(SystemExit if failure == "heartbeat" else subprocess.CalledProcessError):
-                    command()
-            else:
-                result = command(defer=True) if defer else command()
-                self.assertEqual(result, int(failure == "attest"))
-        if defer:
-            self.assertIn(f"published app-dev {new} {before}", output.getvalue())
-        if failure == "cleanup":
-            self.assertIn("cleanup incomplete", output.getvalue())
-            self.assertNotIn("private diagnostic", output.getvalue())
-        self.assertEqual(calls, ["switch", "cleanup"] if failure in (None, "cleanup") and not defer else ["switch"])
+              patch.object(fleet, "converge", side_effect=lambda: calls.append("converge") or 0),
+              patch.object(fleet, "check", side_effect=lambda *_: calls.append("check") or 0),
+              contextlib.redirect_stdout(io.StringIO())):
+            try:
+                return command(**kwargs), calls, waits
+            except SystemExit as error:
+                return str(error), calls, waits
 
-    def test_proof_gates_both_publishers(self):
+    def test_a_restarted_agent_needs_a_heartbeat_from_after_its_stop(self):
+        share = [fleet.RUNTIME_REFRESH, "agents", "app-dev"]
         for command in (fleet.agents, fleet.join):
-            for failure in (None, "switch", "heartbeat", "attest", "cleanup"):
-                with self.subTest(path=command.__name__, failure=failure):
-                    self.publish(command, failure)
-        self.publish(fleet.join, defer=True)
+            with self.subTest(command.__name__):
+                rc, calls, waits = self.run_mode(command, f"switched app-dev {self.STOPPED}\n")
+                self.assertEqual((rc, calls), (0, [share, "check"]))
+                self.assertEqual(waits[-1], ("app-dev", "2026-01-01T00:00:00.123456+00:00"))
+                rc, calls, _ = self.run_mode(command, f"switched app-dev {self.STOPPED}\n", online=False)
+                self.assertIn("app-dev: not online", str(rc))
+                self.assertNotIn("check", calls)
+
+    def test_a_conversion_ends_with_a_role_converge(self):
+        for command in (fleet.agents, fleet.join):
+            rc, calls, _ = self.run_mode(command, "converted app-dev\n")
+            self.assertEqual((rc, calls[1:]), (0, ["converge"]))
+
+    def test_a_refused_mount_stops_join_and_agents(self):
+        for command in (fleet.agents, fleet.join):
+            error, calls, waits = self.run_mode(command, code=1)
+            self.assertIn("its agent device is wrong", error)
+            self.assertEqual((len(calls), waits), (1, []))
+
+    def test_the_outer_agents_join_changes_no_mount(self):
+        # An orbit-agent from before the shared mount runs this script, and writes to the guests' own folders.
+        self.assertEqual(self.run_mode(fleet.join, share=False)[:2], (0, ["check"]))
 
     def test_online_from_before_the_restart_is_not_a_heartbeat(self):
         after = fleet.datetime.fromisoformat("2026-01-01T00:00:00Z")
         with patch.object(fleet, "node", return_value={"online": True, "last_seen": after.isoformat()}):
             self.assertIsNone(fleet.wait_online("app-dev", 0, after=after))
 
-    def test_read_only_checks_never_prune(self):
+    def test_check_and_attest_only_read(self):
         guests = FakeGuests(*healthy_guests())
         with (patch.object(fleet, "guest", side_effect=guests),
+              patch.object(fleet.subprocess, "run", side_effect=AssertionError("a command outside a guest")),
               patch.object(fleet, "wait_online", side_effect=lambda n, _: {"online": True, "roles": [
                   {"role": r, "status": "active"} for r in fleet.NODES[n]["roles"]]})):
             self.assertEqual(fleet.check(), 0)
             self.assertEqual(fleet.attest()[0], 0)
         self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) for _, argv in guests.calls))
-
 
 
 class GuestDiskTest(unittest.TestCase):
@@ -1176,7 +992,7 @@ wait_fleet c 120
 
 
 suite = unittest.TestSuite()
-for case in (FleetRemoveTest, AttestTest, RetentionTest, PublishTest, GuestDiskTest):
+for case in (FleetRemoveTest, AttestTest, ShareTest, GuestDiskTest):
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
@@ -1193,11 +1009,14 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
     -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
-    -e "s|/proc/\$pid/exe|$tmp/exe/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
-# As /proc/<pid>/exe, a unit's executable is a link: to its own running binary, or to systemd-executor mid-restart.
-mkdir -p "$tmp/running/bin" "$tmp/exe" "$tmp/lib/systemd"
+    -e "s|^PENDING=.*|PENDING=$tmp/pending|" -e "s|^LOCK=.*|LOCK=$tmp/lock|" -e "s|^PROC = .*|PROC = \"$tmp/proc\"|" \
+    -e "s|1000000, 1000000|$(id -u), $(id -g)|" -e "s|/proc/\$pid/exe|$tmp/proc/\$pid/exe|g" \
+    "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
+# A unit's executable is a link: to its own running binary, or to systemd-executor mid-restart.
+mkdir -p "$tmp/stale/bin" "$tmp/proc/nats-server" "$tmp/proc/orbit-hub" "$tmp/lib/systemd"
 echo systemd >"$tmp/lib/systemd/systemd-executor"
-for unit in nats-server orbit-hub; do ln -s "$tmp/running/bin/$unit" "$tmp/exe/$unit"; done
+exe() { ln -sfn "$2" "$tmp/proc/$1/exe"; }
+for unit in nats-server orbit-hub; do echo stale >"$tmp/stale/bin/$unit"; exe "$unit" "$tmp/stale/bin/$unit"; done
 : >"$tmp/orbit-hub.service"
 cat >"$tmp/chown" <<'SH'
 #!/bin/sh
@@ -1207,6 +1026,7 @@ SH
 cat >"$tmp/incus" <<'SH'
 #!/bin/sh
 [ "$1" = config ] && exit 0
+[ "$1" = query ] && { echo '[{"name": "gateway", "expanded_devices": {}}]'; exit 0; }
 shift 3
 exec "$@"
 SH
@@ -1215,11 +1035,11 @@ cat >"$tmp/systemctl" <<'SH'
 case "$1" in
   is-enabled) [ "$3" != "$disabled" ] ;;
   is-active) [ "$3" != "$inactive" ] ;;
-  show) echo 123 ;;
+  show) for unit do :; done; echo "$unit" ;;
   restart)
     echo "$2" >>"$RT_TEST/restarts"
     echo "restart $2" >>"$RT_TEST/events"
-    cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/bin/$2"
+    ln -sfn "$(readlink -f "$RT_TEST/current/bin/$2")" "$RT_TEST/../proc/$2/exe"
     ;;
   *) exit 1 ;;
 esac
@@ -1228,7 +1048,7 @@ SH
 cat >"$tmp/sleep" <<'SH'
 #!/bin/sh
 [ -n "${executor:-}" ] || exec /bin/sleep "$@"
-ln -sfn "$RT_TEST/../running/bin/$executor" "$RT_TEST/../exe/$executor"
+ln -sfn "$(readlink -f "$RT_TEST/current/bin/$executor")" "$RT_TEST/../proc/$executor/exe"
 SH
 chmod +x "$tmp"/{chown,incus,systemctl,sleep}
 refresh() {
@@ -1245,10 +1065,11 @@ echo agent >"$tmp/release/orbit-agent"
 refresh $'nats-server\norbit-hub\n'
 echo newer >"$tmp/release/orbit-agent"
 refresh ''
+# An unchanged nats-server moves with the Hub: it never holds the previous build.
 echo newer >"$tmp/release/orbit-hub"
-refresh $'orbit-hub\n'
+refresh $'nats-server\norbit-hub\n'
 echo newer >"$nats"
-refresh $'nats-server\n'
+refresh $'nats-server\norbit-hub\n'
 # A fleet seeded with the former unit is refused before anything is published.
 before=$(readlink "$RT_TEST/current")
 echo refused >"$tmp/release/orbit-hub"
@@ -1264,12 +1085,12 @@ echo newer >"$tmp/release/orbit-hub"
 for unit in nats-server orbit-hub; do
     refresh "$unit"$'\n' "$unit"
     refresh '' "$unit" "$unit"
-    echo stale >"$tmp/running/bin/$unit"
+    exe "$unit" "$tmp/stale/bin/$unit"
     refresh "$unit"$'\n'
     # A unit read between fork and exec runs systemd-executor, not a stale binary: no second restart.
-    ln -sfn "$tmp/lib/systemd/systemd-executor" "$tmp/exe/$unit"
+    exe "$unit" "$tmp/lib/systemd/systemd-executor"
     executor=$unit refresh ''
-    [ "$tmp/exe/$unit" -ef "$tmp/running/bin/$unit" ]
+    [ "$tmp/proc/$unit/exe" -ef "$RT_TEST/current/bin/$unit" ]
 done
 
 # Broker config rendering, validation, atomic replacement, and restart ordering in orbit-runtime-refresh.
@@ -1343,11 +1164,11 @@ refresh $'nats-server\norbit-hub\n'
 # live auth must still be untouched (same inode) and no validation ran.
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
 [ ! -e "$RT_TEST/validated-auth" ]
-# Second run with only orbit-hub binary changing and still identical config: only orbit-hub restarts.
+# Second run with only orbit-hub binary changing and still identical config: both move to it, and nothing validates.
 write_hub_stub "old-auth" "v2"
-refresh $'orbit-hub\n'
+refresh $'nats-server\norbit-hub\n'
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
-diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
+diff -u <(printf 'restart nats-server\nrestart orbit-hub\n') "$RT_TEST/events"
 
 # 2. Changed config: validated against temp config before touching live file, replaced atomically keeping owner/mode,
 #    and nats-server restarts BEFORE orbit-hub even though nats-server binary did not change.
@@ -1398,16 +1219,16 @@ grep -q "failed to render NATS broker config" "$RT_TEST/err"
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
 [ ! -s "$RT_TEST/restarts" ]
 
-# 6. Binary without nats-config subcommand (old runtime): render skipped, file untouched, only gateway restarts.
+# 6. Binary without nats-config subcommand (old runtime): render skipped, file untouched, both units move.
 cat >"$tmp/release/orbit-hub" <<'OLDGW'
 #!/bin/sh
 # legacy runtime without subcommand
 exit 0
 OLDGW
 chmod +x "$tmp/release/orbit-hub"
-refresh $'orbit-hub\n'
+refresh $'nats-server\norbit-hub\n'
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
-diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
+diff -u <(printf 'restart nats-server\nrestart orbit-hub\n') "$RT_TEST/events"
 
 # 7. fanout-common.sh runtime_install pushes tooling BEFORE invoking orbit-runtime-refresh.
 mkdir -p "$tmp/fanout"

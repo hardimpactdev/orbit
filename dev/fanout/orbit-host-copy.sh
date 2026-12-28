@@ -124,7 +124,7 @@ if [ -n "$RUNTIME_FROM" ]; then
       $unpack < /tmp/fanout-runtime-$dst_ct.tar
       rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
   fi
-  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; hub_env_ensure $dst_ct; hub_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; hub_db_ready $dst_ct; nats_auth_ensure $dst_ct; wait_fleet $dst_ct 120; hub_ca_trust $dst_ct; fleet_join $dst_ct'"
+  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; hub_env_ensure $dst_ct; hub_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; hub_db_ready $dst_ct; nats_auth_ensure $dst_ct; wait_fleet $dst_ct 120; hub_ca_trust $dst_ct; fleet_join $dst_ct; fleet_converge $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi

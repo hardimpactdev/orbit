@@ -62,8 +62,9 @@ use super::{Budget, Inside, RUNTIME_REFRESH, incus, tool, unhealthy};
 /// The workspace the fleet's runtime is built from, and where `orbit-runtime-refresh` reads the binaries.
 const WORKSPACE: &str = "/srv/workspace";
 const RELEASE: &str = "/srv/workspace/target/release";
-/// Trusted fallback for publishes without a refresh script from a verified main deploy.
-pub(super) const RUNTIME_REFRESH_SCRIPT: &[u8] = include_bytes!(concat!(
+/// Trusted fallback for publishes without a refresh script from a verified main deploy, and the `agents` and `collect`
+/// modes of every phase ([`super::builds`]).
+pub(super) const RUNTIME_REFRESH_SCRIPT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../dev/fanout/orbit-runtime-refresh"
 ));
@@ -667,7 +668,7 @@ fn publish(
         .map_err(|e| unhealthy("runtime", e))?;
     // A verified deploy has already synchronized its own script, even when the runtime is kept.
     if tools.refresh.is_none() {
-        super::sync_tool(sh, RUNTIME_REFRESH, RUNTIME_REFRESH_SCRIPT, None)?;
+        super::sync_tool(sh, RUNTIME_REFRESH, RUNTIME_REFRESH_SCRIPT.as_bytes(), None)?;
     }
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
     sh.outer(secs, &[RUNTIME_REFRESH])
