@@ -1141,6 +1141,8 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         "node-credentials",
         "instance-exec",
         "schedule-run-complete",
+        "schedule-run-publish",
+        "schedule-run-repair",
     ] {
         let op = api::catalogue()
             .iter()

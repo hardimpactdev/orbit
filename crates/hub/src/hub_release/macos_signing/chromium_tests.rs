@@ -984,7 +984,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_conn_s
             "bytes": unsigned_conn_server.len(),
         },
         "bundle": {
-            "identifier": "com.nckrtl.conn-server",
+            "identifier": "dev.hardimpact.conn.server",
             "shortVersion": "0.8.5",
             "build": "1",
             "commit": NEWER_COMMIT,

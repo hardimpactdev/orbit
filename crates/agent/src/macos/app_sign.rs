@@ -25,7 +25,7 @@
 //!   `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under root-owned
 //!   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (framework + 3 nested dylibs +
 //!   redistribution notices only, zero entitlements, library validation intact).
-//! - **Conn** (`ApprovedBundle::ConnGpui`): `.app` release signing target on a physical
+//! - **Conn** (`ApprovedBundle::Conn`): `.app` release signing target on a physical
 //!   signing Mac gated on a Hub-verified [`SignedCefRuntimeBinding`](orbit_proto::macos_signing::SignedCefRuntimeBinding) matched exactly against
 //!   `Info.plist` (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and
 //!   post-sign,
@@ -69,13 +69,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
+use orbit_agent::lane::Lane;
+use orbit_bulk::staging::Stored;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
-    BinarySignOrder, BinarySignReceipt, BundleIdentity, HelperIdentity, MAX_ARCHIVE_BYTES,
-    MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES,
-    OutputObjectRef, RemoteControlLaunchAgent, Sha256Hex, SignOrder, TRANSFER_TIMEOUT,
-    designated_requirement_for, error_code,
+    BinarySignOrder, BinarySignReceipt, BundleIdentity, HelperIdentity, InputArchive,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES,
+    MAX_EXTRACTED_BYTES, OutputObjectRef, RemoteControlLaunchAgent, Sha256Hex, SignOrder,
+    TRANSFER_TIMEOUT, designated_requirement_for, error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -288,18 +290,31 @@ impl ToolRunner for SystemToolRunner {
     }
 }
 
-/// Shared NATS JetStream object channels for `macos.app_sign` (in-bucket read, out-bucket write).
+/// Where `macos.app_sign` reads its input and writes its output once: the places the Hub keeps for this node, over the
+/// carrier the order names ([`orbit_proto::bulk::Carrier`]).
 pub(crate) trait ObjectChannel {
     /// Returns the out-bucket name (`<prefix>-out-<node>`) reported in the receipt.
     fn out_bucket(&self) -> String;
 
-    /// Streams `object` from `<prefix>-in-<node>` into `dest`, capping at `limit` bytes, returning
-    /// `(bytes_written, sha256_hex)`.
-    fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String>;
+    /// Reads `object`, which the order describes as `expected`, into the new file `dest`, and returns what that file
+    /// holds as `(bytes_written, sha256_hex)`.
+    fn download(
+        &self,
+        object: &str,
+        dest: &Path,
+        expected: &Stored,
+    ) -> Result<(u64, String), String>;
 
-    /// Streams `src` into `<prefix>-out-<node>` under `object`, capping at `limit` bytes, returning
-    /// `(bytes_written, sha256_hex)`.
+    /// Sends `src`, at most `limit` bytes, to the Hub under `object`, returning `(bytes_written, sha256_hex)`.
     fn upload(&self, object: &str, src: &Path, limit: u64) -> Result<(u64, String), String>;
+}
+
+/// What the order says its input archive holds.
+fn expected_input(input: &InputArchive) -> Stored {
+    Stored {
+        sha256: input.sha256.as_str().to_owned(),
+        bytes: input.bytes,
+    }
 }
 
 /// Synchronous file adapter for `orbit_proto::object::write_once` without requiring `tokio`'s `fs`
@@ -334,6 +349,7 @@ pub(crate) struct JetStreamObjectChannel {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<JetStreamObjectChannel>();
+    assert_send_sync::<LaneObjectChannel>();
     assert_send_sync::<SystemToolRunner>();
     assert_send_sync::<RunControls>();
 };
@@ -343,14 +359,14 @@ impl ObjectChannel for JetStreamObjectChannel {
         object::out_bucket(&self.prefix, &self.node)
     }
 
-    fn download(&self, name: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dest)
-            .map_err(|_| "failed to create local input archive file".to_owned())?;
+    fn download(
+        &self,
+        name: &str,
+        dest: &Path,
+        expected: &Stored,
+    ) -> Result<(u64, String), String> {
+        let limit = expected.bytes;
+        let mut out = create_input(dest)?;
         let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
         let mut hasher = Sha256::new();
         let mut total = 0u64;
@@ -382,24 +398,7 @@ impl ObjectChannel for JetStreamObjectChannel {
     }
 
     fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(src)
-            .map_err(|_| "failed to open signed archive before upload".to_owned())?;
-        let meta = file
-            .metadata()
-            .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
-        if !meta.file_type().is_file() {
-            return Err("signed archive is not a regular file".into());
-        }
-        if meta.len() == 0 || meta.len() > limit {
-            return Err(format!(
-                "signed archive size {} is outside 1..={limit}",
-                meta.len()
-            ));
-        }
-        let mut reader = SyncFileReader(file);
+        let mut reader = SyncFileReader(open_output(src, limit)?);
         let js = async_nats::jetstream::new(self.client.clone());
         let bucket = self.out_bucket();
         let written = self.runtime.block_on(async {
@@ -414,6 +413,87 @@ impl ObjectChannel for JetStreamObjectChannel {
             })
         })?;
         Ok((written.bytes, written.sha256))
+    }
+}
+
+/// Creates the private input file at `dest`, which must not exist.
+fn create_input(dest: &Path) -> Result<File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)
+        .map_err(|_| "failed to create local input archive file".to_owned())
+}
+
+/// Opens the signed archive at `src`, a regular file of 1 to `limit` bytes.
+fn open_output(src: &Path, limit: u64) -> Result<File, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(src)
+        .map_err(|_| "failed to open signed archive before upload".to_owned())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
+    if !meta.file_type().is_file() {
+        return Err("signed archive is not a regular file".into());
+    }
+    if meta.len() == 0 || meta.len() > limit {
+        return Err(format!(
+            "signed archive size {} is outside 1..={limit}",
+            meta.len()
+        ));
+    }
+    Ok(file)
+}
+
+/// The Hub's artifact store over the bulk lane, for an order that names it.
+pub(crate) struct LaneObjectChannel {
+    pub(crate) lane: Arc<Lane>,
+    pub(crate) prefix: String,
+    pub(crate) node: String,
+}
+
+impl ObjectChannel for LaneObjectChannel {
+    /// The store keeps this node's artifacts under the names of its buckets.
+    fn out_bucket(&self) -> String {
+        object::out_bucket(&self.prefix, &self.node)
+    }
+
+    fn download(
+        &self,
+        name: &str,
+        dest: &Path,
+        expected: &Stored,
+    ) -> Result<(u64, String), String> {
+        let mut out = create_input(dest)?;
+        let received = self
+            .lane
+            .download(name, expected, TRANSFER_TIMEOUT)
+            .map_err(|e| format!("failed to download the input archive: {e}"))?;
+        let copied = File::open(received).and_then(|mut file| {
+            io::copy(&mut file, &mut out)?;
+            out.sync_all()
+        });
+        self.lane.discard(name);
+        copied.map_err(|_| "failed to write local input archive".to_owned())?;
+        let held = File::open(dest)
+            .map_err(|_| "failed to read local input archive".to_owned())
+            .and_then(|mut file| {
+                Stored::of(&mut file, expected.bytes).map_err(|e| format!("input archive: {e}"))
+            })?;
+        Ok((held.bytes, held.sha256))
+    }
+
+    fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
+        open_output(src, limit)?;
+        // The Hub takes one upload under this name, ever.
+        self.lane
+            .upload(name, src, limit, TRANSFER_TIMEOUT)
+            .map(|stored| (stored.bytes, stored.sha256))
+            .map_err(|e| format!("signed archive upload failed (send a fresh signing order): {e}"))
     }
 }
 
@@ -3183,35 +3263,18 @@ fn signing_layout(
         .unwrap_or_default();
     let first_root = first_name.split('/').next().unwrap_or_default();
     let bundle = builtin_bundle;
-    let root = bundle
-        .identities()
-        .iter()
-        .filter(|app| app.bundle_id() == order.expected_bundle_id)
-        .flat_map(|app| app.names().iter().copied())
-        .find(|name| *name == first_root)
-        .ok_or_else(|| {
-            ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                "unapproved archive root for ordered bundle",
-            )
-        })?;
-    // Orbit.app keeps its ID and root across the executable rename. Only
-    // approved paths are capture candidates. Any extra executable fails policy.
     let incompatible =
         || ActionError::coded(error_code::POLICY_VIOLATION, "incompatible bundle identity");
-    let mut candidates =
-        bundle.identities().iter().copied().filter(|app| {
-            app.names().contains(&root) && app.bundle_id() == order.expected_bundle_id
-        });
-    let first = candidates.next().ok_or_else(incompatible)?;
-    // Select capture paths only. Check archive containment before reporting
-    // missing or unexpected executables in the baseline inventory.
-    let app = candidates
-        .find(|app| {
-            let path = format!("{root}/{}", app.main_executable_path());
-            archive.file_names().flatten().any(|name| name == path)
-        })
-        .unwrap_or(first);
+    if order.expected_bundle_id != bundle.bundle_id() {
+        return Err(incompatible());
+    }
+    let app = *bundle.approved_identity();
+    if first_root != app.name() {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "unapproved archive root for ordered bundle",
+        ));
+    }
     let builtin_helpers: Vec<ApprovedHelper> = order
         .helpers
         .iter()
@@ -3231,7 +3294,11 @@ fn signing_layout(
         .iter()
         .map(|&role| Ok((role, app.helper(role).ok_or_else(incompatible)?)))
         .collect::<Result<_, ActionError>>()?;
-    Ok(SigningLayout { root, app, helpers })
+    Ok(SigningLayout {
+        root: app.name(),
+        app,
+        helpers,
+    })
 }
 
 fn validate_bundle_policy(
@@ -3268,12 +3335,7 @@ fn validate_bundle_policy(
     {
         check_plist(bundle.source_commit_plist_key(), &order.source_commit)?;
     }
-    // The historical Conn for Mac alias predates the display-name pin.
-    if layout.root == layout.app.names()[0]
-        && matches!(
-            bundle,
-            ApprovedBundle::ConnGpui | ApprovedBundle::RemoteControl
-        )
+    if matches!(bundle, ApprovedBundle::Conn | ApprovedBundle::RemoteControl)
         && let Some(display_name) = layout.root.strip_suffix(".app")
     {
         check_plist("CFBundleName", display_name)?;
@@ -5117,22 +5179,7 @@ pub(crate) fn run_with_controls(
     params: &Value,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    run_with_controls_inner(host, objects, runner, params, controls)
-        .map(|receipt| answer_as_asked(params, receipt))
-        .map_err(sanitize_error)
-}
-
-/// The `receipt` with its target named as the order in `params` names it. A Hub from before the rename, also one that was
-/// rolled back, sends the former name and takes a receipt with the present one for another target's.
-pub(crate) fn answer_as_asked(params: &Value, mut receipt: Value) -> Value {
-    for member in ["app", "bundle", "binary"] {
-        if let Some(answered) = receipt.get_mut(member)
-            && let Some(asked) = params.get(member).or_else(|| params.get("target_id"))
-        {
-            *answered = asked.clone();
-        }
-    }
-    receipt
+    run_with_controls_inner(host, objects, runner, params, controls).map_err(sanitize_error)
 }
 
 fn run_with_controls_inner(
@@ -5451,7 +5498,7 @@ fn run_app_sign_body(
         .download(
             order.input.object.as_str(),
             &scratch.in_zip,
-            order.input.bytes,
+            &expected_input(&order.input),
         )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
@@ -5915,7 +5962,11 @@ fn run_binary_sign_body(
     // 3. Stream input tar.gz into root-owned immutable `in/input.tar.gz` and verify size + SHA-256.
     check_not_fenced(controls)?;
     let (downloaded_bytes, downloaded_sha) = objects
-        .download(order.input.object.as_str(), &in_tar, order.input.bytes)
+        .download(
+            order.input.object.as_str(),
+            &in_tar,
+            &expected_input(&order.input),
+        )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
         return Err(ActionError::coded(
@@ -6755,7 +6806,7 @@ mod tests {
         cef_renderer_exe: &[u8],
     ) -> Vec<u8> {
         conn_mac_zip_rooted(
-            ApprovedBundle::ConnGpui.bundle_name(),
+            ApprovedBundle::Conn.bundle_name(),
             plist,
             include_db_helper,
             cef_helper_exe,
@@ -6763,9 +6814,8 @@ mod tests {
         )
     }
 
-    /// Builds a desktop ZIP under an arbitrary top-level `root` directory, so tests cover both
-    /// `Conn.app` and the retained `Commander.app` identity. The main executable is the one
-    /// `plist` names.
+    /// Builds a desktop ZIP under an arbitrary top-level `root` directory, so tests cover
+    /// unapproved names too. The main executable is the one `plist` names.
     fn conn_mac_zip_rooted(
         root: &str,
         plist: &str,
@@ -6914,13 +6964,18 @@ mod tests {
             "orbit-out-mini".to_owned()
         }
 
-        fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+        fn download(
+            &self,
+            object: &str,
+            dest: &Path,
+            expected: &Stored,
+        ) -> Result<(u64, String), String> {
             *self.download_calls.borrow_mut() += 1;
             let data = self
                 .in_bucket
                 .get(object)
                 .ok_or_else(|| format!("missing input object {object}"))?;
-            if data.len() as u64 > limit {
+            if data.len() as u64 > expected.bytes {
                 return Err("over limit".to_owned());
             }
             fs::write(dest, data).map_err(|e| e.to_string())?;
@@ -7544,32 +7599,6 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_names_its_target_as_the_order_does() {
-        for (params, receipt, answered) in [
-            (
-                json!({"bundle": "station"}),
-                json!({"bundle": "conn_server"}),
-                "station",
-            ),
-            (
-                json!({"bundle": "conn_server"}),
-                json!({"bundle": "conn_server"}),
-                "conn_server",
-            ),
-            (
-                json!({"target_id": "station"}),
-                json!({"bundle": "conn_server"}),
-                "station",
-            ),
-        ] {
-            assert_eq!(answer_as_asked(&params, receipt)["bundle"], answered);
-        }
-        let former = json!({"binary": "darwin_technician"});
-        let answer = answer_as_asked(&former, json!({"binary": "darwin_agent", "bytes": 1}));
-        assert_eq!(answer, json!({"binary": "darwin_technician", "bytes": 1}));
-    }
-
-    #[test]
     fn signs_remote_control_inside_out_and_refuses_mixed_identities() {
         let bundle = ApprovedBundle::RemoteControl;
         let helper = ApprovedHelper::RemoteControlHelper;
@@ -7604,7 +7633,7 @@ mod tests {
         let helper_agent = include_str!(
             "../../../../apps/remote-control/macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist"
         );
-        let wrong_helper = helper_agent.replace("orbit-remote-control-helper", "ConnScreen");
+        let wrong_helper = helper_agent.replace("orbit-remote-control-helper", "other-helper");
         let override_service = service_agent.replace(
             "<key>Label</key>",
             "<key>Program</key><string>synthetic-private-value</string><key>Label</key>",
@@ -7647,14 +7676,14 @@ mod tests {
             ),
             (
                 outer.clone(),
-                inner.replace(helper.identifier(), "com.nckrtl.conn-screen"),
+                inner.replace(helper.identifier(), "com.example.other"),
                 service_agent,
                 helper_agent,
                 false,
             ),
             (
                 outer,
-                inner.replace("orbit-remote-control-helper", "ConnScreen"),
+                inner.replace("orbit-remote-control-helper", "other-helper"),
                 service_agent,
                 helper_agent,
                 false,
@@ -7892,7 +7921,7 @@ mod tests {
     fn signs_conn_mac_and_verifies_cef_binding_physical_mini_entitlements_and_receipt() {
         let zip = conn_mac_zip(true);
         let binding = sample_signed_cef_binding();
-        let params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+        let params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
         order
             .validate()
@@ -7924,7 +7953,7 @@ mod tests {
         receipt
             .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
             .expect("Conn receipt must validate against order");
-        assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+        assert_eq!(receipt.bundle, ApprovedBundle::Conn);
         assert_eq!(receipt.bundle_id, "dev.hardimpact.conn");
         assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert_eq!(receipt.signed_helpers, conn_mac_helpers());
@@ -8012,7 +8041,7 @@ mod tests {
     }
 
     fn sign_desktop_zip(id: &str, zip: Vec<u8>) -> (Result<Value, ActionError>, FakeObjects) {
-        let mut params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+        let mut params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         params["expected_bundle_id"] = id.into();
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::new();
@@ -8020,15 +8049,12 @@ mod tests {
         (out, objects)
     }
 
-    /// `Conn.app` (`dev.hardimpact.conn`) and the retained `Commander.app` (`com.nckrtl.conn`, also
-    /// under its older `Conn GPUI.app` name) each sign under their own ordered identity and keep
-    /// the received root. Every other top-level name, the other identity's root and a stale
-    /// visible name are refused.
+    /// `Conn.app` (`dev.hardimpact.conn`) signs under its own identity alone. Every other top-level name, an earlier
+    /// identity and a stale visible name are refused.
     #[test]
-    fn signs_conn_app_and_the_retained_conn_mac_identity_only_under_their_own_ids() {
+    fn signs_conn_app_only_under_its_own_identity() {
         const CONN: &str = "dev.hardimpact.conn";
-        const CONN_MAC: &str = "com.nckrtl.conn";
-        let oldest_root = orbit_proto::macos_signing::LEGACY_CONN_GPUI_BUNDLE_NAME;
+        const EARLIER: &str = "com.nckrtl.conn";
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
         let zip = |root: &str, plist: &str| {
             conn_mac_zip_rooted(root, plist, true, &cef_helper, &cef_helper)
@@ -8044,51 +8070,55 @@ mod tests {
                     )
                 })
         };
-        let retained = plist.replace(CONN, CONN_MAC).replace(
-            "<key>CFBundleExecutable</key><string>conn</string>",
-            "<key>CFBundleExecutable</key><string>conn-app</string>",
+        let (out, objects) = sign_desktop_zip(CONN, zip("Conn.app", &plist));
+        let receipt: AppSignReceipt =
+            serde_json::from_value(out.expect("Conn.app must sign")).expect("receipt");
+        assert_eq!(receipt.bundle, ApprovedBundle::Conn);
+        assert_eq!(receipt.bundle_id, CONN);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
+        assert_eq!(
+            zip_top_level_roots(
+                objects
+                    .out_bucket
+                    .borrow()
+                    .get("sign-out-0000001")
+                    .expect("uploaded")
+            ),
+            BTreeSet::from(["Conn.app".to_owned()])
         );
-        let conn_mac = named(&retained, "Commander");
-        let oldest = named(&retained, "Conn GPUI");
 
-        for (id, root, plist) in [
-            (CONN, "Conn.app", &plist),
-            (CONN_MAC, "Commander.app", &conn_mac),
-            (CONN_MAC, oldest_root, &oldest),
-            (CONN_MAC, oldest_root, &conn_mac),
+        // The complete earlier identity is refused, whether the order names it or the present one.
+        let earlier = named(
+            &plist.replace(CONN, EARLIER).replace(
+                "<key>CFBundleExecutable</key><string>conn</string>",
+                "<key>CFBundleExecutable</key><string>conn-app</string>",
+            ),
+            "Commander",
+        );
+        for (id, code) in [
+            (EARLIER, error_code::VALIDATION_FAILED),
+            (CONN, error_code::ARCHIVE_INVALID),
         ] {
-            let (out, objects) = sign_desktop_zip(id, zip(root, plist));
-            let receipt: AppSignReceipt = serde_json::from_value(
-                out.unwrap_or_else(|err| panic!("{root} must sign: {err:?}")),
-            )
-            .expect("receipt");
-            assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
-            assert_eq!(receipt.bundle_id, id);
-            assert_eq!(receipt.team_id, TEST_TEAM_ID);
-            let uploaded = objects.out_bucket.borrow();
-            assert_eq!(
-                zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
-                BTreeSet::from([root.to_owned()])
-            );
+            let (out, objects) = sign_desktop_zip(id, zip("Commander.app", &earlier));
+            assert_eq!(out.expect_err(id).code(), code, "{id}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{id}");
         }
 
-        // Every other top-level name is still refused before signing.
-        for (id, plist, bad_root) in [
-            (CONN, &plist, "Conn Dev.app"),
-            (CONN, &plist, "conn.app"),
-            (CONN, &plist, "Commander.app"),
-            (CONN, &plist, oldest_root),
-            (CONN, &plist, "Conn Server.app"),
-            (CONN_MAC, &conn_mac, "Conn.app"),
-            (CONN_MAC, &conn_mac, "Commander Dev.app"),
+        // Every other top-level name is refused before signing.
+        for bad_root in [
+            "Conn Dev.app",
+            "conn.app",
+            "Commander.app",
+            "Conn GPUI.app",
+            "Conn Server.app",
         ] {
-            let (out, objects) = sign_desktop_zip(id, zip(bad_root, plist));
+            let (out, objects) = sign_desktop_zip(CONN, zip(bad_root, &plist));
             let err = out.expect_err(bad_root);
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
             assert!(objects.out_bucket.borrow().is_empty(), "{bad_root}");
         }
 
-        // `Conn.app` must carry its own visible name: stale or missing names are refused.
+        // `Conn.app` must carry its own identifier, executable and visible name.
         let stale = named(&plist, "Commander");
         let missing_display = plist.replace(
             "\n  <key>CFBundleDisplayName</key><string>Conn</string>",
@@ -8096,7 +8126,8 @@ mod tests {
         );
         assert_ne!(missing_display, plist);
         for (label, bad_plist) in [
-            ("stale Conn CFBundleName", &stale),
+            ("earlier identity", &earlier),
+            ("stale CFBundleName", &stale),
             ("missing CFBundleDisplayName", &missing_display),
         ] {
             let (out, objects) = sign_desktop_zip(CONN, zip("Conn.app", bad_plist));
@@ -8105,13 +8136,13 @@ mod tests {
             assert!(objects.out_bucket.borrow().is_empty(), "{label}");
         }
 
-        // A mixed archive with members under both roots is refused.
+        // A mixed archive with members under two roots is refused.
         let mut mixed = zip("Conn.app", &plist);
         {
             let mut writer = ZipWriter::new_append(Cursor::new(&mut mixed)).expect("append");
             writer
                 .start_file(
-                    "Commander.app/Contents/Resources/extra.txt",
+                    "Other.app/Contents/Resources/extra.txt",
                     SimpleFileOptions::default()
                         .compression_method(CompressionMethod::Stored)
                         .unix_permissions(0o644),
@@ -8126,10 +8157,6 @@ mod tests {
             error_code::ARCHIVE_INVALID
         );
         assert!(objects.out_bucket.borrow().is_empty());
-
-        // The desktop names are the desktop app's alone: Conn Server never accepts them.
-        assert!(!ApprovedBundle::ConnServer.accepts_bundle_name("Conn.app"));
-        assert!(!ApprovedBundle::ConnServer.accepts_bundle_name(oldest_root));
     }
 
     #[test]
@@ -8139,7 +8166,7 @@ mod tests {
 
         // 1. Order-level CEF binding validation: missing on Conn, forbidden on Conn Server,
         //    upstream/placeholder digest, and out-of-bounds archive_bytes refuse before any tool.
-        let mut missing_binding = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+        let mut missing_binding = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         missing_binding
             .as_object_mut()
             .unwrap()
@@ -8151,17 +8178,17 @@ mod tests {
             serde_json::to_value(&binding).unwrap(),
         );
         let mut upstream_digest_binding =
-            order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+            order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         upstream_digest_binding["signed_cef_runtime"]["archive_sha256"] =
             json!(CEF_UPSTREAM_SHA256);
-        let mut undersized_binding = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+        let mut undersized_binding = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         undersized_binding["signed_cef_runtime"]["archive_bytes"] =
             json!(MIN_CEF_SIGNED_ZIP_BYTES - 1);
-        let mut oversized_binding = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+        let mut oversized_binding = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         oversized_binding["signed_cef_runtime"]["archive_bytes"] =
             json!(MAX_CEF_SIGNED_ZIP_BYTES + 1);
         let incomplete_helpers = order_json(
-            ApprovedBundle::ConnGpui,
+            ApprovedBundle::Conn,
             vec![
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -8193,7 +8220,7 @@ mod tests {
         }
 
         // 2. Physical mini checks refuse VMs and non-mini hostnames before touching archives.
-        let valid_params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+        let valid_params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
         for (faults, label) in [
             (
                 Faults {
@@ -8306,7 +8333,7 @@ mod tests {
         ] {
             let bad_zip =
                 conn_mac_zip_with_helpers(&bad_plist, true, &cef_helper_bin, &cef_helper_bin);
-            let params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &bad_zip);
+            let params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &bad_zip);
             let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -8396,11 +8423,8 @@ mod tests {
                 data: &cef_helper_bin,
             },
         ]);
-        let embedded_fw_params = order_json(
-            ApprovedBundle::ConnGpui,
-            conn_mac_helpers(),
-            &embedded_fw_zip,
-        );
+        let embedded_fw_params =
+            order_json(ApprovedBundle::Conn, conn_mac_helpers(), &embedded_fw_zip);
         let objects = FakeObjects::with_input("sign-in-00000001", embedded_fw_zip);
         let runner = FakeRunner::new();
         let err = run(&mini_root_host(), &objects, &runner, &embedded_fw_params)
@@ -8423,8 +8447,7 @@ mod tests {
         let helper_a = fake_macho(b"conn-web-helper-a");
         let helper_b = fake_macho(b"conn-web-helper-b");
         let diverged_zip = conn_mac_zip_with_helpers(&valid_plist, true, &helper_a, &helper_b);
-        let diverged_params =
-            order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &diverged_zip);
+        let diverged_params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &diverged_zip);
         let objects = FakeObjects::with_input("sign-in-00000001", diverged_zip);
         let runner = FakeRunner::new();
         let err = run(&mini_root_host(), &objects, &runner, &diverged_params)
@@ -8476,8 +8499,6 @@ mod tests {
 
     #[derive(Default)]
     struct NestedCefHostFixture {
-        /// Builds the retained `Commander.app` identity instead of `Conn.app`.
-        retained: bool,
         /// Also ships the flat `Contents/MacOS/conn-cef-{helper,renderer}` (a mixed layout).
         mixed_flat_cef: bool,
         /// Omits `conn-cef-host` from the nested host bundle.
@@ -8494,27 +8515,9 @@ mod tests {
 
     /// Builds a Conn ZIP in the nested `Contents/Helpers/Conn CEF Host.app` layout.
     fn conn_mac_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
-        let (name, executable, id) = if fixture.retained {
-            ("Commander", "conn-app", "com.nckrtl.conn")
-        } else {
-            ("Conn", "conn", "dev.hardimpact.conn")
-        };
-        let root = format!("{name}.app");
-        let host = format!("{root}/Contents/Helpers/{name} CEF Host.app");
-        let plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
-            .replace(
-                "CFBundleName</key><string>Conn",
-                &format!("CFBundleName</key><string>{name}"),
-            )
-            .replace(
-                "CFBundleDisplayName</key><string>Conn",
-                &format!("CFBundleDisplayName</key><string>{name}"),
-            )
-            .replace("dev.hardimpact.conn", id)
-            .replace(
-                "CFBundleExecutable</key><string>conn",
-                &format!("CFBundleExecutable</key><string>{executable}"),
-            );
+        let root = "Conn.app";
+        let host = format!("{root}/Contents/Helpers/Conn CEF Host.app");
+        let plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
         let host_plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -8527,7 +8530,9 @@ mod tests {
   <key>LSUIElement</key><true/>
 </dict>
 </plist>"#,
-            fixture.host_identifier.unwrap_or(&format!("{id}.cef-host"))
+            fixture
+                .host_identifier
+                .unwrap_or("dev.hardimpact.conn.cef-host")
         );
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
@@ -8554,11 +8559,7 @@ mod tests {
                 0o100_644,
                 plist.as_bytes(),
             ),
-            (
-                format!("{root}/Contents/MacOS/{executable}"),
-                0o100_755,
-                &app_exe,
-            ),
+            (format!("{root}/Contents/MacOS/conn"), 0o100_755, &app_exe),
             (
                 format!("{root}/Contents/MacOS/conn-browser-panel"),
                 0o100_755,
@@ -8636,66 +8637,55 @@ mod tests {
 
     #[test]
     fn signs_helper_free_servers_and_the_conn_nested_host_with_matching_ids() {
-        for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
+        let sign = |params: &Value, zip: Vec<u8>| {
+            let runner = FakeRunner::new();
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let result = run(&mini_root_host(), &objects, &runner, params);
+            (result, runner.signed_order.take())
+        };
+        for (id, approved) in [
+            ("dev.hardimpact.conn.server", true),
+            ("com.nckrtl.conn-server", false),
+        ] {
             let zip = conn_server_zip_with_plist(&conn_server_plist(id));
             let mut params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             params["expected_bundle_id"] = id.into();
-            let runner = FakeRunner::new();
-            let receipt = run(
-                &mini_root_host(),
-                &FakeObjects::with_input("sign-in-00000001", zip),
-                &runner,
-                &params,
-            )
-            .unwrap();
-            assert_eq!(receipt["bundle_id"], id);
-            assert_eq!(
-                runner.signed_order.borrow().as_slice(),
-                &[signed("Conn Server.app", id)]
-            );
-        }
-        // Both desktop identities sign their own nested host, and neither the other's.
-        for (retained, id, foreign) in [
-            (false, "dev.hardimpact.conn", "com.nckrtl.conn.cef-host"),
-            (true, "com.nckrtl.conn", "dev.hardimpact.conn.cef-host"),
-        ] {
-            for host_identifier in [None, Some(foreign)] {
-                let zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
-                    retained,
-                    host_identifier,
-                    ..Default::default()
-                });
-                let mut params = order_json(
-                    ApprovedBundle::ConnGpui,
-                    CONN_MAC_NESTED_CEF_HOST_HELPERS.to_vec(),
-                    &zip,
-                );
-                params["expected_bundle_id"] = id.into();
-                let runner = FakeRunner::new();
-                let result = run(
-                    &mini_root_host(),
-                    &FakeObjects::with_input("sign-in-00000001", zip),
-                    &runner,
-                    &params,
-                );
-                if host_identifier.is_some() {
-                    assert!(result.is_err());
-                    assert!(runner.signed_order.borrow().is_empty());
-                    continue;
-                }
+            let (result, signed_order) = sign(&params, zip);
+            if approved {
                 assert_eq!(result.unwrap()["bundle_id"], id);
-                let signed_order = runner.signed_order.borrow();
-                let host = if retained { "Commander" } else { "Conn" };
-                assert!(signed_order.contains(&signed(
-                    &format!("{host} CEF Host.app"),
-                    &format!("{id}.cef-host")
-                )));
-                assert!(
-                    signed_order
-                        .iter()
-                        .all(|(_, signed)| signed.starts_with(id))
-                );
+                assert_eq!(signed_order, [signed("Conn Server.app", id)]);
+            } else {
+                assert_eq!(result.unwrap_err().code(), error_code::VALIDATION_FAILED);
+                assert!(signed_order.is_empty());
             }
+        }
+        // The desktop app signs its own nested host, and no other.
+        let id = "dev.hardimpact.conn";
+        for host_identifier in [None, Some("com.nckrtl.conn.cef-host")] {
+            let zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
+                host_identifier,
+                ..Default::default()
+            });
+            let params = order_json(
+                ApprovedBundle::Conn,
+                CONN_MAC_NESTED_CEF_HOST_HELPERS.to_vec(),
+                &zip,
+            );
+            let (result, signed_order) = sign(&params, zip);
+            if host_identifier.is_some() {
+                assert!(result.is_err());
+                assert!(signed_order.is_empty());
+                continue;
+            }
+            assert_eq!(result.unwrap()["bundle_id"], id);
+            assert!(
+                signed_order.contains(&signed("Conn CEF Host.app", "dev.hardimpact.conn.cef-host"))
+            );
+            assert!(
+                signed_order
+                    .iter()
+                    .all(|(_, signed)| signed.starts_with(id))
+            );
         }
     }
 
@@ -8703,7 +8693,7 @@ mod tests {
     fn signs_nested_cef_host_inside_out_with_closed_entitlements_and_rejects_mixed_layouts() {
         let nested_helpers = CONN_MAC_NESTED_CEF_HOST_HELPERS.to_vec();
         let zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture::default());
-        let params = order_json(ApprovedBundle::ConnGpui, nested_helpers.clone(), &zip);
+        let params = order_json(ApprovedBundle::Conn, nested_helpers.clone(), &zip);
         let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
         order.validate().expect("nested CEF host order validates");
 
@@ -8821,7 +8811,7 @@ mod tests {
             ),
         ];
         for (label, bad_zip, helpers) in cases {
-            let params = order_json(ApprovedBundle::ConnGpui, helpers, &bad_zip);
+            let params = order_json(ApprovedBundle::Conn, helpers, &bad_zip);
             let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -8832,7 +8822,7 @@ mod tests {
 
         // A mixed helper set in the order itself never validates.
         let mixed_params = order_json(
-            ApprovedBundle::ConnGpui,
+            ApprovedBundle::Conn,
             [conn_mac_helpers(), vec![ApprovedHelper::ConnCefHost]].concat(),
             &zip,
         );
@@ -8852,7 +8842,7 @@ mod tests {
     fn conn_mac_flat_panel_service_zip(panel_service_exe: &[u8]) -> Vec<u8> {
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
         conn_mac_zip_rooted_with_extra(
-            ApprovedBundle::ConnGpui.bundle_name(),
+            ApprovedBundle::Conn.bundle_name(),
             &conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
             true,
             &cef_helper,
@@ -8917,7 +8907,7 @@ mod tests {
             // The order lists helpers in reverse; the Orbit Agent still signs inside-out.
             let mut order_helpers = layout.to_vec();
             order_helpers.reverse();
-            let params = order_json(ApprovedBundle::ConnGpui, order_helpers, zip);
+            let params = order_json(ApprovedBundle::Conn, order_helpers, zip);
             let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
             order.validate().expect("panel service order validates");
 
@@ -8968,7 +8958,7 @@ mod tests {
                 CONN_MAC_NESTED_CEF_HOST_HELPERS,
             ),
         ] {
-            let params = order_json(ApprovedBundle::ConnGpui, layout.to_vec(), &zip);
+            let params = order_json(ApprovedBundle::Conn, layout.to_vec(), &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             run(&mini_root_host(), &objects, &runner, &params)
@@ -9051,7 +9041,7 @@ mod tests {
             ),
         ];
         for (label, bad_zip, helpers) in cases {
-            let params = order_json(ApprovedBundle::ConnGpui, helpers, &bad_zip);
+            let params = order_json(ApprovedBundle::Conn, helpers, &bad_zip);
             let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -9069,7 +9059,7 @@ mod tests {
             ]
             .concat(),
         ] {
-            let params = order_json(ApprovedBundle::ConnGpui, bad, &flat_zip);
+            let params = order_json(ApprovedBundle::Conn, bad, &flat_zip);
             let objects = FakeObjects::with_input("sign-in-00000001", flat_zip.clone());
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params)
@@ -9163,7 +9153,7 @@ mod tests {
             user,
             tmp_dir: &scratch.tmp_dir,
         };
-        let main_rel = ApprovedBundle::ConnGpui.main_executable_path();
+        let main_rel = ApprovedBundle::Conn.main_executable_path();
         let helper_rel = ApprovedHelper::ConnBrowserPanel.relative_path();
         let main_orig = build_arm64_macho(b"conn-app-bin", b"linker-sig", 0);
         let main_signed = resign_arm64_macho(&main_orig, b"dev-id-sig");
@@ -10377,33 +10367,42 @@ mod tests {
     }
 
     #[test]
-    fn signs_both_agent_forms_under_the_ordered_identity() {
-        let id = "dev.hardimpact.orbit-agent";
-        let tar = darwin_agent_tar_gz();
-        let mut binary = binary_order_json(&tar);
-        binary["expected_identifier"] = id.into();
-        let plist = orbit_agent_plist_with_extra("").replace(ORBIT_AGENT_IDENTIFIER, id);
-        let zip = orbit_agent_zip_with(&plist, Some(b"icns"));
-        let mut app = order_json(ApprovedBundle::OrbitAgent, vec![], &zip);
-        app["expected_bundle_id"] = id.into();
-        for (input, bytes, params, key) in [
-            ("sign-in-00000009", tar, binary, "identifier"),
-            ("sign-in-00000001", zip, app, "bundle_id"),
+    fn signs_both_agent_forms_only_under_the_current_identity() {
+        for (id, approved) in [
+            (ORBIT_AGENT_IDENTIFIER, true),
+            ("dev.hardimpact.orbit-agent", false),
         ] {
-            let runner = FakeRunner::new();
-            let receipt = run(
-                &mini_root_host(),
-                &FakeObjects::with_input(input, bytes),
-                &runner,
-                &params,
-            )
-            .unwrap();
-            assert_eq!(receipt[key], id);
-            assert_eq!(receipt["team_id"], TEST_TEAM_ID);
-            assert_eq!(
-                runner.signed_meta.borrow().values().next().unwrap(),
-                &(id.to_owned(), designated_requirement_for(id, TEST_TEAM_ID))
-            );
+            let tar = darwin_agent_tar_gz();
+            let mut binary = binary_order_json(&tar);
+            binary["expected_identifier"] = id.into();
+            let plist = orbit_agent_plist_with_extra("").replace(ORBIT_AGENT_IDENTIFIER, id);
+            let zip = orbit_agent_zip_with(&plist, Some(b"icns"));
+            let mut app = order_json(ApprovedBundle::OrbitAgent, vec![], &zip);
+            app["expected_bundle_id"] = id.into();
+            for (input, bytes, params, key) in [
+                ("sign-in-00000009", tar, binary, "identifier"),
+                ("sign-in-00000001", zip, app, "bundle_id"),
+            ] {
+                let runner = FakeRunner::new();
+                let result = run(
+                    &mini_root_host(),
+                    &FakeObjects::with_input(input, bytes),
+                    &runner,
+                    &params,
+                );
+                if !approved {
+                    assert_eq!(result.unwrap_err().code(), error_code::VALIDATION_FAILED);
+                    assert!(runner.signed_meta.borrow().is_empty());
+                    continue;
+                }
+                let receipt = result.unwrap();
+                assert_eq!(receipt[key], id);
+                assert_eq!(receipt["team_id"], TEST_TEAM_ID);
+                assert_eq!(
+                    runner.signed_meta.borrow().values().next().unwrap(),
+                    &(id.to_owned(), designated_requirement_for(id, TEST_TEAM_ID))
+                );
+            }
         }
     }
 
@@ -10973,11 +10972,7 @@ mod tests {
             &cef,
             &cef,
         );
-        let params = order_json(
-            ApprovedBundle::ConnGpui,
-            conn_mac_helpers(),
-            &gpui_suffix_zip,
-        );
+        let params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &gpui_suffix_zip);
         run(
             &mini_root_host(),
             &FakeObjects::with_input("sign-in-00000001", gpui_suffix_zip),
@@ -11079,7 +11074,7 @@ mod tests {
             ("gpui_missing_icns", gpui_missing_icns),
             ("gpui_empty_icns", gpui_empty_icns),
         ] {
-            let params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
+            let params = order_json(ApprovedBundle::Conn, conn_mac_helpers(), &zip);
             let err = run(
                 &mini_root_host(),
                 &FakeObjects::with_input("sign-in-00000001", zip),
@@ -11255,7 +11250,7 @@ mod tests {
   <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit</string>
   <key>CFBundleName</key><string>Orbit</string>
   <key>CFBundleDisplayName</key><string>Orbit</string>
-  <key>CFBundleExecutable</key><string>OrbitApp</string>
+  <key>CFBundleExecutable</key><string>Orbit</string>
   <key>CFBundleIconFile</key><string>Orbit</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
@@ -11297,11 +11292,7 @@ mod tests {
                 data: plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: if plist.contains("<string>OrbitApp</string>") {
-                    "Orbit.app/Contents/MacOS/OrbitApp"
-                } else {
-                    "Orbit.app/Contents/MacOS/Orbit"
-                },
+                path: "Orbit.app/Contents/MacOS/Orbit",
                 unix_mode: 0o100_755,
                 data: &exe,
             },
@@ -11332,17 +11323,19 @@ mod tests {
         assert!(receipt.signed_cef_runtime.is_none());
         assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
 
-        let renamed = orbit_zip_with_plist(
-            &valid_plist.replace("<string>OrbitApp</string>", "<string>Orbit</string>"),
-        );
+        let renamed = orbit_zip_with_plist(&valid_plist.replace(
+            "<string>Orbit</string>\n  <key>CFBundleIconFile",
+            "<string>OrbitApp</string>\n  <key>CFBundleIconFile",
+        ));
         let params = order_json(ApprovedBundle::Orbit, vec![], &renamed);
-        run(
+        let err = run(
             &mini_root_host(),
             &FakeObjects::with_input("sign-in-00000001", renamed),
             &FakeRunner::new(),
             &params,
         )
-        .expect("Orbit executable with unchanged app ID");
+        .expect_err("the earlier executable name");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
 
         // 2. Extra unexpected Orbit* plist key on Orbit.app is still rejected fail-closed.
         let extra_orbit_plist = orbit_plist(

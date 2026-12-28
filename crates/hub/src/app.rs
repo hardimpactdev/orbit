@@ -610,6 +610,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                 }
             })
         }),
+        publish_run: Some(|state, run| Box::pin(crate::task_publish::publish_run(state, run))),
         publish_mailpit: Some(|state, node| {
             Box::pin(async move {
                 crate::api::routes::mailpit::Desired::new(state, node)?

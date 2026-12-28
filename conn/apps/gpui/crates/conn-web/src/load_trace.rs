@@ -4,14 +4,16 @@
 //! the error's code and name.
 
 use crate::load_error::{LoadError, net_error_name};
+use crate::trace::trace_scheme as scheme;
 
 /// Which frame a line is about.
 fn frame(main_frame: bool) -> &'static str {
     if main_frame { "main" } else { "child" }
 }
 
-fn scheme(url: &str) -> String {
-    url::Url::parse(url).map_or_else(|_| "?".to_owned(), |url| url.scheme().to_owned())
+/// A request, redirect or worker script the page's policy refused, of `kind`.
+pub(crate) fn refused(what: &str, kind: &str, url: &str) -> String {
+    format!("{what} refused {kind} scheme={}", scheme(url))
 }
 
 /// The owner asked the view to load `url`.
@@ -57,6 +59,10 @@ mod tests {
         };
         let lines = [
             (load_url(SIGNED), "load_url scheme=http"),
+            (
+                refused("redirect", "Fetch", SIGNED),
+                "redirect refused Fetch scheme=http",
+            ),
             (
                 before_browse(SIGNED, 0, 1),
                 "on_before_browse scheme=http gesture=0 redirect=1",

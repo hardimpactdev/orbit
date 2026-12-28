@@ -674,7 +674,8 @@ macro_rules! select_run {
             "SELECT id, project_schedule_id, trigger, scheduled_for, idempotency_key, status, error_code, ",
             "schedule_id, operation_id, task_id, workflow_run_id, created_at, started_at, finished_at, summary, ",
             "error, lifecycle_phase, outcome, instance_name, instance_id, base_commit, publish_branch, ",
-            "queue_expires_at, timeout_at FROM project_schedule_runs ",
+            "queue_expires_at, timeout_at, head_commit, publish_state, publish_attempts, publish_next_retry_at, ",
+            "pr_number, pr_url FROM project_schedule_runs ",
             $rest
         )
     };
@@ -895,7 +896,7 @@ pub async fn close_run(
              finished_at = ?8,
              lifecycle_phase = CASE WHEN lifecycle_phase IS NULL THEN NULL ELSE 'terminal' END
          WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2 AND task_id IS ?9
-             AND (lifecycle_phase IS NULL OR lifecycle_phase = 'queued')",
+             AND (lifecycle_phase IS NULL OR lifecycle_phase IN ('queued', 'handed_off'))",
     )?
     .bind(&run.id)
     .bind(&run.operation_id)
@@ -945,8 +946,9 @@ pub async fn link_task_run(id: &str, task: i64, now: DateTime<Utc>) -> Result<bo
 /// The code of a run whose task was deleted.
 pub const TASK_DELETED: &str = "tasks.deleted";
 
-/// Ends the run that created `task` as the task ended. Does nothing when no Project schedule created it, or the run has
-/// ended. A `skipped` run that only names the task stays `skipped`, and the run of an Operation ends with that Operation.
+/// Ends the run that created `task`, or that handed its Instance to it ([`workflow::hand_off`]), as the task ended. Does
+/// nothing when no Project schedule created it, or the run has ended. A `skipped` run that only names the task stays
+/// `skipped`, and the run of an Operation ends with that Operation.
 pub async fn finish_task_run(task: i64, end: TaskEnd, now: DateTime<Utc>) -> Result<()> {
     let (status, code, how) = match end {
         TaskEnd::Completed => (run_status::SUCCEEDED, None, "was completed"),
@@ -955,11 +957,11 @@ pub async fn finish_task_run(task: i64, end: TaskEnd, now: DateTime<Utc>) -> Res
         TaskEnd::Deleted => (run_status::FAILED, Some(TASK_DELETED), "was deleted"),
     };
     let summary = format!("Task {task} {how}.");
-    let ended = sql(
-        "UPDATE project_schedule_runs SET status = ?2, error_code = ?3, summary = ?4, error = ?5, finished_at = ?6
+    let ended = sql("UPDATE project_schedule_runs
+         SET status = ?2, error_code = ?3, summary = ?4, error = ?5, finished_at = ?6,
+             lifecycle_phase = CASE WHEN lifecycle_phase IS NULL THEN NULL ELSE 'terminal' END
          WHERE task_id = ?1 AND status IN ('queued', 'running') AND operation_id IS NULL
-         RETURNING project_schedule_id",
-    )?
+         RETURNING project_schedule_id")?
     .bind(task)
     .bind(status)
     .bind(code)
@@ -1362,12 +1364,12 @@ pub mod tests {
         assert_eq!(
             sql("DELETE FROM migrations WHERE migration IN
                  ('2026_12_27_120000_project_schedule_targets', '2026_12_27_130000_project_schedule_run_details',
-                  '2026_12_28_000000_workflow_schedule_runs')")
+                  '2026_12_28_000000_workflow_schedule_runs', '2026_12_28_200000_workflow_publish_retry')")
                 .unwrap()
                 .delete()
                 .await
                 .unwrap(),
-            3
+            4
         );
         let spec = ProjectScheduleSpec::Command {
             command: "php artisan schedule:run --no-interaction".into(),

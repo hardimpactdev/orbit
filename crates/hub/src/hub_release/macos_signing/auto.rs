@@ -50,7 +50,7 @@ use orbit_proto::macos_signing::{
     MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
     Sha256Hex, SignHelperTarget, TargetId, is_valid_binary_filename, is_valid_bundle_identifier,
-    is_valid_release_version, is_valid_source_commit, same_signing_target,
+    is_valid_release_version, is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1697,9 +1697,7 @@ fn extract_conn_server_outer_zip(
     }
 
     let conn_server_policy = ReleaseTarget::ConnServer.policy();
-    if !conn_server_policy
-        .bundle
-        .accepts_bundle_id(&manifest.bundle.identifier)
+    if manifest.bundle.identifier != conn_server_policy.bundle.bundle_id()
         || manifest.bundle.short_version != manifest.version
         || manifest.bundle.commit != candidate.source_commit
         || manifest.bundle.build.trim().is_empty()
@@ -2242,12 +2240,12 @@ fn verify_conn_mac_unsigned_zip(
         .map(std::borrow::Cow::into_owned)
         .ok_or_else(|| SignError::ArchiveInvalid("missing desktop archive root".into()))?;
     let root = first.split('/').next().unwrap_or_default();
-    let identity = policy
-        .bundle
-        .identities()
-        .iter()
-        .find(|identity| identity.names().contains(&root))
-        .ok_or_else(|| SignError::ArchiveInvalid("unexpected desktop archive root".into()))?;
+    let identity = policy.bundle.approved_identity();
+    if root != identity.name() {
+        return Err(SignError::ArchiveInvalid(
+            "unexpected desktop archive root".into(),
+        ));
+    }
     let display = root.trim_end_matches(".app");
     let app_prefix = format!("{root}/");
     let host = identity
@@ -5899,11 +5897,7 @@ pub(crate) async fn check_generic_signing_fleet_ready(
         });
     }
     let known = app_state.node_states.known_roles(&signing_node);
-    if !known
-        .apple_signing_targets
-        .iter()
-        .any(|t| same_signing_target(t, target_id))
-    {
+    if !known.apple_signing_targets.iter().any(|t| t == target_id) {
         return Ok(SigningFleetReadiness::NotConfigured {
             code: error_code::POLICY_VIOLATION,
             message: format!(

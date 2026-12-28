@@ -29,8 +29,8 @@ pub type ConnServerCli<'a> =
 
 /// The systemd unit a Linux host Conn Server runs as.
 pub const SYSTEMD_UNIT: &str = "conn-server.service";
-/// The launchd job labels a macOS host Conn Server runs as: its own, then its earlier one.
-pub const LAUNCHD_LABELS: [&str; 2] = ["dev.hardimpact.conn.server", "com.nckrtl.conn-server"];
+/// The launchd job label a macOS host Conn Server runs as.
+pub const LAUNCHD_LABEL: &str = "dev.hardimpact.conn.server";
 /// The file in a Conn Server's state folder that names its environment.
 pub const ENVIRONMENT_ID_FILE: &str = "environment-id";
 /// The prefix of the subject the Hub issues a held session under; 32 lowercase hex digits follow.
@@ -819,12 +819,9 @@ impl LiveHost {
     }
 }
 
-/// The Conn Server job definitions in one launchd folder.
-fn launchd_plists(folder: &Path) -> impl Iterator<Item = PathBuf> {
-    LAUNCHD_LABELS
-        .into_iter()
-        .map(|label| folder.join(format!("{label}.plist")))
-        .filter(|path| path.is_file())
+/// The Conn Server job definition in one launchd folder.
+fn launchd_plist(folder: &Path) -> Option<PathBuf> {
+    Some(folder.join(format!("{LAUNCHD_LABEL}.plist"))).filter(|path| path.is_file())
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -839,11 +836,11 @@ impl HostSystem for LiveHost {
                 plist_json(path).and_then(|job| parse_launchd_job(path, &job, owner))
             };
             for owner in self.owners() {
-                for path in launchd_plists(&owner.home.join("Library/LaunchAgents")) {
+                if let Some(path) = launchd_plist(&owner.home.join("Library/LaunchAgents")) {
                     out.push(plist(&path, Some(&owner)));
                 }
             }
-            for path in launchd_plists(Path::new("/Library/LaunchDaemons")) {
+            if let Some(path) = launchd_plist(Path::new("/Library/LaunchDaemons")) {
                 out.push(plist(&path, None));
             }
         } else {

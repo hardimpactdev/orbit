@@ -28,6 +28,15 @@ pub(crate) fn standard_edit_command(ks: &Keystroke) -> Option<EditCommand> {
     }
 }
 
+/// Whether `ks` may change text in the page.
+pub(crate) fn edits_text(ks: &Keystroke) -> bool {
+    match standard_edit_command(ks) {
+        Some(EditCommand::Copy | EditCommand::SelectAll) => false,
+        Some(_) => true,
+        None => ks.key_char.is_some() && !ks.modifiers.platform && !ks.modifiers.control,
+    }
+}
+
 /// Dispatches a GPUI `KeyDownEvent` keystroke into a host page ([`BrowserView`]).
 pub(crate) fn dispatch_key_down(view: &BrowserView, ks: &Keystroke, is_held: bool) {
     if crate::handover_queue::capturing()

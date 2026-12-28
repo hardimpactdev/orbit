@@ -283,7 +283,7 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     assert_eq!(spec.operator_node, None);
     assert_eq!(spec.target, ReleaseTarget::ConnServer);
     assert_eq!(spec.target.policy().bundle_name(), "Conn Server.app");
-    assert_eq!(spec.bundle_id, "com.nckrtl.conn-server");
+    assert_eq!(spec.bundle_id, "dev.hardimpact.conn.server");
     assert_eq!(spec.target.policy().helper_layouts, &[&[][..]]);
     assert_eq!(spec.repository, "hardimpactdev/orbit");
     assert_eq!(spec.version, "0.7.7");
@@ -327,7 +327,7 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
             "repository=hardimpactdev/orbit\n",
             "target=agent-station\n",
             "bundle=Conn Server.app\n",
-            "bundle_id=com.nckrtl.conn-server\n",
+            "bundle_id=dev.hardimpact.conn.server\n",
             "team_id=TEAMID1234\n",
             "version=0.7.7\n",
             "commit=a45eea0f8018a427559b236e70d9c4165bebef39\n",
@@ -687,7 +687,7 @@ async fn proof_route_signs_over_https_trusted_proxy_and_enforces_durable_one_sho
         resp.headers()
             .get("x-orbit-bundle-id")
             .and_then(|v| v.to_str().ok()),
-        Some("com.nckrtl.conn-server")
+        Some("dev.hardimpact.conn.server")
     );
     assert_eq!(
         resp.headers()

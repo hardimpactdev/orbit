@@ -86,8 +86,20 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/schedule-runs/{run}/complete",
         schedule_runs::complete,
     );
+    route.post(
+        "schedule-run:publish",
+        "/schedule-runs/{run}/publish",
+        schedule_runs::publish,
+    );
+    route.post(
+        "schedule-run:repair",
+        "/schedule-runs/{run}/repair",
+        schedule_runs::repair::repair,
+    );
     // Only what runs the workflow knows how it ended.
     route.http_only("schedule-run:complete");
+    route.http_only("schedule-run:publish");
+    route.http_only("schedule-run:repair");
     route.post(
         "instance:mailpit:setup",
         "/instances/{instance}/mailpit/setup",

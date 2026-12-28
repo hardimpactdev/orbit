@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use orbit_agent_tools::agent_install::{self, launchd, swap};
+use orbit_proto::bulk::{Carrier, HUB_KEY_PARAM};
 use orbit_proto::host_link::DevicesOrder;
 use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::rpc::{self, ManagerScan, ScanState, ToolScanReply};
@@ -41,10 +42,13 @@ use crate::orders::{
 use orbit_agent::conn_guest::host::{ConnServerCli, HostSystem, LiveHost};
 use orbit_agent::conn_guest::{GuestInstances, IssueParams};
 use orbit_agent::conn_relay::{Access, Relay, Session};
+use orbit_agent::lane::{HubKey, Lane};
 
 pub struct MacContext {
     pub node: String,
     pub state_dir: String,
+    /// The Hub's public key this Mac pinned. An order may pin the first one.
+    pub(crate) hub_key: HubKey,
     pub primary_user: Option<String>,
     pub started_at: DateTime<Utc>,
     pub sync: Arc<MacSync>,
@@ -911,6 +915,13 @@ fn dispatch_order_with(
     let run_id = Uuid::new_v4();
     match kind {
         action::NODE_CONVERGE => {
+            // Before anything on the Mac changes: an order of another Hub does nothing here.
+            if let Err(error) = ctx
+                .hub_key
+                .pin_ordered(params, |key| config::save_hub_key(&ctx.state_dir, key))
+            {
+                return ActionResult::failure(run_id, error);
+            }
             // The Hub's approved provider CLIs: the next state tick activates them ([`super::providers::converge`]).
             if let Some(set) = params.get("provider_clis").filter(|set| !set.is_null()) {
                 // A state tick that is activating the held set finishes first. It then neither switches back to a
@@ -936,14 +947,15 @@ fn dispatch_order_with(
                     );
                 }
             }
-            // An order for the provider CLIs alone carries no settings and leaves Remote Control as it is.
-            let applied =
-                if params.get("provider_clis").is_some() && params.get("settings").is_none() {
-                    Ok(())
-                } else {
-                    ctx.remote_control
-                        .reconcile(&macos_app_install_env(ctx), Some(params))
-                };
+            // An order for the Hub's key or the provider CLIs alone carries no settings and leaves Remote Control as it is.
+            let other_work =
+                params.get("provider_clis").is_some() || params[HUB_KEY_PARAM].is_string();
+            let applied = if other_work && params.get("settings").is_none() {
+                Ok(())
+            } else {
+                ctx.remote_control
+                    .reconcile(&macos_app_install_env(ctx), Some(params))
+            };
             match applied {
                 Ok(()) => {
                     ActionResult::success(run_id, json!({"state":ctx.fast_baseline_node_state()}))
@@ -2160,14 +2172,55 @@ async fn swap_when_drained<E: std::fmt::Display>(
     }
 }
 
+/// What the Hub names to carry the artifact that `artifact`, a part of an order's params, describes. The Hub names the bulk
+/// lane only to a Mac that announced it and reported the Hub's own key as its pin, so an order that names nothing keeps
+/// its way over NATS. A member that does not read is refused with the rest of the order.
+fn carrier_of(artifact: &Value) -> Carrier {
+    Carrier::deserialize(&artifact[Carrier::PARAM]).unwrap_or_default()
+}
+
 /// Platform hooks for macOS orders on the shared [`OrderConsumer`].
 struct MacOrderHandler {
     client: async_nats::Client,
     prefix: String,
+    lane: Arc<Lane>,
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
     shutdown: Arc<Notify>,
     in_flight: InFlight,
+}
+
+impl MacOrderHandler {
+    /// Where an `instance.task_export` with `params` sends its bundle.
+    fn bundle_sink(&self, params: &Value) -> Box<dyn vmpal::BundleSink + Send> {
+        match carrier_of(params) {
+            Carrier::Nats => Box::new(vmpal::JetStreamSink {
+                client: self.client.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                prefix: self.prefix.clone(),
+                node: self.ctx.node.clone(),
+            }),
+            Carrier::Bulk => Box::new(vmpal::LaneSink(Arc::clone(&self.lane))),
+        }
+    }
+
+    /// Where an order with `params` reads the input it names and writes its output.
+    fn signing_objects(&self, params: &Value) -> Box<dyn app_sign::ObjectChannel + Send> {
+        let (prefix, node) = (self.prefix.clone(), self.ctx.node.clone());
+        match carrier_of(&params["input"]) {
+            Carrier::Nats => Box::new(app_sign::JetStreamObjectChannel {
+                client: self.client.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                prefix,
+                node,
+            }),
+            Carrier::Bulk => Box::new(app_sign::LaneObjectChannel {
+                lane: Arc::clone(&self.lane),
+                prefix,
+                node,
+            }),
+        }
+    }
 }
 
 impl OrderHandler for MacOrderHandler {
@@ -2316,18 +2369,8 @@ impl OrderHandler for MacOrderHandler {
             .await;
         }
         let ctx = Arc::clone(&self.ctx);
-        let sink = vmpal::JetStreamSink {
-            client: self.client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            prefix: self.prefix.clone(),
-            node: ctx.node.clone(),
-        };
-        let signing_objects = app_sign::JetStreamObjectChannel {
-            client: self.client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            prefix: self.prefix.clone(),
-            node: ctx.node.clone(),
-        };
+        let sink = self.bundle_sink(&request.params);
+        let signing_objects = self.signing_objects(&request.params);
         let credentials =
             orbit_ai_forwarder::CredentialClient::new(self.client.clone(), &self.prefix, &ctx.node);
         let signing_controls = app_sign::RunControls {
@@ -2348,8 +2391,8 @@ impl OrderHandler for MacOrderHandler {
                     &ctx,
                     &kind,
                     &params,
-                    Some(&sink),
-                    Some(&signing_objects),
+                    Some(&*sink),
+                    Some(&*signing_objects),
                     Some(&credentials),
                     signing_controls,
                 );
@@ -2453,6 +2496,7 @@ impl OrderHandler for MacOrderHandler {
 pub async fn run_orders(
     client: async_nats::Client,
     prefix: String,
+    lane: Arc<Lane>,
     seal: Arc<SealKey>,
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
@@ -2474,6 +2518,7 @@ pub async fn run_orders(
         handler: MacOrderHandler {
             client,
             prefix: prefix.clone(),
+            lane,
             ctx,
             changed,
             shutdown,
@@ -2506,6 +2551,7 @@ fn cleanup_and_stop(state_dir: &str) {
     let _ = std::fs::remove_file(config::config_path(state_dir));
     let _ = std::fs::remove_file(config::managed_cache_path(state_dir));
     let _ = std::fs::remove_dir_all(journal_dir(state_dir));
+    let _ = std::fs::remove_dir_all(Path::new(state_dir).join("transfers"));
     if host::is_root() {
         let _ = Command::new("launchctl")
             .args(["bootout", &format!("system/{}", launchd::unit())])
@@ -2533,6 +2579,7 @@ pub(super) mod tests {
         let lan_peers_trigger = wireguard.tunnel_up_notify();
         MacContext {
             node: "mac".into(),
+            hub_key: HubKey::default(),
             sync,
             state_dir,
             primary_user: None,
@@ -2791,6 +2838,172 @@ pub(super) mod tests {
         assert_eq!(load_approved(dir.path()), Some(set));
         // Without the set, missing settings stay an error.
         assert!(!dispatch_order(&ctx, action::NODE_CONVERGE, &json!({"roles": []})).ok);
+    }
+
+    /// A Mac nobody configured pins the first Hub key an order brings, tells the Hub, and holds it across a restart. An
+    /// order of another Hub changes nothing at all.
+    #[test]
+    fn a_key_only_converge_pins_the_hub_key_and_another_hub_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().display().to_string();
+        std::fs::write(
+            config::config_path(&state_dir),
+            br#"{"node":"mac","nats_url":"nats://10.6.0.1:4222"}"#,
+        )
+        .unwrap();
+        // What each start of the daemon does with the stored config.
+        let start = || {
+            let mut ctx = ctx();
+            ctx.state_dir.clone_from(&state_dir);
+            ctx.hub_key = config::load(&state_dir).unwrap().pinned_hub_key();
+            ctx
+        };
+        let (one, two) = ("A".repeat(43), format!("B{}", "A".repeat(42)));
+        let order = |key: &Value| json!({"roles": [], "full": false, "hub_public_key": key});
+
+        let first = start();
+        assert_eq!(first.hub_key.text(), None);
+        for bad in [json!("short"), json!(7)] {
+            let refused = dispatch_order(&first, action::NODE_CONVERGE, &order(&bad));
+            assert_eq!(refused.error_code.as_deref(), Some("hub_key.invalid"));
+        }
+        assert_eq!(first.hub_key.text(), None);
+        let pinned = dispatch_order(&first, action::NODE_CONVERGE, &order(&json!(one)));
+        assert!(pinned.ok, "{pinned:?}");
+        assert_eq!(first.hub_key.text().as_ref(), Some(&one));
+
+        let approved = orbit_proto::provider_cli::ApprovedSet::core();
+        for ctx in [first, start()] {
+            assert_eq!(ctx.hub_key.text().as_ref(), Some(&one));
+            assert!(dispatch_order(&ctx, action::NODE_CONVERGE, &order(&json!(one))).ok);
+            let mut other = order(&json!(two));
+            other["provider_clis"] = json!(approved);
+            let refused = dispatch_order(&ctx, action::NODE_CONVERGE, &other);
+            assert_eq!(refused.error_code.as_deref(), Some("hub_key.mismatch"));
+            assert_eq!(orbit_agent::provider_cli::load_approved(dir.path()), None);
+        }
+        let stored = config::load(&state_dir).unwrap();
+        assert_eq!(stored.hub_public_key, Some(one));
+        assert_eq!(stored.nats_url.as_deref(), Some("nats://10.6.0.1:4222"));
+    }
+
+    /// The Hub gates its orders on both, and on the pin the Mac reports beside them.
+    #[test]
+    fn a_mac_announces_the_pin_and_the_lane() {
+        let state = serde_json::to_value(ctx().fast_baseline_node_state()).unwrap();
+        let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
+        assert!(known.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY));
+        assert!(known.supports(orbit_proto::BULK_LANE_CAPABILITY));
+    }
+
+    /// Archives and bundles take the carrier their order names. An order that names none, which is every order until the
+    /// Mac reported its pin, goes over NATS and never touches the lane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_order_moves_its_artifacts_over_the_carrier_it_names() {
+        use orbit_bulk::staging::Stored;
+        use orbit_proto::instance_publish::{Export, TaskCheckout};
+        use orbit_proto::macos_signing::{InputArchive, ObjectKey, Sha256Hex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::super::test_hub::TestHub::serve(dir.path());
+        let stored = hub.keep("sign-in-0000001", b"unsigned");
+        // No broker listens there: what goes over NATS fails, and fast.
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .request_timeout(Some(Duration::from_millis(100)))
+            .connect("nats://127.0.0.1:9")
+            .await
+            .unwrap();
+        let handler = |node: &str, hub_key: Option<[u8; 32]>| {
+            let mut ctx = ctx();
+            ctx.node = node.into();
+            MacOrderHandler {
+                client: client.clone(),
+                prefix: "orbit".into(),
+                lane: hub.lane(node, HubKey::new(hub_key), &dir.path().join(node)),
+                ctx: Arc::new(ctx),
+                changed: Arc::default(),
+                shutdown: Arc::default(),
+                in_flight: InFlight::default(),
+            }
+        };
+        let sign = |carrier| {
+            let input = InputArchive {
+                object: ObjectKey::parse("sign-in-0000001").unwrap(),
+                sha256: Sha256Hex::parse(&stored.sha256).unwrap(),
+                bytes: stored.bytes,
+                carrier,
+            };
+            json!({"input": input})
+        };
+        let export = |carrier| {
+            let commit = || serde_json::from_value(json!("a".repeat(40))).unwrap();
+            json!(Export {
+                checkout: TaskCheckout {
+                    instance_id: 7,
+                    branch: "task".into(),
+                    commit: commit(),
+                },
+                object: Uuid::nil(),
+                base: commit(),
+                carrier,
+            })
+        };
+        let download = async |handler: &MacOrderHandler, carrier, to: &str| {
+            let objects = handler.signing_objects(&sign(carrier));
+            assert_eq!(
+                objects.out_bucket(),
+                format!("orbit-out-{}", handler.ctx.node)
+            );
+            let (to, expected): (_, Stored) = (dir.path().join(to), stored.clone());
+            let read = move || objects.download("sign-in-0000001", &to, &expected);
+            tokio::task::spawn_blocking(read).await.unwrap()
+        };
+
+        let pinned = handler("mini", Some(hub.key()));
+        let error = download(&pinned, Carrier::Nats, "nats.zip")
+            .await
+            .unwrap_err();
+        assert!(error.contains("object relay"), "{error}");
+        assert_eq!(hub.asked(), 0);
+        for former in [export(Carrier::Nats), json!({}), Value::Null] {
+            assert_eq!(carrier_of(&former), Carrier::Nats, "{former}");
+        }
+
+        let answer = download(&pinned, Carrier::Bulk, "bulk.zip").await;
+        assert_eq!(answer, Ok((stored.bytes, stored.sha256.clone())));
+        let path = dir.path().join("bulk.zip");
+        assert_eq!(std::fs::read(&path).unwrap(), b"unsigned");
+        assert_eq!(pinned.lane.received().names().unwrap(), [""; 0]);
+        let objects = pinned.signing_objects(&sign(Carrier::Bulk));
+        let sink = pinned.bundle_sink(&export(Carrier::Bulk));
+        let sent = tokio::task::spawn_blocking(move || {
+            sink.upload("bundle-1", b"bundle").unwrap();
+            // An output past its limit is refused before the Hub hears of it.
+            assert!(objects.upload("sign-out-0000002", &path, 7).is_err());
+            objects.upload("sign-out-0000001", &path, 8)
+        });
+        assert_eq!(
+            sent.await.unwrap(),
+            Ok((stored.bytes, stored.sha256.clone()))
+        );
+        assert_eq!(hub.kept("sign-out-0000001").unwrap(), b"unsigned");
+        assert_eq!(hub.kept("sign-out-0000002"), None);
+        assert_eq!(hub.kept("bundle-1").unwrap(), b"bundle");
+
+        // Neither a Mac without a pin nor one that trusts another Hub takes a ticket, and the export says which it was.
+        for (node, hub_key, code) in [
+            ("nick", None, "bulk.hub_key_missing"),
+            ("studio", Some([9; 32]), "bulk.ticket_invalid"),
+        ] {
+            let handler = handler(node, hub_key);
+            let error = download(&handler, Carrier::Bulk, node).await.unwrap_err();
+            assert!(error.contains(code), "{error}");
+            let sink = handler.bundle_sink(&export(Carrier::Bulk));
+            let sent = tokio::task::spawn_blocking(move || sink.upload("bundle-2", b"bundle"));
+            assert_eq!(sent.await.unwrap().unwrap_err().code(), code);
+        }
+        assert_eq!(hub.kept("bundle-2"), None);
     }
 
     #[test]
@@ -3409,7 +3622,7 @@ pub(super) mod tests {
                 &self,
                 _: &str,
                 _: &std::path::Path,
-                _: u64,
+                _: &orbit_bulk::staging::Stored,
             ) -> Result<(u64, String), String> {
                 panic!("object download must not run when host state is refused");
             }
@@ -3560,6 +3773,7 @@ pub(super) mod tests {
         let ctx = MacContext {
             node: "nick".into(),
             state_dir,
+            hub_key: HubKey::default(),
             primary_user: None,
             started_at: Utc::now(),
             sync,
@@ -3814,7 +4028,7 @@ pub(super) mod tests {
             !report
                 .tools
                 .get("orbit")
-                .is_some_and(|m| m.contains_key("commander"))
+                .is_some_and(|m| m.contains_key("conn"))
         );
 
         // Simulate `macos.app_install` installing Conn.app right before a network event.
@@ -3824,7 +4038,7 @@ pub(super) mod tests {
         let mut dict = plist::Dictionary::new();
         dict.insert(
             "CFBundleIdentifier".into(),
-            plist::Value::String("com.example.commander".into()),
+            plist::Value::String("dev.hardimpact.conn".into()),
         );
         dict.insert(
             "OrbitSourceCommit".into(),
@@ -3842,7 +4056,7 @@ pub(super) mod tests {
             orbit_map.get("orbit-agent").map(String::as_str),
             Some("1111111111111111111111111111111111111111")
         );
-        assert_eq!(orbit_map.get("commander").map(String::as_str), Some(commit));
+        assert_eq!(orbit_map.get("conn").map(String::as_str), Some(commit));
 
         // Baseline report WITHOUT drift_scan capability must not scan /Applications on refresh.
         let mut baseline = c.fast_baseline_node_state();
@@ -3851,7 +4065,7 @@ pub(super) mod tests {
             !baseline
                 .tools
                 .get("orbit")
-                .is_some_and(|m| m.contains_key("commander")),
+                .is_some_and(|m| m.contains_key("conn")),
             "baseline without drift_scan should not scan /Applications"
         );
     }

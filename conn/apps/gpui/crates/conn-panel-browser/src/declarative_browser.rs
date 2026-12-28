@@ -16,7 +16,7 @@
 //! history/new-tab page, `preview_host`, and macOS Annotator hit-testing).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -787,11 +787,15 @@ impl DeclarativeBrowserPanel {
             .visible
             .then_some(self.active_surface_id.as_deref())
             .flatten();
-        let parked = self
-            .surfaces_by_use
+        // A page with typed text stays: only its page holds the text.
+        let typed: HashSet<&str> = self
+            .surfaces
             .iter()
-            .filter(|sid| Some(sid.as_str()) != shown)
-            .count();
+            .filter(|(_, entry)| entry.browser.read(cx).has_unsaved_text())
+            .map(|(sid, _)| sid.as_str())
+            .collect();
+        let goes = |sid: &str| Some(sid) != shown && !typed.contains(sid);
+        let parked = self.surfaces_by_use.iter().filter(|sid| goes(sid)).count();
         let over = parked.saturating_sub(MAX_PARKED_SURFACES);
         if over == 0 {
             return;
@@ -799,7 +803,7 @@ impl DeclarativeBrowserPanel {
         let evicted: Vec<String> = self
             .surfaces_by_use
             .iter()
-            .filter(|sid| Some(sid.as_str()) != shown)
+            .filter(|sid| goes(sid))
             .take(over)
             .cloned()
             .collect();
@@ -809,7 +813,7 @@ impl DeclarativeBrowserPanel {
                 continue;
             };
             let page = entry.browser.read(cx);
-            let (url, title) = (page.page_url(), page.tab_title());
+            let (url, title) = (page.saved_url(), page.tab_title());
             drop(entry);
             self.queue_surface_url(&sid, url, Navigation::Restore);
             self.parked_titles.insert(sid, title);
@@ -1125,6 +1129,20 @@ impl DeclarativeBrowserPanel {
                     .flatten()
             })
             .map(|entry| &entry.browser)
+    }
+
+    /// Tab `tab_id`'s browser, once its page was made.
+    #[must_use]
+    pub fn tab_browser(&self, tab_id: BrowserTabId) -> Option<&Entity<BrowserPanel>> {
+        let surface = self.tab_surfaces.get(&tab_id)?;
+        self.surfaces.get(surface).map(|entry| &entry.browser)
+    }
+
+    /// The address that waits for tab `tab_id`'s page.
+    #[must_use]
+    pub fn waiting_url(&self, tab_id: BrowserTabId) -> Option<(&str, Navigation)> {
+        let (url, source) = self.pending_tab_urls.get(&tab_id)?;
+        Some((url, *source))
     }
 
     /// Every Browser tab with a live browser, and that browser (an update handover's pages).

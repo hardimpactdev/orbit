@@ -38,7 +38,7 @@ pub struct Release {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    /// The promoted release manifest entry this pin was taken from (`technician`, `linux-x86_64`), which the agent
+    /// The promoted release manifest entry this pin was taken from (`agent`, `linux-x86_64`), which the agent
     /// checks before activating the binary. Pins from before it, and manual pins, have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<Box<ReleaseManifest>>,
@@ -48,7 +48,7 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseManifest {
-    /// The entry's component, such as `technician`.
+    /// The entry's component, such as `agent`.
     pub component: String,
     /// The entry's platform, such as `linux-x86_64` or `darwin-arm64`.
     pub platform: String,
@@ -1668,6 +1668,134 @@ mod orbit_app_tests {
         assert_eq!(released, 2);
         assert_eq!(tdb::get(sta.id).await.unwrap().unwrap().status, "installed");
         assert_eq!(tdb::get(extra.id).await.unwrap().unwrap().status, "pending");
+    }
+
+    /// Every Mac's rows take their present packages and names. A Mac that has both rows keeps the present one with the newer
+    /// install, whichever row that is on, and a pin on either. Rows of other apps and devices stay.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn mac_app_rows_take_their_present_packages_without_conflicts() {
+        const RENAME: &str = "2026_12_28_110000_mac_app_names";
+        let [former_conn, former_server] = ["commander", "station"];
+        let older = Utc::now() - chrono::TimeDelta::hours(2);
+        let newer = older + chrono::TimeDelta::hours(1);
+        let [c1, c2, c3] = ["a", "b", "c"].map(|c| c.repeat(40));
+        for (node, platform) in [
+            ("only-former", "macos"),
+            ("former-newer", "macos"),
+            ("present-newer", "macos"),
+            ("never-installed", "macos"),
+            ("phone", "ios"),
+        ] {
+            db::insert_node(node, "10.44.0.21", &[], older)
+                .await
+                .unwrap();
+            db::sql("UPDATE nodes SET platform = ?2 WHERE name = ?1")
+                .unwrap()
+                .bind(node)
+                .bind(platform)
+                .statement()
+                .await
+                .unwrap();
+        }
+        // Enrolls `package` on `node`, installed at each of `installs`.
+        let seed = async |node: &str, package: &str, name, installs: &[(&str, _)]| {
+            let tool = tdb::ensure_orbit_app_enrolled(node, package, name, older)
+                .await
+                .unwrap();
+            for (commit, at) in installs {
+                tdb::mark_orbit_app_installed(tool.id, commit, None, false, *at)
+                    .await
+                    .unwrap();
+            }
+            tool.id
+        };
+        let pin = async |id: i64| {
+            db::sql("UPDATE tools SET pinned = 1 WHERE id = ?1")
+                .unwrap()
+                .bind(id)
+                .statement()
+                .await
+                .unwrap();
+        };
+        let former_name = Some("Former name");
+        let conn = seed(
+            "only-former",
+            former_conn,
+            Some("Former name"),
+            &[(&c1, older), (&c2, newer)],
+        )
+        .await;
+        let server = seed("only-former", former_server, former_name, &[(&c3, older)]).await;
+        seed("only-former", "orbit", Some("Orbit"), &[(&c1, older)]).await;
+        seed(
+            "former-newer",
+            former_conn,
+            None,
+            &[(&c1, older), (&c2, newer)],
+        )
+        .await;
+        let present = seed("former-newer", "conn", None, &[(&c3, older)]).await;
+        pin(present).await;
+        pin(seed("present-newer", former_server, former_name, &[(&c1, older)]).await).await;
+        seed("present-newer", "conn_server", None, &[(&c3, newer)]).await;
+        seed("never-installed", former_conn, None, &[(&c1, older)]).await;
+        seed("never-installed", "conn", None, &[]).await;
+        seed("phone", former_conn, Some("Former name"), &[(&c1, older)]).await;
+
+        let rows = async || {
+            tdb::list_orbit_apps()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| {
+                    let installed = t.installed_version.unwrap_or_default();
+                    (
+                        (t.node, t.package, t.display_name.unwrap_or_default()),
+                        (t.status, installed, t.previous_version, t.pinned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let row = |node: &str,
+                   package: &str,
+                   name: &str,
+                   installed: &str,
+                   previous: Option<&str>,
+                   pinned| {
+            (
+                (node.to_owned(), package.to_owned(), name.to_owned()),
+                (
+                    "installed".to_owned(),
+                    installed.to_owned(),
+                    previous.map(str::to_owned),
+                    pinned,
+                ),
+            )
+        };
+        let (mac, server_name) = ("Conn for Mac", "Conn Server");
+        let expected = [
+            row("former-newer", "conn", mac, &c2, Some(&c1), true),
+            row("never-installed", "conn", mac, &c1, None, false),
+            row("only-former", "conn", mac, &c2, Some(&c1), false),
+            row("only-former", "conn_server", server_name, &c3, None, false),
+            row("only-former", "orbit", "Orbit", &c1, None, false),
+            row("phone", former_conn, "Former name", &c1, None, false),
+            row("present-newer", "conn_server", server_name, &c3, None, true),
+        ];
+        for _ in 0..2 {
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(RENAME)
+                .statement()
+                .await
+                .unwrap();
+            crate::app::migrate().await.unwrap();
+            assert_eq!(rows().await, expected);
+        }
+        // A renamed row is the same row.
+        for (id, package) in [(conn, "conn"), (server, "conn_server")] {
+            assert_eq!(tdb::get(id).await.unwrap().unwrap().package, package);
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

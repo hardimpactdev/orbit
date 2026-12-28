@@ -20,6 +20,9 @@ pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Refusal used when the guest no longer has the reviewed commit checked out on the task branch.
 pub const HEAD_DRIFT: &str = "tasks.head_drift";
 
+/// Refusal of [`VerifyCheckout::clean`] when the checkout has staged, unstaged or untracked changes.
+pub const CHECKOUT_DIRTY: &str = "tasks.checkout_dirty";
+
 /// The requested Git state of the guest checkout.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TaskCheckout {
@@ -29,6 +32,23 @@ pub struct TaskCheckout {
     pub branch: String,
     /// The exact commit the peer reviewed.
     pub commit: Commit,
+}
+
+/// What `instance.task_verify` checks.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VerifyCheckout {
+    #[serde(flatten)]
+    pub checkout: TaskCheckout,
+    /// Also refuse a checkout with changes that are not committed. Only the run of a workflow asks for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
+}
+
+/// The answer to an order with [`VerifyCheckout::clean`]. An agent that does not know the field answers `null`, which
+/// says nothing about the changes, so the Hub takes only this for a clean checkout.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CleanCheckout {
+    pub clean: bool,
 }
 
 /// An export of the reviewed task branch from the host node to the Hub.

@@ -1,0 +1,70 @@
+---
+title: "schedule-run:repair"
+sidebarTitle: "schedule-run:repair"
+openapi: "/openapi.json POST /api/v1/schedule-runs/{run}/repair"
+description: "Hand a run whose change fails the Project's checks to one task that repairs it in the same Instance."
+---
+
+```sh
+curl -s -X POST "$HUB/api/v1/schedule-runs/$RUN/repair" \
+  -H 'Content-Type: application/json' \
+  -d '{"head_commit": "'"$COMMIT"'", "changed_files": ["composer.json", "composer.lock"], "ecosystems": ["composer"],
+       "package_summary": "acme/lib 1.0 -> 2.0", "patch_sha256": "'"$PATCH_SHA256"'", "patch_bytes": 9000,
+       "failed_command": "php artisan test", "exit_code": 1, "sanitized_summary": "Two tests fail.",
+       "evidence_excerpt": "FAILED Tests\\CartTest", "evidence_truncated": false}'
+```
+
+## Behavior
+
+- **Authentication**: The caller needs access to the Hub itself: the serving host, or a grant to it. A grant to the Instance's node is not enough, and a call an Instance makes through its host is refused.
+- **Target**: A `running` run of a Project schedule with `target_kind: "workflow"` whose Instance has a new commit. See [Workflows outside Orbit](/concepts/schedules#workflows-outside-orbit).
+- **Execution**: The Hub checks the checkout and creates one automated [task](/concepts/tasks) in the run's own Instance, which already has the whole change. The run is `handed_off` and names the task in `task_id`. The task then runs, is reviewed and opens its pull request as every other task, from the Instance's own branch and with the Hub's default task models.
+- **One owner**: Of a repair, a [publication](/api/schedule-run/publish), a [completion](/api/schedule-run/complete) and the run's deadline, the first one gets the run. A repair that comes second creates no task and leaves the Instance alone.
+- **Retry**: A run that is `handed_off` answers the same task again, whatever the request says.
+- **End**: The run stays `running` while the task is open, so `concurrency: "forbid"` skips the next one. It ends with the task: `succeeded` when the task was completed, else `failed`. The task's end destroys the Instance.
+
+This endpoint is HTTP only and has no MCP tool.
+
+## Request
+
+Unknown fields are refused with `422 validation.failed`. The Hub redacts recognized credentials and the Instance's environment values in every text. Do not send secrets.
+
+| Field | Description |
+| --- | --- |
+| `head_commit` | The full SHA of the commit that the Instance has checked out on its own branch, without other changes. |
+| `changed_files` | The changed paths: at most 10,000, each at most 4,096 bytes. |
+| `patch_sha256`, `patch_bytes` | The SHA-256 digest and the size of the change. |
+| `failed_command` | The command that failed, at most 8,192 bytes. |
+| `exit_code` | Its exit status, or `null` when it has none. Optional. |
+| `sanitized_summary` | What failed, at most 65,536 bytes. |
+| `evidence_excerpt` | Output of the command, at most 262,144 bytes. Optional. |
+| `evidence_truncated` | Whether the excerpt leaves out a part of the output. Optional, default `false`. |
+| `ecosystems` | At most 16 names, such as `composer` or `npm`. Optional. |
+| `package_summary` | What was upgraded, at most 65,536 bytes. Optional. |
+
+The task's brief has at most 8,000 characters, so it keeps the start of each long text and marks the cut: 30 changed files, 600 characters of `package_summary`, 1,200 of `sanitized_summary` and up to 2,600 of `evidence_excerpt`. The change itself is not in the brief and never cut.
+
+## Flow
+
+<div className="flow-at" data-chart="schedule-run/repair"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to the Hub itself. |
+| `403` | `instance_caller.refused` | The call names an Instance as its caller. |
+| `404` | `not_found` | No run has this ID. |
+| `409` | `workflow.run_required` | The run belongs to a `command`, an `operation` or a `task`. |
+| `409` | `workflow.run_unclaimed` | The run is still `queued`. [Claim it](/api/instance/create) first. |
+| `409` | `workflow.run_owned` | The run is being published. |
+| `409` | `workflow.run_ended` | The run has ended, or is ending, or its deadline has passed. |
+| `409` | `workflow.instance_unavailable`, `tasks.instance_unavailable` | The run has no active, awake, restricted Linux Instance on its own branch. |
+| `409` | `tasks.head_drift` | The Instance does not have `head_commit` checked out on its branch. |
+| `409` | `tasks.checkout_dirty` | The checkout has changes that are not committed. The run is still `running`; commit or remove them and repeat the request. |
+| `409` | `extension.disabled` | Tasks is off. |
+| `422` | `validation.failed` | A field is missing, unknown or outside its bounds. |
+| `422` | `workflow.nothing_to_repair` | `head_commit` is the commit the Instance started from. |
+| `422` | `tasks.github_app_required` | The Project does not use the GitHub App. |
+| `503` | `workflow.checkout_unavailable` | The node could not check the Instance, or its Orbit Agent is too old to check for changes. The run is still `running`; repeat the request. |
+| `500` | `internal` | Internal Hub error. |

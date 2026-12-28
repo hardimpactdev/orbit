@@ -83,6 +83,7 @@ mod sidebar_keys;
 mod status_badges;
 mod terminal_environment;
 mod theme_boot;
+mod thread_tabs;
 mod timeline;
 
 const TEST_WINDOW_WIDTH: f32 = 1440.0;

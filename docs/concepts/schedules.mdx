@@ -39,12 +39,17 @@ A run goes through these steps, shown as its `lifecycle_phase` in [`project:sche
 
 1. **`queued`**: the Hub recorded the run, at a calendar time or by [`project:schedule:run`](/api/project-schedule/run). Nobody has claimed it.
 2. **`running`**: [`instance:create`](/api/instance/create) with `restricted: true` and `schedule_run_id` claimed it. The run has a restricted Linux Instance of its own, and [`instance:exec`](/api/instance/exec) works in it.
-3. **`cleaning_up`**: [`schedule-run:complete`](/api/schedule-run/complete) said how it ended, or it passed its deadline. The Hub stops the commands and destroys the Instance.
-4. **`terminal`**: the node confirmed that the Instance is gone.
+3. **`publishing`**: [`schedule-run:publish`](/api/schedule-run/publish) gave the Hub a commit to publish. A run without a result to publish skips this step.
+4. **`cleaning_up`**: the pull request has the commit, the publication failed for good, [`schedule-run:complete`](/api/schedule-run/complete) said how the run ended, or it passed its deadline. The Hub stops the commands and destroys the Instance.
+5. **`terminal`**: the node confirmed that the Instance is gone.
 
-`publishing` (the Hub publishes the run's branch) and `handed_off` (a repair task owns the Instance) are reserved. A run has one owner at a time, so a deadline never destroys the Instance of a run that is being published or repaired.
+Instead of 3 and 4, a run can be **`handed_off`**: its change fails the Project's checks, and [`schedule-run:repair`](/api/schedule-run/repair) gave it to one automated task that repairs it in the same Instance. The task then owns the Instance, and its end destroys it. The run stays `running` until then, also past its deadline, and ends `succeeded` when the task was completed, else `failed`. The task opens its own pull request.
 
-`timeout_seconds` counts twice: a `queued` run ends with `workflow.queue_timeout` when nobody claims it in that time, and a claimed run ends with `workflow.timeout` when it does not end in that time. With `concurrency: "forbid"`, a run is open until its Instance is gone, also while the node is unreachable and the Hub keeps trying.
+A run has one owner at a time, so a deadline never destroys the Instance of a run that is being published or repaired.
+
+All runs of a Project schedule share one pull request, from its `publish_branch` to the default branch. The Hub pushes the commit and opens or updates the pull request itself, with its GitHub App, so no credential enters the Instance. It replaces only the commit it last published there for the same Project schedule, and only while that pull request is open. Otherwise the run fails and the branch stays as it is, so delete the branch when you merge or close the pull request. When GitHub or the node cannot be reached, the Hub tries again by itself for about half an hour, also after a restart and when the caller is gone.
+
+`timeout_seconds` counts twice: a `queued` run ends with `workflow.queue_timeout` when nobody claims it in that time, and a claimed run ends with `workflow.timeout` when it does not end in that time. With `concurrency: "forbid"`, a run is open until its Instance is gone or its repair task has ended, also while the node is unreachable and the Hub keeps trying.
 
 If the Hub stops in the middle of a claim, it looks for the Instance by the name that it reserved on the run. It destroys only an Instance that is certainly the run's: restricted, in the same Project, made after the claim, and named by no other run and no task.
 

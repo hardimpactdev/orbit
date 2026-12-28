@@ -3,8 +3,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use orbit_proto::managed;
+use orbit_agent::lane::{HubKey, mismatch};
+use orbit_proto::bulk::parse_hub_key;
+use orbit_proto::{ActionError, managed};
 use serde::{Deserialize, Serialize};
 
 /// Explicit opt-in configuration for native macOS CI Scale Set execution (`nick` only, default off).
@@ -37,6 +40,10 @@ pub struct SavedConfig {
     pub subject_prefix: Option<String>,
     #[serde(default)]
     pub primary_user: Option<String>,
+    /// The Hub's ed25519 public key this Mac pinned, unpadded base64url. A Mac enrolled before it has none until its
+    /// next converge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_public_key: Option<String>,
     #[serde(default = "default_true")]
     pub auto_maintain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,9 +57,23 @@ impl Default for SavedConfig {
             nats_url: None,
             subject_prefix: None,
             primary_user: None,
+            hub_public_key: None,
             auto_maintain: true,
             ci_scaleset: None,
         }
+    }
+}
+
+impl SavedConfig {
+    /// The Hub key this Mac pinned. A stored key that is malformed counts as none, which keeps the agent and its tunnel
+    /// up, and [`save_hub_key`] never replaces it.
+    pub fn pinned_hub_key(&self) -> HubKey {
+        let stored = self.hub_public_key.as_deref();
+        let key = stored.and_then(parse_hub_key);
+        if stored.is_some() && key.is_none() {
+            tracing::error!("the pinned Hub public key in config.json is malformed");
+        }
+        HubKey::new(key)
     }
 }
 
@@ -97,6 +118,56 @@ pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))
+}
+
+/// One writer of the config file at a time: an order pins the Hub's key while Orbit.app changes a setting.
+static WRITES: Mutex<()> = Mutex::new(());
+
+fn writes() -> MutexGuard<'static, ()> {
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Refuses `key` when `stored` pins anything else.
+fn refuse_another(stored: &SavedConfig, key: &str) -> Result<(), ActionError> {
+    match stored.hub_public_key.as_deref() {
+        Some(held) if parse_hub_key(held) != parse_hub_key(key) => Err(mismatch()),
+        _ => Ok(()),
+    }
+}
+
+/// Stores the Hub's public key `key` in the config file and leaves its other settings as they are.
+///
+/// # Errors
+/// `hub_key.mismatch` when the file pins another key, which stays, or `hub_key.save_failed`.
+pub fn save_hub_key(state_dir: &str, key: &str) -> Result<(), ActionError> {
+    let failed = |error: String| ActionError::coded("hub_key.save_failed", error);
+    let _guard = writes();
+    let mut cfg = load(state_dir).map_err(|e| failed(format!("{e:#}")))?;
+    refuse_another(&cfg, key)?;
+    cfg.hub_public_key = Some(key.to_owned());
+    save(state_dir, &cfg).map_err(failed)
+}
+
+/// Stores `cfg`, a setting the daemon changed or its enrollment, and answers it with the Hub key the file pins: a converge
+/// may have pinned that after the daemon read the file. `before` runs once nothing stands in the way.
+///
+/// # Errors
+/// `cfg` names another key than the file, which stays as it is, or nothing could be written.
+pub fn save_settings(
+    state_dir: &str,
+    mut cfg: SavedConfig,
+    before: impl FnOnce() -> Result<(), String>,
+) -> Result<SavedConfig, String> {
+    let _guard = writes();
+    let stored = load(state_dir).map_err(|e| format!("{e:#}"))?;
+    if let Some(key) = &cfg.hub_public_key {
+        refuse_another(&stored, key).map_err(|e| e.to_string())?;
+    } else {
+        cfg.hub_public_key = stored.hub_public_key;
+    }
+    before()?;
+    save(state_dir, &cfg)?;
+    Ok(cfg)
 }
 
 pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
@@ -157,6 +228,57 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{second}\n"));
         assert_eq!(mode(path), 0o600);
         assert_eq!(fs::read_dir(state_dir).unwrap().count(), 2);
+    }
+
+    /// A Mac enrolled before the key keeps every setting when a converge pins it, and the pin is there after a restart.
+    #[test]
+    fn a_former_config_takes_the_first_hub_key_and_never_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let former = br#"{"node":"mini","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit","primary_user":"nick","auto_maintain":false,"ci_scaleset":{"enabled":true}}"#;
+        fs::write(config_path(state_dir), former).unwrap();
+        let before = load(state_dir).unwrap();
+        assert_eq!(before.hub_public_key, None);
+        assert_eq!(before.pinned_hub_key().get(), None);
+
+        let (one, two) = ("A".repeat(43), format!("B{}", "A".repeat(42)));
+        let pinned = SavedConfig {
+            hub_public_key: Some(one.clone()),
+            ..before.clone()
+        };
+        for _ in 0..2 {
+            save_hub_key(state_dir, &one).unwrap();
+            assert_eq!(load(state_dir).unwrap(), pinned);
+        }
+        assert_eq!(load(state_dir).unwrap().pinned_hub_key().text(), Some(one));
+        let error = save_hub_key(state_dir, &two).unwrap_err();
+        assert_eq!(error.code(), "hub_key.mismatch");
+        assert_eq!(load(state_dir).unwrap(), pinned);
+
+        // The daemon read its settings before the pin: storing one of them keeps the key.
+        let changed = SavedConfig {
+            auto_maintain: true,
+            ..before.clone()
+        };
+        let stored = save_settings(state_dir, changed, || Ok(())).unwrap();
+        assert_eq!(
+            (stored.auto_maintain, &stored.hub_public_key),
+            (true, &pinned.hub_public_key)
+        );
+        assert_eq!(load(state_dir).unwrap(), stored);
+
+        // A damaged pin is no key, and nothing takes its place.
+        let damaged = SavedConfig {
+            hub_public_key: Some("damaged".into()),
+            ..before
+        };
+        save(state_dir, &damaged).unwrap();
+        assert_eq!(damaged.pinned_hub_key().get(), None);
+        assert_eq!(
+            save_hub_key(state_dir, &two).unwrap_err().code(),
+            "hub_key.mismatch"
+        );
+        assert_eq!(load(state_dir).unwrap(), damaged);
     }
 
     #[test]

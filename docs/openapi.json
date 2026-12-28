@@ -15840,7 +15840,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A run of the `workflow` still has its Instance (`schedule.run_active`). Complete the run with `schedule-run-complete` and wait until it is `terminal`.",
+            "description": "A run of the `workflow` still has its Instance (`schedule.run_active`). Complete the run with `schedule-run-complete`, or end the task that repairs it, and wait until it is `terminal`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -16164,6 +16164,273 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/schedule-runs/{run}/publish": {
+      "post": {
+        "operationId": "schedule-run-publish",
+        "summary": "Publish the run of a workflow",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Publishes the commit that the run's Instance has checked out as the one pull request of the run's `publish_branch`. The Hub pushes it and opens the pull request, or updates the one an earlier run opened, with its GitHub App. Then it destroys the Instance and ends the run `succeeded`. While it publishes, the run is `publishing` and keeps its Instance. When GitHub or the node cannot be reached the answer is `503` with `details.retryable: true`, and the Hub tries again by itself, at most 8 times, whether the request is repeated or not. A draft is marked ready for review. A branch is replaced only while Orbit's own pull request is open on it and it has the commit of the last run that succeeded. Every other one stays as it is. The same `head_commit` again answers a published run as it is; its texts are not replaced. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleRunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "head_commit",
+                  "pr_title",
+                  "pr_body"
+                ],
+                "properties": {
+                  "head_commit": {
+                    "type": "string",
+                    "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
+                    "description": "The full SHA of the commit that the Instance has checked out on its own branch, without other changes. It is not the run's `base_commit`."
+                  },
+                  "pr_title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The title of the pull request, one line. Recognized credentials are redacted."
+                  },
+                  "pr_body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32768,
+                    "description": "The body of the pull request, at most 32768 bytes. Recognized credentials are redacted."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The published run with its `pr_number` and `pr_url`, `cleaning_up` or `terminal`. Read it again with `project-schedule-runs`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectScheduleRun"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The run cannot be published: it is not one of a `workflow` (`workflow.run_required`), nobody claimed it (`workflow.run_unclaimed`), it publishes another commit or a task has it (`workflow.run_owned`), or it has ended or its deadline has passed (`workflow.run_ended`). Or the request does not fit it, and the run stays `running`: `workflow.publish_branch_required`, `workflow.publish_branch_default`, `workflow.instance_unavailable`, `workflow.nothing_to_publish`, `tasks.head_drift`, or `tasks.checkout_dirty` for staged, unstaged or untracked changes. Or the publication failed for good, and the run ends `failed` with the same code: `workflow.publish_branch_conflict` when the branch is not at the commit Orbit last published with its pull request open, `workflow.stale_base` when the default branch no longer has the `base_commit`, `workflow.publish_failed` after the last try, `workflow.publish_branch_default`, `tasks.head_drift` or `tasks.github_app_required`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request data is invalid (`validation.failed`), or the Project reads its repository through the GitHub CLI (`tasks.github_app_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Repeat the request. `workflow.publish_pending`: the run is being published. The Hub tries again at `details.publish_next_retry_at` by itself. `workflow.checkout_unavailable`: the node did not answer or its agent is too old to check for changes, and the run is still `running`. `details.retryable` is `true`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/schedule-runs/{run}/repair": {
+      "post": {
+        "operationId": "schedule-run-repair",
+        "summary": "Repair the run of a workflow in a task",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Hands a run whose change fails the Project's checks to one automated task that repairs it in the run's own Instance, which already has the whole change. The run is `handed_off` and names the task in `task_id`. Its `status` stays `running` until the task ends: `succeeded` when the task was completed, else `failed`. The task owns the Instance from then on, and its end destroys it. Of a repair, a publication, a completion and the deadline, the first one gets the run. One that comes second creates no task. A run that is `handed_off` answers the same task again, whatever the request says. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleRunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "head_commit",
+                  "changed_files",
+                  "patch_sha256",
+                  "patch_bytes",
+                  "failed_command",
+                  "sanitized_summary"
+                ],
+                "properties": {
+                  "head_commit": {
+                    "type": "string",
+                    "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
+                    "description": "The full SHA of the commit that the Instance has checked out on its own branch, without other changes. It is not the run's `base_commit`."
+                  },
+                  "changed_files": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "description": "The changed paths, each at most 4096 bytes. The task's brief lists the first 30."
+                  },
+                  "ecosystems": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "description": "The package ecosystems of the change, such as `composer`."
+                  },
+                  "package_summary": {
+                    "type": "string",
+                    "maxLength": 65536,
+                    "description": "What was upgraded, at most 65536 bytes. Recognized credentials are redacted."
+                  },
+                  "patch_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$",
+                    "description": "The SHA-256 digest of the change."
+                  },
+                  "patch_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The size of the change in bytes."
+                  },
+                  "failed_command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8192,
+                    "description": "The command that failed, at most 8192 bytes. Recognized credentials are redacted."
+                  },
+                  "exit_code": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "description": "The exit status of the command, or `null` when it has none."
+                  },
+                  "sanitized_summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 65536,
+                    "description": "What failed, at most 65536 bytes. Recognized credentials are redacted."
+                  },
+                  "evidence_excerpt": {
+                    "type": "string",
+                    "maxLength": 262144,
+                    "description": "Output of the command, at most 262144 bytes. Recognized credentials are redacted, and the task's brief keeps the start of it."
+                  },
+                  "evidence_truncated": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Whether the excerpt leaves out a part of the output."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The run, `handed_off`, with the `task_id` of its repair task.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectScheduleRun"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The run cannot be handed over: it is not one of a `workflow` (`workflow.run_required`), nobody claimed it (`workflow.run_unclaimed`), it is being published (`workflow.run_owned`), or it has ended or its deadline has passed (`workflow.run_ended`). Or the request does not fit it, and the run stays `running`: `workflow.instance_unavailable`, `tasks.instance_unavailable`, `tasks.head_drift`, `tasks.checkout_dirty` for staged, unstaged or untracked changes, or `extension.disabled` when Tasks is off.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request data is invalid (`validation.failed`), `head_commit` is the commit the Instance started from (`workflow.nothing_to_repair`), or the Project reads its repository through the GitHub CLI (`tasks.github_app_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Repeat the request. `workflow.checkout_unavailable`: the node did not answer or its agent is too old to check for changes, and the run is still `running`. `details.retryable` is `true`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -38629,7 +38896,7 @@
               "cancelled",
               "skipped"
             ],
-            "description": "A run with an Operation has the status of that Operation. For a `command`, a `manual` run ends when the node has started the command, and how that command ended is the Schedule's `last_run_status`; a `scheduled` run is `succeeded` or `failed`, as the command ended. The run of a `task` is `running` while its task is open, `succeeded` when the task was completed, and `failed` when it failed, was cancelled or deleted, or was never created. The run of a `workflow` is `queued` until it is claimed, `running` until its Instance is gone, then `succeeded` for the outcomes `noop` and `ineligible`, else `failed`. `skipped` runs started nothing.",
+            "description": "A run with an Operation has the status of that Operation. For a `command`, a `manual` run ends when the node has started the command, and how that command ended is the Schedule's `last_run_status`; a `scheduled` run is `succeeded` or `failed`, as the command ended. The run of a `task` is `running` while its task is open, `succeeded` when the task was completed, and `failed` when it failed, was cancelled or deleted, or was never created. The run of a `workflow` is `queued` until it is claimed, `running` until its Instance is gone, then `succeeded` for the outcomes `noop` and `ineligible` and for a published run, else `failed`. `skipped` runs started nothing.",
             "example": "succeeded"
           },
           "summary": {
@@ -38653,7 +38920,7 @@
               "string",
               "null"
             ],
-            "description": "The error code of the Operation or of the refusal to start it, `schedule.run_active` or `provider.check_running` for a `skipped` run, `tasks.failed`, `tasks.cancelled` or `tasks.deleted` when the task of a `task` run ended so, or `schedule.interrupted` when a Hub restart ended it. For a `workflow`: `workflow.upgrade_failed` or `workflow.cancelled` as it was completed, `workflow.queue_timeout` when nobody claimed it in time, `workflow.timeout` when it did not end in time, `workflow.interrupted` when the request that claimed it stopped halfway, or the code its Instance was refused with."
+            "description": "The error code of the Operation or of the refusal to start it, `schedule.run_active` or `provider.check_running` for a `skipped` run, `tasks.failed`, `tasks.cancelled` or `tasks.deleted` when the task of a `task` run ended so, or `schedule.interrupted` when a Hub restart ended it. For a `workflow`: `workflow.upgrade_failed` or `workflow.cancelled` as it was completed, `workflow.queue_timeout` when nobody claimed it in time, `workflow.timeout` when it did not end in time, `workflow.interrupted` when the request that claimed it stopped halfway, the code its Instance was refused with, or the code its publication failed with, such as `workflow.publish_failed`, `workflow.publish_branch_conflict` or `workflow.stale_base`."
           },
           "schedule_id": {
             "type": [
@@ -38676,7 +38943,7 @@
               "integer",
               "null"
             ],
-            "description": "The task that the Operation or the run of a `task` created, or `null`. A `skipped` run of a `task` names the task that was still open."
+            "description": "The task that the Operation or the run of a `task` created, or `null`. For the run of a `workflow`, the task that repairs its change (`schedule-run-repair`). A `skipped` run names the task that was still open."
           },
           "workflow_run_id": {
             "type": [
@@ -38775,6 +39042,52 @@
             ],
             "format": "date-time",
             "description": "When a claimed run is ended and its Instance destroyed. Only for a `workflow`."
+          },
+          "head_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit that `schedule-run-publish` publishes. Only for a `workflow`."
+          },
+          "publish_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pending",
+              "succeeded",
+              "failed",
+              null
+            ],
+            "description": "How far the publication is: the Hub works on it or tries again (`pending`), the pull request has the commit (`succeeded`), or it failed for good (`failed`). `null` for a run that was never published. Only for a `workflow`."
+          },
+          "publish_attempts": {
+            "type": "integer",
+            "description": "How many tries the publication has started. Only for a `workflow`."
+          },
+          "publish_next_retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub tries to publish again. Only for a `workflow`."
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The pull request that has the commit. Only for a `workflow`."
+          },
+          "pr_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its link. Only for a `workflow`."
           }
         }
       },

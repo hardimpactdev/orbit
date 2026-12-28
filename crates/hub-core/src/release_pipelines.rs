@@ -12,10 +12,10 @@ use std::fmt;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use orbit_proto::macos_app_install::MacAppInstallScope;
+use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
-    MAX_ARCHIVE_BYTES, TargetId, is_valid_bundle_identifier, is_valid_source_commit,
-    is_valid_target_id,
+    ApprovedBinary, ApprovedBundle, MAX_ARCHIVE_BYTES, TargetId, is_valid_bundle_identifier,
+    is_valid_source_commit, is_valid_target_id,
 };
 use orbit_proto::state::KnownRoles;
 use serde::{Deserialize, Serialize};
@@ -495,20 +495,24 @@ pub struct ImportPipelinesSummary {
 impl ReleasePipelinesFile {
     /// Parses and strictly validates a `release-pipelines.toml` document.
     pub fn parse_toml(raw: &str) -> Result<Self, PipelineConfigError> {
+        let parsed = Self::decode_toml(raw)?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    fn decode_toml(raw: &str) -> Result<Self, PipelineConfigError> {
         if raw.len() > MAX_PIPELINES_TOML_BYTES {
             return Err(PipelineConfigError::validation(
                 "body",
                 format!("TOML document exceeds maximum size of {MAX_PIPELINES_TOML_BYTES} bytes"),
             ));
         }
-        let parsed: Self = toml::from_str(raw).map_err(|err| {
+        toml::from_str(raw).map_err(|err| {
             PipelineConfigError::validation(
                 "body",
                 format!("invalid release pipelines TOML: {err}"),
             )
-        })?;
-        parsed.validate()?;
-        Ok(parsed)
+        })
     }
 
     /// Validates schema version, rollout tags, duplicate IDs, and every pipeline entry.
@@ -551,11 +555,112 @@ impl ReleasePipelinesFile {
 /// Maximum UTF-8 byte length of a pipeline's optional `display_name`.
 pub const MAX_PIPELINE_DISPLAY_NAME_BYTES: usize = 128;
 
+/// A field that names a built-in app or signing target by a name it had before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormerName {
+    field: &'static str,
+    former: String,
+    present: &'static str,
+}
+
+impl FormerName {
+    fn new(field: &'static str, former: &str, present: Option<&'static str>) -> Option<Self> {
+        present.map(|present| Self {
+            field,
+            former: former.to_owned(),
+            present,
+        })
+    }
+}
+
+/// The present slug of the built-in Mac app that was called `name`.
+fn present_app(name: &str) -> Option<&'static str> {
+    match name {
+        "commander" => Some(ApprovedMacApp::ConnMac.slug()),
+        "station" => Some(ApprovedMacApp::ConnServer.slug()),
+        _ => None,
+    }
+}
+
+/// The present wire name of the built-in signing target of a `kind` pipeline that was called `name`.
+fn present_signing_target(kind: PipelineKind, name: &str) -> Option<&'static str> {
+    match (kind, name) {
+        (PipelineKind::MacosApp, "conn_gpui") => Some(ApprovedBundle::Conn.wire_name()),
+        (PipelineKind::MacosApp, "station") => Some(ApprovedBundle::ConnServer.wire_name()),
+        (PipelineKind::MacosBinary, "darwin_technician") => {
+            Some(ApprovedBinary::DarwinAgent.wire_name())
+        }
+        _ => None,
+    }
+}
+
 impl ReleasePipeline {
-    /// Returns the logical Orbit package name for this pipeline (`package`, falling back to `id`).
+    /// What a pipeline that says no more is known by: its `id`. An operator keeps the id of a `macos_app` pipeline that is
+    /// a built-in app's former name, but the app's Tools are not recorded under that name any more.
+    fn own_name(&self) -> &str {
+        match present_app(self.id.as_str()) {
+            Some(present) if self.kind == PipelineKind::MacosApp => present,
+            _ => self.id.as_str(),
+        }
+    }
+
+    /// The Tool package this pipeline's releases are recorded under: `package`, else [`Self::own_name`].
     #[must_use]
     pub fn effective_package(&self) -> &str {
-        self.package.as_deref().unwrap_or(self.id.as_str())
+        self.package.as_deref().unwrap_or_else(|| self.own_name())
+    }
+
+    /// The app this pipeline installs: the delivery's target, else [`Self::own_name`].
+    #[must_use]
+    pub fn delivery_target(&self) -> &str {
+        self.delivery
+            .as_ref()
+            .map_or_else(|| self.own_name(), |delivery| delivery.target_id.as_str())
+    }
+
+    /// Every field that still names a built-in by a former name. The `id` is the operator's own name, so it is none.
+    fn former_names(&self) -> Vec<FormerName> {
+        let mut found = Vec::new();
+        if let Some(signing) = &self.signing {
+            let name = signing.target_id.as_str();
+            let present = present_signing_target(self.kind, name);
+            found.extend(FormerName::new("signing.target_id", name, present));
+        }
+        if self.kind == PipelineKind::MacosApp {
+            let target = self.delivery.as_ref().map(|d| d.target_id.as_str());
+            for (field, name) in [
+                ("delivery.target_id", target),
+                ("package", self.package.as_deref()),
+            ] {
+                found.extend(name.and_then(|name| FormerName::new(field, name, present_app(name))));
+            }
+        }
+        found
+    }
+
+    /// Gives every field [`Self::former_names`] finds its present name, and returns what changed for the log.
+    pub(crate) fn upgrade_former_names(&mut self) -> Vec<String> {
+        let former = self.former_names();
+        for name in &former {
+            let target = || TargetId::parse(name.present).expect("a wire name is a target ID");
+            match name.field {
+                "signing.target_id" => {
+                    if let Some(signing) = self.signing.as_mut() {
+                        signing.target_id = target();
+                    }
+                }
+                "delivery.target_id" => {
+                    if let Some(delivery) = self.delivery.as_mut() {
+                        delivery.target_id = target();
+                    }
+                }
+                _ => self.package = Some(name.present.to_owned()),
+            }
+        }
+        former
+            .into_iter()
+            .map(|name| format!("{} {:?} is now {:?}", name.field, name.former, name.present))
+            .collect()
     }
 
     /// Strictly validates every field and cross-field invariant of this pipeline definition.
@@ -563,6 +668,15 @@ impl ReleasePipeline {
         self.id
             .validate()
             .map_err(|msg| PipelineConfigError::validation("id", msg))?;
+        if let Some(name) = self.former_names().first() {
+            return Err(PipelineConfigError::validation(
+                name.field,
+                format!(
+                    "{:?} no longer names a built-in target; use {:?}",
+                    name.former, name.present
+                ),
+            ));
+        }
         if let Some(pkg) = self.package.as_deref()
             && !is_valid_target_id(pkg)
         {
@@ -1010,6 +1124,131 @@ pub async fn list_release_pipelines() -> Result<Vec<ReleasePipelineRecord>, Pipe
     rows.iter().map(decode_pipeline_row).collect()
 }
 
+/// The name people see for a built-in Mac app.
+#[must_use]
+pub const fn builtin_display_name(app: ApprovedMacApp) -> &'static str {
+    match app {
+        ApprovedMacApp::ConnMac => "Conn for Mac",
+        ApprovedMacApp::ConnServer => "Conn Server",
+        ApprovedMacApp::Orbit => "Orbit",
+        ApprovedMacApp::RemoteControl => "Orbit Remote Control",
+    }
+}
+
+/// A Mac app the Hub delivers: a built-in one as it ships, or one as its release pipeline configures it.
+#[derive(Debug, Clone)]
+pub struct ManagedMacApp {
+    /// What a node's agent installs it as.
+    pub target: String,
+    /// What its Tools are recorded under.
+    pub package: String,
+    pub builtin: Option<ApprovedMacApp>,
+    /// The enabled pipeline that configures it.
+    pub pipeline: Option<ReleasePipeline>,
+}
+
+impl ManagedMacApp {
+    #[must_use]
+    pub fn display_name(&self) -> Option<String> {
+        self.pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.display_name.clone())
+            .or_else(|| self.builtin.map(|app| builtin_display_name(app).to_owned()))
+    }
+
+    fn is_of(&self, pipeline: &ReleasePipeline) -> bool {
+        self.package == pipeline.effective_package() || self.target == pipeline.delivery_target()
+    }
+}
+
+/// Every Mac app the Hub delivers under the enabled `pipelines`, in their order. A pipeline takes the place of the app
+/// with its target or its package, and one with a disabled delivery removes it.
+///
+/// Enrolling a Tool and delivering to it both ask this, so a Tool is always enrolled where its app is delivered.
+#[must_use]
+pub fn managed_mac_apps(pipelines: &[ReleasePipeline]) -> Vec<ManagedMacApp> {
+    let mut apps: Vec<ManagedMacApp> = ApprovedMacApp::ALL
+        .iter()
+        .map(|&app| ManagedMacApp {
+            target: app.slug().to_owned(),
+            package: app.slug().to_owned(),
+            builtin: Some(app),
+            pipeline: None,
+        })
+        .collect();
+    for pipeline in pipelines {
+        if pipeline.kind != PipelineKind::MacosApp {
+            continue;
+        }
+        if pipeline.delivery.as_ref().is_some_and(|d| !d.enabled) {
+            apps.retain(|app| !app.is_of(pipeline));
+            continue;
+        }
+        if !pipeline
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.parsed_artifact_key().is_ok())
+        {
+            continue;
+        }
+        let configured = ManagedMacApp {
+            target: pipeline.delivery_target().to_owned(),
+            package: pipeline.effective_package().to_owned(),
+            builtin: ApprovedMacApp::from_slug(pipeline.delivery_target()),
+            pipeline: Some(pipeline.clone()),
+        };
+        match apps.iter_mut().find(|app| app.is_of(pipeline)) {
+            Some(app) => *app = configured,
+            None => apps.push(configured),
+        }
+    }
+    apps
+}
+
+/// What a name for a Mac app stands for.
+#[derive(Debug, Clone)]
+pub enum MacAppLookup {
+    /// This app, whose Tools are recorded under its package.
+    Managed(Box<ManagedMacApp>),
+    /// An app that is not delivered, because a pipeline disables it.
+    Disabled,
+    Unknown,
+}
+
+/// Finds the Mac app `name` stands for: its package, its target, or the id of an enabled pipeline that configures it.
+#[must_use]
+pub fn find_managed_mac_app(pipelines: &[ReleasePipeline], name: &str) -> MacAppLookup {
+    let apps = managed_mac_apps(pipelines);
+    let mut named = pipelines
+        .iter()
+        .filter(|pipeline| pipeline.kind == PipelineKind::MacosApp);
+    let app = apps
+        .iter()
+        .find(|app| app.package == name)
+        .or_else(|| apps.iter().find(|app| app.target == name))
+        .or_else(|| {
+            let pipeline = named.clone().find(|p| p.id.as_str() == name)?;
+            apps.iter().find(|app| app.is_of(pipeline))
+        });
+    if let Some(app) = app {
+        return MacAppLookup::Managed(Box::new(app.clone()));
+    }
+    let known = ApprovedMacApp::from_slug(name).is_some()
+        || named.any(|pipeline| {
+            [
+                pipeline.effective_package(),
+                pipeline.delivery_target(),
+                pipeline.id.as_str(),
+            ]
+            .contains(&name)
+        });
+    if known {
+        MacAppLookup::Disabled
+    } else {
+        MacAppLookup::Unknown
+    }
+}
+
 /// Lists only enabled release pipelines ordered by `id ASC`.
 pub async fn list_enabled_release_pipelines()
 -> Result<Vec<ReleasePipelineRecord>, PipelineConfigError> {
@@ -1095,7 +1334,13 @@ pub async fn delete_release_pipeline(id: &str) -> Result<bool, PipelineConfigErr
 pub async fn import_release_pipelines_toml(
     raw_toml: &str,
 ) -> Result<ImportPipelinesSummary, PipelineConfigError> {
-    let file = ReleasePipelinesFile::parse_toml(raw_toml)?;
+    import_pipelines(ReleasePipelinesFile::parse_toml(raw_toml)?).await
+}
+
+/// Atomically upserts every pipeline of a validated document.
+async fn import_pipelines(
+    file: ReleasePipelinesFile,
+) -> Result<ImportPipelinesSummary, PipelineConfigError> {
     let now = Utc::now();
     let updated_at_str = db::ts(now);
     let mut serialized = Vec::with_capacity(file.pipelines.len());
@@ -1192,6 +1437,24 @@ pub async fn import_configured_file_on_startup() {
     import_file_from_path(Path::new(trimmed)).await;
 }
 
+/// Parses the file an operator manages. One written for an earlier release may name built-in targets by the names they had
+/// then. Refusing it would drop what it configures, such as a disabled delivery, so those names are upgraded before
+/// anything is saved, and the log asks the operator to correct them.
+fn parse_managed_file(raw: &str) -> Result<ReleasePipelinesFile, PipelineConfigError> {
+    let mut file = ReleasePipelinesFile::decode_toml(raw)?;
+    for pipeline in &mut file.pipelines {
+        for change in pipeline.upgrade_former_names() {
+            tracing::warn!(
+                pipeline = %pipeline.id,
+                %change,
+                "the release pipelines file names a built-in target by a former name; correct the file"
+            );
+        }
+    }
+    file.validate()?;
+    Ok(file)
+}
+
 /// Imports a TOML release pipelines file from `path`, logging success or failure without panicking.
 pub async fn import_file_from_path(path: &Path) -> Option<ImportPipelinesSummary> {
     let raw = match tokio::fs::read_to_string(path).await {
@@ -1205,7 +1468,11 @@ pub async fn import_file_from_path(path: &Path) -> Option<ImportPipelinesSummary
             return None;
         }
     };
-    match import_release_pipelines_toml(&raw).await {
+    let imported = match parse_managed_file(&raw) {
+        Ok(file) => import_pipelines(file).await,
+        Err(err) => Err(err),
+    };
+    match imported {
         Ok(summary) => {
             tracing::info!(
                 path = %path.display(),
@@ -1695,6 +1962,237 @@ max_releases = 1
                 ),
                 "expected rejection for display_name={bad_name:?}"
             );
+        }
+    }
+
+    /// A pipeline as an earlier release accepted it, with the names that release used.
+    fn former(
+        id: &str,
+        kind: &str,
+        package: Option<&str>,
+        signing: &str,
+        delivery: Option<&str>,
+    ) -> ReleasePipeline {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "package": package,
+            "source": {
+                "repository": "acme/desktop-app",
+                "workflow_path": ".github/workflows/release.yml",
+                "gate_jobs": ["Required checks"],
+                "build_job": "Build",
+                "attest_job": "Attest",
+                "verify_job": "Verify",
+                "verify_steps": ["Verify"],
+                "verified_artifact_prefix": "verified"
+            },
+            "signing": {
+                "target_id": signing,
+                "identifier": (kind == "macos_binary").then_some("com.example.tool")
+            },
+            "storage": {"artifact_key": "macos/acme-app", "archive_filename": "acme.zip"},
+            "delivery": delivery.map(|target| serde_json::json!({"target_id": target}))
+        }))
+        .expect("pipeline")
+    }
+
+    /// A name a built-in had before is refused in every field, and upgraded where an earlier release accepted it. An id
+    /// stays, and stands for the built-in's present name where it is all a pipeline says. Any other name is the operator's:
+    /// what is recorded under it stays under it.
+    #[test]
+    fn former_names_of_built_in_targets_are_refused_and_upgraded() {
+        // id, package, signing target, delivery target; the fields that change; the package and the app it installs.
+        for (id, package, signing, delivery, changes, present) in [
+            (
+                "commander",
+                Some("commander"),
+                "conn",
+                Some("commander"),
+                2,
+                ("conn", "conn"),
+            ),
+            (
+                "commander",
+                None,
+                "conn_gpui",
+                Some("conn"),
+                1,
+                ("conn", "conn"),
+            ),
+            (
+                "station",
+                None,
+                "station",
+                Some("station"),
+                2,
+                ("conn_server", "conn_server"),
+            ),
+            (
+                "station",
+                Some("station"),
+                "station",
+                None,
+                2,
+                ("conn_server", "conn_server"),
+            ),
+            (
+                "server-mac",
+                None,
+                "server-mac",
+                Some("station"),
+                1,
+                ("server-mac", "conn_server"),
+            ),
+            (
+                "override",
+                Some("custom"),
+                "acme-app",
+                Some("station"),
+                1,
+                ("custom", "conn_server"),
+            ),
+            (
+                "acme-app",
+                Some("station"),
+                "acme-app",
+                None,
+                1,
+                ("conn_server", "acme-app"),
+            ),
+        ] {
+            let mut pipeline = former(id, "macos_app", package, signing, delivery);
+            assert!(
+                matches!(
+                    pipeline.validate(),
+                    Err(PipelineConfigError::Validation { .. })
+                ),
+                "{id}"
+            );
+            assert_eq!(pipeline.upgrade_former_names().len(), changes, "{id}");
+            pipeline.validate().expect(id);
+            assert_eq!(pipeline.id.as_str(), id);
+            assert_eq!(
+                (pipeline.effective_package(), pipeline.delivery_target()),
+                present,
+                "{id}"
+            );
+            assert!(pipeline.upgrade_former_names().is_empty(), "{id}");
+        }
+        let mut binary = former("agent-mac", "macos_binary", None, "darwin_technician", None);
+        assert!(binary.validate().is_err());
+        assert_eq!(binary.upgrade_former_names().len(), 1);
+        assert_eq!(binary.signing.expect("signing").target_id, "darwin_agent");
+
+        // Present names, an operator's own id and a target of another kind stay as they are.
+        for (id, package, delivery, present) in [
+            ("commander", None, Some("conn"), ("conn", "conn")),
+            ("commander", None, None, ("conn", "conn")),
+            ("station", None, None, ("conn_server", "conn_server")),
+            ("conn", None, None, ("conn", "conn")),
+            (
+                "server-mac",
+                None,
+                Some("conn_server"),
+                ("server-mac", "conn_server"),
+            ),
+            (
+                "server-next",
+                Some("server-mac"),
+                Some("conn_server"),
+                ("server-mac", "conn_server"),
+            ),
+            ("acme-app", None, None, ("acme-app", "acme-app")),
+        ] {
+            let mut pipeline = former(id, "macos_app", package, "acme-app", delivery);
+            assert!(pipeline.upgrade_former_names().is_empty(), "{id}");
+            pipeline.validate().expect(id);
+            assert_eq!(
+                (pipeline.effective_package(), pipeline.delivery_target()),
+                present,
+                "{id}"
+            );
+        }
+        let phone = former("commander", "ios_device", None, "acme-app", None);
+        assert!(phone.former_names().is_empty());
+        assert_eq!(phone.effective_package(), "commander");
+    }
+
+    /// A name finds the very app that is delivered, under the package its deliveries look for.
+    #[test]
+    fn a_name_finds_the_app_its_pipeline_has_delivered() {
+        let found =
+            |pipelines: &[ReleasePipeline], name: &str| match find_managed_mac_app(pipelines, name)
+            {
+                MacAppLookup::Managed(app) => {
+                    let delivered = managed_mac_apps(pipelines);
+                    assert_eq!(
+                        delivered
+                            .iter()
+                            .filter(|d| d.package == app.package)
+                            .count(),
+                        1,
+                        "{name}"
+                    );
+                    format!("{} as {}", app.target, app.package)
+                }
+                MacAppLookup::Disabled => "disabled".to_owned(),
+                MacAppLookup::Unknown => "unknown".to_owned(),
+            };
+        let pipeline =
+            |id, package, delivery| former(id, "macos_app", package, "acme-app", delivery);
+        let disabled = |mut pipeline: ReleasePipeline| {
+            pipeline.delivery.as_mut().expect("delivery").enabled = false;
+            pipeline
+        };
+
+        assert_eq!(found(&[], "conn_server"), "conn_server as conn_server");
+        for name in ["station", "commander", "server-mac"] {
+            assert_eq!(found(&[], name), "unknown", "{name}");
+        }
+        // Without a delivery section the target follows from the id, and each name leads to the one package.
+        for config in [
+            pipeline("station", Some("server-mac"), None),
+            pipeline("station", Some("server-mac"), Some("conn_server")),
+        ] {
+            for name in ["conn_server", "server-mac", "station"] {
+                assert_eq!(
+                    found(std::slice::from_ref(&config), name),
+                    "conn_server as server-mac",
+                    "{name}"
+                );
+            }
+            assert_eq!(managed_mac_apps(&[config]).len(), ApprovedMacApp::ALL.len());
+        }
+        let config = [pipeline("commander", None, None)];
+        for name in ["conn", "commander"] {
+            assert_eq!(found(&config, name), "conn as conn", "{name}");
+        }
+        // Of two pipelines for one app the later one is delivered, whichever of them a name is of.
+        let config = [
+            pipeline("server-a", None, Some("conn_server")),
+            pipeline("server-b", None, Some("conn_server")),
+        ];
+        for name in ["conn_server", "server-a", "server-b"] {
+            assert_eq!(found(&config, name), "conn_server as server-b", "{name}");
+        }
+        // A disabled delivery takes the app away under all its names, and no other app.
+        let config = [disabled(pipeline(
+            "override",
+            Some("custom"),
+            Some("conn_server"),
+        ))];
+        for name in ["conn_server", "override", "custom"] {
+            assert_eq!(found(&config, name), "disabled", "{name}");
+        }
+        assert_eq!(found(&config, "conn"), "conn as conn");
+        let config = [disabled(pipeline(
+            "station",
+            Some("server-mac"),
+            Some("conn_server"),
+        ))];
+        for name in ["conn_server", "station", "server-mac"] {
+            assert_eq!(found(&config, name), "disabled", "{name}");
         }
     }
 }

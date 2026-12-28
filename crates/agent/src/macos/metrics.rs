@@ -564,6 +564,7 @@ mod tests {
         let ctx = MacContext {
             node: "mac".into(),
             state_dir: String::new(),
+            hub_key: Default::default(),
             primary_user: None,
             started_at: chrono::Utc::now(),
             sync: std::sync::Arc::new(crate::macos::sync::MacSync::new("")),

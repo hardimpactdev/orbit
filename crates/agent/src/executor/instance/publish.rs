@@ -3,12 +3,16 @@
 use std::path::Path;
 
 use orbit_agent::lane::Lane;
-use orbit_git::{At, BundleInput, Failure, FetchInput, NodeSystem, bundle_ensure, verify_checkout};
+use orbit_git::{
+    At, BundleInput, Failure, FetchInput, NodeSystem, bundle_ensure, verify_checkout,
+    worktree_clean,
+};
 use orbit_proto::{
     ActionError,
     bulk::Carrier,
     instance_publish::{
-        Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT,
+        CHECKOUT_DIRTY, CleanCheckout, Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES,
+        TaskCheckout, UPLOAD_TIMEOUT, VerifyCheckout,
     },
     object,
 };
@@ -38,15 +42,18 @@ fn git_failure(error: Failure) -> ActionError {
 }
 
 fn checked(system: &NodeSystem, at: &At, checkout: &TaskCheckout) -> Result<(), ActionError> {
+    checked_in(system, WORKSPACE, Some(at), checkout)
+}
+
+fn checked_in(
+    system: &NodeSystem,
+    tree: &str,
+    at: Option<&At>,
+    checkout: &TaskCheckout,
+) -> Result<(), ActionError> {
     cancellation::checkpoint()?;
-    if verify_checkout(
-        system,
-        WORKSPACE,
-        Some(at),
-        &checkout.branch,
-        checkout.commit.as_str(),
-    )
-    .map_err(git_failure)?
+    if verify_checkout(system, tree, at, &checkout.branch, checkout.commit.as_str())
+        .map_err(git_failure)?
     {
         Ok(())
     } else {
@@ -55,14 +62,29 @@ fn checked(system: &NodeSystem, at: &At, checkout: &TaskCheckout) -> Result<(), 
 }
 
 pub(in crate::executor) fn verify(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let order: TaskCheckout = parse(params)?;
-    let system = NodeSystem::new();
-    let at = git_at(
-        &project_of(&ctx.roles, order.instance_id)?,
-        &container_name(order.instance_id),
-    )?;
-    checked(&system, &at, &order)?;
-    Ok(Value::Null)
+    let order: VerifyCheckout = parse(params)?;
+    let id = order.checkout.instance_id;
+    let at = git_at(&project_of(&ctx.roles, id)?, &container_name(id))?;
+    verify_in(&NodeSystem::new(), WORKSPACE, Some(&at), &order)
+}
+
+fn verify_in(
+    system: &NodeSystem,
+    tree: &str,
+    at: Option<&At>,
+    order: &VerifyCheckout,
+) -> Result<Value, ActionError> {
+    checked_in(system, tree, at, &order.checkout)?;
+    if !order.clean {
+        return Ok(Value::Null);
+    }
+    if !worktree_clean(system, tree, at).map_err(git_failure)? {
+        return Err(ActionError::coded(
+            CHECKOUT_DIRTY,
+            "The checkout has changes that are not committed. Commit or remove them.",
+        ));
+    }
+    Ok(serde_json::json!(CleanCheckout { clean: true }))
 }
 
 pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -245,6 +267,72 @@ mod tests {
     use orbit_proto::bulk::{Reply, SignedTicket};
 
     use super::*;
+
+    /// The commit alone satisfies a task publication. The run of a workflow also needs that nothing else changed, staged,
+    /// unstaged or untracked, and is told so in words an older agent would not use.
+    #[test]
+    fn only_a_workflow_needs_a_clean_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .current_dir(dir.path())
+                .env_clear()
+                .envs([
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                ])
+                .args([
+                    "-c",
+                    "user.name=Orbit",
+                    "-c",
+                    "user.email=orbit@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let lock = dir.path().join("composer.lock");
+        std::fs::write(&lock, "one").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "vendor\n").unwrap();
+        git(&["init", "-qb", "sched-1"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "upgrade"]);
+        std::fs::write(dir.path().join("vendor"), "ignored").unwrap();
+        let head = git(&["rev-parse", "HEAD"]);
+        let tree = dir.path().to_str().unwrap();
+        let verify = |clean: bool| {
+            let mut params =
+                serde_json::json!({"instance_id": 1, "branch": "sched-1", "commit": head});
+            if clean {
+                params["clean"] = true.into();
+            }
+            let order = serde_json::from_value(params).unwrap();
+            verify_in(&NodeSystem::new(), tree, None, &order)
+        };
+        let dirty = |what: &str| {
+            assert_eq!(verify(true).unwrap_err().code(), CHECKOUT_DIRTY, "{what}");
+            assert_eq!(verify(false).unwrap(), Value::Null, "{what}");
+        };
+        let clean = || assert_eq!(verify(true).unwrap(), serde_json::json!({"clean": true}));
+        clean();
+
+        std::fs::write(&lock, "regenerated").unwrap();
+        dirty("unstaged");
+        git(&["add", "."]);
+        dirty("staged");
+        git(&["reset", "-q", "--hard"]);
+        std::fs::write(dir.path().join("new"), "new").unwrap();
+        dirty("untracked");
+        std::fs::remove_file(dir.path().join("new")).unwrap();
+        clean();
+
+        git(&["commit", "-q", "--allow-empty", "-m", "later"]);
+        for clean in [true, false] {
+            assert_eq!(verify(clean).unwrap_err().code(), HEAD_DRIFT);
+        }
+    }
 
     /// A ticket the Hub did not sign reaches the caller as that. An upload the Hub does not expect stays a failed bundle.
     #[test]

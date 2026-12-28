@@ -2,7 +2,6 @@
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
 mod ai_forwarder;
-pub(crate) mod app_forwarder;
 pub(crate) mod app_install;
 pub(crate) mod app_permissions;
 pub(crate) mod app_scan;
@@ -23,6 +22,8 @@ pub(super) mod proxy_job;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in via host config/env).
 pub(crate) mod scaleset;
 pub mod sync;
+#[cfg(test)]
+mod test_hub;
 mod vmpal;
 pub mod wireguard;
 
@@ -34,6 +35,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
+use orbit_agent::lane::{HubKey, Lane, over_nats};
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
 use orbit_proto::state::{AgentState, STATE_INTERVAL_SECS};
 use orbit_proto::{
@@ -183,7 +185,13 @@ impl AgentFacts {
         }
     }
 
-    fn agent_state(&self, state: &Path, started_at: DateTime<Utc>, seal_key: &str) -> AgentState {
+    fn agent_state(
+        &self,
+        state: &Path,
+        started_at: DateTime<Utc>,
+        seal_key: &str,
+        hub_key: &HubKey,
+    ) -> AgentState {
         let install = install_record(state);
         // Until the swap has settled, the services door can still be the previous version's, which reads other answers.
         let settled = install
@@ -197,7 +205,7 @@ impl AgentFacts {
             install,
             seal_key: seal_key.to_owned(),
             ai_router_direct_ready: settled && ai_forwarder::direct_ready(),
-            hub_public_key: None,
+            hub_public_key: hub_key.text(),
         }
     }
 
@@ -207,8 +215,9 @@ impl AgentFacts {
         state: &Path,
         started_at: DateTime<Utc>,
         seal_key: &str,
+        hub_key: &HubKey,
     ) -> Heartbeat {
-        let agent = self.agent_state(state, started_at, seal_key);
+        let agent = self.agent_state(state, started_at, seal_key, hub_key);
         Heartbeat {
             node: node.to_owned(),
             version: agent.version,
@@ -417,14 +426,11 @@ async fn serve(
 
     // A swap a reboot cut off left its record at `Swapping`; settle it before the first heartbeat reports it.
     let install_state = PathBuf::from(&state_dir);
-    let mut relabel_pending = tokio::task::spawn_blocking(move || {
-        let install_node = launchd::node(&install_state);
-        launchd::before_connect(&install_node)?;
-        agent_install::recover_interrupted(&install_node);
-        Ok::<_, std::io::Error>(launchd::relabel_pending(&install_state))
+    tokio::task::spawn_blocking(move || {
+        agent_install::recover_interrupted(&launchd::node(&install_state));
     })
     .await
-    .context("settle an interrupted agent install")??;
+    .context("settle an interrupted agent install")?;
     let agent = AgentFacts::read();
     if agent.awaiting_fixed_path {
         tracing::info!(
@@ -543,6 +549,7 @@ async fn serve(
         }
     };
 
+    let hub_key = enrolled.pinned_hub_key();
     let node = enrolled.node.context("enrolled config missing node name")?;
     let nats_url = enrolled
         .nats_url
@@ -771,6 +778,7 @@ async fn serve(
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
+        hub_key: hub_key.clone(),
         primary_user,
         started_at,
         sync: Arc::clone(&sync),
@@ -790,34 +798,18 @@ async fn serve(
         let node = node.clone();
         let agent = agent.clone();
         let seal_public = seal_public.clone();
+        let hub_key = hub_key.clone();
         let state = PathBuf::from(&state_dir);
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
             loop {
                 tick.tick().await;
-                let hb = agent.heartbeat(&node, &state, started_at, &seal_public);
+                let hb = agent.heartbeat(&node, &state, started_at, &seal_public, &hub_key);
                 let Ok(payload) = serde_json::to_vec(&hb) else {
                     continue;
                 };
                 match kv::put(&js, presence_subj.clone(), payload).await {
-                    Ok(()) => {
-                        write_health(&state, &agent, hb.sent_at);
-                        if relabel_pending {
-                            let state = state.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                launchd::finish_relabel(&state)?;
-                                Ok::<_, std::io::Error>(launchd::relabel_pending(&state))
-                            })
-                            .await
-                            {
-                                Ok(Ok(pending)) => relabel_pending = pending,
-                                Ok(Err(err)) => {
-                                    tracing::warn!(%err, "could not retire previous launchd registration")
-                                }
-                                Err(err) => tracing::warn!(%err, "launchd cleanup task failed"),
-                            }
-                        }
-                    }
+                    Ok(()) => write_health(&state, &agent, hb.sent_at),
                     Err(err) => tracing::warn!(%err, "presence put failed"),
                 }
             }
@@ -874,8 +866,12 @@ async fn serve(
                         ai_forwarder::wake();
                         tokio::task::spawn_blocking(move || {
                             let mut report = ctx_run.build_node_state();
-                            report.agent =
-                                Some(agent_run.agent_state(&state_run, started_at, &seal_run));
+                            report.agent = Some(agent_run.agent_state(
+                                &state_run,
+                                started_at,
+                                &seal_run,
+                                &ctx_run.hub_key,
+                            ));
                             report
                         })
                         .await
@@ -897,8 +893,12 @@ async fn serve(
                 },
                 fast_baseline: move || {
                     let mut report = ctx_base.fast_baseline_node_state();
-                    report.agent =
-                        Some(agent_base.agent_state(&state_base, started_at, &seal_base));
+                    report.agent = Some(agent_base.agent_state(
+                        &state_base,
+                        started_at,
+                        &seal_base,
+                        &ctx_base.hub_key,
+                    ));
                     report
                 },
                 publish: move |report: orbit_proto::state::NodeState| {
@@ -1049,6 +1049,14 @@ async fn serve(
         })
     }));
 
+    // This Mac's end of the bulk lane. It only dials the Hub's artifact store, so it opens no port.
+    let lane = Lane::new(
+        &node,
+        over_nats(client.clone(), &subject_prefix, &node),
+        hub_key,
+        Path::new(&state_dir),
+    );
+    lane.keep_swept();
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix;
@@ -1061,6 +1069,7 @@ async fn serve(
                 if let Err(err) = nats::run_orders(
                     client.clone(),
                     prefix.clone(),
+                    Arc::clone(&lane),
                     Arc::clone(&seal),
                     Arc::clone(&ctx),
                     Arc::clone(&changed),
@@ -1221,6 +1230,7 @@ mod tests {
         let ctx = nats::MacContext {
             node: "nick".into(),
             state_dir: "/tmp/orbit-mac-unused".into(),
+            hub_key: HubKey::default(),
             primary_user: None,
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
@@ -1302,6 +1312,7 @@ mod tests {
             nats_url: Some("nats://10.44.0.2:4222".into()),
             subject_prefix: Some("orbit".into()),
             primary_user: Some("nckrtl".into()),
+            hub_public_key: Some("A".repeat(43)),
             auto_maintain: true,
             ci_scaleset: None,
         };
@@ -1690,6 +1701,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             nats_url: Some(format!("nats://127.0.0.1:{port}")),
             subject_prefix: Some("orbit".into()),
             primary_user: Some("daemon".into()),
+            hub_public_key: None,
             auto_maintain: false,
             ci_scaleset: None,
         };
@@ -1930,14 +1942,23 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             exe: Some(PathBuf::from("/opt/orbit-agent/live/bin/orbit-agent")),
             awaiting_fixed_path: false,
         };
-        let state = facts.agent_state(dir.path(), started_at, "seal-pub");
-        let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub");
+        let hub_key = HubKey::default();
+        let state = facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key);
+        let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub", &hub_key);
+        assert_eq!((state.hub_public_key, hb.hub_public_key), (None, None));
         assert_eq!(state.version, hb.version);
         assert_eq!(state.started_at, hb.started_at);
         assert_eq!(state.runtime_version, hb.runtime_version);
         assert_eq!(state.sha256, hb.sha256);
         assert_eq!(state.install, hb.install);
         assert_eq!(state.seal_key, hb.seal_key);
+        // An order pins the key while the agent runs: both carry it from then on.
+        let key = "A".repeat(43);
+        hub_key.pin(&key, |_| Ok(())).unwrap();
+        let state = facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key);
+        let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub", &hub_key);
+        assert_eq!(state.hub_public_key.as_ref(), Some(&key));
+        assert_eq!(hb.hub_public_key, Some(key));
     }
 
     #[test]

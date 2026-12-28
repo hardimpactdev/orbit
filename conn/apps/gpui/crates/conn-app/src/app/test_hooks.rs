@@ -73,6 +73,17 @@ impl ConnMacApp {
         cx.notify();
     }
 
+    /// What quitting now saves of this session.
+    pub(crate) fn session_state_for_test(&self, cx: &App) -> crate::session_state::SessionState {
+        self.current_session_state(cx)
+    }
+
+    /// Runs terminals on the thread's server, as every app but the offline demo does. Until one
+    /// connects they wait, so no test starts a shell on this Mac.
+    pub(crate) fn run_terminals_on_servers_for_test(&mut self) {
+        self.offline_demo = false;
+    }
+
     /// Connects to `url` as the primary server, as a Hub-confirmed target does.
     pub(crate) fn connect_primary_for_test(
         &mut self,
@@ -209,7 +220,10 @@ impl ConnMacApp {
     ) -> (Vec<RightPanelTab>, Vec<PanelSurface>) {
         (
             self.available_right_panel_tabs(),
-            self.visible_right_panel_tabs(),
+            self.visible_right_panel_tabs()
+                .into_iter()
+                .map(|(_, surface)| surface)
+                .collect(),
         )
     }
 

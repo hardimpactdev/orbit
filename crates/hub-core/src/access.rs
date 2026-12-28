@@ -607,6 +607,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         // A command in a container acts for the Hub, not for the container's node, and so does the run that has it.
         "instances/{instance}/exec"
         | "schedule-runs/{run}/complete"
+        | "schedule-runs/{run}/publish"
+        | "schedule-runs/{run}/repair"
         | "instances/{instance}/replicas"
         | "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"

@@ -287,10 +287,10 @@ async fn admit_operation(
 const MAC_BUSY_RETRY: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 
-/// Starts one converge of the managed Mac `name` when its host settings or its device Tools are not in place
-/// ([`crate::converge::mac_pending`]). While another Operation holds the Mac it waits and looks again, so a switch that
-/// moves during a converge gets the next one. It ends once a converge started, nothing is pending, or the Mac is away:
-/// its return starts this again. A failed converge is not repeated here.
+/// Starts one converge of the managed Mac `name` when it has yet to pin the Hub's key, or its host settings or its device
+/// Tools are not in place ([`crate::converge::mac_pending`]). While another Operation holds the Mac it waits and looks
+/// again, so a switch that moves during a converge gets the next one. It ends once a converge started, nothing is pending,
+/// or the Mac is away: its return starts this again. A failed converge is not repeated here.
 pub(crate) fn reconcile_mac(state: AppState, name: String) {
     laravel::task::spawn(async move {
         loop {
@@ -318,11 +318,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     let Some(node) = db::get_node(name).await? else {
         return Ok(());
     };
-    if node.platform != "macos"
-        || !node.agent
-        || !node.settings.configures_mac_host()
-        || !state.presence.is_online(name)
-    {
+    if node.platform != "macos" || !node.agent || !state.presence.is_online(name) {
         return Ok(());
     }
     // Before the comparison: a converge under way may still send the settings a newer change replaced, and the last
@@ -331,12 +327,15 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     ensure_no_running_node_operation(name).await?;
     let records = db::tools::list(name).await?;
     let report = state.node_states.latest(name);
-    let agent = state.node_states.known_roles(name);
-    // Settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome decides what is
-    // missing.
+    let known = state.node_states.known_roles(name);
+    let agent = state.presence.online_agent(name);
+    let hub_key = db::hub_key::public_key().await?;
+    // The key and the settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome
+    // decides what is missing.
     let devices = state.nats_keys.devices_order(&node);
-    if !crate::converge::mac_screen_pending(&node, report.as_ref())
-        && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &agent)
+    if !crate::converge::hub_key_pending(&hub_key, agent.as_ref(), &known)
+        && !crate::converge::mac_screen_pending(&node, report.as_ref())
+        && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &known)
     {
         if node.settings.offers_devices() {
             for tool in records.iter().filter(|t| is_device_tool(t)) {
@@ -348,22 +347,32 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
                 }
             }
         }
-        if !crate::converge::mac_pending(&node, devices.as_ref(), &records, report.as_ref(), &agent)
-        {
+        if !crate::converge::mac_pending(
+            &node,
+            &hub_key,
+            devices.as_ref(),
+            &records,
+            report.as_ref(),
+            agent.as_ref(),
+            &known,
+        ) {
             return Ok(());
         }
     }
-    super::transaction(async || admit_node(state, name, None, false).await)
+    // A Mac nobody configured takes host work only: the Hub's key, and the provider CLIs it runs.
+    let scope = (!node.settings.configures_mac_host()).then_some(&[][..]);
+    super::transaction(async || admit_node(state, name, scope, false).await)
         .await?
         .start(state);
     Ok(())
 }
 
-/// Applies the settings Macs missed while the Hub was down, and a new release's device Tool pins. Call it once the
+/// Has Macs pin the Hub's key, and applies the settings they missed while the Hub was down and a new release's device Tool
+/// pins. Call it once the
 /// interrupted Operations resumed, so none runs twice.
 pub(crate) async fn reconcile_macs(state: &AppState) -> db::Result<()> {
     for node in db::list_nodes(None, i64::MAX as usize).await? {
-        if node.platform == "macos" && node.settings.configures_mac_host() {
+        if node.platform == "macos" && node.agent {
             reconcile_mac(state.clone(), node.name);
         }
     }
@@ -2334,6 +2343,111 @@ mod tests {
         beat.hub_public_key = Some(key);
         state.presence.test_put(beat, Utc::now());
         assert_eq!(converge().await.len(), 1, "the node pinned the key");
+    }
+
+    /// Every Mac pins the Hub's key, also one nobody configured: at the Hub's start, and at the first report of an updated
+    /// agent. An agent that cannot pin gets no order it would refuse, and one that reported the pin gets no other.
+    #[laravel::test(app = with_converge_agent)]
+    async fn a_mac_without_settings_gets_one_order_that_pins_the_hub_key(app: Application) {
+        use orbit_proto::{action, state::KnownRoles};
+
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let key = db::hub_key::public_key().await.unwrap();
+        for (name, ip) in [
+            ("mini", "10.44.0.9"),
+            ("studio", "10.44.0.10"),
+            ("nick", "10.44.0.11"),
+        ] {
+            managed_mac(&state, name, ip).await;
+            // Only a node with a key of its own reports. A new one has yet to say what orders are sealed to.
+            db::set_nats_key(name, &format!("key-{name}"))
+                .await
+                .unwrap();
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+        }
+        let announces = |name: &str, capability: &str| {
+            let capabilities = vec![capability.into()];
+            let known = KnownRoles {
+                capabilities,
+                ..KnownRoles::default()
+            };
+            state.node_states.record_known_roles(name, known);
+        };
+        let reports = async |name: &str, boot: uuid::Uuid, seq: u64, pinned: Option<&String>| {
+            let mut facts = crate::presence::test_agent_state(agent.seal_key(name));
+            facts.hub_public_key = pinned.cloned();
+            let mut observed = state.node_states.latest(name).unwrap();
+            observed.agent = Some(facts);
+            (observed.boot_id, observed.seq) = (Some(boot), seq);
+            observed.observed_at = Utc::now();
+            let put = crate::presence::test_node_state_put(&state, observed, Utc::now(), true);
+            assert!(put.await);
+        };
+        // `mini` was updated while the Hub was down. `studio` still runs the former agent, and `nick` is away.
+        announces("mini", orbit_proto::HUB_KEY_PIN_CAPABILITY);
+        announces("studio", orbit_proto::PRESENT_NAMES_CAPABILITY);
+        announces("nick", orbit_proto::HUB_KEY_PIN_CAPABILITY);
+        crate::presence::test_go_offline(&state, "nick", Utc::now()).await;
+
+        super::reconcile_macs(&state).await.unwrap();
+        let orders = settled_orders(&state, "mini", 1).await;
+        assert_eq!(orders[0].kind, action::NODE_CONVERGE);
+        assert_eq!(orders[0].params["hub_public_key"], key);
+        assert_eq!(orders[0].params["roles"], json!([]));
+        assert!(orders[0].params.get("settings").is_none(), "{orders:?}");
+        for name in ["studio", "nick"] {
+            super::converge_pending_mac(&state, name).await.unwrap();
+            settled_orders(&state, name, 0).await;
+        }
+
+        // Once it reports the pin nothing is pending, whatever starts the check, and also after it restarted.
+        let boot = uuid::Uuid::new_v4();
+        reports("mini", boot, 1, Some(&key)).await;
+        reports("mini", uuid::Uuid::new_v4(), 1, Some(&key)).await;
+        super::reconcile_macs(&state).await.unwrap();
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 1).await;
+
+        // The updated agent of `studio` says so in its first report, which is enough.
+        let boot = uuid::Uuid::new_v4();
+        reports("studio", boot, 1, None).await;
+        let orders = settled_orders(&state, "studio", 1).await;
+        assert_eq!(orders[0].params["hub_public_key"], key);
+        reports("studio", boot, 2, Some(&key)).await;
+        super::converge_pending_mac(&state, "studio").await.unwrap();
+        settled_orders(&state, "studio", 1).await;
+    }
+
+    /// A Mac with settings in place gets the key alone too: an order with its settings would end its viewer.
+    #[laravel::test(app = with_converge_agent)]
+    async fn a_mac_with_applied_settings_pins_the_hub_key_without_them(app: Application) {
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        let settings = orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("mini", &settings)
+            .await
+            .unwrap();
+        reports_applied(&state, "mini").await;
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 0).await;
+
+        state.node_states.record_known_roles(
+            "mini",
+            orbit_proto::state::KnownRoles {
+                capabilities: vec![orbit_proto::HUB_KEY_PIN_CAPABILITY.into()],
+                ..Default::default()
+            },
+        );
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        let orders = settled_orders(&state, "mini", 1).await;
+        assert!(orders[0].params["hub_public_key"].is_string());
+        assert!(orders[0].params.get("settings").is_none(), "{orders:?}");
     }
 
     #[laravel::test(app = with_converge_agent)]

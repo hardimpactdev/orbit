@@ -13,6 +13,8 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 | `gateway.orbit` in the private zone | `crates/hub-core/src/vpn_zone.rs` (`LEGACY_HUB_NAME`) | No client asks for it. This tree's panels and TypeScript bridge ask for `hub.orbit`, so they need a Conn app that relays to it. An older installed app and `orbit-panel` still ask for the former name. Conn's own copy (`LEGACY_ORBIT_HUB_URL` in `conn/crates/conn-orbit/src/hub.rs`) keeps that name guarded and reads saved accounts; it goes with this row. |
 | `gateway.<suffix>` in `HubHosts` | `crates/hub-core/src/access.rs` | The row above is done, and no proxy, GitHub App callback or bookmark uses the name. |
 | The Hub's role recorded as `gateway` | `crates/proto/src/lib.rs` (`LEGACY_HUB_ROLE`) | No node of any fleet records the role under that name. |
+| Built-in targets a release pipelines file names as before | `crates/hub-core/src/release_pipelines.rs` (`parse_managed_file`) | No start of any Hub logs that its `ORBIT_RELEASE_PIPELINES_CONFIG` file names a built-in target by a former name. The API refuses those names already. |
+| The refusal of an `app-install.toml` or `apple-signing.toml` entry under a former built-in ID | `crates/agent/src/macos/policy_config.rs` (`refuse_former_id`) | No Mac's file has one. Until its operator renames the entry, that Mac installs or signs nothing: an ignored entry would lift the restrictions it sets. |
 
 Stays for good: the reserved DNS label `gateway`, the iPhone app's bundle ID `com.nckrtl.conn.ios` (a new one would install a second app and leave the first one's state behind), the notice in `conn/LICENSE` and the recorded sessions.
 

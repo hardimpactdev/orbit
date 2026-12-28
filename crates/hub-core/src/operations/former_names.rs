@@ -1,30 +1,16 @@
 //! Orders for an Agent from before the rename.
 //!
-//! An Agent that does not announce [`orbit_proto::PRESENT_NAMES_CAPABILITY`] ignores a member it does not know and refuses
-//! a target it does not know. Its node would look drifted however often it converges, and could sign and install nothing,
-//! until its Agent updates. The Hub therefore names everything as such an Agent reads it, at the one place that seals
-//! orders.
+//! An Agent that does not announce [`orbit_proto::PRESENT_NAMES_CAPABILITY`] ignores a member it does not know. Its node
+//! would look drifted however often it converges, until its Agent updates. The Hub therefore names those members as such an
+//! Agent reads them, at the one place that seals orders. Signing and app install targets have one name only.
 
 use orbit_proto::action;
-use orbit_proto::macos_app_install::ApprovedMacApp;
-use orbit_proto::macos_signing::{ApprovedBinary, ApprovedBundle};
 use serde_json::Value;
 
-/// Gives the members and targets of an order of `kind` the names they had before.
+/// Gives the members of an order of `kind` the names they had before.
 pub(super) fn apply(kind: &str, params: &mut Value) {
     match kind {
         action::NODE_CONVERGE => rename(params, "conn_server", "station"),
-        action::MACOS_APP_SIGN => {
-            target(params, "bundle", |name| {
-                ApprovedBundle::from_wire_name(name).map(ApprovedBundle::former_wire_name)
-            });
-            target(params, "binary", |name| {
-                ApprovedBinary::from_wire_name(name).map(ApprovedBinary::former_wire_name)
-            });
-        }
-        action::MACOS_APP_INSTALL => target(params, "app", |name| {
-            ApprovedMacApp::from_slug(name).map(ApprovedMacApp::slug)
-        }),
         action::INSTANCE_CREATE | action::INSTANCE_DEPLOY => fleet_at(params, "/nested"),
         action::INSTANCE_DESTROY => fleet_at(params, "/fleet"),
         action::INSTANCE_REPLICA => fleet_at(params, "/plan/nested"),
@@ -52,15 +38,6 @@ fn rename(value: &mut Value, present: &str, former: &str) {
     }
 }
 
-/// A built-in target. One that a node's own policy file defines keeps its ID.
-fn target(params: &mut Value, member: &str, former: impl Fn(&str) -> Option<&'static str>) {
-    if let Some(name) = params.get_mut(member)
-        && let Some(former) = name.as_str().and_then(former)
-    {
-        *name = former.into();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -76,21 +53,6 @@ mod tests {
                 action::NODE_CONVERGE,
                 json!({"roles": ["app-dev"], "conn_server": {"commit": "c"}}),
                 json!({"roles": ["app-dev"], "station": {"commit": "c"}}),
-            ),
-            (
-                action::MACOS_APP_SIGN,
-                json!({"bundle": "conn_server"}),
-                json!({"bundle": "station"}),
-            ),
-            (
-                action::MACOS_APP_SIGN,
-                json!({"binary": "darwin_agent"}),
-                json!({"binary": "darwin_technician"}),
-            ),
-            (
-                action::MACOS_APP_INSTALL,
-                json!({"app": "conn"}),
-                json!({"app": "commander"}),
             ),
             (
                 action::INSTANCE_DEPLOY,
@@ -115,9 +77,9 @@ mod tests {
         // Nothing to rename, and nothing added.
         for (kind, same) in [
             (action::NODE_CONVERGE, json!({"roles": ["hub"]})),
-            (action::MACOS_APP_SIGN, json!({"bundle": "orbit_agent"})),
-            (action::MACOS_APP_SIGN, json!({"bundle": "acme-app"})),
-            (action::MACOS_APP_INSTALL, json!({"app": "acme-app"})),
+            (action::MACOS_APP_SIGN, json!({"bundle": "conn_server"})),
+            (action::MACOS_APP_SIGN, json!({"binary": "darwin_agent"})),
+            (action::MACOS_APP_INSTALL, json!({"app": "conn"})),
             (action::INSTANCE_CREATE, json!({"instance_id": 7})),
             (
                 action::INSTANCE_DESTROY,

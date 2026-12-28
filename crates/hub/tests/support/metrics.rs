@@ -1514,7 +1514,11 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
     let disabled = app.request(Method::DELETE, MAC_EXPORTERS).await;
     settled(&app, &disabled.json()["data"], "metrics.exporter_disable").await;
     let runs = agent.runs();
-    let mac_runs: Vec<_> = runs.iter().filter(|run| run.node == MAC).collect();
+    // This Mac also gets the Hub's key to pin, which it never reports here.
+    let mac_runs: Vec<_> = runs
+        .iter()
+        .filter(|run| run.node == MAC && run.kind != action::NODE_CONVERGE)
+        .collect();
     assert_eq!(mac_runs.len(), 2);
     assert_eq!(mac_runs[0].kind, action::METRICS_EXPORTER_CONVERGE);
     assert_eq!(

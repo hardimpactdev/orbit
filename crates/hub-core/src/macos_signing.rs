@@ -80,7 +80,7 @@ use orbit_proto::macos_signing::{
     MAX_CEF_UPSTREAM_BYTES, ObjectKey, Sha256Hex, SignBinaryTarget, SignBundleTarget,
     SignHelperTarget, SignOrder, SignReceipt, TRANSFER_TIMEOUT, TargetId, is_valid_apple_team_id,
     is_valid_binary_filename, is_valid_bundle_identifier, is_valid_release_version,
-    is_valid_source_commit, same_signing_target,
+    is_valid_source_commit,
 };
 use orbit_proto::object;
 use serde::{Deserialize, Serialize};
@@ -286,25 +286,10 @@ pub async fn resolve_signing_node(state: &AppState) -> Result<ResolvedSigningTar
     })
 }
 
-fn is_legacy_builtin_signing_target(target_id: &str) -> bool {
-    matches!(
-        target_id,
-        "agent-station"
-            | "station"
-            | "conn_server"
-            | "commander"
-            | "conn_gpui"
-            | "orbit-app"
-            | "orbit"
-            | "orbit-agent"
-            | "orbit_agent"
-            | "remote-control"
-            | "remote_control"
-            | "darwin-technician"
-            | "darwin_technician"
-            | "darwin_agent"
-            | "chromium-cef-arm64"
-    )
+fn is_builtin_signing_target(target_id: &str) -> bool {
+    ApprovedBundle::from_wire_name(target_id).is_some()
+        || ApprovedBinary::from_wire_name(target_id).is_some()
+        || target_id == CHROMIUM_CEF_ARM64_POLICY.id
 }
 
 /// Resolves the unique managed macOS signing node matching `target_id` and `selector`.
@@ -312,7 +297,7 @@ fn is_legacy_builtin_signing_target(target_id: &str) -> bool {
 /// Requires `node.platform == "macos"`, `node.agent == true`, `macos.app_sign` capability,
 /// `target_id` advertised in `apple_signing_targets`, and `selector.matches(node, known)`.
 /// Falls back to [`resolve_signing_node_name`] ONLY when `selector.is_empty()` and `target_id` is
-/// a legacy built-in Orbit target during rolling agent upgrades before `apple_signing_targets` is
+/// a built-in Orbit target during rolling agent upgrades before `apple_signing_targets` is
 /// populated. Fails closed on zero or multiple ambiguous matches.
 pub async fn resolve_signing_node_name_for(
     state: &AppState,
@@ -329,15 +314,12 @@ pub async fn resolve_signing_node_name_for(
         .filter(|node| {
             let known = state.node_states.known_roles(&node.name);
             known.supports(MACOS_APP_SIGN_CAPABILITY)
-                && known
-                    .apple_signing_targets
-                    .iter()
-                    .any(|t| same_signing_target(t, target_id))
+                && known.apple_signing_targets.iter().any(|t| t == target_id)
                 && selector.matches(node, &known)
         })
         .collect();
 
-    if candidates.is_empty() && selector.is_empty() && is_legacy_builtin_signing_target(target_id) {
+    if candidates.is_empty() && selector.is_empty() && is_builtin_signing_target(target_id) {
         let any_advertises_targets = nodes.iter().any(|node| {
             !state
                 .node_states
@@ -674,12 +656,10 @@ pub mod error_code {
 }
 
 /// Closed set of Hub-recognized macOS `.app` release targets under `hardimpactdev/orbit`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReleaseTarget {
     /// Conn Server (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable
     /// `.app` release target.
-    #[serde(rename = "AgentStation")]
     ConnServer,
     /// Standalone Orbit Remote Control.app.
     RemoteControl,
@@ -687,11 +667,9 @@ pub enum ReleaseTarget {
     /// `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer` with `allow-jit` only on
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`].
-    #[serde(rename = "Commander")]
     ConnMac,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
     /// operable `.app` release target.
-    #[serde(rename = "OrbitApp")]
     OrbitMacApp,
     /// Orbit Agent Darwin Agent app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`,
     /// 0 helpers, 0 entitlements) — operable `.app` release target.
@@ -700,12 +678,10 @@ pub enum ReleaseTarget {
 
 /// Closed set of Hub-recognized standalone macOS arm64 executable targets under
 /// `hardimpactdev/orbit`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryTarget {
     /// Darwin Agent standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`,
     /// single-file `tar.gz`).
-    #[serde(rename = "DarwinTechnician")]
     DarwinAgent,
 }
 
@@ -807,8 +783,8 @@ const CONN_MAC_POLICY: ApprovedPolicy = ApprovedPolicy {
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
-    bundle: ApprovedBundle::ConnGpui,
-    helper_layouts: ApprovedBundle::ConnGpui.helper_layouts(),
+    bundle: ApprovedBundle::Conn,
+    helper_layouts: ApprovedBundle::Conn.helper_layouts(),
 };
 
 const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -1295,7 +1271,6 @@ impl ApprovedChromiumPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedRelease {
     target: ReleaseTarget,
-    bundle_id: &'static str,
     repository: &'static str,
     release_version: String,
     source_commit: String,
@@ -1324,7 +1299,7 @@ impl ApprovedRelease {
     ) -> Result<Self, SignError> {
         if target.policy().requires_signed_cef_runtime() {
             return Err(SignError::PolicyViolation(format!(
-                "release signing for target {target:?} ({}) requires a Hub-verified SignedCefRuntimeBinding via ApprovedRelease::new_commander",
+                "release signing for target {target:?} ({}) requires a Hub-verified SignedCefRuntimeBinding via ApprovedRelease::new_conn_mac",
                 target.policy().bundle_name(),
             )));
         }
@@ -1344,28 +1319,23 @@ impl ApprovedRelease {
         )
     }
 
-    /// Pins the identifier observed in the verified input instead of the default.
+    /// Checks the identifier observed in the verified input.
     ///
     /// # Errors
-    /// Rejects an identifier outside the selected target's approved identities.
-    pub fn with_bundle_id(mut self, id: &str) -> Result<Self, SignError> {
-        self.bundle_id = self
-            .policy()
-            .bundle
-            .identities()
-            .iter()
-            .map(|identity| identity.bundle_id())
-            .find(|approved| *approved == id)
-            .ok_or_else(|| {
-                SignError::PolicyViolation("unapproved release bundle identifier".into())
-            })?;
+    /// Rejects any identifier but the target's approved one.
+    pub fn with_bundle_id(self, id: &str) -> Result<Self, SignError> {
+        if id != self.bundle_id() {
+            return Err(SignError::PolicyViolation(
+                "unapproved release bundle identifier".into(),
+            ));
+        }
         Ok(self)
     }
 
     /// Exact identifier bound to the signing order and its receipt.
     #[must_use]
     pub const fn bundle_id(&self) -> &'static str {
-        self.bundle_id
+        self.target.policy().bundle.bundle_id()
     }
 
     /// Validates and binds a Conn ([`ReleaseTarget::ConnMac`]) `.app` release to its exact
@@ -1455,7 +1425,6 @@ impl ApprovedRelease {
         }
         Ok(Self {
             target,
-            bundle_id: policy.bundle_id(),
             repository: policy.repository,
             release_version,
             source_commit,
@@ -1575,19 +1544,16 @@ impl ApprovedBinaryRelease {
         })
     }
 
-    /// Selects an approved standalone identity for this release.
+    /// Checks the identifier recorded for this release.
     ///
     /// # Errors
-    /// Rejects any identifier outside the binary policy.
-    pub fn with_identifier(mut self, id: &str) -> Result<Self, SignError> {
-        self.identifier = self
-            .policy()
-            .binary
-            .identifiers()
-            .iter()
-            .copied()
-            .find(|approved| *approved == id)
-            .ok_or_else(|| SignError::PolicyViolation("unapproved binary identifier".into()))?;
+    /// Rejects any identifier but the binary policy's.
+    pub fn with_identifier(self, id: &str) -> Result<Self, SignError> {
+        if id != self.identifier {
+            return Err(SignError::PolicyViolation(
+                "unapproved binary identifier".into(),
+            ));
+        }
         Ok(self)
     }
 
@@ -4056,10 +4022,10 @@ async fn query_darwin_agent_operation_ids(
            )
            AND (
              json_extract(params, '$.policy') = ?3
-             OR json_extract(params, '$.binary') IN (?4, ?7)
+             OR json_extract(params, '$.binary') = ?4
              OR json_extract(result, '$.policy') = ?3
-             OR json_extract(result, '$.binary') IN (?4, ?7)
-             OR json_extract(result, '$.receipt.binary') IN (?4, ?7)
+             OR json_extract(result, '$.binary') = ?4
+             OR json_extract(result, '$.receipt.binary') = ?4
              OR json_extract(params, '$.policy') = ?5
              OR json_extract(params, '$.bundle') = ?6
              OR json_extract(result, '$.policy') = ?5
@@ -4075,7 +4041,6 @@ async fn query_darwin_agent_operation_ids(
     .bind(binary_policy.binary.wire_name())
     .bind(app_policy_id)
     .bind(bundle_wire)
-    .bind(binary_policy.binary.former_wire_name())
     .select()
     .await
     .map_err(|err| SignError::Internal(err.to_string()))?;
@@ -4724,7 +4689,7 @@ where
     ))
 }
 
-/// Whether `value` of a stored Operation names `target`, under its present or its former name.
+/// Whether `value` of a stored Operation names `target`.
 fn stored_as<T: serde::de::DeserializeOwned + PartialEq>(value: Option<&Value>, target: T) -> bool {
     value.is_some_and(|value| T::deserialize(value).is_ok_and(|stored| stored == target))
 }
@@ -6500,9 +6465,22 @@ fn validate_signed_cef_json_field(
     }
 }
 
+/// The name signings of the built-in target `wire_name` were recorded under before it had that one.
+///
+/// It is not a name any order, receipt or configuration may use. It is only what is already stored: the input of the
+/// request fingerprints, which are hashes and cannot be renamed, and the receipt in a retained `binding.json`.
+fn recorded_target_name(wire_name: &str) -> &str {
+    match wire_name {
+        "conn" => "conn_gpui",
+        "conn_server" => "station",
+        "darwin_agent" => "darwin_technician",
+        other => other,
+    }
+}
+
 /// The identity of one signing request. It is kept with the idempotency key and in every retained binding, so it keeps
-/// the target names from before the rename: with others, a commit that is already signed would be refused as another
-/// request under its key.
+/// the [`recorded_target_name`]: with another, a commit that is already signed would be refused as another request under
+/// its key.
 #[derive(Serialize)]
 struct AppRequestFingerprint<'a> {
     scope: &'a str,
@@ -6553,7 +6531,7 @@ fn artifact_fingerprint(
             let payload = AppRequestFingerprint {
                 scope: action::MACOS_APP_SIGN,
                 policy: policy.id,
-                bundle: policy.bundle.former_wire_name(),
+                bundle: recorded_target_name(policy.bundle.wire_name()),
                 repository: release.repository(),
                 release_version: release.release_version(),
                 source_commit: release.source_commit(),
@@ -6568,7 +6546,7 @@ fn artifact_fingerprint(
             let payload = BinaryRequestFingerprint {
                 scope: action::MACOS_APP_SIGN,
                 policy: policy.id,
-                binary: policy.binary.former_wire_name(),
+                binary: recorded_target_name(policy.binary.wire_name()),
                 repository: release.repository(),
                 source_commit: release.source_commit(),
                 input_sha256,

@@ -143,7 +143,7 @@ fn make_conn_server_manifest(
             "bytes": zip_bytes.len(),
         },
         "bundle": {
-            "identifier": "com.nckrtl.conn-server",
+            "identifier": "dev.hardimpact.conn.server",
             "shortVersion": version,
             "build": "1",
             "commit": commit,
@@ -222,21 +222,16 @@ fn conn_server_manifest_binds_exact_layout_and_rejects_partial_or_unknown_helper
         UNSIGNED_CONN_SERVER_ZIP,
     ))
     .unwrap();
-    for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
-        let mut manifest = original.clone();
-        manifest["bundle"]["identifier"] = json!(id);
-        let ApprovedArtifact::App(release) = bind(&manifest).unwrap().artifact else {
-            panic!("expected Conn Server release")
-        };
-        assert!(release.helpers().is_empty());
-        assert_eq!(release.bundle_id(), id);
-    }
+    let ApprovedArtifact::App(release) = bind(&original).unwrap().artifact else {
+        panic!("expected Conn Server release")
+    };
+    assert!(release.helpers().is_empty());
+    assert_eq!(release.bundle_id(), "dev.hardimpact.conn.server");
+    let mut earlier = original.clone();
+    earlier["bundle"]["identifier"] = json!("com.nckrtl.conn-server");
+    assert!(matches!(bind(&earlier), Err(SignError::PolicyViolation(_))));
     for (path, mode) in [
-        ("Helpers/Factory Portal.app/Contents/Info.plist", 0o644),
-        (
-            "Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
-            0o755,
-        ),
+        ("Helpers/Other.app/Contents/Info.plist", 0o644),
         ("Helpers/Other.app/Contents/MacOS/other", 0o755),
         ("MacOS/other", 0o755),
     ] {
@@ -427,7 +422,7 @@ fn make_recording_signing_agent(
         let out_bucket = object::out_bucket("orbit", node);
         match order {
             SignOrder::App(app_order) => {
-                if app_order.bundle == ApprovedBundle::ConnGpui {
+                if app_order.bundle == ApprovedBundle::Conn {
                     conn_mac_helpers.lock().expect("Conn helpers lock").push(
                         app_order
                             .helpers
@@ -439,7 +434,7 @@ fn make_recording_signing_agent(
                 let signed_bytes: &[u8] =
                     match app_order.bundle.as_builtin().expect("builtin bundle") {
                         ApprovedBundle::ConnServer => SIGNED_CONN_SERVER_ZIP,
-                        ApprovedBundle::ConnGpui => SIGNED_CONN_MAC_ZIP,
+                        ApprovedBundle::Conn => SIGNED_CONN_MAC_ZIP,
                         ApprovedBundle::OrbitAgent => &signed_tarball,
                         ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
                         ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
@@ -780,7 +775,7 @@ async fn end_to_end_conn_server_and_agent(upgraded: bool) {
                         SigningProduct::DarwinAgent => tech_zip_1.clone(),
                         SigningProduct::ConnMac => unreachable!("no Conn in this test"),
                         SigningProduct::RemoteControl | SigningProduct::OrbitMacApp => {
-                            unreachable!("no OrbitApp in this test")
+                            unreachable!("no Orbit.app in this test")
                         }
                     };
                     let dir = dir.to_path_buf();
@@ -1031,7 +1026,7 @@ async fn end_to_end_conn_server_and_agent(upgraded: bool) {
                     SigningProduct::DarwinAgent => tech_zip_1.clone(),
                     SigningProduct::ConnMac => unreachable!("no Conn in this test"),
                     SigningProduct::RemoteControl | SigningProduct::OrbitMacApp => {
-                        unreachable!("no OrbitApp in this test")
+                        unreachable!("no Orbit.app in this test")
                     }
                 };
                 let dir = dir.to_path_buf();
@@ -1735,7 +1730,7 @@ fn rejects_prior_proof_bad_outer_zip_bad_manifest_and_non_ustar_or_non_0755_agen
             "bytes": UNSIGNED_CONN_SERVER_ZIP.len(),
         },
         "bundle": {
-            "identifier": "com.nckrtl.conn-server",
+            "identifier": "dev.hardimpact.conn.server",
             "shortVersion": "0.8.0",
             "build": "1",
             "commit": COMMIT_1,
@@ -2705,9 +2700,8 @@ struct ConnMacBundleOpts {
     icon_plist_override: Option<String>,
     omit_icon_file: bool,
     empty_icon_file: bool,
-    /// Builds the retained `Commander.app` identity instead of `Conn.app`.
-    retained: bool,
-    legacy_host_path: bool,
+    /// Builds the whole identity the app had before `Conn.app`.
+    earlier_identity: bool,
     /// Replaces the `.app` root directory name (default `Conn.app`).
     bundle_name_override: Option<&'static str>,
     /// Replaces the `CFBundleName` value (default `Conn`).
@@ -2744,7 +2738,7 @@ fn make_conn_mac_inner_zip(
     cef_pin: Option<(&str, &str, u64)>,
     opts: ConnMacBundleOpts,
 ) -> Vec<u8> {
-    let (name, id, exe) = if opts.retained {
+    let (name, id, exe) = if opts.earlier_identity {
         ("Commander", "com.nckrtl.conn", "conn-app")
     } else {
         ("Conn", "dev.hardimpact.conn", "conn")
@@ -2774,11 +2768,8 @@ fn make_conn_mac_inner_zip(
         cf_bundle_name = opts.cf_bundle_name_override.unwrap_or(name),
         cf_bundle_display_name = opts.cf_bundle_display_name_override.unwrap_or(name),
     );
-    let app = opts.bundle_name_override.unwrap_or(if opts.retained {
-        "Commander.app"
-    } else {
-        "Conn.app"
-    });
+    let own_app = format!("{name}.app");
+    let app = opts.bundle_name_override.unwrap_or(&own_app);
     if !opts.omit_icon_plist_key {
         let icon_value = opts.icon_plist_override.as_deref().unwrap_or("Conn");
         plist.push_str(&format!(
@@ -2808,12 +2799,7 @@ fn make_conn_mac_inner_zip(
         helper_bin.clone()
     };
 
-    let host_name = if opts.legacy_host_path {
-        "Commander"
-    } else {
-        name
-    };
-    let host = format!("{app}/Contents/Helpers/{host_name} CEF Host.app");
+    let host = format!("{app}/Contents/Helpers/{name} CEF Host.app");
     let cef_dir = if opts.nested_cef_host {
         format!("{host}/Contents/MacOS")
     } else {
@@ -2867,11 +2853,7 @@ fn make_conn_mac_inner_zip(
 </plist>
 "#,
             opts.cef_host_identifier_override
-                .unwrap_or(if opts.retained {
-                    "com.nckrtl.conn.cef-host"
-                } else {
-                    "dev.hardimpact.conn.cef-host"
-                })
+                .unwrap_or(&format!("{id}.cef-host"))
         );
         entries.push((
             format!("{host}/Contents/Info.plist"),
@@ -4116,7 +4098,7 @@ async fn conn_mac_fleet_readiness_and_independent_recovery_preserve_key_until_mi
         let SignOrder::App(app_order) = order else {
             panic!("expected AppSignOrder");
         };
-        if app_order.bundle == ApprovedBundle::ConnGpui && call_num == 1 {
+        if app_order.bundle == ApprovedBundle::Conn && call_num == 1 {
             return Err(orbit_proto::ActionError::coded(
                 error_code::SESSION_UNAVAILABLE,
                 "primary_user console logged out on mini",
@@ -4124,7 +4106,7 @@ async fn conn_mac_fleet_readiness_and_independent_recovery_preserve_key_until_mi
         }
         let signed_bytes = match app_order.bundle.as_builtin().expect("builtin bundle") {
             ApprovedBundle::ConnServer => SIGNED_CONN_SERVER_ZIP,
-            ApprovedBundle::ConnGpui => SIGNED_CONN_MAC_ZIP,
+            ApprovedBundle::Conn => SIGNED_CONN_MAC_ZIP,
             ApprovedBundle::OrbitAgent => {
                 unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
             }
@@ -6138,12 +6120,21 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
             ..Default::default()
         },
         ConnMacBundleOpts {
-            bundle_name_override: Some("Commander.app"),
+            bundle_name_override: Some("Conn GPUI.app"),
             ..Default::default()
         },
         ConnMacBundleOpts {
+            earlier_identity: true,
+            ..Default::default()
+        },
+        ConnMacBundleOpts {
+            earlier_identity: true,
+            bundle_name_override: Some("Conn.app"),
+            ..Default::default()
+        },
+        ConnMacBundleOpts {
+            earlier_identity: true,
             nested_cef_host: true,
-            legacy_host_path: true,
             ..Default::default()
         },
         ConnMacBundleOpts {
@@ -6160,22 +6151,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
         let zip = make_conn_mac_inner_zip("0.8.0", COMMIT_1, pin, opts);
         assert!(verify_conn_mac_unsigned_zip(&zip, "0.8.0", COMMIT_1, &expected_cef).is_err());
     }
-    let legacy = make_conn_mac_inner_zip(
-        "0.8.0",
-        COMMIT_1,
-        pin,
-        ConnMacBundleOpts {
-            retained: true,
-            bundle_name_override: Some("Conn GPUI.app"),
-            cf_bundle_name_override: Some("Conn GPUI"),
-            cf_bundle_display_name_override: Some("Conn GPUI"),
-            ..Default::default()
-        },
-    );
-    let (identity, _) =
-        verify_conn_mac_unsigned_zip(&legacy, "0.8.0", COMMIT_1, &expected_cef).unwrap();
-    assert_eq!(identity.bundle_id(), "com.nckrtl.conn");
-    for &layout in ApprovedBundle::ConnGpui.helper_layouts() {
+    for &layout in ApprovedBundle::Conn.helper_layouts() {
         let zip = make_conn_mac_inner_zip(
             "0.8.0",
             COMMIT_1,
@@ -6208,7 +6184,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
             "bytes": UNSIGNED_CONN_SERVER_ZIP.len(),
         },
         "bundle": {
-            "identifier": "com.nckrtl.conn-server",
+            "identifier": "dev.hardimpact.conn.server",
             "shortVersion": "0.8.0",
             "build": "1",
             "commit": COMMIT_1,
@@ -6315,26 +6291,35 @@ fn make_orbit_inner_zip(
 
 #[test]
 fn helper_free_plist_must_match_the_only_executable_in_the_archive() {
-    for (bundle, id, exe) in [
-        (ApprovedBundle::Orbit, "dev.hardimpact.orbit", "Orbit"),
-        (ApprovedBundle::Orbit, "dev.hardimpact.orbit", "OrbitApp"),
+    for (bundle, id, exe, approved) in [
+        (ApprovedBundle::Orbit, "dev.hardimpact.orbit", "Orbit", true),
+        (
+            ApprovedBundle::Orbit,
+            "dev.hardimpact.orbit",
+            "OrbitApp",
+            false,
+        ),
         (
             ApprovedBundle::OrbitAgent,
             "dev.hardimpact.orbit.agent",
             "orbit-agent",
+            true,
         ),
         (
             ApprovedBundle::OrbitAgent,
             "dev.hardimpact.orbit-agent",
             "orbit-agent",
+            false,
         ),
     ] {
         let plist = parse_top_level_plist_values(&format!(
             "<plist><dict><key>CFBundleIdentifier</key><string>{id}</string><key>CFBundleExecutable</key><string>{exe}</string></dict></plist>"
         )).unwrap();
-        let identity =
-            verify_helper_free_identity(bundle, &plist, &BTreeSet::from([exe.into()])).unwrap();
-        assert_eq!(identity.bundle_id(), id);
+        let identity = verify_helper_free_identity(bundle, &plist, &BTreeSet::from([exe.into()]));
+        assert_eq!(
+            identity.ok().map(|identity| identity.bundle_id()),
+            approved.then_some(id)
+        );
         assert!(
             verify_helper_free_identity(bundle, &plist, &BTreeSet::from(["other".into()])).is_err()
         );
@@ -6785,21 +6770,15 @@ fn remote_control_binds_verified_zip_and_rejects_conn_server_helper() {
     let dir = tempfile::tempdir().unwrap();
     let id = "dev.hardimpact.orbit.remote-control.helper";
     let exe = "orbit-remote-control-helper";
-    let wrong_command = HELPER_AGENT.replace(exe, "ConnScreen");
+    let wrong_command = HELPER_AGENT.replace(exe, "other-helper");
     let wrong_identity = SERVICE_AGENT.replace(
         "dev.hardimpact.orbit.remote-control",
-        "com.nckrtl.conn-server",
+        "dev.hardimpact.conn.server",
     );
     for (id, exe, service, helper, valid) in [
         (id, exe, SERVICE_AGENT, HELPER_AGENT, true),
-        (
-            "com.nckrtl.conn-screen",
-            exe,
-            SERVICE_AGENT,
-            HELPER_AGENT,
-            false,
-        ),
-        (id, "ConnScreen", SERVICE_AGENT, HELPER_AGENT, false),
+        ("com.example.other", exe, SERVICE_AGENT, HELPER_AGENT, false),
+        (id, "other-helper", SERVICE_AGENT, HELPER_AGENT, false),
         (id, exe, SERVICE_AGENT, wrong_command.as_str(), false),
         (id, exe, wrong_identity.as_str(), HELPER_AGENT, false),
     ] {

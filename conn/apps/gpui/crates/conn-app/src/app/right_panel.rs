@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use conn_desktop::orbit::TaskDetail;
 use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview, authorize_preview};
+use conn_state::thread_tabs::TabId;
 use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPanel};
 use gpui_kit::{App, Context, Focusable, Window};
 
@@ -127,6 +128,7 @@ impl ConnMacApp {
         if let PanelSurface::Browser(id) = surface {
             self.right_panel
                 .update(cx, |panel, cx| panel.navigate_browser(id, url, cx));
+            self.save_thread_panels(cx);
         }
     }
 
@@ -144,6 +146,12 @@ impl ConnMacApp {
             self.thread_panels
                 .owner_of_browser(id, &self.right_panel_tabs)
         });
+        // An empty workspace shows tabs that no thread owns. Any other tab without an owner closed,
+        // or belongs to a profile that is not bound now: what its page still asks for goes nowhere.
+        let shown = |id| self.right_panel_tabs.browser_ids().any(|open| open == id);
+        if owner.is_none() && from.is_some_and(|id| !shown(id)) {
+            return;
+        }
         self.open_browser_tab_for_owner(owner.as_ref(), url, background, cx);
     }
 
@@ -188,10 +196,14 @@ impl ConnMacApp {
             }
         };
         let read = self.read_task_for_preview(task_id);
+        let profile = self.tab_sync.profile;
         cx.spawn(async move |this, cx| {
             let fresh = read.await;
             let _ = this.update(cx, |app, cx| {
-                app.finish_task_preview(owner, &request, generation, fresh, cx);
+                // It was for the tabs of the profile bound then.
+                if app.tab_sync.profile == profile {
+                    app.finish_task_preview(owner, &request, generation, fresh, cx);
+                }
             });
         })
         .detach();
@@ -336,6 +348,9 @@ impl ConnMacApp {
         self.terminal_drawer_open = !self.terminal_drawer_open;
         let terminal = self.right_panel.read(cx).terminal_entity();
         if self.terminal_drawer_open {
+            // The user asks for a shell here, whoever opened the thread's Terminal tab.
+            self.right_panel_tabs.ask_for_terminal();
+            self.sync_chat(cx);
             terminal.update(cx, |terminal, cx| {
                 terminal.ensure_started(cx);
                 terminal.focus(window, cx);
@@ -390,10 +405,15 @@ impl ConnMacApp {
             width: Some(self.layout.right_panel_width),
         };
         let has_owner = owner.is_some();
+        let shared = owner.as_ref().is_some_and(|owner| {
+            let sync = &self.tab_sync.sync;
+            sync.shared(&owner.environment, &owner.thread).is_some()
+        });
         let switched = self.thread_panels.switch(owner, &mut panel);
         if switched {
-            // Apply the right-panel state saved in `session_state.json` when `thread-panels.json`
-            // has no per-thread entry for this owner. Only consume it once the live shell is
+            // Apply the right-panel state saved in `session_state.json` when neither
+            // `thread-panels.json` nor the profile says anything of this owner's tabs. That its last
+            // one was closed, perhaps on another Mac while this one was off, says enough. Only consume it once the live shell is
             // synchronized so a temporary demo fixture before Orbit auto-connect cannot steal it.
             if has_owner {
                 let consume = self.shell.synchronized
@@ -406,6 +426,8 @@ impl ConnMacApp {
                 if let Some(saved) = saved
                     && !panel.open
                     && panel.tabs.tabs().is_empty()
+                    && !panel.tabs.emptied()
+                    && !shared
                 {
                     crate::session_state::apply_restored_right_panel(&mut panel, &saved);
                 }
@@ -703,7 +725,13 @@ impl ConnMacApp {
     /// bounds what threads deleted elsewhere leave behind.
     pub(crate) fn release_thread_panel(&mut self, owner: &PanelOwner, cx: &mut Context<'_, Self>) {
         self.sync_panel_owner();
-        self.forget_thread_panel(owner, cx);
+        if self.tab_sync.profile.is_some() {
+            // Other Macs hear that its tabs closed, so none brings them back here.
+            let browsers = self.thread_panels.close_all(owner);
+            self.release_owner_pages(owner, browsers, cx);
+        } else {
+            self.forget_thread_panel(owner, cx);
+        }
     }
 
     /// A deleted thread's terminal session goes with it: emulator, scrollback and shell.
@@ -752,6 +780,15 @@ impl ConnMacApp {
     /// Database query and its saved layout.
     pub(super) fn forget_thread_panel(&mut self, owner: &PanelOwner, cx: &mut Context<'_, Self>) {
         let browsers = self.thread_panels.forget(owner);
+        self.release_owner_pages(owner, browsers, cx);
+    }
+
+    fn release_owner_pages(
+        &mut self,
+        owner: &PanelOwner,
+        browsers: Vec<conn_state::BrowserTabId>,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.right_panel.update(cx, |panel, cx| {
             for id in browsers {
                 panel.close_surface(&PanelSurface::Browser(id), cx);
@@ -791,11 +828,75 @@ impl ConnMacApp {
                 .update(cx, |panel, cx| panel.reveal_folder(folder, cx));
             return;
         }
-        self.select_right_panel_surface(PanelSurface::File(location.path.clone()), cx);
+        let surface = PanelSurface::File(location.path.clone());
+        self.select_right_panel_surface(surface.clone(), cx);
         if let Some(lines) = location.lines {
+            self.note_file_line(&surface, lines, cx);
             self.right_panel.update(cx, |panel, cx| {
                 panel.reveal_lines(location.path.clone(), lines, None, cx)
             });
+        }
+    }
+
+    /// Records the line the shown file was opened at, for the user's other Macs.
+    pub(super) fn note_file_line(
+        &mut self,
+        surface: &PanelSurface,
+        lines: conn_contract::source::SourceLines,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let line = u32::try_from(lines.start_line).ok();
+        let place = surface
+            .file_path()
+            .and_then(|path| conn_state::thread_tabs::Destination::file(path, line));
+        if place.is_some() {
+            if let Some(owner) = self.thread_panels.owner().cloned() {
+                // The line asked for here replaces one that still waited.
+                self.right_panel
+                    .update(cx, |panel, _| panel.forget_waiting(&owner, surface));
+            }
+            self.note_destination(surface, place, cx);
+        }
+    }
+
+    /// The shown thread's browser tab titles: whichever changed last, the title of the page here or
+    /// the one another Mac gave the tab. A tab without a page here has the title it was left with.
+    pub(super) fn browser_tab_titles(&self, cx: &App) -> Vec<(conn_state::BrowserTabId, String)> {
+        let panel = self.right_panel.read(cx);
+        let tabs = &self.right_panel_tabs;
+        let mut titles = panel.browser_titles(tabs.browser_ids(), cx);
+        for (id, title) in &mut titles {
+            let Some(tab) = tabs.id_of(&PanelSurface::Browser(*id)) else {
+                continue;
+            };
+            let owner = self.thread_panels.owner();
+            let elsewhere = owner.is_some_and(|owner| self.retitled(owner, tab));
+            if (elsewhere || !panel.browser_is_live(*id, cx))
+                && let Some(shared) = tabs.title(tab)
+            {
+                shared.clone_into(title);
+            }
+        }
+        titles
+    }
+
+    /// Moves a tab of the shown thread to the place of `onto` in the strip.
+    pub(crate) fn move_right_panel_tab(
+        &mut self,
+        id: &TabId,
+        onto: &TabId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let tabs = &mut self.right_panel_tabs;
+        let place = tabs.ids().position(|tab| tab == onto);
+        if let Some(place) = place
+            && id != onto
+            && tabs.move_tab(id, place)
+        {
+            let tabs = tabs.clone();
+            self.right_panel.update(cx, |panel, _| panel.set_tabs(tabs));
+            self.save_thread_panels(cx);
+            cx.notify();
         }
     }
 
@@ -851,6 +952,13 @@ impl ConnMacApp {
         };
         self.right_panel_tabs.activate(surface);
         self.show_right_panel_surface(cx);
+    }
+
+    /// Selects open tab `id`, as a click on it does.
+    pub(crate) fn select_open_tab(&mut self, id: &TabId, cx: &mut Context<'_, Self>) {
+        if self.right_panel_tabs.select(id) {
+            self.show_right_panel_surface(cx);
+        }
     }
 
     fn addon_needs_project(&self, id: &str) -> bool {
@@ -940,13 +1048,12 @@ impl ConnMacApp {
 
     /// The tabs the strip shows: those the shown thread may have. An open add-on tab that needs
     /// a project stays open behind them for when the thread has one.
-    pub(super) fn visible_right_panel_tabs(&self) -> Vec<PanelSurface> {
+    pub(super) fn visible_right_panel_tabs(&self) -> Vec<(TabId, PanelSurface)> {
         let has_project = self.shown_thread_has_project();
         self.right_panel_tabs
-            .tabs()
-            .iter()
-            .filter(|surface| has_project || !self.surface_needs_project(surface))
-            .cloned()
+            .identified()
+            .filter(|(_, surface)| has_project || !self.surface_needs_project(surface))
+            .map(|(id, surface)| (id.clone(), surface.clone()))
             .collect()
     }
 
@@ -1004,13 +1111,23 @@ impl ConnMacApp {
         surface: &PanelSurface,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(closed) = self.right_panel_tabs.close(surface) else {
+        if let Some(id) = self.right_panel_tabs.id_of(surface).cloned() {
+            self.close_open_tab(&id, cx);
+        }
+    }
+
+    /// Closes open tab `id`, whatever else shows the same.
+    pub(crate) fn close_open_tab(&mut self, id: &TabId, cx: &mut Context<'_, Self>) {
+        let Some(surface) = self.right_panel_tabs.surface(id).cloned() else {
+            return;
+        };
+        let Some(closed) = self.right_panel_tabs.close_id(id) else {
             return;
         };
         let remaining_tabs = self.right_panel_tabs.clone();
         self.right_panel.update(cx, |panel, cx| {
             panel.set_tabs(remaining_tabs);
-            panel.close_surface(surface, cx);
+            panel.close_surface(&surface, cx);
         });
         if closed.was_last {
             self.right_panel_add_menu_open = false;
@@ -1019,9 +1136,11 @@ impl ConnMacApp {
             }
             self.save_thread_panels(cx);
             cx.notify();
-        } else if closed.activated.is_some() {
+        } else if closed.activated.is_some() && self.layout.right_panel_open {
             self.show_right_panel_surface(cx);
         } else {
+            // Behind the shown tab, or closed by an agent while the panel is: it stays closed.
+            self.sync_chat(cx);
             self.save_thread_panels(cx);
             cx.notify();
         }

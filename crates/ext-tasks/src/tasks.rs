@@ -899,6 +899,21 @@ pub(crate) async fn create_ready(
     project_id: i64,
     draft: orbit_extension::task_groups::ReadyTaskGroup,
 ) -> Result<i64, Refusal> {
+    insert_task(ready(project_id, draft)?).await
+}
+
+/// [`create_ready`] without its queued start, for a caller that binds the task to an Instance itself.
+pub(crate) async fn record_ready(
+    project_id: i64,
+    draft: orbit_extension::task_groups::ReadyTaskGroup,
+) -> Result<i64, Refusal> {
+    record_task(ready(project_id, draft)?).await
+}
+
+fn ready(
+    project_id: i64,
+    draft: orbit_extension::task_groups::ReadyTaskGroup,
+) -> Result<NewTask, Refusal> {
     for (field, text, max) in [
         ("title", &draft.title, TITLE_MAX),
         ("brief", &draft.brief, BRIEF_MAX),
@@ -916,7 +931,7 @@ pub(crate) async fn create_ready(
     if !draft.items.is_empty() {
         objective.verify_note = Some(format!("{}\n{}", draft.review, draft.items.join("\n")));
     }
-    insert_task(NewTask {
+    Ok(NewTask {
         project_id,
         title: draft.title,
         brief: draft.brief,
@@ -929,7 +944,6 @@ pub(crate) async fn create_ready(
         // The Hub authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
         approved_by: Some(brief_review::CREATE_READY),
     })
-    .await
 }
 
 /// The interactive Backlog task an annotation batch creates ([`crate::annotator_batch`]), in the caller's transaction
@@ -1002,6 +1016,17 @@ pub(crate) async fn check_ready(
 
 // The caller owns the transaction that admits the task, its queued start and the live event.
 pub(crate) async fn insert_task(group: NewTask) -> Result<i64, Refusal> {
+    let todo = group.status == TaskStatus::Todo;
+    let id = record_task(group).await?;
+    if todo {
+        lifecycle::enter_todo(&find(id).await?).await?;
+    }
+    publish(CREATED, id).await?;
+    Ok(id)
+}
+
+/// The rows of a new task alone: nothing starts it, and no event names it yet.
+async fn record_task(group: NewTask) -> Result<i64, Refusal> {
     let NewTask {
         project_id,
         title,
@@ -1043,10 +1068,6 @@ pub(crate) async fn insert_task(group: NewTask) -> Result<i64, Refusal> {
     if let Some(reviewer) = approved_by {
         brief_review::approve(id, version, reviewer, now).await?;
     }
-    if status == TaskStatus::Todo {
-        lifecycle::enter_todo(&find(id).await?).await?;
-    }
-    publish(CREATED, id).await?;
     Ok(id)
 }
 

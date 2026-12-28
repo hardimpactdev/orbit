@@ -684,6 +684,9 @@ pub struct PreviewHost {
     kept: HashMap<BrowserTabId, Arc<TabState>>,
     /// Server tabs this app hosts, so no two tabs adopt the same orphaned record.
     claimed: Arc<Mutex<HashSet<String>>>,
+    /// Browser tabs with a page that another Mac hosts. Their pages keep their handles, so a tab
+    /// that becomes this Mac's has its page at once.
+    elsewhere: HashSet<BrowserTabId>,
     /// The exact records GO handed over, by tab, until each tab starts.
     transferred: HashMap<BrowserTabId, HandoverPreviewTab>,
 }
@@ -712,6 +715,7 @@ impl PreviewHost {
             tabs: HashMap::new(),
             kept: HashMap::new(),
             claimed: Arc::default(),
+            elsewhere: HashSet::new(),
             transferred: HashMap::new(),
         }
     }
@@ -772,6 +776,11 @@ impl PreviewHost {
 
     pub fn handles(&self) -> Arc<Handles> {
         self.handles.clone()
+    }
+
+    /// The tabs [`Self::sync`] does not host although they have a page here.
+    pub fn set_elsewhere(&mut self, tabs: HashSet<BrowserTabId>) {
+        self.elsewhere = tabs;
     }
 
     pub fn set_device_name(&mut self, device: String) {
@@ -850,7 +859,7 @@ impl PreviewHost {
         }
         // Handles of tabs that are gone no longer matter.
         let live: HashSet<BrowserTabId> = tabs.iter().map(|tab| tab.id).collect();
-        locked(&self.handles.0).retain(|id, _| live.contains(id));
+        locked(&self.handles.0).retain(|id, _| live.contains(id) || self.elsewhere.contains(id));
         self.kept.retain(|id, _| live.contains(id));
         self.transferred.retain(|id, _| live.contains(id));
     }

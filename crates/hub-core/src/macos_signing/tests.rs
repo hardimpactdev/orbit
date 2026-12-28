@@ -204,12 +204,12 @@ fn narrow_static_policies_keep_conn_server_operable_and_refuse_conn_mac_executio
     );
 
     // Conn is operable only via ApprovedRelease::new_conn_mac with a verified
-    // SignedCefRuntimeBinding; bare ApprovedRelease::new(ReleaseTarget::Commander, ...) fails closed.
+    // SignedCefRuntimeBinding; bare ApprovedRelease::new(ReleaseTarget::ConnMac, ...) fails closed.
     let conn_mac = ReleaseTarget::ConnMac.policy();
     assert_eq!(conn_mac.id, "commander");
     assert_eq!(conn_mac.repository, "hardimpactdev/orbit");
     assert_eq!(conn_mac.certificate_class, "Developer ID Application");
-    assert_eq!(conn_mac.bundle, ApprovedBundle::ConnGpui);
+    assert_eq!(conn_mac.bundle, ApprovedBundle::Conn);
     assert_eq!(conn_mac.bundle_name(), "Conn.app");
     assert_eq!(conn_mac.bundle_id(), "dev.hardimpact.conn");
     assert_eq!(conn_mac.executable_name(), "conn");
@@ -386,7 +386,7 @@ fn narrow_static_policies_keep_conn_server_operable_and_refuse_conn_mac_executio
         Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
             .unwrap(),
     )
-    .expect("valid OrbitApp release binding");
+    .expect("valid Orbit.app release binding");
     assert_eq!(orbit_release.target(), ReleaseTarget::OrbitMacApp);
     assert_eq!(
         CONN_MAC_CEF_PLIST_KEYS.archive_bytes,
@@ -1084,12 +1084,9 @@ async fn bad_receipts_are_rejected_and_clean_up_both_transfer_objects(app: Appli
 
     let bad_cases = [
         ("wrong-team", json!({"team_id": "EVILTEAM00"})),
-        ("wrong-bundle-conn-gpui", json!({"bundle": "conn_gpui"})),
+        ("wrong-bundle-conn", json!({"bundle": "conn"})),
         ("out-of-scope-bundle", json!({"bundle": "orbit"})),
-        (
-            "wrong-bundle-id",
-            json!({"bundle_id": "com.nckrtl.conn.dev"}),
-        ),
+        ("wrong-bundle-id", json!({"bundle_id": "com.evil.app"})),
         (
             "extra-helper",
             json!({"signed_helpers": ["conn_browser_panel"]}),
@@ -1647,19 +1644,20 @@ fn a_signing_fingerprint_keeps_the_names_it_was_stored_with() {
             "{stored}"
         );
     }
-    // What such an Operation recorded still names the same target.
-    assert!(stored_as(
-        Some(&json!("station")),
-        ApprovedBundle::ConnServer
-    ));
-    assert!(stored_as(
-        Some(&json!("conn_server")),
-        ApprovedBundle::ConnServer
-    ));
-    assert!(!stored_as(
-        Some(&json!("orbit")),
-        ApprovedBundle::ConnServer
-    ));
+    // It is the only thing that still reads them: a stored name counts only as the wire name.
+    for (recorded, target, named) in [
+        ("conn", ApprovedBundle::Conn, true),
+        ("conn_gpui", ApprovedBundle::Conn, false),
+        ("conn_server", ApprovedBundle::ConnServer, true),
+        ("station", ApprovedBundle::ConnServer, false),
+        ("orbit", ApprovedBundle::ConnServer, false),
+    ] {
+        assert_eq!(
+            stored_as(Some(&json!(recorded)), target),
+            named,
+            "{recorded}"
+        );
+    }
 }
 
 fn sample_agent_request(key: &str) -> SignArtifactRequest {
@@ -1854,8 +1852,11 @@ fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
     assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
     assert_eq!(ok.expected_input_sha256(), &digest);
 
-    let id = "dev.hardimpact.orbit-agent";
-    assert!(ok.clone().with_identifier("dev.hardimpact.orbit").is_err());
+    let id = "dev.hardimpact.orbit.agent";
+    let earlier = "dev.hardimpact.orbit-agent";
+    for other in ["dev.hardimpact.orbit", earlier] {
+        assert!(ok.clone().with_identifier(other).is_err(), "{other}");
+    }
     let artifact = ApprovedArtifact::Binary(ok.with_identifier(id).unwrap());
     let input = InputArchive {
         object: ObjectKey::parse("in-object").unwrap(),
@@ -1869,7 +1870,7 @@ fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
         panic!("expected binary order")
     };
     assert_eq!(binary.expected_identifier, id);
-    binary.expected_identifier = tech.identifier().into();
+    binary.expected_identifier = earlier.into();
     assert!(validate_sign_order(&artifact, &order).is_err());
 
     let wrong_repo = ApprovedBinaryRelease::new(
@@ -1962,7 +1963,7 @@ async fn darwin_agent_ephemeral_signing_verifies_receipt_rejects_wrong_format_an
 
     // Wire order is flat BinarySignOrder with no bundle/release_version and no raw bytes anywhere.
     let sent_params = &agent.runs()[0].params;
-    assert_eq!(sent_params["binary"], json!("darwin_technician"));
+    assert_eq!(sent_params["binary"], json!("darwin_agent"));
     assert_eq!(
         sent_params["expected_identifier"],
         json!("dev.hardimpact.orbit.agent")
@@ -2079,7 +2080,7 @@ async fn darwin_agent_bad_receipts_and_non_gzip_output_are_rejected_and_cleaned_
             "app-receipt-for-binary-order",
             json!({
                 "_replace": {
-                    "bundle": "station",
+                    "bundle": "conn_server",
                     "bundle_id": "dev.hardimpact.conn.server",
                     "team_id": TRUSTED_TEAM_ID,
                     "signed_helpers": [],
@@ -3166,7 +3167,7 @@ fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_
         .expect("static Chromium CEF policy invariants hold");
 
     // Conn requires a Hub-verified SignedCefRuntimeBinding via new_conn_mac; bare
-    // ApprovedRelease::new(ReleaseTarget::Commander, ...) stays refused fail-closed.
+    // ApprovedRelease::new(ReleaseTarget::ConnMac, ...) stays refused fail-closed.
     assert!(ReleaseTarget::ConnMac.is_release_signing_enabled());
     let conn_mac_err = ApprovedRelease::new(
         ReleaseTarget::ConnMac,
@@ -3861,7 +3862,7 @@ async fn conn_mac_retained_signing_carries_signed_cef_end_to_end_replays_and_con
     assert_eq!(first.signed.archive, SIGNED_ZIP);
     assert_eq!(first.signed.identifier(), "dev.hardimpact.conn");
     let receipt = first.signed.app_receipt().expect("AppSignReceipt");
-    assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+    assert_eq!(receipt.bundle, ApprovedBundle::Conn);
     assert_eq!(
         receipt.signed_helpers,
         vec![
@@ -4280,7 +4281,7 @@ async fn lookup_retained_darwin_agent_ignores_other_products_commits_and_missing
             .await
             .expect("lookup with other products succeeds")
             .is_none(),
-        "AgentStation and Chromium retained outputs must not satisfy Darwin Agent lookup"
+        "Conn Server and Chromium retained outputs must not satisfy Darwin Agent lookup"
     );
 
     // 3. Retained Darwin Agent on OTHER_COMMIT does not match SAMPLE_COMMIT.
@@ -4319,7 +4320,7 @@ async fn lookup_retained_darwin_agent_ignores_other_products_commits_and_missing
     let insert_unconfirmed = |status: &'static str, error_code: Option<&'static str>| {
         let params = json!({
             "policy": "darwin-technician",
-            "binary": "darwin_technician",
+            "binary": "darwin_agent",
             "binary_name": "orbit-agent",
             "identifier": "dev.hardimpact.orbit.agent",
             "team_id": TRUSTED_TEAM_ID,
@@ -5037,21 +5038,63 @@ async fn verify_retained_conn_server_signing_refuses_the_retired_helper_and_a_mi
         .is_err()
     );
 
-    // An Operation recorded before the rename names the same bundle.
-    let mut former = retained.signed.operation.clone();
-    former.input["bundle"] = json!("station");
-    former.result.as_mut().expect("result")["receipt"]["bundle"] = json!("station");
-    let verified = verify_retained_conn_server_signing(
-        &s,
-        &caller,
-        &former,
-        SAMPLE_COMMIT,
-        sha256_hex(UNSIGNED_ZIP).as_str(),
-    )
-    .await
-    .expect("a release signed before the rename stays deliverable");
+    // A release signed before its target had the present name stays deliverable: the migration names the Operation's
+    // target, and the binding on disk is read by the name it was written with.
+    let operation = &retained.signed.operation;
+    let mut recorded = operation.clone();
+    recorded.input["bundle"] = json!("station");
+    recorded.result.as_mut().expect("result")["receipt"]["bundle"] = json!("station");
+    let check = async |operation: &Operation| {
+        verify_retained_conn_server_signing(
+            &s,
+            &caller,
+            operation,
+            SAMPLE_COMMIT,
+            sha256_hex(UNSIGNED_ZIP).as_str(),
+        )
+        .await
+    };
+    assert_eq!(
+        check(&recorded).await.unwrap_err().code(),
+        error_code::BAD_RECEIPT
+    );
+    db::sql("UPDATE operations SET params = ?2, result = ?3 WHERE id = ?1")
+        .unwrap()
+        .bind(operation.id.to_string())
+        .bind(recorded.input.to_string())
+        .bind(recorded.result.as_ref().expect("result").to_string())
+        .statement()
+        .await
+        .unwrap();
+    db::sql("DELETE FROM migrations WHERE migration = '2026_12_28_110000_mac_app_names'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    crate::app::migrate().await.unwrap();
+    let migrated = db::get_operation(operation.id).await.unwrap().unwrap();
+    assert_eq!(migrated.input, operation.input);
+    assert_eq!(migrated.result, operation.result);
+    let verified = check(&migrated).await.expect("stays deliverable");
     assert_eq!(verified.signed_sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(verified.signed_bytes, SIGNED_ZIP.len() as u64);
+
+    let binding = store.join(operation.id.to_string()).join("binding.json");
+    let written = std::fs::read_to_string(&binding).unwrap();
+    for (name, replays) in [
+        (recorded_target_name("conn_server"), true),
+        (recorded_target_name("conn"), false),
+    ] {
+        let earlier = written.replace(
+            r#""bundle": "conn_server""#,
+            &format!(r#""bundle": "{name}""#),
+        );
+        assert_ne!(earlier, written);
+        std::fs::write(&binding, earlier).unwrap();
+        let req = sample_conn_server_artifact_request("conn-server-legacy-0.7.8");
+        let replayed = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_ZIP, &store).await;
+        assert_eq!(replayed.is_ok(), replays, "{name}");
+    }
 
     // One that still has the retired helper does not, whether or not its receipt lists it.
     let mut unlisted = retained.signed.operation.clone();

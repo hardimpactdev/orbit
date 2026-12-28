@@ -15,6 +15,7 @@ import {
   buildFixReviewThreadsPrompt,
   isSafeExternalUrl,
   isSafeMarkdownImageUrl,
+  pageMovedAction,
   parsePullRequestUrl,
   resolveThreadPullRequestTarget,
   summarizeChecks,
@@ -572,5 +573,27 @@ describe("Orbit Hub pull requests contract", () => {
       name: string;
     };
     expect(manifest.name).toBe("Pull requests");
+  });
+});
+
+describe("telling Conn where the user took the page", () => {
+  const reference = { projectId: "p", repository: "acme/app", number: 7 };
+
+  test("an inbox row names its pull request, and Back the inbox", () => {
+    const url = "https://git.acme.test/acme/app/-/merge_requests/7";
+    expect(pageMovedAction({ reference: { ...reference, host: "Git.Acme.test" }, url })).toEqual({
+      action: "openPullRequest",
+      host: "git.acme.test",
+      repository: "acme/app",
+      number: 7,
+      url,
+    });
+    expect(pageMovedAction(null)).toEqual({ action: "openPullRequestsInbox" });
+  });
+
+  test("the host comes from the address, and nothing is told without one", () => {
+    const url = "https://github.com/acme/app/pull/7";
+    expect(pageMovedAction({ reference, url })?.host).toBe("github.com");
+    expect(pageMovedAction({ reference })).toBeNull();
   });
 });

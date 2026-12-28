@@ -20,7 +20,11 @@ import Testing
     #expect(!AgentClient.trustsPeer(uid: 502, at: development, currentUID: 501))
 }
 
-@Test func authenticatedDevelopmentSocketExchangesARequest() async throws {
+/// Runs `call` against a development socket that answers its one request with `answer`, and returns that request and what
+/// `call` returned.
+private func exchange<Value: Sendable>(
+    answer: String, call: @escaping @Sendable (AgentClient) async throws -> Value
+) async throws -> (request: [String: Any], value: Value) {
     // Keep the address inside Darwin's sockaddr_un limit, even with a long TMPDIR.
     let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -43,7 +47,19 @@ import Testing
     try #require(bound == 0)
     try #require(Darwin.listen(listener, 1) == 0)
 
-    let call = Task.detached { try AgentClient(socketPath: path).setAutoMaintain(true) }
+    let call = Task.detached { try await call(AgentClient(socketPath: path)) }
+    // The wait blocks: on one of Swift's few concurrency threads it could keep the client from ever starting.
+    let request = try await withCheckedThrowingContinuation { served in
+        DispatchQueue.global().async {
+            served.resume(with: Result { try serveOne(listener: listener, answer: answer) })
+        }
+    }
+    let value = try await call.value
+    return (try #require(try JSONSerialization.jsonObject(with: request) as? [String: Any]), value)
+}
+
+/// Accepts one connection on `listener`, reads its request line and writes `answer`.
+private func serveOne(listener: Int32, answer: String) throws -> Data {
     var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
     try #require(Darwin.poll(&waiting, 1, 5000) > 0)
     let peer = Darwin.accept(listener, nil, nil)
@@ -59,60 +75,47 @@ import Testing
         try #require(count > 0)
         request.append(contentsOf: buffer.prefix(count))
     }
-    let json = try #require(try JSONSerialization.jsonObject(with: request) as? [String: Any])
+    try stream.write(contentsOf: Data((answer + "\n").utf8))
+    return request
+}
+
+@Test func authenticatedDevelopmentSocketExchangesARequest() async throws {
+    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"auto_maintain":true}}"#) {
+        try $0.setAutoMaintain(true)
+    }
     #expect(json["method"] as? String == "settings.set_auto_maintain")
-    try stream.write(contentsOf: Data("{\"ok\":true,\"data\":{\"auto_maintain\":true}}\n".utf8))
-    try await call.value
+}
+
+/// The agent pins the Hub's key an enrollment names. A Hub from before the key names none, and neither does the request.
+@Test(arguments: [nil, String(repeating: "A", count: 43)])
+func enrollmentForwardsTheHubKeyOnlyWhenTheHubNamesOne(key: String?) async throws {
+    let member = key.map { #","hub_public_key":"\#($0)""# } ?? ""
+    let answered = #"{"data":{"node":"mac","ip":"10.6.0.7","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit"\#(member)},"credentials":{"nats_seed":"synthetic-seed"}}"#
+    let enrolled = try JSONDecoder().decode(SelfEnrollEnvelope.self, from: Data(answered.utf8))
+    #expect(enrolled.data.hubPublicKey == key)
+
+    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"enrolled":true,"node":"mac"}}"#) {
+        try $0.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: "someone")
+    }
+    #expect(json["method"] as? String == "enroll")
+    var expected = [
+        "node": "mac", "nats_url": "nats://10.6.0.1:4222", "subject_prefix": "orbit",
+        "nats_seed": "synthetic-seed", "primary_user": "someone",
+    ]
+    expected["hub_public_key"] = key
+    #expect(json["params"] as? [String: String] == expected)
 }
 
 @Test func authenticatedDevelopmentSocketStreamsSnapshotEvents() async throws {
-    let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                            attributes: [.posixPermissions: 0o700])
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let path = directory.appendingPathComponent("agent.sock").path
-    let listener = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-    try #require(listener >= 0)
-    defer { Darwin.close(listener) }
-    var address = sockaddr_un()
-    address.sun_family = sa_family_t(AF_UNIX)
-    withUnsafeMutableBytes(of: &address.sun_path) {
-        $0.copyBytes(from: path.utf8CString.map { UInt8(bitPattern: $0) })
-    }
-    let bound = withUnsafePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
-    }
-    try #require(bound == 0)
-    try #require(Darwin.listen(listener, 1) == 0)
-
-    let firstSnapshot = Task { () throws -> AgentSnapshot? in
-        for try await snap in AgentClient(socketPath: path).subscribeSnapshots() {
+    let line = #"{"ok":true,"event":"snapshot","data":{"status":{"enrolled":true,"online":false,"node":"nick","version":"0.1.0","os":"macos","arch":"arm64","auto_maintain":true,"networks":[],"activity":[]},"tools":[{"name":"ripgrep","kind":"formula","current":"14.1.0","latest":"14.1.1","outdated":true,"needs_quit":false}],"processes":[],"updates_checked_at":"2026-12-11T00:00:00Z"}}"#
+    let (json, first) = try await exchange(answer: line) { client -> AgentSnapshot? in
+        for try await snap in client.subscribeSnapshots() {
             return snap
         }
         return nil
     }
-    var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-    try #require(Darwin.poll(&waiting, 1, 5000) > 0)
-    let peer = Darwin.accept(listener, nil, nil)
-    try #require(peer >= 0)
-    let stream = FileHandle(fileDescriptor: peer, closeOnDealloc: true)
-    var timeout = timeval(tv_sec: 5, tv_usec: 0)
-    try #require(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0)
-    var request = Data()
-    var buffer = [UInt8](repeating: 0, count: 512)
-    while request.last != 0x0A {
-        let count = Darwin.read(peer, &buffer, buffer.count)
-        if count < 0 && errno == EINTR { continue }
-        try #require(count > 0)
-        request.append(contentsOf: buffer.prefix(count))
-    }
-    let json = try #require(try JSONSerialization.jsonObject(with: request) as? [String: Any])
     #expect(json["method"] as? String == "subscribe")
-    let line = #"{"ok":true,"event":"snapshot","data":{"status":{"enrolled":true,"online":false,"node":"nick","version":"0.1.0","os":"macos","arch":"arm64","auto_maintain":true,"networks":[],"activity":[]},"tools":[{"name":"ripgrep","kind":"formula","current":"14.1.0","latest":"14.1.1","outdated":true,"needs_quit":false}],"processes":[],"updates_checked_at":"2026-12-11T00:00:00Z"}}"# + "\n"
-    try stream.write(contentsOf: Data(line.utf8))
-    let received = try #require(try await firstSnapshot.value)
+    let received = try #require(first)
     #expect(received.status.node == "nick")
     #expect(received.status.online == false)
     #expect(received.tools.count == 1)

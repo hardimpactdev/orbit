@@ -12,7 +12,7 @@ fn enabled() -> Desired {
 }
 
 #[test]
-fn host_remote_control_setup_update_restart_and_opt_out_preserve_factory() {
+fn host_remote_control_setup_update_restart_and_opt_out_preserve_other_agents() {
     check_host_install_and_cleanup(false);
 }
 
@@ -32,8 +32,8 @@ fn check_host_install_and_cleanup(lose_setup: bool) {
         "dev.hardimpact.orbit.remote-control",
         "dev.hardimpact.orbit.remote-control.helper",
     ];
-    let factory = agents.join("com.nckrtl.conn-screen.plist");
-    fs::write(&factory, "factory").unwrap();
+    let other = agents.join("com.example.other.plist");
+    fs::write(&other, "other").unwrap();
     let create = || Supervisor::new(dir.path(), "mini", Arc::default());
     let supervisor = create();
     assert!(Desired::parse("mini", &json!({"settings":{"remote_control":true}})).is_err());
@@ -126,7 +126,7 @@ fn check_host_install_and_cleanup(lose_setup: bool) {
         assert!(calls.borrow().contains(&format!("bootout gui/501/{label}")));
     }
     assert_eq!(calls.borrow().len(), 4);
-    assert_eq!(fs::read_to_string(factory).unwrap(), "factory");
+    assert_eq!(fs::read_to_string(other).unwrap(), "other");
     assert!(bundle.exists());
     assert!(!home.join(".conn").exists());
 }

@@ -9,9 +9,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Where debug builds append the trace.
 pub const LOG_PATH: &str = "/tmp/conn-web-trace.log";
 
-/// Logs `what` for `source` (such as `"conn-web"`).
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body` and returns every line this thread traced meanwhile, as if tracing were on.
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_for_test(body: impl FnOnce()) -> Vec<String> {
+    CAPTURED.set(Some(Vec::new()));
+    body();
+    CAPTURED.take().unwrap_or_default()
+}
+
+/// The only part of an address a traced line may hold.
+#[must_use]
+pub fn trace_scheme(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| "?".to_owned(), |url| url.scheme().to_owned())
+}
+
+/// Logs `what` for `source` (such as `"conn-web"`). `what` never holds an address: one can be a
+/// secret in itself ([`trace_scheme`]).
 pub fn trace(source: &str, what: &str) {
     use std::sync::OnceLock;
+    #[cfg(any(test, feature = "test-support"))]
+    CAPTURED.with_borrow_mut(|lines| {
+        if let Some(lines) = lines {
+            lines.push(format!("[{source}] {what}"));
+        }
+    });
     static TO_STDERR: OnceLock<bool> = OnceLock::new();
     let to_stderr = *TO_STDERR.get_or_init(|| std::env::var_os("CONN_WEB_TRACE").is_some());
     if !to_stderr && !cfg!(debug_assertions) {

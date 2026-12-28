@@ -214,6 +214,8 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`instance:setup`](/api/instance/setup) | `POST /api/v1/instances/{instance}/setup` | Run a Project's setup steps inside an active development Instance. |
 | [`instance:exec`](/api/instance/exec) | `POST /api/v1/instances/{instance}/exec` | Run one bounded command inside a restricted Linux task Instance (HTTP only). |
 | [`schedule-run:complete`](/api/schedule-run/complete) | `POST /api/v1/schedule-runs/{run}/complete` | Say how the workflow of a run ended, and destroy the run's Instance (HTTP only). |
+| [`schedule-run:publish`](/api/schedule-run/publish) | `POST /api/v1/schedule-runs/{run}/publish` | Publish the commit of a workflow's run as one grouped pull request, then destroy the run's Instance (HTTP only). |
+| [`schedule-run:repair`](/api/schedule-run/repair) | `POST /api/v1/schedule-runs/{run}/repair` | Hand a run whose change fails the checks to one task that repairs it in the same Instance (HTTP only). |
 | [`instance:setup-step:list`](/api/instance/setup-step-list) | `GET /api/v1/projects/{project}/setup-steps` | List a Project's setup steps in run order. |
 | [`instance:setup-step:create`](/api/instance/setup-step-create) | `POST /api/v1/projects/{project}/setup-steps` | Add a named setup step to a Project. |
 | [`instance:setup-step:update`](/api/instance/setup-step-update) | `PATCH /api/v1/projects/{project}/setup-steps/{step}` | Update a Project's setup step. |

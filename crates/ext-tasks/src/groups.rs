@@ -1,7 +1,7 @@
 use futures::future::BoxFuture;
 use orbit_extension::{
     HostResult,
-    task_groups::{ReadyTaskGroup, ScheduledTask, TaskEnd, TaskGroups},
+    task_groups::{PreparedInstance, ReadyTaskGroup, ScheduledTask, TaskEnd, TaskGroups},
 };
 use serde_json::{Map, Value};
 
@@ -12,6 +12,16 @@ pub(crate) struct Groups;
 impl TaskGroups for Groups {
     fn create_ready(&self, project: i64, draft: ReadyTaskGroup) -> BoxFuture<'_, HostResult<i64>> {
         Box::pin(tasks::create_ready(project, draft))
+    }
+
+    fn create_ready_with_instance<'a>(
+        &'a self,
+        project: i64,
+        run: &'a str,
+        draft: ReadyTaskGroup,
+        prepared: &'a PreparedInstance,
+    ) -> BoxFuture<'a, HostResult<i64>> {
+        Box::pin(scheduled::create_prepared(project, run, draft, prepared))
     }
 
     fn first_open<'a>(&'a self, ids: &'a [i64]) -> BoxFuture<'a, HostResult<Option<i64>>> {

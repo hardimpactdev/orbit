@@ -627,17 +627,29 @@ pub fn device_tool_recorded(tool: &DeviceTool, record: &db::tools::Tool) -> bool
         && (record.pinned || tool.version.is_none())
 }
 
-/// Whether the Mac `node` needs a converge: for its host settings, or for the Tools its devices run on. A Tool that is
-/// installed but not recorded as wanted ([`device_tool_recorded`]) needs one too, which adopts it without an install.
+/// Whether an agent that pins the Hub's public key ([`orbit_proto::HUB_KEY_PIN_CAPABILITY`]) reports in `agent` that it has
+/// yet to pin `key`, or that it pinned another: that order fails, so the mismatch shows. An agent that cannot pin gets no
+/// order for it, and nothing is known of one that is not online.
+pub fn hub_key_pending(key: &str, agent: Option<&AgentState>, known: &KnownRoles) -> bool {
+    known.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY)
+        && agent.is_some_and(|agent| agent.hub_public_key.as_deref() != Some(key))
+}
+
+/// Whether the Mac `node` needs a converge: to pin the Hub's key `hub_key` ([`hub_key_pending`]), which every Mac does, for
+/// its host settings, or for the Tools its devices run on. A Tool that is installed but not recorded as wanted
+/// ([`device_tool_recorded`]) needs one too, which adopts it without an install.
 pub fn mac_pending(
     node: &db::Node,
+    hub_key: &str,
     devices: Option<&DevicesOrder>,
     records: &[db::tools::Tool],
     report: Option<&NodeState>,
-    agent: &KnownRoles,
+    agent: Option<&AgentState>,
+    known: &KnownRoles,
 ) -> bool {
-    mac_screen_pending(node, report)
-        || mac_devices_pending(devices, report, agent)
+    hub_key_pending(hub_key, agent, known)
+        || mac_screen_pending(node, report)
+        || mac_devices_pending(devices, report, known)
         || (node.settings.offers_devices()
             && DEVICE_TOOLS.iter().any(|tool| {
                 device_tool_version(tool, records, report).is_none()
@@ -1186,18 +1198,6 @@ impl Desired {
     pub fn provider_clis_outdated(&self, s: &NodeState) -> bool {
         match (&self.provider_clis, &s.provider_clis) {
             (Some(set), Some(report)) => report.approved.as_deref() != Some(set.digest().as_str()),
-            _ => false,
-        }
-    }
-
-    /// Whether an agent that pins the Hub's key reports none yet, or another: that order fails, so the mismatch shows.
-    fn hub_key_unpinned(&self, agent: Option<&AgentState>) -> bool {
-        match (&self.hub_key, agent) {
-            (Some(key), Some(agent)) => {
-                self.agent_roles
-                    .supports(orbit_proto::HUB_KEY_PIN_CAPABILITY)
-                    && agent.hub_public_key.as_ref() != Some(key)
-            }
             _ => false,
         }
     }
@@ -1762,7 +1762,10 @@ pub fn plan(
         .filter(|(expected, actual)| full || expected != actual)
         .and(desired.fleet_root_ca.as_ref())
         .cloned();
-    let hub_key = desired.hub_key_unpinned(agent);
+    let hub_key = desired
+        .hub_key
+        .as_deref()
+        .is_some_and(|key| hub_key_pending(key, agent, &desired.agent_roles));
     let reported = observed;
     let observed = observed.filter(|_| !full);
     let agent = agent.filter(|_| !full);
@@ -2990,6 +2993,61 @@ mod tests {
         }
     }
 
+    /// [`mac_pending`] of a Mac whose agent pinned the Hub's key.
+    fn tools_pending(
+        node: &db::Node,
+        devices: Option<&DevicesOrder>,
+        records: &[db::tools::Tool],
+        report: &NodeState,
+        known: &KnownRoles,
+    ) -> bool {
+        let mut agent = crate::presence::test_agent_state("seal".into());
+        agent.hub_public_key = Some("KEY".into());
+        mac_pending(
+            node,
+            "KEY",
+            devices,
+            records,
+            Some(report),
+            Some(&agent),
+            known,
+        )
+    }
+
+    /// Every Mac pins the Hub's key, also one nobody configured. Only an agent that says it can is asked to, until it
+    /// reports that very key.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_mac_without_settings_is_pending_until_it_reports_the_hub_key(
+        _app: laravel::Application,
+    ) {
+        let (key, other) = ("A".repeat(43), "B".repeat(43));
+        let bare = mac(orbit_proto::RoleSettings::default());
+        assert!(!bare.settings.configures_mac_host());
+        let report = observed();
+        let mut agent = crate::presence::test_agent_state("seal".into());
+        let pending = |agent: Option<&AgentState>, known: &KnownRoles| {
+            mac_pending(&bare, &key, None, &[], Some(&report), agent, known)
+        };
+        let former = KnownRoles {
+            capabilities: vec![orbit_proto::PRESENT_NAMES_CAPABILITY.into()],
+            ..Default::default()
+        };
+        let pins = KnownRoles {
+            capabilities: vec![orbit_proto::HUB_KEY_PIN_CAPABILITY.into()],
+            ..Default::default()
+        };
+        for (pinned, due) in [
+            (None, true),
+            (Some(other), true),
+            (Some(key.clone()), false),
+        ] {
+            agent.hub_public_key = pinned;
+            assert_eq!(pending(Some(&agent), &pins), due, "{agent:?}");
+            assert!(!pending(Some(&agent), &former), "{agent:?}");
+        }
+        assert!(!pending(None, &pins), "nothing is known of its agent");
+    }
+
     #[laravel::test(app = crate::testing::testing)]
     async fn devices_tools_need_the_exact_pins_and_any_homebrew_node(_app: laravel::Application) {
         let on = mac(orbit_proto::RoleSettings {
@@ -3008,7 +3066,7 @@ mod tests {
         }
         for tool in &DEVICE_TOOLS {
             assert!(
-                mac_pending(&on, order.as_ref(), &records, Some(&report), &agent),
+                tools_pending(&on, order.as_ref(), &records, &report, &agent),
                 "without {tool:?}"
             );
             report.tools.entry(tool.manager.into()).or_default().insert(
@@ -3016,11 +3074,11 @@ mod tests {
                 tool.version.unwrap_or("25.2.1").to_owned(),
             );
         }
-        assert!(!mac_pending(
+        assert!(!tools_pending(
             &on,
             order.as_ref(),
             &records,
-            Some(&report),
+            &report,
             &agent
         ));
         let hub = DEVICE_TOOLS[1];
@@ -3030,11 +3088,11 @@ mod tests {
             .unwrap()
             .insert(hub.package.into(), "0.0.1".into());
         assert_eq!(device_tool_version(&hub, &records, Some(&report)), None);
-        assert!(mac_pending(
+        assert!(tools_pending(
             &on,
             order.as_ref(),
             &records,
-            Some(&report),
+            &report,
             &agent
         ));
         // Off needs no Tool.
@@ -3044,13 +3102,7 @@ mod tests {
         });
         let order = device_order(&off);
         report.device_settings = order.as_ref().map(DevicesOrder::digest);
-        assert!(!mac_pending(
-            &off,
-            order.as_ref(),
-            &[],
-            Some(&report),
-            &agent
-        ));
+        assert!(!tools_pending(&off, order.as_ref(), &[], &report, &agent));
     }
 
     /// The right versions are not enough: a record another caller left would let nightly maintenance move them.
@@ -3067,11 +3119,11 @@ mod tests {
         report.device_settings = order.as_ref().map(DevicesOrder::digest);
         let agent = device_agent();
         let records = DEVICE_TOOLS.map(|tool| device_record(&tool, report.observed_at));
-        assert!(!mac_pending(
+        assert!(!tools_pending(
             &on,
             order.as_ref(),
             &records,
-            Some(&report),
+            &report,
             &agent
         ));
         let changes: [fn(&mut db::tools::Tool); 3] = [
@@ -3083,7 +3135,7 @@ mod tests {
             let mut records = records.clone();
             change(&mut records[2]);
             assert!(
-                mac_pending(&on, order.as_ref(), &records, Some(&report), &agent),
+                tools_pending(&on, order.as_ref(), &records, &report, &agent),
                 "{:?}",
                 records[2]
             );

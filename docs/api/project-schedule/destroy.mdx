@@ -26,5 +26,5 @@ description: "Delete a Project schedule."
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
-| `409` | `schedule.run_active` | A run of the `workflow` still has its Instance. [Complete the run](/api/schedule-run/complete) and wait until it is `terminal`. |
+| `409` | `schedule.run_active` | A run of the `workflow` still has its Instance. [Complete the run](/api/schedule-run/complete), or end the [task that repairs it](/api/schedule-run/repair), and wait until it is `terminal`. |
 | `500` | `internal` | Internal database error. |

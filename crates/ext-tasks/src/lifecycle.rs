@@ -11,7 +11,8 @@ use orbit_ext_ai_router::InstanceCredentials;
 use orbit_extension::{
     AgentHomeFile, Elsewhere, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED,
     InstanceFacts, MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts,
-    Refusal, RestrictedClone, RouteFacts, TaskPageFacts, task_groups::TaskEnd,
+    Refusal, RestrictedClone, RouteFacts, TaskPageFacts,
+    task_groups::{PreparedInstance, TaskEnd},
     task_merge::PullRequestState,
 };
 use orbit_proto::instance::{
@@ -2259,6 +2260,89 @@ pub(crate) async fn bind_base(
         workflow::changed(id).await
     })
     .await
+}
+
+/// Binds new task `id` to `prepared`, an Instance that already holds the work it goes on with, and saves its first turn,
+/// pending, in the caller's transaction. No provisioning attempt ever runs for the task, so nothing clones over the
+/// checkout, resets it or removes it as a refused base. The first turn goes out once the transaction commits; a restart
+/// resends it ([`workflow::reconcile`]), and its failure flags the task and retries as any turn's does.
+///
+/// The Instance must be the copy a start of the task would have made and be ready for a turn now: that start's own
+/// identity checks ([`wake::copy_of`], [`linux_copy`]), the base commit the caller names, and no other task.
+pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostResult<()> {
+    let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?
+        .into();
+    let unavailable = || {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task needs an active restricted Linux Instance on its own branch that no other task has.",
+        )
+    };
+    let copy = host
+        .instance(prepared.instance)
+        .await?
+        .ok_or_else(unavailable)?;
+    if copy.name != prepared.name
+        || copy.status != "active"
+        || copy.power != "awake"
+        || copy.vm_template.is_some()
+        || copy.starting_commit.as_ref() != Some(&prepared.base_commit)
+        || crate::scheduled::names_instance(&prepared.name, prepared.instance).await?
+    {
+        return Err(unavailable());
+    }
+    store::reserve_instance(id, &prepared.name).await?;
+    let task = group(id).await?;
+    let binding = store::task_instance(id).await?.ok_or_else(superseded)?;
+    let target = Target::Linux { interactive: false };
+    if !wake::copy_of(&task, &binding, &copy)
+        || !linux_copy(&*host, &binding, &target, &copy).await?
+    {
+        return Err(unavailable());
+    }
+    store::provisioned(id, prepared.instance, Utc::now()).await?;
+    store::record_actual_base(id, Some(&prepared.base_commit), None).await?;
+    workflow::queue_first_turn(id, None).await?;
+    laravel::db::after_commit(move || async move {
+        spawn_counted(async move {
+            if let Err(error) = Box::pin(first_prepared_turn(&host, id)).await {
+                tracing::warn!(
+                    task = id,
+                    code = error.code,
+                    "The first turn in a prepared Instance did not go out"
+                );
+            }
+        })
+        .await;
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
+/// Sends the first turn [`bind_prepared`] saved, unless a cancel ended the task meanwhile.
+async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+    let _lock = host.lock(SLUG, &id.to_string()).await?;
+    if !store::get(id).await?.is_some_and(|task| {
+        tasks::status_of(&task).is_ok_and(TaskStatus::active) && task.attention.is_none()
+    }) {
+        return Ok(());
+    }
+    // The nodes relay Conn only for the Instances of tasks, and this one just became one.
+    crate::relay::changed(&**host).await;
+    let sent = workflow::resume(host, id).await;
+    if let Err(error) = &sent {
+        // A turn Conn or the credential check refused is flagged already, with its retry.
+        let flagged = store::get(id)
+            .await?
+            .is_none_or(|task| task.attention.is_some());
+        if !flagged {
+            crate::flag_attention(id, AttentionReason::TurnFailed, Some(&error.message)).await?;
+        }
+    }
+    sent
 }
 
 /// [`bind_base`] with no recorded base, for a test.

@@ -2322,7 +2322,7 @@ fn a_manifest_pin_of_another_component_is_refused_before_it_is_downloaded() {
     let fake = Fake::default();
     let (bytes, sha) = tarball("v2 binary");
     *fake.tarball.borrow_mut() = Some(bytes);
-    let input = manifest_tool("v2", &sha, "station", &tarball::host_platform(), None);
+    let input = manifest_tool("v2", &sha, "conn-server", &tarball::host_platform(), None);
     let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
     assert_eq!(err.code, "tool.release_component_mismatch");
     assert_eq!(*fake.downloads.borrow(), 0);
@@ -2409,8 +2409,8 @@ fn a_pin_without_manifest_identity_keeps_working() {
 fn a_malformed_manifest_identity_is_an_invalid_release() {
     for manifest in [
         json!({"component": "", "platform": "linux-x86_64"}),
-        json!({"component": "technician", "platform": "Linux x86"}),
-        json!({"component": "technician", "platform": "linux-x86_64", "binary_sha256": "ABC"}),
+        json!({"component": "agent", "platform": "Linux x86"}),
+        json!({"component": "agent", "platform": "linux-x86_64", "binary_sha256": "ABC"}),
     ] {
         let input: ToolInput = serde_json::from_value(json!({
             "manager": "agent", "package": "orbit-agent", "desired_version": "v2", "package_owned": true,

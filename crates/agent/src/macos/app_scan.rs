@@ -125,27 +125,11 @@ pub(crate) fn scan_installed_orbit_apps_in(
         if found.contains_key(slug) {
             continue;
         }
-        let commit_key = Some(builtin.source_commit_plist_key());
-        let mut names: Vec<&str> = builtin
-            .bundle()
-            .identities()
-            .iter()
-            .flat_map(|id| id.names().iter().copied())
-            .collect();
-        if *builtin == ApprovedMacApp::ConnServer {
-            names.push("Agent Station.app");
-            names.push("Station.app");
-        }
-        for app_name in names {
-            let path = system_apps_dir.join(app_name);
-            // It names the release it forwards to, but is no install of it.
-            if super::app_forwarder::is_forwarder(&path) {
-                continue;
-            }
-            if let Some(version) = read_app_version(&path, commit_key, None) {
-                found.insert(slug.to_owned(), version);
-                break;
-            }
+        let path = system_apps_dir.join(builtin.app_name());
+        if let Some(version) =
+            read_app_version(&path, Some(builtin.source_commit_plist_key()), None)
+        {
+            found.insert(slug.to_owned(), version);
         }
     }
 
@@ -357,8 +341,18 @@ mod tests {
             &sys_apps,
             "Conn.app",
             &[
-                ("CFBundleIdentifier", "com.example.commander"),
+                ("CFBundleIdentifier", "dev.hardimpact.conn"),
                 ("OrbitSourceCommit", commit_cmd),
+            ],
+        );
+
+        // An app under an earlier name is no built-in app.
+        write_app_plist_xml(
+            &sys_apps,
+            "Station.app",
+            &[
+                ("CFBundleIdentifier", "dev.hardimpact.conn.server"),
+                ("ConnServerCommit", commit_receipt),
             ],
         );
 
@@ -434,7 +428,7 @@ mod tests {
             found,
             BTreeMap::from([
                 ("acme-tool".to_owned(), commit_custom.to_owned()),
-                ("commander".to_owned(), commit_cmd.to_owned()),
+                ("conn".to_owned(), commit_cmd.to_owned()),
                 ("orbit".to_owned(), "1.4.2".to_owned()),
                 ("sample-studio".to_owned(), commit_receipt.to_owned()),
             ])
@@ -446,7 +440,7 @@ mod tests {
         let after_delete =
             scan_installed_orbit_apps_in(&state_dir, &sys_apps, Some(&user_apps), Some(&policy));
         assert!(!after_delete.contains_key("sample-studio"));
-        assert!(!after_delete.contains_key("commander"));
+        assert!(!after_delete.contains_key("conn"));
         assert_eq!(
             after_delete.get("acme-tool").map(String::as_str),
             Some(commit_custom)
@@ -468,7 +462,7 @@ mod tests {
             &outside,
             "Conn.app",
             &[
-                ("CFBundleIdentifier", "com.example.commander"),
+                ("CFBundleIdentifier", "dev.hardimpact.conn"),
                 (
                     "OrbitSourceCommit",
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

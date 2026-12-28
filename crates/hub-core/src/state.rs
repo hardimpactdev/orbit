@@ -759,6 +759,8 @@ pub struct Hooks {
     pub check_scheduled_operation: Option<CheckScheduledOperation>,
     /// Starts the native Operation of a queued Project schedule run.
     pub start_scheduled_operation: Option<StartScheduledOperation>,
+    /// Publishes the branch of a `workflow` run as its one pull request.
+    pub publish_run: Option<PublishRun>,
 }
 
 use futures::future::BoxFuture;
@@ -779,6 +781,13 @@ pub type StartScheduledOperation = for<'a> fn(
     i64,
     &'a db::schedules::ProjectScheduleRun,
 ) -> BoxFuture<'a, api::ApiResult<db::Operation>>;
+/// Tries once to bring the commit of a run onto its branch and pull request, or finds that an earlier try did.
+pub type PublishRun =
+    for<'a> fn(
+        &'a AppState,
+        &'a db::schedules::workflow::Publication,
+    )
+        -> BoxFuture<'a, orbit_extension::HostResult<orbit_extension::PublishedPullRequest>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
 pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;

@@ -15,7 +15,7 @@ sequenceDiagram
     %%> What it does:
     %%> - one transaction records a `queued` run with `trigger: scheduled` and `scheduled_for`, and moves `next_run_at` to the first calendar time from now. A calendar time has one run, so a second look at it starts nothing
     %%> - times that passed while the Hub was away give one run, for the oldest of them
-    %%> - with `concurrency: forbid` and a run still open, the run is `skipped` with `schedule.run_active`. For a `task` it names the open `task_id`
+    %%> - with `concurrency: forbid` and a run still open, the run is `skipped` with `schedule.run_active`. For a `task`, and a `workflow` that a repair task has, it names the open `task_id`
     %%> Not included:
     %%> - a `command`: only its systemd timers start it
     G->>D: Start the Operation or create the task, and link the run<br/>operations · tasks · project_schedule_runs
@@ -34,7 +34,7 @@ sequenceDiagram
     %%> - a run without a link takes the Operation that names it. Without one it starts once, or is `failed` with `schedule.interrupted` when the Project schedule is disabled
     %%> - a `task` run with a `task_id` ends if that task has ended, and stays `running` while it is open. One without a `task_id` takes the task whose `source_link` names it, also when the Project schedule is disabled. Without one it creates its task once, or is `failed` with `schedule.interrupted` when the Project schedule is disabled
     %%> - a destroyed Project schedule took its runs with it, so nothing is left to start
-    %%> - the run of a `workflow` is left as it is here: `schedule-run:complete` shows what ends it
+    %%> - the run of a `workflow` that is `handed_off` ends if its repair task has ended, and nothing is destroyed. Any other is left as it is here: `schedule-run:complete` shows what ends it, and `schedule-run:publish` how a publication goes on
     %%> - so no run stays open and blocks `forbid`
   end
   A->>G: Report an ended command<br/>orbit.agent.{node}.schedule_runs
@@ -67,7 +67,7 @@ sequenceDiagram
     G-->>C: 200 OK<br/>data[] · meta.next_cursor
     %%> Result:
     %%> - `trigger`, `status`, times, and links: `schedule_id`, `operation_id`, `task_id`, `workflow_run_id`
-    %%> - for a `workflow` also `lifecycle_phase`, `outcome`, `instance_name`, `instance_id`, `base_commit`, `publish_branch`, `queue_expires_at` and `timeout_at`
+    %%> - for a `workflow` also `lifecycle_phase`, `outcome`, `instance_name`, `instance_id`, `base_commit`, `publish_branch`, `queue_expires_at` and `timeout_at`, and for its publication `head_commit`, `publish_state`, `publish_attempts`, `publish_next_retry_at`, `pr_number` and `pr_url`
     %%> - `summary` and `error` were redacted and cut to 500 characters before they were stored
   else refused
     G--xC: Error reply<br/>403 · 404 · 422 · 500

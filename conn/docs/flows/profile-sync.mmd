@@ -20,9 +20,10 @@ sequenceDiagram
   %%> - `workspaces` (project/server links), `appearance` (theme mode, light/dark slots, contrast, up to 50 custom themes), `devices.desktop` (up to 128 keys), `panels` (up to 64 Orbit-hosted web panel descriptors), and `threadTabs` (each thread's right-panel tabs)
   %%> - Returns per-section `SectionMeta` version numbers (`PROFILE_SCHEMA_VERSION = 1`)
   Orbit-->>ClientA: Settings document + section versions<br/>200 OK
-  Note over ClientA: User edits theme, panel, or workspace<br/>pure merge in conn-orbit::profile
+  Note over ClientA: User edits theme, panel, or workspace,<br/>or a user or agent changes a thread's tabs<br/>pure merge in conn-orbit::profile
   %%> Shared merge logic:
   %%> - `merge_appearance`, `merge_device_section`, `merge_workspaces`, `profile_panels_to_wire`, and `ThreadTabsSync` live in GPUI-free `crates/conn-orbit` so Desktop and iOS share identical merge and validation rules
+  %%> - Conn for Mac shares tab changes in any thread a second later, one push at a time (`app/tab_sync.rs`), and keeps them with the saved tabs while the Hub is away or too old
   ClientA->>Orbit: Patch changed sections<br/>PATCH /api/v1/conn/profiles/{id}/settings
   %%> Optimistic concurrency:
   %%> - Sends an all-or-nothing `SectionPatch` carrying the expected base version for each modified section
@@ -36,10 +37,14 @@ sequenceDiagram
     %%> - If NATS WSS is disconnected, `conn-orbit::realtime` backs off from 2s to 60s and falls back to periodic 30s polling
     ClientB->>Orbit: Fetch authoritative settings<br/>GET /api/v1/conn/profiles/{id}/settings
     Orbit-->>ClientB: Updated settings & themes<br/>200 OK
-    Note over ClientB: Apply new theme, workspaces, or panels<br/>live UI update without restart
+    Note over ClientB: Apply new theme, workspaces, panels, or thread tabs<br/>live UI update without restart
+    %%> Shared thread tabs on another Mac:
+    %%> - Every thread's tabs change in the background: no thread is activated, the shown panel is not opened and the keyboard stays where it is
+    %%> - A terminal is only joined, never started; a page with typed text stays open here, unshared, when its tab closed elsewhere
+    %%> - A page that only followed shares nothing until someone uses it here, so redirects and late callbacks do not travel back
   else Stale version (concurrent edit from another device)
     Orbit--xClientA: 409 conn.settings_version_conflict<br/>ProfileError::VersionConflict
     %%> Automatic rebase & retry:
     %%> - Client re-fetches `GET /profiles/{id}/settings`, re-applies the pure section merge on top of the newer server state, and retries up to `MAX_CONFLICT_ATTEMPTS = 3` times
-    %%> - Thread tabs merge from the last state this device shared; after the last attempt they stay pending
+    %%> - Thread tabs merge from the last state this device shared; after the last attempt they stay pending and Conn for Mac tries again after 30 seconds or at the next profile read
   end

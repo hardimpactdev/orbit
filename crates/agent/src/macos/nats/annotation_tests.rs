@@ -157,7 +157,9 @@ struct HostMac {
 impl HostSystem for HostMac {
     fn descriptors(&self) -> Vec<Result<Descriptor, String>> {
         vec![Ok(Descriptor {
-            source: PathBuf::from("/Users/nick/Library/LaunchAgents/com.nckrtl.conn-server.plist"),
+            source: PathBuf::from(
+                "/Users/nick/Library/LaunchAgents/dev.hardimpact.conn.server.plist",
+            ),
             program: vec![
                 "/Applications/Conn Server.app/Contents/MacOS/conn-server".into(),
                 "--state-dir".into(),

@@ -136,7 +136,7 @@ pub(crate) const APPROVED_CONN_SERVER_PROOF: ConnServerProofSpec = ConnServerPro
     route: CONN_SERVER_PROOF_ROUTE,
     operator_node: None,
     target: ReleaseTarget::ConnServer,
-    bundle_id: "com.nckrtl.conn-server",
+    bundle_id: ReleaseTarget::ConnServer.policy().bundle.bundle_id(),
     repository: APPROVED_REPOSITORY,
     version: "0.7.7",
     source_commit: "a45eea0f8018a427559b236e70d9c4165bebef39",

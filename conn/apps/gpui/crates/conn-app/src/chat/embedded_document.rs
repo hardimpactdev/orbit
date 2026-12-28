@@ -895,7 +895,7 @@ impl EmbeddedDocumentCard {
                 self.applied = false;
                 self.apply_src(cx);
             }
-            SurfaceEvent::UserInput => {
+            SurfaceEvent::UserInput { .. } => {
                 let now = Instant::now();
                 self.last_input = Some(now);
                 conn_ui::activity::note_user_input_at(now);
