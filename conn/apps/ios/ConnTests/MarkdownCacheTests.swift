@@ -151,6 +151,34 @@ final class MarkdownCacheTests: XCTestCase {
         }
     }
 
+    /// A word written straight onto the closing quote is not the address's.
+    func testWordsAfterAQuotedAddressStayText() throws {
+        let docs = "https://example.test/docs"
+        let korean = "'\(docs)'에서 확인하세요"
+        XCTAssertEqual(String(WebLink.verbatim(korean).characters), korean)
+        XCTAssertEqual(try places(WebLink.verbatim(korean)), ["1+\(docs.count) \(docs)"])
+        for address in [docs, "https://example.test/people/O'Brien", "http://localhost:3000/app"] {
+            for source in ["'\(address)'에서 확인하세요", "'\(address)'에서 'x'를 확인하세요", "주소는'\(address)'입니다", "URL='\(address)'로 설정",
+                           "'\(address)'を開く", "'\(address)'是", "'\(address)'u aç", "'\(address)'u 'x' ile aç", "'\(address)'u don't",
+                           "'see \(address) now'", "'\(address) is here'"] {
+                for text in [WebLink.verbatim(source), WebLink.markdown(source)] {
+                    XCTAssertEqual(try links(text), ["\(address) -> \(address)"], source)
+                }
+            }
+        }
+        XCTAssertEqual(try links(WebLink.verbatim("'\(docs)'와'https://b.test/x'를")), ["\(docs) -> \(docs)", "https://b.test/x -> https://b.test/x"])
+    }
+
+    /// Chinese and Japanese prose has no spaces around an address, and its own punctuation.
+    func testAddressesInProseWithoutSpaces() throws {
+        let address = "https://example.test/docs"
+        for source in ["请打开\(address)。", "请打开\(address)，然后登录", "（\(address)）", "「\(address)」を開く", "주소는\(address) 입니다"] {
+            for text in [WebLink.verbatim(source), WebLink.markdown(source)] {
+                XCTAssertEqual(try links(text), ["\(address) -> \(address)"], source)
+            }
+        }
+    }
+
     /// An address keeps the escapes it has; only characters that need one get one.
     func testAddressesKeepTheirEscapes() throws {
         for (address, target) in [("https://a.test/a%20b", "https://a.test/a%20b"), ("https://a.test/é", "https://a.test/%C3%A9"),

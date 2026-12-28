@@ -17,10 +17,10 @@ enum WebLink {
         while let scheme = text.range(of: "https?://", options: [.regularExpression, .caseInsensitive],
                                       range: from..<text.endIndex) {
             from = scheme.upperBound
-            // `git+https://` and `xhttps://` are other schemes.
+            // `git+https://` and `xhttps://` are other schemes; Chinese or Korean prose needs no space.
             if scheme.lowerBound > text.startIndex {
                 let before = text[text.index(before: scheme.lowerBound)]
-                if before.isLetter || before.isNumber || "+-".contains(before) { continue }
+                if before.isASCII, before.isLetter || before.isNumber || "+-".contains(before) { continue }
             }
             let end = addressEnd(in: text, of: scheme)
             guard let url = url(String(text[scheme.lowerBound..<end])), isWeb(url) else { continue }
@@ -118,11 +118,11 @@ enum WebLink {
         let start = scheme.upperBound
         let line = text[..<scheme.lowerBound].lastIndex(where: \.isNewline).map(text.index(after:)) ?? text.startIndex
         let before = text[line..<scheme.lowerBound]
-        let quoted = opensQuote(before)
+        let closingQuote = opensQuote(before) ? closingQuote(in: text, from: start) : nil
         var end = start
         var parens = 0
         var brackets = 0
-        scan: while end < text.endIndex {
+        scan: while end < text.endIndex, end != closingQuote {
             let character = text[end]
             switch character {
             case "(": parens += 1
@@ -134,8 +134,8 @@ enum WebLink {
                 if brackets == 0 { break scan }
                 brackets -= 1
             case "<", ">", "\"", "`", "“", "”": break scan
-            // Inside a word (`O'Brien`), or without a quote to close, an apostrophe is the address's own.
-            case "'" where quoted && !wordGoesOn(text[text.index(after: end)...]): break scan
+            // Chinese and Japanese sentences go on without a space.
+            case "。", "，", "、", "；", "：", "！", "？", "（", "）", "「", "」", "『", "』", "【", "】", "《", "》": break scan
             default:
                 if character.isWhitespace { break scan }
             }
@@ -173,15 +173,35 @@ enum WebLink {
         return open
     }
 
+    /// The quote that closes one opened before an address that starts at `start`; any other
+    /// apostrophe is the address's own (`O'Brien`). It is the first with no word after it. Failing
+    /// that, a suffix is written onto it (Turkish `'…/docs'u`): the last one before a space, unless
+    /// the quote closes further along the line (`'see …/O'Brien now'`).
+    private static func closingQuote(in text: String, from start: String.Index) -> String.Index? {
+        let token = text[start...].prefix { !$0.isWhitespace }
+        let quotes = token.indices.filter { token[$0] == "'" }
+        if let first = quotes.first(where: { !wordGoesOn(text[text.index(after: $0)...]) }) { return first }
+        let rest = text[token.endIndex...].prefix { !$0.isNewline }
+        let next = rest.indices.first { index in
+            guard rest[index] == "'" else { return false }
+            let before = rest[rest.index(before: index)]
+            return !((before.isLetter || before.isNumber) && wordGoesOn(rest[rest.index(after: index)...]))
+        }
+        if let next, !rest[rest.index(before: next)].isWhitespace { return nil }
+        return quotes.last
+    }
+
     /// Whether `rest`, the text after an apostrophe, continues its word: `O'Brien`, `Guns_N'_Roses`,
-    /// `L'%C3%89cole`. A closing quote has no word right after it.
+    /// `L'%C3%89cole`. Chinese, Japanese and Korean words have no apostrophe: there it closed a quote.
     private static func wordGoesOn(_ rest: Substring) -> Bool {
         guard let next = rest.first else { return false }
         if next == "%" {
             let escape = rest.dropFirst().prefix(2)
             return escape.count == 2 && escape.allSatisfy(\.isHexDigit)
         }
-        return next.isLetter || next.isNumber || next == "_"
+        let script = "[\\p{Han}\\p{Hiragana}\\p{Katakana}\\p{Hangul}]"
+        return (next.isLetter || next.isNumber || next == "_")
+            && String(next).range(of: script, options: .regularExpression) == nil
     }
 
     /// The length of the `mark` (`**` is 2) still open at the end of `line`, where an address
