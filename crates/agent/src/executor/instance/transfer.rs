@@ -323,7 +323,8 @@ fn export_params<'c>(
     Ok((p, Departure::Nats { nats, bucket }))
 }
 
-/// Checks the size of the export in `file`, sends it on its way as `transfer`, and answers `{transfer, sha256, bytes}`.
+/// Checks the size of the export in `file`, sends it on its way as `transfer`, and answers `{transfer, sha256, bytes}`,
+/// with the `carrier` when that is the bulk lane: the order's id says nothing of how an earlier run of it went.
 fn send_export(to: &Departure<'_>, transfer: &str, file: &Path) -> Result<Value, String> {
     let (sha256, bytes) = digest(file)?;
     if bytes > BYTE_LIMIT {
@@ -331,6 +332,7 @@ fn send_export(to: &Departure<'_>, transfer: &str, file: &Path) -> Result<Value,
             "instance.transfer_too_large: the export holds {bytes} bytes"
         ));
     }
+    let mut receipt = json!({"transfer": transfer, "sha256": sha256, "bytes": bytes});
     match to {
         Departure::Nats { nats, bucket } => nats.runtime.block_on(async {
             let mut reader = tokio::fs::File::open(file)
@@ -343,15 +345,13 @@ fn send_export(to: &Departure<'_>, transfer: &str, file: &Path) -> Result<Value,
                 .map_err(|e| format!("instance.transfer_send_failed: {e}"))
         })?,
         Departure::Bulk(lane) => {
-            let stored = Stored {
-                sha256: sha256.clone(),
-                bytes,
-            };
+            let stored = Stored { sha256, bytes };
             lane.stage(transfer, file, &stored)
                 .map_err(|e| format!("instance.transfer_send_failed: {e}"))?;
+            receipt[Carrier::PARAM] = json!(Carrier::Bulk);
         }
     }
-    Ok(json!({"transfer": transfer, "sha256": sha256, "bytes": bytes}))
+    Ok(receipt)
 }
 
 /// Params [`ExportParams`]. Answers `{transfer, sha256, bytes}`. With `"flavor": "production"` the live release, the

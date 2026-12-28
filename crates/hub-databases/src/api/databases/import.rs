@@ -9,7 +9,8 @@
 //! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
 //! `{"exit_code": 0, "bytes_read", "tables"}`; a refusal or failure is `database.not_empty`,
 //! `database.import_login_failed`, `database.import_file_refused` or `database.import_failed`, its message ending in
-//! the `database_state`. The dump is never held whole in memory, and the node writes it to no disk.
+//! the `database_state`. A node that refuses the Hub's ticket for the dump fails it with the ticket's own code, such as
+//! `bulk.ticket_invalid`. The dump is never held whole in memory, and the node writes it to no disk.
 
 use crate::operations::JobError;
 
@@ -199,6 +200,11 @@ pub(super) async fn import(
             crate::bulk::PIN_MISMATCH => {
                 ApiError::conflict(crate::bulk::PIN_MISMATCH, error.message())
             }
+            crate::bulk::NO_ENDPOINT => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::bulk::NO_ENDPOINT,
+                error.message(),
+            ),
             _ => store_unavailable(error.to_string()),
         })?;
     let mut upload = Upload::new(body.into_data_stream());
@@ -352,6 +358,17 @@ fn outcome(result: &Value) -> JobResult {
             "database.import_file_refused",
             format_args!("the dump object is missing or its size differs (database_state {state})"),
         )),
+        // The node refused the Hub's ticket. The dump may be fine: the code says what is wrong with the trust.
+        Some("ticket_refused") => {
+            let error = result["error"].as_str().unwrap_or_default();
+            let code = crate::bulk::ticket_refusal(error).unwrap_or("bulk.ticket_invalid");
+            let why = error.strip_prefix(code).unwrap_or_default();
+            let why = why.strip_prefix(": ").unwrap_or("the ticket was refused");
+            Err(JobError::coded(
+                code,
+                format_args!("{why} (database_state {state})"),
+            ))
+        }
         _ => Err(JobError::coded(
             "database.import_failed",
             format_args!(
@@ -559,6 +576,105 @@ mod tests {
         assert_eq!(res.status(), StatusCode::CONFLICT);
         assert!(res.text().contains(crate::bulk::PIN_MISMATCH));
         assert_eq!(agent.runs().len(), 1);
+        assert!(agent.object_moves().is_empty());
+    }
+
+    /// A Hub whose lane has no address.
+    fn unreachable_hub() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(loading_agent_answer);
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+            s.bulk.endpoint = None;
+        })
+    }
+
+    /// A ready node gets no dump from a Hub without an address for its lane, over NATS neither. The node's own report still
+    /// counts: another key is refused as such, and a node without a pin gets its dump over NATS.
+    #[laravel::test(app = unreachable_hub)]
+    async fn a_hub_without_a_bulk_address_refuses_a_ready_node(app: Application) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let own = crate::db::hub_key::public_key().await.unwrap();
+        let other = "A".repeat(43);
+        for (pinned, status, code) in [
+            (
+                &own,
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::bulk::NO_ENDPOINT,
+            ),
+            (&other, StatusCode::CONFLICT, crate::bulk::PIN_MISMATCH),
+        ] {
+            crate::bulk::test_report(&s, "db", true, Some(pinned));
+            let res = s
+                .app
+                .request(Method::POST, "/api/v1/database-connections/shop/import")
+                .body(b"SELECT 1;".as_slice())
+                .await;
+            assert_eq!(res.status(), status);
+            assert!(res.text().contains(code), "{}", res.text());
+            assert!(agent.runs().is_empty() && agent.object_moves().is_empty());
+        }
+        crate::bulk::test_report(&s, "db", true, None);
+        let op = upload(&s, b"SELECT 1;").await;
+        let done = finished(&s, op["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(agent.runs()[0].params["dump"]["bucket"].is_string());
+    }
+
+    /// The node answers a plain dump with a refused ticket, and a gzipped one with a dump that is not there.
+    fn distrusting_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|_, params| {
+                Ok(
+                    if params["dump"]["name"].as_str().unwrap().ends_with(".gz") {
+                        json!({"outcome": "file_refused", "database_state": "unchanged"})
+                    } else {
+                        json!({"outcome": "ticket_refused", "database_state": "unchanged",
+                        "error": "bulk.ticket_invalid: the Hub did not sign the ticket"})
+                    },
+                )
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// A refused ticket is no missing file: the Operation says which it was. Either way the dump goes, and nothing is
+    /// tried over NATS.
+    #[laravel::test(app = distrusting_agent)]
+    async fn a_refused_ticket_is_told_from_a_missing_dump(app: Application) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        crate::bulk::test_ready(&s, &["db"]).await;
+        let agent = s.bus.agent().unwrap().clone();
+        for (n, (dump, code, error)) in [
+            (
+                &b"SELECT 1;"[..],
+                "bulk.ticket_invalid",
+                "bulk.ticket_invalid: the Hub did not sign the ticket (database_state unchanged)",
+            ),
+            (
+                &b"\x1f\x8b\x08synthetic gzip bytes"[..],
+                "database.import_file_refused",
+                "database.import_file_refused: the dump object is missing or its size differs (database_state unchanged)",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op = upload(&s, dump).await;
+            let done = finished(&s, op["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!((&done["error_code"], &done["error"]), (&json!(code), &json!(error)));
+            assert_eq!(agent.runs().len(), n + 1);
+            let name = agent.runs()[n].params["dump"]["name"].clone();
+            let place = crate::objects::Place::In("db");
+            assert!(s.artifacts.open(place, name.as_str().unwrap()).is_err());
+        }
         assert!(agent.object_moves().is_empty());
     }
 

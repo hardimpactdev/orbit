@@ -66,7 +66,7 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
     if carrier(params)? == Carrier::Bulk {
         let lane = super::bulk::lane(ctx)?;
         let transfer = params["transfer"].as_str().unwrap_or_default();
-        return orbit_agent_database::server_transfer_export(
+        let mut receipt = orbit_agent_database::server_transfer_export(
             &settings(ctx),
             params,
             |file, sha256, bytes| {
@@ -77,7 +77,10 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
                 lane.stage(transfer, file, &stored)
                     .map_err(|e| format!("database.server_transfer_send_failed: {e}"))
             },
-        );
+        )?;
+        // The order's id says nothing of how an earlier run of it went: the receipt does.
+        receipt[Carrier::PARAM] = serde_json::json!(Carrier::Bulk);
+        return Ok(receipt);
     }
     let bucket = params["bucket"].as_str().unwrap_or_default();
     if bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
@@ -255,7 +258,6 @@ pub fn import(ctx: &Context, params: &Value) -> Result<Value, String> {
         let lane = Arc::clone(lane);
         let download: Download = Arc::new(move |name, dump, sink| {
             lane.stream(name, dump, orbit_proto::database_limits::IMPORT_LOAD, sink)
-                .map_err(|e| e.to_string())
         });
         download
     });

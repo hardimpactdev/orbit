@@ -38,7 +38,7 @@
       "    %%> - a node is ready when its last report announces `bulk.lane` and a `hub_public_key` that equals the Hub's signing key; the bulk lane needs both nodes ready",
       "    %%> - NATS when no node reports another key, and one does not announce `bulk.lane` or has pinned no key yet",
       "    %%> - a node that reports another key fails the transfer before the server stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)",
-      "    %%> - the choice is recorded: a Hub restart goes on with it, and a transfer an earlier Hub release began goes on over NATS",
+      "    %%> - the source's receipt says what carries the archive (`carrier: bulk` when it staged it for the lane): after a Hub restart, one that an earlier Hub release asked for over NATS goes on over NATS, also when its receipt comes only then",
       "    GW->>S: database_server.transfer_export order<br/>orbit.agent.{source}.orders · <op>.database-server.transfer-export.0",
       "    %%> What it does:",
       "    %%> - drops the slug from the node's active servers file, so a reboot does not start the server again",

@@ -39,6 +39,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 | `database.not_empty` | `unchanged` | The database already holds tables. |
 | `database.import_login_failed` | `unchanged` | The owner login or database identity check failed, or a pre-load check took more than 10 seconds. |
 | `database.import_file_refused` | `unchanged` | The dump object is missing or its size differs from the admitted size. |
+| `bulk.ticket_invalid` | `unchanged` | The node refused the Hub's ticket for the dump, for one because another key signed it. Other refusals of a ticket have their own `bulk.` code. |
 | `database.import_failed` | `empty`, `partial`, or `unknown` | A statement failed, a line was refused, the SHA-256 did not match, the load timed out, or the node did not answer within the budget. |
 
 - **Recovery**: `database.import` Operations do not resume after a Hub stop. Check the table count with [`database:tables`](/api/database/tables) before retrying.
@@ -66,6 +67,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
 | `409` | `bulk.hub_key_mismatch` | The server's node pinned another Hub's public key, so it gets no dump. |
+| `503` | `bulk.hub_endpoint_missing` | The node is ready for the [bulk lane](/concepts/nodes-and-roles#bulk-lane), but the Hub has no address for it. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.import` request. |
 | `413` | `database.import_too_large` | The body is empty or larger than 4 GiB. |
 | `422` | `database.import_unsupported` | The connection is Valkey (`redis`), or the database or its server is not `active`. |

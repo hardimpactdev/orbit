@@ -4378,6 +4378,10 @@ where
                 code: crate::bulk::PIN_MISMATCH,
                 message: err.to_string(),
             },
+            crate::bulk::NO_ENDPOINT => SignError::NodeUnavailable {
+                code: crate::bulk::NO_ENDPOINT,
+                message: err.to_string(),
+            },
             _ => SignError::Internal(err.to_string()),
         })?;
 

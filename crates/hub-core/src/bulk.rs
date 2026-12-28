@@ -9,6 +9,9 @@
 //! - none pinned another key, and one has no lane or pinned no key yet: NATS. A node that was just upgraded is there until
 //!   its next converge.
 //! - one pinned another key: neither. The node trusts another Hub, which NATS would hide.
+//!
+//! A Hub without an address for its lane serves no ready node from its own store: it says so ([`NO_ENDPOINT`]) and never
+//! uses NATS in the lane's place.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -29,6 +32,7 @@ use orbit_proto::firewall::BULK_PEER_PORT;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::objects::Place;
 use crate::operations::{self, JobError, db_err, load_step, record_step, send_step};
 use crate::{AppState, db, lan, pki};
 
@@ -97,6 +101,19 @@ impl Default for Settings {
 /// The refusal of a node that pinned another Hub key than this Hub signs with.
 pub const PIN_MISMATCH: &str = "bulk.hub_key_mismatch";
 
+/// The refusal of a transfer with the Hub's own store while no address of the Hub is configured for the lane.
+pub const NO_ENDPOINT: &str = "bulk.hub_endpoint_missing";
+
+/// The code that `text` starts with, `<code>` or `<code>: `, when it says that an end refused the Hub's ticket.
+#[must_use]
+pub fn ticket_refusal(text: &str) -> Option<&'static str> {
+    let code = text.split_once(": ").map_or(text, |(code, _)| code);
+    code::TICKET_REFUSALS
+        .iter()
+        .copied()
+        .find(|refusal| *refusal == code)
+}
+
 /// What moves an artifact between `nodes`, or between the one of them and the Hub (see the module's rule).
 ///
 /// # Errors
@@ -125,22 +142,23 @@ pub async fn carrier(state: &AppState, nodes: &[&str]) -> Result<Carrier, JobErr
     Ok(if ready { Carrier::Bulk } else { Carrier::Nats })
 }
 
-/// [`carrier`] for an artifact between node `node` and the Hub's own store. A Hub without an address for its lane has no
-/// lane itself.
+/// [`carrier`] for an artifact between node `node` and the Hub's own store.
 ///
 /// # Errors
-/// As [`carrier`].
+/// As [`carrier`], or [`NO_ENDPOINT`] when the node is ready and this Hub has no address for its lane.
 pub async fn hub_carrier(state: &AppState, node: &str) -> Result<Carrier, JobError> {
     let chosen = carrier(state, &[node]).await?;
-    Ok(if state.bulk.endpoint.is_some() {
-        chosen
-    } else {
-        Carrier::Nats
-    })
+    if chosen == Carrier::Bulk && state.bulk.endpoint.is_none() {
+        return Err(JobError::coded(
+            NO_ENDPOINT,
+            "the Hub has no address for its bulk lane; set ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS, or ORBIT_BULK_ENDPOINT",
+        ));
+    }
+    Ok(chosen)
 }
 
-/// The step that records what carries the current Operation's transfer.
-const STEP_CARRIER: &str = "forward.carrier";
+/// Recorded before the source is asked to stage an export for the lane, so a rollback drops it whatever it answered.
+const STEP_EXPORT_ASKED: &str = "forward.bulk_export";
 /// Recorded before the destination is asked to fetch the artifact, so a rollback drops what it received.
 const STEP_FETCH_STARTED: &str = "forward.fetch_started";
 /// The destination holds the artifact and the source dropped it.
@@ -149,41 +167,39 @@ const STEP_RELEASED: &str = "rollback.release";
 /// The name of the lane's own orders in their ids. One Operation, or step scope, moves one artifact.
 const ORDER: &str = "bulk";
 
-/// What carries the current Operation's transfer from node `source` to node `dest`: chosen before its first order and
-/// recorded, so a resumed one goes on the way it began. The pins count each time. `begun` says that the source was asked
-/// for the artifact already: without a record an earlier Hub release did that, over NATS.
+/// What the source `source` is asked to send its export to `dest` with, in the current Operation. `receipt` is the
+/// source's recorded answer, when it gave one.
+///
+/// This is what the Hub asks for. What carries the transfer is what the source answers ([`exported_over`]): an order keeps
+/// its id over a Hub restart, so the answer may be to one that an earlier Hub release sent, for NATS.
 ///
 /// # Errors
-/// [`PIN_MISMATCH`], or `bulk.no_path` when the source has no private address for the destination: both before anything
-/// stops for the transfer.
+/// [`PIN_MISMATCH`], also when the export is there, or `bulk.no_path` when the source has no private address for the
+/// destination: both before anything stops for the transfer.
 pub async fn peer_carrier(
     state: &AppState,
     source: &str,
     dest: &str,
-    begun: bool,
+    receipt: Option<&Value>,
 ) -> Result<Carrier, JobError> {
     let ready = carrier(state, &[source, dest]).await?;
-    if let Some(recorded) = recorded_carrier().await? {
-        return Ok(recorded);
+    if let Some(receipt) = receipt {
+        return Ok(exported_over(receipt));
     }
-    let chosen = if begun { Carrier::Nats } else { ready };
-    if chosen == Carrier::Bulk {
-        reachable(source, dest).await?;
+    if ready == Carrier::Bulk {
+        // An export that is under way needs no path if it goes over NATS. One that does not is refused by `deliver`.
+        if !operations::resumed() {
+            reachable(source, dest).await?;
+        }
+        record_step(STEP_EXPORT_ASKED, &json!({})).await?;
     }
-    record_step(STEP_CARRIER, &json!(chosen)).await?;
-    Ok(chosen)
+    Ok(ready)
 }
 
-/// What [`peer_carrier`] recorded for the current Operation; none before it chose.
-///
-/// # Errors
-/// The record cannot be read.
-pub async fn recorded_carrier() -> Result<Option<Carrier>, JobError> {
-    let recorded = load_step(STEP_CARRIER).await?;
-    Ok(recorded
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("read the recorded carrier: {e}"))?)
+/// What carries the export that `receipt` answers: the lane only when the source says that it staged it there.
+#[must_use]
+pub fn exported_over(receipt: &Value) -> Carrier {
+    serde_json::from_value(receipt[Carrier::PARAM].clone()).unwrap_or_default()
 }
 
 /// What a ticket allows, apart from its id and lifetime.
@@ -391,9 +407,9 @@ pub async fn deliver(
     Ok(ticket)
 }
 
-/// Drops artifact `name` of the current Operation's transfer, which is rolled back, wherever its carrier has it: from both
-/// nodes, whole or not, or from their buckets. `exported` says that the source was asked for it, which tells a transfer
-/// an earlier Hub release ran from one that chose no carrier and moved nothing.
+/// Drops artifact `name` of the current Operation's transfer, which is rolled back, wherever it is: from both nodes, whole
+/// or not, or from their buckets. `receipt` is the source's recorded answer to the export. Without one the export may
+/// have gone either way, or nowhere, so each place is looked at and none is made.
 ///
 /// # Errors
 /// The step cannot be read or recorded. A node that does not answer is only logged.
@@ -402,16 +418,25 @@ pub async fn withdraw(
     source: &str,
     dest: &str,
     name: &str,
-    exported: bool,
+    receipt: Option<&Value>,
 ) -> Result<(), JobError> {
-    match recorded_carrier().await? {
-        Some(Carrier::Bulk) => {}
-        None if !exported => return Ok(()),
-        Some(Carrier::Nats) | None => {
-            crate::objects::delete(state, crate::objects::Place::In(dest), name).await;
-            crate::objects::delete(state, crate::objects::Place::Out(source), name).await;
+    let copies = [Place::In(dest), Place::Out(source)];
+    match receipt.map(exported_over) {
+        Some(Carrier::Nats) => {
+            for place in copies {
+                crate::objects::delete(state, place, name).await;
+            }
             return Ok(());
         }
+        None => {
+            for place in copies {
+                crate::objects::delete_present(state, place, name).await;
+            }
+            if load_step(STEP_EXPORT_ASKED).await?.is_none() {
+                return Ok(());
+            }
+        }
+        Some(Carrier::Bulk) => {}
     }
     if load_step(STEP_RELEASED).await?.is_some() {
         return Ok(());

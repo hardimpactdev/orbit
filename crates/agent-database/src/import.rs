@@ -138,6 +138,35 @@ fn login_failed() -> Answer {
     Answer::refused("login_failed")
 }
 
+/// Why no first block of the dump came.
+#[derive(Debug, PartialEq, Eq)]
+enum Unopened {
+    /// The dump is not there, or did not arrive.
+    File,
+    /// The Hub's ticket for it was refused, as `<code>: <why>` without the ticket.
+    Ticket(String),
+}
+
+impl Unopened {
+    fn of(error: &Error) -> Self {
+        if error.refuses_ticket() {
+            Self::Ticket(error.to_string())
+        } else {
+            Self::File
+        }
+    }
+
+    fn answer(self) -> Answer {
+        match self {
+            Self::File => file_refused(),
+            Self::Ticket(error) => Answer {
+                error: Some(error),
+                ..Answer::refused("ticket_refused")
+            },
+        }
+    }
+}
+
 /// An import key: the 32 lowercase hex digits the Hub gave the import.
 fn valid_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -222,7 +251,7 @@ fn check(input: &StartInput) -> Result<Driver, String> {
 }
 
 /// Downloads the artifact of a name, size and digest over the bulk lane into a sink. It blocks until the sink holds it all.
-pub type Download = Arc<dyn Fn(&str, &Stored, DumpSink) -> Result<(), String> + Send + Sync>;
+pub type Download = Arc<dyn Fn(&str, &Stored, DumpSink) -> Result<(), Error> + Send + Sync>;
 
 /// Node settings for a database import.
 pub struct ImportNode<'a> {
@@ -353,13 +382,13 @@ enum DumpSource {
 /// The chunks of a dump that downloads on a thread of its own, and whether the first one came.
 struct Opened {
     chunks: mpsc::Receiver<Result<Vec<u8>, ()>>,
-    first: mpsc::Receiver<bool>,
+    first: mpsc::Receiver<Result<(), Unopened>>,
 }
 
 /// Hands each verified block of the dump to the load. The load stops reading when it ends.
 pub struct DumpSink {
     blocks: mpsc::SyncSender<Result<Vec<u8>, ()>>,
-    opened: Option<mpsc::Sender<bool>>,
+    opened: Option<mpsc::Sender<Result<(), Unopened>>>,
     taken: u64,
 }
 
@@ -370,7 +399,7 @@ impl Sink for DumpSink {
 
     fn accept(&mut self, block: Block) -> Result<(), Error> {
         if let Some(opened) = self.opened.take() {
-            let _ = opened.send(true);
+            let _ = opened.send(Ok(()));
         }
         let length = block.bytes.len() as u64;
         self.blocks
@@ -387,12 +416,12 @@ impl Sink for DumpSink {
 }
 
 /// Downloads the dump over the bulk lane on a thread of its own.
-fn open_bulk(download: &Download, dump: &DumpObject) -> Result<Opened, ()> {
+fn open_bulk(download: &Download, dump: &DumpObject) -> Result<Opened, Unopened> {
     let (opened, first) = mpsc::channel();
     let (blocks, chunks) = mpsc::sync_channel(BULK_BLOCKS);
     let sink = DumpSink {
         blocks: blocks.clone(),
-        opened: Some(opened),
+        opened: Some(opened.clone()),
         taken: 0,
     };
     let (download, name) = (Arc::clone(download), dump.name.clone());
@@ -405,10 +434,12 @@ fn open_bulk(download: &Download, dump: &DumpObject) -> Result<Opened, ()> {
         .spawn(move || {
             if let Err(error) = download(&name, &stored, sink) {
                 tracing::warn!(%error, "the database dump download failed");
+                // Only the first word counts: after a block arrived, the failed read ends the load.
+                let _ = opened.send(Err(Unopened::of(&error)));
                 let _ = blocks.send(Err(()));
             }
         })
-        .map_err(drop)?;
+        .map_err(|_| Unopened::File)?;
     Ok(Opened { chunks, first })
 }
 
@@ -418,7 +449,7 @@ fn open_object(
     source: &DumpSource,
     dump: &DumpObject,
     deadline: Instant,
-) -> Result<(ObjectReader, Arc<AtomicU64>), ()> {
+) -> Result<(ObjectReader, Arc<AtomicU64>), Unopened> {
     let (Opened { chunks, first }, open, stall) = match source {
         DumpSource::Bulk(download) => (open_bulk(download, dump)?, BULK_OPEN, BULK_STALL),
         DumpSource::Relay {
@@ -432,9 +463,7 @@ fn open_object(
             STALL,
         ),
     };
-    if first.recv_timeout(open) != Ok(true) {
-        return Err(());
-    }
+    first.recv_timeout(open).unwrap_or(Err(Unopened::File))?;
     let read = Arc::new(AtomicU64::new(0));
     Ok((
         ObjectReader {
@@ -461,7 +490,7 @@ fn open_relayed(
     prefix: &str,
     node: &str,
     dump: &DumpObject,
-) -> Result<Opened, ()> {
+) -> Result<Opened, Unopened> {
     let (opened, first) = mpsc::channel();
     let (sender, chunks) = mpsc::sync_channel(CHUNKS);
     let (client, runtime) = (client.clone(), runtime.clone());
@@ -472,10 +501,10 @@ fn open_relayed(
             runtime.block_on(async move {
                 let mut reader = orbit_proto::object::Reader::new(client, &prefix, &node, &name);
                 let Ok(Ok(first)) = tokio::time::timeout(CHECK, reader.next()).await else {
-                    let _ = opened.send(false);
+                    let _ = opened.send(Err(Unopened::File));
                     return;
                 };
-                if opened.send(true).is_err() {
+                if opened.send(Ok(())).is_err() {
                     return;
                 }
                 let mut next = first;
@@ -495,7 +524,7 @@ fn open_relayed(
                 }
             });
         })
-        .map_err(drop)?;
+        .map_err(|_| Unopened::File)?;
     Ok(Opened { chunks, first })
 }
 
@@ -830,9 +859,12 @@ fn run_load(input: &StartInput, target: Target, source: &DumpSource, hard: Insta
             return Answer::not_empty(before);
         }
         let deadline = hard.checked_sub(RECOUNT).unwrap_or(hard);
-        let Ok((object, read)) = open_object(source, &input.dump, deadline) else {
-            session.close().await;
-            return file_refused();
+        let (object, read) = match open_object(source, &input.dump, deadline) {
+            Ok(opened) => opened,
+            Err(unopened) => {
+                session.close().await;
+                return unopened.answer();
+            }
         };
         load_and_count(input, target, object, read, session, &identity, hard).await
     }) else {
@@ -1123,7 +1155,8 @@ mod tests {
             sha256: hex(bytes),
         };
         let whole = b"SELECT 1;SELECT 2;";
-        let open = |sent: &'static [&'static [u8]], ends: Result<(), String>| {
+        let failed = |code: &str| Err(Error::refused(code, "synthetic"));
+        let open = |sent: &'static [&'static [u8]], ends: Result<(), Error>| {
             let download: Download = Arc::new(move |name, stored, mut sink| {
                 assert_eq!((name, stored.bytes), ("shop.sql", 18));
                 for block in sent {
@@ -1134,15 +1167,26 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             open_object(&DumpSource::Bulk(download), &dump(whole), deadline)
         };
-        let read = |opened: Result<(ObjectReader, Arc<AtomicU64>), ()>| {
+        let read = |opened: Result<(ObjectReader, Arc<AtomicU64>), Unopened>| {
             let mut bytes = Vec::new();
             opened.unwrap().0.read_to_end(&mut bytes).map(|_| bytes)
         };
         let halves: &[&[u8]] = &[b"SELECT 1;", b"SELECT 2;"];
         assert_eq!(read(open(halves, Ok(()))).unwrap(), whole);
-        assert!(read(open(&halves[..1], Err("the source is gone".into()))).is_err());
+        let gone = Err(Error::Transport("the source is gone".into()));
+        assert!(read(open(&halves[..1], gone)).is_err());
         assert!(read(open(&[b"SELECT 1;", b"SELECT 3;"], Ok(()))).is_err());
-        assert!(open(&[], Err("bulk.artifact_missing".into())).is_err());
+
+        // Nothing arrived: a refused ticket is told from a dump that is not there, and the database was not touched.
+        let answer = |code: &str| open(&[], failed(code)).err().unwrap().answer().json();
+        for code in orbit_bulk::code::TICKET_REFUSALS {
+            assert_eq!(
+                answer(code),
+                json!({"outcome": "ticket_refused", "database_state": "unchanged",
+                    "error": format!("{code}: synthetic")})
+            );
+        }
+        assert_eq!(answer(orbit_bulk::code::MISSING), file_refused().json());
     }
 
     /// The order names one of two places. Neither works as the other.

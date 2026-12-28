@@ -1,7 +1,6 @@
 use orbit_bulk::ticket::Verified;
 
 use super::*;
-use crate::objects::Place;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -421,14 +420,62 @@ async fn every_end_decides_what_carries_an_artifact(app: laravel::Application) {
         }
     }
 
-    // A Hub that serves no lane has none for its own store. A conflicting pin still counts.
+    // A Hub without an address for its lane says so to a ready node, and never uses NATS in the lane's place. What the
+    // node reports counts first: another key is refused, and a node without the lane or a pin still gets NATS.
     let mut closed = state.clone();
     closed.bulk.endpoint = None;
-    test_ready(&closed, &["a"]).await;
-    assert_eq!(hub_carrier(&closed, "a").await.unwrap(), Carrier::Nats);
-    test_report(&closed, "a", true, Some(&other));
-    assert_eq!(
-        hub_carrier(&closed, "a").await.unwrap_err().code(),
-        PIN_MISMATCH
-    );
+    for (reported, expected) in [
+        ((true, Some(&*own)), Err(NO_ENDPOINT)),
+        ((true, None), Ok(Carrier::Nats)),
+        ((false, Some(&*own)), Ok(Carrier::Nats)),
+        ((true, Some(&*other)), Err(PIN_MISMATCH)),
+    ] {
+        test_report(&closed, "a", reported.0, reported.1);
+        let chosen = hub_carrier(&closed, "a").await;
+        let chosen = chosen.as_ref().copied().map_err(JobError::code);
+        assert_eq!(chosen, expected, "{reported:?}");
+    }
+}
+
+/// A source without a private address for the destination is refused before its export. After a Hub restart that export
+/// may be under way over NATS already, so only its answer tells.
+#[laravel::test(app = crate::testing::testing)]
+async fn an_export_under_way_needs_no_path(app: laravel::Application) {
+    let state = (*crate::testing::state(&app).await).clone();
+    for (name, host) in [("public", "203.0.113.7"), ("a", "10.0.0.7")] {
+        db::insert_node(name, host, &[], Utc::now()).await.unwrap();
+    }
+    test_ready(&state, &["public", "a"]).await;
+    let ask =
+        async |receipt: Option<Value>| peer_carrier(&state, "public", "a", receipt.as_ref()).await;
+    assert_eq!(ask(None).await.unwrap_err().code(), "bulk.no_path");
+    let resumed = operations::RESUMED.scope((), ask(None)).await;
+    assert_eq!(resumed.unwrap(), Carrier::Bulk);
+    for (receipt, carried) in [
+        (json!({"sha256": SHA, "bytes": 9}), Carrier::Nats),
+        (
+            json!({"sha256": SHA, "bytes": 9, "carrier": "bulk"}),
+            Carrier::Bulk,
+        ),
+    ] {
+        assert_eq!(ask(Some(receipt)).await.unwrap(), carried);
+    }
+}
+
+#[test]
+fn a_ticket_refusal_is_told_by_its_code_alone() {
+    for text in [
+        "bulk.ticket_invalid",
+        "bulk.ticket_invalid: another key signed it",
+    ] {
+        assert_eq!(ticket_refusal(text), Some(code::TICKET_INVALID));
+    }
+    for text in [
+        "bulk.artifact_missing: gone",
+        "bulk.ticket_invalidated",
+        "",
+        "tasks.bundle_failed",
+    ] {
+        assert_eq!(ticket_refusal(text), None, "{text}");
+    }
 }

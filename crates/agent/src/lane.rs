@@ -689,6 +689,42 @@ mod tests {
         assert!(b.received().names().unwrap().is_empty());
     }
 
+    /// A ticket another key signed is refused as such on every way to and from the Hub, and no block reaches the sink.
+    #[test]
+    fn a_forged_hub_ticket_is_refused_by_name() {
+        use orbit_bulk::session::Block;
+
+        struct Untouched;
+        impl Sink for Untouched {
+            fn offset(&self) -> u64 {
+                0
+            }
+            fn accept(&mut self, _: Block) -> Result<(), Error> {
+                panic!("no block is taken")
+            }
+            fn finish(&mut self) -> Result<(), Error> {
+                panic!("nothing is finished")
+            }
+        }
+
+        let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+        let file = dir.path().join("bundle");
+        std::fs::write(&file, b"bundle").unwrap();
+        let stored = Stored::of(&mut File::open(&file).unwrap(), 6).unwrap();
+        let plain = fleet.ticket("dump-1", &stored, &[]);
+        let forged = SignedTicket(plain.sign(&ed25519_dalek::SigningKey::from_bytes(&[5; 32])));
+        let b = fleet.lane("b", dir.path(), Some(fleet.hub_key()), Some(forged.clone()));
+        for error in [
+            b.stream("dump-1", &stored, LIMIT, Untouched).unwrap_err(),
+            b.download("dump-1", &stored, LIMIT).unwrap_err(),
+            b.upload("dump-1", &file, 9, LIMIT).unwrap_err(),
+        ] {
+            assert_eq!(error.code(), Some(code::TICKET_INVALID));
+            assert!(error.refuses_ticket() && !error.to_string().contains(&forged.0));
+        }
+        assert!(b.received().names().unwrap().is_empty());
+    }
+
     /// What the Hub keeps for the node is read only with a ticket for that very artifact.
     #[test]
     fn a_hub_download_needs_a_ticket_for_its_artifact() {

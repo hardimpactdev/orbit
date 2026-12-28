@@ -395,8 +395,9 @@ async fn before_cutover<'a>(
     state: &'a AppState,
     plan: &'a Plan,
 ) -> Result<super::cluster_routes::RouteChanges<'a>, JobError> {
-    let begun = load_step(STEP_EXPORT).await?.is_some();
-    let carrier = crate::bulk::peer_carrier(state, &plan.source, &plan.destination, begun).await?;
+    let receipt = load_step(STEP_EXPORT).await?;
+    let asked =
+        crate::bulk::peer_carrier(state, &plan.source, &plan.destination, receipt.as_ref()).await?;
     let (i, p) = instances::load(plan.instance_id).await?;
     let id = json!(plan.instance_id);
     if let Some(port) = plan.conn_to {
@@ -424,13 +425,13 @@ async fn before_cutover<'a>(
         }
         _ => None,
     };
-    let exported = match load_step(STEP_EXPORT).await? {
+    let exported = match receipt {
         Some(done) => done,
         None => {
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
             let mut export = json!({"instance_id": id, "transfer": plan.transfer});
-            match carrier {
+            match asked {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
                     export["bucket"] = json!(orbit_proto::object::out_bucket(
@@ -438,7 +439,7 @@ async fn before_cutover<'a>(
                         &plan.source
                     ));
                 }
-                Carrier::Bulk => export[Carrier::PARAM] = json!(carrier),
+                Carrier::Bulk => export[Carrier::PARAM] = json!(asked),
             }
             let out = send_step(
                 state,
@@ -452,6 +453,8 @@ async fn before_cutover<'a>(
             out
         }
     };
+    // The answer decides: the export may be one that an earlier Hub release asked for, over NATS.
+    let carrier = crate::bulk::exported_over(&exported);
     let bytes = exported["bytes"]
         .as_u64()
         .ok_or("export: the answer has no bytes")?;
@@ -1153,13 +1156,13 @@ async fn roll_back(
         cluster.refresh().await?;
     }
     // The export leaves both nodes, or their buckets.
-    let exported = load_step(STEP_EXPORT).await?.is_some();
+    let receipt = load_step(STEP_EXPORT).await?;
     crate::bulk::withdraw(
         state,
         &plan.source,
         &plan.destination,
         &plan.transfer,
-        exported,
+        receipt.as_ref(),
     )
     .await?;
     if imported && load_step(STEP_ROLLBACK_DESTROY).await?.is_none() {

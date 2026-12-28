@@ -47,7 +47,7 @@
       "    %%> - a node is ready when its last report announces `bulk.lane` and a `hub_public_key` that equals the Hub's signing key; the bulk lane needs both nodes ready",
       "    %%> - NATS when no node reports another key, and one does not announce `bulk.lane` or has pinned no key yet",
       "    %%> - a node that reports another key fails the transfer before anything stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)",
-      "    %%> - the choice is recorded: a Hub restart goes on with it, and a transfer an earlier Hub release began goes on over NATS",
+      "    %%> - the source's receipt says what carries the export (`carrier: bulk` when it staged it for the lane): after a Hub restart, one that an earlier Hub release asked for over NATS goes on over NATS, also when its receipt comes only then",
       "    alt development Instance",
       "      GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0",
       "      %%> What it does:",

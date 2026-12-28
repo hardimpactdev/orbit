@@ -283,16 +283,17 @@ async fn server_params(plan: &Plan, node: &str, address: &str) -> Result<Value, 
 
 /// The export, its verified copy and the import, then the switch.
 async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
-    let begun = load_step(STEP_EXPORT_STARTED).await?.is_some();
-    let carrier = crate::bulk::peer_carrier(state, &plan.source, &plan.destination, begun).await?;
-    let exported = match load_step(STEP_EXPORT).await? {
+    let receipt = load_step(STEP_EXPORT).await?;
+    let asked =
+        crate::bulk::peer_carrier(state, &plan.source, &plan.destination, receipt.as_ref()).await?;
+    let exported = match receipt {
         Some(done) => done,
         None => {
             operations::require_online(state, &plan.source).await?;
             operations::require_online(state, &plan.destination).await?;
             let mut params = plan.named();
             params["transfer"] = json!(plan.transfer);
-            match carrier {
+            match asked {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
                     params["bucket"] = json!(orbit_proto::object::out_bucket(
@@ -300,7 +301,7 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
                         &plan.source
                     ));
                 }
-                Carrier::Bulk => params[Carrier::PARAM] = json!(carrier),
+                Carrier::Bulk => params[Carrier::PARAM] = json!(asked),
             }
             record_step(STEP_EXPORT_STARTED, &json!({})).await?;
             let out = send_step(
@@ -315,6 +316,8 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
             out
         }
     };
+    // The answer decides: the export may be one that an earlier Hub release asked for, over NATS.
+    let carrier = crate::bulk::exported_over(&exported);
     let bytes = exported["bytes"]
         .as_u64()
         .ok_or("export: the answer has no bytes")?;
@@ -586,12 +589,13 @@ async fn roll_back(
     exported: bool,
     imported: bool,
 ) -> Result<(), JobError> {
+    let receipt = load_step(STEP_EXPORT).await?;
     crate::bulk::withdraw(
         state,
         &plan.source,
         &plan.destination,
         &plan.transfer,
-        exported,
+        receipt.as_ref(),
     )
     .await?;
     if imported && load_step(STEP_ROLLBACK_RETIRE).await?.is_none() {

@@ -770,6 +770,25 @@ pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
     }
 }
 
+/// [`delete`] for an object that may never have been there: it makes no bucket and writes nothing for an absent one.
+pub async fn delete_present(state: &AppState, place: Place<'_>, name: &str) {
+    let source = place.bucket(&state.subject_prefix);
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(agent) = state.bus.agent() {
+        if agent.has_object(&source, name) {
+            agent.delete_object(&source, name);
+            agent.object_moved(format!("{source} -> deleted: {name}"));
+        }
+        return;
+    }
+    let js = jetstream::new(state.nats.clone());
+    if let Ok(store) = js.get_object_store(&source).await
+        && store.info(name).await.is_ok_and(|info| !info.deleted)
+    {
+        drop_object(&store, name).await;
+    }
+}
+
 async fn drop_object(store: &ObjectStore, name: &str) {
     if let Err(err) = store.delete(name).await {
         tracing::warn!(%err, object = name, "object delete failed; it expires in a day");
@@ -1439,6 +1458,37 @@ mod tests {
             assert_eq!(code, "bulk.unavailable");
         }
         assert_eq!(relay.live.violations(), Vec::<String>::new());
+    }
+
+    /// Through a real `nats-server`: a rollback that cannot know what carried its export removes the object where one is, and
+    /// makes no bucket where none is.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_deletion_of_what_may_be_absent_makes_no_bucket() {
+        let live = crate::nats_auth::tests::Live::start(&[]).await;
+        let mut state = AppState::offline().await;
+        state.nats = live.hub.clone();
+        let bucket_of = |place: Place<'_>| place.bucket(&state.subject_prefix);
+        let js = jetstream::new(live.hub.clone());
+
+        delete_present(&state, Place::Out("a"), "export-0001").await;
+        assert!(
+            js.get_object_store(bucket_of(Place::Out("a")))
+                .await
+                .is_err()
+        );
+
+        put_for_node(&state, "a", "export-0001", &mut &b"export"[..])
+            .await
+            .unwrap();
+        let store = js
+            .get_object_store(bucket_of(Place::In("a")))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            delete_present(&state, Place::In("a"), "export-0001").await;
+            assert!(store.get("export-0001").await.is_err());
+        }
     }
 
     /// The relay triggers a direct get only for an object the node may read, only within its caps and only to the

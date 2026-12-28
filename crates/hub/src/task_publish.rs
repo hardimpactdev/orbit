@@ -111,7 +111,8 @@ fn node_failure(error: operations::JobError) -> Refusal {
         HEAD_DRIFT => HEAD_DRIFT,
         orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
         "node.offline" => "node.offline",
-        _ => "tasks.bundle_failed",
+        // The node refused the Hub's ticket for its upload.
+        code => bulk::ticket_refusal(code).unwrap_or("tasks.bundle_failed"),
     };
     Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
@@ -181,6 +182,7 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
         .await
         .map_err(|error| match error.code() {
             bulk::PIN_MISMATCH => Refusal::conflict(bulk::PIN_MISMATCH, error.message()),
+            bulk::NO_ENDPOINT => Refusal::new(503, bulk::NO_ENDPOINT, error.message()),
             _ => failure(),
         })?;
     let object = Uuid::new_v4();
@@ -459,5 +461,41 @@ mod tests {
         assert_eq!(again.unwrap_err().code(), Some("bulk.write_once"));
         assert!(s.bus.agent().unwrap().object_moves().is_empty());
         assert_eq!(run.params["carrier"], json!("bulk"));
+    }
+
+    /// A node that refuses the Hub's ticket for the Instance's bundle, on a Hub whose lane then has no address.
+    fn distrusting_app() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = Agent::new(|_, _| {
+                Err(orbit_proto::ActionError::from_parts(
+                    "bulk.ticket_invalid: the Hub did not sign the ticket".into(),
+                    Some("bulk.ticket_invalid".into()),
+                    None,
+                ))
+            });
+            s.bus =
+                std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        })
+    }
+
+    /// A refused ticket reaches the publication's caller as that, not as a failed bundle, and leaves no upload. A Hub
+    /// without an address for its lane says so before it sends an order. Neither uses NATS.
+    #[laravel::test(app = distrusting_app)]
+    async fn an_export_names_a_refused_ticket_and_a_missing_address(app: Application) {
+        let s = state(&app).await;
+        let (id, commit) = task_instance(&s).await;
+        bulk::test_ready(&s, &[NODE]).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let error = export(&s, id, commit.clone()).await.unwrap_err();
+        assert_eq!(error.code, "bulk.ticket_invalid", "{error:?}");
+        assert!(error.message.contains("did not sign"), "{error:?}");
+        assert!(!left(&s, 0));
+
+        let mut closed = (*s).clone();
+        closed.bulk.endpoint = None;
+        let error = export(&closed, id, commit).await.unwrap_err();
+        assert_eq!(error.code, bulk::NO_ENDPOINT, "{error:?}");
+        assert_eq!(agent.runs().len(), 1);
+        assert!(agent.object_moves().is_empty());
     }
 }

@@ -391,6 +391,8 @@ struct Steps {
 
 tokio::task_local! {
     static STEPS: Steps;
+    /// Set in a job that goes on after a Hub restart ([`resume`]).
+    pub(crate) static RESUMED: ();
     /// The step scope of the sub-job the current job runs ([`in_step_scope`]).
     static STEP_SCOPE: String;
 }
@@ -419,6 +421,12 @@ pub fn scoped_step(step: &str) -> String {
     STEP_SCOPE
         .try_with(|scope| format!("{scope}.{step}"))
         .unwrap_or_else(|_| step.to_owned())
+}
+
+/// Whether the current job goes on after a Hub restart: the Hub that ran it before, of this or an earlier release, may
+/// have sent an order whose answer it never recorded.
+pub fn resumed() -> bool {
+    RESUMED.try_with(|()| ()).is_ok()
 }
 
 /// The Operation the current job runs for; none outside an Operation.
@@ -1272,7 +1280,8 @@ pub async fn resume(
         };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
-            drop(spawn(state, op, job.job, job.guard, job.claim));
+            let work = RESUMED.scope((), job.job);
+            drop(spawn(state, op, work, job.guard, job.claim));
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;

@@ -72,12 +72,6 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
         base,
         carrier,
     } = parse(params)?;
-    let failed = || {
-        ActionError::coded(
-            "tasks.bundle_failed",
-            "Could not transfer the reviewed branch from its node.",
-        )
-    };
     let sender = Sender::of(ctx, carrier).ok_or_else(failed)?;
     let system = NodeSystem::new();
     let at = git_at(
@@ -99,11 +93,15 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
     .map_err(git_failure)?;
     bundle_ensure(&system, &input).map_err(git_failure)?;
     checked(&system, &at, &checkout)?;
-    sender.send(&object.to_string(), &bundle).map_err(|error| {
-        tracing::warn!(%error, "send a reviewed branch to the Hub");
-        failed()
-    })?;
+    sender.send(&object.to_string(), &bundle)?;
     Ok(Value::Null)
+}
+
+fn failed() -> ActionError {
+    ActionError::coded(
+        "tasks.bundle_failed",
+        "Could not transfer the reviewed branch from its node.",
+    )
 }
 
 /// What takes a bundle from this node to the Hub.
@@ -129,26 +127,48 @@ impl<'c> Sender<'c> {
         })
     }
 
-    fn send(&self, name: &str, bundle: &Path) -> Result<(), String> {
+    /// A refused ticket keeps its own code: the bundle is fine, but this node and the Hub do not trust each other.
+    fn send(&self, name: &str, bundle: &Path) -> Result<(), ActionError> {
+        let generic = |error: String| {
+            tracing::warn!(%error, "send a reviewed branch to the Hub");
+            failed()
+        };
         match self {
-            Self::Nats { nats, bucket } => nats.runtime.block_on(async {
-                let mut reader = tokio::fs::File::open(bundle)
-                    .await
-                    .map_err(|e| format!("open the bundle: {e}"))?;
-                let js = async_nats::jetstream::new(nats.client.clone());
-                tokio::time::timeout(
-                    UPLOAD_TIMEOUT,
-                    object::write(&js, bucket, name, &mut reader, MAX_BUNDLE_BYTES),
-                )
-                .await
-                .map_err(|_| "the upload exceeded its deadline")?
-                .map(drop)
-            }),
+            Self::Nats { nats, bucket } => nats
+                .runtime
+                .block_on(Self::put(nats, bucket, name, bundle))
+                .map_err(generic),
             Self::Bulk(lane) => lane
                 .upload(name, bundle, MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT)
                 .map(drop)
-                .map_err(|e| e.to_string()),
+                .map_err(|error| {
+                    if error.refuses_ticket() {
+                        tracing::warn!(%error, "the ticket for a reviewed branch was refused");
+                        crate::executor::bulk::error(&error)
+                    } else {
+                        generic(error.to_string())
+                    }
+                }),
         }
+    }
+
+    async fn put(
+        nats: &crate::executor::Nats,
+        bucket: &str,
+        name: &str,
+        bundle: &Path,
+    ) -> Result<(), String> {
+        let mut reader = tokio::fs::File::open(bundle)
+            .await
+            .map_err(|e| format!("open the bundle: {e}"))?;
+        let js = async_nats::jetstream::new(nats.client.clone());
+        tokio::time::timeout(
+            UPLOAD_TIMEOUT,
+            object::write(&js, bucket, name, &mut reader, MAX_BUNDLE_BYTES),
+        )
+        .await
+        .map_err(|_| "the upload exceeded its deadline")?
+        .map(drop)
     }
 }
 
@@ -214,4 +234,64 @@ pub(in crate::executor) fn fetch_merge_base(
     }
     checked(&system, &at, &order.checkout)?;
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_agent::lane::HubKey;
+    use orbit_bulk::code;
+    use orbit_bulk::identity::Principal;
+    use orbit_bulk::ticket::{Kind, Mode, Ticket};
+    use orbit_proto::bulk::{Reply, SignedTicket};
+
+    use super::*;
+
+    /// A ticket the Hub did not sign reaches the caller as that. An upload the Hub does not expect stays a failed bundle.
+    #[test]
+    fn a_refused_upload_ticket_keeps_its_code() {
+        let key = |seed| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let now = orbit_bulk::now();
+        let forged = Ticket {
+            v: Ticket::version(),
+            ticket_id: "t".into(),
+            artifact_id: "bundle-1".into(),
+            kind: Kind::TaskBundle,
+            mode: Mode::HubUpload,
+            write_once: false,
+            source: Principal::Node("a".into()),
+            dest: Principal::Hub,
+            sha256: None,
+            max_bytes: 9,
+            issued_at: now,
+            expires_at: now + 60,
+            peer_endpoints: Vec::new(),
+        }
+        .sign(&key(5));
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("reviewed.bundle");
+        std::fs::write(&bundle, b"bundle").unwrap();
+        for (reply, expected) in [
+            (
+                Reply::Ticket {
+                    ticket: SignedTicket(forged.clone()),
+                },
+                code::TICKET_INVALID,
+            ),
+            (
+                Reply::Refused {
+                    code: code::MISSING.into(),
+                    message: "the Hub expects no such upload".into(),
+                },
+                "tasks.bundle_failed",
+            ),
+        ] {
+            let ask: orbit_agent::lane::Ask =
+                Box::new(move |_| Box::pin(std::future::ready(Ok(reply.clone()))));
+            let pinned = HubKey::new(Some(key(4).verifying_key().to_bytes()));
+            let lane = Lane::new("a", ask, pinned, dir.path());
+            let error = Sender::Bulk(&lane).send("bundle-1", &bundle).unwrap_err();
+            assert_eq!(error.code(), expected);
+            assert!(!error.message().contains(&forged), "{error}");
+        }
+    }
 }
