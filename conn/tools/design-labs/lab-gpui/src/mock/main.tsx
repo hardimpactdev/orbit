@@ -17,7 +17,7 @@ import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
 import { GoalStrip, useGoalState } from "./GoalStrip";
 import { useAnnotations } from "./AnnotationTray";
 import { NODE_CONVERSATION } from "./nodeConversation";
-import { useLabChoice } from "./labState";
+import { useLabChoice, writeChoice, type LabChoice } from "./labState";
 import { currentTheme } from "./themes";
 import {
   ImageAttachments,
@@ -177,8 +177,19 @@ function DesktopLab() {
   const [projectFromRail, setProjectFromRail] = useState(false);
   const [filter, setFilter] = useState(false);
   const [sidebar, setSidebar] = useState(() => innerWidth >= 760);
-  const [maxPanel, setMaxPanel] = useState(false);
   const [terminal, setTerminal] = useState(false);
+  // The right panel's size lives in the URL. Mission Control opens maximized, every other panel does not.
+  const panelSize: LabChoice = {
+    kind: "choice",
+    section: "Shell",
+    key: "panel",
+    label: "Right panel",
+    options: ["normal", "maximized"],
+    fallback: panel === "Mission Control" ? "maximized" : "normal",
+  };
+  const maxPanel =
+    useLabChoice(panelSize.section, panelSize.key, panelSize.label, panelSize.options, panelSize.fallback, !!panel) ===
+    "maximized";
   const [theme, setTheme] = useState(currentTheme);
   const [opaque, setOpaque] = useState(false);
   const [context, setContext] = useState(false);
@@ -962,7 +973,7 @@ function DesktopLab() {
           <SidePanel
             panel={panel}
             maximized={maxPanel}
-            onMaximize={() => setMaxPanel(!maxPanel)}
+            onMaximize={() => writeChoice(panelSize, maxPanel ? "normal" : "maximized")}
             key={thread.id}
             item={route.item}
             section={route.section}
@@ -995,7 +1006,7 @@ function DesktopLab() {
             }
             onPanel={(p) => navigate(thread.id, p)}
             onClose={() => {
-              setMaxPanel(false);
+              writeChoice(panelSize, panelSize.fallback);
               navigate(thread.id, null);
             }}
           />

@@ -1,5 +1,5 @@
-/* Mission Control: a section sidebar beside the page from 800px of panel width, a compact bar of the
-   same sections above it below that. The page (`mc-page`) is the container its pages lay out in. */
+/* Mission Control: the sidebar beside the content, or a bar on top of it (`MissionControlNav.css`).
+   The page (`mc-page`) is the container its pages lay out in. */
 .mc {
   container: mc / inline-size;
   height: 100%;
@@ -8,40 +8,11 @@
   display: flex;
   height: 100%;
 }
-.mc-nav {
-  position: relative;
+.mc-content {
   display: flex;
-  flex: none;
+  flex: 1;
   flex-direction: column;
-  gap: 2px;
-  width: 176px;
-  padding: 8px;
-  overflow: auto;
-  border-right: 1px solid var(--line);
-  scrollbar-width: none;
-}
-.mc-nav button {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
-  color: var(--muted);
-  text-align: left;
-  white-space: nowrap;
-}
-.mc-nav button:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.mc-nav button[aria-current] {
-  background: var(--selected);
-  color: var(--ink);
-}
-.mc-nav button[aria-disabled] {
-  cursor: default;
+  min-width: 0;
 }
 .mc-page {
   container: mc-page / inline-size;
@@ -51,19 +22,4 @@
   min-height: 0;
   /* Not even focus may scroll the page itself; each page has its own scroller. */
   overflow: clip;
-}
-@container mc (max-width: 799.98px) {
-  .mc-layout {
-    flex-direction: column;
-  }
-  .mc-nav {
-    flex-direction: row;
-    width: auto;
-    padding: 6px 8px;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .mc-nav button {
-    gap: 6px;
-  }
 }
