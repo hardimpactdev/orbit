@@ -126,7 +126,9 @@ impl ConnMacApp {
                             if !conn_contract::source::workspace_relative(&path) {
                                 return Err("Expected a workspace-relative path.".to_owned());
                             }
-                            app.select_right_panel_surface(PanelSurface::File(path.clone()), cx);
+                            let surface = PanelSurface::File(path.clone());
+                            app.select_right_panel_surface(surface.clone(), cx);
+                            app.note_file_line(&surface, lines, cx);
                             if !app.right_panel_surface_visible() {
                                 return Err(
                                     "Close the overlay to reveal source in Files.".to_owned()
@@ -590,6 +592,12 @@ impl ConnMacApp {
                 tab.clone()
             };
             self.select_right_panel_tab(display_tab, cx);
+            if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
+                && let Some(shown) = pull_request_shown_by(tool_name, &tool_args)
+            {
+                let surface = PanelSurface::Kind(conn_state::RightPanelTab::PullRequests);
+                self.note_destination(&surface, shown, cx);
+            }
         }
         let is_pr_transition_tool = shown
             && canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
@@ -1162,6 +1170,29 @@ impl ConnMacApp {
                 });
             });
         });
+    }
+}
+
+/// Where agent tool `tool` takes the Pull requests tab: a pull request, or `Some(None)` for its
+/// inbox. `None` for a tool that goes nowhere.
+fn pull_request_shown_by(
+    tool: &str,
+    args: &serde_json::Value,
+) -> Option<Option<conn_state::thread_tabs::Destination>> {
+    match tool {
+        "open_inbox" => Some(None),
+        "open_pull_request" => {
+            let text = |name: &str| args.get(name).and_then(serde_json::Value::as_str);
+            Some(
+                text("host")
+                    .zip(text("repository"))
+                    .and_then(|(host, repository)| {
+                        let number = args.get("number")?.as_u64()?;
+                        conn_state::thread_tabs::Destination::pull_request(host, repository, number)
+                    }),
+            )
+        }
+        _ => None,
     }
 }
 

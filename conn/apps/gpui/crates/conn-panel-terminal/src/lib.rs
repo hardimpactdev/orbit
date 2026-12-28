@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, watch};
 
 use self::palette::{KeyInput, TerminalKeyAction, TerminalPalette, dim_rgb8, encode_terminal_key};
 use self::target::{DEFAULT_TERMINAL_ID, attach_input, write_chunks};
-pub use self::target::{SessionKey, TerminalFolder, TerminalTarget};
+pub use self::target::{SessionKey, TerminalFolder, TerminalStart, TerminalTarget};
 use conn_ui::color::{Rgb8, rgb8_to_hsla, to_hsla};
 use conn_ui::icons::superhero_icon;
 
@@ -127,6 +127,8 @@ enum TermNote {
     Copy(String),
     /// A remote terminal broke: the server refused it. The shell is gone for good.
     Failed(String),
+    /// The terminal another Mac opened does not run on the server, so there is none to join.
+    NotRunning,
     /// The connection to a remote terminal dropped. The reader attaches again by itself.
     Reconnecting,
     /// A remote terminal attached again and repainted its screen.
@@ -188,6 +190,8 @@ struct TerminalSession {
     input_lost: bool,
     /// A local shell waits for its bound folder's check before it starts.
     checking_folder: bool,
+    /// The terminal another Mac opened was never here to join, so Restart has none to end.
+    not_joined: bool,
     /// The folder check of a local launch; dropping the session cancels it.
     _launch_task: Option<Task<()>>,
     /// Where a local shell started.
@@ -286,6 +290,7 @@ impl TerminalSession {
             reconnecting: false,
             input_lost: false,
             checking_folder: false,
+            not_joined: false,
             _launch_task: None,
             launched_in: None,
             _events_task: events_task,
@@ -711,20 +716,37 @@ impl TerminalPanel {
     /// shell on the thread's server. A remote thread whose server is not connected yet waits; it
     /// never falls back to this Mac.
     pub fn ensure_started(&mut self, cx: &mut Context<'_, Self>) {
-        if self.session().is_some() {
-            return;
+        if let Some(session) = self.session() {
+            // The user opened the terminal here after there was none to join.
+            let asked = session.not_joined
+                && self.target.start == TerminalStart::Start
+                && self.target.cwd.is_some();
+            if !asked {
+                return;
+            }
         }
         self.start_current(false, cx);
     }
 
     /// Starts the shell for the thread on screen. `fresh` makes a remote shell start over.
     fn start_current(&mut self, fresh: bool, cx: &mut Context<'_, Self>) {
+        self.start_as(self.target.start, fresh, cx);
+    }
+
+    fn start_as(&mut self, start: TerminalStart, fresh: bool, cx: &mut Context<'_, Self>) {
         let key = self.target.key.clone();
-        let session = if self.target.remote {
+        let session = if start == TerminalStart::Never
+            || (start == TerminalStart::Join && !self.target.remote)
+        {
+            let mut session = self.failed_session(&key, NOT_RUNNING.to_owned(), cx);
+            session.not_joined = true;
+            session
+        } else if self.target.remote {
             let Some(connection) = self.connection.clone() else {
                 return;
             };
-            self.start_remote_session(&key, connection, fresh, cx)
+            let join = start == TerminalStart::Join;
+            self.start_remote_session(&key, connection, join, fresh, cx)
         } else {
             match self.target.folder {
                 TerminalFolder::Unbound => {
@@ -752,8 +774,10 @@ impl TerminalPanel {
 
     /// Restarts the shell of the thread on screen in its folder.
     fn restart_session(&mut self, cx: &mut Context<'_, Self>) {
+        // Only a terminal that was here is ended first.
+        let fresh = !self.session().is_some_and(|session| session.not_joined);
         self.remove_session(&self.target.key.clone());
-        self.start_current(true, cx);
+        self.start_as(TerminalStart::Start, fresh, cx);
     }
 
     /// Clears the terminal screen and scrollback (equivalent to Ctrl+L / clear).
@@ -839,12 +863,14 @@ impl TerminalPanel {
         session
     }
 
-    /// Joins (or starts) the thread's terminal on its own server, in the thread's folder. The
-    /// server keeps the shell and its scrollback; the first snapshot repaints the screen.
+    /// Joins (or starts, unless `join`) the thread's terminal on its own server, in the thread's
+    /// folder. The server keeps the shell and its scrollback; the first snapshot repaints the
+    /// screen.
     fn start_remote_session(
         &self,
         key: &SessionKey,
         connection: Connection,
+        join: bool,
         fresh: bool,
         cx: &mut Context<'_, Self>,
     ) -> TerminalSession {
@@ -857,7 +883,7 @@ impl TerminalPanel {
         };
         let input = attach_input(
             &thread_id,
-            self.target.cwd.as_deref(),
+            self.target.cwd.as_deref().filter(|_| !join),
             session.size.cols,
             session.size.rows,
         );
@@ -906,6 +932,12 @@ impl TerminalPanel {
                 session.exited = true;
                 session.reconnecting = false;
                 session.failed = Some(why);
+            }
+            TermNote::NotRunning => {
+                session.exited = true;
+                session.reconnecting = false;
+                session.not_joined = true;
+                session.failed = Some(NOT_RUNNING.to_owned());
             }
             TermNote::Reconnecting => {
                 session.reconnecting = true;
@@ -1637,6 +1669,7 @@ fn remote_reader(
         let wake = Listener(shared.clone());
         let mut lost = false;
         let mut failures = 0u32;
+        let mut refusals = 0u32;
         loop {
             // Every attach joins the same terminal id; the server keeps the shell running and
             // answers with a snapshot that repaints the screen. The size is the one now.
@@ -1650,7 +1683,9 @@ fn remote_reader(
             let (_stream, mut events) = connection.stream_json("terminal.attach", payload);
             let started = Instant::now();
             let mut ended = false;
+            let mut heard = false;
             while let Some(raw) = events.recv().await {
+                heard = true;
                 let Ok(event) = serde_json::from_value::<TerminalAttachStreamEvent>(raw) else {
                     continue;
                 };
@@ -1683,6 +1718,13 @@ fn remote_reader(
             if ended {
                 return;
             }
+            // Without a folder the server only joins. When it has no such terminal the stream ends
+            // before any event. So does a connection that drops just then, but not every time.
+            refusals = if heard { 0 } else { refusals + 1 };
+            if input.cwd.is_none() && refusals >= JOIN_ATTEMPTS {
+                let _ = shared.notes.send(TermNote::NotRunning);
+                return;
+            }
             // The stream ended without the shell ending: `conn-client` drops its streams when
             // the WebSocket drops, and does not resume the ones started by `stream_json`. The
             // shell is still there, so attach again. A stream started while the socket is
@@ -1698,6 +1740,12 @@ fn remote_reader(
         }
     })
 }
+
+/// How many joins in a row must end without a word before the terminal counts as not running.
+const JOIN_ATTEMPTS: u32 = 3;
+
+/// Why a terminal another Mac opened shows nothing here.
+const NOT_RUNNING: &str = "it is not running. Restart opens a new one.";
 
 /// How long an attach must live before the next one starts with the shortest delay again.
 const REATTACH_STABLE: Duration = Duration::from_secs(10);

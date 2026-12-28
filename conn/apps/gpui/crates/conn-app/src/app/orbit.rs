@@ -41,9 +41,11 @@ impl ConnMacApp {
                 let alive = this.update(cx, |app, cx| match event {
                     conn_desktop::orbit::OrbitRealtimeEvent::FleetChanged => {
                         app.refresh_orbit_fleet(cx);
-                        // A lagged stream may have missed anything: read filings again too.
+                        // A lagged stream may have missed anything: read filings and the profile
+                        // again too.
                         if lagged {
                             app.refresh_project_sync(cx);
+                            app.sync_orbit_profile(false, ProfileTrigger::Realtime, cx);
                         }
                     }
                     conn_desktop::orbit::OrbitRealtimeEvent::ProfileChanged => {
@@ -443,7 +445,18 @@ impl ConnMacApp {
         else {
             return;
         };
-        self.finish_orbit_fetch(outcome, request.allow_theme_adopt, cx);
+        // Most notices are about another section, such as a tab opened elsewhere: they say nothing
+        // about the theme shown here.
+        let appearance = outcome.as_ref().ok().and_then(|result| {
+            let settings = result.settings.as_ref()?;
+            let sections = settings.sections.as_ref()?;
+            let section = sections.get(conn_desktop::orbit::APPEARANCE_SECTION)?;
+            Some((Some(settings.profile_id), section.version))
+        });
+        let snapshot = &self.orbit.snapshot;
+        let same_theme = request.trigger == ProfileTrigger::Realtime
+            && appearance == Some((snapshot.profile_id, snapshot.appearance_version));
+        self.finish_orbit_fetch(outcome, request.allow_theme_adopt && !same_theme, cx);
         if let Some((generation, next)) = next {
             self.start_profile_read(generation, next, cx);
         }
@@ -495,6 +508,7 @@ impl ConnMacApp {
                 }
                 let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
                 let profile_was_known = self.orbit.panel_profile_known();
+                let settings = result.settings.clone();
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
@@ -502,6 +516,10 @@ impl ConnMacApp {
                 self.sync_linked_environments(cx);
                 if effects.panels_changed || !profile_was_known {
                     self.reload_panel_addons(cx);
+                }
+                // After the add-ons, which decide what a tab may show here.
+                if let Some(settings) = settings {
+                    self.adopt_profile_tabs(settings, cx);
                 }
                 if let Some(reduce) = effects.reduce_transparency {
                     self.apply_reduce_transparency_choice(reduce, false, cx);

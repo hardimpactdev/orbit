@@ -347,10 +347,7 @@ impl ConnMacApp {
             self.right_panel
                 .read(cx)
                 .displayed_surface(self.right_panel_surface(), &open_tabs, cx);
-        let browser_titles = self
-            .right_panel
-            .read(cx)
-            .browser_titles(self.right_panel_tabs.browser_ids(), cx);
+        let browser_titles = self.browser_tab_titles(cx);
         let terminal_machine = self.right_panel.read(cx).terminal_machine(cx);
         let active_route_addon = self.route_addon_for_surface(&active_surface);
         let active_route_default = active_route_addon
@@ -445,6 +442,12 @@ impl ConnMacApp {
                         });
                     })
                 }),
+                on_move_tab: {
+                    let app = app.clone();
+                    Rc::new(move |tab, onto, _, cx| {
+                        app.update(cx, |this, cx| this.move_right_panel_tab(&tab, &onto, cx));
+                    })
+                },
                 on_toggle_add_menu: {
                     let app = app.clone();
                     Rc::new(move |window, cx| {

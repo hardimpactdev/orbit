@@ -36,6 +36,7 @@ use super::addons::{PanelAddon, PanelAddonTool};
 use super::web_bridge::{CAPABILITY_API_SEND, StaticAddonRoot, WebBridgeConfig};
 use super::web_host_bridge::{client_outcome, upstream_pump};
 use crate::isolated_surface::{IsolatedSurface, SurfaceEvent};
+use crate::page_use::PageUse;
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_panel_service_proto::{BridgeSessionId, SessionConfig, SessionSnapshot, ShellToService};
 
@@ -1135,12 +1136,59 @@ fn public_panel_url(raw: &str) -> String {
     conn_preview_driver::strip_query_params(raw, &bridge_url_params())
 }
 
+/// The folder a panel's address is in: its path up to and including the last slash.
+fn panel_folder(target: &url::Url) -> &str {
+    let path = target.path();
+    &path[..=path.rfind('/').unwrap_or(0)]
+}
+
+/// The route of `address` below the panel address `target`, without bridge credentials. `None` off
+/// the panel's origin or folder.
+fn route_below(target: &str, address: &str) -> Option<String> {
+    let target = url::Url::parse(target).ok()?;
+    let address = url::Url::parse(&public_panel_url(address)).ok()?;
+    if target.origin() != address.origin() {
+        return None;
+    }
+    let below = address.path().strip_prefix(panel_folder(&target))?;
+    let query = address.query().filter(|query| !query.is_empty());
+    let query = query.map(|query| format!("?{query}")).unwrap_or_default();
+    let fragment = address.fragment();
+    let fragment = fragment.map(|part| format!("#{part}")).unwrap_or_default();
+    Some(format!("/{below}{query}{fragment}"))
+}
+
+/// The address of `route` below the panel address `target`, with the bridge credentials `target`
+/// carries. It never leaves the panel's origin and folder.
+fn address_at(target: &str, route: &str) -> Option<String> {
+    let target = url::Url::parse(target).ok()?;
+    let folder = panel_folder(&target);
+    let mut address = target.join(folder).ok()?;
+    address = address
+        .join(&format!("./{}", route.strip_prefix('/')?))
+        .ok()?;
+    if address.origin() != target.origin() || !address.path().starts_with(folder) {
+        return None;
+    }
+    let bridge: Vec<(String, String)> = target
+        .query_pairs()
+        .filter(|(key, _)| BRIDGE_URL_PARAMS.contains(&key.as_ref()))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    if !bridge.is_empty() {
+        address.query_pairs_mut().extend_pairs(bridge);
+    }
+    Some(address.into())
+}
+
 /// What a web panel tells its owner.
 #[derive(Debug)]
 pub enum WebPanelEvent {
     CallsFinished,
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
+    /// The main frame's address changed, a same-document `pushState` included.
+    AddressChanged,
     /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface the tab.
     FocusRequested,
     /// The user clicked "Open in Database" on the docked debug toolbar of a bridged panel: the
@@ -1292,6 +1340,10 @@ pub struct WebPanelHost {
     /// The main frame's address: the last load, or a same-document change such as the
     /// `pushState` of a single-page panel.
     address: Option<String>,
+    /// Whether the address is one the user or an agent chose here ([`Self::own_route`]).
+    page_use: PageUse,
+    /// The route another Mac moved this tab to, until there is a page to show it.
+    route: Option<String>,
     /// The name agents see for this panel's desktop tabs, such as "Orbit (panel)".
     preview_title: String,
     /// The desktop tabs agents drive this panel through: one per thread that holds it.
@@ -1595,6 +1647,8 @@ impl WebPanelHost {
             pending_notices: Vec::new(),
             target_url: plan.target_url,
             address: None,
+            page_use: PageUse::default(),
+            route: None,
             preview_title,
             preview_handles: Vec::new(),
             control_attached: false,
@@ -1737,7 +1791,14 @@ impl WebPanelHost {
 
     fn surface_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
         match event {
-            SurfaceEvent::UserInput => self.notify_nodes_input(cx),
+            SurfaceEvent::UserInput { typed } => {
+                if *typed {
+                    self.page_use.type_text();
+                } else {
+                    self.page_use.touch();
+                }
+                self.notify_nodes_input(cx);
+            }
             SurfaceEvent::PageLoaded { .. } | SurfaceEvent::LoadFailed(_) => {
                 // A new document, or none: the old document's Nodes selection ends.
                 self.revoke_nodes("Panel navigated", cx);
@@ -1748,7 +1809,9 @@ impl WebPanelHost {
             SurfaceEvent::PageLoaded { url } => {
                 self.page_loaded = true;
                 self.load_failure = None;
+                self.page_use.document_started();
                 self.address = Some(url.clone());
+                cx.emit(WebPanelEvent::AddressChanged);
                 let expected = super::addons::origin_of_url(&self.target_url);
                 if expected.is_some() && super::addons::origin_of_url(url) != expected {
                     self.live_tools = None;
@@ -1780,7 +1843,7 @@ impl WebPanelHost {
                 self.live_tools = None;
                 self.record_page(cx);
             }
-            SurfaceEvent::UserInput => {}
+            SurfaceEvent::UserInput { .. } => {}
         }
     }
 
@@ -2059,6 +2122,7 @@ impl WebPanelHost {
         {
             self.views_for_test += 1;
         }
+        self.show_route(cx);
         self.sync_preview_handles(cx);
         cx.notify();
     }
@@ -2113,6 +2177,7 @@ impl WebPanelHost {
         self.flush_pending_tool_calls(cx);
         self.flush_pending_notices(cx);
         self.schedule_tools_waiter_flush(cx);
+        self.show_route(cx);
         self.sync_preview_handles(cx);
         self.record_page(cx);
         cx.emit(WebPanelEvent::PageChanged);
@@ -2894,6 +2959,7 @@ impl WebPanelHost {
             return;
         }
         self.address = Some(url.to_owned());
+        cx.emit(WebPanelEvent::AddressChanged);
         if self.write_preview_facts() {
             cx.emit(WebPanelEvent::PageChanged);
         }
@@ -2912,6 +2978,61 @@ impl WebPanelHost {
     /// The address the panel shows, without bridge credentials.
     pub fn current_url(&self) -> String {
         public_panel_url(self.address.as_deref().unwrap_or(&self.target_url))
+    }
+
+    /// The route this panel went to on this Mac, below the address it was made with, so the
+    /// bundled, hosted and preview copies of one panel name a route alike. `None` for a panel that
+    /// only shows its own start, or what another Mac gave it.
+    #[must_use]
+    pub fn own_route(&self) -> Option<String> {
+        let address = self.address.as_deref()?;
+        self.page_use
+            .is_used()
+            .then(|| route_below(&self.target_url, address))?
+    }
+
+    /// Goes to the `route` another Mac moved this tab to. Only the panel's own origin is reached.
+    /// A panel with typed text stays: loading over it would lose the text.
+    pub fn follow_route(&mut self, route: &str, cx: &mut Context<'_, Self>) {
+        self.route = Some(route.to_owned());
+        self.show_route(cx);
+    }
+
+    fn show_route(&mut self, cx: &mut Context<'_, Self>) {
+        // A panel without a page yet comes back here once its session or its old page is there.
+        if self.target_url.is_empty() || self.recovered.is_some() {
+            return;
+        }
+        let Some(route) = self.route.take() else {
+            return;
+        };
+        let address = self.address.as_deref().unwrap_or(&self.target_url);
+        if route_below(&self.target_url, address).as_deref() == Some(route.as_str()) {
+            self.page_use.follow();
+        } else if self.page_use.is_unsaved() {
+            self.page_use.stay_behind();
+        } else if let Some(url) = address_at(&self.target_url, &route) {
+            self.page_use = PageUse::default();
+            if self
+                .surface
+                .update(cx, |surface, _| surface.open_address(url))
+            {
+                self.page_loaded = false;
+                self.live_tools = None;
+            }
+        }
+    }
+
+    /// Whether closing this panel could lose typed text or stop a call it is running.
+    #[must_use]
+    pub fn has_unsaved_work(&self) -> bool {
+        self.page_use.is_unsaved() || self.busy()
+    }
+
+    /// The address the page is at or loads next.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_url_for_test(&self, cx: &gpui_kit::App) -> String {
+        public_panel_url(self.surface.read(cx).page_url_for_test())
     }
 
     /// Hands the panel the desktop tabs agents drive it through, with what they may do there.
@@ -3413,6 +3534,7 @@ impl WebPanelHost {
     ) -> oneshot::Receiver<Result<Value, String>> {
         #[cfg(any(test, feature = "test-support"))]
         self.invoked_tools_for_test.push(tool.to_owned());
+        self.page_use.touch();
         let result = self.start_tool_call(tool, args, timeout, context_scope, cx);
         self.calls += 1;
         let (tx, rx) = oneshot::channel();
@@ -5107,6 +5229,42 @@ mc.registerTool({{
         let mut local = addon;
         local.synced = false;
         assert!(WebPanelConfig::for_addon(&local).orbit_route.is_none());
+    }
+
+    /// One panel names a route alike wherever it is served, never with credentials, and a route
+    /// never leads off the panel's own origin and folder.
+    #[test]
+    fn a_route_is_shared_below_the_panels_own_address() {
+        let bundled = "http://127.0.0.1:4100/panels/radar/index.html?bridge=http%3A%2F%2F127.0.0.1%3A4100&token=synthetic-marker";
+        let hosted = "https://radar.test/";
+        let at = "http://127.0.0.1:4100/panels/radar/runs?view=failed&token=synthetic-marker#top";
+        let route = route_below(bundled, at).expect("a route");
+        assert_eq!(route, "/runs?view=failed#top");
+        assert_eq!(
+            address_at(hosted, &route).as_deref(),
+            Some("https://radar.test/runs?view=failed#top")
+        );
+        let back = address_at(bundled, &route).expect("an address");
+        assert_eq!(route_below(bundled, &back).as_deref(), Some(route.as_str()));
+        assert!(
+            back.contains("token=synthetic-marker"),
+            "this Mac's own bridge"
+        );
+        for off in [
+            "https://other.test/runs",
+            "http://127.0.0.1:4100/panels/api/",
+        ] {
+            assert_eq!(route_below(bundled, off), None, "{off}");
+        }
+        for route in ["/../api/", "/%2e%2e/api/", "//other.test/", "runs"] {
+            let address = address_at(bundled, route);
+            assert!(
+                address.as_deref().is_none_or(|address| {
+                    address.starts_with("http://127.0.0.1:4100/panels/radar/")
+                }),
+                "{route} led to another place"
+            );
+        }
     }
 
     #[test]

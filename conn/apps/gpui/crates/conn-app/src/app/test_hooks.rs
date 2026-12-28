@@ -73,6 +73,12 @@ impl ConnMacApp {
         cx.notify();
     }
 
+    /// Runs terminals on the thread's server, as every app but the offline demo does. Until one
+    /// connects they wait, so no test starts a shell on this Mac.
+    pub(crate) fn run_terminals_on_servers_for_test(&mut self) {
+        self.offline_demo = false;
+    }
+
     /// Connects to `url` as the primary server, as a Hub-confirmed target does.
     pub(crate) fn connect_primary_for_test(
         &mut self,

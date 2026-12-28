@@ -81,6 +81,7 @@ mod sidebar_more;
 mod task_agent;
 #[cfg(test)]
 pub(crate) use task_agent::TaskAgentSnapshot;
+mod tab_sync;
 mod terminal_drawer;
 #[cfg(test)]
 mod test_hooks;
@@ -429,6 +430,8 @@ pub(crate) struct ConnMacApp {
     pending_recovered_panel_owners: std::collections::BTreeSet<String>,
     /// Where every thread's panel is saved, and its pending and last writes.
     panel_saves: thread_panels::PanelSaves,
+    /// What the panels' tabs last shared with the user's other Macs.
+    tab_sync: tab_sync::TabSync,
     /// Hosts the browser tabs for agents, as upstream's desktop does (`hostDesktopTab`).
     preview_host: crate::preview_host::PreviewHost,
     /// The window that makes the pages agents ask for.
@@ -1116,7 +1119,14 @@ impl ConnMacApp {
                     app.open_task_agent(&environment, &thread, *task_id, window, cx);
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
-                crate::panels::RightPanelEvent::BrowserTitleChanged => cx.notify(),
+                crate::panels::RightPanelEvent::BrowserTitleChanged => {
+                    app.share_title_soon(cx);
+                    cx.notify();
+                }
+                crate::panels::RightPanelEvent::PullRequestShown(shown) => {
+                    let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+                    app.note_destination(&surface, shown.clone(), cx);
+                }
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {
                     app.save_thread_panels(cx);
@@ -1261,6 +1271,7 @@ impl ConnMacApp {
             thread_panels: ThreadPanels::default(),
             pending_recovered_panel_owners: std::collections::BTreeSet::new(),
             panel_saves: thread_panels::PanelSaves::new(thread_panels::thread_panels_file_path()),
+            tab_sync: tab_sync::TabSync::default(),
             preview_host: crate::preview_host::PreviewHost::new(
                 crate::live::RT.handle().clone(),
                 default_device_name(),

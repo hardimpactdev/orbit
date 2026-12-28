@@ -2048,6 +2048,7 @@ impl ConnMacApp {
     /// connection, preview hosting, the browser host and panel service holds, and the channel.
     fn finish_exclusive(&mut self, cx: &mut Context<'_, Self>) {
         handover::note("exclusive_started");
+        self.resume_tab_sync(cx);
         self.right_panel
             .update(cx, |panel, cx| panel.clear_observer_frame(cx));
         if let Some(start) = self.handover.deferred_control.take() {

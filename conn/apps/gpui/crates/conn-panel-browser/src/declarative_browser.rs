@@ -1127,6 +1127,20 @@ impl DeclarativeBrowserPanel {
             .map(|entry| &entry.browser)
     }
 
+    /// Tab `tab_id`'s browser, once its page was made.
+    #[must_use]
+    pub fn tab_browser(&self, tab_id: BrowserTabId) -> Option<&Entity<BrowserPanel>> {
+        let surface = self.tab_surfaces.get(&tab_id)?;
+        self.surfaces.get(surface).map(|entry| &entry.browser)
+    }
+
+    /// The address that waits for tab `tab_id`'s page.
+    #[must_use]
+    pub fn waiting_url(&self, tab_id: BrowserTabId) -> Option<(&str, Navigation)> {
+        let (url, source) = self.pending_tab_urls.get(&tab_id)?;
+        Some((url, *source))
+    }
+
     /// Every Browser tab with a live browser, and that browser (an update handover's pages).
     #[must_use]
     pub fn tab_browsers(&self) -> Vec<(BrowserTabId, Entity<BrowserPanel>)> {

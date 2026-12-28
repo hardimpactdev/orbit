@@ -1449,6 +1449,7 @@ impl ConnMacApp {
             folder,
             label,
             remote,
+            start: self.terminal_start(),
         }
     }
 

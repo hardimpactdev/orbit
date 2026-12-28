@@ -127,6 +127,7 @@ impl ConnMacApp {
         if let PanelSurface::Browser(id) = surface {
             self.right_panel
                 .update(cx, |panel, cx| panel.navigate_browser(id, url, cx));
+            self.save_thread_panels(cx);
         }
     }
 
@@ -336,6 +337,14 @@ impl ConnMacApp {
         self.terminal_drawer_open = !self.terminal_drawer_open;
         let terminal = self.right_panel.read(cx).terminal_entity();
         if self.terminal_drawer_open {
+            let tab = PanelSurface::Kind(RightPanelTab::Terminal);
+            if let Some(id) = self.right_panel_tabs.id_of(&tab).cloned()
+                && self.right_panel_tabs.arrived(&id)
+            {
+                // The user asks for a shell here, whoever opened the tab.
+                self.right_panel_tabs.mark_used(&id);
+                self.sync_chat(cx);
+            }
             terminal.update(cx, |terminal, cx| {
                 terminal.ensure_started(cx);
                 terminal.focus(window, cx);
@@ -703,7 +712,13 @@ impl ConnMacApp {
     /// bounds what threads deleted elsewhere leave behind.
     pub(crate) fn release_thread_panel(&mut self, owner: &PanelOwner, cx: &mut Context<'_, Self>) {
         self.sync_panel_owner();
-        self.forget_thread_panel(owner, cx);
+        if self.tab_sync.profile.is_some() {
+            // Other Macs hear that its tabs closed, so none brings them back here.
+            let browsers = self.thread_panels.close_all(owner);
+            self.release_owner_pages(owner, browsers, cx);
+        } else {
+            self.forget_thread_panel(owner, cx);
+        }
     }
 
     /// A deleted thread's terminal session goes with it: emulator, scrollback and shell.
@@ -752,6 +767,15 @@ impl ConnMacApp {
     /// Database query and its saved layout.
     pub(super) fn forget_thread_panel(&mut self, owner: &PanelOwner, cx: &mut Context<'_, Self>) {
         let browsers = self.thread_panels.forget(owner);
+        self.release_owner_pages(owner, browsers, cx);
+    }
+
+    fn release_owner_pages(
+        &mut self,
+        owner: &PanelOwner,
+        browsers: Vec<conn_state::BrowserTabId>,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.right_panel.update(cx, |panel, cx| {
             for id in browsers {
                 panel.close_surface(&PanelSurface::Browser(id), cx);
@@ -791,11 +815,66 @@ impl ConnMacApp {
                 .update(cx, |panel, cx| panel.reveal_folder(folder, cx));
             return;
         }
-        self.select_right_panel_surface(PanelSurface::File(location.path.clone()), cx);
+        let surface = PanelSurface::File(location.path.clone());
+        self.select_right_panel_surface(surface.clone(), cx);
         if let Some(lines) = location.lines {
+            self.note_file_line(&surface, lines, cx);
             self.right_panel.update(cx, |panel, cx| {
                 panel.reveal_lines(location.path.clone(), lines, None, cx)
             });
+        }
+    }
+
+    /// Records the line the shown file was opened at, for the user's other Macs.
+    pub(super) fn note_file_line(
+        &mut self,
+        surface: &PanelSurface,
+        lines: conn_contract::source::SourceLines,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let line = u32::try_from(lines.start_line).ok();
+        let place = surface
+            .file_path()
+            .and_then(|path| conn_state::thread_tabs::Destination::file(path, line));
+        if place.is_some() {
+            self.note_destination(surface, place, cx);
+        }
+    }
+
+    /// The shown thread's browser tab titles. A tab without a page here has the title it was left
+    /// with, on this Mac or another one.
+    pub(super) fn browser_tab_titles(&self, cx: &App) -> Vec<(conn_state::BrowserTabId, String)> {
+        let panel = self.right_panel.read(cx);
+        let tabs = &self.right_panel_tabs;
+        let mut titles = panel.browser_titles(tabs.browser_ids(), cx);
+        for (id, title) in &mut titles {
+            if !panel.browser_is_live(*id, cx)
+                && let Some(shared) = tabs.id_of(&PanelSurface::Browser(*id))
+                && let Some(shared) = tabs.title(shared)
+            {
+                shared.clone_into(title);
+            }
+        }
+        titles
+    }
+
+    /// Moves a tab of the shown thread to the place of `onto` in the strip.
+    pub(crate) fn move_right_panel_tab(
+        &mut self,
+        surface: &PanelSurface,
+        onto: &PanelSurface,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let tabs = &mut self.right_panel_tabs;
+        let place = tabs.tabs().iter().position(|tab| tab == onto);
+        if let (Some(id), Some(place)) = (tabs.id_of(surface).cloned(), place)
+            && surface != onto
+        {
+            tabs.move_tab(&id, place);
+            let tabs = tabs.clone();
+            self.right_panel.update(cx, |panel, _| panel.set_tabs(tabs));
+            self.save_thread_panels(cx);
+            cx.notify();
         }
     }
 

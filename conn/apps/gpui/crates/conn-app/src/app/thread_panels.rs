@@ -3,25 +3,30 @@
 //! the panels hold is `conn_state::ThreadPanels`; this file reads and writes it, with the
 //! environment id the primary server reported last.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use conn_state::{SavedThreadPanels, normalize_retired_panel_tabs};
+use conn_desktop::orbit::ThreadTabsSync;
+use conn_state::{
+    RightPanelTabs, SavedThreadPanels, ThreadPanel, ThreadPanels, normalize_retired_panel_tabs,
+};
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{Context, Task};
+use serde::{Deserialize, Serialize};
 
 use super::ConnMacApp;
+use super::tab_sync::ProfileTabs;
 
 /// How long after the last change the panels are written (a page navigating, a seam drag).
 pub(super) const THREAD_PANEL_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How long a failed write waits before it is tried again.
 const THREAD_PANEL_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// The primary's environment key before any server ever said who it is (a first launch).
-const UNKNOWN_PRIMARY: &str = "unknown-primary";
+pub(super) const UNKNOWN_PRIMARY: &str = "unknown-primary";
 
 /// Where the panels are saved: beside the drafts, so `CONN_GPUI_CONFIG_DIR` and tests (no
 /// file at all) cover both.
@@ -29,9 +34,68 @@ pub(super) fn thread_panels_file_path() -> Option<PathBuf> {
     crate::drafts::drafts_file_path().map(|path| path.with_file_name("thread-panels.json"))
 }
 
+/// The panels file: the bound profile's panels in the form an older build reads, and beside them
+/// what sharing them with other Macs needs. One write holds both, so a restart never finds tabs
+/// without what they last shared.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PanelsFile {
+    panels: SavedThreadPanels,
+    sharing: SavedSharing,
+}
+
+/// The part of the file an older build leaves out: the tabs then join their profile again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedSharing {
+    /// The Orbit profile the panels belong to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tabs_profile: Option<i64>,
+    tabs_sync: ThreadTabsSync,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    other_profiles: Vec<SavedProfile>,
+}
+
+/// The panels of a profile that is not bound now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedProfile {
+    profile: i64,
+    panels: SavedThreadPanels,
+    sync: ThreadTabsSync,
+}
+
+impl PanelsFile {
+    fn to_json(&self) -> String {
+        #[derive(Serialize)]
+        struct File<'a> {
+            #[serde(flatten)]
+            panels: &'a SavedThreadPanels,
+            #[serde(flatten)]
+            sharing: &'a SavedSharing,
+        }
+        serde_json::to_string(&File {
+            panels: &self.panels,
+            sharing: &self.sharing,
+        })
+        .unwrap_or_default()
+    }
+
+    /// `None` for another format. Sharing state this build cannot read costs only itself.
+    fn from_json(json: &str) -> Option<Self> {
+        let mut file = Self {
+            panels: SavedThreadPanels::from_json(json)?,
+            sharing: serde_json::from_str(json).unwrap_or_default(),
+        };
+        normalize_retired_panel_tabs(&mut file.panels);
+        for other in &mut file.sharing.other_profiles {
+            normalize_retired_panel_tabs(&mut other.panels);
+        }
+        Some(file)
+    }
+}
+
 /// A write on the background executor and the layout it writes.
 struct InFlight {
-    layout: SavedThreadPanels,
+    layout: PanelsFile,
     /// `None` when a newer write of the file landed first.
     done: Shared<Task<Option<bool>>>,
 }
@@ -41,7 +105,7 @@ struct InFlight {
 pub(super) struct PanelSaves {
     pub(super) path: Option<PathBuf>,
     /// The layout on disk, recorded once its write's rename succeeded.
-    written: Option<SavedThreadPanels>,
+    written: Option<PanelsFile>,
     /// The pending debounced save; replacing it restarts the delay.
     scheduled: Option<Task<()>>,
     in_flight: Option<InFlight>,
@@ -73,7 +137,7 @@ impl ConnMacApp {
         let Ok(json) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Some(mut saved) = SavedThreadPanels::from_json(&json) else {
+        let Some(saved) = PanelsFile::from_json(&json) else {
             let backup = path.with_extension("json.bak");
             if !backup.exists()
                 && let Err(error) = std::fs::rename(&path, &backup)
@@ -82,48 +146,76 @@ impl ConnMacApp {
             }
             return;
         };
-        normalize_retired_panel_tabs(&mut saved);
-        self.primary_environment = saved.primary_environment.clone();
+        self.primary_environment = saved.panels.primary_environment.clone();
         self.panel_saves.written = Some(saved.clone());
-        for (id, url) in self
+        let pages = self
             .thread_panels
-            .restore(saved, &mut self.right_panel_tabs)
-        {
-            self.right_panel
-                .update(cx, |panel, _| panel.restore_browser(id, url));
+            .restore(saved.panels, &mut self.right_panel_tabs);
+        self.restore_sharing(saved.sharing, pages, cx);
+    }
+
+    /// Restores what the panels last shared, the other profiles' panels, and where each tab was.
+    fn restore_sharing(
+        &mut self,
+        saved: SavedSharing,
+        mut pages: Vec<(conn_state::BrowserTabId, String)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut others = BTreeMap::new();
+        for other in saved.other_profiles {
+            let mut panels = ThreadPanels::default();
+            // One window holds every profile's pages, so no two tabs may share an id.
+            panels.number_browsers_after(&self.thread_panels);
+            pages.extend(panels.restore(other.panels, &mut RightPanelTabs::default()));
+            self.thread_panels.number_browsers_after(&panels);
+            let sync = other.sync;
+            others.insert(other.profile, ProfileTabs { panels, sync });
         }
+        self.right_panel.update(cx, |panel, _| {
+            for (id, url) in pages {
+                panel.restore_browser(id, url);
+            }
+        });
+        let sync = self.restored_sync(saved.tabs_sync);
+        self.tab_sync.restore(saved.tabs_profile, sync, others);
+        self.follow_restored_tabs(cx);
     }
 
     /// Reads the panels an update handover's outgoing app wrote last, and puts them in place
     /// of this copy's, the shown thread's too, when they differ.
     pub(super) fn reload_thread_panels(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(mut saved) = self
+        let Some(saved) = self
             .panel_saves
             .path
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|json| SavedThreadPanels::from_json(&json))
+            .and_then(|json| PanelsFile::from_json(&json))
         else {
             return;
         };
-        normalize_retired_panel_tabs(&mut saved);
         if self.current_thread_panels(cx) == saved {
             return;
         }
-        self.primary_environment = saved.primary_environment.clone();
+        self.primary_environment = saved.panels.primary_environment.clone();
         self.panel_saves.written = Some(saved.clone());
-        for (id, url) in self
+        let pages = self
             .thread_panels
-            .restore_replacing(saved, &mut self.right_panel_tabs)
-        {
-            self.right_panel
-                .update(cx, |panel, _| panel.restore_browser(id, url));
-        }
+            .restore_replacing(saved.panels, &mut self.right_panel_tabs);
+        self.restore_sharing(saved.sharing, pages, cx);
         self.sync_chat(cx);
     }
 
-    /// Writes every thread's panel a little after the last change, off the UI thread.
+    /// The user or an agent changed a panel here: writes every thread's panel a little after the
+    /// last change, off the UI thread, and shares the tabs with the user's other Macs.
     pub(super) fn save_thread_panels(&mut self, cx: &mut Context<'_, Self>) {
+        self.note_pages(cx);
+        self.save_adopted_panels(cx);
+        self.share_tabs_soon(cx);
+    }
+
+    /// Writes the panels like [`Self::save_thread_panels`], after a change that came from another
+    /// Mac.
+    pub(super) fn save_adopted_panels(&mut self, cx: &mut Context<'_, Self>) {
         self.schedule_thread_panel_save(THREAD_PANEL_SAVE_DELAY, cx);
         self.schedule_session_state_save(cx);
     }
@@ -167,14 +259,28 @@ impl ConnMacApp {
     }
 
     /// The layout as it is now, as written to disk.
-    fn current_thread_panels(&self, cx: &gpui_kit::App) -> SavedThreadPanels {
+    fn current_thread_panels(&self, cx: &gpui_kit::App) -> PanelsFile {
         let shown = self.shown_thread_panel();
         let panel = self.right_panel.read(cx);
-        let mut saved = self
-            .thread_panels
-            .save(&shown, |id| panel.browser_address(id, cx));
-        saved.primary_environment = self.primary_environment.clone();
-        saved
+        let address = |id| panel.browser_address(id, cx);
+        let mut panels = self.thread_panels.save(&shown, address);
+        panels.primary_environment = self.primary_environment.clone();
+        let others = self.tab_sync.others.iter();
+        let other_profiles = others
+            .map(|(profile, tabs)| SavedProfile {
+                profile: *profile,
+                panels: tabs.panels.save(&ThreadPanel::default(), address),
+                sync: tabs.sync.clone(),
+            })
+            .collect();
+        PanelsFile {
+            panels,
+            sharing: SavedSharing {
+                tabs_profile: self.tab_sync.profile,
+                tabs_sync: self.tab_sync.sync.clone(),
+                other_profiles,
+            },
+        }
     }
 
     /// Starts a background write of the current layout, unless it is on disk already or a
@@ -191,6 +297,7 @@ impl ConnMacApp {
             self.panel_saves.dirty = true;
             return;
         }
+        self.note_pages(cx);
         let layout = self.current_thread_panels(cx);
         if self.panel_saves.written.as_ref() == Some(&layout) {
             return;
@@ -222,7 +329,7 @@ impl ConnMacApp {
     /// A write ended. Only a write that landed counts as on disk; a failed one is tried again.
     fn finish_thread_panel_write(
         &mut self,
-        layout: SavedThreadPanels,
+        layout: PanelsFile,
         landed: Option<bool>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -253,6 +360,9 @@ impl ConnMacApp {
             .path
             .clone()
             .filter(|_| crate::handover::saves_allowed());
+        if path.is_some() {
+            self.note_pages(cx);
+        }
         let latest = path.as_ref().map(|_| self.current_thread_panels(cx));
         let in_flight = self
             .panel_saves
@@ -420,6 +530,7 @@ mod tests {
                 tabs,
                 active,
                 shared: None,
+                arrived: Vec::new(),
             }],
         }
     }

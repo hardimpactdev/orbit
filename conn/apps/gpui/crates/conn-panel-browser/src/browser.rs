@@ -48,6 +48,7 @@ use super::browser_inline_logins::{
 };
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
 use super::declarative_browser::icon_asset;
+use crate::page_use::{PageUse, same_address};
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets};
 use conn_panel_proto::{ColorScheme, IconName, opens_in_system_browser};
@@ -307,6 +308,10 @@ pub struct BrowserPanel {
     /// The user has asked for a page (typed an address, used back, forward or reload, or clicked
     /// in the page), so a load is theirs and the reload button may spin.
     user_load: bool,
+    /// Whether the page's address is one the user or an agent chose here ([`Self::own_page`]).
+    page_use: PageUse,
+    /// The address the page showed when [`Self::url`] was asked for, until a document starts.
+    leaving: Option<String>,
     /// The project history this panel feeds: the addresses it opens, and their titles.
     visits: VisitTracker,
     /// Redraws the new-tab page when any panel changes the app's history. Dropping it stops it.
@@ -496,6 +501,8 @@ impl BrowserPanel {
             polling_runtime: false,
             context_menu: None,
             user_load: false,
+            page_use: PageUse::default(),
+            leaving: None,
             visits: VisitTracker::default(),
             _history_changes: history_task,
             shown_history_revision: Cell::new(0),
@@ -817,6 +824,7 @@ impl BrowserPanel {
             self.url = url;
             self.user_load = !is_blank_page(&self.url);
         }
+        self.page_use.touch();
         self.report_title(cx);
         cx.notify();
     }
@@ -1020,6 +1028,8 @@ impl BrowserPanel {
     fn on_load_start(&mut self, cx: &mut Context<'_, Self>) {
         // A new document has no focused field yet; its watcher reports one once the bridge is in.
         self.inline_logins.reset();
+        self.page_use.document_started();
+        self.leaving = None;
         self.visits.load_started();
         // The page that asked for a passkey is gone: end its ceremony and close the pipe to Vault.
         self.cancel_passkey(cx);
@@ -2051,6 +2061,56 @@ impl BrowserPanel {
         self.load(url, Navigation::Restore, cx);
     }
 
+    /// Goes where another Mac moved this tab. A page with typed text stays: loading over it would
+    /// lose the text.
+    pub fn follow(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        if self.leaving.is_none() && same_address(&normalize_url(url), &self.current_url()) {
+            self.page_use.follow();
+        } else if self.page_use.is_unsaved() {
+            self.page_use.stay_behind();
+        } else {
+            self.restore(url, cx);
+        }
+    }
+
+    /// The address and title this tab went to on this Mac. `None` for a page that is blank, or
+    /// that only shows what a restart or another Mac gave it.
+    #[must_use]
+    pub fn own_page(&self) -> Option<(String, String)> {
+        if !self.page_use.is_used() {
+            return None;
+        }
+        let shown = self.current_url();
+        // Until the asked-for page starts, the view still names the one before it.
+        let (url, title) = if self.leaving.as_ref() == Some(&shown) {
+            let title = conn_state::browser_tab_title("", &self.url);
+            (self.url.clone(), title)
+        } else {
+            (shown, self.tab_title())
+        };
+        (!is_blank_page(&url)).then_some((url, title))
+    }
+
+    /// Whether closing this tab could lose text typed into its page.
+    #[must_use]
+    pub fn has_unsaved_text(&self) -> bool {
+        self.page_use.is_unsaved()
+    }
+
+    /// Stands in for typing into the page, which a test has no view for.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn type_text_for_test(&mut self) {
+        self.page_use.type_text();
+    }
+
+    /// Stands in for the page's committed address changing to `url`, a late callback included.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn address_changed_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        self.leaving = None;
+        url.clone_into(&mut self.url);
+        self.report_title(cx);
+    }
+
     fn load(&mut self, url: impl Into<String>, source: Navigation, cx: &mut Context<'_, Self>) {
         let target = normalize_url(&url.into());
         trace_browser(&format!(
@@ -2075,6 +2135,11 @@ impl BrowserPanel {
             // it is neither a visit nor an address whose title follows.
             Navigation::Restore => self.visits.restored(),
         }
+        self.page_use = match source {
+            Navigation::User => PageUse::opened_here(),
+            Navigation::Restore => PageUse::default(),
+        };
+        self.leaving = self.view.borrow().as_ref().map(BrowserView::url);
         self.url = target;
         self.user_load = true;
         self.context_menu = None;
@@ -2110,6 +2175,7 @@ impl BrowserPanel {
 
     pub fn go_back(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
+        self.page_use.touch();
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_back();
             cx.notify();
@@ -2118,6 +2184,7 @@ impl BrowserPanel {
 
     pub fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
+        self.page_use.touch();
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_forward();
             cx.notify();
@@ -2753,6 +2820,7 @@ impl crate::web_pointer::WebPointer for BrowserPanel {
     ) {
         window.focus(&self.focus_handle, cx);
         self.user_load = true;
+        self.page_use.touch();
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
@@ -2905,6 +2973,11 @@ impl BrowserPanel {
         {
             cx.stop_propagation();
             return;
+        }
+        if crate::web_keyboard::edits_text(&event.keystroke) {
+            self.page_use.type_text();
+        } else {
+            self.page_use.touch();
         }
         let guard = self.view.borrow();
         let Some(view) = guard.as_ref() else {

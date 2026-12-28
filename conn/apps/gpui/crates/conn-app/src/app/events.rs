@@ -110,6 +110,7 @@ impl ConnMacApp {
             self.sync_device_fleet(cx);
         }
         self.schedule_session_state_save(cx);
+        self.use_shown_tab();
         self.sync_preview_host(cx);
         self.sync_chat_environment(cx);
         self.sync_thread_directory(cx);

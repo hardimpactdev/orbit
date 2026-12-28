@@ -37,6 +37,18 @@ pub enum TerminalFolder {
     Invalid,
 }
 
+/// What showing the thread's terminal may do. Restart always starts a shell: the user asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalStart {
+    /// Join the thread's terminal, or start it.
+    #[default]
+    Start,
+    /// Another Mac opened this tab: join its terminal while it runs, and never start one.
+    Join,
+    /// Another Mac's tab names no terminal this app can show.
+    Never,
+}
+
 /// What the terminal should show now: the thread's machine, folder and label.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalTarget {
@@ -50,6 +62,8 @@ pub struct TerminalTarget {
     pub label: Option<String>,
     /// The shell runs on the thread's server through its connection, not on this Mac.
     pub remote: bool,
+    /// Whether showing the terminal may start its shell.
+    pub start: TerminalStart,
 }
 
 /// Whether the thread's shell runs on its server (`terminal.attach`) rather than as a PTY on this
@@ -71,7 +85,8 @@ pub fn header_title(base: &str, machine: Option<&str>) -> String {
     }
 }
 
-/// The `terminal.attach` payload that joins (or starts) the thread's terminal in `cwd`.
+/// The `terminal.attach` payload that joins (or starts) the thread's terminal in `cwd`. Without a
+/// `cwd` the server only joins a terminal it has, and refuses otherwise.
 pub fn attach_input(
     thread_id: &str,
     cwd: Option<&str>,

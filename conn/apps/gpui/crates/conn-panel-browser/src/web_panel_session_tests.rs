@@ -1379,7 +1379,7 @@ fn a_surviving_service_reattaches_every_session_in_place(cx: &mut TestAppContext
     // The panels change meanwhile: nothing names a suspended session to the service.
     hosts[0].update(cx, |host, cx| {
         host.set_context(moved_thread("env:a"), cx);
-        host.surface_event_for_test(&SurfaceEvent::UserInput, cx);
+        host.surface_event_for_test(&SurfaceEvent::UserInput { typed: false }, cx);
     });
     hosts[1].update(cx, |host, cx| host.set_visible(true, cx));
     cx.run_until_parked();

@@ -119,6 +119,7 @@ fn header(tokens: &Tokens) -> gpui_kit::AnyElement {
     let callbacks = PanelHeaderCallbacks {
         on_select_tab: Rc::new(|_, _, _| {}),
         on_close_tab: None,
+        on_move_tab: Rc::new(|_, _, _, _| {}),
         on_toggle_add_menu: noop(),
         on_add_tab: Rc::new(|_, _, _| {}),
         on_toggle_maximize: noop(),

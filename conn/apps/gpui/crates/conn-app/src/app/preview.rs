@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use conn_client::ConnectionStatus;
 use conn_preview_driver::PagePolicy;
-use conn_state::{BrowserTabId, PanelOwner};
+use conn_state::{BrowserTabId, PanelOwner, PanelSurface};
 use gpui_kit::Context;
 use tokio::sync::mpsc;
 
@@ -113,6 +113,7 @@ impl ConnMacApp {
             .into_iter()
             // A draft has no thread on the server yet.
             .filter(|(owner, _)| self.shell.find_thread(&owner.thread).is_some())
+            .filter(|(owner, id)| !self.tab_only_arrived(owner, &PanelSurface::Browser(*id)))
             .map(|(owner, id)| {
                 let (url, title) = panel.browser_tab_facts(id, cx);
                 DesiredTab {
@@ -216,6 +217,10 @@ impl ConnMacApp {
             .all_addon_tabs(&self.right_panel_tabs)
             .into_iter()
             .filter(|(owner, _)| self.shell.find_thread(&owner.thread).is_some())
+            .filter(|(owner, id)| {
+                let surface = PanelSurface::Kind(conn_state::RightPanelTab::Addon(id.clone()));
+                !self.tab_only_arrived(owner, &surface)
+            })
             .collect()
     }
 
@@ -406,6 +411,8 @@ impl ConnMacApp {
             self.right_panel.update(cx, |panel, cx| {
                 panel.navigate_preview_tab(id, Some(owner_key), url, window, cx);
             });
+            // A page that is not made yet reports no address of its own.
+            self.save_thread_panels(cx);
         }
     }
 
@@ -423,6 +430,7 @@ impl ConnMacApp {
         self.right_panel.update(cx, |panel, cx| {
             panel.sync_preview_tab(id, navigated_url, cx);
         });
+        self.save_thread_panels(cx);
     }
 
     /// Syncs an agent-requested color scheme change onto tab `id`.
@@ -438,6 +446,18 @@ impl ConnMacApp {
         self.right_panel.update(cx, |panel, cx| {
             panel.set_preview_color_scheme(id, scheme, cx);
         });
+    }
+
+    /// An agent sent tab `id` to `url`, as the preview host asks the window for it.
+    #[cfg(test)]
+    pub(crate) fn agent_navigates_for_test(
+        &mut self,
+        id: BrowserTabId,
+        url: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.navigate_preview_tab(id, url.to_owned(), window, cx);
     }
 
     /// Gives the preview host these environments instead of the app's own connections.
