@@ -1,0 +1,30 @@
+.mc-connection {
+  display: flex;
+  flex: none;
+}
+.mc-connection > .lab-button {
+  anchor-name: var(--connection);
+}
+.mc-connection > .lab-button > .icon {
+  color: var(--state-warning);
+}
+.mc-connection-detail:popover-open {
+  position-anchor: var(--connection);
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  width: 280px;
+  padding: 11px;
+}
+.panel .mc-connection-detail > p {
+  margin: 0;
+  padding: 0;
+  color: var(--ink);
+  font-size: 13px;
+}
+/* In a narrow panel the section bar shows it, not the page's toolbar. */
+@container mc (max-width: 719.98px) {
+  .mc-page .mc-connection {
+    display: none;
+  }
+}

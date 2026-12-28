@@ -17,7 +17,7 @@ import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
 import { GoalStrip, useGoalState } from "./GoalStrip";
 import { useAnnotations } from "./AnnotationTray";
 import { NODE_CONVERSATION } from "./nodeConversation";
-import { useLabChoice } from "./labState";
+import { useLabChoice, writeChoice, type LabChoice } from "./labState";
 import { currentTheme } from "./themes";
 import {
   ImageAttachments,
@@ -67,6 +67,8 @@ const DesktopRequestDock = lazy(async () => ({
 const ChatLayoutShift = lazy(() => import("./ChatLayoutShift"));
 
 interface PanelLocation {
+  /** Mission Control's open section. */
+  view?: string;
   item?: string;
   section?: string;
   file?: string;
@@ -89,6 +91,7 @@ function readRoute() {
   return {
     thread: allThreads.find((t) => t.id === id) ?? delegationThread,
     panel,
+    view: params.get("view") ?? "",
     item: params.get("item") ?? "",
     section: params.get("section") ?? "",
     file,
@@ -101,7 +104,7 @@ function panelUrl(id: string, panel: Panel | null, location: PanelLocation = {})
   url.searchParams.delete("thread");
   url.hash = "/environment-render/" + id;
   url.searchParams.set("panel", panel ? panelSlug(panel) : "none");
-  for (const key of ["item", "section", "file", "start", "end", "details"] as const) {
+  for (const key of ["view", "item", "section", "file", "start", "end", "details"] as const) {
     const value = location[key];
     if (value) url.searchParams.set(key, value === true ? "1" : String(value));
     else url.searchParams.delete(key);
@@ -174,8 +177,19 @@ function DesktopLab() {
   const [projectFromRail, setProjectFromRail] = useState(false);
   const [filter, setFilter] = useState(false);
   const [sidebar, setSidebar] = useState(() => innerWidth >= 760);
-  const [maxPanel, setMaxPanel] = useState(false);
   const [terminal, setTerminal] = useState(false);
+  // The right panel's size lives in the URL. Mission Control opens maximized, every other panel does not.
+  const panelSize: LabChoice = {
+    kind: "choice",
+    section: "Shell",
+    key: "panel",
+    label: "Right panel",
+    options: ["normal", "maximized"],
+    fallback: panel === "Mission Control" ? "maximized" : "normal",
+  };
+  const maxPanel =
+    useLabChoice(panelSize.section, panelSize.key, panelSize.label, panelSize.options, panelSize.fallback, !!panel) ===
+    "maximized";
   const [theme, setTheme] = useState(currentTheme);
   const [opaque, setOpaque] = useState(false);
   const [context, setContext] = useState(false);
@@ -245,12 +259,12 @@ function DesktopLab() {
    *  the thread `--thread-min`, so the stored width never runs past the drawn one. */
   function clampPanelWidth(wanted: number) {
     const desktop = desktopRef.current;
-    const conversation = desktop?.querySelector<HTMLElement>(":scope > .conversation");
+    const card = desktop?.querySelector<HTMLElement>(":scope > .conversation > .chat-card");
     const side = desktop?.querySelector<HTMLElement>(":scope > .panel");
     let max = Math.min(1000, innerWidth * 0.7);
-    if (desktop && conversation && side) {
+    if (desktop && card && side) {
       const threadMin = Number.parseFloat(getComputedStyle(desktop).getPropertyValue("--thread-min")) || 0;
-      const room = conversation.getBoundingClientRect().width + side.getBoundingClientRect().width;
+      const room = card.getBoundingClientRect().width + side.getBoundingClientRect().width;
       max = Math.min(max, room - threadMin);
     }
     // Below its own 360px the panel takes only what the thread leaves.
@@ -303,6 +317,7 @@ function DesktopLab() {
   }
   function setDetails(open: boolean) {
     navigate(thread.id, panel, {
+      view: route.view,
       item: route.item,
       section: route.section,
       file: route.file,
@@ -368,11 +383,25 @@ function DesktopLab() {
     useLabChoice("Shell", "frame", "Window frame", ["framed", "full"]) === "full"
       ? "full"
       : "framed";
-  // Lab: compare the matched 24px four-corner inner shell against the original 24px/14px radii.
-  const shellCorners =
-    useLabChoice("Shell", "corners", "Inner corners", ["matched", "current"]) === "current"
+  // Lab: separate panels on the outer shell, against the joined columns the Mac app draws today.
+  const shellPanels =
+    useLabChoice("Shell", "panels", "Panels", ["separate", "current"]) === "current"
       ? "current"
-      : "matched";
+      : "separate";
+  // Lab: the space between the separate panels: the outer inset's 4px, or the former 2px.
+  const narrowGap =
+    useLabChoice("Shell", "panelGap", "Panel gap", ["4px", "2px"], "4px", shellPanels === "separate") === "2px" &&
+    shellPanels === "separate";
+  // Lab: the separate panels' bottom radius: concentric with the window (14px) or equal to the top (24px).
+  const rawBottomCorners = useLabChoice(
+    "Shell",
+    "bottomCorners",
+    "Bottom corners",
+    ["14px", "24px"],
+    "14px",
+    shellPanels === "separate",
+  );
+  const equalCorners = shellPanels === "separate" && rawBottomCorners === "24px";
   // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px` to match `ThreadDetails`; GPUI is `CARD_RADIUS_PX = 8`).
   const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
   const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
@@ -390,6 +419,14 @@ function DesktopLab() {
   const railHidden = sideRail === "hidden";
   const sidebarMinWidth = railHidden ? 180 : 153;
   const sidebarMainMin = railHidden ? 640 : 694;
+  /** The sidebar's width as its seam drags it, held to `--side-col`'s limits in `desktop.css`. */
+  function clampSidebarWidth(wanted: number) {
+    const desktop = desktopRef.current;
+    if (!desktop) return wanted;
+    const gap = Number.parseFloat(getComputedStyle(desktop).getPropertyValue("--panel-gap")) || 0;
+    const max = Math.min(420, desktop.clientWidth - sidebarMainMin - gap);
+    return Math.max(sidebarMinWidth, Math.min(wanted, max));
+  }
   // Bypass a workspace selection made from the rail when the rail is hidden so the list cannot stay stranded.
   const activeProject = railHidden && projectFromRail ? "" : project;
   // Lab: the whole server drops; every row shows the red bolt.
@@ -412,9 +449,15 @@ function DesktopLab() {
       data-sidebar={sidebar}
       data-panel={!!panel}
       data-max-panel={!!panel && maxPanel}
-      data-corners={shellCorners}
+      data-panels={shellPanels}
       data-rail={sideRail}
-      style={{ "--hover-card-radius": hoverCardRadius } as CSSProperties}
+      style={
+        {
+          "--hover-card-radius": hoverCardRadius,
+          ...(narrowGap && { "--panel-gap": "2px" }),
+          ...(equalCorners && { "--shell-bottom-radius": "24px" }),
+        } as CSSProperties
+      }
     >
       <DesktopTooltip />
       <ThreadHoverCard
@@ -621,10 +664,9 @@ function DesktopLab() {
           </div>
           <Seam
             label="Resize sidebar"
-            width={Math.max(sidebarMinWidth, sidebarWidth)}
-            onWidth={(w) =>
-              setSidebarWidth(Math.max(sidebarMinWidth, Math.min(w, innerWidth - sidebarMainMin)))
-            }
+            width={sidebarWidth}
+            clamp={clampSidebarWidth}
+            onWidth={setSidebarWidth}
             onDraggingChange={setResizing}
           />
         </aside>
@@ -936,7 +978,7 @@ function DesktopLab() {
           <SidePanel
             panel={panel}
             maximized={maxPanel}
-            onMaximize={() => setMaxPanel(!maxPanel)}
+            onMaximize={() => writeChoice(panelSize, maxPanel ? "normal" : "maximized")}
             key={thread.id}
             item={route.item}
             section={route.section}
@@ -955,6 +997,8 @@ function DesktopLab() {
             onSection={(section, file = "") =>
               navigate(thread.id, panel, { item: route.item, section, file })
             }
+            view={route.view}
+            onMissionControl={(next) => navigate(thread.id, "Mission Control", next)}
             seam={
               <Seam
                 label="Resize right panel"
@@ -967,7 +1011,7 @@ function DesktopLab() {
             }
             onPanel={(p) => navigate(thread.id, p)}
             onClose={() => {
-              setMaxPanel(false);
+              writeChoice(panelSize, panelSize.fallback);
               navigate(thread.id, null);
             }}
           />

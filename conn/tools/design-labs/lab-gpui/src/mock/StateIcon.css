@@ -1,0 +1,53 @@
+.desktop {
+  --state-good: light-dark(#197447, #77c997);
+  --state-bad: var(--native-errorForeground);
+  --state-warning: var(--native-warningForeground);
+  --state-busy: light-dark(oklch(0.5 0.2 262), oklch(0.707 0.165 254.624));
+  --state-merged: light-dark(#8759bd, #bb97e9);
+}
+.state-icon {
+  display: inline-flex;
+  flex: none;
+}
+[data-state-tone] {
+  --tone: var(--muted);
+}
+[data-state-tone="good"] {
+  --tone: var(--state-good);
+}
+[data-state-tone="bad"] {
+  --tone: var(--state-bad);
+}
+[data-state-tone="warning"] {
+  --tone: var(--state-warning);
+}
+[data-state-tone="busy"] {
+  --tone: var(--state-busy);
+}
+[data-state-tone="merged"] {
+  --tone: var(--state-merged);
+}
+/* `fill`, not `color`: what stands around the icon cannot colour it. */
+.state-icon svg {
+  fill: var(--tone);
+}
+.state-icon[data-turns] svg {
+  animation: working-turn 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .state-icon[data-turns] svg {
+    animation: none;
+  }
+}
+/* A 13px disc with the 12px slot in it, its centre 1px inside the 16px mark's corner. */
+.state-badge {
+  position: absolute;
+  top: -5.5px;
+  right: -5.5px;
+  display: grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--badge-behind);
+}

@@ -9,6 +9,8 @@ export type LabChoice = {
   label: string;
   options: readonly string[];
   fallback: string;
+  /** Set when the choice lives in the page's own route instead of a `state.` parameter. */
+  route?: { value: string; select: (option: string) => void };
 };
 export type LabAction = {
   kind: "action";
@@ -99,7 +101,17 @@ function useRegistration(control: LabControl, id: string, visible = true) {
     }
     const current = latest.current;
     const entry: LabControl =
-      current.kind === "action" ? { ...current, run: () => (latest.current as LabAction).run() } : current;
+      current.kind === "action"
+        ? { ...current, run: () => (latest.current as LabAction).run() }
+        : current.kind === "choice" && current.route
+          ? {
+              ...current,
+              route: {
+                value: current.route.value,
+                select: (option) => (latest.current as LabChoice).route?.select(option),
+              },
+            }
+          : current;
     if (!tokenRef.current) {
       tokenRef.current = {};
       registrations = [...registrations, { token: tokenRef.current, control: entry, visible }];
@@ -136,6 +148,21 @@ export function useLabChoice(
     visible,
   );
   return useSyncExternalStore(subscribe, () => readChoice(section, key, fallback));
+}
+
+/** States that are places in the page, such as an open item: the inspector shows and opens them. */
+export function useLabRoute(
+  section: string,
+  key: string,
+  label: string,
+  options: readonly string[],
+  value: string,
+  select: (option: string) => void,
+) {
+  useRegistration(
+    { kind: "choice", section, key, label, options, fallback: "", route: { value, select } },
+    [section, key, label, value, ...options].join("|"),
+  );
 }
 
 /** A one-off button in the inspector, such as Reset. */
