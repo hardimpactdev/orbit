@@ -1853,7 +1853,7 @@ fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
     assert_eq!(ok.expected_input_sha256(), &digest);
 
     let id = "dev.hardimpact.orbit.agent";
-    let earlier = "dev.hardimpact.orbit-agent";
+    let earlier = "com.example.orbit-agent";
     for other in ["dev.hardimpact.orbit", earlier] {
         assert!(ok.clone().with_identifier(other).is_err(), "{other}");
     }
@@ -5025,7 +5025,7 @@ async fn verify_retained_conn_server_signing_refuses_the_retired_helper_and_a_mi
     .await
     .unwrap();
     let mut mixed = operation.clone();
-    mixed.input["bundle_id"] = json!("com.nckrtl.conn-server");
+    mixed.input["bundle_id"] = json!("com.example.conn-server");
     assert!(
         verify_retained_conn_server_signing(
             &s,
@@ -5098,10 +5098,10 @@ async fn verify_retained_conn_server_signing_refuses_the_retired_helper_and_a_mi
 
     // One that still has the retired helper does not, whether or not its receipt lists it.
     let mut unlisted = retained.signed.operation.clone();
-    unlisted.input["helpers"] = json!(["factory_portal"]);
+    unlisted.input["helpers"] = json!(["retired_helper"]);
     let mut listed = unlisted.clone();
     listed.result.as_mut().expect("result")["receipt"]["signed_helpers"] =
-        json!(["factory_portal"]);
+        json!(["retired_helper"]);
     for operation in [&unlisted, &listed] {
         let err = verify_retained_conn_server_signing(
             &s,

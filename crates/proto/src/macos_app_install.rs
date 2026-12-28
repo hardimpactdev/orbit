@@ -1121,7 +1121,7 @@ mod tests {
 
         // An order for the identity before `Conn.app` is refused.
         let earlier = AppInstallOrder {
-            expected_bundle_id: "com.nckrtl.conn".into(),
+            expected_bundle_id: "com.example.conn".into(),
             ..order.clone()
         };
         assert!(earlier.validate().is_err());
@@ -1169,8 +1169,8 @@ mod tests {
         for bad in [
             "/tmp/Conn Server.app",
             "/Applications/Conn Dev.app",
-            "/Applications/Commander.app",
-            "/Applications/Conn GPUI.app",
+            "/Applications/Conn Old.app",
+            "/Applications/Conn Preview.app",
         ] {
             let mut bad_receipt = wrong_path.clone();
             bad_receipt.install_path = bad.into();
@@ -1229,7 +1229,7 @@ mod tests {
             crate::macos_signing::CONN_MAC_NESTED_CEF_HOST_HELPERS
         );
         assert_eq!(
-            app.select_helper_layout(|path| path == "Contents/Helpers/Commander CEF Host.app"),
+            app.select_helper_layout(|path| path == "Contents/Helpers/Conn Old CEF Host.app"),
             crate::macos_signing::CONN_MAC_FLAT_CEF_HELPERS
         );
         assert!(app.allows_cef_runtime());
@@ -1254,7 +1254,7 @@ mod tests {
         assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
         // It has no helper, and the one of earlier releases is no built-in helper.
         assert_eq!(app.helper_layouts(), &[&[][..]]);
-        assert!(serde_json::from_str::<ApprovedHelper>(r#""factory_portal""#).is_err());
+        assert!(serde_json::from_str::<ApprovedHelper>(r#""retired_helper""#).is_err());
         assert_eq!(app.wire_name(), "conn_server");
         assert!(!app.allows_cef_runtime());
         assert!(app.allows_restart_if_running());

@@ -4229,7 +4229,7 @@ class WorkflowTests(unittest.TestCase):
 
                 archive_name = f"orbit-agent-{sha}-darwin-arm64.zip"
                 plist_obj = {
-                    "CFBundleIdentifier": "dev.hardimpact.orbit-agent" if mutate == "retired_bundle_id" else "dev.hardimpact.orbit.agent",
+                    "CFBundleIdentifier": "com.example.orbit-agent" if mutate == "retired_bundle_id" else "dev.hardimpact.orbit.agent",
                     "CFBundleName": "Orbit Agent",
                     "CFBundleDisplayName": "Orbit Agent",
                     "CFBundleExecutable": "orbit-agent",
@@ -4341,8 +4341,8 @@ class WorkflowTests(unittest.TestCase):
                 version = "0.1.0"
                 zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
                 plist_obj = {
-                    "CFBundleIdentifier": "com.nckrtl.conn" if mutate == "legacy_bundle_id" else "dev.hardimpact.conn",
-                    "CFBundleName": "Commander" if mutate == "legacy_bundle_name" else "Conn",
+                    "CFBundleIdentifier": "com.example.conn" if mutate == "legacy_bundle_id" else "dev.hardimpact.conn",
+                    "CFBundleName": "Conn Old" if mutate == "legacy_bundle_name" else "Conn",
                     "CFBundleDisplayName": "Conn Dev" if mutate == "dev_display_name" else "Conn",
                     "CFBundleShortVersionString": version,
                     "OrbitSourceCommit": sha,
@@ -4366,7 +4366,7 @@ class WorkflowTests(unittest.TestCase):
                     plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
                 # CI emits only `Conn.app`; the identity before the rename is a rejection fixture.
-                app = "Commander.app" if mutate == "legacy_app_root" else "Conn.app"
+                app = "Conn Old.app" if mutate == "legacy_app_root" else "Conn.app"
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
                     zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
@@ -4388,7 +4388,7 @@ class WorkflowTests(unittest.TestCase):
                         if mutate != "nested_missing_host_plist":
                             host_id = {
                                 "nested_wrong_bundle_id": "dev.hardimpact.conn",
-                                "nested_legacy_bundle_id": "com.nckrtl.conn.cef-host",
+                                "nested_legacy_bundle_id": "com.example.conn.cef-host",
                             }.get(mutate, "dev.hardimpact.conn.cef-host")
                             zf.writestr(
                                 f"{host}/Contents/Info.plist",

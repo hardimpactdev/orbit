@@ -601,7 +601,7 @@ class TestMiniSigningPipelineOffline(unittest.TestCase):
             self.assertTrue(receipt["hardened_runtime"])
             self.assertTrue(receipt["library_validation_intact"])
             self.assertEqual(receipt["entitlements"], [])
-            self.assertFalse(receipt["commander_app_signing_enabled"])
+            self.assertFalse(receipt["conn_app_signing_enabled"])
             self.assertEqual(len(receipt["signed_targets"]), 4)
             self.assertEqual(len(receipt["redistribution_notices"]), 3)
             self.assertNotIn("Example Corp", receipt_p.read_text(encoding="utf-8"))

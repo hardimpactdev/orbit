@@ -80,11 +80,10 @@ func aSilentSocketReportsWhetherTheAgentIsInstalled(installed: Bool, expected: S
     #expect(probes == 1)
 }
 
-@Test func theAgentIsDetectedUnderEitherLabel() {
+@Test func theAgentIsDetectedByItsBinaryOrItsLaunchDaemon() {
     #expect(OrbitState.agentPaths == [
         "/opt/orbit-agent/current/bin/orbit-agent",
         "/Library/LaunchDaemons/dev.hardimpact.orbit.agent.plist",
-        "/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist",
     ])
     #expect(!OrbitState.agentInstalled { _ in false })
     for path in OrbitState.agentPaths {

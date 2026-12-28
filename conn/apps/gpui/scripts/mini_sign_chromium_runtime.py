@@ -14,7 +14,7 @@ and NO caller-supplied signing targets, identities, entitlements, or CEF pins.
 Scope & security invariants (compiled-in, immutable):
 - Decoupled from `conn-app`, Conn versions, Conn commits, and product helpers:
   packaged, signed, verified, and cached ONCE per upstream CEF version + architecture.
-- Production rollout gate: `commander_app_signing_enabled = False` until packaged same-team
+- Production rollout gate: `conn_app_signing_enabled = False` until packaged same-team
   macOS guest proof passes.
 - Single fixed input: pinned upstream CEF `macosarm64_minimal.tar.bz2`, verified against
   compiled-in exact byte size, SHA-1, SHA-256, shallow 0-symlink layout, all 4 native thin
@@ -1673,7 +1673,7 @@ def run_signing_pipeline(
             "hardened_runtime": True,
             "library_validation_intact": True,
             "entitlements": [],
-            "commander_app_signing_enabled": CONN_MAC_APP_SIGNING_ENABLED,
+            "conn_app_signing_enabled": CONN_MAC_APP_SIGNING_ENABLED,
             "production_rollout_gate": PRODUCTION_ROLLOUT_GATE,
             "cef_version": policy.cef_version,
             "cef_platform": CEF_PLATFORM,

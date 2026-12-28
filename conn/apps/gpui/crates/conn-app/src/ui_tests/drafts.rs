@@ -468,8 +468,8 @@ fn a_threads_unsent_input_is_saved_and_comes_back_on_the_next_start(cx: &mut Tes
 /// typed in one thread and saved, and another in a second thread. Both must be on disk.
 #[gpui_kit::test]
 fn drafts_typed_beside_a_second_bundle_are_both_kept(cx: &mut TestAppContext) {
-    use crate::app_transition::{Sibling, Step, step};
     use crate::handover::Started;
+    use crate::state_owner::{Sibling, owner_among};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("drafts.json");
@@ -506,13 +506,13 @@ fn drafts_typed_beside_a_second_bundle_are_both_kept(cx: &mut TestAppContext) {
         pid: 11,
         start_time: 2,
     };
-    let opened = match step(&[running], Some(conn), None) {
+    let opened = match owner_among(&[running], Some(conn)) {
         // Conn ends before it reads any state and shows the daily app: the user goes on there.
-        Step::Yield(owner) => {
+        Some(owner) => {
             assert_eq!(owner, running);
             daily.clone()
         }
-        Step::Own | Step::Quit(_) => start(cx),
+        None => start(cx),
     };
 
     for ((window, app), thread, text) in [

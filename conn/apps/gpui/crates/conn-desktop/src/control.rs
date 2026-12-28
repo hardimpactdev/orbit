@@ -520,8 +520,6 @@ pub fn resolve_control_socket_address(
         None => state_hash[..12].to_owned(),
     };
     let socket_name = format!("{state_hash}.sock");
-    // Conn's own directory: a Commander from before the rename serves its socket elsewhere, so
-    // neither app replaces the other's.
     let mut directory = temp_dir.join(format!("conn-{user_key}"));
     let candidate = directory.join(&socket_name);
     if candidate.to_string_lossy().len() > MAX_MACOS_UNIX_PATH_BYTES {

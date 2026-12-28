@@ -34,7 +34,7 @@ enum WavFile {
 /// Appends samples to a WAV file as they arrive; the header is fixed when it closes.
 final class PCMFileWriter: @unchecked Sendable {
     let url: URL
-    private let queue = DispatchQueue(label: "com.nckrtl.conn.dictation.file")
+    private let queue = DispatchQueue(label: "dev.hardimpact.conn.ios.dictation.file")
     private var handle: FileHandle?
     private var samples = 0
 
@@ -220,7 +220,7 @@ final class StreamRecorder: @unchecked Sendable {
     private var state = State.wanted
     /// Every engine and audio session change runs here, in order: activating the session and
     /// starting the engine takes a noticeable moment (more with Bluetooth).
-    private let audioQueue = DispatchQueue(label: "com.nckrtl.conn.dictation.audio", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "dev.hardimpact.conn.ios.dictation.audio", qos: .userInteractive)
 
     /// `sink` gets each chunk in order on the audio thread.
     init(microphone: any DictationMicrophone, timeline: DictationTimeline, sink: @escaping @Sendable ([Int16]) -> Void) {

@@ -177,9 +177,6 @@ The viewer reports completed video every 125 ms while frames arrive. If the olde
 
 Run `install` after replacing the app in a VM: the LaunchAgents name the helper's socket and the logs. Then check that **Orbit Remote Control Helper** still has Screen Recording and Accessibility, on every managed Mac and in every VM template, and grant them again where macOS asks.
 
-Host mode leaves Factory Portal, its switch, socket and LaunchAgent alone. The VM installer boots out `com.nckrtl.remote-control` and
-`com.nckrtl.conn-screen` and removes both plists from `~/Library/LaunchAgents` so they stay unloaded at login.
-
 ## Build
 
 ```sh

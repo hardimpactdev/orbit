@@ -8054,7 +8054,7 @@ mod tests {
     #[test]
     fn signs_conn_app_only_under_its_own_identity() {
         const CONN: &str = "dev.hardimpact.conn";
-        const EARLIER: &str = "com.nckrtl.conn";
+        const EARLIER: &str = "com.example.conn";
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
         let zip = |root: &str, plist: &str| {
             conn_mac_zip_rooted(root, plist, true, &cef_helper, &cef_helper)
@@ -8093,13 +8093,13 @@ mod tests {
                 "<key>CFBundleExecutable</key><string>conn</string>",
                 "<key>CFBundleExecutable</key><string>conn-app</string>",
             ),
-            "Commander",
+            "Conn Old",
         );
         for (id, code) in [
             (EARLIER, error_code::VALIDATION_FAILED),
             (CONN, error_code::ARCHIVE_INVALID),
         ] {
-            let (out, objects) = sign_desktop_zip(id, zip("Commander.app", &earlier));
+            let (out, objects) = sign_desktop_zip(id, zip("Conn Old.app", &earlier));
             assert_eq!(out.expect_err(id).code(), code, "{id}");
             assert!(objects.out_bucket.borrow().is_empty(), "{id}");
         }
@@ -8108,8 +8108,8 @@ mod tests {
         for bad_root in [
             "Conn Dev.app",
             "conn.app",
-            "Commander.app",
-            "Conn GPUI.app",
+            "Conn Old.app",
+            "Conn Preview.app",
             "Conn Server.app",
         ] {
             let (out, objects) = sign_desktop_zip(CONN, zip(bad_root, &plist));
@@ -8119,7 +8119,7 @@ mod tests {
         }
 
         // `Conn.app` must carry its own identifier, executable and visible name.
-        let stale = named(&plist, "Commander");
+        let stale = named(&plist, "Conn Old");
         let missing_display = plist.replace(
             "\n  <key>CFBundleDisplayName</key><string>Conn</string>",
             "",
@@ -8645,7 +8645,7 @@ mod tests {
         };
         for (id, approved) in [
             ("dev.hardimpact.conn.server", true),
-            ("com.nckrtl.conn-server", false),
+            ("com.example.conn-server", false),
         ] {
             let zip = conn_server_zip_with_plist(&conn_server_plist(id));
             let mut params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
@@ -8661,7 +8661,7 @@ mod tests {
         }
         // The desktop app signs its own nested host, and no other.
         let id = "dev.hardimpact.conn";
-        for host_identifier in [None, Some("com.nckrtl.conn.cef-host")] {
+        for host_identifier in [None, Some("com.example.conn.cef-host")] {
             let zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                 host_identifier,
                 ..Default::default()
@@ -9765,7 +9765,7 @@ mod tests {
     fn rejects_retired_conn_server_helper_before_signing() {
         let zip = conn_server_zip();
         let mut params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
-        params["helpers"] = serde_json::json!(["factory_portal"]);
+        params["helpers"] = serde_json::json!(["retired_helper"]);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::new();
         let err = run(&mini_root_host(), &objects, &runner, &params).unwrap_err();
@@ -10370,7 +10370,7 @@ mod tests {
     fn signs_both_agent_forms_only_under_the_current_identity() {
         for (id, approved) in [
             (ORBIT_AGENT_IDENTIFIER, true),
-            ("dev.hardimpact.orbit-agent", false),
+            ("com.example.orbit-agent", false),
         ] {
             let tar = darwin_agent_tar_gz();
             let mut binary = binary_order_json(&tar);
@@ -11325,7 +11325,7 @@ mod tests {
 
         let renamed = orbit_zip_with_plist(&valid_plist.replace(
             "<string>Orbit</string>\n  <key>CFBundleIconFile",
-            "<string>OrbitApp</string>\n  <key>CFBundleIconFile",
+            "<string>OrbitOld</string>\n  <key>CFBundleIconFile",
         ));
         let params = order_json(ApprovedBundle::Orbit, vec![], &renamed);
         let err = run(

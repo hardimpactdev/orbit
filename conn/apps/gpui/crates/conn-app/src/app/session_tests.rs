@@ -1102,46 +1102,6 @@ fn host_quit_mode_is_shutdown_by_default_and_detach_for_an_update_restart(cx: &m
     });
 }
 
-/// The one-time relaunch from `Commander.app` into `Conn.app`: the renamed app cannot authenticate
-/// to this one's host, which would otherwise keep the browser profile locked.
-#[gpui_kit::test]
-fn an_update_across_the_rename_shuts_the_host_down(cx: &mut TestAppContext) {
-    use crate::runtime_warmup::HostQuitMode;
-    let session_dir = tempfile::tempdir().expect("tempdir");
-    let (window, app) = mount_with_session(
-        cx,
-        SessionState::default(),
-        Some(session_dir.path().join("session_state.json")),
-    );
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_running_bundle_for_test(Some(crate::update_check::RunningBundle {
-                install_path: PathBuf::from("/Applications/Commander.app"),
-                running_commit: "a".repeat(40),
-                running_bundle_identifier: Some("com.nckrtl.conn".to_owned()),
-                running_short_version: None,
-            }));
-            app.set_available_update_for_test(
-                Some(AvailableUpdate {
-                    install_path: PathBuf::from("/Applications/Conn.app"),
-                    new_commit: "c".repeat(40),
-                    new_short_version: None,
-                    new_bundle_version: None,
-                }),
-                cx,
-            );
-        });
-    });
-    super::session::RELAUNCH_SUCCEEDS.with(|ok| ok.set(true));
-    cx.update_window(window, |_, window, cx| {
-        app.update(cx, |app, cx| app.restart_for_update(window, cx));
-    })
-    .expect("window");
-    cx.update(|cx| {
-        assert_eq!(app.read(cx).host_quit_mode(), HostQuitMode::Shutdown);
-    });
-}
-
 #[gpui_kit::test]
 fn host_quit_mode_returns_to_shutdown_when_the_update_relaunch_fails(cx: &mut TestAppContext) {
     use crate::runtime_warmup::HostQuitMode;
