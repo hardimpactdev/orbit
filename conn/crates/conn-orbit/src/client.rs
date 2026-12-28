@@ -879,7 +879,7 @@ mod tests {
 
         let failing = client(Canned::new(
             500,
-            json!({ "error": { "code": "gateway.unhandled", "message": "Not completed." } }),
+            json!({ "error": { "code": "hub.unhandled", "message": "Not completed." } }),
         ));
         assert_eq!(
             failing
@@ -1650,7 +1650,7 @@ mod tests {
         );
         let unknown_peer = refusal(403, "peer.identity_unknown", "Who?", json!(null));
         let other_conflict = refusal(409, "extension.disabled", "Off.", json!(null));
-        let server = refusal(500, "gateway.unhandled", "Not completed.", json!(null));
+        let server = refusal(500, "hub.unhandled", "Not completed.", json!(null));
         let transport = Script::new(vec![
             Ok((409, conflict)),
             Ok((
@@ -1722,7 +1722,7 @@ mod tests {
                 },
                 TaskSubmitError::Rejected {
                     status: 500,
-                    code: Some("gateway.unhandled".to_owned()),
+                    code: Some("hub.unhandled".to_owned()),
                     message: "Not completed.".to_owned(),
                 },
                 TaskSubmitError::Rejected {

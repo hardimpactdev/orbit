@@ -1571,7 +1571,7 @@ mod tests {
 
         for (status, body, kind) in [
             (500, json!({}), AgentLinkErrorKind::Transport),
-            (502, json!("bad gateway"), AgentLinkErrorKind::Transport),
+            (502, json!("Bad Gateway"), AgentLinkErrorKind::Transport),
             (
                 404,
                 json!({ "error": { "code": "not_found", "message": "No task." } }),

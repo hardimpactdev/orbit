@@ -1206,7 +1206,7 @@ mod tests {
             }
 
             fn hub_identity(&self) -> Option<String> {
-                Some(format!("https://gateway.orbit#fleet-ca={}", self.fleet_ca))
+                Some(format!("https://hub.orbit#fleet-ca={}", self.fleet_ca))
             }
         }
 
@@ -1229,7 +1229,7 @@ mod tests {
         );
         assert_eq!(
             first.hub_identity.as_deref(),
-            Some("https://gateway.orbit#fleet-ca=aa")
+            Some("https://hub.orbit#fleet-ca=aa")
         );
         assert_eq!(read("aa", None).profile_id, None, "unbound");
     }
@@ -1287,24 +1287,24 @@ mod tests {
             }),
             done_next_cursor: Some("page-2".to_owned()),
         };
-        let blob = encode_phone_tasks_cache(list.clone(), "gateway|42".to_owned());
+        let blob = encode_phone_tasks_cache(list.clone(), "hub|42".to_owned());
         assert_eq!(
-            decode_phone_tasks_cache(blob.clone(), "gateway|42".to_owned()),
+            decode_phone_tasks_cache(blob.clone(), "hub|42".to_owned()),
             Some(list),
             "round trip"
         );
         assert_eq!(
-            decode_phone_tasks_cache(blob.clone(), "gateway|43".to_owned()),
+            decode_phone_tasks_cache(blob.clone(), "hub|43".to_owned()),
             None,
             "another profile's cache"
         );
         assert_eq!(
-            decode_phone_tasks_cache(blob[..blob.len() / 2].to_vec(), "gateway|42".to_owned()),
+            decode_phone_tasks_cache(blob[..blob.len() / 2].to_vec(), "hub|42".to_owned()),
             None,
             "truncated"
         );
         assert_eq!(
-            decode_phone_tasks_cache(b"not json".to_vec(), "gateway|42".to_owned()),
+            decode_phone_tasks_cache(b"not json".to_vec(), "hub|42".to_owned()),
             None,
             "corrupt"
         );
@@ -1313,14 +1313,14 @@ mod tests {
         assert_eq!(
             decode_phone_tasks_cache(
                 serde_json::to_vec(&envelope).expect("json"),
-                "gateway|42".to_owned()
+                "hub|42".to_owned()
             ),
             None,
             "another cache version"
         );
         assert_eq!(
             phone_tasks_cache_scope(blob).as_deref(),
-            Some("gateway|42"),
+            Some("hub|42"),
             "the scope a blob was written for"
         );
         assert_eq!(

@@ -726,13 +726,7 @@ mod tests {
             "https://HUB.orbit/api/v1/projects/orbit/documents/341"
         ));
         assert!(!starts_document_url("https://hub.orbit/api/v1/nodes"));
-        let former = format!(
-            "{}/api/v1/projects/orbit/documents/341/content",
-            crate::hub::LEGACY_ORBIT_HUB_URL
-        );
-        assert!(!starts_document_url(&former));
         for url in [
-            former.as_str(),
             "http://hub.orbit/api/v1/projects/orbit/documents/341/content",
             "https://hub.orbit:8443/api/v1/projects/orbit/documents/341/content",
             "https://user@hub.orbit/api/v1/projects/orbit/documents/341/content",

@@ -2,7 +2,7 @@
 //!
 //! Each test runs the real `conn-server` binary on a temp `--state-dir` with synthetic data:
 //!
-//! - start prints no pairing URL and leaves an old `peer-links.json` and Hub file as they were,
+//! - start prints no pairing URL and leaves an old `peer-links.json` as it was,
 //! - `environment link-orbit` is an unknown command and writes nothing,
 //! - only explicit `serve screen` opens a folder named `screen` when invoked by that name,
 //! - `--help` lists no peer-link command,
@@ -70,7 +70,7 @@ fn command(args: &[&str]) -> Command {
         .env("CONN_CLAUDE_STATUS_PROBE", "off")
         .env("CONN_CODEX_STATUS_PROBE", "off")
         // Any Hub address stays on loopback.
-        .env("ORBIT_GATEWAY_URL", "https://127.0.0.1:1")
+        .env("ORBIT_HUB_URL", "https://127.0.0.1:1")
         .stdin(Stdio::null());
     command
 }
@@ -301,9 +301,6 @@ const OLD_PEER_LINKS: &str = r#"{
 }
 "#;
 
-/// The Hub address an older `environment link-orbit` saved. Nothing reads it now.
-const OLD_HUB_FILE: &str = "https://127.0.0.1:1\n";
-
 const RETIRED: [&str; 3] = ["pairingUrl", "/pair#token", "link-orbit"];
 
 #[test]
@@ -311,13 +308,8 @@ fn startup_prints_no_pairing_url_and_keeps_an_old_link_file() {
     let dir = TempDir::new("startup");
     let state = dir.folder("state");
     let workdir = dir.folder("work");
-    let seeded = [
-        (state.join("peer-links.json"), OLD_PEER_LINKS),
-        (state.join("orbit-gateway-url"), OLD_HUB_FILE),
-    ];
-    for (file, content) in &seeded {
-        fs::write(file, content).expect("seed state file");
-    }
+    let links = state.join("peer-links.json");
+    fs::write(&links, OLD_PEER_LINKS).expect("seed state file");
 
     let mut server = Server::start(&state, &workdir);
     // The descriptor answers, so the server is past the place that once printed the URL. Give
@@ -335,14 +327,12 @@ fn startup_prints_no_pairing_url_and_keeps_an_old_link_file() {
             "start-up output must not contain `{retired}`, got:\n{output}"
         );
     }
-    for (file, content) in &seeded {
-        assert_eq!(
-            fs::read(file).expect("read seeded file"),
-            content.as_bytes(),
-            "{} must keep its bytes across a start and a stop",
-            file.display()
-        );
-    }
+    assert_eq!(
+        fs::read(&links).expect("read seeded file"),
+        OLD_PEER_LINKS.as_bytes(),
+        "{} must keep its bytes across a start and a stop",
+        links.display()
+    );
 }
 
 #[test]

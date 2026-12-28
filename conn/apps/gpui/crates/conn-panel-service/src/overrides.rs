@@ -4,7 +4,7 @@
 //! ([`SessionConfig::mcp_store_path`]) and the Nodes relay at another Hub, plain `http` on
 //! loopback included ([`NodesOverrides`]). A release build (`CONN_WEB_OFFICIAL_RELEASE=1`, so
 //! [`AppChannel::for_build`] is [`AppChannel::Release`]) refuses each, failing closed at run
-//! time: a session that names an MCP store is refused, and a service started with a gateway
+//! time: a session that names an MCP store is refused, and a service started with a Hub
 //! override does not start. It uses the desktop's own store and the Orbit Hub only.
 
 use conn_panel_service_proto::SessionConfig;
@@ -154,7 +154,7 @@ mod tests {
         let hub = NodesOverrides::for_build("http://127.0.0.1:9/api/v1/nodes");
         if release {
             assert_eq!(store, Err(OverrideRefused("the MCP store path")), "store");
-            assert_eq!(hub, Err(OverrideRefused("the Nodes Hub")), "gateway");
+            assert_eq!(hub, Err(OverrideRefused("the Nodes Hub")), "hub");
         } else {
             assert_eq!(
                 store,
@@ -164,7 +164,7 @@ mod tests {
             assert_eq!(
                 hub.map(|o| o.nodes_url),
                 Ok("http://127.0.0.1:9/api/v1/nodes".to_owned()),
-                "gateway"
+                "hub"
             );
         }
         // Without an override both builds use the desktop's own store and the Orbit Hub.

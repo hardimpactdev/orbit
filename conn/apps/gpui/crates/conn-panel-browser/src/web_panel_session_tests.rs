@@ -8,6 +8,7 @@ use super::*;
 use crate::isolated_surface::TestPageHost;
 use crate::panel_service::{CefHostIncarnation, RuntimeEvent};
 use crate::panel_session::{AutoService, PanelSessions};
+use conn_desktop::orbit::hub::HUB_URL_VAR;
 use conn_panel_service_proto::ServiceToShell;
 use gpui_kit::{TestAppContext, WindowOptions};
 
@@ -258,11 +259,14 @@ fn every_bridge_path_gets_its_credentials_from_the_session(cx: &mut TestAppConte
     );
 }
 
+/// What [`HUB_URL_VAR`] was called. Nothing reads it.
+const FORMER_HUB_URL_VAR: &str = "ORBIT_GATEWAY_URL";
+
 /// A page learns another Hub from `ORBIT_HUB_URL` alone, in its first address or document-start call and in every later
 /// `setBridge`. The setting's former name tells it nothing, so its requests go to the default Hub.
 #[gpui_kit::test]
 fn a_page_learns_its_hub_only_from_the_current_setting(cx: &mut TestAppContext) {
-    let [current, former] = conn_desktop::orbit::hub::HUB_URL_VARS;
+    let (current, former) = (HUB_URL_VAR, FORMER_HUB_URL_VAR);
     let old = "https://old-hub.example.com";
     let new = "https://hub.example.com";
     for (env, expected) in [
@@ -1010,7 +1014,7 @@ fn assert_replaced(
 /// reads, so it is replaced before it can send a request, whatever the settings say now.
 #[gpui_kit::test]
 fn a_page_from_before_the_hub_cutover_is_replaced_on_recovery(cx: &mut TestAppContext) {
-    let [current, former] = conn_desktop::orbit::hub::HUB_URL_VARS;
+    let (current, former) = (HUB_URL_VAR, FORMER_HUB_URL_VAR);
     let old_hub = (former, "https://old-hub.example.com");
     let hub = "https://hub.example.com";
     for (env, expected) in [
@@ -1052,7 +1056,7 @@ fn a_page_from_before_the_hub_cutover_is_replaced_on_recovery(cx: &mut TestAppCo
 /// A page keeps the Hub it was told, so a restart under another setting replaces it. The former setting changes nothing.
 #[gpui_kit::test]
 fn a_recovered_page_is_kept_only_under_the_hub_it_was_told(cx: &mut TestAppContext) {
-    let [current, former] = conn_desktop::orbit::hub::HUB_URL_VARS;
+    let (current, former) = (HUB_URL_VAR, FORMER_HUB_URL_VAR);
     let (one, two) = ("https://hub.example.com", "https://hub2.example.com");
     for (before, after, kept) in [
         (vec![(current, one)], vec![(current, one)], true),

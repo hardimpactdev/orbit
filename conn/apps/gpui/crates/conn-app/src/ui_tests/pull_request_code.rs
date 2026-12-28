@@ -1110,7 +1110,7 @@ impl conn_desktop::orbit::HubTransport for HubServer {
         &self,
         request: conn_desktop::orbit::HubRequest,
     ) -> conn_desktop::orbit::hub::BoxFuture<'_, HubAnswer> {
-        let base = url::Url::parse("https://gateway.invalid").expect("a base URL");
+        let base = url::Url::parse("https://hub.invalid").expect("a base URL");
         let allowed = conn_desktop::orbit::hub::checked_url_with_base(&base, &request).is_ok();
         self.seen.lock().expect("seen").push(HubSeen {
             method: request.method,

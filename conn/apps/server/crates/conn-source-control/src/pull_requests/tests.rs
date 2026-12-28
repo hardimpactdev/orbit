@@ -1528,7 +1528,7 @@ async fn head_lookups_keep_each_documents_answers_when_a_later_one_fails() {
             return (404, String::new());
         }
         if seen.fetch_add(1, Ordering::SeqCst) > 0 {
-            return (502, "bad gateway".into());
+            return (502, "Bad Gateway".into());
         }
         let body: Value = serde_json::from_str(&request.body).expect("request");
         let mut data = serde_json::Map::new();

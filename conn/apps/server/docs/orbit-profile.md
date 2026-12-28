@@ -107,15 +107,15 @@ Every call Orbit makes to the server in a container [code, `O/`]:
 
 | Caller | Call | Purpose | Where |
 | --- | --- | --- | --- |
-| Image build | writes `conn-server.service`, `systemctl enable` | installs the unit | `apps/gateway/app/Domain/Instances/InstanceImage.php:76,94,332-356` |
+| Image build | writes `conn-server.service`, `systemctl enable` | installs the unit | `InstanceImage.php:76,94,332-356` |
 | `clone-container` | Incus proxy `<wg ip>:<3800-3999>` → `:3773` | publishes the server | `swamp/scripts/instance_clone.py:540-557` |
 | `clone-container` | writes `model.env`, `.claude.json`, `config.toml`, `settings.json`, `/etc/machine-info`, then `/etc/orbit/instance` last | the first boot starts the server | `instance_clone.py:361-369,662-666`; `InstanceContainer.php:397-485` |
 | `clone-conn` | `systemctl is-active/start conn-server.service` | starts it if the boot did not | `swamp/scripts/instance_clone_guest.py:570-577` |
-| `clone-conn` | `conn-server auth session issue --label "Orbit Gateway" --token-only`, and the same for `"Orbit Swamp"` | two admin sessions | `instance_clone_guest.py:581-583` |
+| `clone-conn` | `conn-server auth session issue --label "Orbit Hub" --token-only`, and the same for `"Orbit Swamp"` | two admin sessions | `instance_clone_guest.py:581-583` |
 | `clone-conn` | `curl --retry 30 /.well-known/conn/environment` | waits for readiness | `instance_clone_guest.py:584-604` |
 | `clone-conn` | `conn-server project add /srv/workspace --title <name>` | the project | `instance_clone_guest.py:610-613` |
 | `clone-sessions` | `GET /.well-known/conn/environment`, `GET /api/auth/session` per token | checks both sessions | `instance_clone_guest.py:631-672` |
-| Hourly renewal | `incus exec … conn-server auth session issue --label 'Orbit Gateway' --json`, then `/api/auth/session` | a new Hub session | `apps/gateway/extensions/conn/src/ConnServiceProvider.php:66`; `swamp/workflows/workflow-operation-conn-environment-renew.yaml:94` |
+| Hourly renewal | `incus exec … conn-server auth session issue --label 'Orbit Hub' --json`, then `/api/auth/session` | a new Hub session | `ConnServiceProvider.php:66`; `swamp/workflows/workflow-operation-conn-environment-renew.yaml:94` |
 | Hub registration | `GET /.well-known/conn/environment`, `/api/auth/session` | `POST /conn/environments` | `extensions/conn/src/Infrastructure/HttpT3ServerClient.php:34,50` |
 | Thread index (each minute, **off by default**) | `GET /api/orchestration/shell` with `x-conn-orchestration-protocol: 2`, all servers at once | `GET /conn/threads` | `HttpT3ServerClient.php:79-101`; `docs/reference/conn.md:349` |
 | Idle sleep | `GET /api/orchestration/shell` | is the agent active? | `Domain/ConnAgentActivity.php:37` |

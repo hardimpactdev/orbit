@@ -387,7 +387,7 @@ fn header_cold_start_shows_the_cached_identity_until_withdrawn(cx: &mut TestAppC
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.install_project_sync_with_cache_for_test(std::sync::Arc::clone(&hub), cache());
-            app.confirm_account_for_test("https://gateway.orbit", "nick", cx);
+            app.confirm_account_for_test("https://hub.orbit", "nick", cx);
             app.run_project_sync_for_test(cx);
         });
     });
@@ -410,7 +410,7 @@ fn header_cold_start_shows_the_cached_identity_until_withdrawn(cx: &mut TestAppC
     assert!(super::labelled(cx, window, "New thread in conn-gpui"));
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.confirm_account_for_test("https://gateway.orbit", "nick", cx);
+            app.confirm_account_for_test("https://hub.orbit", "nick", cx);
         });
     });
     render(cx, window);
@@ -451,7 +451,7 @@ fn header_cold_start_shows_the_cached_identity_until_withdrawn(cx: &mut TestAppC
     // Another account: its predecessor's identity goes at once.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.confirm_account_for_test("https://gateway.orbit", "beast", cx);
+            app.confirm_account_for_test("https://hub.orbit", "beast", cx);
         });
     });
     render(cx, window);

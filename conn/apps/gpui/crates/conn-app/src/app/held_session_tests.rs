@@ -171,7 +171,7 @@ impl ScriptedHub {
 
 impl HubTransport for ScriptedHub {
     fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
-        let base = url::Url::parse("https://gateway.invalid").expect("a base URL");
+        let base = url::Url::parse("https://hub.invalid").expect("a base URL");
         let allowed = checked_url_with_base(&base, &request).is_ok();
         let first_read = {
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);

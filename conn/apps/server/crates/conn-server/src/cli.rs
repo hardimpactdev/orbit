@@ -1011,7 +1011,7 @@ mod tests {
         for line in [
             "environment link-orbit env-1",
             "environment link-orbit env-1 --state-dir /s",
-            "environment link-orbit env-1 --access full-access --gateway-url https://gateway.example",
+            "environment link-orbit env-1 --access full-access",
             "environment",
         ] {
             let error = parse(args(line)).expect_err(line);
@@ -1044,7 +1044,11 @@ mod tests {
 
     #[test]
     fn retired_desktop_flags_are_unknown() {
-        for (flag, value) in [("--bootstrap-fd", "3"), ("--mode", "desktop")] {
+        for (flag, value) in [
+            ("--bootstrap-fd", "3"),
+            ("--mode", "desktop"),
+            ("--gateway-url", "https://hub.example"),
+        ] {
             for line in [format!("{flag} {value}"), format!("serve {flag}={value}")] {
                 assert_eq!(
                     parse(args(&line)).expect_err(&line),

@@ -39659,7 +39659,7 @@
               "string",
               "null"
             ],
-            "description": "NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`."
+            "description": "NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://hub.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`."
           },
           "subject": {
             "type": "string",

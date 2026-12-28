@@ -250,10 +250,6 @@ mod tests {
             !state.0.join("peer-links.json").exists(),
             "the retired command must not write peer-links.json"
         );
-        assert!(
-            !state.0.join("orbit-gateway-url").exists(),
-            "the retired command must not save a Hub address"
-        );
     }
 
     #[tokio::test]

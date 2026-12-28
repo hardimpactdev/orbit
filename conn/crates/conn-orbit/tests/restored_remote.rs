@@ -227,7 +227,7 @@ async fn a_saved_session_without_hub_confirmation_opens_nothing() {
             "502",
             vec![(
                 session_path(ENV),
-                Reply::Answer(502, "<html>bad gateway</html>".to_owned()),
+                Reply::Answer(502, "<html>Bad Gateway</html>".to_owned()),
             )],
         ),
         (

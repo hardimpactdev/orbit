@@ -583,7 +583,7 @@ mod tests {
 
     use conn_orbit::HubTransport;
     use conn_orbit::hub::{BoxFuture, HubError, HubMethod, HubRequest, HubResponse};
-    use conn_orbit::panels::bridge_guard::CAPABILITY_API_SEND;
+    use conn_orbit::panels::bridge_guard::{CAPABILITY_API_SEND, FORMER_HUB_HOST};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use crate::orbit::OrbitCore;
@@ -662,7 +662,7 @@ mod tests {
     }
 
     fn not_hub() -> PanelBridge {
-        PanelBridge::new(HubIdentity::fixed(&["https://gateway.orbit"], &[]))
+        PanelBridge::new(HubIdentity::fixed(&["https://hub.orbit"], &[]))
     }
 
     fn assert_no_secret(text: &str) {
@@ -739,7 +739,7 @@ mod tests {
     fn panel_bridge_refuses_hub_credential_endpoints_before_sending() {
         let server = fixture(answer("200 OK", &[], &format!(r#"{{"token":"{BEARER}"}}"#)));
         let hub = PanelBridge::new(HubIdentity::fixed(
-            &["https://gateway.orbit"],
+            &["https://hub.orbit"],
             &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
         ));
         for path in [
@@ -766,7 +766,7 @@ mod tests {
         ));
         steered.headers.push(FfiPanelBridgeHeader {
             name: "X-Forwarded-Host".to_owned(),
-            value: "gateway.orbit".to_owned(),
+            value: "hub.orbit".to_owned(),
         });
         assert!(matches!(
             relay(&not_hub(), steered),
@@ -783,11 +783,11 @@ mod tests {
         allowed.headers = vec![
             FfiPanelBridgeHeader {
                 name: "Host".into(),
-                value: "gateway.orbit".into(),
+                value: "hub.orbit".into(),
             },
             FfiPanelBridgeHeader {
                 name: "Forwarded".into(),
-                value: "host=gateway.orbit".into(),
+                value: "host=hub.orbit".into(),
             },
             FfiPanelBridgeHeader {
                 name: "Accept".into(),
@@ -799,16 +799,41 @@ mod tests {
         let head = server.heads.lock().unwrap()[0].clone();
         assert!(head.contains("accept: application/json"), "{head}");
         assert!(
-            !head.contains("gateway.orbit") && !head.contains("forwarded"),
+            !head.contains("hub.orbit") && !head.contains("forwarded"),
             "{head}"
         );
+    }
+
+    /// The Hub still answers at its former host. The bridge refuses credential requests there with
+    /// no Hub address known, by URL and by routing header.
+    #[test]
+    fn panel_bridge_refuses_credentials_at_the_former_hub_host_without_dns() {
+        let server = fixture(answer("200 OK", &[], &format!(r#"{{"token":"{BEARER}"}}"#)));
+        let bridge = not_hub();
+        let direct = bridge_request(&format!("https://{FORMER_HUB_HOST}/api/v1/github/token"));
+        let mut steered = bridge_request(&format!(
+            "http://127.0.0.1:{}/api/v1/github/token",
+            server.port
+        ));
+        steered.headers.push(FfiPanelBridgeHeader {
+            name: "Forwarded".to_owned(),
+            value: format!("host={FORMER_HUB_HOST}"),
+        });
+        for request in [direct, steered] {
+            let error = relay(&bridge, request).expect_err("refused");
+            assert!(
+                matches!(error, FfiPanelBridgeError::HubCredentialRefused { .. }),
+                "{error:?}"
+            );
+        }
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn panel_bridge_refuses_another_name_for_a_hub_address() {
         let server = fixture(answer("200 OK", &[], "hub"));
         let hub = PanelBridge::new(HubIdentity::fixed(
-            &["https://gateway.orbit"],
+            &["https://hub.orbit"],
             &[
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),

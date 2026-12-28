@@ -8,11 +8,10 @@
 //! Requests go through [`crate::orbit_link::send_json`]: `laravel::http::client::Client`,
 //! trusting the OS/Orbit CA store natively, with a bounded response body. Orbit knows this
 //! machine by its WireGuard address, so a request carries no credential. The Hub address
-//! is chosen as for the other Hub calls (`ORBIT_HUB_URL`, `ORBIT_GATEWAY_URL`,
-//! else `https://hub.orbit`).
+//! is chosen as for the other Hub calls (`ORBIT_HUB_URL`, else `https://hub.orbit`).
 //!
-//! The Hub is asked only once Orbit serves this server: a configured Hub address, or a
-//! live "Orbit Hub" or "Orbit Hub" registration session. Otherwise every call fails as unavailable at
+//! The Hub is asked only once Orbit serves this server: a configured Hub address, or
+//! Orbit's live registration session. Otherwise every call fails as unavailable at
 //! once, so a server outside Orbit never waits on an address it cannot reach. A filing is a
 //! label only; nothing here changes a thread.
 
@@ -374,18 +373,18 @@ mod tests {
         app.scope(async || {
             let http = laravel::http::client::fake()
                 .with(
-                    "gateway.test/api/v1/conn/environments/env-1/thread-filings/t1",
+                    "hub.test/api/v1/conn/environments/env-1/thread-filings/t1",
                     json!({"data": {"environment_id": "env-1", "thread_id": "t1", "project": {"id": 3, "slug": "p"}, "updated_at": "x"}}),
                 )
                 .prevent_stray_requests();
             let unused: Registered = Arc::new(|| Ok(false));
-            let hub = HubFilings::at(Some("https://gateway.test".to_owned()), unused);
+            let hub = HubFilings::at(Some("https://hub.test".to_owned()), unused);
             let filed = hub.put("env-1".into(), "t1".into(), 3).await.unwrap();
             assert_eq!(filed.project.id, 3);
             http.assert_sent(|request| {
                 request.method().as_str() == "PUT"
                     && request.url()
-                        == "https://gateway.test/api/v1/conn/environments/env-1/thread-filings/t1"
+                        == "https://hub.test/api/v1/conn/environments/env-1/thread-filings/t1"
                     && request.has_header("accept", "application/json")
                     && request.has_header("content-type", "application/json")
             });

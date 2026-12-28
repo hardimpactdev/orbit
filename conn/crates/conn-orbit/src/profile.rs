@@ -1188,7 +1188,7 @@ fn read_envelope<T: DeserializeOwned>(path: &str, response: HubResponse) -> Prof
         let code = err_obj
             .and_then(|e| e.get("code"))
             .and_then(Value::as_str)
-            .unwrap_or("gateway.request_failed")
+            .unwrap_or("hub.request_failed")
             .to_owned();
         if response.status == 409 && code == SETTINGS_VERSION_CONFLICT {
             return Err(ProfileError::VersionConflict);
@@ -2327,7 +2327,7 @@ mod tests {
                 500,
                 json!("upstream"),
                 ProfileError::Hub {
-                    code: "gateway.request_failed".to_owned(),
+                    code: "hub.request_failed".to_owned(),
                     message: "The Orbit Hub answered 500.".to_owned(),
                     status: 500,
                 },

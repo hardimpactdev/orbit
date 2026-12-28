@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::relay::RelayEvent;
-use conn_orbit::panels::bridge_guard::HubIdentity;
+use conn_orbit::panels::bridge_guard::{FORMER_HUB_HOST, HubIdentity};
 use conn_panel_service_proto::SessionCapabilities;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -536,6 +536,28 @@ async fn api_send_relays_without_redirects_and_screens_the_hub() {
     let (status, _, body) = send(port, &post("/api/send", &auth, &refused)).await;
     assert_eq!(status, 403, "refused: {body}");
     assert!(body.contains("github-token"), "{body}");
+
+    // At the host the Hub had before too, by URL or by routing header, though this bridge was
+    // given neither that name nor an address of it.
+    let unsent = target("200 OK", "").await;
+    for (url, headers) in [
+        (
+            format!("https://{FORMER_HUB_HOST}/api/v1/github/token"),
+            serde_json::json!([]),
+        ),
+        (
+            format!("http://127.0.0.1:{unsent}/api/v1/github/token"),
+            serde_json::json!([{"name": "X-Forwarded-Host", "value": FORMER_HUB_HOST}]),
+        ),
+    ] {
+        let former = serde_json::json!({
+            "method": "GET", "url": url, "headers": headers, "body": null,
+        })
+        .to_string();
+        let (status, _, body) = send(port, &post("/api/send", &auth, &former)).await;
+        assert_eq!(status, 403, "{url}: {body}");
+        assert!(body.contains("github-token"), "{url}: {body}");
+    }
 
     // A routing header naming the Hub makes it a Hub request: routing headers are dropped.
     let echo = target("200 OK", "").await;
