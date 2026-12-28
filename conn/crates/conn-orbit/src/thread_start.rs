@@ -668,7 +668,7 @@ pub(crate) fn parse_response_envelope(
         let code = err_obj
             .and_then(|e| e.get("code"))
             .and_then(Value::as_str)
-            .unwrap_or("gateway.request_failed")
+            .unwrap_or("hub.request_failed")
             .to_owned();
         let message = err_obj
             .and_then(|e| e.get("message"))

@@ -601,7 +601,7 @@ mod tests {
             ),
             (cli(Some(instance), "nick via Orbit"), true),
             (cli(None, "nick via Orbit"), false),
-            (cli(Some("orbit-held-x".into()), "Orbit Gateway"), false),
+            (cli(Some("orbit-held-x".into()), "Orbit Hub"), false),
         ] {
             let Ok(Some(Caller::Client(client))) = client_caller(&auth, &token) else {
                 panic!("a native client")

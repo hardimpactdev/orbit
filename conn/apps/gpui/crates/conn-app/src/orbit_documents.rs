@@ -19,11 +19,10 @@ const WEB_IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) struct LiveOrbitDocuments;
 
 /// The Hub client. Builds with `automation` may point it at another origin for a scripted
-/// end-to-end check (`CONN_ORBIT_DOCUMENTS_GATEWAY_URL`); release builds always use
-/// `https://hub.orbit`.
+/// end-to-end check (`ORBIT_HUB_URL`); release builds always use `https://hub.orbit`.
 fn client() -> Result<OrbitDocumentsClient, String> {
     #[cfg(feature = "automation")]
-    if let Ok(url) = std::env::var("CONN_ORBIT_DOCUMENTS_GATEWAY_URL")
+    if let Ok(url) = std::env::var(conn_desktop::orbit::hub::HUB_URL_VAR)
         && !url.trim().is_empty()
     {
         return OrbitHub::with_base_url(&url)

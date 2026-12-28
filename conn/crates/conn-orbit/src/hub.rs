@@ -19,14 +19,8 @@ use url::Url;
 
 /// The Hub every call goes to.
 pub const DEFAULT_ORBIT_HUB_URL: &str = "https://hub.orbit";
-/// The Hub's address before [`DEFAULT_ORBIT_HUB_URL`]. The Hub still answers there for older clients, and saved
-/// accounts may name it.
-pub const LEGACY_ORBIT_HUB_URL: &str = "https://gateway.orbit";
 /// The setting that names another Hub.
 pub const HUB_URL_VAR: &str = "ORBIT_HUB_URL";
-/// The settings that name a Hub the panel guard protects, in the order they are read: [`HUB_URL_VAR`] and its former
-/// name.
-pub const HUB_URL_VARS: [&str; 2] = [HUB_URL_VAR, "ORBIT_GATEWAY_URL"];
 const CONN_PREFIX: &str = "/api/v1/conn";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(15_000);
 const MAX_BODY_LEN: usize = 2_000_000;
@@ -353,9 +347,7 @@ impl OrbitHub {
     pub fn hub_identity(&self) -> Option<String> {
         let key = self.hub.get()?;
         let origin = self.base_url.as_str().trim_end_matches('/');
-        Some(crate::hub_identity::current_scope(&format!(
-            "{origin}#fleet-ca={key}"
-        )))
+        Some(format!("{origin}#fleet-ca={key}"))
     }
 
     /// Normalized base origin this Hub client targets.
@@ -622,30 +614,19 @@ pub fn has_unsafe_segment(path: &str) -> bool {
         })
 }
 
-/// The origin of the Hub a panel's page sends its requests to, from [`HUB_URL_VAR`] alone, with `read` in place of the
+/// The origin of the Hub a panel's page sends its requests to, from [`HUB_URL_VAR`], with `read` in place of the
 /// environment; `None` means [`DEFAULT_ORBIT_HUB_URL`]. A page can't read the environment, so the panel host passes
-/// this on with the bridge. A value that is no http(s) address counts as unset.
+/// this on with the bridge. As in the Conn Server, a value that is no http(s) address counts as unset.
 pub fn panel_hub_origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
-    origin_in(HUB_URL_VAR, &read)
+    let url = parse_hub_base_url(&read(HUB_URL_VAR)?).ok()?;
+    Some(url.origin().ascii_serialization())
 }
 
-/// The origin of the Hub this process's environment names ([`HUB_URL_VARS`]), which the panel guard protects beside the
+/// The origin of the Hub this process's environment names ([`HUB_URL_VAR`]), which the panel guard protects beside the
 /// default one.
 #[must_use]
 pub fn configured_hub_origin() -> Option<String> {
-    hub_origin_from(|name| std::env::var(name).ok())
-}
-
-/// [`configured_hub_origin`] with `read` in place of the environment. As the Conn Server does, a
-/// value that is no http(s) address counts as unset.
-pub fn hub_origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
-    HUB_URL_VARS.iter().find_map(|name| origin_in(name, &read))
-}
-
-/// The origin of the http(s) address the setting `name` holds.
-fn origin_in(name: &str, read: &impl Fn(&str) -> Option<String>) -> Option<String> {
-    let url = parse_hub_base_url(&read(name)?).ok()?;
-    Some(url.origin().ascii_serialization())
+    panel_hub_origin_from(|name| std::env::var(name).ok())
 }
 
 fn hub_base() -> Option<Url> {
@@ -1032,7 +1013,7 @@ mod tests {
             "http://{}",
             listener.local_addr().expect("address")
         ))
-        .expect("gateway");
+        .expect("hub");
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut lines = BufReader::new(&mut socket).lines();
@@ -1095,7 +1076,7 @@ mod tests {
             ("HTTP/1.1 404 Not Found", 404),
             ("HTTP/1.1 503 Service Unavailable", 503),
         ] {
-            let hub = OrbitHub::with_base_url(&cut_short(head).await).expect("gateway");
+            let hub = OrbitHub::with_base_url(&cut_short(head).await).expect("hub");
             let answer = hub
                 .send(&HubRequest::get("/me"))
                 .await
@@ -1108,7 +1089,7 @@ mod tests {
     /// A 2xx whose body didn't arrive is no answer: a network failure.
     #[tokio::test]
     async fn a_success_whose_body_is_cut_short_is_a_network_failure() {
-        let hub = OrbitHub::with_base_url(&cut_short("HTTP/1.1 200 OK").await).expect("gateway");
+        let hub = OrbitHub::with_base_url(&cut_short("HTTP/1.1 200 OK").await).expect("hub");
         let err = hub
             .send(&HubRequest::get("/me"))
             .await
@@ -1637,27 +1618,26 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_setting_wins_over_the_hub_setting() {
+    fn only_the_current_setting_names_a_hub() {
         let origin = |set: &[(&str, &str)]| {
-            hub_origin_from(|name| {
+            panel_hub_origin_from(|name| {
                 set.iter()
                     .find(|(key, _)| *key == name)
                     .map(|(_, value)| (*value).to_owned())
             })
         };
-        let hub = ("ORBIT_HUB_URL", "https://Hub.example.com/");
-        let former = ("ORBIT_GATEWAY_URL", " http://10.44.0.1:8080/x?y ");
+        let hub = ("ORBIT_HUB_URL", " https://Hub.example.com/x?y ");
+        let former = ("ORBIT_GATEWAY_URL", "http://10.44.0.1:8080");
         assert_eq!(origin(&[]), None);
         assert_eq!(
             origin(&[former, hub]).as_deref(),
             Some("https://hub.example.com")
         );
-        assert_eq!(origin(&[former]).as_deref(), Some("http://10.44.0.1:8080"));
-        assert_eq!(
-            origin(&[("ORBIT_HUB_URL", "ftp://x"), former]).as_deref(),
-            Some("http://10.44.0.1:8080")
-        );
-        assert_eq!(origin(&[("ORBIT_HUB_URL", " ")]), None);
+        // The setting's former name is never read, not even when the current one holds no address.
+        assert_eq!(origin(&[former]), None);
+        assert_eq!(origin(&[("ORBIT_HUB_URL", "ftp://x"), former]), None);
+        assert_eq!(origin(&[("ORBIT_HUB_URL", " "), former]), None);
+        assert_eq!(DEFAULT_ORBIT_HUB_URL, "https://hub.orbit");
     }
 
     #[test]

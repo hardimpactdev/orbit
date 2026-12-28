@@ -56,8 +56,8 @@ final class TasksProfileSyncTests: XCTestCase {
 @MainActor
 final class TasksCacheTests: XCTestCase {
     private var directory: URL!
-    fileprivate nonisolated static let hubA = "https://gateway.orbit#fleet-ca=aa"
-    fileprivate nonisolated static let hubB = "https://gateway.orbit#fleet-ca=bb"
+    fileprivate nonisolated static let hubA = "https://hub.orbit#fleet-ca=aa"
+    fileprivate nonisolated static let hubB = "https://hub.orbit#fleet-ca=bb"
 
     override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory

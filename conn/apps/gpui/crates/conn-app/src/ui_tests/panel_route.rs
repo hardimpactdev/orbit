@@ -520,7 +520,7 @@ fn task_preview_probe_gates_the_switch(cx: &mut TestAppContext) {
             ),
             Err("live reload"),
         ),
-        (Network::new(502, "bad gateway", Ok(())), Err("HTTP 502")),
+        (Network::new(502, "Bad Gateway", Ok(())), Err("HTTP 502")),
         (
             Network::new(200, "<html>Laravel</html>", Err("never opened")),
             Ok(CACHED_PREVIEW),

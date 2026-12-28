@@ -459,8 +459,8 @@ impl PeerLinks {
             Ok(Err(error)) => {
                 // A fixed category: the Hub's own code is text from outside.
                 let why = match error.code.as_str() {
-                    "gateway.unreachable" => "the Hub did not answer",
-                    "gateway.response_invalid" => "the Hub's answer could not be read",
+                    "hub.unreachable" => "the Hub did not answer",
+                    "hub.response_invalid" => "the Hub's answer could not be read",
                     _ => "the Hub refused",
                 };
                 eprintln!("conn-server: Orbit environments not listed: {why}");

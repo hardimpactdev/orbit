@@ -31,10 +31,8 @@ use crate::{
 };
 
 pub const DEFAULT_HUB_URL: &str = "https://hub.orbit";
-/// Overrides the Hub address, ahead of [`FORMER_HUB_VAR`].
+/// Overrides the Hub address.
 pub const HUB_VAR: &str = "ORBIT_HUB_URL";
-/// The older name of [`HUB_VAR`], still read.
-pub const FORMER_HUB_VAR: &str = "ORBIT_GATEWAY_URL";
 const REQUEST_TIMEOUT_SECONDS: u64 = 60;
 /// The largest Hub text answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -46,8 +44,8 @@ const MAX_LIST_PAGES: usize = 50;
 /// environment refuses it; then it is read again.
 pub(crate) const NO_EXPIRY_MS: u64 = 8_640_000_000_000_000;
 
-/// `HubError`: the Hub's code, or `gateway.unreachable` /
-/// `gateway.response_invalid`. Never the Hub's body.
+/// `HubError`: the Hub's code, or `hub.unreachable` /
+/// `hub.response_invalid`. Never the Hub's body.
 #[derive(Clone, Debug)]
 pub(crate) struct HubError {
     pub(crate) code: String,
@@ -220,21 +218,21 @@ impl Hub {
     async fn call_envelope(&self, method: &'static str, path: String) -> Result<Value, HubError> {
         let (status, body) = (self.transport)(method, path)
             .await
-            .map_err(|_| hub_error("gateway.unreachable"))?;
+            .map_err(|_| hub_error("hub.unreachable"))?;
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
             let error = &parsed["error"];
             return Err(HubError {
                 code: error["code"]
                     .as_str()
-                    .unwrap_or("gateway.request_failed")
+                    .unwrap_or("hub.request_failed")
                     .to_owned(),
             });
         }
         if parsed.is_object() && parsed.get("data").is_some() {
             Ok(parsed)
         } else {
-            Err(hub_error("gateway.response_invalid"))
+            Err(hub_error("hub.response_invalid"))
         }
     }
 
@@ -253,7 +251,7 @@ impl Hub {
             };
             let mut envelope = self.call_envelope("GET", page).await?;
             let Value::Array(data) = envelope["data"].take() else {
-                return Err(hub_error("gateway.response_invalid"));
+                return Err(hub_error("hub.response_invalid"));
             };
             rows.extend(data);
             match envelope.get("meta").and_then(|m| m.get("next_cursor")) {
@@ -261,10 +259,10 @@ impl Hub {
                 Some(Value::String(next)) if cursors.insert(next.clone()) => {
                     cursor = Some(next.clone());
                 }
-                Some(_) => return Err(hub_error("gateway.response_invalid")),
+                Some(_) => return Err(hub_error("hub.response_invalid")),
             }
         }
-        Err(hub_error("gateway.response_invalid"))
+        Err(hub_error("hub.response_invalid"))
     }
 
     /// Every environment this Node may reach: host Nodes and container Instances that run a
@@ -539,8 +537,8 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
 #[derive(Debug)]
 pub struct OrbitAccess {
     pub(crate) hub: Hub,
-    /// Orbit is known to serve this server from the start: `ORBIT_HUB_URL` or
-    /// `ORBIT_GATEWAY_URL`, or a test. Otherwise Orbit counts once it has registered this server
+    /// Orbit is known to serve this server from the start: `ORBIT_HUB_URL`, or a
+    /// test. Otherwise Orbit counts once it has registered this server
     /// ([`crate::auth::AuthStore::orbit_registered`]).
     pub(crate) configured: bool,
 }
@@ -574,21 +572,19 @@ impl OrbitAccess {
 }
 
 /// `value` without a trailing slash, if it is an http(s) URL.
-fn url_of(value: Option<&str>) -> Option<String> {
-    let value = value?.trim().trim_end_matches('/');
+fn url_of(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches('/');
     (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_owned())
 }
 
-/// The first of `candidates` that is an address: [`HUB_VAR`], then [`FORMER_HUB_VAR`].
-fn pick_configured(candidates: [Option<&str>; 2]) -> Option<String> {
-    candidates.into_iter().find_map(url_of)
+/// The Hub address [`HUB_VAR`] sets for this server; `None` when it names none.
+pub(crate) fn configured_hub() -> Option<String> {
+    configured_hub_from(|name| std::env::var(name).ok())
 }
 
-/// The Hub address set for this server, by [`HUB_VAR`] or [`FORMER_HUB_VAR`]; `None` when neither
-/// names one.
-pub(crate) fn configured_hub() -> Option<String> {
-    let [hub, former] = [HUB_VAR, FORMER_HUB_VAR].map(|name| std::env::var(name).ok());
-    pick_configured([hub.as_deref(), former.as_deref()])
+/// [`configured_hub`] with `read` in place of the environment.
+fn configured_hub_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    url_of(&read(HUB_VAR)?)
 }
 
 /// One Hub request with an optional JSON body or binary upload and `Idempotency-Key`: a
@@ -835,7 +831,7 @@ impl HubReply for Value {
                 code: error
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
-                    .unwrap_or("gateway.request_failed")
+                    .unwrap_or("hub.request_failed")
                     .to_owned(),
                 details: error
                     .and_then(|e| e.get("details"))
@@ -859,7 +855,7 @@ impl HubReply for HubUpload {
             // A binary reply is opaque even on failure. Never copy it into error details.
             return Err(HubCallError::Refused {
                 status: response.status,
-                code: "gateway.request_failed".into(),
+                code: "hub.request_failed".into(),
                 details: Value::Null,
             });
         }
@@ -1381,7 +1377,7 @@ mod tests {
             client.claim(1, owner, None).await.unwrap_err(),
             HubCallError::Refused {
                 status: 500,
-                code: "gateway.request_failed".into(),
+                code: "hub.request_failed".into(),
                 details: Value::Null,
             }
         );
@@ -1552,7 +1548,7 @@ mod tests {
             direct_client(send).download_screenshot(1, OWNER).await,
             Err(HubCallError::Refused {
                 status: 403,
-                code: "gateway.request_failed".into(),
+                code: "hub.request_failed".into(),
                 details: Value::Null,
             })
         );
@@ -1870,33 +1866,22 @@ mod tests {
         }
     }
 
-    /// `ORBIT_HUB_URL` wins over the older `ORBIT_GATEWAY_URL`; anything else names no Hub.
+    /// Only `ORBIT_HUB_URL` names a Hub. Its former name is never read, not even when the current
+    /// one is unset or holds no address.
     #[test]
-    fn the_configured_hub_is_the_newer_setting_then_the_older_one() {
-        for (hub, former, want) in [
-            (None, None, None),
-            (Some(" "), Some("garbage"), None),
-            (
-                None,
-                Some("http://10.44.0.1:8080/\n"),
-                Some("http://10.44.0.1:8080"),
-            ),
-            (
-                Some("https://other.orbit/"),
-                Some("http://10.44.0.1:8080"),
-                Some("https://other.orbit"),
-            ),
-            (
-                Some("ftp://x"),
-                Some("https://older.orbit"),
-                Some("https://older.orbit"),
-            ),
+    fn only_the_current_setting_configures_the_hub() {
+        for (hub, want) in [
+            (None, None),
+            (Some(" "), None),
+            (Some("ftp://x"), None),
+            (Some("https://other.orbit/\n"), Some("https://other.orbit")),
         ] {
-            assert_eq!(
-                pick_configured([hub, former]).as_deref(),
-                want,
-                "hub {hub:?}, gateway {former:?}"
-            );
+            let configured = configured_hub_from(|name| match name {
+                "ORBIT_HUB_URL" => hub.map(str::to_owned),
+                "ORBIT_GATEWAY_URL" => Some("https://older.orbit".to_owned()),
+                _ => None,
+            });
+            assert_eq!(configured.as_deref(), want, "hub {hub:?}");
         }
         // Without a setting the default serves, and Orbit counts only once it registered this server.
         assert_eq!(DEFAULT_HUB_URL, "https://hub.orbit");
@@ -1926,8 +1911,8 @@ mod tests {
             "http://hub.orbit",
             "http://10.44.0.1",
             "http://192.168.1.5:8080",
-            "ftp://gateway.orbit",
-            "gateway.orbit",
+            "ftp://hub.orbit",
+            "hub.orbit",
             "https://",
         ] {
             assert!(!protected_hub_url(bad), "{bad}");
@@ -1938,7 +1923,7 @@ mod tests {
     /// A setting naming a plain-http Hub turns Orbit off for peer links, never on.
     #[test]
     fn a_plain_http_hub_is_refused() {
-        let refused = OrbitAccess::at(Some("http://gateway.example".to_owned())).unwrap_err();
+        let refused = OrbitAccess::at(Some("http://hub.example".to_owned())).unwrap_err();
         assert!(refused.contains("neither https"), "{refused}");
     }
 
@@ -2176,7 +2161,7 @@ mod tests {
     async fn a_repeated_cursor_is_refused() {
         let (hub, _) = canned(|_| (200, json!({"data": [], "meta": {"next_cursor": "a"}})));
         let error = hub.environments().await.unwrap_err();
-        assert_eq!(error.code, "gateway.response_invalid");
+        assert_eq!(error.code, "hub.response_invalid");
     }
 
     // ---- The held-session read on the shared policy, on a paused clock ----

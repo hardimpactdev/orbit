@@ -2052,7 +2052,7 @@ pub(crate) mod tests {
 
         fn hub_identity(&self) -> Option<String> {
             self.fleet_ca
-                .map(|key| format!("https://gateway.orbit#fleet-ca={key}"))
+                .map(|key| format!("https://hub.orbit#fleet-ca={key}"))
         }
     }
 
@@ -2135,7 +2135,7 @@ pub(crate) mod tests {
     /// same Hub origin and node name) never shows its predecessor's cached identity.
     #[test]
     fn orbit_filing_hub_replacement_never_rehydrates_the_old_hubs_identity() {
-        let address = "https://gateway.orbit";
+        let address = "https://hub.orbit";
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(ScriptedHub::default());
         let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
@@ -2187,18 +2187,15 @@ pub(crate) mod tests {
     /// The Hub identity a confirmation carries changes with the Node id the Hub assigned.
     #[test]
     fn orbit_filing_scope_carries_the_hub_assigned_node_id() {
-        let hub = "https://gateway.orbit";
+        let hub = "https://hub.orbit";
         assert_ne!(who_on_node(hub, "nick", 1), who_on_node(hub, "nick", 2));
         assert_eq!(who_on_node(hub, "nick", 0).hub, hub);
-        assert_eq!(
-            who_on_node(hub, "nick", 2).hub,
-            "https://gateway.orbit#node=2"
-        );
+        assert_eq!(who_on_node(hub, "nick", 2).hub, "https://hub.orbit#node=2");
     }
 
     #[test]
     fn orbit_filing_confirms_only_the_node_the_hub_named() {
-        let named = who("https://gateway.orbit", "  nick  ");
+        let named = who("https://hub.orbit", "  nick  ");
         assert_eq!(named.account, "nick");
         let unnamed = OrbitNode {
             id: 85,
@@ -2208,7 +2205,7 @@ pub(crate) mod tests {
             profile_channel: None,
         };
         assert_eq!(
-            ConfirmedHubAccount::of("https://gateway.orbit", &unnamed),
+            ConfirmedHubAccount::of("https://hub.orbit", &unnamed),
             None,
             "a node id never stands in for the account"
         );
@@ -2353,7 +2350,7 @@ pub(crate) mod tests {
             } else {
                 "answered-me"
             };
-            Some(format!("https://gateway.orbit#fleet-ca={key}"))
+            Some(format!("https://hub.orbit#fleet-ca={key}"))
         }
     }
 
@@ -2413,7 +2410,7 @@ pub(crate) mod tests {
         }
 
         fn hub_identity(&self) -> Option<String> {
-            Some("https://gateway.orbit#fleet-ca=answered-me".to_owned())
+            Some("https://hub.orbit#fleet-ca=answered-me".to_owned())
         }
     }
 
@@ -2472,7 +2469,7 @@ pub(crate) mod tests {
         assert!(fetched.project_sync.is_some());
         let confirmed = fetched.confirmed.expect("confirmed");
         assert_eq!(
-            confirmed.hub, "https://gateway.orbit#fleet-ca=answered-me",
+            confirmed.hub, "https://hub.orbit#fleet-ca=answered-me",
             "never a later connection's chain"
         );
         assert!(

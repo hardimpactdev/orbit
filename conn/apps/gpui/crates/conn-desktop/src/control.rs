@@ -951,15 +951,12 @@ mod tests {
         }
         assert!(!starts_document_link("https://hub.orbit/api/v1/nodes"));
 
-        // The Hub's former name is an ordinary web address.
-        let former = url.replace(
-            conn_orbit::DEFAULT_ORBIT_HUB_URL,
-            conn_orbit::LEGACY_ORBIT_HUB_URL,
-        );
-        assert_ne!(former, url);
-        assert_eq!(parse_document_link(&former), None);
-        assert_eq!(parse_deep_link(&former), None);
-        assert!(!starts_document_link(&former));
+        // The same path at any other host is an ordinary web address.
+        let other = url.replace(conn_orbit::DEFAULT_ORBIT_HUB_URL, "https://hub.example");
+        assert_ne!(other, url);
+        assert_eq!(parse_document_link(&other), None);
+        assert_eq!(parse_deep_link(&other), None);
+        assert!(!starts_document_link(&other));
     }
 
     #[test]

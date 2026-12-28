@@ -4319,7 +4319,7 @@ mod tests {
             ))
             .is_empty()
         );
-        // No other scheme names a document, and at the Hub's former name its address is a web link.
+        // No other scheme names a document, and at any other host its address is a web link.
         for other in ["conn", "conn-dev", "orbit-dev"] {
             let url = format!("{other}://document/orbit/341");
             assert!(linked(&paragraph_spans(&format!("Read {url}."))).is_empty());
@@ -4338,10 +4338,7 @@ mod tests {
         }
         for web in [
             "https://hub.orbit/api/v1/projects/orbit/documents".to_owned(),
-            format!(
-                "{}/api/v1/projects/orbit/documents/341/content",
-                conn_desktop::orbit::hub::LEGACY_ORBIT_HUB_URL
-            ),
+            "https://hub.example/api/v1/projects/orbit/documents/341/content".to_owned(),
         ] {
             assert_eq!(
                 click_targets(&format!("[raw]({web})")),

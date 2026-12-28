@@ -683,14 +683,11 @@ mod tests {
         let faked_response = app
             .scope(async || {
                 let _http = client::fake()
-                    .with("gateway.orbit/*", serde_json::json!({"ok": true}))
+                    .with("hub.orbit/*", serde_json::json!({"ok": true}))
                     .prevent_stray_requests();
                 send_with_client_logged(
                     default_client(),
-                    HttpRequest::new(
-                        Method::GET,
-                        "https://gateway.orbit/api/v1/conn/environments",
-                    ),
+                    HttpRequest::new(Method::GET, "https://hub.orbit/api/v1/conn/environments"),
                     Some(log.clone().into()),
                 )
                 .await

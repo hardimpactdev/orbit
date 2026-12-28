@@ -2691,16 +2691,16 @@ mod tests {
                     body: "<html>upstream</html>".to_owned(),
                 }),
                 ProfileError::Hub {
-                    code: "gateway.request_failed".to_owned(),
+                    code: "hub.request_failed".to_owned(),
                     message: "The Orbit Hub answered 500.".to_owned(),
                     status: 500,
                 },
             ),
             (
-                refusal(503, "gateway.unavailable"),
+                refusal(503, "hub.unavailable"),
                 ProfileError::Hub {
-                    code: "gateway.unavailable".to_owned(),
-                    message: "gateway.unavailable message".to_owned(),
+                    code: "hub.unavailable".to_owned(),
+                    message: "hub.unavailable message".to_owned(),
                     status: 503,
                 },
             ),

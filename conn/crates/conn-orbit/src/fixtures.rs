@@ -652,7 +652,7 @@ impl FixtureTransport {
             if self.overrides.as_ref().is_some_and(|o| o.insights_failure) {
                 return Ok(failure(
                     500,
-                    "gateway.unhandled",
+                    "hub.unhandled",
                     "The Hub could not complete the request.",
                 ));
             }

@@ -894,7 +894,7 @@ pub struct RealtimeInfo {
     ///Subject to subscribe to, `<prefix>.events.>`.
     pub subject: ::std::string::String,
     pub subjects: RealtimeInfoSubjects,
-    ///NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`.
+    ///NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://hub.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub url: ::std::option::Option<::std::string::String>,
 }

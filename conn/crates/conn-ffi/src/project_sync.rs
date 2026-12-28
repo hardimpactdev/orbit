@@ -1333,7 +1333,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let lost = json!({"error": {"code": "node_access.required", "message": "no"}}).to_string();
         let hub = hub_answering(
-            Some("https://gateway.orbit#fleet-ca=ab"),
+            Some("https://hub.orbit#fleet-ca=ab"),
             vec![
                 (200, body(json!([filing("t1", 7)]), Value::Null)),
                 (200, body(json!([filing("t1", 7)]), Value::Null)),

@@ -1566,7 +1566,7 @@ impl SettingsModal {
             .child(sync_btn);
 
         let mut orbit_rows = vec![settings_row(
-            "Orbit Gateway",
+            "Orbit Hub",
             Some(&orbit_desc),
             orbit_status_control.into_any_element(),
             &self.tokens,

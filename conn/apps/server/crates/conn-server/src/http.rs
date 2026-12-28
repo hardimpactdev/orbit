@@ -852,7 +852,7 @@ mod tests {
             })
             .unwrap()
         };
-        let admin = cli("Orbit Gateway", None).token;
+        let admin = cli("Orbit Hub", None).token;
         let held = cli("nick via Orbit", Some(auth::SUBJECT_ORBIT_HELD));
         assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD);
         let device = auth
@@ -1020,7 +1020,7 @@ mod tests {
 
         /// The admin session Orbit's Orbit Agent issues for the Orbit Hub.
         fn hub(&self) -> String {
-            self.cli(None, "Orbit Gateway", Self::standard())
+            self.cli(None, "Orbit Hub", Self::standard())
         }
 
         /// Spends `credential` at `/oauth/token`, as the Hub and the desktop do: (status, body).
@@ -1328,7 +1328,7 @@ mod tests {
         // An ordinary device link, as the CLI (`pair`) issues it.
         let device = server.paired("Phone").await;
         assert_refused_everywhere(&server, &device, "paired device").await;
-        for label in ["Orbit Gateway", "nick via Orbit", "nick via Orbit 1a2b3c4d"] {
+        for label in ["Orbit Hub", "nick via Orbit", "nick via Orbit 1a2b3c4d"] {
             let spoof = server.paired(label).await;
             assert_refused_everywhere(&server, &spoof, &format!("labeled {label}")).await;
         }
@@ -1558,7 +1558,7 @@ mod tests {
     async fn incoming_access_withdraws_revoked_hub_sessions_and_their_tickets() {
         let server = Incoming::start("lifecycle", true).await;
         let admin = server.hub();
-        assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
+        assert!(server.auth.has_session_labeled("Orbit Hub").unwrap());
 
         let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = server.instance_held();
@@ -1681,7 +1681,7 @@ mod tests {
                 .0,
             401
         );
-        assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
+        assert!(!server.auth.has_session_labeled("Orbit Hub").unwrap());
     }
 
     /// Loopback alone grants no access. Agent and thread credentials keep their own scopes.
@@ -1783,9 +1783,9 @@ mod tests {
         );
 
         // Registration: the Hub's session is what peers look for.
-        assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
+        assert!(!server.auth.has_session_labeled("Orbit Hub").unwrap());
         let admin = server.hub();
-        assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
+        assert!(server.auth.has_session_labeled("Orbit Hub").unwrap());
         assert_eq!(
             server
                 .http("GET /api/auth/clients", Some(&admin), "")
@@ -1868,7 +1868,7 @@ mod tests {
         let (status, hub_session, reply) = server.mcp(Some(&host), None, INCOMING_INIT).await;
         assert_eq!(status, 200, "{reply}");
         let hub_session = hub_session.unwrap();
-        let ordinary = server.paired("Orbit Gateway").await;
+        let ordinary = server.paired("Orbit Hub").await;
         let link = server
             .auth
             .issue_mcp_client_session(
@@ -1929,7 +1929,7 @@ mod tests {
         assert_eq!(server.ticket(Some(&credential)).await.0, 401);
         assert_eq!(server.grants(), before);
         // A client label alone does not grant Hub access.
-        let desktop = server.cli(None, "Orbit Gateway", Incoming::standard());
+        let desktop = server.cli(None, "Orbit Hub", Incoming::standard());
         assert!(server.signed_in(&desktop).await);
         let after_issue = server.grants();
         let (status, reply) = server
@@ -2005,7 +2005,7 @@ mod tests {
             "ORBIT-HELD-SESSION".to_owned(),
         ];
         for subject in &lookalikes {
-            for label in ["nick via Orbit", "Orbit Gateway"] {
+            for label in ["nick via Orbit", "Orbit Hub"] {
                 let token = server.cli(Some(subject), label, Incoming::standard());
                 let (status, session, reply) = server.mcp(Some(&token), None, INCOMING_INIT).await;
                 assert_eq!(status, 200, "{subject:?} {label:?} entered as CLI: {reply}");
@@ -2175,7 +2175,7 @@ mod tests {
                 format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
             let no_orch = server.cli(
                 Some(&no_orch_subject),
-                "Orbit Gateway",
+                "Orbit Hub",
                 vec!["access:read".into()],
             );
             let expired_instance = server
@@ -2201,7 +2201,7 @@ mod tests {
                 })
                 .unwrap()
                 .token;
-            let ordinary = server.paired("Orbit Gateway").await;
+            let ordinary = server.paired("Orbit Hub").await;
             let peer_link = server
                 .auth
                 .issue_mcp_client_session(
@@ -4186,7 +4186,7 @@ done
                     "access:write".into(),
                     "relay:read".into(),
                 ],
-                label: Some("Orbit Gateway".into()),
+                label: Some("Orbit Hub".into()),
                 subject: None,
                 ttl_ms: auth::SESSION_TTL_MS,
             })
@@ -4231,7 +4231,7 @@ done
             c["current"] == true
                 && c["subject"] == "cli-issued-session"
                 && c["sessionId"] == admin.principal.session_id.as_str()
-                && c["client"]["label"] == "Orbit Gateway"
+                && c["client"]["label"] == "Orbit Hub"
         }));
 
         // `extend`: the caller's own session without `sessionId`, another's with it.
@@ -5496,7 +5496,7 @@ done
             .unwrap()
             .to_owned();
 
-        for label in ["Phone", "Orbit Gateway"] {
+        for label in ["Phone", "Orbit Hub"] {
             let pairing = auth
                 .issue_pairing_code(Some(label.into()), auth::PAIRING_CODE_TTL_MS)
                 .unwrap();

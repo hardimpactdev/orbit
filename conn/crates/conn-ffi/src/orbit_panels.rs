@@ -662,7 +662,7 @@ mod tests {
     }
 
     fn not_hub() -> PanelBridge {
-        PanelBridge::new(HubIdentity::fixed(&["https://gateway.orbit"], &[]))
+        PanelBridge::new(HubIdentity::fixed(&["https://hub.orbit"], &[]))
     }
 
     fn assert_no_secret(text: &str) {
@@ -739,7 +739,7 @@ mod tests {
     fn panel_bridge_refuses_hub_credential_endpoints_before_sending() {
         let server = fixture(answer("200 OK", &[], &format!(r#"{{"token":"{BEARER}"}}"#)));
         let hub = PanelBridge::new(HubIdentity::fixed(
-            &["https://gateway.orbit"],
+            &["https://hub.orbit"],
             &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
         ));
         for path in [
@@ -766,7 +766,7 @@ mod tests {
         ));
         steered.headers.push(FfiPanelBridgeHeader {
             name: "X-Forwarded-Host".to_owned(),
-            value: "gateway.orbit".to_owned(),
+            value: "hub.orbit".to_owned(),
         });
         assert!(matches!(
             relay(&not_hub(), steered),
@@ -783,11 +783,11 @@ mod tests {
         allowed.headers = vec![
             FfiPanelBridgeHeader {
                 name: "Host".into(),
-                value: "gateway.orbit".into(),
+                value: "hub.orbit".into(),
             },
             FfiPanelBridgeHeader {
                 name: "Forwarded".into(),
-                value: "host=gateway.orbit".into(),
+                value: "host=hub.orbit".into(),
             },
             FfiPanelBridgeHeader {
                 name: "Accept".into(),
@@ -799,7 +799,7 @@ mod tests {
         let head = server.heads.lock().unwrap()[0].clone();
         assert!(head.contains("accept: application/json"), "{head}");
         assert!(
-            !head.contains("gateway.orbit") && !head.contains("forwarded"),
+            !head.contains("hub.orbit") && !head.contains("forwarded"),
             "{head}"
         );
     }
@@ -808,7 +808,7 @@ mod tests {
     fn panel_bridge_refuses_another_name_for_a_hub_address() {
         let server = fixture(answer("200 OK", &[], "hub"));
         let hub = PanelBridge::new(HubIdentity::fixed(
-            &["https://gateway.orbit"],
+            &["https://hub.orbit"],
             &[
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),

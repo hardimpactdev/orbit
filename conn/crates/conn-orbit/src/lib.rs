@@ -74,10 +74,7 @@ pub use fleet::{
     OrbitTargetStatus, select_primary_agent_node,
 };
 pub use held_session::{HeldSessionError, HeldSessionRequest};
-pub use hub::{
-    DEFAULT_ORBIT_HUB_URL, HubError, HubRequest, HubResponse, HubTransport, LEGACY_ORBIT_HUB_URL,
-    OrbitHub,
-};
+pub use hub::{DEFAULT_ORBIT_HUB_URL, HubError, HubRequest, HubResponse, HubTransport, OrbitHub};
 pub use hub_failure::HubFailure;
 pub use monogram::{
     FALLBACK_MONOGRAM, PROJECT_COLOR_ORDER, ProjectIconFace, project_icon_face,

@@ -2285,7 +2285,7 @@ impl OrbitCore {
     pub(crate) fn with_transport(transport: Arc<dyn HubTransport>) -> Result<Arc<Self>, FfiError> {
         Self::with_transport_and_hub(
             transport,
-            conn_orbit::panels::bridge_guard::HubIdentity::fixed(&["https://gateway.orbit"], &[]),
+            conn_orbit::panels::bridge_guard::HubIdentity::fixed(&["https://hub.orbit"], &[]),
         )
     }
 
@@ -2693,11 +2693,10 @@ impl OrbitCore {
             None => OrbitHub::new()?,
         };
         let runtime_handle = crate::shared_runtime()?.handle().clone();
-        // The panel bridge knows the Hub by the Hub this core targets and the default one under both of its names.
+        // The panel bridge knows the Hub by the Hub this core targets and the default one.
         let hub = conn_orbit::panels::bridge_guard::HubIdentity::resolving(&[
             hub_client.base_url().as_str(),
             conn_orbit::DEFAULT_ORBIT_HUB_URL,
-            conn_orbit::LEGACY_ORBIT_HUB_URL,
         ]);
         let transport: Arc<dyn HubTransport> = Arc::new(hub_client);
         Ok(Arc::new(Self {
@@ -3766,7 +3765,7 @@ pub(crate) mod tests {
         }
 
         fn hub_identity(&self) -> Option<String> {
-            Some("https://gateway.orbit#fleet-ca=ab".to_owned())
+            Some("https://hub.orbit#fleet-ca=ab".to_owned())
         }
     }
 

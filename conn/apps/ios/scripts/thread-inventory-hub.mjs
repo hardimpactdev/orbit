@@ -310,7 +310,7 @@ export function createHub({
     },
     operation(id) { const op = operations.get(id); return op && view(op, true); },
     async handle(method, target) {
-      const path = new URL(target, "http://gateway.invalid").pathname;
+      const path = new URL(target, "http://hub.invalid").pathname;
       let answer;
       const queue = injected.get(method + " " + path);
       if (queue?.length) answer = queue.shift();
@@ -324,7 +324,7 @@ export function createHub({
         answer = (await legacy(method, path)) ?? json(404, null);
       }
       state.requests.push({ method, path, status: answer.status });
-      log(`gateway ${method} ${path} ${answer.status}`);
+      log(`hub ${method} ${path} ${answer.status}`);
       return answer;
     },
   };

@@ -526,7 +526,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        for code in ["not_found", "gateway.request_failed"] {
+        for code in ["not_found", "hub.request_failed"] {
             assert_eq!(
                 reassign(&error(404, code, None), &request()).await,
                 Err(AnnotationReassignError::NotFound {
@@ -586,7 +586,7 @@ mod tests {
             })
         );
         assert_eq!(
-            reassign(&MockHub::answering(502, json!("bad gateway")), &request()).await,
+            reassign(&MockHub::answering(502, json!("Bad Gateway")), &request()).await,
             Err(AnnotationReassignError::Rejected {
                 status: 502,
                 code: None,
