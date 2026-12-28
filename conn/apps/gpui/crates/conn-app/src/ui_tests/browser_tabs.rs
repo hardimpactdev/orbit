@@ -538,18 +538,27 @@ fn cmd_t_preserves_other_contexts(cx: &mut TestAppContext) {
     cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
     render_frames(cx, window);
 
-    // The terminal keeps the key.
+    // The terminal keeps the key. It has a session already: showing the tab without one starts a
+    // real shell, whose reader thread wakes GPUI's deterministic scheduler from outside.
+    let terminal = cx.read(|cx| {
+        let right = app.read(cx).right_panel_for_test().read(cx);
+        right.terminal_entity()
+    });
     cx.update(|cx| {
+        terminal.update(cx, |panel, cx| {
+            let key = panel.target_for_test().key.clone();
+            panel.insert_session_for_test(key, false, cx);
+        });
         app.update(cx, |app, cx| {
             app.add_right_panel_tab(conn_state::RightPanelTab::Terminal, cx)
-        })
+        });
     });
     render_frames(cx, window);
     cx.update_window(window, |_, window, cx| {
-        let right = app.read(cx).right_panel_for_test().read(cx);
-        let terminal = right.terminal_entity().focus_handle(cx);
-        window.focus(&terminal, cx);
+        assert!(terminal.read(cx).launched_in_for_test().is_none());
+        window.focus(&terminal.focus_handle(cx), cx);
         window.render_frame(cx);
+        assert!(terminal.focus_handle(cx).contains_focused(window, cx));
     })
     .expect("window");
     press(cx, window, "cmd-t");
