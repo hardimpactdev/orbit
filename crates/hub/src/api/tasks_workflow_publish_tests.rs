@@ -978,3 +978,6 @@ async fn live_nats_workflow_runs_share_one_pull_request() {
         })
         .await;
 }
+
+#[path = "tasks_workflow_repair_tests.rs"]
+mod repair;

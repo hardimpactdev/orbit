@@ -8,7 +8,10 @@
 //! 3. `schedule-run:publish` (`POST /schedule-runs/{run}/publish`) ends a run whose workflow changed something: the Hub
 //!    itself brings the commit of the Instance onto the run's branch and its one pull request ([`publish`]). The run
 //!    records all of that before anything is pushed, and only then the Hub destroys the Instance.
-//! 4. [`run`] cleans up a run past its deadline, ends the runs nobody claimed, and goes on with every publication that is
+//! 4. `schedule-run:repair` (`POST /schedule-runs/{run}/repair`) gives a run whose change fails the Project's checks to one
+//!    task that repairs it in the same Instance ([`repair`]). The task owns the Instance from then on, and its end ends the
+//!    run.
+//! 5. [`run`] cleans up a run past its deadline, ends the runs nobody claimed, and goes on with every publication that is
 //!    owed a try, whether its caller is still there or not.
 //!
 //! Each step out of `queued` or `running` is one conditional update ([`crate::db::schedules::workflow`]). The run's lock
@@ -54,6 +57,8 @@ use crate::{
     redact,
 };
 
+pub(super) mod repair;
+
 /// The longest pause between two tries to destroy a run's Instance.
 const RETRY_MAX: Duration = Duration::from_secs(600);
 /// How long one try waits for a command or a create to stop.
@@ -83,6 +88,13 @@ fn claimed() -> ApiError {
     ApiError::conflict(
         "workflow.run_claimed",
         "The run is claimed already and has its own Instance.",
+    )
+}
+
+fn unclaimed() -> ApiError {
+    ApiError::conflict(
+        "workflow.run_unclaimed",
+        "The run has no Instance yet. Claim it first.",
     )
 }
 
@@ -249,7 +261,7 @@ async fn find(id: &str) -> ApiResult<(ProjectScheduleRun, WorkflowRun)> {
     let workflow = run.workflow.clone().ok_or_else(|| {
         ApiError::conflict(
             "workflow.run_required",
-            "Only the run of a workflow is completed or published by request.",
+            "Only the run of a workflow is completed, published or repaired by request.",
         )
     })?;
     Ok((run, workflow))
@@ -374,10 +386,7 @@ fn admission(
         }
         Phase::CleaningUp | Phase::Terminal => Err(ended()),
         Phase::Publishing | Phase::HandedOff => Err(run_owned()),
-        Phase::Queued => Err(ApiError::conflict(
-            "workflow.run_unclaimed",
-            "The run has no Instance yet. Claim it first.",
-        )),
+        Phase::Queued => Err(unclaimed()),
     }
 }
 
@@ -436,20 +445,8 @@ async fn publish_requested(
     Ok(run?.0)
 }
 
-/// Checks that the Instance of `run` has the requested commit, and gives the run to its publication.
-async fn claim_publication(
-    state: &AppState,
-    run: &ProjectScheduleRun,
-    workflow: &WorkflowRun,
-    requested: &Requested,
-) -> ApiResult<()> {
-    let head = requested.head.as_str();
-    let branch = workflow.publish_branch.as_deref().ok_or_else(|| {
-        ApiError::conflict(
-            "workflow.publish_branch_required",
-            "The Project schedule of this run names no publish_branch.",
-        )
-    })?;
+/// The Instance of a claimed run and the commit it started from, when the node can read its checkout now.
+async fn worked(workflow: &WorkflowRun) -> ApiResult<(Instance, String)> {
     let unavailable = || {
         ApiError::conflict(
             "workflow.instance_unavailable",
@@ -466,11 +463,29 @@ async fn claim_publication(
         || i.branch.as_deref() != Some(&i.name)
         || !idb::restricted_guest(i.id).await?
         || idb::vm_template(i.id).await?.is_some()
-        || workflow.base_commit.is_none()
     {
         return Err(unavailable());
     }
-    if workflow.base_commit.as_deref() == Some(head) {
+    let base = workflow.base_commit.clone().ok_or_else(unavailable)?;
+    Ok((i, base))
+}
+
+/// Checks that the Instance of `run` has the requested commit, and gives the run to its publication.
+async fn claim_publication(
+    state: &AppState,
+    run: &ProjectScheduleRun,
+    workflow: &WorkflowRun,
+    requested: &Requested,
+) -> ApiResult<()> {
+    let head = requested.head.as_str();
+    let branch = workflow.publish_branch.as_deref().ok_or_else(|| {
+        ApiError::conflict(
+            "workflow.publish_branch_required",
+            "The Project schedule of this run names no publish_branch.",
+        )
+    })?;
+    let (i, base) = worked(workflow).await?;
+    if base == head {
         return Err(ApiError::conflict(
             "workflow.nothing_to_publish",
             "The commit is the one the Instance started from.",

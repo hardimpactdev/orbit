@@ -360,8 +360,19 @@ async fn recover_run(state: &AppState, run: &ProjectScheduleRun) -> ApiResult<()
     let Some(definition) = sdb::project_schedule_by_id(&run.project_schedule_id).await? else {
         return Ok(());
     };
-    // Nothing of it is the scheduler's once it is queued.
-    if run.workflow.is_some() {
+    // Once it is queued, only the end of its repair task is the scheduler's. The task owns the Instance, so nothing is
+    // destroyed.
+    if let Some(workflow) = &run.workflow {
+        if workflow.lifecycle_phase == Phase::HandedOff
+            && let Some(task) = run.task_id
+        {
+            let groups = laravel::resolve::<dyn TaskGroups>().await?;
+            match groups.ended(task).await? {
+                Some(TaskEnd::Deleted) => fail(run, sdb::TASK_DELETED, GONE, GONE).await,
+                Some(end) => finish_task(task, end).await?,
+                None => {}
+            }
+        }
         return Ok(());
     }
     if let Some(id) = &run.operation_id {

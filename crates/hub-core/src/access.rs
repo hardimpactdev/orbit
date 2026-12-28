@@ -608,6 +608,7 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "instances/{instance}/exec"
         | "schedule-runs/{run}/complete"
         | "schedule-runs/{run}/publish"
+        | "schedule-runs/{run}/repair"
         | "instances/{instance}/replicas"
         | "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"

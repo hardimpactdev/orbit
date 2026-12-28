@@ -1,0 +1,70 @@
+sequenceDiagram
+  %% source: none (new endpoint POST /api/v1/schedule-runs/{run}/repair)
+  %% command: schedule-run:repair
+  %% kind: schedule_run.repair
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=agent tone=amber
+  participant C as HTTP<br/>central Swamp
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant A as Agent<br/>orbit-agent (app-dev)
+  C->>G: Hand over a change that fails the checks<br/>POST /api/v1/schedule-runs/{run}/repair
+  %%> Request:
+  %%> - `POST /api/v1/schedule-runs/{run}/repair`
+  %%> - body: `head_commit`, `changed_files`, `patch_sha256`, `patch_bytes`, `failed_command` and `sanitized_summary`, and optional `ecosystems`, `package_summary`, `exit_code`, `evidence_excerpt` and `evidence_truncated`
+  %%> - HTTP only: no MCP tool
+  Note over G: Check Hub access and input<br/>403 · 422
+  %%> Guards:
+  %%> - Hub access: a node grant alone (`403 node_access.required`) and a call vouched for a guest (`403 instance_caller.refused`) are refused
+  %%> - unknown fields and values are refused, and never repeated (`422 validation.failed`)
+  G->>D: Read the run and its Instance<br/>project_schedule_runs · instances
+  %%> Guards:
+  %%> - first applies the run's own deadline, as `schedule-run:complete` does
+  %%> - a `running` run of a `workflow` without a `task_id`
+  %%> - its Instance is `active`, awake, restricted and a Linux copy on its own branch, and `head_commit` is not the commit it started from
+  G->>A: Check the checkout<br/>instance.task_verify
+  %%> What it does:
+  %%> - the Instance's branch is checked out at exactly `head_commit`, without staged, unstaged or untracked changes
+  Note over G: Write the brief<br/>at most 8,000 characters
+  %%> What it does:
+  %%> - redacts every text, then gives each part its own budget: 30 changed files, the packages, the command, the summary, and the evidence last. What does not fit is cut and marked
+  %%> - the brief names both commits, and the size and digest of the patch. The change itself stays in the checkout, whatever its size
+  G->>D: Create the task and give it the run, in one transaction<br/>tasks · task_instances · task_workflows · project_schedule_runs
+  %%> What it does:
+  %%> - one automated task with `source_link` `orbit:schedule-run:<run id>`, under the rules of a `task:create` in `todo`. It uses the Hub's default task models
+  %%> - binds the task to the run's Instance and its `base_commit`, and queues the first turn. The task is `running`: no start clones, resets or cleans the checkout
+  %%> - last, one conditional update moves `lifecycle_phase` from `running` to `handed_off` and sets `task_id`, only without a `task_id` and before the deadline. A publication, a completion and the deadline take the run by the same condition, so one of them wins
+  %%> - when the update changes nothing, everything is rolled back. No task is left, and the Instance stays the winner's
+  alt handed over, now or before
+    G-->>C: 200 OK<br/>data (the run with its task_id)
+    %%> Result:
+    %%> - `handed_off`, with `status` still `running`, so `concurrency: forbid` skips the next run
+    %%> - a run that is `handed_off` answers the same task, whatever the body says
+  else refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
+    %%> Errors:
+    %%> - `404 not_found`
+    %%> - `409 workflow.run_required`: the run of another target
+    %%> - `409 workflow.run_unclaimed`: it is still `queued`
+    %%> - `409 workflow.run_owned`: it is `publishing`
+    %%> - `409 workflow.run_ended`: it ended, or ends, or its deadline has passed
+    %%> - `422 workflow.nothing_to_repair`: `head_commit` is the commit the Instance started from
+    %%> - `409 workflow.instance_unavailable`, `409 tasks.instance_unavailable`, `409 tasks.head_drift`, `409 tasks.checkout_dirty`, `409 extension.disabled` or `422 tasks.github_app_required`. The run stays `running`
+    %%> - `503 workflow.checkout_unavailable`: the node did not answer, or its agent is too old to check for changes. The run stays `running`
+  end
+  G->>A: Send the first turn<br/>as task/start
+  %%> What it does:
+  %%> - writes the task's model guard to the Instance first. Without one AI Router refuses it every model
+  %%> - a turn that does not go out waits with its task, which needs attention, and is tried again as every turn is. A Hub that stops in between sends it when it starts
+  Note over G: The task repairs, is reviewed and publishes<br/>as every automated task
+  %%> What it does:
+  %%> - its pull request comes from the Instance's own branch, not from `publish_branch`
+  %%> - no deadline of the run, `schedule-run:complete` or restart destroys the Instance. The end of the task does
+  G->>D: End the run with its task<br/>project_schedule_runs · project_schedules
+  %%> Result:
+  %%> - in the transaction that ends the task: `terminal`, `succeeded` when the task was `completed`, else `failed` with `tasks.failed` or `tasks.cancelled`
+  %%> - only the run that handed over ends. A `skipped` run that names the task stays `skipped`
+  %%> - the Hub's start ends a run whose task has ended without it

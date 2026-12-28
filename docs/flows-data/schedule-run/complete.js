@@ -49,7 +49,7 @@
       "    G->>D: End the runs that are overdue<br/>project_schedule_runs",
       "    %%> What it does:",
       "    %%> - a `queued` run past `queue_expires_at` is `failed` with `workflow.queue_timeout`. It never had an Instance",
-      "    %%> - a `running` run past `timeout_at` goes to `cleaning_up` with `workflow.timeout`, by the same conditional update. One that is `publishing` or `handed_off`, or has a `task_id`, is left alone",
+      "    %%> - a `running` run past `timeout_at` goes to `cleaning_up` with `workflow.timeout`, by the same conditional update. One that is `publishing` or `handed_off`, or has a `task_id`, is left alone: the end of its repair task ends it (`schedule-run:repair`)",
       "    %%> - a claimed run without an `instance_id`, whose claim no request works on any more, goes to `cleaning_up` with `workflow.interrupted`",
       "    %%> - goes on with each run that is `cleaning_up`, and with each publication that is due (`schedule-run:publish`)",
       "  end",
