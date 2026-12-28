@@ -980,17 +980,20 @@ async fn reconcile_task(
     ))
     .await?;
 
-    Box::pin(super::route::refresh(
-        &**host,
-        super::route::Target {
-            task,
-            number,
-            head: &head,
-            repository,
-        },
-        &pull.base.name,
-    ))
-    .await?;
+    let target = super::route::Target {
+        task,
+        number,
+        head: &head,
+        repository,
+    };
+    // A change request goes back whatever CI shows. This refresh fails when CI cannot be read, so for a rejected draft it
+    // comes after that decision.
+    let rejected = crate::workflow::draft(task)
+        .await?
+        .is_some_and(|draft| !draft.ready && draft.rejected());
+    if !rejected {
+        Box::pin(super::route::refresh(&**host, target, &pull.base.name)).await?;
+    }
 
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
@@ -1065,6 +1068,9 @@ async fn reconcile_task(
         let Some(candidate) =
             Box::pin(candidate(host, &**reviews, repository, task, &pull, draft)).await?
         else {
+            if rejected {
+                Box::pin(super::route::refresh(&**host, target, &pull.base.name)).await?;
+            }
             return Ok(false);
         };
         candidate

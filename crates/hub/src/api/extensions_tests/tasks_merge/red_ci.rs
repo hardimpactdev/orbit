@@ -2793,6 +2793,73 @@ async fn a_hold_installed_during_an_early_read_leaves_the_failure_to_settled_ci(
     .await;
 }
 
+/// A question, an open rerun or a repeated failure makes each refresh read CI. A change request does not wait for that
+/// read: it goes back alone when CI cannot be read. Its turn answers a question. The other holds stay for a later read.
+#[tokio::test]
+async fn a_held_draft_returns_its_findings_when_ci_cannot_be_read() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        for hold in ["question", "open rerun", "repeated failure"] {
+            for recorded in [None, Some("Red")] {
+                let case = format!("{hold}, {recorded:?}");
+                let review = reject_head(task).await;
+                rejected_draft(task, review, recorded).await;
+                install_hold(task, hold).await;
+                let held = reruns().await;
+                lint_before_test(&github);
+                github.lock().unwrap().check_page = Some(json!({"total_count": "unreadable"}));
+                let before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
+                for _ in 0..2 {
+                    // The refresh of a hold that stays still reports the failed read, so the delivery comes again.
+                    let refreshed = queue.task_published(task).await;
+                    assert_eq!(refreshed.is_err(), hold != "question", "{case}");
+                    crate::extensions::settle_background().await;
+                }
+                let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+                assert_eq!(turns.len(), before + 1, "{case}");
+                let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
+                assert!(
+                    prompt.contains("Fix checkout validation")
+                        && !prompt.contains("lint (failure)"),
+                    "{case}: {prompt}"
+                );
+                assert!(repairs(&s, task).await.is_empty(), "{case}");
+                assert_eq!(
+                    (question(&s, task).await, reruns().await),
+                    (String::new(), held.clone()),
+                    "{case}"
+                );
+
+                // Once CI can be read again, the refresh settles an open rerun as before.
+                {
+                    let mut github = github.lock().unwrap();
+                    github.check_page = None;
+                    github.actions = vec![("lint", "completed", Some("success"))];
+                }
+                read_once(&app, task).await;
+                assert_eq!(
+                    webhook::runs(&s, rpc::kind::TASK_TURN).len(),
+                    before + 1,
+                    "{case}"
+                );
+                let settled = if hold == "open rerun" {
+                    vec![(HEAD.to_owned(), "cleared".to_owned())]
+                } else {
+                    held
+                };
+                assert_eq!(reruns().await, settled, "{case}");
+                waiting_again(task, &github).await;
+            }
+        }
+    })
+    .await;
+}
+
 /// The recorded review of `HEAD` requests changes from now on. Returns its handoff.
 async fn reject_head(task: i64) -> i64 {
     let findings = json!({"commit": HEAD, "verdict": "changes_requested",
