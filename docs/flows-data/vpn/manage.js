@@ -45,7 +45,7 @@
       "    end",
       "  end",
       "  opt Convergence or refresh",
-      "    G->>H: Send verified hub policy, with the zone only when the hub holds dns and has not reported dns.converge",
+      "    G->>H: Send verified hub policy with the split DNS of its own host, and with the zone only when the hub holds dns and has not reported dns.converge",
       "    H-->>G: Public key, the zone digest when the zone was sent, or Operation error",
       "    alt dns holder reports dns.converge",
       "      G->>D: dns.converge with the canonical zone for its WireGuard address and lan_ip",

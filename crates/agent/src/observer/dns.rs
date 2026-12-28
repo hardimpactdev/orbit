@@ -4,8 +4,9 @@
 //!
 //! Also the Node's continuous DNS resolution probes ([`Probes`]): every [`PROBE_INTERVAL`] one A query for
 //! [`PRIVATE_NAME`] to the private resolver and one for a fixed public name to the host resolver, each bounded by
-//! [`PROBE_TIMEOUT`]. The probes only read files and send queries; they never change `/etc/resolv.conf`,
-//! systemd-resolved or the peer's split DNS.
+//! [`PROBE_TIMEOUT`]. A Node with a private resolver also asks its host resolver for [`PRIVATE_NAME`], as every process
+//! on it does: the private DNS can answer while the host never asks it ([`PRIVATE_UNRESOLVED`]). The probes only read
+//! files and send queries; they never change `/etc/resolv.conf`, systemd-resolved or the Node's split DNS.
 
 use std::{
     collections::BTreeSet,
@@ -19,7 +20,7 @@ use std::{
 use chrono::{SecondsFormat, Utc};
 use orbit_proto::state::{
     DnsObservation, DnsProbeObservation, DnsProbeOutcome, DnsResolutionObservation,
-    DnsResolverSource, ObservedUdpEndpoint, is_public_ip,
+    DnsResolverSource, NodeState, ObservedUdpEndpoint, is_public_ip,
 };
 
 use crate::executor::node_setup::{CommandOutput, Files, Host, Invocation, SystemHost};
@@ -519,6 +520,8 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const PRIVATE_NAME: &str = "hub.orbit";
 /// The fixed public name the host resolver must resolve.
 pub(super) const PUBLIC_NAME: &str = "example.com";
+/// The problem of a Node whose host resolver gets no address for [`PRIVATE_NAME`].
+const PRIVATE_UNRESOLVED: &str = "dns.private_unresolved";
 const WIREGUARD_DIR: &str = "/etc/wireguard";
 const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
 
@@ -550,11 +553,35 @@ impl ProbeTargets {
     }
 }
 
-/// Runs both probes on [`PROBE_INTERVAL`] and keeps the latest observation.
+/// What one run of the probes found.
+#[derive(Debug, Clone)]
+pub(super) struct Probed {
+    resolution: DnsResolutionObservation,
+    /// What the host resolver got for the private name; `None` when it was not asked.
+    host_private: Option<DnsProbeOutcome>,
+}
+
+impl Probed {
+    fn problem(&self) -> Option<&'static str> {
+        self.host_private
+            .is_some_and(|outcome| outcome != DnsProbeOutcome::Resolved)
+            .then_some(PRIVATE_UNRESOLVED)
+    }
+
+    /// Adds the probes to a state report: the resolution, and its problem beside the other DNS problems.
+    pub(super) fn report(self, state: &mut NodeState) {
+        if let (Some(problem), Some(dns)) = (self.problem(), &mut state.dns) {
+            dns.problems.push(problem.into());
+        }
+        state.dns_resolution = Some(self.resolution);
+    }
+}
+
+/// Runs the probes on [`PROBE_INTERVAL`] and keeps the latest observation.
 pub(super) struct Probes {
     targets: ProbeTargets,
     interval: Duration,
-    last: Option<(Instant, DnsResolutionObservation)>,
+    last: Option<(Instant, Probed)>,
 }
 
 impl Probes {
@@ -579,34 +606,36 @@ impl Probes {
     }
 
     /// Records the probe started at `at`; whether its facts differ from the previous probe's.
-    pub(super) fn record(&mut self, at: Instant, observed: DnsResolutionObservation) -> bool {
+    pub(super) fn record(&mut self, at: Instant, observed: Probed) -> bool {
         let changed = self.last.as_ref().is_none_or(|(_, previous)| {
-            serde_json::to_value(previous.facts()).ok()
-                != serde_json::to_value(observed.facts()).ok()
+            previous.problem() != observed.problem()
+                || serde_json::to_value(previous.resolution.facts()).ok()
+                    != serde_json::to_value(observed.resolution.facts()).ok()
         });
         self.last = Some((at, observed));
         changed
     }
 
     /// The latest observation, or `None` before the first probe.
-    pub(super) fn latest(&self) -> Option<DnsResolutionObservation> {
+    pub(super) fn latest(&self) -> Option<Probed> {
         self.last.as_ref().map(|(_, observed)| observed.clone())
     }
 }
 
-/// Asks the private name of the private resolver and the public name of the host resolver, each once.
-pub(super) fn probe(targets: &ProbeTargets) -> DnsResolutionObservation {
-    DnsResolutionObservation {
-        private: Some(probe_one(
-            private_resolver(targets),
-            &targets.private_name,
-            targets.timeout,
-        )),
-        public: Some(probe_one(
-            public_resolver(&targets.files),
-            &targets.public_name,
-            targets.timeout,
-        )),
+/// Asks the private name of the private resolver and the public name of the host resolver, each once. A Node with a
+/// private resolver asks its host resolver for the private name too; one without has no private names to resolve.
+pub(super) fn probe(targets: &ProbeTargets) -> Probed {
+    let private = private_resolver(targets);
+    let host = host_resolver(&targets.files);
+    let host_private = private
+        .and(host)
+        .and_then(|_| probe_one(host, &targets.private_name, targets.timeout).outcome);
+    Probed {
+        resolution: DnsResolutionObservation {
+            private: Some(probe_one(private, &targets.private_name, targets.timeout)),
+            public: Some(probe_one(host, &targets.public_name, targets.timeout)),
+        },
+        host_private,
     }
 }
 
@@ -672,7 +701,7 @@ fn private_resolver(targets: &ProbeTargets) -> Option<(DnsResolverSource, Socket
 }
 
 /// The host resolver applications use: the first usable nameserver in `/etc/resolv.conf`, stubs included.
-fn public_resolver(files: &Files) -> Option<(DnsResolverSource, SocketAddr)> {
+fn host_resolver(files: &Files) -> Option<(DnsResolverSource, SocketAddr)> {
     let text = read_resolv_conf(files)?;
     text.lines()
         .filter_map(|raw| {
@@ -1392,16 +1421,16 @@ Link 1 (lo)
     }
 
     #[test]
-    fn public_resolver_is_the_first_host_nameserver_including_stubs() {
+    fn host_resolver_is_the_first_host_nameserver_including_stubs() {
         let dir = tempfile::tempdir().unwrap();
         let t = targets(dir.path(), "orbit");
-        assert_eq!(public_resolver(&t.files), None);
+        assert_eq!(host_resolver(&t.files), None);
         write(
             &t.files.path(RESOLV_CONF_PATH),
             "# stub\nsearch lan\nnameserver 0.0.0.0\nnameserver 127.0.0.53\nnameserver 1.1.1.1\n",
         );
         assert_eq!(
-            public_resolver(&t.files),
+            host_resolver(&t.files),
             Some((
                 DnsResolverSource::HostResolver,
                 "127.0.0.53:53".parse().unwrap()
@@ -1427,7 +1456,7 @@ Link 1 (lo)
                 t.timeout,
             )),
             public: Some(probe_one(
-                public_resolver(&t.files),
+                host_resolver(&t.files),
                 &t.public_name,
                 t.timeout,
             )),
@@ -1445,6 +1474,8 @@ Link 1 (lo)
 
         // The composed probe with no private resolver reports it unknown (no query sent), never failed.
         let full = probe(&t);
+        assert_eq!(full.problem(), None);
+        let full = full.resolution;
         let p = full.private.unwrap();
         assert_eq!((p.source, p.resolver, p.outcome), (None, None, None));
         assert_eq!(
@@ -1459,6 +1490,46 @@ Link 1 (lo)
         assert!(!t.state.exists());
     }
 
+    /// The `dns` node's own zone answers `hub.orbit`, yet its host resolver never asks it: a problem, and only then.
+    #[test]
+    fn a_host_that_does_not_resolve_the_private_name_is_a_dns_problem() {
+        let problems = |rcode: u8, addresses: &'static [[u8; 4]], private_dns: bool| {
+            let (host, _h) = fake_server(move |_, q| {
+                Some(if String::from_utf8_lossy(q).contains("hub") {
+                    answer(q, rcode, addresses)
+                } else {
+                    answer(q, 0, &[[93, 184, 215, 14]])
+                })
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let t = targets(dir.path(), "orbit");
+            write(
+                &t.files.path(RESOLV_CONF_PATH),
+                &format!("nameserver {host}\n"),
+            );
+            if private_dns {
+                write(
+                    &t.state.join("vpn/dns.json"),
+                    r#"{"listen":"127.0.0.1","zone":{"records":{"hub.orbit":"10.6.0.2"},"suffixes":{},"requesters":{},"overrides":{}}}"#,
+                );
+            }
+            let mut state: NodeState = serde_json::from_value(serde_json::json!({
+                "node": "vpn", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "s",
+            }))
+            .unwrap();
+            state.dns = Some(DnsObservation::default());
+            probe(&t).report(&mut state);
+            let public = state.dns_resolution.unwrap().public.unwrap();
+            assert_eq!(public.outcome, Some(DnsProbeOutcome::Resolved));
+            state.dns.unwrap().problems
+        };
+        assert_eq!(problems(3, &[], true), [PRIVATE_UNRESOLVED]);
+        assert_eq!(problems(2, &[], true), [PRIVATE_UNRESOLVED]);
+        assert!(problems(0, &[[10, 6, 0, 2]], true).is_empty());
+        // A Node outside the VPN has no private names to resolve.
+        assert!(problems(3, &[], false).is_empty());
+    }
+
     #[test]
     fn probes_run_on_their_cadence_and_report_only_fact_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1466,13 +1537,16 @@ Link 1 (lo)
         let start = Instant::now();
         assert!(probes.due(start));
         assert_eq!(probes.latest(), None);
-        let read = |outcome, at: &str| DnsResolutionObservation {
-            private: Some(DnsProbeObservation {
-                outcome: Some(outcome),
-                observed_at: Some(at.into()),
-                ..DnsProbeObservation::default()
-            }),
-            public: None,
+        let read = |outcome, at: &str| Probed {
+            resolution: DnsResolutionObservation {
+                private: Some(DnsProbeObservation {
+                    outcome: Some(outcome),
+                    observed_at: Some(at.into()),
+                    ..DnsProbeObservation::default()
+                }),
+                public: None,
+            },
+            host_private: Some(DnsProbeOutcome::Resolved),
         };
         assert!(probes.record(
             start,
@@ -1490,6 +1564,7 @@ Link 1 (lo)
             probes
                 .latest()
                 .unwrap()
+                .resolution
                 .private
                 .unwrap()
                 .observed_at
@@ -1497,6 +1572,10 @@ Link 1 (lo)
             Some("2026-12-18T00:00:30Z")
         );
         assert!(probes.record(next, read(DnsProbeOutcome::Timeout, "2026-12-18T00:01:00Z")));
+        // So is a host that stops resolving the private name while everything else reads the same.
+        let mut unrouted = read(DnsProbeOutcome::Timeout, "2026-12-18T00:01:30Z");
+        unrouted.host_private = Some(DnsProbeOutcome::NxDomain);
+        assert!(probes.record(next, unrouted));
         assert!(PROBE_TIMEOUT <= Duration::from_secs(2));
     }
 }

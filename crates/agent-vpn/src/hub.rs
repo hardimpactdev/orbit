@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::host::{self, Host, is_key};
 use super::live::{self, Desired};
 use super::net::{Cidr, valid_name};
-use super::{keys, unit};
+use super::{keys, peer_dns, unit};
 
 /// One peer of the hub: a node (prod nodes included) or another WireGuard member.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -31,6 +31,10 @@ pub struct Input {
     pub address: Cidr,
     pub listen_port: NonZeroU16,
     pub peers: Vec<Peer>,
+    /// How the hub's own host resolves Orbit names, as every peer does. Absent (no single `dns` node, or an older Hub),
+    /// the host's resolver stays as it is.
+    #[serde(default)]
+    pub split_dns: Option<peer_dns::Policy>,
 }
 
 /// At most this many peers, so the hub file stays small.
@@ -60,6 +64,11 @@ impl Input {
             {
                 return Err(invalid(&format!("address of {}", peer.name)));
             }
+        }
+        if let Some(policy) = &self.split_dns {
+            policy
+                .validate()
+                .map_err(|error| invalid(&format!("split_dns: {error}")))?;
         }
         Ok(())
     }
@@ -219,6 +228,16 @@ pub fn converge(
         return Err("vpn.hub_peer_missing".into());
     }
 
+    // Last, so the peers have their tunnel whatever this host's resolver does.
+    let split_dns = input
+        .split_dns
+        .as_ref()
+        .map(|policy| {
+            peer_dns::require_uplink(host, policy)?;
+            peer_dns::converge(host, policy)
+        })
+        .transpose()?;
+
     Ok(json!({
         "interface": host.interface,
         "public_key": public_key,
@@ -240,6 +259,7 @@ pub fn converge(
             "removed": applied.removed,
             "unchanged": applied.unchanged,
         },
+        "split_dns": split_dns,
     }))
 }
 
@@ -270,6 +290,7 @@ pub fn remove(host: &Host, purge: bool) -> bool {
         tracing::warn!(%error, "could not remove Orbit's legacy wg-quick AppArmor rules");
     }
     let _ = host::remove(&host.config());
+    let _ = host::remove(&host.dns_link());
     let _ = host::remove(&forwarding_file(host));
     if purge {
         let _ = host::remove(&host.key());

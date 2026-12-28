@@ -421,11 +421,8 @@ pub(crate) fn converge_at(
     if public_key == input.hub.public_key {
         return Err("wireguard.input_invalid: hub.public_key is this node's own key".into());
     }
-    if let Some(dns) = &input.dns
-        && !peer_dns::has_uplink(host, &dns.server.to_string())
-    {
-        // Without a resolver off the tunnel, every public name would fail while the hub is down.
-        return Err("wireguard.peer_dns_uplink_missing".into());
+    if let Some(policy) = &input.dns {
+        peer_dns::require_uplink(host, policy)?;
     }
     let existing = host
         .kernel
@@ -465,25 +462,7 @@ pub(crate) fn converge_at(
     };
 
     let dns = match &input.dns {
-        Some(policy) => {
-            let changed = !peer_dns::live_matches(host, policy);
-            if changed && !peer_dns::apply(host, policy) {
-                return Err("wireguard.peer_dns_apply_failed".into());
-            }
-            let marker = peer_dns::marker(&host.interface, policy);
-            let marker_changed = host
-                .publish_private(&host.dns_link(), marker.as_bytes())
-                .map_err(|_| "wireguard.peer_dns_apply_failed")?;
-            if let Some(check) = &policy.check {
-                peer_dns::check(host, check)?;
-            }
-            json!({
-                "server": policy.server,
-                "domains": policy.sorted_domains(),
-                "changed": changed || marker_changed,
-                "checked": policy.check.is_some(),
-            })
-        }
+        Some(policy) => peer_dns::converge(host, policy)?,
         None => {
             if host.dns_link().exists() {
                 if !peer_dns::revert(host) {

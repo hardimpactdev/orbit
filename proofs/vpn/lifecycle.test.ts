@@ -183,6 +183,8 @@ socketserver.ThreadingTCPServer(("0.0.0.0", ${port}), Peer).serve_forever()'`,
         // The hub's resolver answers for the fleet, over the tunnel.
         await until("private names", 20, () => resolve("node-b", "node-c." + domain) === vpn("node-c"));
         expect(resolve("node-c", "node-b." + domain)).toBe(vpn("node-b"));
+        // The hub asks itself: its own processes resolve private names like any peer's.
+        expect(resolve(hub, "node-c." + domain)).toBe(vpn("node-c"));
         expect(node("node-b").dns_server).toBe(vpn(hub));
         await until("a healthy tunnel report", 45, () => node("node-b").wireguard.status === "ok");
         outcomes.push({ id: "traffic", lane: "N", status: "succeeded", code: "handshake" });

@@ -107,6 +107,10 @@ struct HubInput {
     /// Only for a hub that is the `dns` holder and has not reported `dns.converge`: the older agent's DNS path.
     #[serde(skip_serializing_if = "Option::is_none")]
     dns: Option<zone::Zone>,
+    /// The hub's own resolver policy, the one its peers get: the hub is no peer, so no other order carries it. Absent
+    /// while no single node holds `dns`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    split_dns: Option<PeerDns>,
 }
 
 #[derive(Serialize)]
@@ -494,6 +498,19 @@ async fn dns_owner() -> Result<store::DnsOwner, JobError> {
         .map_err(|error| JobError::coded(error.code(), error.message()))
 }
 
+/// The split DNS every node shares, the hub included: Orbit's `domains` at the `dns` holder's WireGuard address. `None`
+/// when that address is not in the VPN network.
+fn split_dns(hub: &Hub, owner: &store::DnsOwner, domains: Vec<String>) -> Option<PeerDns> {
+    let server = owner
+        .wireguard_ip
+        .filter(|address| hub.address.subnet.contains(address))?;
+    Some(PeerDns {
+        server,
+        domains,
+        check: None,
+    })
+}
+
 /// The fleet's shared policy. Its resolver is the default one, the `dns` holder's WireGuard address; a node's override
 /// is applied in [`peer_input`] only.
 fn peer_policy_with_domains(
@@ -501,10 +518,7 @@ fn peer_policy_with_domains(
     owner: &store::DnsOwner,
     domains: Vec<String>,
 ) -> Result<PeerPolicy, JobError> {
-    let Some(server) = owner
-        .wireguard_ip
-        .filter(|address| hub.address.subnet.contains(address))
-    else {
+    let Some(dns) = split_dns(hub, owner, domains) else {
         return Err(JobError::coded(
             "dns.owner_address_missing",
             format_args!(
@@ -525,11 +539,7 @@ fn peer_policy_with_domains(
             endpoint: hub.endpoint(),
             allowed_ips: hub.address.subnet.to_string(),
         },
-        dns: PeerDns {
-            server,
-            domains,
-            check: None,
-        },
+        dns,
     })
 }
 
@@ -768,13 +778,20 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
             "The VPN has too many peers or an address outside its network.",
         ));
     }
-    // The older agent's path: a hub that holds `dns` and has not reported `dns.converge` gets the zone here.
-    let carries_dns = dns_inside_vpn_converge(state, &hub.node.name).await?;
+    // The older agent's path: a hub that holds `dns` and has not reported `dns.converge` gets the zone here. Any other
+    // hub never serves the zone, so separate VPN and DNS owners stay separate.
+    let owner = store::active_dns_owner().await.map_err(db_err)?.ok();
+    let carries_dns = owner
+        .as_ref()
+        .is_some_and(|owner| owner.node == hub.node.name)
+        && !supports_dns_converge(state, &hub.node.name);
+    let split_dns = owner.and_then(|owner| split_dns(&hub, &owner, desired.domains));
     let input = params(HubInput {
         address: hub.address.to_string(),
         listen_port: hub.settings.listen_port,
         peers: desired.peers,
         dns: carries_dns.then_some(desired.zone),
+        split_dns,
     })?;
     let expected_dns = zone::expected_digest(action::VPN_CONVERGE, &input);
     let digest = digest(&input)?;
@@ -819,13 +836,6 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
     .map_err(db_err)?;
     out["hub"] = json!(hub.node.name);
     Ok(out)
-}
-
-/// Whether `vpn.converge` to `hub` carries the zone: only when the hub is the active `dns` holder and its agent has not
-/// reported `dns.converge`. Any other hub never serves the zone, so separate VPN and DNS owners stay separate.
-async fn dns_inside_vpn_converge(state: &AppState, hub: &str) -> Result<bool, JobError> {
-    let owner = store::active_dns_owner().await.map_err(db_err)?;
-    Ok(owner.is_ok_and(|owner| owner.node == hub) && !supports_dns_converge(state, hub))
 }
 
 /// Whether `node`'s agent said it carries out `dns.converge` ([`orbit_proto::DNS_CONVERGE_CAPABILITY`]), in its last

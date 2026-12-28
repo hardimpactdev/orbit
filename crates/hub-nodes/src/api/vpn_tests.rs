@@ -827,6 +827,8 @@ async fn separate_vpn_and_dns_owners_each_get_only_their_own_order(app: Applicat
         .unwrap();
     assert_eq!(hub.node, "vpn");
     assert!(hub.params.get("dns").is_none(), "{}", hub.params);
+    // The hub's host asks the `dns` node, like every peer.
+    assert_eq!(hub.params["split_dns"]["server"], "10.44.0.9");
     let dns: Vec<_> = runs
         .iter()
         .filter(|r| r.kind == action::DNS_CONVERGE)

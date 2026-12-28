@@ -1,4 +1,4 @@
-//! A peer's split DNS: only Orbit names go to the private DNS on the hub. Port of the old agent's
+//! A node's split DNS, the hub's own included: only Orbit names go to the private DNS. Port of the old agent's
 //! `apps/agent/src/commands/peer_dns.rs` (`usable`, `usable_uplink`, `has_uplink`) and of Orbit's `fleet.peer_dns`
 //! flow: the `<interface>.dns-link` marker, `resolvectl` on the WireGuard link with `default-route no`, and the check
 //! that a private name resolves through the link while a public one does not. The agent runs `resolvectl` itself, at
@@ -8,6 +8,7 @@ use std::{net::IpAddr, sync::LazyLock, time::Duration};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::host::Host;
 use super::net::valid_domain;
@@ -17,7 +18,7 @@ pub const MAX_DOMAINS: usize = 512;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Policy {
-    /// The private DNS server: the hub's WireGuard address.
+    /// The private DNS server: the `dns` node's address. On that node itself, its own address.
     pub server: IpAddr,
     /// The routing domains without `~`, such as `orbit` and `test`.
     pub domains: Vec<String>,
@@ -87,6 +88,36 @@ pub fn parse_marker(interface: &str, text: &str) -> Option<Policy> {
     Some(policy)
 }
 
+/// Puts `policy` in effect on the live link and in the marker the boot unit applies, then runs its check.
+pub fn converge(host: &Host, policy: &Policy) -> Result<Value, String> {
+    let changed = !live_matches(host, policy);
+    if changed && !apply(host, policy) {
+        return Err("wireguard.peer_dns_apply_failed".into());
+    }
+    let marker = marker(&host.interface, policy);
+    let marker_changed = host
+        .publish_private(&host.dns_link(), marker.as_bytes())
+        .map_err(|_| "wireguard.peer_dns_apply_failed")?;
+    if let Some(names) = &policy.check {
+        check(host, names)?;
+    }
+    Ok(json!({
+        "server": policy.server,
+        "domains": policy.sorted_domains(),
+        "changed": changed || marker_changed,
+        "checked": policy.check.is_some(),
+    }))
+}
+
+/// Refuses a policy on a node without a resolver off the tunnel: every public name would fail with the private DNS.
+pub fn require_uplink(host: &Host, policy: &Policy) -> Result<(), String> {
+    if has_uplink(host, &policy.server.to_string()) {
+        Ok(())
+    } else {
+        Err("wireguard.peer_dns_uplink_missing".into())
+    }
+}
+
 /// Drops the link's DNS settings.
 pub fn revert(host: &Host) -> bool {
     host.succeeds("resolvectl", &["revert", &host.interface])
@@ -135,7 +166,7 @@ pub fn usable_uplink(listing: &str, interface: &str, private: &str) -> bool {
     })
 }
 
-pub fn has_uplink(host: &Host, private: &str) -> bool {
+fn has_uplink(host: &Host, private: &str) -> bool {
     host.read_bounded(Duration::from_secs(5), "resolvectl", &["dns"])
         .is_some_and(|listing| usable_uplink(&listing, &host.interface, private))
 }
