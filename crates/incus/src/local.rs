@@ -21,6 +21,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::api::{Answer, NodeSystem, WaitError, API_FAILED, TIMEOUT};
 use crate::exec::{encoded, names, Executed};
+use crate::kept::{control_header, zfs_header, KeptSnapshot};
 use crate::{Failure, DEFAULT_SOCKET};
 
 /// The Node's own Incus, behind its default socket or the one a test names.
@@ -987,7 +988,8 @@ impl Local {
     }
 
     /// Transfers a custom volume and its snapshots between two operations on this daemon.
-    /// Both operations share one deadline, including the four WebSocket handshakes.
+    /// Both operations share one deadline, including the four WebSocket handshakes. The receiver keeps the snapshots
+    /// `kept` although the source has none of them.
     ///
     /// # Errors
     /// Returns an error if either operation fails, the bridge fails or the deadline expires.
@@ -997,6 +999,7 @@ impl Local {
         pool: &str,
         source: &str,
         receiver: &Value,
+        kept: &[KeptSnapshot],
         deadline: Instant,
     ) -> Result<(), Failure> {
         let name = receiver["name"].as_str().unwrap_or_default();
@@ -1015,7 +1018,7 @@ impl Local {
         let sink = self
             .migration_sink(&path, receiver, deadline)
             .inspect_err(|_| self.cancel_migration(&offer.0))?;
-        self.bridge_volumes(&offer, &sink, deadline)
+        self.bridge_volumes(&offer, &sink, kept, deadline)
     }
 
     fn cancel_migration(&self, operation: &str) {
@@ -1027,6 +1030,7 @@ impl Local {
         &self,
         source: &Migration,
         target: &Migration,
+        kept: &[KeptSnapshot],
         deadline: Instant,
     ) -> Result<(), Failure> {
         // A synchronous executor may already be inside Tokio. The scoped runtime
@@ -1041,7 +1045,7 @@ impl Local {
                     runtime.block_on(async {
                         tokio::time::timeout_at(
                             deadline.into(),
-                            self.transfer(source, target, deadline),
+                            self.transfer(source, target, kept, deadline),
                         )
                         .await
                         .map_err(|_| Failure::new(TIMEOUT, "local volume migration timed out"))?
@@ -1062,6 +1066,7 @@ impl Local {
         &self,
         source: &Migration,
         target: &Migration,
+        kept: &[KeptSnapshot],
         deadline: Instant,
     ) -> Result<(), Failure> {
         let server = self.server.until(deadline);
@@ -1108,7 +1113,13 @@ impl Local {
         tokio::pin!(completed);
         tokio::select! {
             result = &mut completed => result,
-            _ = async { tokio::join!(bridge_channel(control), bridge_channel(fs)) } => completed.await,
+            _ = async {
+                tokio::join!(
+                    bridge_channel(control, 1, |m| Some(control_header(m, kept))),
+                    // The index header, then the ZFS header. Streams follow.
+                    bridge_channel(fs, 2, |m| zfs_header(m, kept)),
+                )
+            } => completed.await,
         }
     }
 }
@@ -1148,17 +1159,30 @@ async fn migration_socket(
         .map_err(|_| bridge_error())
 }
 
-async fn bridge_channel((mut a, mut b): (VolumeSocket, VolumeSocket)) {
+/// Forwards both directions. `edit` may replace each of the source's first `headers` binary messages.
+async fn bridge_channel(
+    (mut source, mut target): (VolumeSocket, VolumeSocket),
+    mut headers: usize,
+    edit: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) {
     use futures::{SinkExt as _, StreamExt as _};
     loop {
-        let (message, to) = tokio::select! {
-            m = a.next() => (m, &mut b),
-            m = b.next() => (m, &mut a),
+        let (message, to, sent) = tokio::select! {
+            m = source.next() => (m, &mut target, true),
+            m = target.next() => (m, &mut source, false),
         };
         // Incus may drop a stream at EOF. Only the two operation receipts prove success.
-        let Some(Ok(message)) = message else { return };
+        let Some(Ok(mut message)) = message else {
+            return;
+        };
         if message.is_close() {
             return;
+        }
+        if sent && message.is_binary() && headers > 0 {
+            headers -= 1;
+            if let Some(edited) = edit(message.as_payload()) {
+                message = tokio_websockets::Message::binary(edited);
+            }
         }
         if (message.is_binary() || message.is_text()) && to.send(message).await.is_err() {
             return;
