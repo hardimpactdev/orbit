@@ -15,21 +15,36 @@ sequenceDiagram
     T->>G: Signed installation webhook<br/>installation · installation_repositories
     G->>D: Purge removed projects' projections immediately<br/>pr_sources · pull_requests · detail cache
     G-->>T: 200 Synced (access fenced before reply)
-  else signed PR, check, review, or comment webhook
-    T-)G: Post-record webhook hint<br/>repository ID · PR number or head SHA
+  else signed PR, check, review, comment, or push webhook
+    T-)G: Post-record webhook hint<br/>repository ID · PR number or head SHA · what can have changed
     %%> What it does:
     %%> - runs only after HMAC verification, delivery handling, and GUID recording
     %%> - never blocks, retries, or changes the webhook reply
-    %%> - resolves every completed check_run whatever its result, requested/completed check_suite, and status head SHAs through the head_sha index
+    %%> - takes every created, rerequested, or completed check_run whatever its result, every requested, rerequested, or completed check_suite, and every status
+    %%> - resolves a head SHA through the head_sha index
+    %%> - a push to a branch finds that branch's open PRs at the head it moved away from; another branch or a tag at the same commit finds none
+    %%> What can have changed, each with the ones before it:
+    %%> - checks: check_run, check_suite, status
+    %%> - discussion: reviews, threads, comments, and every other pull_request action
+    %%> - revision: opened, reopened, synchronize, a changed base, and push
     Note over G: Wait out the pull request's 5-second window<br/>all its hints become one read
     %%> Window:
-    %%> - the first hint opens it and later hints do not extend it
+    %%> - the first hint opens it and later hints do not extend it; the widest change wins
     %%> - finds its projects by repository ID, and by name for a project that never synced
-    %%> - a hint that arrives after the read started opens the next one, so the last event is never lost
+    %%> - a read answers every hint that arrived before it began and is about the PR, by its number or by the head the read finds, so a push and the checks of its new head share one read
+    %%> - a summary read that fails answers the hints that the stored row matches, a push to its branch included, and is tried again after 5 seconds, then after twice as long each time until the safety sync takes over
+    %%> - until a read succeeds, the PR is also found by the head that its last webhook named, whatever the row says
+    %%> - a head SHA that no webhook named for it finds it only with the read that learns the head, which evicts every view
+    %%> - a head that several PRs share stays hinted for those not read yet
+    %%> - a hint that arrives after the read started gets the next one, so the last event is never lost
   else Hub startup or 10-minute safety tick
     T-)G: Reconcile all tracked GitHub App projects<br/>hints never delay or restart the tick
   else manual refresh or a personal GitHub write
     T-)G: Reconcile all projects, one project, or one PR at once<br/>POST /api/v1/pull-requests/refresh
+  else a rate limit refused a reader one view
+    T-)G: Publish pull_request.invalidated when the limit ends<br/>no webhook would tell the reader
+    %%> - each limit keeps its own time, whatever other work runs before it
+    %%> - nothing changed, so nothing is read or evicted for it
   end
   opt project paused by a rate limit
     Note over G: Hold the project's safety sync and hinted reads<br/>until the retry time, then run them
@@ -53,5 +68,15 @@ sequenceDiagram
     %%> - `passed` counts success, neutral and skipped; `total` counts every check run and commit status
     %%> - an empty rollup means no checks and clears the stored ones
     %%> - a rollup missing from a partial answer keeps the stored state and counts of the same head commit, and clears them for a new one; it never purges
-    G->>D: Upsert rows & publish one opaque pull_request.invalidated per pass<br/>only when a stored value changed, a count alone included
+    G->>D: Upsert rows & learn what changed<br/>a count alone included
+    Note over G: Evict the cached views the change can alter<br/>for a hinted PR even when its row stayed the same
+    %%> Views:
+    %%> - checks evict the detail
+    %%> - discussion also evicts the activity and every viewer's overlay
+    %%> - revision also evicts the diff; the diff of a named commit never changes
+    %%> - a view read that began before the eviction still answers its own readers, and no later one
+    %%> - a hint stands even when the summary read fails; the later read that repairs the row is announced for the list and evicts only what was not announced yet, which is every view when it finds another head than the last webhook before that announcement named
+    G-)T: Publish one opaque pull_request.invalidated<br/>for all hinted PRs together · for a full sync that answered hints · for the other full syncs together
+    %%> - hinted PRs go before a full sync and between two of its projects, so it never delays them
+    %%> - a refresh or full sync is announced only when a stored value changed
   end

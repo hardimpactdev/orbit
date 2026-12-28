@@ -392,13 +392,21 @@ async fn show(
     let api = state.github_api.as_ref();
     let detail_cache = observer.detail_cache();
 
+    // A reader that a rate limit turned away is woken once the limit ends.
+    let refused = |error: PrReadError| {
+        if let PrReadError::RateLimited(retry_at) = error {
+            observer.wake_readers(retry_at);
+        }
+        map_pr_error(error)
+    };
+
     let mut payload = match view {
         "detail" => fetch_pr_detail(&read_cache, detail_cache, api, project.id, &repo, number)
             .await
-            .map_err(map_pr_error)?,
+            .map_err(refused)?,
         "activity" => fetch_pr_activity(&read_cache, detail_cache, api, project.id, &repo, number)
             .await
-            .map_err(map_pr_error)?,
+            .map_err(refused)?,
         "diff" => fetch_pr_diff(
             &read_cache,
             detail_cache,
@@ -412,7 +420,7 @@ async fn show(
             },
         )
         .await
-        .map_err(map_pr_error)?,
+        .map_err(refused)?,
         "file_contents" => fetch_pr_file_contents(
             &read_cache,
             api,
@@ -426,7 +434,7 @@ async fn show(
             },
         )
         .await
-        .map_err(map_pr_error)?,
+        .map_err(refused)?,
         other => {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -451,29 +459,30 @@ async fn show(
 
     let (viewer_login, can_write, profile_id) =
         caller_viewer_summary(caller.as_ref().map(|Extension(c)| c)).await?;
-    if view == "detail"
-        && can_write
+    if view == "activity"
+        && let Some(ref login) = viewer_login
+    {
+        apply_viewer_login_to_activity(&mut payload, login);
+    }
+    if can_write
+        && matches!(view, "detail" | "activity")
         && let Ok(resolved) =
             resolve_user_token(&state.locks, api, profile_id, prefer_personal, Utc::now()).await
     {
-        writes::apply_viewer_overlay(api, &resolved.token, &repo, number, &mut payload).await;
-    } else if view == "activity" {
-        if let Some(ref login) = viewer_login {
-            apply_viewer_login_to_activity(&mut payload, login);
+        let viewer = writes::ViewerRead {
+            cache: detail_cache,
+            api,
+            token: &resolved.token,
+            project_id: project.id,
+            repository: &repo,
+            number,
+        };
+        if view == "detail" {
+            writes::apply_viewer_overlay(&viewer, &mut payload).await
+        } else {
+            writes::apply_activity_viewer_overlay(&viewer, &mut payload).await
         }
-        if can_write
-            && let Ok(resolved) =
-                resolve_user_token(&state.locks, api, profile_id, prefer_personal, Utc::now()).await
-        {
-            writes::apply_activity_viewer_overlay(
-                api,
-                &resolved.token,
-                &repo,
-                number,
-                &mut payload,
-            )
-            .await;
-        }
+        .map_err(refused)?;
     }
 
     Ok(data(HubPullRequestViewResponse {

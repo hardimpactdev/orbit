@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use laravel::http::client::{self, FakeResponse, HttpFake, Request};
 use orbit_hub_core::{
     db::{self, github_auth, projects},
@@ -194,6 +194,8 @@ struct Remote {
     title: String,
     /// The next write answers with this status and message.
     refusal: Option<(u16, String)>,
+    /// The next such call answers with this rate limit.
+    limited: Option<(String, FakeResponse)>,
 }
 
 /// A fake GitHub behind the Hub's HTTP client, with the App installed on every repository, and a Project `shop` on
@@ -215,6 +217,7 @@ impl GitHub {
             draft: false,
             title: "Add a cart".into(),
             refusal: None,
+            limited: None,
         }));
         let answering = Arc::clone(&remote);
         let http = client::fake()
@@ -254,6 +257,31 @@ impl GitHub {
             .lock()
             .expect("no test panics while it holds the fake GitHub")
             .refusal = Some((status, message.into()));
+    }
+
+    /// Makes GitHub answer the next `call`, named as in [`Sent::call`], with a rate limit of one minute.
+    pub fn limit_next(&self, call: impl Into<String>) {
+        let answer = refused(429, "API rate limit exceeded").header("retry-after", "60");
+        self.limit(call.into(), answer);
+    }
+
+    /// Makes GitHub answer the next GraphQL `call` as it does once a user's points are spent: 200 with an error, and the
+    /// time of the `reset` in a header.
+    pub fn exhaust_next(&self, call: impl Into<String>, reset: DateTime<Utc>) {
+        let answer = ok(json!({"errors": [
+            {"type": "RATE_LIMITED", "message": "API rate limit already exceeded for user ID 4002."},
+        ]}))
+        .header("x-ratelimit-limit", "5000")
+        .header("x-ratelimit-remaining", "0")
+        .header("x-ratelimit-reset", &reset.timestamp().to_string());
+        self.limit(call.into(), answer);
+    }
+
+    fn limit(&self, call: String, answer: FakeResponse) {
+        self.remote
+            .lock()
+            .expect("no test panics while it holds the fake GitHub")
+            .limited = Some((call, answer));
     }
 }
 
@@ -382,6 +410,9 @@ impl Remote {
         if !accepted {
             return refused(401, "Bad credentials");
         }
+        if let Some((_, answer)) = self.limited.take_if(|(limited, _)| *limited == call) {
+            return answer;
+        }
         let full: Value = request.json().unwrap_or(Value::Null);
         let query = full["query"].as_str().unwrap_or_default();
         if (query.starts_with("mutation") || !(graphql || app_read))
@@ -393,7 +424,7 @@ impl Remote {
             return if app_read {
                 self.projection(&call, &body)
             } else {
-                self.graphql(query, &body)
+                self.graphql(query, &body, &bearer)
             };
         }
         let (method, path) = call.split_once(' ').expect("a method and a path");
@@ -441,7 +472,7 @@ impl Remote {
     }
 
     /// A GraphQL query or mutation with a user token.
-    fn graphql(&mut self, query: &str, variables: &Value) -> FakeResponse {
+    fn graphql(&mut self, query: &str, variables: &Value, bearer: &str) -> FakeResponse {
         if query.contains("pullRequest(number: $number)") {
             let number = &variables["number"];
             if *number != PULL && *number != FORK_PULL {
@@ -452,7 +483,8 @@ impl Remote {
             }
             let fork = *number == FORK_PULL;
             let head = if fork { "contributor/shop" } else { REPOSITORY };
-            return ok(json!({"data": {"repository": {
+            let login = viewer(bearer).map(|(login, _)| login);
+            return ok(json!({"data": {"viewer": {"login": login}, "repository": {
                 "nameWithOwner": REPOSITORY,
                 "pullRequest": {
                     "id": format!("PR_{number}"), "headRefOid": HEAD_SHA, "headRefName": "feat/cart",
@@ -499,9 +531,14 @@ impl Remote {
             variables["owner"].as_str().expect("an owner"),
             variables["name"].as_str().expect("a name")
         );
+        let number = if variables["number"] == FORK_PULL {
+            FORK_PULL
+        } else {
+            PULL
+        };
         let pull = json!({
-            "id": format!("PR_{PULL}"), "number": PULL, "title": self.title, "state": self.state,
-            "isDraft": self.draft, "url": format!("https://github.com/{name}/pull/{PULL}"),
+            "id": format!("PR_{number}"), "number": number, "title": self.title, "state": self.state,
+            "isDraft": self.draft, "url": format!("https://github.com/{name}/pull/{number}"),
             "headRefName": "feat/cart", "headRefOid": HEAD_SHA, "baseRefName": "main", "baseRefOid": BASE_SHA,
             "createdAt": "2026-12-24T10:00:00Z", "updatedAt": "2026-12-24T10:00:00Z",
         });
@@ -519,7 +556,9 @@ impl Remote {
                     "nodes": if listed { vec![pull] } else { Vec::new() },
                 });
             }
-            "OrbitInstallationPrSummary" | "OrbitInstallationPrDetail" => {
+            "OrbitInstallationPrSummary"
+            | "OrbitInstallationPrDetail"
+            | "OrbitInstallationPrActivity" => {
                 repository["pullRequest"] = pull;
             }
             _ => panic!("the fake GitHub does not know {call}"),

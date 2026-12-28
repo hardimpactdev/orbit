@@ -5,14 +5,23 @@ use std::collections::HashMap;
 
 use laravel::http::client::reqwest::{Method, StatusCode};
 use orbit_github_pr::{
-    graphql::user::{PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY, PULL_REQUEST_VIEWER_OVERLAY},
+    graphql::{
+        GraphQlOperation,
+        user::{PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY, PULL_REQUEST_VIEWER_OVERLAY},
+    },
     normalize::{array, encode_component, nodes, text},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{MAX_GRAPHQL_ERROR_SUMMARY_CHARS, sanitize_diagnostic_text};
-use crate::github::{BODY_LIMIT, Repository, request, request_with_accept, send_bounded};
+use super::cache::{DetailCache, View, Viewer};
+use super::{
+    MAX_GRAPHQL_ERROR_SUMMARY_CHARS, PrReadError, graphql_rate_limited, parse_rate_limit,
+    rate_limited, sanitize_diagnostic_text, unanswered,
+};
+use crate::github::{
+    Answer, BODY_LIMIT, Repository, request, request_with_accept, send_bounded, send_checked,
+};
 
 #[derive(Debug, Clone)]
 pub enum PrWriteError {
@@ -47,6 +56,11 @@ async fn user_graphql(
     let answer = send_bounded(req, BODY_LIMIT)
         .await
         .map_err(|_| PrWriteError::Unavailable("GitHub GraphQL request failed.".to_owned()))?;
+    user_graphql_data(&answer)
+}
+
+/// The `data` of an answer to [`user_graphql`], or why GitHub gave none.
+fn user_graphql_data(answer: &Answer) -> Result<Value, PrWriteError> {
     map_status_error(
         answer.status(),
         &answer.json::<Value>().unwrap_or(Value::Null),
@@ -122,42 +136,88 @@ fn map_status_error(status: StatusCode, body: &Value) -> Result<(), PrWriteError
     })
 }
 
-/// Fetches the viewer-specific permission overlay (`PULL_REQUEST_VIEWER_OVERLAY`) and merges it
-/// onto a viewer-free `detail` JSON payload when the caller has write permission.
-pub async fn apply_viewer_overlay(
-    api: &str,
-    token: &str,
-    repo: &Repository,
-    number: i64,
-    detail: &mut Value,
-) {
-    let data = match user_graphql(
-        api,
-        token,
-        PULL_REQUEST_VIEWER_OVERLAY.query,
-        json!({
-            "owner": repo.owner,
-            "name": repo.name,
-            "number": number,
-        }),
-    )
-    .await
-    {
-        Ok(data) => data,
-        Err(err) => {
-            let safe_error =
-                sanitize_diagnostic_text(&err.to_string(), MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
-            tracing::warn!(
-                owner = %repo.owner,
-                repo = %repo.name,
-                number,
-                error = %safe_error,
-                "PR viewer overlay GraphQL failed; serving read-only detail"
-            );
-            return;
+/// What one GitHub user sees of a pull request beyond its viewer-free views, read with that user's own token.
+pub struct ViewerRead<'a> {
+    pub cache: &'a DetailCache,
+    pub api: &'a str,
+    pub token: &'a str,
+    pub project_id: i64,
+    pub repository: &'a Repository,
+    pub number: i64,
+}
+
+impl ViewerRead<'_> {
+    /// The overlay `operation` reads, shared by this user's readers as `view`. `None` when GitHub gave none, which leaves
+    /// the view read-only. Only a rate limit is an error: it passes, so the reader must learn of it.
+    async fn overlay(
+        &self,
+        view: View,
+        operation: GraphQlOperation,
+    ) -> Result<Option<Value>, PrReadError> {
+        let overlay = self
+            .cache
+            .read(self.project_id, self.number, view, || self.fetch(operation))
+            .await;
+        match overlay {
+            Ok(data) => Ok(Some(data)),
+            Err(error @ PrReadError::RateLimited(_)) => Err(error),
+            Err(_) => Ok(None),
         }
-    };
-    merge_viewer_overlay(detail, &data);
+    }
+
+    async fn fetch(&self, operation: GraphQlOperation) -> Result<Value, PrReadError> {
+        let request = request(Method::POST, self.api, "/graphql")
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(json!({"query": operation.query, "variables": {
+                "owner": self.repository.owner,
+                "name": self.repository.name,
+                "number": self.number,
+            }}));
+        let read = async {
+            let answer = send_checked(request, BODY_LIMIT)
+                .await
+                .map_err(|error| unanswered(&error, "GitHub GraphQL request failed."))?;
+            if let Some(limited) = rate_limited(&answer) {
+                return Err(limited);
+            }
+            let body: Value = answer.json().unwrap_or(Value::Null);
+            if graphql_rate_limited(array(body.get("errors"))) {
+                return Err(PrReadError::RateLimited(parse_rate_limit(answer.headers())));
+            }
+            user_graphql_data(&answer).map_err(|error| PrReadError::Unavailable(error.to_string()))
+        };
+        read.await.inspect_err(|error| {
+            let reason = match error {
+                PrReadError::Unavailable(message) => message.as_str(),
+                _ => "GitHub rate limit reached",
+            };
+            tracing::warn!(
+                operation = operation.name,
+                owner = %self.repository.owner,
+                repo = %self.repository.name,
+                number = self.number,
+                error = %sanitize_diagnostic_text(reason, MAX_GRAPHQL_ERROR_SUMMARY_CHARS),
+                "PR viewer overlay GraphQL failed"
+            );
+        })
+    }
+}
+
+/// Merges the caller's permissions (`PULL_REQUEST_VIEWER_OVERLAY`) onto a viewer-free `detail` JSON payload. Without
+/// them the detail stays read-only.
+///
+/// # Errors
+///
+/// [`PrReadError::RateLimited`] when GitHub limits this user.
+pub async fn apply_viewer_overlay(
+    viewer: &ViewerRead<'_>,
+    detail: &mut Value,
+) -> Result<(), PrReadError> {
+    let view = View::DetailViewer(Viewer::of(viewer.token));
+    if let Some(data) = viewer.overlay(view, PULL_REQUEST_VIEWER_OVERLAY).await? {
+        merge_viewer_overlay(detail, &data);
+    }
+    Ok(())
 }
 
 /// Pure merge of a `PULL_REQUEST_VIEWER_OVERLAY` GraphQL `data` payload onto a canonical flat
@@ -355,42 +415,24 @@ fn apply_reaction_flags(
     }
 }
 
-/// Fetches the viewer's reaction state (`PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY`) and merges it
-/// onto a caller-local clone of cached `activity` JSON without mutating `DetailCache`.
+/// Merges the caller's reactions (`PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY`) onto a caller-local clone of cached
+/// `activity` JSON. Without them the reactions stay matched by login.
+///
+/// # Errors
+///
+/// [`PrReadError::RateLimited`] when GitHub limits this user.
 pub async fn apply_activity_viewer_overlay(
-    api: &str,
-    token: &str,
-    repo: &Repository,
-    number: i64,
+    viewer: &ViewerRead<'_>,
     activity: &mut Value,
-) {
-    let data = match user_graphql(
-        api,
-        token,
-        PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY.query,
-        json!({
-            "owner": repo.owner,
-            "name": repo.name,
-            "number": number,
-        }),
-    )
-    .await
-    {
-        Ok(data) => data,
-        Err(err) => {
-            let safe_error =
-                sanitize_diagnostic_text(&err.to_string(), MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
-            tracing::warn!(
-                owner = %repo.owner,
-                repo = %repo.name,
-                number,
-                error = %safe_error,
-                "PR activity viewer overlay GraphQL failed; using login-matched reaction state"
-            );
-            return;
-        }
-    };
-    merge_activity_viewer_overlay(activity, &data);
+) -> Result<(), PrReadError> {
+    let view = View::ActivityViewer(Viewer::of(viewer.token));
+    let overlay = viewer
+        .overlay(view, PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY)
+        .await?;
+    if let Some(data) = overlay {
+        merge_activity_viewer_overlay(activity, &data);
+    }
+    Ok(())
 }
 
 /// Pure merge of a `PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY` GraphQL `data` payload onto a cloned

@@ -28,7 +28,7 @@ use crate::github::{self, Credentials, GitHubError, user_auth::OAUTH_CALLBACK_UR
 mod actions_hints;
 mod deploy_events;
 mod merge_events;
-mod pr_hints;
+pub(crate) mod pr_hints;
 mod webhook_management;
 
 use webhook_management::refresh_webhook_events;

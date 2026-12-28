@@ -1,12 +1,9 @@
 //! Viewer-free GitHub pull request reads through the installed GitHub App (`ReadCache`),
 //! normalizing all responses via `orbit-github-pr`.
 
+mod cache;
 pub mod observe;
 pub mod writes;
-
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use laravel::http::client::reqwest::{Method, StatusCode};
@@ -21,11 +18,13 @@ use orbit_github_pr::{
     wire::{PullRequestActor, PullRequestLabel, PullRequestState},
 };
 use serde_json::{Value, json};
-use tokio::time::Instant;
+
+pub use cache::DetailCache;
+use cache::View;
 
 use super::read_cache::{Permission, ReadCache};
 use super::{
-    BODY_LIMIT, GitHubError, Repository, TokenError, request_with_accept, send_bounded,
+    Answer, BODY_LIMIT, GitHubError, Repository, TokenError, request_with_accept, send_bounded,
     send_checked,
 };
 use crate::db::pull_requests::UpsertPullRequest;
@@ -34,10 +33,6 @@ use crate::db::pull_requests::UpsertPullRequest;
 const DIFF_BODY_LIMIT: usize = 8 * 1024 * 1024;
 /// Single file expansion cap (1 MiB, matching Conn's `diff_file_contents`).
 const FILE_BODY_LIMIT: usize = 1024 * 1024;
-/// Short TTL for in-memory PR detail/activity/diff cache entries.
-const DETAIL_CACHE_TTL: Duration = Duration::from_secs(45);
-/// Maximum cached PR view entries kept in RAM.
-const DETAIL_CACHE_MAX: usize = 128;
 /// Maximum number of GraphQL error messages joined into a surfaced error summary.
 const MAX_GRAPHQL_ERROR_MESSAGES: usize = 3;
 /// Maximum character length of a surfaced GraphQL error summary.
@@ -56,92 +51,6 @@ pub enum PrReadError {
     RateLimited(Option<DateTime<Utc>>),
     /// Upstream GitHub error or timeout.
     Unavailable(String),
-}
-
-/// Bounded short-TTL in-memory cache for expensive viewer-free PR views (detail, activity, diff).
-#[derive(Clone, Default)]
-pub struct DetailCache {
-    entries: Arc<Mutex<HashMap<CacheKey, CacheEntry>>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    project_id: i64,
-    number: i64,
-    view: String,
-    qualifier: String,
-}
-
-#[derive(Clone)]
-struct CacheEntry {
-    value: Value,
-    expires_at: Instant,
-}
-
-impl DetailCache {
-    /// Reads a fresh cached view if present.
-    pub fn get(&self, project_id: i64, number: i64, view: &str, qualifier: &str) -> Option<Value> {
-        let now = Instant::now();
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = CacheKey {
-            project_id,
-            number,
-            view: view.to_owned(),
-            qualifier: qualifier.to_owned(),
-        };
-        if let Some(entry) = map.get(&key) {
-            if now < entry.expires_at {
-                return Some(entry.value.clone());
-            }
-            map.remove(&key);
-        }
-        None
-    }
-
-    /// Stores a view value under the short TTL, evicting expired/oldest entries if full.
-    pub fn insert(&self, project_id: i64, number: i64, view: &str, qualifier: &str, value: Value) {
-        let now = Instant::now();
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, v| now < v.expires_at);
-        if map.len() >= DETAIL_CACHE_MAX
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-        map.insert(
-            CacheKey {
-                project_id,
-                number,
-                view: view.to_owned(),
-                qualifier: qualifier.to_owned(),
-            },
-            CacheEntry {
-                value,
-                expires_at: now + DETAIL_CACHE_TTL,
-            },
-        );
-    }
-
-    /// Evicts cached views for one PR.
-    pub fn invalidate_pr(&self, project_id: i64, number: i64) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|k, _| !(k.project_id == project_id && k.number == number));
-    }
-
-    /// Evicts all cached views for one project.
-    pub fn invalidate_project(&self, project_id: i64) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|k, _| k.project_id != project_id);
-    }
-
-    /// Evicts every cached view (e.g. on installation change).
-    pub fn clear(&self) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.clear();
-    }
 }
 
 /// A token for a pull request read. GitHub refuses to mint a grant the installation did not accept, which looks the same
@@ -224,6 +133,33 @@ fn parse_rate_limit(
     None
 }
 
+/// The rate limit an answer carries, from the shared client or from its own status and headers.
+fn rate_limited(answer: &Answer) -> Option<PrReadError> {
+    if let Some(limit) = answer.rate_limit() {
+        return Some(PrReadError::RateLimited(Some(limit.retry_at)));
+    }
+    let retry_at = parse_rate_limit(answer.headers());
+    let status = answer.status();
+    (status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN && retry_at.is_some()))
+    .then_some(PrReadError::RateLimited(retry_at))
+}
+
+/// Whether GitHub answered a GraphQL operation with a rate limit in its `errors`.
+fn graphql_rate_limited(errors: &[Value]) -> bool {
+    errors
+        .iter()
+        .any(|e| matches!(text(e, "type"), "RATE_LIMITED" | "MAX_NODE_LIMIT_EXCEEDED"))
+}
+
+/// Maps a request GitHub did not answer; `message` describes any failure but a rate limit.
+fn unanswered(error: &ApiError, message: &str) -> PrReadError {
+    match error {
+        ApiError::RateLimited(limit) => PrReadError::RateLimited(Some(limit.retry_at)),
+        _ => PrReadError::Unavailable(message.to_owned()),
+    }
+}
+
 /// Redacts credentials, collapses whitespace to a single line, and caps character length.
 ///
 /// Always redacts *before* truncation so a cut can never split a secret below its pattern threshold.
@@ -295,20 +231,14 @@ async fn execute_graphql(
     let req = request_with_accept(Method::POST, api, "/graphql", "application/json")
         .header("Authorization", format!("Bearer {token}"))
         .json(&body);
-    let answer = send_checked(req).await.map_err(|error| match error {
-        ApiError::RateLimited(limit) => PrReadError::RateLimited(Some(limit.retry_at)),
-        _ => PrReadError::Unavailable("GitHub GraphQL request failed.".into()),
-    })?;
+    let answer = send_checked(req, BODY_LIMIT)
+        .await
+        .map_err(|error| unanswered(&error, "GitHub GraphQL request failed."))?;
 
-    if let Some(limit) = answer.rate_limit() {
-        return Err(PrReadError::RateLimited(Some(limit.retry_at)));
+    if let Some(limited) = rate_limited(&answer) {
+        return Err(limited);
     }
     let status = answer.status();
-    if status == StatusCode::TOO_MANY_REQUESTS
-        || (status == StatusCode::FORBIDDEN && parse_rate_limit(answer.headers()).is_some())
-    {
-        return Err(PrReadError::RateLimited(parse_rate_limit(answer.headers())));
-    }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         read_cache.forget(repository);
         return Err(PrReadError::NotAuthorized(
@@ -330,10 +260,7 @@ async fn execute_graphql(
     {
         partial = true;
         let summary_msg = summarize_graphql_errors(errors);
-        let is_rate_limited = errors
-            .iter()
-            .any(|e| matches!(text(e, "type"), "RATE_LIMITED" | "MAX_NODE_LIMIT_EXCEEDED"));
-        if is_rate_limited {
+        if graphql_rate_limited(errors) {
             tracing::warn!(
                 operation = operation.name,
                 owner = %repository.owner,
@@ -855,7 +782,7 @@ pub(crate) fn normalize_pr_detail(
     Ok(detail)
 }
 
-/// Fetches viewer-free pull request detail (cached for 45s in `DetailCache`).
+/// Fetches viewer-free pull request detail (cached in `DetailCache`).
 pub async fn fetch_pr_detail(
     read_cache: &ReadCache,
     detail_cache: &DetailCache,
@@ -864,25 +791,25 @@ pub async fn fetch_pr_detail(
     repository: &Repository,
     number: i64,
 ) -> Result<Value, PrReadError> {
-    if let Some(hit) = detail_cache.get(project_id, number, "detail", "") {
-        return Ok(hit);
-    }
-    let vars = json!({
-        "owner": repository.owner,
-        "name": repository.name,
-        "number": number,
-    });
-    let GraphQlAnswer { data, .. } = execute_graphql(
-        read_cache,
-        api,
-        repository,
-        installation::PULL_REQUEST_DETAIL,
-        vars,
-    )
-    .await?;
-    let detail = normalize_pr_detail(project_id, repository, &data, number)?;
-    detail_cache.insert(project_id, number, "detail", "", detail.clone());
-    Ok(detail)
+    let fetch = async || {
+        let vars = json!({
+            "owner": repository.owner,
+            "name": repository.name,
+            "number": number,
+        });
+        let GraphQlAnswer { data, .. } = execute_graphql(
+            read_cache,
+            api,
+            repository,
+            installation::PULL_REQUEST_DETAIL,
+            vars,
+        )
+        .await?;
+        normalize_pr_detail(project_id, repository, &data, number)
+    };
+    detail_cache
+        .read(project_id, number, View::Detail, fetch)
+        .await
 }
 
 /// Normalizes a GitHub GraphQL `OrbitInstallationPrActivity` payload into Conn's canonical
@@ -1147,25 +1074,25 @@ pub async fn fetch_pr_activity(
     repository: &Repository,
     number: i64,
 ) -> Result<Value, PrReadError> {
-    if let Some(hit) = detail_cache.get(project_id, number, "activity", "") {
-        return Ok(hit);
-    }
-    let vars = json!({
-        "owner": repository.owner,
-        "name": repository.name,
-        "number": number,
-    });
-    let GraphQlAnswer { data, .. } = execute_graphql(
-        read_cache,
-        api,
-        repository,
-        installation::PULL_REQUEST_ACTIVITY,
-        vars,
-    )
-    .await?;
-    let activity = normalize_pr_activity(&data, number)?;
-    detail_cache.insert(project_id, number, "activity", "", activity.clone());
-    Ok(activity)
+    let fetch = async || {
+        let vars = json!({
+            "owner": repository.owner,
+            "name": repository.name,
+            "number": number,
+        });
+        let GraphQlAnswer { data, .. } = execute_graphql(
+            read_cache,
+            api,
+            repository,
+            installation::PULL_REQUEST_ACTIVITY,
+            vars,
+        )
+        .await?;
+        normalize_pr_activity(&data, number)
+    };
+    detail_cache
+        .read(project_id, number, View::Activity, fetch)
+        .await
 }
 
 /// Parameters for [`fetch_pr_diff`].
@@ -1185,12 +1112,7 @@ pub async fn fetch_pr_diff(
     repository: &Repository,
     params: DiffParams<'_>,
 ) -> Result<Value, PrReadError> {
-    let DiffParams {
-        project_id,
-        number,
-        commit,
-        cursor,
-    } = params;
+    let DiffParams { commit, cursor, .. } = params;
     if let Some(sha) = commit
         && !is_sha(sha)
     {
@@ -1201,11 +1123,31 @@ pub async fn fetch_pr_diff(
     let page = parse_diff_page_cursor(cursor).ok_or_else(|| {
         PrReadError::Invalid("The diff cursor was not a valid page cursor.".into())
     })?;
-    let qualifier = format!("c={}&p={page}", commit.unwrap_or(""));
-    if let Some(hit) = detail_cache.get(project_id, number, "diff", &qualifier) {
-        return Ok(hit);
-    }
+    let view = View::Diff {
+        commit: commit.map(str::to_owned),
+        page,
+    };
+    detail_cache
+        .read(params.project_id, params.number, view, || {
+            read_pr_diff(read_cache, api, repository, params, page)
+        })
+        .await
+}
 
+/// Reads one diff from GitHub for [`fetch_pr_diff`], which checked `params`.
+async fn read_pr_diff(
+    read_cache: &ReadCache,
+    api: &str,
+    repository: &Repository,
+    params: DiffParams<'_>,
+    page: u32,
+) -> Result<Value, PrReadError> {
+    let DiffParams {
+        number,
+        commit,
+        cursor,
+        ..
+    } = params;
     // One commit's files hang under the commit, a pull request's own files under the pull request.
     let permission = if commit.is_some() {
         Permission::PullRequestContents
@@ -1221,23 +1163,25 @@ pub async fn fetch_pr_diff(
     if commit.is_none() && cursor.is_none() {
         let req = request_with_accept(Method::GET, api, &pr_path, "application/vnd.github.diff")
             .header("Authorization", format!("Bearer {token}"));
-        if let Ok(answer) = send_bounded(req, DIFF_BODY_LIMIT).await {
-            if answer.successful() {
+        match send_checked(req, DIFF_BODY_LIMIT).await {
+            Ok(answer) if answer.successful() => {
                 if let Ok(patch) = String::from_utf8(answer.body().to_vec()) {
-                    let result = json!({"patch": patch, "truncated": false, "nextCursor": null});
-                    detail_cache.insert(project_id, number, "diff", &qualifier, result.clone());
-                    return Ok(result);
+                    return Ok(json!({"patch": patch, "truncated": false, "nextCursor": null}));
                 }
-            } else if answer.status() == StatusCode::NOT_FOUND {
+            }
+            Ok(answer) if answer.status() == StatusCode::NOT_FOUND => {
                 return Err(PrReadError::NotFound(format!(
                     "Pull request #{number} not found."
                 )));
-            } else if answer.status() == StatusCode::TOO_MANY_REQUESTS
-                || (answer.status() == StatusCode::FORBIDDEN
-                    && parse_rate_limit(answer.headers()).is_some())
-            {
-                return Err(PrReadError::RateLimited(parse_rate_limit(answer.headers())));
             }
+            Ok(answer) => {
+                if let Some(limited) = rate_limited(&answer) {
+                    return Err(limited);
+                }
+            }
+            Err(error @ ApiError::RateLimited(_)) => return Err(unanswered(&error, "")),
+            // A diff over the limit, for one, still arrives in pages of files.
+            Err(_) => {}
         }
     }
 
@@ -1250,19 +1194,16 @@ pub async fn fetch_pr_diff(
     };
     let req = request_with_accept(Method::GET, api, &endpoint, "application/vnd.github+json")
         .header("Authorization", format!("Bearer {token}"));
-    let answer = send_bounded(req, DIFF_BODY_LIMIT)
+    let answer = send_checked(req, DIFF_BODY_LIMIT)
         .await
-        .map_err(|_| PrReadError::Unavailable("GitHub diff files request failed.".into()))?;
+        .map_err(|error| unanswered(&error, "GitHub diff files request failed."))?;
     if answer.status() == StatusCode::NOT_FOUND {
         return Err(PrReadError::NotFound(format!(
             "Pull request #{number} diff not found."
         )));
     }
-    if answer.status() == StatusCode::TOO_MANY_REQUESTS
-        || (answer.status() == StatusCode::FORBIDDEN
-            && parse_rate_limit(answer.headers()).is_some())
-    {
-        return Err(PrReadError::RateLimited(parse_rate_limit(answer.headers())));
+    if let Some(limited) = rate_limited(&answer) {
+        return Err(limited);
     }
     if !answer.successful() {
         return Err(PrReadError::Unavailable(format!(
@@ -1282,7 +1223,6 @@ pub async fn fetch_pr_diff(
     if files.len() >= 100 {
         result["nextCursor"] = json!((page + 1).to_string());
     }
-    detail_cache.insert(project_id, number, "diff", &qualifier, result.clone());
     Ok(result)
 }
 
@@ -1485,7 +1425,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        DetailCache, MAX_GRAPHQL_ERROR_SUMMARY_CHARS, apply_viewer_login_to_activity,
+        DetailCache, MAX_GRAPHQL_ERROR_SUMMARY_CHARS, View, apply_viewer_login_to_activity,
         normalize_pr_activity, normalize_pr_detail, sanitize_diagnostic_text,
         summarize_graphql_errors, writes,
     };
@@ -1870,8 +1810,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shared_cached_activity_overlays_per_viewer_reaction_state_without_mutating_cache() {
+    #[tokio::test]
+    async fn shared_cached_activity_overlays_per_viewer_reaction_state_without_mutating_cache() {
         let data: Value = serde_json::from_str(
             r#"{
                 "repository": {
@@ -1994,13 +1934,17 @@ mod tests {
         .expect("valid activity json");
 
         let cache = DetailCache::default();
-        let cached_base = normalize_pr_activity(&data, 709).expect("activity normalized");
-        cache.insert(78, 709, "activity", "", cached_base);
+        let read = async || {
+            cache
+                .read(78, 709, View::Activity, async || {
+                    normalize_pr_activity(&data, 709)
+                })
+                .await
+                .expect("activity normalized")
+        };
 
         // Viewer 1: Alice (via login match + authoritative GraphQL overlay, including >10 reactor THUMBS_UP).
-        let mut alice_view = cache
-            .get(78, 709, "activity", "")
-            .expect("cache hit for alice");
+        let mut alice_view = read().await;
         apply_viewer_login_to_activity(&mut alice_view, "alice");
         let alice_overlay: Value = serde_json::from_str(
             r#"{
@@ -2051,9 +1995,7 @@ mod tests {
         );
 
         // Viewer 2: Bob reads from the SAME cache entry and sees his own reaction state.
-        let mut bob_view = cache
-            .get(78, 709, "activity", "")
-            .expect("cache hit for bob");
+        let mut bob_view = read().await;
         apply_viewer_login_to_activity(&mut bob_view, "bob");
         assert_eq!(bob_view["reactions"][0]["viewerHasReacted"], false);
         assert_eq!(
@@ -2079,9 +2021,7 @@ mod tests {
         );
 
         // Shared cache itself stays strictly viewer-free.
-        let unauthed = cache
-            .get(78, 709, "activity", "")
-            .expect("cache remains untouched");
+        let unauthed = read().await;
         assert_eq!(unauthed["reactions"][0]["viewerHasReacted"], false);
         assert_eq!(
             unauthed["comments"][0]["reactions"][0]["viewerHasReacted"],
