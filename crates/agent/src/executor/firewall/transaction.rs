@@ -76,8 +76,8 @@ impl Candidates {
 }
 
 /// How long `ufw` has once the Hub answered, counted from the end of the time for that answer. A confirmed table whose
-/// rules `ufw` does not take by then goes back, still within 30 seconds of its load. The way back in `ufw` gets as long,
-/// and so does each try to delete what a confirmed policy takes away.
+/// rules `ufw` does not take by then goes back, still within 30 seconds of its load. The way back in `ufw` gets as long.
+/// What is left to delete then has no such limit: a repair goes on with it.
 pub(super) const SETTLE: Duration = Duration::from_secs(8);
 
 /// How long a killed `ufw` has to end before the change goes on without it.
@@ -271,11 +271,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
         let mut added = self.add(stored, until)?;
         added.changed |= changed;
-        self.clean(
-            added,
-            former,
-            until.unwrap_or_else(|| Instant::now() + self.settle),
-        )
+        self.clean(added, former, until)
     }
 
     /// Adds the Cluster LAN rules of `stored` to `ufw`, and names Orbit's other ones there.
@@ -293,12 +289,13 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
     }
 
     /// Deletes the rules from `ufw` that the confirmed policy takes away. What `ufw` does not delete by `until` stays on
-    /// record, with the snapshot of the `former` policy as the applied one.
+    /// record, with the snapshot of the `former` policy as the applied one. Without `until`, which only a change has, each
+    /// deletion gets all the time `ufw` may take for one: a slow `ufw` ends up with none left.
     fn clean(
         &self,
         added: ClusterLanSync,
         former: &Stored,
-        until: Instant,
+        until: Option<Instant>,
     ) -> Result<Changed, String> {
         let mut changed = Changed {
             changed: added.changed || !added.stale.is_empty(),
@@ -306,7 +303,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             unfinished: None,
         };
         if !added.stale.is_empty()
-            && let Err(error) = self.ufw(&added.stale, ClusterLanStep::Delete, Some(until))
+            && let Err(error) = self.ufw(&added.stale, ClusterLanStep::Delete, until)
         {
             tracing::warn!(%error, "ufw still admits addresses that the confirmed firewall takes away");
             self.start_cleaning(former)?;
@@ -504,7 +501,8 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         until: Instant,
     ) -> Result<Changed, String> {
         let mut added = ClusterLanSync::default();
-        if is_shared(next) || is_shared(confirmed) {
+        // A host that stopped being shared can still have rules left from then.
+        if is_shared(next) || is_shared(confirmed) || self.candidates()?.cleaning.is_some() {
             added = self.add(next, Some(until))?;
         }
         added.changed |= changed;
@@ -512,7 +510,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             self.start_cleaning(confirmed)?;
         }
         self.keep(next)?;
-        self.clean(added, confirmed, until)
+        self.clean(added, confirmed, Some(until))
     }
 
     /// Puts `confirmed` back after `next` failed with `error`, and answers the whole error.

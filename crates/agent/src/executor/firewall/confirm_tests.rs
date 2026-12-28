@@ -1400,6 +1400,112 @@ impl Case {
     }
 }
 
+/// A change has to end in time, and a repair or a start has not: there each deletion gets all that `ufw` may take for one.
+#[test]
+fn only_a_change_limits_how_long_ufw_deletes() {
+    static LIMITED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut roles = settings(&dir);
+    roles.prefix = "limited".into();
+    let kernel = TestKernel::confirmed_by(|_| Ok(()));
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = |prefix, allows, step, until| {
+        if step == ClusterLanStep::Delete {
+            LIMITED.lock().unwrap().push(until.is_some());
+            return Err("ufw is slow".into());
+        }
+        in_memory(prefix, allows, step, until)
+    };
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![router(20, 443)])))
+        .unwrap();
+    host.apply_snapshot(&only(snapshot(2, Vec::new(), Vec::new())))
+        .unwrap_err();
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+    assert_eq!(start(&host, &roles), "the connection");
+    assert_eq!(*LIMITED.lock().unwrap(), [true, false, false]);
+}
+
+/// `ufw` needs nine seconds for each deletion, before it does anything, and never gets faster. The order cannot wait for
+/// all of them, and neither can the way back when `ufw` does not take the new rules. The repair can.
+#[test]
+#[ignore = "waits in real time for a slow program"]
+fn a_repair_deletes_all_that_is_left_however_slow_ufw_is() {
+    let peers = |first: u8, count: u8| {
+        let peer = |last| lan(last, ClusterLanProtocol::Udp, 51820);
+        (first..first + count).map(peer).collect::<Vec<_>>()
+    };
+    let run = |taken: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = settings(&dir);
+        roles.prefix = format!("nine-seconds-{taken}");
+        let ufw = Program::new(&roles.prefix);
+        let kernel = TestKernel::confirmed_by(|_| Ok(()));
+        let mut host = kernel.host(&roles);
+        host.sync_ufw_cluster_lan = Program::sync;
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        // Four peers leave, or two come of which `ufw` refuses the second.
+        let (before, after) = if taken { (4, 0) } else { (1, 2) };
+        let first = snapshot(1, Vec::new(), peers(101, before));
+        host.apply_snapshot(&only(first.clone())).unwrap();
+        let rules = ufw.rules();
+        fs::write(ufw.path("cost---force"), "9").unwrap();
+        if !taken {
+            fs::write(ufw.path("refuse-allow"), "192.168.6.202").unwrap();
+        }
+        let next = snapshot(2, Vec::new(), peers(201, after));
+        let started = std::time::Instant::now();
+        let error = host.apply_snapshot(&only(next.clone())).unwrap_err();
+        assert_eq!(error.code(), "firewall.apply_failed", "{error}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+        let state = look();
+        assert_eq!(state.applied, Some(first.applied()));
+        assert!(state.repairs_itself() && state.needs_reconcile());
+        assert!(ufw.rules().len() > if taken { 1 } else { rules.len() });
+
+        std::thread::scope(|scope| {
+            let repair =
+                scope.spawn(|| host_of(&kernel, &roles).repair(|| Some(PolicyMode::Coexist)));
+            // It is applied only once the last of them is gone.
+            while !repair.is_finished() {
+                let applied = look().applied;
+                if taken && applied == Some(next.applied()) {
+                    assert_eq!(ufw.rules().len(), 1);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            repair.join().unwrap().unwrap();
+        });
+        let state = look();
+        assert!(
+            !state.repairs_itself() && !state.needs_reconcile(),
+            "{state:?}"
+        );
+        if taken {
+            assert_eq!(state.applied, Some(next.applied()));
+            assert!(ufw.rules().iter().eq([Program::FOREIGN]));
+        } else {
+            assert_eq!(state.applied, Some(first.applied()));
+            assert_eq!(ufw.rules(), rules);
+        }
+    };
+    std::thread::scope(|scope| {
+        for taken in [true, false] {
+            scope.spawn(move || run(taken));
+        }
+    });
+}
+
+fn host_of<'a>(
+    kernel: &'a TestKernel,
+    roles: &'a roles::Settings,
+) -> HostFirewall<'a, &'a TestKernel> {
+    let mut host = kernel.host(roles);
+    host.sync_ufw_cluster_lan = Program::sync;
+    host
+}
+
 /// Many Cluster LAN peers change on a busy host, with the real limits. No `ufw` keeps a table that is not taken on for 30
 /// seconds, or costs it a confirmed rule.
 #[test]
@@ -1594,10 +1700,31 @@ fn a_host_that_is_shared_no_more_leaves_none_of_its_rules_in_ufw() {
     kernel.reboot();
     assert_eq!(start(&host, &roles), "the connection");
     assert!(look().repairs_itself());
+    // Another table for the host alone, which the Hub confirms, neither forgets the rule nor hides it.
+    let not_applied = || {
+        let state = look();
+        assert_eq!(state.applied, Some(first.applied()));
+        assert_eq!(host.list().unwrap().applied, Some(first.applied()));
+        assert!(state.repairs_itself() && state.needs_reconcile());
+        assert_eq!(ufw.rules().len(), 2);
+    };
+    not_applied();
+    let before = kernel.ruleset();
+    let next = snapshot(2, vec![deny(1, "5432")], vec![router(20, 443)]);
+    let error = host.apply_snapshot(&only(next.clone())).unwrap_err();
+    assert_eq!(error.code(), "firewall.apply_failed", "{error}");
+    assert_ne!(kernel.ruleset(), before);
+    assert_eq!(host.held().unwrap().revision, 2);
+    not_applied();
+    kernel.reboot();
+    assert_eq!(start(&host, &roles), "the connection");
+    not_applied();
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    not_applied();
     fs::remove_file(ufw.path("refuse")).unwrap();
     host.repair(|| Some(PolicyMode::Enforce)).unwrap();
-    assert!(!look().repairs_itself());
-    assert_eq!(look().applied, Some(first.applied()));
+    assert!(!look().repairs_itself() && !look().needs_reconcile());
+    assert_eq!(look().applied, Some(next.applied()));
     assert!(ufw.rules().iter().eq([Program::FOREIGN]));
 }
 
