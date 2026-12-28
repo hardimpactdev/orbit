@@ -1,0 +1,135 @@
+.mc-rows {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  /* A slot starts 2px early, so the 12px shape in it stands on the inset, 8px before the words. */
+  column-gap: 6px;
+  margin: 0 var(--page-pad) 0 calc(var(--page-pad) - 2px);
+  padding: 0;
+  list-style: none;
+}
+.mc-rows > li,
+.mc-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+.mc-rows > li {
+  position: relative;
+}
+/* A row draws the line above it, from the inset to the inset. The first one does under a toolbar. */
+.mc-rows > li + li::before,
+.mc-tab-toolbar + .mc-rows > li::before,
+.mc-tab-toolbar + .mc-code .mc-rows > li::before {
+  position: absolute;
+  inset: 0 0 auto 2px;
+  height: 1px;
+  content: "";
+  background: var(--line);
+}
+/* 44px with one line. A row that opens something reaches 8px past the inset on both sides. */
+.mc-row {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 12px 0;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+  text-align: start;
+}
+button.mc-row {
+  margin-inline: -6px -8px;
+  padding-inline: 6px 8px;
+  border-radius: 8px;
+}
+button.mc-row:hover {
+  background: var(--hover);
+}
+button.mc-row[aria-current] {
+  background: var(--selected);
+}
+button.mc-row:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -1px;
+}
+.mc-row-icon {
+  display: flex;
+  height: 20px;
+  align-items: center;
+  color: var(--muted);
+}
+.mc-row-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Under the title, as far as the row goes. */
+.mc-row-body {
+  grid-column: 2 / -1;
+  min-width: 0;
+}
+button.mc-row .mc-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-row-detail {
+  margin-inline-start: 8px;
+}
+.mc-row-detail,
+.mc-row-note,
+.mc-row-end {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+.mc-row-note {
+  max-width: 760px;
+  overflow-wrap: anywhere;
+}
+/* A link in a title keeps the title's line. */
+.mc-row-title > .mc-property-link {
+  max-width: 100%;
+  height: 20px;
+  vertical-align: top;
+}
+.mc-row :is(.mc-row-detail, .mc-row-note) code {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+}
+/* Ends line up at the right; the states of agents line up at their icons. */
+.mc-row-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  height: 20px;
+  padding-inline-start: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mc-tab-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 56px;
+  padding: 0 var(--page-pad);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+.mc-tab-toolbar > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panel .mc-nothing {
+  margin: 0;
+  padding: 16px var(--page-pad);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 20px;
+}

@@ -1,0 +1,91 @@
+/* A menu's surface: 12px corners, 4px padding, so 8px corners on what stands in it. */
+.lab-menu:popover-open {
+  position: fixed;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 4px;
+  overflow: hidden auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--pop);
+  box-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.6);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  scrollbar-width: none;
+}
+/* Under its button: from its right edge to the left, or from its left edge as far as the panel goes. */
+.lab-menu[data-align]:popover-open {
+  inset: calc(anchor(bottom) + 4px) anchor(right) auto auto;
+  position-try-fallbacks: flip-block;
+  min-width: 184px;
+  max-width: 320px;
+  max-height: min(66vh, 520px);
+}
+.lab-menu[data-align="start"]:popover-open {
+  inset: calc(anchor(bottom) + 4px) auto auto min(anchor(left), calc(anchor(--panel-body right) - 272px));
+  width: 264px;
+}
+.panel-body {
+  anchor-name: --panel-body;
+}
+.lab-menu-items {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.lab-menu > .lab-field + .lab-menu-items {
+  margin-top: 4px;
+}
+.lab-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  text-align: left;
+  white-space: nowrap;
+}
+.lab-menu button:is(:hover, :focus-visible) {
+  background: var(--hover);
+  outline: 0;
+}
+.lab-menu button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.lab-menu button > span:not(.icon) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lab-menu button > .icon {
+  width: 14px;
+  height: 14px;
+}
+.lab-menu small {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.lab-menu button[data-danger] {
+  color: var(--native-errorForeground);
+}
+.lab-menu h4,
+.panel .lab-menu p {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.lab-menu hr {
+  width: 100%;
+  height: 1px;
+  margin: 4px 0;
+  border: 0;
+  background: var(--line);
+}

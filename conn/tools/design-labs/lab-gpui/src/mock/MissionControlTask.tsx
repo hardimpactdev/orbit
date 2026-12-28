@@ -349,14 +349,7 @@ function EvidenceSection({ title, children }: { title: string; children: ReactNo
   );
 }
 
-export function Evidence({
-  record,
-  time = recordedAt,
-}: {
-  record: TaskRecord;
-  /** How a recorded time reads; the shipped page prints the stored one. */
-  time?: (minutesAgo: number) => string;
-}) {
+function Evidence({ record }: { record: TaskRecord }) {
   const kept = record.agents.filter((agent) => agent.history);
   const open = record.findings.filter((finding) => finding.state === "Open");
   const earlier = record.findings.filter((finding) => finding.state !== "Open");
@@ -369,7 +362,7 @@ export function Evidence({
           </strong>
           <span>{finding.description}</span>
           <small>
-            {short(finding.commit)} · {time(finding.minutesAgo)}
+            {short(finding.commit)} · {recordedAt(finding.minutesAgo)}
           </small>
         </li>
       ))}
@@ -385,7 +378,7 @@ export function Evidence({
                 <span className="mc-evidence-lead">
                   <strong data-failed={check.status === "Failed" || undefined}>{check.status}</strong>
                   <small>
-                    {["Project check", short(check.commit), check.exit !== null && `exit ${check.exit}`, time(check.minutesAgo)]
+                    {["Project check", short(check.commit), check.exit !== null && `exit ${check.exit}`, recordedAt(check.minutesAgo)]
                       .filter(Boolean)
                       .join(" · ")}
                   </small>
@@ -404,7 +397,7 @@ export function Evidence({
             {record.deliveries.map((delivery) => (
               <li key={delivery.commit}>
                 <small>
-                  Delivered {short(delivery.commit)} · {time(delivery.minutesAgo)}
+                  Delivered {short(delivery.commit)} · {recordedAt(delivery.minutesAgo)}
                 </small>
                 <span>{delivery.summary}</span>
                 <small>Reported by the agent: {delivery.reported.join(", ")}</small>
@@ -421,7 +414,7 @@ export function Evidence({
                 <span className="mc-evidence-lead">
                   <strong>{review.verdict}</strong>
                   <small>
-                    {short(review.commit)} · {time(review.minutesAgo)}
+                    {short(review.commit)} · {recordedAt(review.minutesAgo)}
                   </small>
                 </span>
                 {review.title && <span>{review.title}</span>}

@@ -1,11 +1,10 @@
-// The Checks tab of Mission Control's redesigned pull request page.
+// The Checks tab of Mission Control's pull request page.
 import { useState } from "react";
-import { Icon } from "./Icon";
-import { Menu } from "./MissionControlMenu";
+import { Button, IconButton } from "./Button";
+import { Menu } from "./Menu";
+import { Nothing, Row, Rows, TabToolbar } from "./MissionControlRows";
+import { checksSummary, type CheckStatus, type PullRequestRecord } from "./pullRequestFixture";
 import { StateIcon, type StateName } from "./StateIcon";
-import type { CheckRun, CheckStatus } from "./pullRequestFixture";
-import { PillButton } from "./PillButton";
-import "./MissionControlChecks.css";
 
 const states: Record<CheckStatus, StateName> = {
   Passed: "passed",
@@ -18,28 +17,25 @@ const filters = ["All", "Passed", "Running", "Queued", "Failed", "Skipped"] as c
 const duration = (seconds: number) =>
   seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 
-export function CheckList({ checks }: { checks: readonly CheckRun[] }) {
+export function CheckList({ pr }: { pr: PullRequestRecord }) {
   const [filter, setFilter] = useState<(typeof filters)[number]>("All");
-  if (!checks.length) return <p className="mc-checks-none">No checks have reported yet.</p>;
+  const summary = checksSummary(pr);
+  const checks = pr.checks ?? [];
+  if (!summary) return <Nothing>No checks have reported yet.</Nothing>;
   const having = (status: (typeof filters)[number]) =>
     status === "All" ? checks : checks.filter((check) => check.status === status);
   const shown = having(filter);
   const skipped = having("Skipped").length;
   return (
-    <section className="mc-checks" aria-label="Checks">
-      <header>
-        <span>
-          {/* Counted as the Checks property counts: a skipped check is no part of the result. */}
-          {filter === "All"
-            ? `${having("Passed").length} of ${checks.length - skipped} passed${skipped ? `, ${skipped} skipped` : ""}`
-            : `${shown.length} ${filter.toLowerCase()}`}
-        </span>
-        {having("Failed").length > 0 && (
-          <PillButton size="small">
-            <Icon name="ai" />
-            Fix failing checks
-          </PillButton>
-        )}
+    <section aria-label="Checks">
+      <TabToolbar
+        summary={
+          filter === "All"
+            ? `${summary.passed} of ${summary.total} passed${skipped ? `, ${skipped} skipped` : ""}`
+            : `${shown.length} ${filter.toLowerCase()}`
+        }
+      >
+        {summary.failed > 0 && <Button icon="ai">Fix failing checks</Button>}
         <Menu
           label="Filter checks"
           entries={filters
@@ -51,21 +47,22 @@ export function CheckList({ checks }: { checks: readonly CheckRun[] }) {
               run: () => setFilter(status),
             }))}
         >
-          <Icon name="filter" />
+          {(opener) => <IconButton icon="filter" label="Filter checks" {...opener} />}
         </Menu>
-      </header>
-      <ul>
+      </TabToolbar>
+      <Rows>
         {shown.map((check) => (
-          <li key={check.name}>
-            <button type="button" data-tip={`Open ${check.name}`}>
-              <StateIcon state={states[check.status]} label={check.status} />
-              <span className="mc-check-name">{check.name}</span>
-              {check.required && <small>Required</small>}
-              <time>{check.seconds === undefined ? "" : duration(check.seconds)}</time>
-            </button>
-          </li>
+          <Row
+            key={check.name}
+            icon={<StateIcon state={states[check.status]} label={check.status} />}
+            title={check.name}
+            detail={check.required && "Required"}
+            end={check.seconds !== undefined && <time>{duration(check.seconds)}</time>}
+            tip={`Open ${check.name}`}
+            onOpen={() => {}}
+          />
         ))}
-      </ul>
+      </Rows>
     </section>
   );
 }

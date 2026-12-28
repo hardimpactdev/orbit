@@ -1,12 +1,13 @@
-// Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`,
-// whose Checks, Timeline and Code tabs this page keeps.
+// Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`.
 import { useState } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
+import { Button, InlineIconButton } from "./Button";
+import { TextArea, TextField } from "./Field";
 import { shortName } from "./generatedName";
-import { Icon } from "./Icon";
-import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
-import { Menu, type MenuEntry } from "./MissionControlMenu";
-import { DetailPage, DetailTabs, usePrompt } from "./MissionControlPage";
+import { Menu, type MenuEntry } from "./Menu";
+import { CheckList } from "./MissionControlChecks";
+import { Code } from "./MissionControlCode";
+import { DetailPage, FormActions, MissingPage, usePrompt } from "./MissionControlPage";
 import {
   FittingPills,
   LineDiff,
@@ -15,32 +16,35 @@ import {
   PropertyList,
   StatePill,
 } from "./MissionControlProperties";
-import { CheckList } from "./MissionControlChecks";
-import { Code, MarkdownBody, Reactions, Timeline } from "./MissionControlPullRequest";
+import { Prose } from "./MissionControlProse";
 import { plainStatus } from "./missionControlStatus";
-import { PillButton, PillGroup } from "./PillButton";
-import { Glyph } from "./Glyph";
-import { StateIcon } from "./StateIcon";
+import { DetailTabs } from "./MissionControlTabs";
 import { taskRecord } from "./missionControlTasks";
+import { Reactions } from "./MissionControlThreads";
+import { Timeline } from "./MissionControlTimeline";
 import {
   checksSummary,
+  commentCount,
   findPullRequest,
   formatAge,
   PULL_REQUESTS,
   pullRequestId,
+  usualMerge,
+  type MergeMethod,
+  type PullRequestComment,
   type PullRequestRecord,
 } from "./pullRequestFixture";
+import { StateIcon } from "./StateIcon";
 import { BOARD_NOW, BOARD_TASKS, taskKey, taskPullRequest } from "./tasksFixture";
 import "./MissionControlPullRequestPage.css";
 
 const TABS = ["description", "checks", "timeline", "code"] as const;
 
 const methods = {
-  squash: { choice: "Squash and merge", done: "Squashed and merged into main." },
-  merge: { choice: "Create a merge commit", done: "Merged into main." },
-  rebase: { choice: "Rebase and merge", done: "Rebased and merged into main." },
-} as const;
-type Method = keyof typeof methods;
+  squash: "Squash and merge",
+  merge: "Create a merge commit",
+  rebase: "Rebase and merge",
+} as const satisfies Record<MergeMethod, string>;
 
 /** Why it cannot be merged now, in the order a person would solve it. */
 function mergeHold(pr: PullRequestRecord): string | undefined {
@@ -58,42 +62,27 @@ function mergeHold(pr: PullRequestRecord): string | undefined {
   return undefined;
 }
 
+/** Asks how to merge before it does; the project's usual way is chosen. */
 function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType<typeof usePrompt> }) {
-  const [method, setMethod] = useState<Method>("squash");
   const hold = mergeHold(pr);
   return (
-    <PillGroup>
-      <PillButton
-        className="mc-merge"
-        // Stays focusable, so the reason can be read with the keyboard too.
-        aria-disabled={hold !== undefined}
-        aria-label={hold ? `Merge. ${hold}` : methods[method].choice}
-        data-tip={hold ?? methods[method].choice}
-        onClick={() => {
-          if (!hold)
-            prompt.ask({
-              text: `${methods[method].choice} #${pr.number} into main?`,
-              confirm: methods[method].choice,
-              done: methods[method].done,
-            });
-        }}
-      >
-        <Icon name="merge" />
-        Merge
-      </PillButton>
-      <Menu
-        label="Merge method"
-        look={{}}
-        disabled={hold !== undefined}
-        entries={Object.entries(methods).map(([id, entry]) => ({
-          label: entry.choice,
-          checked: id === method,
-          run: () => setMethod(id as Method),
-        }))}
-      >
-        <Icon name="chevron-down" />
-      </Menu>
-    </PillGroup>
+    <Button
+      icon="merge"
+      // Stays focusable, so the reason can be read with the keyboard too.
+      aria-disabled={hold !== undefined}
+      {...(hold ? { "aria-label": `Merge. ${hold}`, "data-tip": hold } : {})}
+      onClick={() => {
+        if (hold) return;
+        prompt.ask({
+          text: `Merge #${pr.number} into main?`,
+          confirm: "Merge",
+          choice: { label: "Merge method", options: methods, usual: usualMerge(pr) },
+          done: (method) => `Merged into main (${methods[method as MergeMethod].toLowerCase()}).`,
+        });
+      }}
+    >
+      Merge
+    </Button>
   );
 }
 
@@ -118,18 +107,14 @@ const allReviewers = [...new Set(PULL_REQUESTS.flatMap((pr) => pr.reviewers))].s
 function CopyBranch({ name }: { name: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <PillButton
-      variant="ghost"
-      size="mini"
-      round
-      aria-label="Copy branch name"
+    <InlineIconButton
+      icon={copied ? "check" : "copy"}
+      label="Copy branch name"
       data-tip={copied ? "Copied" : "Copy branch name"}
       onClick={async () => setCopied(await copyFeedText(name))}
       onPointerLeave={() => setCopied(false)}
       onBlur={() => setCopied(false)}
-    >
-      <Icon name={copied ? "check" : "copy"} />
-    </PillButton>
+    />
   );
 }
 
@@ -148,19 +133,21 @@ interface Props {
   onTask: (id: number) => void;
 }
 
+const placeOf = ({ id, onBack }: Props) => ({ list: "Pull requests", current: pullRequestCrumb(id), onBack });
+
 export function MissionControlPullRequestPage(props: Props) {
   const pr = findPullRequest(props.id);
-  if (!pr)
-    return (
-      <article className="mc-detail">
-        <MissionControlBreadcrumb list="Pull requests" current={pullRequestCrumb(props.id)} onBack={props.onBack} />
-        <p className="mc-detail-missing">This pull request is not in the lab’s fixtures.</p>
-      </article>
-    );
-  return <Page key={props.id} {...props} pr={pr} />;
+  return pr ? (
+    <Page key={props.id} {...props} record={pr} />
+  ) : (
+    <MissingPage {...placeOf(props)}>This pull request is not in the lab’s fixtures.</MissingPage>
+  );
 }
 
-function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: PullRequestRecord }) {
+function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
+  const { section, file, onSection, onTask } = props;
+  const [sent, setSent] = useState<readonly PullRequestComment[]>([]);
+  const pr = sent.length ? { ...record, comments: [...(record.comments ?? []), ...sent] } : record;
   const prompt = usePrompt();
   const [title, setTitle] = useState(pr.title);
   const [body, setBody] = useState(pr.body);
@@ -174,7 +161,6 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
   const isOpen = pr.state === "open" || pr.state === "draft";
   const checks = checksSummary(pr);
   const review = pr.review && reviews[pr.review];
-  const unresolved = (pr.threads ?? []).filter((thread) => !thread.resolved).length;
   const task = BOARD_TASKS.find((entry) => entry.pr === pr.number && taskPullRequest(entry)?.id === pullRequestId(pr));
   const taskStatus = task && plainStatus(task, taskRecord(task.id)!.record, BOARD_NOW);
 
@@ -235,7 +221,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
             prompt.ask({
               text: `Close #${pr.number} without merging it?`,
               confirm: "Close pull request",
-              danger: true,
+              destructive: true,
               done: "Closed.",
             }),
         }
@@ -246,7 +232,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
             prompt.ask({
               text: `Delete the branch of #${pr.number}?`,
               confirm: "Delete branch",
-              danger: true,
+              destructive: true,
               done: "Branch deleted.",
             }),
         },
@@ -254,9 +240,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
 
   return (
     <DetailPage
-      list="Pull requests"
-      current={pullRequestCrumb(pullRequestId(pr))}
-      onBack={onBack}
+      {...placeOf(props)}
       title={
         titleDraft === null ? (
           <h2>{title}</h2>
@@ -269,8 +253,8 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               setTitleDraft(null);
             }}
           >
-            <input
-              aria-label="Title"
+            <TextField
+              label="Title"
               value={titleDraft}
               autoFocus
               onChange={(event) => setTitleDraft(event.target.value)}
@@ -278,12 +262,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
                 if (event.key === "Escape") setTitleDraft(null);
               }}
             />
-            <PillButton type="submit" size="small">
-              Save
-            </PillButton>
-            <PillButton size="small" onClick={() => setTitleDraft(null)}>
-              Cancel
-            </PillButton>
+            <FormActions confirm="Save" disabled={!titleDraft.trim()} onCancel={() => setTitleDraft(null)} />
           </form>
         )
       }
@@ -342,13 +321,12 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               )}
               <Menu
                 label="Request reviewers"
-                look={{ variant: "ghost", size: "mini", round: true }}
                 align="start"
                 open={adding === "reviewers"}
                 onClose={() => setAdding(null)}
                 entries={picks(allReviewers, reviewers, setReviewers)}
               >
-                <Icon name="edit" />
+                {(opener) => <InlineIconButton icon="edit" label="Request reviewers" {...opener} />}
               </Menu>
             </Property>
           )}
@@ -371,7 +349,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
           </Property>
           <Property icon="agent" label="Author">
             <span className="mc-cut">{pr.author}</span>
-            <span className="mc-quiet">· updated {formatAge(pr.updated)}</span>
+            <span className="mc-quiet mc-gives">· updated {formatAge(pr.updated)}</span>
           </Property>
           <Property icon="folder-git" label="Repository">
             <span className="mc-cut">{pr.repo}</span>
@@ -381,13 +359,12 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               {labels.length > 0 && <FittingPills names={labels} />}
               <Menu
                 label="Edit labels"
-                look={{ variant: "ghost", size: "mini", round: true }}
                 align="start"
                 open={adding === "labels"}
                 onClose={() => setAdding(null)}
                 entries={picks(allLabels, labels, setLabels)}
               >
-                <Icon name="edit" />
+                {(opener) => <InlineIconButton icon="edit" label="Edit labels" {...opener} />}
               </Menu>
             </Property>
           )}
@@ -400,69 +377,50 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
           onSelect={onSection}
           tabs={[
             { id: "description", label: "Description" },
-            { id: "checks", label: "Checks" },
-            {
-              id: "timeline",
-              label: "Timeline",
-              count: unresolved ? `${unresolved} open` : undefined,
-              tone: "warning",
-            },
-            { id: "code", label: "Code" },
+            { id: "checks", label: "Checks", count: checks?.passed, of: checks?.total ?? 0 },
+            { id: "timeline", label: "Timeline", count: commentCount(pr) },
+            { id: "code", label: "Code", count: pr.files?.length },
           ]}
         />
       }
     >
-      <div className="mc-pr mc-detail-tab" data-tab={active}>
-        {active === "description" &&
-          (bodyDraft === null ? (
-            <div className="mc-detail-plain">
-              <MarkdownBody content={body} emptyText="No description." />
-              <Reactions />
-            </div>
-          ) : (
-            <div className="mc-detail-plain">
-              <textarea
+      {active === "description" && (
+        <div className="mc-detail-plain">
+          {bodyDraft !== null ? (
+            <form
+              className="mc-body-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setBody(bodyDraft);
+                setBodyDraft(null);
+              }}
+            >
+              <TextArea
+                label="Description"
                 rows={12}
-                className="mc-pr-field mc-pr-field-mono"
-                aria-label="Description"
                 value={bodyDraft}
                 autoFocus
                 onChange={(event) => setBodyDraft(event.target.value)}
               />
-              <div className="mc-pr-edit-actions">
-                <PillButton size="small" onClick={() => setBodyDraft(null)}>
-                  Cancel
-                </PillButton>
-                <PillButton
-                  size="small"
-                  variant="primary"
-                  onClick={() => {
-                    setBody(bodyDraft);
-                    setBodyDraft(null);
-                  }}
-                >
-                  Save
-                </PillButton>
-              </div>
-            </div>
-          ))}
-        {active === "checks" && <CheckList checks={pr.checks ?? []} />}
-        {active === "timeline" && (
-          <Timeline
-            pr={pr}
-            onJump={(path) => onSection("code", path)}
-            // What happened keeps its own sign; the last line shows the state it is in now.
-            renderIcon={(name, isState) =>
-              isState ? (
-                <StateIcon state={pr.state === "open" ? (checks?.result ?? "open") : pr.state} />
-              ) : (
-                <Glyph name={name} />
-              )
-            }
-          />
-        )}
-        {active === "code" && <Code pr={pr} file={file} onFile={(path) => onSection("code", path)} />}
-      </div>
+              <FormActions confirm="Save" onCancel={() => setBodyDraft(null)} />
+            </form>
+          ) : (
+            <>
+              {body.trim() ? <Prose source={body} /> : <p className="mc-quiet">No description.</p>}
+              <Reactions />
+            </>
+          )}
+        </div>
+      )}
+      {active === "checks" && <CheckList pr={pr} />}
+      {active === "timeline" && (
+        <Timeline
+          pr={pr}
+          onComment={(comment) => setSent([...sent, comment])}
+          onJump={(path) => onSection("code", path)}
+        />
+      )}
+      {active === "code" && <Code pr={pr} file={file} onFile={(path) => onSection("code", path)} />}
     </DetailPage>
   );
 }

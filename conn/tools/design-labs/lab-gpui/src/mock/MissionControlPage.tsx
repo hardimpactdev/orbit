@@ -1,27 +1,29 @@
 // What Mission Control's task and pull request pages have in common: the breadcrumbs with the live
 // status, the title with its actions, what needs saying under it, the properties and the tabs.
-import { useId, useState, type ReactNode } from "react";
-import { Icon } from "./Icon";
+import { useState, type FormEvent, type ReactNode } from "react";
+import { Button, IconButton } from "./Button";
+import { TextArea } from "./Field";
+import { Menu, type MenuEntry } from "./Menu";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
-import { PillButton } from "./PillButton";
+import { Nothing } from "./MissionControlRows";
 import { StateIcon } from "./StateIcon";
-import "./DetailTabs.css";
 import "./MissionControlPage.css";
 
+interface Place {
+  list: string;
+  current: string;
+  onBack: () => void;
+}
+
 export function DetailPage({
-  list,
-  current,
-  onBack,
   title,
   actions,
   notices,
   properties,
   tabs,
   children,
-}: {
-  list: string;
-  current: string;
-  onBack: () => void;
+  ...place
+}: Place & {
   title: ReactNode;
   actions?: ReactNode;
   notices?: ReactNode;
@@ -30,65 +32,33 @@ export function DetailPage({
   children: ReactNode;
 }) {
   return (
-    <article className="mc-detail" aria-label={current}>
-      <div className="mc-detail-scroll">
-        <MissionControlBreadcrumb list={list} current={current} onBack={onBack}>
-          <span className="mc-detail-live" role="status">
-            Live
-          </span>
-        </MissionControlBreadcrumb>
-        <div className="mc-detail-head">
-          <div className="mc-detail-title">
-            {title}
-            {actions && <div className="mc-detail-actions">{actions}</div>}
-          </div>
-          {notices}
+    <article className="mc-detail" aria-label={place.current}>
+      <MissionControlBreadcrumb {...place}>
+        <span className="mc-detail-live" role="status">
+          Live
+        </span>
+      </MissionControlBreadcrumb>
+      <div className="mc-detail-head">
+        <div className="mc-detail-title">
+          {title}
+          {actions && <div className="mc-detail-actions">{actions}</div>}
         </div>
-        {properties}
-        {tabs}
-        <div className="mc-detail-content">{children}</div>
+        {notices}
       </div>
+      {properties}
+      {tabs}
+      <div className="mc-detail-content">{children}</div>
     </article>
   );
 }
 
-export interface DetailTab {
-  readonly id: string;
-  readonly label: string;
-  readonly count?: string | undefined;
-  /** Colours the count when it asks for something. */
-  readonly tone?: "warning";
-}
-export function DetailTabs({
-  label,
-  tabs,
-  active,
-  onSelect,
-}: {
-  label: string;
-  tabs: readonly DetailTab[];
-  active: string;
-  onSelect: (id: string) => void;
-}) {
+/** The page of an item that is not there. */
+export function MissingPage({ children, ...place }: Place & { children: ReactNode }) {
   return (
-    <div className="detail-tabs" role="tablist" aria-label={label}>
-      {tabs.map((tab) => (
-        <button
-          key={tab.id}
-          type="button"
-          role="tab"
-          aria-selected={tab.id === active}
-          onClick={() => onSelect(tab.id)}
-        >
-          {tab.label}
-          {tab.count && (
-            <span className="detail-tab-count" data-tone={tab.tone}>
-              {tab.count}
-            </span>
-          )}
-        </button>
-      ))}
-    </div>
+    <article className="mc-detail" aria-label={place.current}>
+      <MissionControlBreadcrumb {...place} />
+      <Nothing>{children}</Nothing>
+    </article>
   );
 }
 
@@ -101,29 +71,66 @@ export function DetailNotice({ tone, lead, children }: { tone: "error" | "questi
   );
 }
 
+/** A form's buttons: what it does, then the way out. */
+export function FormActions({
+  confirm,
+  cancel = "Cancel",
+  destructive = false,
+  disabled = false,
+  autoFocus = false,
+  onCancel,
+}: {
+  confirm: string;
+  cancel?: string;
+  destructive?: boolean;
+  disabled?: boolean;
+  autoFocus?: boolean;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="mc-form-actions">
+      <Button type="submit" variant={destructive ? "destructive" : "primary"} disabled={disabled} autoFocus={autoFocus}>
+        {confirm}
+      </Button>
+      <Button onClick={onCancel}>{cancel}</Button>
+    </div>
+  );
+}
+
 export interface Prompt {
   readonly text: string;
   readonly confirm: string;
-  readonly danger?: boolean;
+  readonly destructive?: boolean;
   /** Asks for words before it can be sent. */
   readonly field?: boolean;
+  /** How it is done, with the usual way chosen. */
+  readonly choice?: { readonly label: string; readonly options: Readonly<Record<string, string>>; readonly usual: string };
   /** What the page says once it is confirmed. */
-  readonly done: string;
+  readonly done: string | ((choice: string) => string);
 }
 /** A confirmation under the title, then its result; one at a time. */
 export function usePrompt() {
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [result, setResult] = useState<string | null>(null);
   const [words, setWords] = useState("");
-  const field = useId();
+  const [picked, setPicked] = useState("");
+  const close = () => setPrompt(null);
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!prompt) return;
+    close();
+    setResult(typeof prompt.done === "string" ? prompt.done : prompt.done(picked));
+  }
+  const { choice } = prompt ?? {};
   return {
     ask(next: Prompt) {
       setResult(null);
       setWords("");
+      setPicked(next.choice?.usual ?? "");
       setPrompt(next);
     },
     tell(text: string) {
-      setPrompt(null);
+      close();
       setResult(text);
     },
     view: prompt ? (
@@ -131,39 +138,47 @@ export function usePrompt() {
         className="mc-prompt"
         role="dialog"
         aria-label={prompt.confirm}
-        onSubmit={(event) => {
-          event.preventDefault();
-          setPrompt(null);
-          setResult(prompt.done);
-        }}
+        onSubmit={submit}
         onKeyDown={(event) => {
-          if (event.key === "Escape") setPrompt(null);
+          if (event.key === "Escape" && !event.defaultPrevented) close();
         }}
       >
-        <label htmlFor={field}>{prompt.text}</label>
-        {prompt.field && (
-          <textarea id={field} rows={3} autoFocus value={words} onChange={(event) => setWords(event.target.value)} />
-        )}
-        <div>
-          <PillButton
-            type="submit"
-            {...(prompt.danger ? { variant: "danger" as const } : {})}
-            autoFocus={!prompt.field}
-            disabled={prompt.field && !words.trim()}
-          >
-            {prompt.confirm}
-          </PillButton>
-          <PillButton onClick={() => setPrompt(null)}>Not now</PillButton>
+        <div className="mc-prompt-text">
+          <p>{prompt.text}</p>
+          {choice && (
+            <Menu
+              label={choice.label}
+              align="start"
+              entries={Object.entries(choice.options).map(
+                ([id, label]): MenuEntry => ({ label, checked: id === picked, run: () => setPicked(id) }),
+              )}
+            >
+              {(opener) => (
+                <Button opens aria-label={`${choice.label}: ${choice.options[picked]}`} {...opener}>
+                  {choice.options[picked]}
+                </Button>
+              )}
+            </Menu>
+          )}
         </div>
+        {prompt.field && (
+          <TextArea label={prompt.text} rows={3} autoFocus value={words} onChange={(event) => setWords(event.target.value)} />
+        )}
+        <FormActions
+          confirm={prompt.confirm}
+          cancel="Not now"
+          destructive={prompt.destructive ?? false}
+          disabled={prompt.field === true && !words.trim()}
+          autoFocus={!prompt.field}
+          onCancel={close}
+        />
       </form>
     ) : result ? (
-      <p className="mc-prompt-result" role="status">
+      <div className="mc-prompt-result" role="status">
         <StateIcon state="passed" />
         <span>{result}</span>
-        <PillButton variant="ghost" size="mini" round aria-label="Dismiss" onClick={() => setResult(null)}>
-          <Icon name="close" />
-        </PillButton>
-      </p>
+        <IconButton icon="close" label="Dismiss" onClick={() => setResult(null)} />
+      </div>
     ) : null,
   };
 }

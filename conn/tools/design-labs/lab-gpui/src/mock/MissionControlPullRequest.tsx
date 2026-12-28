@@ -121,7 +121,7 @@ function MetaRow({ icon, label, children }: { icon: string; label: string; child
   );
 }
 
-export function MarkdownBody({ content, emptyText }: { content: string; emptyText?: string }) {
+function MarkdownBody({ content, emptyText }: { content: string; emptyText?: string }) {
   if (!content.trim())
     return emptyText ? (
       <div className="mc-pr-markdown">
@@ -135,7 +135,7 @@ export function MarkdownBody({ content, emptyText }: { content: string; emptyTex
   );
 }
 
-export function Reactions({ reactions = [] }: { reactions?: PullRequestComment["reactions"] }) {
+function Reactions({ reactions = [] }: { reactions?: PullRequestComment["reactions"] }) {
   const [own, setOwn] = useState<Record<string, boolean>>({});
   const count = (emoji: string) => {
     const saved = reactions.find((reaction) => reaction.emoji === emoji);
@@ -243,7 +243,7 @@ const duration = (seconds: number) =>
   seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 const checkFilters = ["All", "Passed", "Running", "Queued", "Failed", "Skipped"] as const;
 
-export function Checks({ checks }: { checks: readonly CheckRun[] }) {
+function Checks({ checks }: { checks: readonly CheckRun[] }) {
   const [filter, setFilter] = useState<"All" | CheckStatus>("All");
   const having = (status: "All" | CheckStatus) =>
     status === "All" ? checks : checks.filter((check) => check.status === status);
@@ -327,15 +327,12 @@ function statusLine(pr: PullRequestRecord) {
   return { failed: "Checks failed", running: "Checks running", passed: "Checks passed" }[checks.result];
 }
 
-export function Timeline({
+function Timeline({
   pr,
   onJump,
-  renderIcon = (name) => <Icon name={name} />,
 }: {
   pr: PullRequestRecord;
   onJump: (path: string) => void;
-  /** Draws an event's sign; `isState` marks the closing line. */
-  renderIcon?: (name: string, isState: boolean) => ReactNode;
 }) {
   const [filter, setFilter] = useState<"all" | "unresolved" | "comments" | "commits">("all");
   const [newestFirst, setNewestFirst] = useState(false);
@@ -474,7 +471,7 @@ export function Timeline({
           <ol className="mc-pr-events">
             {events.map((event) => (
               <li key={event.key}>
-                {renderIcon(event.icon, event.key === "status")}
+                <Icon name={event.icon} />
                 <div>{event.content}</div>
               </li>
             ))}
@@ -519,7 +516,7 @@ export function Timeline({
   );
 }
 
-export function Code({
+function Code({
   pr,
   file,
   onFile,

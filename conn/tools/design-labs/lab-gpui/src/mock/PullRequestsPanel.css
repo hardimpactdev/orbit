@@ -33,139 +33,22 @@
 .pr-list-filters {
   gap: 8px;
 }
-.pr-list-search {
-  display: inline-flex;
-  align-items: center;
-  height: 32px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--raised);
+/* The words give way, not the icons. */
+.pr-list-filters > .lab-button {
+  flex: 0 1 auto;
 }
-/* The toolbar's pills are quiet until they are in use. */
-.pr-list-tools .lab-pill:not([data-active]) {
-  color: var(--muted);
-}
-.pr-list-tools .lab-pill[data-active] {
-  background: linear-gradient(var(--selected), var(--selected)), var(--raised);
-}
-.pr-list-clear:focus-visible,
-.pr-list-search:focus-within {
-  outline: 1px solid var(--native-focus);
-  outline-offset: 0;
-}
-.pr-list-pill-label {
+.pr-list-filters > .lab-button > span:not(.icon) {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.pr-list-tools > .lab-field {
+  min-width: 140px;
 }
 .pr-list-count {
   color: var(--muted);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
-}
-.pr-list-search {
-  flex: 1;
-  gap: 6px;
-  min-width: 140px;
-  padding-inline: 9px;
-  color: var(--muted);
-}
-.pr-list-search input,
-.pr-list-find input {
-  width: 100%;
-  min-width: 0;
-  padding: 1px 2px;
-  border: 0;
-  outline: 0;
-  background: none;
-  color: var(--ink);
-}
-.pr-list-search input:focus-visible,
-.pr-list-find input:focus-visible {
-  outline: 0;
-}
-.pr-list-search input::-webkit-search-cancel-button {
-  display: none;
-}
-.pr-list-clear {
-  flex: none;
-  height: 32px;
-  padding: 0 8px;
-  border-radius: 999px;
-  color: var(--muted);
-}
-.pr-list-clear:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.pr-list-tools {
-  anchor-name: --pr-list-tools;
-}
-/* Under its pill, moved only as far as it must to stay beside the toolbar's edge. */
-.pr-list-menu:popover-open {
-  position: fixed;
-  inset: auto;
-  top: calc(anchor(bottom) + 4px);
-  left: max(
-    calc(anchor(--pr-list-tools left) + 8px),
-    min(anchor(left), calc(anchor(--pr-list-tools right) - 272px))
-  );
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  box-sizing: border-box;
-  width: 264px;
-  margin: 0;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--pop);
-  color: var(--ink);
-  font-size: 13px;
-  line-height: 20px;
-}
-.pr-list-find {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  margin: -4px -4px 4px;
-  padding-inline: 11px;
-  border-bottom: 1px solid var(--line);
-  color: var(--muted);
-}
-.pr-list-options {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  max-height: 280px;
-  overflow-y: auto;
-}
-.pr-list-options p {
-  margin: 0;
-  padding: 5px 8px;
-  color: var(--muted);
-}
-.pr-list-menu button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  text-align: left;
-}
-.pr-list-menu button:is(:hover, :focus-visible) {
-  background: var(--hover);
-  outline: 0;
-}
-.pr-list-option {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.pr-list-menu button > .icon {
-  width: 14px;
-  height: 14px;
 }
 
 /* Rows: flat, edge to edge, one hairline between them. Only the list scrolls. */
@@ -175,6 +58,7 @@
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  scrollbar-width: none;
   list-style: none;
 }
 .pr-list-rows > li + li {
@@ -345,14 +229,12 @@
 .pr-list-empty {
   display: grid;
   justify-items: center;
-  gap: 4px;
-  padding: 30px 8px;
-}
-.pr-list-empty button {
+  gap: 12px;
+  padding: 32px 8px;
   color: var(--muted);
-  text-decoration: underline;
+  font-size: 14px;
+  line-height: 20px;
 }
-
 @container pr-list (max-width: 639.98px) {
   .pr-list-tools {
     display: grid;
@@ -361,7 +243,7 @@
   .pr-list-views {
     grid-area: views;
   }
-  .pr-list-search {
+  .pr-list-tools > .lab-field {
     grid-area: search;
   }
   .pr-list-filters {
@@ -395,21 +277,19 @@
     display: none;
   }
 }
-/* An unused filter is a round icon-only button; a used one keeps only its value. */
+/* An unused filter is an Icon button; a used one keeps only its value. */
 @container pr-list (max-width: 399.98px) {
-  .lab-pill.pr-list-filter:not([data-active]) {
+  .pr-list-filters > .lab-button[data-active="false"] {
     flex: none;
-    justify-content: center;
     width: 32px;
     padding: 0;
   }
-  .lab-pill.pr-list-filter:not([data-active]) > :not(.icon:first-child) {
-    display: none;
+  .pr-list-filters > .lab-button[data-active="false"] > .icon {
+    width: 16px;
+    height: 16px;
   }
-  .lab-pill.pr-list-filter[data-active] {
-    padding-inline: 10px;
-  }
-  .pr-list-filter[data-active] > .icon {
+  .pr-list-filters > .lab-button[data-active="false"] > :not(.icon:first-child),
+  .pr-list-filters > .lab-button[data-active="true"] > .icon {
     display: none;
   }
 }

@@ -1,10 +1,12 @@
 // The pull request overview (approved design, 2026-12-28), for `?panel=pull-requests` and Mission
 // Control's Pull requests section. Measures are in `PullRequestsPanel.css`.
-import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
-import { PillButton } from "./PillButton";
+import { Button } from "./Button";
+import { SearchField } from "./Field";
+import { Menu } from "./Menu";
 import { prProjectMark } from "./pullRequestBadge";
 import { StateBadge } from "./StateIcon";
 import {
@@ -38,81 +40,7 @@ const reviews = {
   "review-required": { label: "Review required", tone: undefined },
 } as const;
 
-/** A 32px pill that opens a menu under it. */
-function MenuPill({
-  className,
-  anchor,
-  icon,
-  active,
-  label,
-  menuLabel,
-  children,
-  menu,
-}: {
-  className?: string;
-  anchor: string;
-  icon?: string;
-  active: boolean;
-  label: string;
-  menuLabel: string;
-  children: ReactNode;
-  menu: (close: () => void) => ReactNode;
-}) {
-  const id = useId();
-  const popover = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <PillButton
-        className={className}
-        data-active={active || undefined}
-        aria-label={label}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        popoverTarget={id}
-        style={{ anchorName: anchor } as CSSProperties}
-      >
-        {icon && <Icon name={icon} />}
-        {children}
-        <Icon name="chevron-down" />
-      </PillButton>
-      <div
-        id={id}
-        ref={popover}
-        popover="auto"
-        className="pr-list-menu"
-        role="menu"
-        aria-label={menuLabel}
-        style={{ positionAnchor: anchor } as CSSProperties}
-        onToggle={(event) => setOpen(event.newState === "open")}
-      >
-        {open && menu(() => popover.current?.hidePopover())}
-      </div>
-    </>
-  );
-}
-
-function MenuOption({
-  label,
-  count,
-  checked,
-  onSelect,
-}: {
-  label: string;
-  count: number;
-  checked: boolean;
-  onSelect: () => void;
-}) {
-  return (
-    <button type="button" role="menuitemradio" aria-checked={checked} onClick={onSelect}>
-      <span className="pr-list-option">{label}</span>
-      {checked && <Icon name="check" />}
-      <span className="pr-list-count">{count}</span>
-    </button>
-  );
-}
-
-/** Project or Author: a find field and every value with its open count. */
+/** Project or Author: every value with its open count, and a field to find one. */
 function Filter({
   kind,
   icon,
@@ -124,55 +52,36 @@ function Filter({
   value: string | null;
   onChange: (value: string | null) => void;
 }) {
-  const [find, setFind] = useState("");
   const name = kind === "project" ? "Project" : "Author";
   const counts = new Map<string, number>();
   for (const pr of PULL_REQUESTS) counts.set(pr[kind], (counts.get(pr[kind]) ?? 0) + (isOpen(pr) ? 1 : 0));
-  const options = [...counts]
-    .filter(([option]) => option.toLowerCase().includes(find.trim().toLowerCase()))
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return (
-    <MenuPill
-      className="pr-list-filter"
-      anchor={`--pr-list-${kind}`}
-      icon={icon}
-      active={value !== null}
-      label={value === null ? `Filter by ${kind}` : `${name}: ${value}`}
-      menuLabel={name}
-      menu={(close) => (
-        <>
-          <label className="pr-list-find">
-            <Icon name="search" />
-            <input
-              autoFocus
-              aria-label={`Find ${kind}`}
-              placeholder={`Find ${kind}`}
-              value={find}
-              onChange={(event) => setFind(event.target.value)}
-            />
-          </label>
-          <div className="pr-list-options">
-            {options.map(([option, count]) => (
-              <MenuOption
-                key={option}
-                label={option}
-                count={count}
-                checked={option === value}
-                // The chosen value again lifts the filter.
-                onSelect={() => {
-                  onChange(option === value ? null : option);
-                  setFind("");
-                  close();
-                }}
-              />
-            ))}
-            {!options.length && <p>No matches</p>}
-          </div>
-        </>
-      )}
+    <Menu
+      label={name}
+      find={`Find ${kind}`}
+      align="start"
+      entries={[...counts]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([option, count]) => ({
+          label: option,
+          hint: String(count),
+          checked: option === value,
+          // The chosen value again lifts the filter.
+          run: () => onChange(option === value ? null : option),
+        }))}
     >
-      <span className="pr-list-pill-label">{value ?? name}</span>
-    </MenuPill>
+      {(opener) => (
+        <Button
+          icon={icon}
+          opens
+          active={value !== null}
+          aria-label={value === null ? `Filter by ${kind}` : `${name}: ${value}`}
+          {...opener}
+        >
+          <span>{value ?? name}</span>
+        </Button>
+      )}
+    </Menu>
   );
 }
 
@@ -349,53 +258,38 @@ export function PullRequestsPanel({
     <section className="pr-list" aria-label="Pull requests" ref={root}>
       <div className="pr-list-tools">
         <div className="pr-list-views">
-          <MenuPill
-            anchor="--pr-list-open"
-            active={!closed}
-            label={`${openView.pill}, ${PULL_REQUESTS.filter(openView.matches).length}`}
-            menuLabel="Open pull requests"
-            menu={(close) =>
-              openViews.map((option) => (
-                <MenuOption
-                  key={option.id}
-                  label={option.label}
-                  count={PULL_REQUESTS.filter(option.matches).length}
-                  checked={!closed && option.id === openView.id}
-                  onSelect={() => {
-                    onView(option.id === "open" ? "" : option.id);
-                    close();
-                  }}
-                />
-              ))
-            }
+          <Menu
+            label="Open pull requests"
+            align="start"
+            entries={openViews.map((option) => ({
+              label: option.label,
+              hint: String(PULL_REQUESTS.filter(option.matches).length),
+              checked: !closed && option.id === openView.id,
+              run: () => onView(option.id === "open" ? "" : option.id),
+            }))}
           >
-            <span className="pr-list-pill-label">{openView.pill}</span>
-            <span className="pr-list-count">{PULL_REQUESTS.filter(openView.matches).length}</span>
-          </MenuPill>
-          <PillButton data-active={closed || undefined} aria-pressed={closed} onClick={() => onView("closed")}>
+            {(opener) => (
+              <Button
+                opens
+                active={!closed}
+                aria-label={`${openView.pill}, ${PULL_REQUESTS.filter(openView.matches).length}`}
+                {...opener}
+              >
+                <span>{openView.pill}</span>
+                <span className="pr-list-count">{PULL_REQUESTS.filter(openView.matches).length}</span>
+              </Button>
+            )}
+          </Menu>
+          <Button active={closed} aria-pressed={closed} onClick={() => onView("closed")}>
             Closed
-          </PillButton>
+          </Button>
         </div>
-        <label className="pr-list-search">
-          <Icon name="search" />
-          <input
-            type="search"
-            aria-label="Search pull requests"
-            placeholder="Search pull requests"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") setQuery("");
-            }}
-          />
-        </label>
+        <SearchField label="Search pull requests" value={query} onChange={setQuery} />
         <div className="pr-list-filters">
           <Filter kind="project" icon="folder-git" value={project} onChange={setProject} />
           <Filter kind="author" icon="user" value={author} onChange={setAuthor} />
           {used >= 2 && (
-            <button type="button" className="pr-list-clear" onClick={clear}>
-              Clear
-            </button>
+            <Button onClick={clear}>Clear</Button>
           )}
         </div>
       </div>
@@ -409,9 +303,7 @@ export function PullRequestsPanel({
         <div className="pr-list-empty">
           No matching pull requests
           {used > 0 && (
-            <button type="button" onClick={clear}>
-              Clear filters
-            </button>
+            <Button onClick={clear}>Clear filters</Button>
           )}
         </div>
       )}

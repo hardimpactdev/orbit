@@ -2,7 +2,6 @@ import {
   lazy,
   Suspense,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -16,6 +15,9 @@ import { useHasProject } from "./LabProjectContext";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
+import { IconButton } from "./Button";
+import { SearchField } from "./Field";
+import { Menu } from "./Menu";
 import { StateBadge, StateIcon, type StateName } from "./StateIcon";
 import {
   BOARD_LANES,
@@ -472,8 +474,6 @@ function TaskBoard({
   onPr: (id: string) => void;
 }) {
   const [filter, setFilter] = useState("");
-  const menuId = useId();
-  const [settings, setSettings] = useState(false);
   const [preferences, setPreferences] = useState(readBoard);
   const data = useLabChoice("Tasks", "data", "Board", taskStates);
   const instance = useInstanceState();
@@ -497,68 +497,42 @@ function TaskBoard({
     <div className="task-board" ref={boardRef}>
       <ErrorCallout root={boardRef} />
       <header>
-        <label className="search">
-          <Icon name="search" />
-          <input
-            value={filter}
-            aria-label="Search tasks"
-            placeholder="Search tasks"
-            onChange={(e) => setFilter(e.target.value)}
-          />
-        </label>
-        <Tool
+        <SearchField label="Search tasks" value={filter} onChange={setFilter} />
+        <Menu
           label="Board settings"
-          icon="filter"
-          aria-expanded={settings}
-          popoverTarget={menuId}
-        />
-        <div
-          className="board-settings-menu"
-          id={menuId}
-          popover="auto"
-          onToggle={(e) => setSettings(e.newState === "open")}
+          entries={[
+            { heading: "Lanes" },
+            ...boardLanes.map((lane) => {
+              const shown = !preferences.lanes.includes(lane);
+              return {
+                label: lane,
+                checked: shown,
+                keepOpen: true,
+                // One lane always stays.
+                disabled: shown && preferences.lanes.length === boardLanes.length - 1,
+                run: () => toggle("lanes", lane),
+              };
+            }),
+            "separator",
+            { heading: "Insights" },
+            ...metricOptions.map(({ id, label }) => ({
+              label,
+              checked: !preferences.metrics.includes(id),
+              keepOpen: true,
+              run: () => toggle("metrics", id),
+            })),
+            "separator",
+            { heading: "Insights period" },
+            ...Object.entries(periods).map(([key, label]) => ({
+              label,
+              checked: preferences.period === key,
+              keepOpen: true,
+              run: () => update({ ...preferences, period: key as Period }),
+            })),
+          ]}
         >
-          <div className="board-settings-label">Lanes</div>
-          {boardLanes.map((lane) => (
-            <button
-              type="button"
-              key={lane}
-              aria-pressed={!preferences.lanes.includes(lane)}
-              disabled={
-                !preferences.lanes.includes(lane) &&
-                preferences.lanes.length === boardLanes.length - 1
-              }
-              onClick={() => toggle("lanes", lane)}
-            >
-              {lane}
-              {!preferences.lanes.includes(lane) && <Icon name="check" />}
-            </button>
-          ))}
-          <div className="board-settings-label">Insights</div>
-          {metricOptions.map(({ id, label }) => (
-            <button
-              type="button"
-              key={id}
-              aria-pressed={!preferences.metrics.includes(id)}
-              onClick={() => toggle("metrics", id)}
-            >
-              {label}
-              {!preferences.metrics.includes(id) && <Icon name="check" />}
-            </button>
-          ))}
-          <div className="board-settings-label">Insights period</div>
-          {Object.entries(periods).map(([key, label]) => (
-            <button
-              type="button"
-              key={key}
-              aria-pressed={preferences.period === key}
-              onClick={() => update({ ...preferences, period: key as Period })}
-            >
-              {label}
-              {preferences.period === key && <Icon name="check" />}
-            </button>
-          ))}
-        </div>
+          {(opener) => <IconButton icon="filter" label="Board settings" {...opener} />}
+        </Menu>
       </header>
       {data !== "tasks" ? (
         <TaskNotice data={data} />

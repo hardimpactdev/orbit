@@ -800,6 +800,15 @@ export function formatAge(minutes: number) {
   return `${Math.floor(minutes / (30 * DAY))}mo ago`;
 }
 
+/** Everything people wrote: on the pull request and in its review threads. */
+export const commentCount = (pr: Pick<PullRequestRecord, "comments" | "threads">) =>
+  (pr.comments?.length ?? 0) + (pr.threads ?? []).reduce((sum, thread) => sum + thread.comments.length, 0);
+
+/** How a project merges unless a person chooses another way. */
+export type MergeMethod = "squash" | "merge" | "rebase";
+const mergeMethods: Readonly<Record<string, MergeMethod>> = { Ledger: "rebase", Harbor: "merge" };
+export const usualMerge = (pr: Pick<PullRequestRecord, "project">): MergeMethod => mergeMethods[pr.project] ?? "squash";
+
 /** The rolled-up result: one failure fails it, an unfinished run keeps it running. */
 export function checksSummary(pr: Pick<PullRequestRecord, "checks">) {
   const checks = pr.checks;

@@ -13,18 +13,18 @@
   place-items: center;
   width: 40px;
   height: 40px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
   color: var(--muted);
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
 }
 .lab-empty-mark .icon {
   width: 16px;
   height: 16px;
 }
 .lab-empty h3 {
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   font-size: 14px;
   font-weight: 500;
   line-height: 20px;
@@ -34,7 +34,8 @@
   text-wrap: balance;
   margin: 0 0 16px;
   color: var(--muted);
-  line-height: 19px;
+  font-size: 14px;
+  line-height: 20px;
 }
 .lab-empty code {
   font:
@@ -42,23 +43,6 @@
     ui-monospace,
     monospace;
   color: var(--ink);
-}
-.lab-empty-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 14px 0 11px;
-  background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-}
-.lab-empty-action:hover {
-  background: var(--hover);
-}
-.lab-empty-action .icon {
-  width: 14px;
-  height: 14px;
 }
 .lab-empty-list {
   display: grid;

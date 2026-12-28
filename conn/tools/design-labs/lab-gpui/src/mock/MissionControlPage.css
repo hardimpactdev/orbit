@@ -6,30 +6,31 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  font-size: 13px;
+  /* As on the board: a scrollbar would change the page's width from one tab to the next. */
+  overflow: hidden auto;
+  scrollbar-width: none;
+  font-size: 14px;
   line-height: 20px;
 }
-.mc-detail-live {
-  margin-inline-start: auto;
-  color: color-mix(in srgb, var(--muted) 70%, transparent);
+@container mc-page (max-width: 559.98px) {
+  .mc-detail {
+    --page-pad: 16px;
+  }
 }
-.mc-detail-scroll {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden auto;
-}
-
-/* The page's own breadcrumbs stay on top. They scroll in the same box as the page, so both end at one edge. */
-.mc-detail-scroll > .mc-crumbs {
+/* The breadcrumbs stay on top. They scroll in the same box as the page, so both end at one edge. */
+.mc-detail > .mc-crumbs {
   position: sticky;
   top: 0;
   z-index: 3;
   background: var(--bg);
 }
+.mc-detail-live {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
 
-/* The title wraps beside its actions, which are centred on its first line. */
+/* The title wraps beside its actions, which are centred on its first line and end on the inset. */
 .mc-detail-head {
   flex: none;
   padding: 16px var(--page-pad) var(--page-gap);
@@ -54,19 +55,15 @@
 .mc-detail-actions {
   display: flex;
   flex: none;
-  align-items: center;
-  gap: 4px;
-  /* 32px buttons on a 24px line; the "⋯" glyph, not its circle, ends on the page's right inset. */
+  gap: 8px;
   margin-block: -4px;
-  margin-inline-end: -10px;
 }
 
 .panel .mc-detail-notice {
-  max-width: 720px;
-  margin: 6px 0 0;
+  max-width: 760px;
+  margin: 8px 0 0;
   padding: 0;
   color: var(--muted);
-  font-size: 14px;
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
@@ -83,68 +80,51 @@
 
 .mc-prompt {
   display: grid;
-  gap: 10px;
+  gap: 12px;
   max-width: 560px;
   margin-top: 12px;
-  padding: 12px;
+  padding: 11px;
   border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--raised);
+  border-radius: 12px;
 }
-.mc-prompt textarea {
-  width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
-  resize: vertical;
-}
-.mc-prompt > div {
+/* The question, then the choice that belongs to it. */
+.mc-prompt-text {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.panel .mc-prompt-text > p {
+  margin: 0;
+  padding: 0;
+}
+.mc-form-actions {
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
-.panel .mc-prompt-result {
+.mc-prompt-result {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 8px 0 0;
-  padding: 0;
+  margin: 8px 0 -4px -2px;
   color: var(--muted);
 }
-/* The tabs stay in reach under the 49px breadcrumbs while a long tab scrolls. */
-.mc-detail .detail-tabs {
-  position: sticky;
-  top: 49px;
-  z-index: 2;
-  height: 45px;
-  margin-top: var(--page-gap);
-  padding-inline: var(--page-pad);
-  overflow-x: auto;
-  background: var(--bg);
-  box-shadow: none;
-  scrollbar-width: none;
-}
-@container mc (max-width: 719.98px) {
-  .mc-detail .detail-tabs {
-    top: 0;
-  }
-}
-.mc-detail .detail-tabs > button:first-child {
-  padding-inline-start: 0;
-}
-.mc-detail .detail-tab-count[data-tone="warning"] {
-  color: var(--state-warning);
-}
+
 .mc-detail-content {
   display: flex;
   flex: 1 0 auto;
   flex-direction: column;
+  padding-bottom: 32px;
 }
+.mc-detail-content > section {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+/* Written text, and what else has no toolbar and no rows. */
 .mc-detail-plain {
-  padding: 18px var(--page-pad) 32px;
-}
-@container mc-page (max-width: 559.98px) {
-  .mc-detail {
-    --page-pad: 16px;
-  }
+  display: grid;
+  gap: 12px;
+  padding: 16px var(--page-pad) 0;
 }

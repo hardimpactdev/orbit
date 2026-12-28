@@ -19,13 +19,13 @@
 .panel dd .mc-state-pill[data-state] {
   --fill: var(--status-success);
   flex: none;
-  padding: 1px 8px;
-  border-radius: 10px;
+  padding: 0 8px;
+  border-radius: 999px;
   background: var(--fill);
   color: light-dark(var(--native-text), var(--native-canvas));
   font-size: 12px;
   font-weight: 500;
-  line-height: 18px;
+  line-height: 20px;
   white-space: nowrap;
 }
 .panel dd .mc-state-pill[data-state="draft"] {
@@ -80,9 +80,11 @@
 .panel .mc-properties dd span {
   color: inherit;
 }
+.mc-quiet,
 .panel .mc-properties dd .mc-quiet {
   color: var(--muted);
 }
+.mc-warn,
 .panel .mc-properties dd .mc-warn {
   color: var(--state-warning);
 }
@@ -90,14 +92,15 @@
   color: var(--state-bad);
 }
 /* The part of a value that gives way when the row is too narrow. */
-.mc-properties .mc-cut {
+/* Less important than the value before it: this gives way first. */
+.mc-gives {
+  flex-shrink: 1000;
+}
+.mc-gives,
+.mc-cut {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.mc-properties dd > .lab-pill {
-  margin-block: -2px;
-  margin-inline-start: -2px;
 }
 .mc-property-link {
   display: inline-flex;
@@ -141,11 +144,11 @@
 .mc-pills-more {
   flex: none;
   font-size: 12px;
-  line-height: 18px;
+  line-height: 20px;
 }
 .mc-pill {
-  padding: 1px 8px;
-  border-radius: 10px;
+  padding: 0 8px;
+  border-radius: 999px;
   background: var(--raised);
   font-weight: 500;
 }
@@ -154,6 +157,6 @@
   visibility: hidden;
 }
 .panel .mc-properties .mc-pills-more {
-  padding: 1px 4px;
+  padding: 0 4px;
   color: var(--muted);
 }

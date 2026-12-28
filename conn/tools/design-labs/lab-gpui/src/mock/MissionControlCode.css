@@ -1,0 +1,59 @@
+/* The files, then the open one under them; beside them when the page has room for both. */
+.mc-code > section > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: relative;
+  height: 44px;
+  min-height: 0;
+  margin: 0 var(--page-pad);
+  padding: 0;
+}
+.mc-code > section > header::before {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  content: "";
+  background: var(--line);
+}
+.mc-code > section > header > .mc-row-detail {
+  flex: 1;
+  margin: 0;
+}
+.mc-path {
+  display: flex;
+  min-width: 0;
+  white-space: nowrap;
+}
+.mc-path > span {
+  flex: 0 1 auto;
+  min-width: 2ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-path > span:first-child {
+  flex-shrink: 10000;
+  color: var(--muted);
+}
+/* The open row of the list above says it already. */
+@container mc-page (max-width: 559.98px) {
+  .mc-code > section > header > .mc-row-detail,
+  .mc-code > section > header > .mc-path > span:first-child {
+    display: none;
+  }
+  .mc-code > section > header > .mc-path {
+    flex: 1;
+  }
+}
+@container mc-page (min-width: 880px) {
+  .mc-code[data-listed] {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    flex: 1;
+  }
+  /* Down to the end of the page. */
+  .mc-code[data-listed] > section {
+    margin-bottom: -32px;
+    border-inline-start: 1px solid var(--line);
+  }
+}

@@ -1,7 +1,9 @@
 // Mission Control's section navigation, measured on the running app: a sidebar from 720px of panel
 // width, one bar with a section menu below that. Only Tasks and Pull requests open here.
 import { Fragment, useId, useRef, useState } from "react";
+import { IconButton } from "./Button";
 import { Icon } from "./Icon";
+import "./Menu.css";
 import { BreadcrumbTrail, type Trail } from "./MissionControlBreadcrumb";
 import { PULL_REQUESTS } from "./pullRequestFixture";
 import { BOARD_TASKS } from "./tasksFixture";
@@ -126,21 +128,15 @@ export function MissionControlBar({ current, onOpen, trail }: Props & { trail?: 
   const [open, setOpen] = useState(false);
   return (
     <header className="mc-bar">
-      <button
-        type="button"
-        className="mc-bar-button mc-bar-sections"
-        aria-label="Sections"
-        aria-expanded={open}
-        popoverTarget={id}
-      >
-        <Icon name="list" />
-      </button>
+      <span className="mc-bar-sections">
+        <IconButton icon="list" label="Sections" aria-expanded={open} popoverTarget={id} />
+      </span>
       {/* `popover` closes on Escape and on a press outside, and gives the focus back. */}
       <div
         id={id}
         ref={menu}
         popover="auto"
-        className="mc-bar-menu"
+        className="lab-menu mc-bar-menu"
         onToggle={(event) => setOpen(event.newState === "open")}
       >
         <Groups
@@ -156,9 +152,9 @@ export function MissionControlBar({ current, onOpen, trail }: Props & { trail?: 
       ) : (
         <span className="mc-bar-title">{sections.find((entry) => entry.id === current)?.label}</span>
       )}
-      <button type="button" className="mc-bar-button" aria-label="Live updates" data-tip="Live">
+      <IconButton label="Live updates" data-tip="Live">
         <i className="mc-bar-live" />
-      </button>
+      </IconButton>
     </header>
   );
 }

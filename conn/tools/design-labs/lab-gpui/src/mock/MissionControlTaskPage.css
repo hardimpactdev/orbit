@@ -1,95 +1,24 @@
-/* The shared pieces of the Tasks panel (`.td`) lay out in the page instead of filling a panel. */
-.mc-detail .td.mc-detail-plain {
-  display: block;
-  height: auto;
-  padding: 18px var(--page-pad) 32px;
-}
-.mc-detail :is(.td-brief, .mc-objectives, .mc-evidence, .mc-agent-list) {
-  max-width: 760px;
-}
-.panel .mc-detail-missing {
-  margin: 0;
-  padding: 16px var(--page-pad);
-  color: var(--muted);
-}
-.mc-agent-list {
+/* A provider's mark is as large as the icons around it. */
+.mc-agent-mark {
   display: grid;
-  gap: 16px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  place-items: center;
+  width: 16px;
 }
-.mc-agent-list li {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-.mc-agent-provider {
-  display: inline-flex;
-  flex: none;
-  padding-top: 3px;
-  color: var(--muted);
-}
-.mc-agent-provider[data-provider="claudeAgent"] {
+.mc-agent-mark[data-provider="claudeAgent"] {
   color: #d97757;
 }
-.mc-agent-provider .icon {
+.mc-agent-mark > .icon {
   width: 14px;
   height: 14px;
 }
-.mc-agent-what {
-  display: grid;
-  flex: 1;
-  min-width: 0;
-}
-.mc-agent-what strong {
-  font-size: 14px;
-  font-weight: 500;
-}
-.mc-agent-what small {
-  color: var(--muted);
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.mc-agent-now {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  color: var(--muted);
-}
-.mc-detail .mc-agent-list [data-tone="warning"] {
-  color: var(--state-warning);
-}
-.mc-detail .mc-agent-list [data-tone="bad"] {
-  color: var(--state-bad);
-}
-/* Icons stand in the property icons' column, the text where the property labels start. */
-.mc-objectives {
-  display: grid;
-  gap: 12px;
-  margin: 0 0 0 -2px;
-  padding: 0;
-  font-size: 14px;
-  list-style: none;
-}
-.mc-objectives li {
-  display: flex;
+/* The states of the agents line up at their icons, not at the end of their words. */
+.mc-agents-tab .mc-row-end {
+  justify-content: flex-start;
   gap: 6px;
 }
-.mc-objectives .state-icon {
-  margin-top: 2px;
-}
-.mc-objectives small {
-  display: block;
-  color: var(--muted);
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
 .panel .mc-objectives-note {
-  margin: 16px 0 0;
-  padding: 0;
+  margin: 8px 0 0;
+  padding: 0 var(--page-pad);
   color: var(--muted);
   font-size: 12px;
 }

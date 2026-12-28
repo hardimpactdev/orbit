@@ -1,17 +1,18 @@
 // Mission Control's redesigned task page. The shipped one is `MissionControlTask.tsx`.
-import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
-import { Delivery, type StageName } from "./MissionControlDelivery";
-import { Menu, type MenuEntry } from "./MissionControlMenu";
-import { DetailNotice, DetailPage, DetailTabs, usePrompt, type Prompt } from "./MissionControlPage";
-import { LineDiff, Property, PropertyLink, PropertyList } from "./MissionControlProperties";
-import { isRunning, plainStatus } from "./missionControlStatus";
-import { Evidence } from "./MissionControlTask";
-import { taskRecord, type AgentRecord, type TaskRecord } from "./missionControlTasks";
-import { StateIcon } from "./StateIcon";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { Icon } from "./Icon";
+import { Menu, type MenuEntry } from "./Menu";
+import { Delivery, type StageName } from "./MissionControlDelivery";
+import { EvidenceList } from "./MissionControlEvidence";
+import { DetailNotice, DetailPage, MissingPage, usePrompt, type Prompt } from "./MissionControlPage";
+import { LineDiff, Property, PropertyLink, PropertyList } from "./MissionControlProperties";
+import { Prose } from "./MissionControlProse";
+import { Nothing, Row, Rows } from "./MissionControlRows";
+import { isRunning, plainStatus } from "./missionControlStatus";
+import { DetailTabs } from "./MissionControlTabs";
+import { taskRecord, type AgentRecord, type TaskRecord } from "./missionControlTasks";
 import { findPullRequest, formatAge } from "./pullRequestFixture";
-import { Brief } from "./TaskDetailPanel";
+import { StateIcon, type StateName } from "./StateIcon";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
 import {
   BOARD_NOW,
@@ -24,7 +25,6 @@ import {
   type BoardTask,
   type TaskObjective,
 } from "./tasksFixture";
-import "./TaskDetailPanel.css";
 import "./MissionControlTaskPage.css";
 
 const TABS = ["brief", "objectives", "agents", "evidence"] as const;
@@ -40,13 +40,13 @@ const prompts: Readonly<Record<string, Prompt>> = {
   "Archive task": {
     text: "Archive this task? Its conversations and tool activity are deleted for good. Its results, findings and usage stay.",
     confirm: "Archive task",
-    danger: true,
+    destructive: true,
     done: "Task archived.",
   },
   "Cancel task": {
     text: "Cancel this task? Its work stops and cannot be resumed.",
     confirm: "Cancel task",
-    danger: true,
+    destructive: true,
     done: "Task cancelled.",
   },
 };
@@ -174,26 +174,26 @@ function Properties({
 }
 
 function Objectives({ objectives }: { objectives: readonly TaskObjective[] }) {
+  if (!objectives.length) return <Nothing>No objectives.</Nothing>;
   return (
     <>
-      <ol className="mc-objectives">
+      <Rows label="Objectives">
         {[...objectives]
           .sort((a, b) => a.position - b.position)
           .map((objective) => (
-            <li key={objective.id}>
-              <StateIcon
-                state={objective.checked ? "passed" : "waiting"}
-                label={objective.checked ? "Checked" : "Not checked"}
-              />
-              <span>
-                {objective.title}
-                {(objective.area || objective.verify_note) && (
-                  <small>{[objective.area, objective.verify_note].filter(Boolean).join(" · ")}</small>
-                )}
-              </span>
-            </li>
+            <Row
+              key={objective.id}
+              icon={
+                <StateIcon
+                  state={objective.checked ? "passed" : "waiting"}
+                  label={objective.checked ? "Checked" : "Not checked"}
+                />
+              }
+              title={objective.title}
+              note={[objective.area, objective.verify_note].filter(Boolean).join(" · ") || undefined}
+            />
           ))}
-      </ol>
+      </Rows>
       <p className="mc-objectives-note">
         Checked means the implementer reported it done. The reviewer verifies each objective.
       </p>
@@ -201,34 +201,48 @@ function Objectives({ objectives }: { objectives: readonly TaskObjective[] }) {
   );
 }
 
+const agentStates = {
+  Working: "running",
+  Idle: "waiting",
+  Done: "passed",
+  Failed: "failed",
+} as const satisfies Record<AgentRecord["state"], StateName>;
+
 /** What an agent asks, or why it failed, stands under the page's title; the row says who it was. */
 function Agents({ agents }: { agents: readonly AgentRecord[] }) {
-  if (!agents.length) return <p className="td-empty">No agent has started.</p>;
+  if (!agents.length) return <Nothing>No agent has started.</Nothing>;
   return (
-    <ul className="mc-agent-list">
-      {agents.map((agent) => {
-        const asks = agent.attention !== undefined && agent.state !== "Failed";
-        return (
-          <li key={agent.role}>
-            <span className="mc-agent-provider" data-provider={agent.provider}>
-              <Icon name={agent.provider === "claudeAgent" ? "claude" : "openai"} />
-            </span>
-            <span className="mc-agent-what">
-              <strong>{agent.role}</strong>
-              <small>
-                {agent.model}
-                {agent.usage &&
-                  ` · ${formatCount(agent.usage.input)} in, ${formatCount(agent.usage.output)} out · $${agent.usage.cost.toFixed(2)}`}
-              </small>
-            </span>
-            <span className="mc-agent-now" data-tone={asks ? "warning" : agent.state === "Failed" ? "bad" : undefined}>
-              {agent.state === "Working" && <StateIcon state="running" />}
-              {asks ? "Needs an answer" : agent.state}
-            </span>
-          </li>
-        );
-      })}
-    </ul>
+    <div className="mc-agents-tab">
+      <Rows label="Agents">
+        {agents.map((agent) => {
+          const asks = agent.attention !== undefined && agent.state !== "Failed";
+          return (
+            <Row
+              key={agent.role}
+              icon={
+                <span className="mc-agent-mark" data-provider={agent.provider}>
+                  <Icon name={agent.provider === "claudeAgent" ? "claude" : "openai"} />
+                </span>
+              }
+              title={agent.role}
+              note={
+                <>
+                  {agent.model}
+                  {agent.usage &&
+                    ` · ${formatCount(agent.usage.input)} in, ${formatCount(agent.usage.output)} out · $${agent.usage.cost.toFixed(2)}`}
+                </>
+              }
+              end={
+                <>
+                  <StateIcon state={asks ? "question" : agentStates[agent.state]} />
+                  {asks ? "Needs an answer" : agent.state}
+                </>
+              }
+            />
+          );
+        })}
+      </Rows>
+    </div>
   );
 }
 
@@ -254,14 +268,9 @@ export function MissionControlTaskPage({
   onPr: (id: string, section?: string) => void;
 }) {
   const prompt = usePrompt();
+  const place = { list: "Tasks", current: taskCrumb(id), onBack };
   const found = taskRecord(id);
-  if (!found)
-    return (
-      <article className="mc-detail">
-        <MissionControlBreadcrumb list="Tasks" current={taskCrumb(id)} onBack={onBack} />
-        <p className="mc-detail-missing">This task is not in the lab’s fixtures.</p>
-      </article>
-    );
+  if (!found) return <MissingPage {...place}>This task is not in the lab’s fixtures.</MissingPage>;
   const { task, record } = found;
   const active = TABS.find((tab) => tab === section) ?? "brief";
   const pr = taskPullRequest(task);
@@ -269,12 +278,11 @@ export function MissionControlTaskPage({
     Review: () => onSection("evidence"),
     ...(pr && { Checks: () => onPr(pr.id, "checks"), PR: () => onPr(pr.id) }),
   };
-  const evidence = record.checks.length + record.reviews.length;
+  const evidence =
+    record.checks.length + record.reviews.length + record.findings.length + record.deliveries.length;
   return (
     <DetailPage
-      list="Tasks"
-      current={taskCrumb(id)}
-      onBack={onBack}
+      {...place}
       title={<h2>{task.title}</h2>}
       actions={<TaskMenu task={task} record={record} prompt={prompt} />}
       notices={
@@ -305,24 +313,30 @@ export function MissionControlTaskPage({
           onSelect={onSection}
           tabs={[
             { id: "brief", label: "Brief" },
-            { id: "objectives", label: "Objectives", count: `${checkedCount(task)}/${task.objectives.length}` },
-            { id: "agents", label: "Agents", count: record.agents.length ? String(record.agents.length) : undefined },
-            { id: "evidence", label: "Evidence", count: evidence ? String(evidence) : undefined },
+            {
+              id: "objectives",
+              label: "Objectives",
+              count: checkedCount(task),
+              of: task.objectives.length,
+            },
+            { id: "agents", label: "Agents", count: record.agents.length },
+            { id: "evidence", label: "Evidence", count: evidence },
           ]}
         />
       }
     >
-      <div className="td td-tabpanel mc-detail-plain">
-        {active === "brief" && <Brief source={task.brief} />}
-        {active === "objectives" && <Objectives objectives={task.objectives} />}
-        {active === "agents" && <Agents agents={record.agents} />}
-        {active === "evidence" &&
-          (evidence || record.deliveries.length ? (
-            <Evidence record={record} time={formatAge} />
-          ) : (
-            <p className="td-empty">Nothing is recorded yet.</p>
-          ))}
-      </div>
+      {active === "brief" &&
+        (task.brief.trim() ? (
+          <div className="mc-detail-plain">
+            <Prose source={task.brief} />
+          </div>
+        ) : (
+          <Nothing>No brief.</Nothing>
+        ))}
+      {active === "objectives" && <Objectives objectives={task.objectives} />}
+      {active === "agents" && <Agents agents={record.agents} />}
+      {active === "evidence" &&
+        (evidence ? <EvidenceList record={record} /> : <Nothing>Nothing is recorded yet.</Nothing>)}
     </DetailPage>
   );
 }

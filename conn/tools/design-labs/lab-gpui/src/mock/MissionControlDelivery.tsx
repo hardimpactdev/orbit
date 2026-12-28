@@ -239,7 +239,9 @@ export function Delivery({
       {earlier.length > 0 && (
         <details>
           <summary>
-            <Icon name="chevron-right" />
+            <span>
+              <Icon name="chevron-right" />
+            </span>
             {earlier.length} earlier revision{earlier.length > 1 && "s"}
           </summary>
           {earlier.map((revision) => (

@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type CSSProperties } from "react";
 import snapshots from "./taskInsights.json";
-import { Tool } from "./Icon";
+import { IconButton } from "./Button";
 import "./TaskInsights.css";
 
 export const periods = {
@@ -203,7 +203,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
             if (event.key === "Escape") close();
           }}
         >
-          <Tool icon="close" label="Close insight" autoFocus onClick={close} />
+          <IconButton icon="close" label="Close insight" autoFocus onClick={close} />
           <MetricSummary metric={selected} expanded />
           <Trend key={selected.id + period} metric={selected} expanded />
         </section>

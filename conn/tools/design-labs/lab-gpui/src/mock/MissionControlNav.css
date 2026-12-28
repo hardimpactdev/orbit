@@ -26,10 +26,10 @@
   color: var(--muted);
   font-size: 12px;
   font-weight: 400;
-  line-height: 16px;
+  line-height: 20px;
 }
 .mc-nav h3 {
-  padding: 10px 14px 2px calc(14px + var(--mc-edge));
+  padding: 8px 14px 0 calc(14px + var(--mc-edge));
 }
 .mc-nav-group {
   display: flex;
@@ -55,8 +55,7 @@
 .mc-nav-group button[aria-current] {
   background: var(--mc-current);
 }
-.mc-nav-group button:focus-visible,
-.mc-bar-button:focus-visible {
+.mc-nav-group button:focus-visible {
   outline: 1px solid var(--native-focus);
   outline-offset: -1px;
 }
@@ -71,8 +70,7 @@
   padding-inline-start: calc(14px + var(--mc-edge));
   border-radius: 16px;
 }
-.mc-nav-group .icon,
-.mc-bar-button .icon {
+.mc-nav-group .icon {
   width: 14px;
   height: 14px;
 }
@@ -88,7 +86,7 @@
   align-items: center;
   gap: 6px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .mc-nav-count i {
@@ -112,23 +110,8 @@
   padding: 8px;
   border-bottom: 1px solid var(--line);
 }
-.mc-bar-button {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  background: var(--raised);
-  color: var(--muted);
-}
-.mc-bar-button:is(:hover, [aria-expanded="true"]) {
-  background: linear-gradient(var(--hover), var(--hover)), var(--raised);
-  color: var(--ink);
-}
 .mc-bar-sections {
+  display: flex;
   anchor-name: --mc-bar-sections;
 }
 .mc-bar-title {
@@ -147,31 +130,22 @@
   background: var(--status-success);
 }
 .mc-bar-menu:popover-open {
-  position: fixed;
   position-anchor: --mc-bar-sections;
   inset: calc(anchor(bottom) + 4px) auto auto anchor(left);
-  box-sizing: border-box;
   width: 200px;
   max-height: calc(100vh - 160px);
-  margin: 0;
-  padding: 4px;
-  overflow-y: auto;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--pop);
-  box-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.6);
-  color: var(--ink);
-  scrollbar-width: none;
 }
 .mc-bar-menu h3 {
   margin: 4px -4px 0;
-  padding: 8px 12px 4px;
+  padding: 4px 12px;
   border-top: 1px solid var(--line);
+}
+.mc-bar-menu .mc-nav-group .mc-nav-count {
+  flex: none;
 }
 .mc-bar-menu .mc-nav-group button {
   height: 28px;
-  padding: 4px 8px;
-  border-radius: 5px;
+  padding: 0 8px;
 }
 
 @container mc (min-width: 720px) {
