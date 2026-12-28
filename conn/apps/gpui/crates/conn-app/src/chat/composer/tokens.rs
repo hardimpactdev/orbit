@@ -92,7 +92,10 @@ pub(super) fn detect_inline_tokens(
     let mut offset = 0;
     for part in split_bare_links(text) {
         let len = match &part {
-            ProsePart::Text(s) | ProsePart::ThreadLink(s) | ProsePart::DocumentLink(s) => s.len(),
+            ProsePart::Text(s)
+            | ProsePart::ThreadLink(s)
+            | ProsePart::DocumentLink(s)
+            | ProsePart::WebLink(s) => s.len(),
         };
         if let ProsePart::ThreadLink(raw) = part
             && let Some(link) = parse_thread_link(&raw)

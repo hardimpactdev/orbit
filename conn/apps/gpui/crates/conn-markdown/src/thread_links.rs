@@ -1,13 +1,14 @@
-//! Thread links in chat text: finding them, and the title a chip shows for each.
+//! Links in chat text: finding them, and the title a chip shows for a thread.
 //!
 //! A thread link is `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`, `orbit://`
 //! and `orbit-dev://`, the older form). The
 //! parser and the prefix matcher live in `conn_desktop::control`, one place for every scheme;
-//! this module adds what chat needs on top: bare links in prose, the thread directory chips look
-//! titles up in, and the chip label.
+//! this module adds what chat needs on top: bare links in prose (web addresses too), the thread
+//! directory chips look titles up in, and the chip label.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 pub use conn_desktop::control::{ThreadLink, copied_thread_link, parse_thread_link};
 
@@ -139,7 +140,7 @@ pub fn chip_label(
     written.unwrap_or_else(|| short_label(link))
 }
 
-/// A run of prose: plain text, or a thread link written out in it.
+/// A run of prose: plain text, or a link written out in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProsePart {
     Text(String),
@@ -147,14 +148,17 @@ pub enum ProsePart {
     /// An Orbit document link written out in prose (`orbit://document/orbit/341`): clicking opens
     /// the document in the Files panel.
     DocumentLink(String),
+    /// An `http://` or `https://` address written out in prose ([`find_web_link`]).
+    WebLink(String),
 }
 
-/// Splits `text` around the thread links written out in it (a bare `conn://thread/e/t`, also
-/// `conn-dev://`, `orbit://` and `orbit-dev://`, in any case). A link
-/// ends where whitespace or a bracket does; a sentence's closing punctuation stays out of it.
-/// Text with no link comes back as one part.
+/// Splits `text` around the links written out in it: a web address ([`find_web_link`]), an Orbit
+/// document link, or a thread link (a bare `conn://thread/e/t`, also `conn-dev://`, `orbit://`
+/// and `orbit-dev://`, in any case). A link ends where whitespace or a bracket does; a sentence's
+/// closing punctuation stays out of it. A link inside a longer one is part of that one. Text with
+/// no link comes back as one part.
 ///
-/// A part is any link that names a thread and its environment: a thread link, or a deep link the
+/// A thread part is any link that names a thread and its environment: a thread link, or a deep link the
 /// app opens as one (`conn://thread/team/task?environmentId=env`), which a click hands to the
 /// app rather than the system. A bare `conn://thread/<id>` names no environment and stays text.
 #[must_use]
@@ -163,13 +167,27 @@ pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
     let mut plain_from = 0;
     let mut at = 0;
     while at < text.len() {
-        let start = match (
+        let web = find_web_link(text, at);
+        let app = [
             conn_desktop::control::find_thread_link(text, at),
             next_document(text, at),
-        ) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(start), None) | (None, Some(start)) => start,
-            (None, None) => break,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(web) = web
+            && app.is_none_or(|app| web.start < app)
+        {
+            if plain_from < web.start {
+                parts.push(ProsePart::Text(text[plain_from..web.start].to_owned()));
+            }
+            parts.push(ProsePart::WebLink(text[web.clone()].to_owned()));
+            plain_from = web.end;
+            at = plain_from;
+            continue;
+        }
+        let Some(start) = app else {
+            break;
         };
         let after_word = text[..start]
             .chars()
@@ -222,6 +240,172 @@ fn names_a_thread(link: &str) -> bool {
 fn next_document(text: &str, from: usize) -> Option<usize> {
     let lower = text.get(from..)?.to_ascii_lowercase();
     lower.find("orbit://document/").map(|offset| from + offset)
+}
+
+/// The byte range of the first web address written out in `text` at or after `from`: an explicit
+/// `http://` or `https://` (any case) and a host, dotless ones such as `localhost` included.
+///
+/// The address ends at whitespace, a quote, an angle bracket or a closing bracket it did not
+/// open, so `(https://a.test/x_(y))` gives `https://a.test/x_(y)`. A sentence's closing
+/// punctuation stays out of it, and so do the marks that close emphasis opened before it
+/// (`**https://a.test**`); marks of its own stay (`https://a.test/__tests__`). A scheme that only
+/// ends in `http` (`git+https://`) is not one.
+#[must_use]
+pub fn find_web_link(text: &str, from: usize) -> Option<Range<usize>> {
+    text.get(from..)?
+        .match_indices("://")
+        .find_map(|(offset, _)| {
+            let colon = from + offset;
+            let start = ["https", "http"].iter().find_map(|scheme| {
+                let start = colon.checked_sub(scheme.len())?;
+                (start >= from && text.get(start..colon)?.eq_ignore_ascii_case(scheme))
+                    .then_some(start)
+            })?;
+            web_link_at(text, start)
+        })
+}
+
+/// The web address of [`find_web_link`] that starts exactly at byte `start` of `text`.
+pub(crate) fn web_link_at(text: &str, start: usize) -> Option<Range<usize>> {
+    let rest = after_web_scheme(text.get(start..)?)?;
+    // `_https://a.test_` is emphasis; `name_https://` is a word.
+    let inside_word = text[..start]
+        .trim_end_matches('_')
+        .chars()
+        .next_back()
+        .is_some_and(|before| before.is_alphanumeric() || matches!(before, '/' | '-' | '+'));
+    if inside_word {
+        return None;
+    }
+    let authority = rest.find(|ch| !is_authority_char(ch)).unwrap_or(rest.len());
+    let has_path = rest[authority..].starts_with(['/', '?', '#']);
+    let written = if has_path {
+        let end = rest
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '`' | '\u{201c}' | '\u{201d}')
+            })
+            .unwrap_or(rest.len());
+        &rest[..end]
+    } else {
+        &rest[..authority]
+    };
+    let mut written = &written[..unopened_bracket(written).unwrap_or(written.len())];
+    loop {
+        written = written.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '\u{2019}']);
+        match without_closing_marks(&text[..start], written) {
+            Some(inner) => written = inner,
+            None => break,
+        }
+    }
+    let end = text.len() - rest.len() + written.len();
+    is_whole_web_link(&text[start..end]).then_some(start..end)
+}
+
+/// Whether all of `link` is one web address, as inline code or a Markdown destination holds it:
+/// `http://` or `https://` written out, a real host and no whitespace. A placeholder host
+/// (`https://{host}/x`, `https://...`) is not one.
+pub(crate) fn is_whole_web_link(link: &str) -> bool {
+    let Some(rest) = after_web_scheme(link) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.contains(char::is_alphanumeric)
+        && host.chars().all(is_authority_char)
+        && !link.contains(char::is_whitespace)
+        && conn_desktop::control::is_web_url(link)
+}
+
+/// What follows the `http://` or `https://` that `text` starts with, in any case.
+fn after_web_scheme(text: &str) -> Option<&str> {
+    ["https://", "http://"].iter().find_map(|prefix| {
+        let (head, rest) = text.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(rest)
+    })
+}
+
+/// The characters a written host, its port and its user are made of. The URL parser accepts more
+/// (`localhost's`, `{host}`), which in chat is the text around an address or a placeholder.
+fn is_authority_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '-' | '.' | '_' | '%' | ':' | '@' | '[' | ']')
+}
+
+/// `written` without the `*`, `_` or `~` marks at its end that close emphasis opened in `before`,
+/// the text the address follows. Marks that close nothing there are part of the address, and so is
+/// the end of a `__name__` that is its last segment. A single mark that starts a segment
+/// (`/_search`, `/_cluster/health`) is a prefix: it does not claim the mark that closes the prose.
+fn without_closing_marks<'a>(before: &str, written: &'a str) -> Option<&'a str> {
+    let mark = written
+        .chars()
+        .next_back()
+        .filter(|ch| matches!(ch, '*' | '_' | '~'))?;
+    let inner = written.trim_end_matches(mark);
+    let run = written.len() - inner.len();
+    let segment = inner.rsplit(['/', '?', '#', '&', '=']).next()?;
+    let own = open_marks(segment, mark, |_| true);
+    if mark == '_' && run > 1 && own.contains(&run) {
+        return None;
+    }
+    // A mark in a path (`src/_x`) or in an earlier address opens nothing in the prose.
+    let around = open_marks(before, mark, |at| {
+        let word = before[..at].rsplit(char::is_whitespace).next();
+        !before[..at].ends_with('/') && word.is_none_or(|word| !word.contains("://"))
+    });
+    // One run may close both: `__https://a.test/__tests____`.
+    let closing = around.into_iter().rev().find(|len| {
+        *len == run
+            || run
+                .checked_sub(*len)
+                .is_some_and(|rest| own.contains(&rest))
+    })?;
+    Some(&written[..written.len() - closing])
+}
+
+/// The lengths of the runs of `mark` in `text` that open emphasis `text` does not close, in order.
+/// `may_open` is asked about the byte offset of a run that reads as an opening one.
+fn open_marks(text: &str, mark: char, may_open: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut open = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = text[at..].find(mark) {
+        let from = at + offset;
+        let after = text[from..].trim_start_matches(mark);
+        at = text.len() - after.len();
+        let before = text[..from].chars().next_back();
+        let next = after.chars().next();
+        let opens = before.is_none_or(|ch| !ch.is_alphanumeric())
+            && next.is_none_or(|ch| {
+                !ch.is_whitespace()
+                    && !matches!(ch, '/' | '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+            });
+        let closes = before.is_some_and(|ch| !ch.is_whitespace())
+            && (mark != '_' || next.is_none_or(|ch| !ch.is_alphanumeric()));
+        if opens && may_open(from) {
+            open.push(at - from);
+        } else if closes && let Some(opener) = open.iter().rposition(|len| *len == at - from) {
+            open.remove(opener);
+        }
+    }
+    open
+}
+
+/// The byte offset of the first `)` or `]` in `text` that nothing in `text` opened.
+fn unopened_bracket(text: &str) -> Option<usize> {
+    let (mut round, mut square) = (0_usize, 0_usize);
+    for (at, ch) in text.char_indices() {
+        let open = match ch {
+            '(' | ')' => &mut round,
+            '[' | ']' => &mut square,
+            _ => continue,
+        };
+        if matches!(ch, '(' | '[') {
+            *open += 1;
+        } else if *open == 0 {
+            return Some(at);
+        } else {
+            *open -= 1;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -279,7 +463,6 @@ mod tests {
             "conn://document/orbit/341",
             "conn-dev://document/orbit/341",
             "orbit-dev://document/orbit/341",
-            "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
         ] {
             assert_eq!(
                 split_bare_links(text),
@@ -430,7 +613,6 @@ mod tests {
         for text in [
             "orbit://thread/only-one",
             "xorbit://thread/e1/t1",
-            "https://x.test/?next=/orbit://thread/e1/t1",
             "orbit://task/42",
         ] {
             assert_eq!(
@@ -478,12 +660,137 @@ mod tests {
             ]
         );
         // Inside a longer URL it is not a link of its own.
+        for url in [
+            "https://x.test/?next=/conn://thread/e1/t1",
+            "https://x.test/?next=/orbit://thread/e1/t1",
+            "https://x.test/?next=conn://thread/e1/t1",
+            "http://localhost:3000/?next=orbit://document/orbit/341",
+        ] {
+            assert_eq!(
+                split_bare_links(url),
+                vec![ProsePart::WebLink(url.to_owned())],
+                "{url}"
+            );
+        }
+    }
+
+    /// The web addresses [`split_bare_links`] finds, after checking the parts still spell `text`.
+    fn web_links(text: &str) -> Vec<String> {
+        let mut spelled = String::new();
+        let mut links = Vec::new();
+        for part in split_bare_links(text) {
+            match part {
+                ProsePart::WebLink(url) => {
+                    spelled.push_str(&url);
+                    links.push(url);
+                }
+                ProsePart::Text(part)
+                | ProsePart::ThreadLink(part)
+                | ProsePart::DocumentLink(part) => spelled.push_str(&part),
+            }
+        }
+        assert_eq!(spelled, text);
+        links
+    }
+
+    #[test]
+    fn bare_web_addresses_split_out_of_prose() {
+        for (text, expected) in [
+            ("http://localhost:3000", "http://localhost:3000"),
+            ("See http://beast:8080/health.", "http://beast:8080/health"),
+            ("(https://menbasic.test)", "https://menbasic.test"),
+            ("[http://localhost:3000], then", "http://localhost:3000"),
+            ("Is it HTTPS://Menbasic.test?!", "HTTPS://Menbasic.test"),
+            ("https://menbasic.test's page", "https://menbasic.test"),
+            ("`http://localhost:3000`", "http://localhost:3000"),
+            ("**http://localhost:3000/a**", "http://localhost:3000/a"),
+            ("**http://localhost:3000**.", "http://localhost:3000"),
+            ("_http://beast/x_", "http://beast/x"),
+            ("**_http://beast/x._**", "http://beast/x"),
+            ("~~old: http://beast/x~~", "http://beast/x"),
+            ("**see http://beast/__tests__**", "http://beast/__tests__"),
+            (
+                "_Check http://beast/_cluster/health._",
+                "http://beast/_cluster/health",
+            ),
+            (
+                "_Check http://beast/_cluster/health_.",
+                "http://beast/_cluster/health",
+            ),
+            ("_Check http://beast/_search_", "http://beast/_search"),
+            ("__Check http://beast/_search__", "http://beast/_search"),
+            ("__Check http://beast/__a__/b__", "http://beast/__a__/b"),
+            ("*Check http://beast/*x*", "http://beast/*x"),
+            (
+                "Check http://beast/_cluster/health_",
+                "http://beast/_cluster/health_",
+            ),
+            (
+                "__dirname is http://beast/__tests__",
+                "http://beast/__tests__",
+            ),
+            (
+                "_see http://beast/?in=__tests___",
+                "http://beast/?in=__tests__",
+            ),
+            ("__http://beast/__tests____", "http://beast/__tests__"),
+            ("_see http://beast/__tests___.", "http://beast/__tests__"),
+            ("http://beast/__tests__", "http://beast/__tests__"),
+            ("See http://beast/__tests__.", "http://beast/__tests__"),
+            ("(http://beast/__tests__)", "http://beast/__tests__"),
+            ("my_var __init__ http://beast/x__", "http://beast/x__"),
+            ("**Note** http://beast/*x*, ok", "http://beast/*x*"),
+            ("~/a and http://beast/x~", "http://beast/x~"),
+            ("src/_a http://beast/b_", "http://beast/b_"),
+            (r#"{"url":"http://beast/x"}"#, "http://beast/x"),
+            ("\u{201c}http://beast/x\u{201d}", "http://beast/x"),
+            ("(http://beast/a_(b)).", "http://beast/a_(b)"),
+            ("http://beast/a)b", "http://beast/a"),
+            ("http://[::1]:3000/x", "http://[::1]:3000/x"),
+            ("http://beast/?a=1&b=[2]#c;", "http://beast/?a=1&b=[2]#c"),
+            ("http://beast/Moore's_law", "http://beast/Moore's_law"),
+        ] {
+            assert_eq!(web_links(text), vec![expected.to_owned()], "{text}");
+        }
         assert_eq!(
-            split_bare_links("https://x.test/?next=/conn://thread/e1/t1"),
-            vec![ProsePart::Text(
-                "https://x.test/?next=/conn://thread/e1/t1".to_owned()
-            )]
+            web_links("http://localhost:3000,http://localhost:3001 conn://thread/e/t"),
+            vec!["http://localhost:3000", "http://localhost:3001"]
         );
+        assert_eq!(
+            web_links("http://beast/_a http://beast/b_"),
+            vec!["http://beast/_a", "http://beast/b_"]
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_web_address_stays_text() {
+        for text in [
+            "http://",
+            "http:// localhost",
+            "https://...",
+            "https://{host}/x",
+            "http://:3000",
+            "http://localhost:99999",
+            "http:localhost",
+            "menbasic.test",
+            "localhost:3000",
+            "git+https://a.test/x.git",
+            "xhttps://a.test",
+            "x_https://a.test",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "vbscript:x",
+            "file:///tmp/a.md",
+            "conn://app/welcome",
+            "ftp://a.test",
+        ] {
+            assert_eq!(
+                split_bare_links(text),
+                vec![ProsePart::Text(text.to_owned())],
+                "{text}"
+            );
+            assert_eq!(find_web_link(text, 0), None, "{text}");
+        }
     }
 
     #[test]
