@@ -1,7 +1,7 @@
 //! `instance.exec`: one bounded command in a restricted task Instance's container, through Incus's exec API.
 //!
 //! The container must hold Incus's own mark of a restricted guest ([`RESTRICTED`]), whatever the order says. The command
-//! runs as `agent` with the environment a task check's command gets ([`agent_prefix`], [`runtime_path`]) and travels over
+//! runs as `agent` with the environment a task check's command gets ([`agent_prefix`], [`RUNTIME_PATH`]) and travels over
 //! standard input, so it is in no argument, log or error.
 //!
 //! Each command runs in a systemd scope of its own ([`scope`]). The order keeps the Instance until that scope has
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use super::{
     Context, WORKSPACE,
-    check::{agent_argv, agent_prefix, output_tail, runtime_path, runtime_profile},
+    check::{agent_argv, agent_prefix, output_tail, runtime_profile},
     container_name,
     github::RESTRICTED,
     project_of,
@@ -106,13 +106,27 @@ printf '%s %s\n' "$code" "$stopped" >&5
 exit "$code"
 "#;
 
+/// Reads the runtime's login-shell file, `$1`, and exports the `PATH` a task check's command runs with: the same lines as
+/// in [`super::check::LAUNCH`], which other tools read from its source.
+const RUNTIME_PATH: &str = r#"  tools="/opt/orbit-runtime/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/bin"
+  PATH="$tools:$PATH"
+  if [[ -r "$1" ]]; then . "$1"; fi
+  # Preserve managed tool precedence, even when the profile replaces PATH.
+  IFS=: read -ra dirs <<< "$PATH:$tools"
+  PATH=
+  for dir in "${dirs[@]}"; do
+    if [[ $dir == /* && :$PATH: != *":$dir:"* ]]; then PATH=${PATH:+$PATH:}$dir; fi
+  done
+  export PATH
+"#;
+
 /// Reads the whole command before it starts, so the command sees the end of its standard input. `$1` is the runtime's
 /// login-shell file.
-const LAUNCH: &str = concat!(
-    "\nIFS= read -r -d '' script || :\n",
-    runtime_path!(),
-    "exec /bin/bash -e /dev/fd/3 3< <(printf '%s' \"$script\")\n"
-);
+fn launch() -> String {
+    format!(
+        "IFS= read -r -d '' script || :\n{RUNTIME_PATH}exec /bin/bash -e /dev/fd/3 3< <(printf '%s' \"$script\")\n"
+    )
+}
 
 fn failed(detail: &str) -> ActionError {
     ActionError::coded(error_code::FAILED, detail)
@@ -153,7 +167,7 @@ fn argv(run: &str, seconds: u32, profile: &str) -> Vec<String> {
             &KILL_AFTER_SECONDS.to_string(),
             run,
             WATCH,
-            LAUNCH,
+            &launch(),
             profile,
         ]
         .map(str::to_owned),
@@ -938,6 +952,11 @@ mod tests {
         let end = End::split(&done.stderr, "r1").expect("a report");
         let text = |raw: &[u8]| String::from_utf8(raw.to_vec()).unwrap();
         (end.exit_code, text(&done.stdout), text(end.stderr))
+    }
+
+    #[test]
+    fn instance_exec_runs_with_the_path_of_a_task_check() {
+        assert!(super::super::check::LAUNCH.contains(RUNTIME_PATH));
     }
 
     #[test]

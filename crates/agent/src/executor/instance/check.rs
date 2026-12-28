@@ -35,10 +35,12 @@ const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 /// How long resolving the application folder may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bash that reads the runtime's login-shell file, `$1`, and exports the `PATH` the command runs with.
-macro_rules! runtime_path {
-    () => {
-        r#"
+/// The command's launcher: `$1` is the runtime's login-shell file; the command travels over stdin and runs in a child,
+/// with its standard error in its standard output, and its status is the launcher's.
+pub(super) const LAUNCH: &str = r#"
+IFS= read -r -d '' script || :
+code=0
+(
   tools="/opt/orbit-runtime/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/bin"
   PATH="$tools:$PATH"
   if [[ -r "$1" ]]; then . "$1"; fi
@@ -49,29 +51,14 @@ macro_rules! runtime_path {
     if [[ $dir == /* && :$PATH: != *":$dir:"* ]]; then PATH=${PATH:+$PATH:}$dir; fi
   done
   export PATH
-"#
-    };
-}
-pub(super) use runtime_path;
-
-/// The command's launcher: `$1` is the runtime's login-shell file; the command travels over stdin and runs in a child,
-/// with its standard error in its standard output, and its status is the launcher's.
-const LAUNCH: &str = concat!(
-    r#"
-IFS= read -r -d '' script || :
-code=0
-(
-"#,
-    runtime_path!(),
-    r#"  exec /bin/bash -e /dev/fd/3
+  exec /bin/bash -e /dev/fd/3
 ) 3< <(printf '%s' "$script") 2>&1 || code=$?
 if [[ ${2:-} == timed ]]; then
   printf '%03d' "$code"
 else
   exit "$code"
 fi
-"#
-);
+"#;
 
 /// Open without following links or blocking on a FIFO. Check the opened descriptor before reading.
 const REPORT_READ: &str = r#"/usr/bin/python3 -IS -c '
