@@ -774,6 +774,17 @@ fn tabs_from_before_sharing_bring_their_pages(cx: &mut TestAppContext) {
 /// agents only once someone uses it there.
 #[gpui_kit::test]
 fn a_page_that_only_shows_is_not_hosted_twice(cx: &mut TestAppContext) {
+    only_shows(cx, false);
+}
+
+/// The same with the browser the app ships.
+#[gpui_kit::test]
+fn a_declarative_page_that_only_shows_is_not_hosted_twice(cx: &mut TestAppContext) {
+    only_shows(cx, true);
+}
+
+fn only_shows(cx: &mut TestAppContext, declarative: bool) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
     let (_hub, nick, studio) = two_macs(cx);
     let owner = thread();
     nick.hear(cx);
@@ -791,6 +802,12 @@ fn a_page_that_only_shows_is_not_hosted_twice(cx: &mut TestAppContext) {
     for _ in 0..3 {
         studio.hear(cx);
         studio.update(cx, |app, cx| app.save_thread_panels_for_test(cx));
+        // The chat syncs, with the thread on screen and on the way back to it.
+        studio.update(cx, |app, cx| {
+            app.set_annotations_for_test("proj-mini", Vec::new(), cx)
+        });
+        studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
+        studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(hosted(cx, &studio).is_empty() && server.registrations().is_empty());
