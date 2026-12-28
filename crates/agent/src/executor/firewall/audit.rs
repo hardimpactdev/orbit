@@ -5,8 +5,10 @@
 //! several steps, while `ufw`, Docker and procfs can take seconds that no firewall change should wait for.
 //!
 //! Text that people or programs chose (rule comments, container and process names, `ufw` lines) is redacted, stripped of
-//! control characters and capped. Lists are cut to fixed counts and sizes, which keep the reply below
-//! [`MAX_REPLY_BYTES`](orbit_proto::firewall::audit::MAX_REPLY_BYTES).
+//! control characters and capped. [`Audit::fit`] cuts the lists to keep the reply small.
+//!
+//! Docker is asked only while a daemon serves its socket. systemd listens on that socket for a stopped daemon, and any
+//! connection would start it together with its containers.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -23,7 +25,6 @@ use orbit_firewall::{Failure, ufw_shim};
 use orbit_proto::firewall::audit::{
     Audit, Flow, Flows, Listener, PublishedPort, RuleCounter, Section, Status,
 };
-use serde::Serialize;
 
 use super::{HostFirewall, LOCK, listeners};
 use crate::executor::processes::docker;
@@ -35,15 +36,11 @@ const SECTION_LIMIT: Duration = Duration::from_secs(10);
 /// How long a reader works before it gives up by itself, so that a stalled one leaves no thread behind.
 const READER_LIMIT: Duration = Duration::from_secs(8);
 
-/// The most entries and bytes of each section. The bytes add up to 496 KiB. Both paths can hold
-/// [`observe::CAPACITY`] flows.
-const MAX_FLOWS: (usize, usize) = (2048, 288 * 1024);
-const MAX_RULES: (usize, usize) = (1200, 80 * 1024);
-const MAX_LISTENERS: (usize, usize) = (512, 48 * 1024);
-const MAX_DOCKER_PORTS: (usize, usize) = (512, 40 * 1024);
-const MAX_UFW_RULES: (usize, usize) = (512, 40 * 1024);
 /// The most bytes of one text.
 const MAX_TEXT: usize = 256;
+
+/// Docker's socket as its daemon binds it and as systemd does: `/var/run` is a link to `/run`.
+const DOCKER_SOCKETS: [&str; 2] = [orbit_docker::SOCKET, "/run/docker.sock"];
 
 const TIMED_OUT: &str = "firewall_audit.timed_out";
 const READ_FAILED: &str = "firewall_audit.read_failed";
@@ -74,11 +71,21 @@ pub(super) fn read(settings: &roles::Settings) -> Audit {
             }),
             listeners: Box::new(|| listening(Path::new("/proc"), Instant::now() + READER_LIMIT)),
             docker_ports: Box::new(|| {
-                published(docker::present(), || {
-                    orbit_docker::reconcile::within(READER_LIMIT, async |client| {
-                        client.published().await
-                    })
-                })
+                published(
+                    docker::present(),
+                    || {
+                        listeners::served(
+                            Path::new("/proc"),
+                            &DOCKER_SOCKETS,
+                            Instant::now() + READER_LIMIT,
+                        )
+                    },
+                    || {
+                        orbit_docker::reconcile::within(READER_LIMIT, async |client| {
+                            client.published().await
+                        })
+                    },
+                )
             }),
             ufw_rules: Box::new(|| numbered(ufw_shim::numbered(READER_LIMIT))),
         },
@@ -131,31 +138,8 @@ fn collect(readers: Readers, limit: Duration) -> Audit {
         docker_ports: docker_ports.wait(until).unwrap_or_else(Section::error),
         ufw_rules: ufw_rules.wait(until).unwrap_or_else(Section::error),
     };
-    fit(&mut audit.rules, MAX_RULES);
-    fit(&mut audit.flows.section, MAX_FLOWS);
-    fit(&mut audit.listeners, MAX_LISTENERS);
-    fit(&mut audit.docker_ports, MAX_DOCKER_PORTS);
-    fit(&mut audit.ufw_rules, MAX_UFW_RULES);
+    audit.fit();
     audit
-}
-
-/// Keeps the first entries of a section, up to a count and their size as JSON.
-fn fit<T: Serialize>(section: &mut Section<T>, (count, bytes): (usize, usize)) {
-    let Some(items) = &mut section.items else {
-        return;
-    };
-    let mut used = 0;
-    let kept = items
-        .iter()
-        .take(count)
-        .take_while(|item| {
-            // The comma after each entry counts too.
-            used += serde_json::to_vec(item).map_or(bytes, |json| json.len()) + 1;
-            used <= bytes
-        })
-        .count();
-    section.truncated |= kept < items.len();
-    items.truncate(kept);
 }
 
 /// Text from outside Orbit as the audit shows it: redacted, without control characters, at most [`MAX_TEXT`] bytes.
@@ -293,12 +277,20 @@ fn listening(proc: &Path, until: Instant) -> Section<Listener> {
     }
 }
 
+/// The published ports of a running daemon. `list` connects to the daemon, so it runs only while `served` says that a
+/// process other than systemd takes the connection.
 fn published(
     present: bool,
+    served: impl FnOnce() -> io::Result<bool>,
     list: impl FnOnce() -> Result<Vec<PublishedPort>, orbit_docker::Failure>,
 ) -> Section<PublishedPort> {
     if !present {
         return Section::without(Status::Absent);
+    }
+    match served() {
+        Ok(true) => {}
+        Ok(false) => return Section::error("firewall_audit.docker_inactive"),
+        Err(error) => return unread("docker", &error, READ_FAILED),
     }
     match list() {
         Ok(mut ports) => {

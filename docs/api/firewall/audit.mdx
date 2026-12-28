@@ -62,7 +62,7 @@ Each section of `audit` has its own `status`, so one failed read never hides the
 | `inactive` | `ufw` is installed and switched off. |
 | `error` | The section could not be read. `error_code` says why. |
 
-The node gives all sections 10 seconds together. A section that is not ready by then has the error `firewall_audit.timed_out`. Each list has a maximum length and size, which keep the whole audit under 512 KiB, and `truncated` is true when entries were left out.
+The node gives all sections 10 seconds together. A section that is not ready by then has the error `firewall_audit.timed_out`. Each list has a maximum length and size, which keep the whole reply under 512 KiB over HTTP and MCP alike, and `truncated` is true when entries were left out.
 
 ## Sections
 
@@ -127,5 +127,6 @@ A section with status `error` has one of these codes:
 | `firewall_audit.observation_missing` | `flows` | The node does not record flows. [`node:converge`](/api/node/converge) with `full: true` or an agent restart starts it again. |
 | `firewall_audit.observation_outdated` | `flows` | The node records flows in an earlier form or for another interface. [`node:converge`](/api/node/converge) with `full: true` or an agent restart replaces it. |
 | `firewall_audit.input_invalid` | `rules`, `flows` | The node's settings name no valid table or WireGuard interface. |
-| `firewall_audit.docker_unavailable` | `docker_ports` | Docker is installed and does not answer. |
+| `firewall_audit.docker_inactive` | `docker_ports` | Docker is installed and not running. The audit does not start it. |
+| `firewall_audit.docker_unavailable` | `docker_ports` | Docker is running and does not answer. |
 | `firewall_audit.ufw_failed` | `ufw_rules` | `ufw` is installed and its status could not be read. |

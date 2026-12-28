@@ -116,6 +116,30 @@ test(
         outcomes.push({ id: "unread", lane: "N", status: "error", code: "firewall_audit.observation_missing" });
       }
 
+      // systemd keeps Docker's socket open for a stopped daemon, and any connection starts it. An audit makes none.
+      async function dockerStopped() {
+        const state = () => script(w, node, "systemctl is-active docker.socket docker.service || true").split("\n");
+        const container = () => script(w, node, `sha256sum /var/lib/docker/containers/*/config.v2.json; ss -Hltn 'sport = :${published}'`);
+        script(w, node, "systemctl start docker.socket; systemctl stop docker.service 2>/dev/null", 60);
+        const before = { state: state(), container: container() };
+        expect(before.state).toEqual(["active", "inactive"]);
+        for (let i = 0; i < 3; i++) {
+          const stopped = audit();
+          expect(stopped.docker_ports).toEqual({
+            status: "error",
+            error_code: "firewall_audit.docker_inactive",
+            items: null,
+            truncated: false,
+          });
+          for (const section of ["rules", "flows", "listeners"]) expect(stopped[section].status).toBe("ok");
+        }
+        await Bun.sleep(1000);
+        expect({ state: state(), container: container() }).toEqual(before);
+        script(w, node, "systemctl start docker.service", 60);
+        expect(audit().docker_ports.status).toBe("ok");
+        outcomes.push({ id: "docker-stopped", lane: "N", status: "error", code: "firewall_audit.docker_inactive" });
+      }
+
       await tunnel(w, [node, peer]);
       script(
         w,
@@ -126,13 +150,13 @@ cp "$(command -v busybox)" /run/proof-audit/bin/busybox
 systemd-run --quiet --unit=proof-audit --property=Type=exec --setenv=TOKEN=synthetic-secret \\
   /run/proof-audit/bin/busybox httpd -f -p 0.0.0.0:${host} -r synthetic-secret -h /run/proof-audit
 tar -C /run/proof-audit -c . | docker import - proof-audit:1 >/dev/null
-docker run -d --name proof-audit -p 0.0.0.0:${published}:80 proof-audit:1 /bin/busybox httpd -f -p 80 -h / >/dev/null
+docker run -d --restart always --name proof-audit -p 0.0.0.0:${published}:80 proof-audit:1 /bin/busybox httpd -f -p 80 -h / >/dev/null
 `,
         60,
       );
       await withCleanup(
         async () => {
-          for (const step of [observes, survives, sectionsApart]) await section(observations, step.name, step);
+          for (const step of [observes, survives, sectionsApart, dockerStopped]) await section(observations, step.name, step);
         },
         () =>
           script(

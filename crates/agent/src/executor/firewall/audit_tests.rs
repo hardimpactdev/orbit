@@ -296,7 +296,7 @@ fn audit_lists_live_docker_bindings() {
         port("db", "192.0.2.10", 15432, Protocol::Tcp),
     ];
     let listed = ports.to_vec();
-    let section = published(true, || Ok(listed));
+    let section = published(true, || Ok(true), || Ok(listed));
     let [web, db] = ports;
     assert_eq!(section, Section::ok(vec![db, web], false));
     let json = serde_json::to_value(&section.items.unwrap()[0]).unwrap();
@@ -312,7 +312,11 @@ fn audit_lists_live_docker_bindings() {
 #[test]
 fn audit_marks_docker_and_ufw_absent() {
     assert_eq!(
-        published(false, || panic!("nothing to ask")),
+        published(
+            false,
+            || panic!("nothing to look for"),
+            || panic!("nothing to ask")
+        ),
         Section::without(Status::Absent)
     );
     for status in [Status::Absent, Status::Inactive] {
@@ -329,13 +333,166 @@ fn audit_marks_a_failed_docker_read_as_error_not_empty() {
         ("docker.engine_failed", "firewall_audit.docker_unavailable"),
         ("docker.timeout", TIMED_OUT),
     ] {
-        let section = published(true, || Err(orbit_docker::Failure::new(failure)));
+        let section = published(
+            true,
+            || Ok(true),
+            || Err(orbit_docker::Failure::new(failure)),
+        );
         assert_eq!(code(&section), Some(expected));
     }
     let section = numbered(Err(io::Error::other("exit status 1")));
     assert_eq!(code(&section), Some("firewall_audit.ufw_failed"));
     let section = numbered(Err(io::ErrorKind::TimedOut.into()));
     assert_eq!(code(&section), Some(TIMED_OUT));
+}
+
+#[test]
+fn audit_never_connects_to_the_socket_of_a_stopped_docker() {
+    let proc = tempfile::tempdir().unwrap();
+    let soon = || Instant::now() + Duration::from_secs(5);
+    fs::create_dir_all(proc.path().join("net")).unwrap();
+    let sockets = |lines: &[&str]| {
+        let text = "Num RefCount Protocol Flags Type St Inode Path\n".to_owned() + &lines.concat();
+        fs::write(proc.path().join("net/unix"), text).unwrap();
+    };
+    let hold = |pid: &str, inode: u64| {
+        let fd = proc.path().join(pid).join("fd");
+        fs::create_dir_all(&fd).unwrap();
+        std::os::unix::fs::symlink(format!("socket:[{inode}]"), fd.join("3")).unwrap();
+    };
+    let read = |connects: bool| {
+        published(
+            true,
+            || listeners::served(proc.path(), &DOCKER_SOCKETS, soon()),
+            || {
+                assert!(connects, "a connection would start Docker");
+                Ok(Vec::new())
+            },
+        )
+    };
+    // One socket listens, one is a connection to it, and one has another name.
+    let listening = "0: 00000002 00000000 00010000 0001 01 70 /run/docker.sock\n";
+    let connected = "0: 00000003 00000000 00000000 0001 03 71 /run/docker.sock\n";
+    let other = "0: 00000002 00000000 00010000 0001 01 72 /run/other.sock\n";
+    let unbound = "0: 00000002 00000000 00010000 0001 01 73\n";
+    let inactive = Some("firewall_audit.docker_inactive");
+
+    // Installed, with neither a daemon nor systemd on the socket.
+    sockets(&[other, unbound]);
+    hold("50", 72);
+    assert_eq!(code(&read(false)), inactive);
+    // systemd listens for a stopped daemon. A client that still holds its connection is no daemon.
+    sockets(&[listening, connected, other, unbound]);
+    hold("1", 70);
+    hold("51", 71);
+    assert_eq!(code(&read(false)), inactive);
+    // The daemon that systemd started holds the same socket.
+    hold("60", 70);
+    assert_eq!(read(true), Section::ok(Vec::new(), false));
+    // A daemon that made its own socket names it by the other path.
+    sockets(&["0: 00000002 00000000 00010000 0001 01 70 /var/run/docker.sock\n"]);
+    fs::remove_dir_all(proc.path().join("1")).unwrap();
+    assert_eq!(read(true), Section::ok(Vec::new(), false));
+    // Without the table nobody knows, so nobody connects.
+    fs::remove_file(proc.path().join("net/unix")).unwrap();
+    assert_eq!(code(&read(false)), Some(READ_FAILED));
+}
+
+/// systemd's own socket activation, with a stand-in for the daemon.
+#[test]
+#[ignore = "requires root, systemd and python3, and makes two transient units"]
+fn a_real_activation_socket_stays_untouched_until_its_daemon_runs() {
+    use std::process::Command;
+
+    struct Units(String);
+    impl Units {
+        fn is(&self, kind: &str) -> String {
+            let unit = format!("{}.{kind}", self.0);
+            let out = Command::new("systemctl")
+                .args(["is-active", &unit])
+                .output();
+            String::from_utf8(out.unwrap().stdout)
+                .unwrap()
+                .trim()
+                .into()
+        }
+    }
+    impl Drop for Units {
+        fn drop(&mut self) {
+            for kind in ["socket", "service"] {
+                let unit = format!("{}.{kind}", self.0);
+                let _ = Command::new("systemctl").args(["stop", &unit]).output();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("docker.sock");
+    let socket = socket.to_str().unwrap();
+    let daemon = dir.path().join("daemon.py");
+    fs::write(
+        &daemon,
+        r#"import json, socket
+s = socket.socket(fileno=3)
+body = json.dumps([{"Names": ["/db"], "Image": "postgres:18", "Ports": [
+    {"IP": "192.0.2.10", "PrivatePort": 5432, "PublicPort": 15432, "Type": "tcp"}]}]).encode()
+while True:
+    c, _ = s.accept()
+    if c.recv(65536):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    c.close()
+"#,
+    )
+    .unwrap();
+    let units = Units(format!("orbit-audit-test-{}", std::process::id()));
+    let made = Command::new("systemd-run")
+        .args(["--quiet", "--unit", &units.0])
+        .arg(format!("--socket-property=ListenStream={socket}"))
+        .args(["/usr/bin/python3", daemon.to_str().unwrap()])
+        .status();
+    assert!(made.unwrap().success());
+    let read = || {
+        published(
+            true,
+            || {
+                let until = Instant::now() + READER_LIMIT;
+                listeners::served(Path::new("/proc"), &[socket], until)
+            },
+            || {
+                orbit_caddy::block_on(async {
+                    let client = orbit_docker::Client::new(socket, READER_LIMIT)?;
+                    client.published().await
+                })
+                .unwrap()
+            },
+        )
+    };
+    let states = || (units.is("socket"), units.is("service"));
+    let stopped = ("active".to_owned(), "inactive".to_owned());
+    assert_eq!(states(), stopped);
+    for _ in 0..3 {
+        assert_eq!(code(&read()), Some("firewall_audit.docker_inactive"));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(states(), stopped, "an audit starts nothing");
+
+    // The same connection that the audit withheld does start it, and then the audit reads it.
+    std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let running = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        units.is("service") == "active" && read().status == Status::Ok
+    });
+    assert!(running, "{:?}", states());
+    let ports = read().items.unwrap();
+    assert_eq!((ports.len(), ports[0].host_port), (1, 15432));
+
+    // Stopped again under the listening socket.
+    let service = format!("{}.service", units.0);
+    let stop = Command::new("systemctl").args(["stop", &service]).output();
+    assert!(stop.unwrap().status.success());
+    assert_eq!(states(), stopped);
+    assert_eq!(code(&read()), Some("firewall_audit.docker_inactive"));
+    assert_eq!(states(), stopped);
 }
 
 #[test]
@@ -440,9 +597,13 @@ fn audit_caps_every_list_and_stays_under_the_reply_limit() {
         ufw_rules: Box::new(move || Section::ok(vec![long; full], false)),
     };
     let audit = collect(readers, Duration::from_secs(10));
-    let answer = orbit_proto::rpc::Answer::Ok(&audit);
-    let bytes = serde_json::to_vec(&answer).unwrap().len();
-    assert!(bytes < MAX_REPLY_BYTES, "{bytes}");
+    // `orbit-hub` measures the HTTP body and the MCP reply around it.
+    let answer = serde_json::to_string(&orbit_proto::rpc::Answer::Ok(&audit)).unwrap();
+    let nested = serde_json::to_string(&answer).unwrap().len();
+    assert!(
+        answer.len() < nested && nested < MAX_REPLY_BYTES,
+        "{nested}"
+    );
     assert!(audit.flows.full);
     assert!(audit.flows.section.items.as_ref().unwrap().len() > 1024);
     for truncated in [
@@ -454,12 +615,4 @@ fn audit_caps_every_list_and_stays_under_the_reply_limit() {
     ] {
         assert!(truncated);
     }
-
-    // Short entries end at the count, and a list that fits is whole.
-    let mut short = Section::ok(vec![1u8; 600], false);
-    fit(&mut short, MAX_LISTENERS);
-    assert_eq!((short.items.unwrap().len(), short.truncated), (512, true));
-    let mut whole = Section::ok(vec![1u8; 512], false);
-    fit(&mut whole, MAX_LISTENERS);
-    assert_eq!((whole.items.unwrap().len(), whole.truncated), (512, false));
 }

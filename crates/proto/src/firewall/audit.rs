@@ -9,8 +9,18 @@ use serde::{Deserialize, Serialize};
 
 use super::PolicyMode;
 
-/// The most bytes of the whole reply as JSON.
+/// The most bytes of the whole reply, however it is served: the agent's answer, the Hub's HTTP body, and the MCP reply
+/// that carries this body as a JSON string.
 pub const MAX_REPLY_BYTES: usize = 512 * 1024;
+
+/// The most bytes of all entries together. What is left holds the statuses and the envelopes around them.
+const MAX_ENTRY_BYTES: usize = MAX_REPLY_BYTES - 16 * 1024;
+/// The most entries and bytes of each section. The flows, at most both full sets, get every byte the others leave.
+const MAX_RULES: (usize, usize) = (1200, 80 * 1024);
+const MAX_LISTENERS: (usize, usize) = (512, 48 * 1024);
+const MAX_DOCKER_PORTS: (usize, usize) = (512, 40 * 1024);
+const MAX_UFW_RULES: (usize, usize) = (512, 40 * 1024);
+const MAX_FLOWS: usize = 2048;
 
 /// Whether a section was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +78,36 @@ impl<T> Section<T> {
     }
 }
 
+impl<T: Serialize> Section<T> {
+    /// Keeps the first entries up to a count and a size, and answers the size of those it kept.
+    fn fit(&mut self, (count, bytes): (usize, usize)) -> usize {
+        let Some(items) = &mut self.items else {
+            return 0;
+        };
+        let (mut kept, mut used) = (0, 0);
+        for item in items.iter().take(count) {
+            let size = served_size(item);
+            if used + size > bytes {
+                break;
+            }
+            used += size;
+            kept += 1;
+        }
+        self.truncated |= kept < items.len();
+        items.truncate(kept);
+        used
+    }
+}
+
+/// The bytes an entry and its comma take in the largest form the audit is served in: MCP puts the JSON in a JSON string,
+/// which escapes every quote and backslash once more. An entry without a size fits nowhere.
+fn served_size(item: &impl Serialize) -> usize {
+    serde_json::to_string(item)
+        .and_then(|json| serde_json::to_string(&json))
+        // The quotes around the string belong to the envelope, and the comma to the entry.
+        .map_or(usize::MAX / 2, |string| string.len() - 1)
+}
+
 /// What one node says about its access.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Audit {
@@ -83,6 +123,18 @@ pub struct Audit {
     pub docker_ports: Section<PublishedPort>,
     /// The lines of `ufw status numbered`.
     pub ufw_rules: Section<String>,
+}
+
+impl Audit {
+    /// Cuts the lists so that every form of the reply stays below [`MAX_REPLY_BYTES`], and marks those it cut.
+    pub fn fit(&mut self) {
+        let others = self.rules.fit(MAX_RULES)
+            + self.listeners.fit(MAX_LISTENERS)
+            + self.docker_ports.fit(MAX_DOCKER_PORTS)
+            + self.ufw_rules.fit(MAX_UFW_RULES);
+        let left = MAX_ENTRY_BYTES.saturating_sub(others);
+        self.flows.section.fit((MAX_FLOWS, left));
+    }
 }
 
 /// The packets the rules of one name counted in one chain since the table was last loaded. Each change to the
@@ -191,5 +243,22 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<Flows>(wire).unwrap(), flows);
+    }
+
+    #[test]
+    fn a_section_keeps_what_fits_as_mcp_serves_it() {
+        let mut short = Section::ok(vec![1u8; 600], false);
+        assert_eq!(short.fit((512, 4096)), 1024);
+        assert_eq!((short.items.unwrap().len(), short.truncated), (512, true));
+        let mut whole = Section::ok(vec![1u8; 512], false);
+        whole.fit((512, 1024));
+        assert_eq!((whole.items.unwrap().len(), whole.truncated), (512, false));
+        // `"a\"b"` is `\"a\\\"b\"` inside another string: 10 bytes and a comma.
+        let mut quoted = Section::ok(vec!["a\"b".to_owned(); 3], false);
+        assert_eq!(quoted.fit((3, 32)), 22);
+        assert_eq!((quoted.items.unwrap().len(), quoted.truncated), (2, true));
+        let mut unread = Section::<u8>::error("firewall_audit.read_failed");
+        assert_eq!(unread.fit((1, 1)), 0);
+        assert_eq!(unread, Section::error("firewall_audit.read_failed"));
     }
 }

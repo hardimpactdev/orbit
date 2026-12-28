@@ -1,11 +1,13 @@
 //! The sockets other machines can reach, from procfs: TCP listeners and unconnected UDP sockets, IPv4 and IPv6, each
 //! named by the `comm` of the processes that hold it. Command lines and environments are never opened.
+//!
+//! [`served`] tells in the same way whether a daemon runs behind a Unix socket, without connecting to it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use orbit_proto::firewall::audit::{Listener, Protocol};
@@ -21,6 +23,9 @@ const TABLES: [(&str, Protocol, &str); 4] = [
     ("udp", Protocol::Udp, "07"),
     ("udp6", Protocol::Udp, "07"),
 ];
+
+/// `__SO_ACCEPTCON` in the flags of `/proc/net/unix`: the socket listens.
+const SO_ACCEPTCON: u32 = 1 << 16;
 
 /// Reads the listeners under `proc`, in order. One that several differently named processes hold is listed once for
 /// each name; one that no readable process holds, such as a kernel socket, has none.
@@ -100,6 +105,42 @@ fn socket(line: &str) -> Option<(IpAddr, u16, &str, u64)> {
     ))
 }
 
+/// Whether a process other than PID 1 holds every socket that listens at one of `paths`. systemd (PID 1) listens for a
+/// stopped daemon and starts it on the first connection, so this looks only at who holds the socket.
+///
+/// # Errors
+///
+/// Those of [`read`].
+pub(super) fn served(proc: &Path, paths: &[&str], until: Instant) -> io::Result<bool> {
+    let mut listening = BTreeSet::new();
+    for line in BufReader::new(File::open(proc.join("net/unix"))?)
+        .lines()
+        .skip(1)
+    {
+        in_time(until)?;
+        // `Num RefCount Protocol Flags Type St Inode Path`; an unbound socket has no path.
+        let line = line?;
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if !fields.get(7).is_some_and(|path| paths.contains(path)) {
+            continue;
+        }
+        let bad = || io::Error::other("unreadable line in /proc/net/unix");
+        let flags = u32::from_str_radix(fields[3], 16).map_err(|_| bad())?;
+        if flags & SO_ACCEPTCON != 0 {
+            listening.insert(fields[6].parse::<u64>().map_err(|_| bad())?);
+        }
+    }
+    let mut held = BTreeSet::new();
+    if !listening.is_empty() {
+        for (process, sockets) in holding(proc, |inode| listening.contains(&inode), until)? {
+            if process.file_name().is_some_and(|pid| pid != "1") {
+                held.extend(sockets);
+            }
+        }
+    }
+    Ok(!listening.is_empty() && held == listening)
+}
+
 /// The process names that hold each wanted socket.
 fn holders(
     proc: &Path,
@@ -107,6 +148,26 @@ fn holders(
     until: Instant,
 ) -> io::Result<BTreeMap<u64, BTreeSet<String>>> {
     let mut names: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    for (process, sockets) in holding(proc, |inode| wanted.contains_key(&inode), until)? {
+        let Ok(comm) = fs::read(process.join("comm")) else {
+            continue;
+        };
+        let comm = String::from_utf8_lossy(&comm);
+        let comm = comm.strip_suffix('\n').unwrap_or(&comm);
+        for inode in sockets {
+            names.entry(inode).or_default().insert(comm.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// The processes, by their folder in `proc`, that hold wanted sockets, and which.
+fn holding(
+    proc: &Path,
+    wanted: impl Fn(u64) -> bool,
+    until: Instant,
+) -> io::Result<Vec<(PathBuf, BTreeSet<u64>)>> {
+    let mut out = Vec::new();
     for process in fs::read_dir(proc)? {
         in_time(until)?;
         let process = process?;
@@ -127,21 +188,13 @@ fn holders(
             let inode = fs::read_link(file.path())
                 .ok()
                 .and_then(|target| inode(target.to_str()?));
-            held.extend(inode.filter(|inode| wanted.contains_key(inode)));
+            held.extend(inode.filter(|inode| wanted(*inode)));
         }
-        if held.is_empty() {
-            continue;
-        }
-        let Ok(comm) = fs::read(process.path().join("comm")) else {
-            continue;
-        };
-        let comm = String::from_utf8_lossy(&comm);
-        let comm = comm.strip_suffix('\n').unwrap_or(&comm);
-        for inode in held {
-            names.entry(inode).or_default().insert(comm.to_owned());
+        if !held.is_empty() {
+            out.push((process.path(), held));
         }
     }
-    Ok(names)
+    Ok(out)
 }
 
 /// The inode in `socket:[123]`. 0 is no inode.

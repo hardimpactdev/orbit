@@ -53,7 +53,9 @@ sequenceDiagram
     and Docker
       Note over N: Published ports of<br/>running containers
       %%> What it does:
-      %%> - `absent` when Docker is not installed, `firewall_audit.docker_unavailable` when it does not answer
+      %%> - first finds in procfs who holds Docker's listening socket, without connecting: systemd listens there for a stopped daemon and would start it, with its containers, on the first connection
+      %%> - asks the daemon only when a process other than systemd (PID 1) holds the socket; otherwise `firewall_audit.docker_inactive`
+      %%> - `absent` when Docker is not installed, `firewall_audit.docker_unavailable` when a running daemon does not answer
     and ufw
       Note over N: ufw status numbered
       %%> What it does:
@@ -64,7 +66,7 @@ sequenceDiagram
     %%> What it does:
     %%> - changes nothing on the node
     %%> - a section that fails or is not there in time becomes an error of its own (`firewall_audit.read_failed`, `firewall_audit.timed_out`); the others are still returned
-    %%> - caps every list and marks one that was cut as `truncated`
+    %%> - caps every list and marks one that was cut as `truncated`; an entry counts with its size inside an MCP reply, which escapes the JSON once more
     alt the agent answers
       N-->>GW: Audit
       GW-->>C: 200 ok<br/>audit
