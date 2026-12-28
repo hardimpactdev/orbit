@@ -567,22 +567,25 @@ impl ConnMacApp {
         shown
     }
 
-    /// Hands every tab without an address of its own the place it was left at, after a restore.
+    /// Hands every tab without an address of its own the place it was left at, after a restore. The
+    /// Pull requests tab is at its inbox when it names no place, and a page that an earlier Conn left
+    /// may still show a pull request.
     pub(super) fn follow_restored_tabs(&mut self, cx: &mut Context<'_, Self>) {
         let panels = &self.thread_panels;
         let shown = &self.right_panel_tabs;
-        let left: Vec<(PanelOwner, PanelSurface, Destination)> = panels
+        let inbox = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let left: Vec<(PanelOwner, PanelSurface, Option<Destination>)> = panels
             .all_tabs(shown)
             .into_iter()
             .filter(|(_, surface, _)| surface.kind() != RightPanelTab::Browser)
             .filter_map(|(owner, surface, id)| {
-                let destination = panels.destination(&owner, &id, shown)?.clone();
-                Some((owner, surface, destination))
+                let destination = panels.destination(&owner, &id, shown).cloned();
+                (destination.is_some() || surface == inbox).then_some((owner, surface, destination))
             })
             .collect();
         self.right_panel.update(cx, |panel, cx| {
             for (owner, surface, destination) in &left {
-                panel.follow(owner, surface, Some(destination), cx);
+                panel.follow(owner, surface, destination.as_ref(), cx);
             }
         });
     }

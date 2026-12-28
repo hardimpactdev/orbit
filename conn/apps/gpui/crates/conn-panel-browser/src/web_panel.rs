@@ -3051,12 +3051,6 @@ impl WebPanelHost {
         self.page_use.is_unsaved() || self.busy()
     }
 
-    /// Whether text typed into the page would go with what it shows now.
-    #[must_use]
-    pub fn has_unsent_text(&self) -> bool {
-        self.page_use.is_unsaved()
-    }
-
     /// The page says whether it holds text that is not sent. Conn itself sees only that keys were
     /// pressed, in a search field too, and not that the text was sent or removed.
     pub fn set_unsent_text(&mut self, unsent: bool) {
@@ -3336,6 +3330,19 @@ impl WebPanelHost {
     #[cfg(any(test, feature = "test-support"))]
     pub fn session_config_for_test(&self, cx: &gpui_kit::App) -> SessionConfig {
         self.session_config(cx)
+    }
+
+    /// Stands in for the surface taking over `page`, which an earlier Conn left with its document.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn taken_over_for_test(&mut self, page: u64, cx: &mut Context<'_, Self>) {
+        let record = crate::isolated_surface::PageRecord {
+            page: conn_web_proto::PageId(page),
+            document: None,
+            nav_seq: 0,
+            url: String::new(),
+            incarnation: None,
+        };
+        self.surface_event(&SurfaceEvent::Reattached(record), cx);
     }
 
     /// Delivers a surface event as the page's surface would.

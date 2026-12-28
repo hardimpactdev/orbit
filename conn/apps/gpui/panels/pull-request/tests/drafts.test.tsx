@@ -1,5 +1,5 @@
-// A comment typed on this Mac while another Mac moves the same tab: the page tells Conn that it holds
-// a draft, and when it no longer does. Conn keeps the page in place meanwhile.
+// A comment typed on this Mac while another Mac moves the same tab: the page refuses to follow while
+// it holds a draft, and tells Conn when it no longer does, so that Conn asks again.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
@@ -53,16 +53,17 @@ const detail = (number: number) => ({
   labels: [],
   checks: [],
 });
+const entry = { ...detail(7), host: "github.com", viewerReviewRequested: false };
 const activity = { comments: [], commits: [], reviewThreads: [], reactions: [] };
 
 function answer(call: Call): unknown {
   if (call.path === "/conn/host-action") return { ok: true };
   if (call.path !== "/api/send") return { ok: true, result: {} };
   const url = new URL((JSON.parse(call.body) as { url: string }).url);
-  const number = Number(url.pathname.split("/").at(4));
+  const number = Number(url.pathname.split("/").at(5));
   const view = url.searchParams.get("view");
   const data = view === "detail" ? detail(number) : view === "activity" ? activity : null;
-  return { status: 200, body: JSON.stringify({ data: { data, entries: [], host: "github.com" } }) };
+  return { status: 200, body: JSON.stringify({ data: { data, entry, entries: [entry], host: "github.com" } }) };
 }
 
 /** What the page told Conn, in order. */
@@ -84,8 +85,8 @@ async function find<T extends Element>(selector: string, text?: string): Promise
   throw new Error(`no ${selector} ${text ?? ""}: ${document.body.textContent}`);
 }
 
+/** Changes a field as typing, a native paste or a cut does. No key event says so. */
 async function type(field: HTMLTextAreaElement | HTMLInputElement, value: string) {
-  field.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
   // React watches the element's own property; the prototype's setter is what a browser uses.
   const proto = Object.getPrototypeOf(field) as object;
   Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(field, value);
@@ -97,6 +98,19 @@ const tool = (name: string, args: Record<string, unknown> = {}) => {
   const page = (window as unknown as { __connPanel: { handleToolCall: Function } }).__connPanel;
   return page.handleToolCall(name, args) as Promise<unknown>;
 };
+
+/** Conn asks the page to follow its tab to a pull request, or to the inbox. */
+const follow = (number: number | null) =>
+  tool("follow_tab", {
+    pullRequest: number && { projectId: "app", host: "github.com", repository: "acme/app", number },
+  });
+
+/** What the page shows: a pull request's number, or the inbox. */
+async function shown(): Promise<number | null> {
+  await wait(30);
+  const label = document.querySelector(".pr-detail")?.getAttribute("aria-label");
+  return label ? Number(label.split("#")[1]) : null;
+}
 
 const open = (number: number) =>
   tool("open_pull_request", {
@@ -140,39 +154,66 @@ afterEach(async () => {
   await wait();
 });
 
-describe("a draft is told to Conn", () => {
-  test("a comment, until it is removed or sent, and never its text", async () => {
+const says = (unsent: boolean) => ({ action: "pullRequestDraft", unsent });
+
+describe("a page follows its tab unless it holds a draft", () => {
+  test("a comment stays through Back and another pull request, until it is removed or sent", async () => {
     const field = await commentField();
-    await type(field, DRAFT);
-    expect(reports()).toEqual([{ action: "pullRequestDraft", unsent: true }]);
-    await type(field, `${DRAFT} and more`);
-    await wait(350);
-    expect(reports()).toHaveLength(1);
-    expect(field.value).toContain(DRAFT);
-
-    await type(field, "");
-    expect(reports().at(-1)).toEqual({ action: "pullRequestDraft", unsent: false });
-
-    await type(field, DRAFT);
-    expect(reports().at(-1)).toEqual({ action: "pullRequestDraft", unsent: true });
+    for (const leave of ["remove", "send"]) {
+      await type(field, DRAFT);
+      expect(reports().at(-1)).toEqual(says(true));
+      expect(await follow(null)).toEqual({ followed: false });
+      expect(await follow(8)).toEqual({ followed: false });
+      expect(await follow(7)).toEqual({ followed: true });
+      expect(await shown()).toBe(7);
+      expect(field.isConnected && field.value).toBe(DRAFT);
+      if (leave === "remove") await type(field, "");
+      else (await find<HTMLButtonElement>(".pr-composer button")).click();
+      await wait(50);
+      expect(reports().at(-1)).toEqual(says(false));
+    }
     expect(JSON.stringify(reports())).not.toContain(DRAFT);
-    (await find<HTMLButtonElement>(".pr-composer button")).click();
-    await wait(50);
-    expect(reports().at(-1)).toEqual({ action: "pullRequestDraft", unsent: false });
+    expect(await follow(8)).toEqual({ followed: true });
+    expect(await shown()).toBe(8);
+    expect(await follow(null)).toEqual({ followed: true });
+    expect(await shown()).toBeNull();
   });
 
-  test("a Conn that takes the page over is told of its draft", async () => {
+  test("text pasted into or cut from the inbox search is no draft", async () => {
+    await follow(null);
+    for (const text of ["42", ""]) {
+      const search = await find<HTMLInputElement>("input[type=search]");
+      await type(search, text);
+      expect(search.value).toBe(text);
+      expect(await follow(8)).toEqual({ followed: true });
+      expect(await shown()).toBe(8);
+      expect(await follow(null)).toEqual({ followed: true });
+      expect(await shown()).toBeNull();
+    }
+    expect(reports()).toEqual([says(false)]);
+  });
+
+  test("an edited title or description is a draft, an unchanged one is not", async () => {
+    (await find<HTMLButtonElement>("button[aria-label='Pull request actions']")).click();
+    (await find<HTMLButtonElement>("button[role=menuitem]", "Edit title")).click();
+    const title = await find<HTMLInputElement>("input[aria-label='Pull request title']");
+    expect(reports()).toEqual([says(false)]);
+    await type(title, DRAFT);
+    expect(await follow(8)).toEqual({ followed: false });
+    title.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await wait(20);
+    expect(await follow(8)).toEqual({ followed: true });
+  });
+
+  test("a Conn that takes the page over is told what it holds", async () => {
     const page = (window as unknown as { __connPanel: { setContext: Function } }).__connPanel;
     const context = { ownerKey: "o", threadId: null, projectId: null, workspaceRoot: null };
     const field = await commentField();
     page.setContext(context);
-    await wait(20);
-    expect(reports()).toEqual([]);
     await type(field, DRAFT);
     page.setContext(context);
     await wait(20);
-    const held = { action: "pullRequestDraft", unsent: true };
-    expect(reports()).toEqual([held, held]);
+    expect(reports()).toEqual([says(false), says(false), says(true), says(true)]);
     expect(field.value).toBe(DRAFT);
   });
 
@@ -180,17 +221,23 @@ describe("a draft is told to Conn", () => {
     await type(await commentField(), DRAFT);
     (await find<HTMLButtonElement>(".pr-detail-back")).click();
     await wait(20);
-    expect(reports()).toEqual([
-      { action: "pullRequestDraft", unsent: true },
-      { action: "openPullRequestsInbox" },
-      { action: "pullRequestDraft", unsent: false },
-    ]);
+    const moved = { action: "openPullRequestsInbox" };
+    expect(reports()).toEqual([says(false), says(true), moved, says(false)]);
   });
 
-  test("keys that drafted nothing do not hold the page", async () => {
-    await commentField();
-    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
-    await wait(350);
-    expect(reports()).toEqual([{ action: "pullRequestDraft", unsent: false }]);
+  test("agents do not see Conn's own call", async () => {
+    const names: string[] = [];
+    const nav = navigator as unknown as { modelContext?: unknown };
+    nav.modelContext = {
+      provideContext: ({ tools }: { tools: Array<{ name: string }> }) =>
+        names.push(...tools.map((tool) => tool.name)),
+    };
+    const { bootstrapConnPanel } = await import("../src/bridge");
+    const followTab = async () => ({ followed: true });
+    const tools = () => [{ name: "open_inbox", execute: async () => null }] as never;
+    bootstrapConnPanel({ onBridge: () => {}, onContext: () => {}, tools, followTab })();
+    nav.modelContext = undefined;
+    expect(names).toEqual(["open_inbox"]);
+    expect(await follow(null)).toEqual({ followed: true });
   });
 });

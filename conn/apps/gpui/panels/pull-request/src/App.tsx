@@ -20,7 +20,7 @@ import {
   extractFilesFromDiffPage,
   mergeCodeFiles,
 } from "@/lib/diff";
-import { repeatDraft, watchDrafts } from "@/lib/drafts";
+import { holdsDraft, tellDrafts, watchDrafts } from "@/lib/drafts";
 import {
   canHandOff,
   CodeHandoffError,
@@ -846,16 +846,40 @@ export function App() {
     ];
   }, [clearPerPrState, handleRefresh, setActiveTabSynced, setExplicitTargetSynced, setViewModeSynced]);
 
+  // Goes where the tab is by now, moved by another Mac or left by a restart: a pull request, or the
+  // inbox. Whether it holds a draft and going there are one step, so no draft can come in between.
+  const followTab = useCallback(
+    async (args: Record<string, unknown>): Promise<{ followed: boolean }> => {
+      const place = args.pullRequest as Record<string, unknown> | null | undefined;
+      const { viewMode: mode, target: at } = stateRef.current;
+      const shown = mode === "detail" ? shownPullRequest(at) : null;
+      const there = place
+        ? shown?.host === place.host &&
+          shown?.repository === place.repository &&
+          shown?.number === place.number
+        : mode === "inbox";
+      if (there) return { followed: true };
+      if (holdsDraft()) return { followed: false };
+      const name = place ? "open_pull_request" : "open_inbox";
+      await toolsFactory()
+        .find((tool) => tool.name === name)
+        ?.execute(place ?? {});
+      return { followed: true };
+    },
+    [toolsFactory],
+  );
+
   useEffect(() => {
     return bootstrapConnPanel({
       onBridge: setBridgeSynced,
       onContext: (next) => {
         setContextSynced(next);
-        repeatDraft();
+        tellDrafts();
       },
       tools: toolsFactory,
+      followTab,
     });
-  }, [setBridgeSynced, setContextSynced, toolsFactory]);
+  }, [followTab, setBridgeSynced, setContextSynced, toolsFactory]);
 
   const handleOpenExternal = useCallback((rawUrl: string) => {
     const activeBridge = stateRef.current.bridge;

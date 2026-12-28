@@ -428,6 +428,17 @@ pub(crate) fn owner_of_page_key(key: &str) -> Option<(conn_state::PanelOwner, Op
 /// Where the tab of a surface still has to go. The Pull requests tab goes to its inbox for `None`.
 type Waiting = (conn_state::PanelOwner, PanelSurface, Option<Destination>);
 
+/// The call that has the Pull requests page go where its tab is, unless it holds text that is not
+/// sent. It answers `{"followed": bool}`. A page that does not know it stays where it is.
+const FOLLOW_TAB: &str = "follow_tab";
+
+/// A Pull requests page that was asked to follow its tab and has not answered.
+struct AskedToFollow {
+    page: gpui_kit::EntityId,
+    /// Something changed meanwhile, so its answer may be out of date.
+    again: bool,
+}
+
 /// One profile's add-on pages while another profile is bound: hidden, and out of agents' reach.
 struct ProfilePages {
     pages: HashMap<conn_state::PanelOwner, HashMap<RightPanelTab, Entity<web_panel::WebPanelHost>>>,
@@ -850,6 +861,7 @@ pub struct RightPanel {
     /// Completion signal for an in-flight `pull-request-addon` transition dispatched to the host,
     /// so an immediately following agent tool call awaits it before invoking on CDP.
     in_flight_pr_transition: Option<tokio::sync::watch::Receiver<bool>>,
+    asked_to_follow: Option<AskedToFollow>,
     /// Where an `openPullRequestCode` came from while its pull request file shows in Diff, so
     /// Back returns there.
     pull_request_code_return: Option<PullRequestCodeReturn>,
@@ -1100,6 +1112,7 @@ impl RightPanel {
             pr_addon_last_mode: None,
             pending_pr_command: None,
             in_flight_pr_transition: None,
+            asked_to_follow: None,
             pull_request_code_return: None,
             #[cfg(test)]
             pull_request_loader_for_test: None,
@@ -2532,7 +2545,8 @@ impl RightPanel {
                     web_host_bridge::HostPanelAction::PullRequestDraft { unsent },
                 ) => {
                     host.update(cx, |page, _| page.set_unsent_text(*unsent));
-                    if this.page_scope == scope && this.owner == owner {
+                    let shown = this.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID);
+                    if !unsent && shown == Some(host) {
                         this.show_waiting_pull_request(cx);
                     }
                 }
@@ -2541,7 +2555,7 @@ impl RightPanel {
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
                     if this.owner == owner {
-                        // A text that held the page back went with its document.
+                        // Another document, or one that an earlier Conn left.
                         this.show_waiting_pull_request(cx);
                     }
                     cx.emit(RightPanelEvent::BrowserNavChanged)
@@ -4243,45 +4257,104 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Goes where another Mac left the shown thread's Pull requests tab: a pull request or the
-    /// inbox. It waits while the tab does not show, or holds text that is not sent, so only the last
-    /// place counts then, and another thread or profile showing meanwhile does not lose it.
+    /// Asks the shown thread's Pull requests page to go where another Mac, or a restart, left its
+    /// tab: a pull request or the inbox. The page refuses while it holds text that is not sent, which
+    /// only it can tell, so the place waits here until the page went there. It is asked again when it
+    /// says that its text is gone, and once it loaded or was taken over from an earlier Conn.
     fn show_waiting_pull_request(&mut self, cx: &mut Context<'_, Self>) {
         if !self.surface_visible || self.tab != RightPanelTab::PullRequests {
             return;
         }
-        let page = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID);
-        if page.is_some_and(|page| page.read(cx).has_unsent_text()) {
+        let (Some(owner), Some(page)) = (
+            self.owner.clone(),
+            self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned(),
+        ) else {
+            return;
+        };
+        let Some(place) = self.waiting_pull_request(&owner).cloned() else {
+            return;
+        };
+        if let Some(asked) = &mut self.asked_to_follow
+            && asked.page == page.entity_id()
+        {
+            asked.again = true;
             return;
         }
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-        match self.take_waiting(&surface) {
-            Some(Some(Destination::PullRequest {
+        let pull_request = match &place {
+            Some(Destination::PullRequest {
                 host,
                 repository,
                 number,
-            })) => {
-                let args = serde_json::json!({
-                    "projectId": self.project_id,
-                    "host": host,
-                    "repository": repository,
-                    "number": number,
-                });
-                self.dispatch_or_queue_pr_command(
-                    PrAddonMode::Detail,
-                    "open_pull_request",
-                    args,
-                    cx,
-                );
-            }
-            Some(None) => self.dispatch_or_queue_pr_command(
-                PrAddonMode::Inbox,
-                "open_inbox",
-                serde_json::json!({}),
+            }) => serde_json::json!({
+                "projectId": self.project_id,
+                "host": host,
+                "repository": repository,
+                "number": number,
+            }),
+            _ => serde_json::Value::Null,
+        };
+        self.asked_to_follow = Some(AskedToFollow {
+            page: page.entity_id(),
+            again: false,
+        });
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        self.in_flight_pr_transition = Some(done_rx);
+        let answer = page.update(cx, |page, cx| {
+            page.invoke_tool_with(
+                FOLLOW_TAB,
+                serde_json::json!({ "pullRequest": pull_request }),
+                web_panel::TOOL_CALL_TIMEOUT,
+                web_panel::ToolCallContextScope::Any,
                 cx,
-            ),
-            _ => {}
+            )
+        });
+        let scope = self.page_scope;
+        cx.spawn(async move |this, cx| {
+            let followed = answer
+                .await
+                .is_ok_and(|answer| answer.is_ok_and(|answer| answer["followed"] == true));
+            let _ = done_tx.send(true);
+            let _ = this.update(cx, |this, cx| {
+                // Another profile's threads can have the same ids.
+                if followed && this.page_scope == scope {
+                    this.pull_request_followed(&owner, &place, page.entity_id());
+                }
+                let asked = this
+                    .asked_to_follow
+                    .take_if(|asked| asked.page == page.entity_id());
+                if asked.is_some_and(|asked| asked.again) {
+                    this.show_waiting_pull_request(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `page` of thread `owner` went to `place`, so that no longer waits. A later place still does.
+    fn pull_request_followed(
+        &mut self,
+        owner: &conn_state::PanelOwner,
+        place: &Option<Destination>,
+        page: gpui_kit::EntityId,
+    ) {
+        if self.waiting_pull_request(owner) == Some(place) {
+            self.forget_waiting(owner, &PanelSurface::Kind(RightPanelTab::PullRequests));
         }
+        let shown = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID);
+        if shown.is_some_and(|shown| shown.entity_id() == page) {
+            self.pr_addon_last_mode = Some(match place {
+                Some(_) => PrAddonMode::Detail,
+                None => PrAddonMode::Inbox,
+            });
+        }
+    }
+
+    /// Where the Pull requests tab of thread `owner` still has to go: `Some(None)` is the inbox.
+    fn waiting_pull_request(&self, owner: &conn_state::PanelOwner) -> Option<&Option<Destination>> {
+        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let mut waiting = self.waiting.iter();
+        let (.., place) = waiting.find(|(of, waiting, _)| of == owner && *waiting == surface)?;
+        Some(place)
     }
 
     /// Shows browser tab `id`, opening it if it is new.
@@ -5022,11 +5095,6 @@ impl RightPanel {
             return true;
         };
         self.forget_waiting(&owner, &PanelSurface::Kind(RightPanelTab::PullRequests));
-        if let Some(page) = self.addon_host_of(&owner, addons::PULL_REQUEST_ADDON_ID) {
-            // The user left whatever was typed there.
-            page.clone()
-                .update(cx, |page, _| page.set_unsent_text(false));
-        }
         if self.owner.as_ref() == Some(&owner) {
             self.pending_pr_command = None;
             self.pr_addon_last_mode = Some(mode);
