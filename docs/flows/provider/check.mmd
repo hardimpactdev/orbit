@@ -12,7 +12,7 @@ sequenceDiagram
   participant T as Tasks<br/>Orbit's own Project
   C->>G: provider:check<br/>POST /api/v1/providers/check
   %%> - every night the Project schedule `provider-nightly-check` on Orbit's own Project starts it, through the same admission as a request. The Operation then has `schedule_run_id` in its input, and its run in `project:schedule:runs` records a refusal and the outcome
-  %%> - the Hub records that Project schedule when it starts, at the time in `ORBIT_NODE_MAINTENANCE_UTC`, unless the Project has one for `provider.check`. It never changes one that is there, so an edit or a disable stays. Nothing else times the check
+  %%> - the Hub records that Project schedule at the time in `ORBIT_NODE_MAINTENANCE_UTC`, unless there is one for `provider.check`: when it starts, and within 15 seconds after the Project is made or starts to read the repository through the GitHub App. It never changes one that is there, so an edit or a disable stays. Nothing else times the check
   %%> - optional body: `include`, a list of remembered items to hand out again, such as `codex@0.181.0` or `gpt-7-astra`
   Note over G: Check WireGuard identity, origin and Hub access<br/>the access that task:create needs
   alt caller refused
@@ -73,5 +73,5 @@ sequenceDiagram
   end
   opt operation:cancel, or the Hub restarts meanwhile
     G--xC: cancelled · or failed with operation.interrupted
-    %%> - the task and its remembered items are one write: a stopped check leaves both or neither
+    %%> - the task, its remembered items and the `task_id` on the run of a Project schedule are one write: a stopped check leaves all or none, and its run keeps the task it created
   end

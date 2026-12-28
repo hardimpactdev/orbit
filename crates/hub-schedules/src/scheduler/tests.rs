@@ -182,8 +182,9 @@ async fn an_overlapping_run_is_skipped_and_stays_skipped(app: Application) {
         assert!(run.finished_at.is_some());
     }
 
-    let result = json!({"outcome": "task_created", "task_id": 7});
-    end(operation.as_ref(), Ok(result)).await;
+    let id = operation.as_ref().unwrap().parse().unwrap();
+    sdb::link_run_task(id, 7).await.unwrap();
+    end(operation.as_ref(), Ok(json!({}))).await;
     let after = runs("forbid").await;
     assert_eq!(after[0], forbid[0]);
     assert_eq!(runs("allow").await, allowed);

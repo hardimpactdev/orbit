@@ -513,13 +513,8 @@ pub fn serve(
                 crate::extensions::schedule::start()?;
                 // Only after resume ended the interrupted Operations, and with the extensions ready: a recovered run may
                 // start its Operation again.
-                if let Some(time) = crate::node_maintenance::window()
-                    && let Err(error) = crate::provider_check::seed_nightly(time).await
-                {
-                    tracing::error!(
-                        code = error.code,
-                        "could not schedule the nightly provider check"
-                    );
+                if let Some(time) = crate::node_maintenance::window() {
+                    laravel::task::spawn(crate::provider_check::Nightly::new(time).run());
                 }
                 orbit_hub_schedules::scheduler::recover(&state).await?;
                 laravel::task::spawn(orbit_hub_schedules::scheduler::run((*state).clone()));

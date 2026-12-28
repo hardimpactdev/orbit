@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// How often the Hub looks for due Project schedules: the most a run starts late.
-const TICK: Duration = Duration::from_secs(15);
+pub const TICK: Duration = Duration::from_secs(15);
 
 /// The code of a run that a Hub restart ended.
 const INTERRUPTED: &str = "schedule.interrupted";

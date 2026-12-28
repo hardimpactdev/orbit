@@ -33,7 +33,7 @@
       "  opt the Hub starts, before its first look",
       "    G->>D: Bring open operation runs in line<br/>project_schedule_runs · operations",
       "    %%> What it does:",
-      "    %%> - a run whose Operation ended takes that outcome. A `provider.check` the restart interrupted is `failed` with `operation.interrupted`",
+      "    %%> - a run whose Operation ended takes that outcome. A `provider.check` the restart interrupted is `failed` with `operation.interrupted`, and keeps the `task_id` of a task it had created",
       "    %%> - a run without a link takes the Operation that names it. Without one it starts once, or is `failed` with `schedule.interrupted` when the Project schedule is disabled",
       "    %%> - so no run stays open and blocks `forbid`",
       "  end",

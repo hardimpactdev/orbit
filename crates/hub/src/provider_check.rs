@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use axum::{body::Bytes, response::Response};
-use chrono::{NaiveTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use futures::future::join_all;
 use laravel::container::Inject;
 use orbit_extension::{
@@ -91,20 +91,77 @@ async fn release_projects() -> ApiResult<Vec<i64>> {
 /// The name of the Project schedule that checks every night.
 pub(crate) const NIGHTLY: &str = "provider-nightly-check";
 
-/// Records the nightly Project schedule at `time` (UTC) on Orbit's own Project, unless that Project has one for this
-/// check already. An operator's changes stay, also a disabled one. Answers whether it recorded it.
-pub(crate) async fn seed_nightly(time: NaiveTime) -> ApiResult<bool> {
+/// Keeps the nightly Project schedule on Orbit's own Project, also when that Project is made or starts to read the
+/// release repository through the GitHub App while the Hub runs. It only records the Project schedule: the Hub's
+/// scheduler alone starts it.
+pub(crate) struct Nightly {
+    /// UTC.
+    time: NaiveTime,
+    /// The Project it was last recorded or found on. Asked again only for another one, so a destroyed Project schedule
+    /// does not come back while the Hub runs. With its creation time, because a new Project can get the id of a deleted
+    /// one.
+    project: Option<(i64, DateTime<Utc>)>,
+}
+
+impl Nightly {
+    pub(crate) fn new(time: NaiveTime) -> Self {
+        Self {
+            time,
+            project: None,
+        }
+    }
+
+    /// [`Self::reconcile`] for as long as the Hub runs, as often as the scheduler looks for what is due.
+    pub(crate) async fn run(mut self) {
+        loop {
+            if let Err(error) = self.reconcile().await {
+                tracing::error!(
+                    code = error.code,
+                    "could not schedule the nightly provider check"
+                );
+            }
+            tokio::time::sleep(orbit_hub_schedules::scheduler::TICK).await;
+        }
+    }
+
+    pub(crate) async fn reconcile(&mut self) -> ApiResult<()> {
+        let project = match release_projects().await?.first() {
+            Some(id) => db::projects::get_project_by_id(*id)
+                .await?
+                .map(|project| (project.id, project.created_at)),
+            None => None,
+        };
+        if project != self.project {
+            if project.is_some() {
+                seed_nightly(self.time).await?;
+            }
+            self.project = project;
+        }
+        Ok(())
+    }
+}
+
+/// Records the nightly Project schedule at `time` (UTC) on Orbit's own Project, unless a Project that can hold the task
+/// has one for this check already. An operator's changes stay, also a disabled one. Answers whether it recorded it.
+async fn seed_nightly(time: NaiveTime) -> ApiResult<bool> {
     api::transaction(async || {
-        let Some(project) = release_projects().await?.first().copied() else {
+        let projects = release_projects().await?;
+        let Some(project) = projects.first().copied() else {
             return Ok(false);
         };
-        let schedules = sdb::list_project_schedules(project, None, 10_000).await?;
+        let mut schedules = Vec::new();
+        for project in projects {
+            schedules.extend(sdb::list_project_schedules(project, None, 10_000).await?);
+        }
         if schedules.iter().any(|schedule| {
             matches!(&schedule.spec, ProjectScheduleSpec::Operation { operation, .. } if operation == KIND)
         }) {
             return Ok(false);
         }
-        if schedules.iter().any(|schedule| schedule.name == NIGHTLY) {
+        if schedules
+            .iter()
+            .any(|schedule| schedule.project_id == project && schedule.name == NIGHTLY)
+        {
             tracing::warn!("another Project schedule is named {NIGHTLY}, so no nightly provider check is scheduled");
             return Ok(false);
         }
@@ -180,7 +237,10 @@ async fn start(
         Ok((op, project))
     })
     .await?;
-    operations::run(state, op.clone(), move |_| Box::pin(run(project, include)));
+    let id = op.id;
+    operations::run(state, op.clone(), move |_| {
+        Box::pin(run(id, project, include))
+    });
     Ok(op)
 }
 
@@ -365,11 +425,12 @@ enum Outcome {
     Unknown,
 }
 
-async fn run(project: i64, include: BTreeSet<String>) -> JobResult {
+async fn run(operation: Uuid, project: i64, include: BTreeSet<String>) -> JobResult {
     let findings = cancel::wait(async { Ok(find().await) }).await?;
-    let report = api::transaction(async move || settle(project, include, findings).await)
-        .await
-        .map_err(|error| JobError::coded(error.code, error.message))?;
+    let report =
+        api::transaction(async move || settle(operation, project, include, findings).await)
+            .await
+            .map_err(|error| JobError::coded(error.code, error.message))?;
     serde_json::to_value(report).map_err(|error| error.to_string().into())
 }
 
@@ -433,9 +494,15 @@ async fn models() -> Result<Vec<NewModel>, String> {
     }
 }
 
-/// Decides what the findings lead to, in the caller's transaction: the open task, the remembered items, the new task
-/// and the items it takes are read and written as one.
-async fn settle(project: i64, include: BTreeSet<String>, findings: Findings) -> ApiResult<Report> {
+/// Decides what the findings lead to, in the caller's transaction: the open task, the remembered items, the new task,
+/// the items it takes and its link on the Project schedule run are read and written as one, so a Hub that stops before the
+/// Operation ends loses none of them.
+async fn settle(
+    operation: Uuid,
+    project: i64,
+    include: BTreeSet<String>,
+    findings: Findings,
+) -> ApiResult<Report> {
     let Findings { mut items, unknown } = findings;
     let mut handed = remembered().await?;
     let tasks: BTreeSet<i64> = handed.values().map(|item| item.task_id).collect();
@@ -480,6 +547,7 @@ async fn settle(project: i64, include: BTreeSet<String>, findings: Findings) -> 
     // Tasks can be switched off while the feeds answer.
     tasks_enabled().await?;
     let task = groups.create_ready(project, draft(&report.new)).await?;
+    sdb::link_run_task(operation, task).await?;
     let now = db::ts(Utc::now());
     for item in &report.new {
         db::sql(

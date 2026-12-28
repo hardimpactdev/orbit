@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{
     Encrypted, Operation, Result, encrypt, instances, json, opt_time, secret_map, sql, time, ts,
 };
-use crate::operations::kinds::{self, schedules::RUN};
+use crate::operations::kinds::schedules::RUN;
 use crate::redact;
 use crate::validation::schedule::OnCalendar;
 
@@ -864,6 +864,18 @@ pub async fn close_run(
     Ok(())
 }
 
+/// Names the task that running Operation `operation` creates on the run it carries, in the transaction that creates the
+/// task. The run keeps it however the Operation ends, also when a restart loses the Operation's result.
+pub async fn link_run_task(operation: uuid::Uuid, task: i64) -> Result<()> {
+    sql("UPDATE project_schedule_runs SET task_id = ?2
+         WHERE operation_id = ?1 AND status IN ('queued', 'running')")?
+    .bind(operation.to_string())
+    .bind(task)
+    .update()
+    .await?;
+    Ok(())
+}
+
 /// How [`close_run`] ends a run.
 #[derive(Debug, Clone, Copy)]
 pub enum Closing<'a> {
@@ -1002,19 +1014,25 @@ pub async fn finish_operation_run(op: &Operation) -> Result<()> {
         Some(error) => Some(run_text(schedule.as_ref(), error).await?),
         None => None,
     };
-    let task = created_task(op);
+    let task = run.task_id;
     let summary = match (op.status, task) {
         (super::Status::Succeeded, _) if op.kind == RUN => "The node started the command.".into(),
         (super::Status::Succeeded, Some(task)) => format!("{} created task {task}.", op.kind),
         (super::Status::Succeeded, None) => format!("{} ended and created no task.", op.kind),
-        (super::Status::Cancelled, _) => "The run was cancelled.".into(),
-        _ => format!("The {} Operation failed.", op.kind),
+        (super::Status::Cancelled, None) => "The run was cancelled.".into(),
+        (super::Status::Cancelled, Some(task)) => {
+            format!("The run was cancelled after it created task {task}.")
+        }
+        (_, None) => format!("The {} Operation failed.", op.kind),
+        (_, Some(task)) => format!(
+            "The {} Operation failed after it created task {task}.",
+            op.kind
+        ),
     };
     let at = op.finished_at.unwrap_or_else(Utc::now);
     let status = op.status.as_str();
     sql(
-        "UPDATE project_schedule_runs SET status = ?2, summary = ?3, error = ?4, error_code = ?5, finished_at = ?6,
-             task_id = ?7
+        "UPDATE project_schedule_runs SET status = ?2, summary = ?3, error = ?4, error_code = ?5, finished_at = ?6
          WHERE id = ?1",
     )?
     .bind(&run.id)
@@ -1023,19 +1041,9 @@ pub async fn finish_operation_run(op: &Operation) -> Result<()> {
     .bind(error)
     .bind(&op.error_code)
     .bind(ts(at))
-    .bind(task)
     .update()
     .await?;
     finish_project_schedule(&run.project_schedule_id, status, at).await
-}
-
-/// The task `op` created. A check that found an update task still open names that one in its result too, but did not
-/// create it.
-fn created_task(op: &Operation) -> Option<i64> {
-    let result = op.result.as_ref()?;
-    (op.kind == kinds::PROVIDER_CHECK && result["outcome"] == "task_created")
-        .then(|| result["task_id"].as_i64())
-        .flatten()
 }
 
 #[cfg(test)]

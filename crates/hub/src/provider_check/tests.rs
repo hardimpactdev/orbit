@@ -261,6 +261,30 @@ async fn ready(app: &Application) -> (TestState, Arc<Vendors>) {
     (s, vendors)
 }
 
+/// A run the scheduler claimed for `now` and has not started.
+async fn queued_run(now: DateTime<Utc>) -> ProjectScheduleRun {
+    let run = ProjectScheduleRun {
+        id: Uuid::new_v4().to_string(),
+        project_schedule_id: nightly_schedule().await.id,
+        trigger: RunTrigger::Scheduled,
+        scheduled_for: Some(now),
+        idempotency_key: None,
+        status: "queued".into(),
+        summary: None,
+        error: None,
+        error_code: None,
+        schedule_id: None,
+        operation_id: None,
+        task_id: None,
+        workflow_run_id: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    assert!(sdb::insert_project_schedule_run(&run).await.unwrap());
+    run
+}
+
 /// Runs one manual check to its end and answers its result.
 async fn checked(s: &TestState, body: Option<Value>) -> Value {
     let (status, reply) = call(s, Method::POST, PATH, body).await;
@@ -642,6 +666,137 @@ async fn the_nightly_schedule_is_recorded_once_and_stays_the_operators(app: Appl
     );
 }
 
+/// Orbit's own Project is made after the Hub started, or switches to the GitHub App later.
+#[laravel::test(app = app)]
+async fn a_project_that_becomes_eligible_gets_the_nightly_schedule_without_a_restart(
+    app: Application,
+) {
+    let (s, _) = ready(&app).await;
+    db::sql("DELETE FROM projects")
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    let schedules = async || {
+        db::sql("SELECT id FROM project_schedules ORDER BY id")
+            .unwrap()
+            .select()
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>(0).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut hub = Nightly::new(NaiveTime::from_hms_opt(3, 0, 0).unwrap());
+    hub.reconcile().await.unwrap();
+    assert!(schedules().await.is_empty());
+
+    let source = async |access: &str| {
+        let body = json!({"source_access": access});
+        let (status, reply) = call(&s, Method::PATCH, "/api/v1/projects/orbit", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    };
+    let project = json!({"slug": "orbit", "type": "laravel-package", "root": ".", "source_access": "gh_cli",
+                         "repository_url": "https://github.com/hardimpactdev/orbit.git"});
+    let (status, body) = call(&s, Method::POST, "/api/v1/projects", Some(project.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    hub.reconcile().await.unwrap();
+    assert!(schedules().await.is_empty(), "gh_cli cannot hold the task");
+
+    source("github_app").await;
+    hub.reconcile().await.unwrap();
+    let nightly_id = nightly_schedule().await.id;
+    let due = nightly_schedule().await.runs.next_run_at.unwrap();
+    assert!(due > Utc::now() && due <= Utc::now() + chrono::TimeDelta::days(1));
+    assert_eq!(
+        crate::api::tests::operation_count().await,
+        0,
+        "only the scheduler starts it"
+    );
+    nightly(&s).await;
+    let run = runs().await.remove(0);
+    finished(&s, run.operation_id.as_ref().unwrap()).await;
+
+    // An edited, renamed and disabled one stays, whatever the Project does and however often the Hub starts.
+    let edited = json!({"name": "checks", "enabled": false, "spec": {"operation": KIND, "calendar": "Mon 05:30"}});
+    let path = format!("{SCHEDULES}/{NIGHTLY}");
+    let (status, body) = call(&s, Method::PUT, &path, Some(edited)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for access in ["gh_cli", "github_app"] {
+        source(access).await;
+        hub.reconcile().await.unwrap();
+        hub.reconcile().await.unwrap();
+        Nightly::new(hub.time).reconcile().await.unwrap();
+    }
+    assert_eq!(schedules().await, [nightly_id]);
+    let (_, kept) = call(&s, Method::GET, &format!("{SCHEDULES}/checks"), None).await;
+    assert_eq!(kept["data"], body["data"]);
+
+    // A destroyed one does not come back while the Hub runs.
+    let (status, _) = call(&s, Method::DELETE, &format!("{SCHEDULES}/checks"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    hub.reconcile().await.unwrap();
+    assert!(schedules().await.is_empty());
+
+    // A Project made again between two looks can have the same id, and is another one.
+    db::sql("DELETE FROM projects")
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    let (status, body) = call(&s, Method::POST, "/api/v1/projects", Some(project)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    source("github_app").await;
+    hub.reconcile().await.unwrap();
+    assert_eq!(schedules().await.len(), 1);
+}
+
+/// The Hub stops after the task and before the outcome of the check are stored.
+#[laravel::test(app = app)]
+async fn a_restart_after_the_task_is_created_keeps_it_on_the_run(app: Application) {
+    let (s, vendors) = ready(&app).await;
+    vendors.offer(Vendor::Grok, &later(Vendor::Grok, 1));
+    assert!(seed().await);
+    let now = Utc::now();
+    let run = queued_run(now).await;
+    let input = json!({"trigger": "scheduled", "include": [], "schedule_run_id": run.id});
+    let op = operations::record("*", KIND, input).await.unwrap();
+    assert!(sdb::link_operation_run(&run.id, &op).await.unwrap());
+    nightly(&s).await;
+    let skipped = runs().await.remove(0);
+    assert_eq!(skipped.status, "skipped");
+    assert_eq!(skipped.operation_id, Some(op.id.to_string()));
+
+    let orbit = project().await;
+    let findings = find().await;
+    let report = api::transaction(async || settle(op.id, orbit, BTreeSet::new(), findings).await)
+        .await
+        .unwrap();
+    let task = report.task_id.unwrap();
+    assert_eq!(report.outcome, Outcome::TaskCreated);
+
+    for _ in 0..2 {
+        operations::resume(&s).await.unwrap();
+        orbit_hub_schedules::scheduler::recover(&s).await.unwrap();
+        let ended = sdb::get_project_schedule_run(&run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.status, "failed");
+        assert_eq!(ended.error_code.as_deref(), Some("operation.interrupted"));
+        assert_eq!(ended.task_id, Some(task));
+        assert_eq!(runs().await[0], skipped);
+    }
+    let stored = db::get_operation(op.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, db::Status::Failed);
+
+    // The next check finds the task instead of making another one, and does not claim it.
+    let next = checked(&s, None).await;
+    assert_eq!(next["outcome"], "nothing_new", "{next}");
+    assert_eq!(next["remembered"][0]["task_id"], task);
+    assert_eq!(task_ids().await, [task]);
+}
+
 #[laravel::test(app = app)]
 async fn a_run_by_hand_starts_one_check_per_key(app: Application) {
     let (s, vendors) = ready(&app).await;
@@ -769,26 +924,7 @@ async fn only_an_allowed_operation_of_an_eligible_project_is_scheduled(app: Appl
 async fn a_failed_check_ends_its_run_without_the_secret(app: Application) {
     let (_s, _) = ready(&app).await;
     assert!(seed().await);
-    let now = Utc::now();
-    let run = ProjectScheduleRun {
-        id: Uuid::new_v4().to_string(),
-        project_schedule_id: nightly_schedule().await.id,
-        trigger: RunTrigger::Scheduled,
-        scheduled_for: Some(now),
-        idempotency_key: None,
-        status: "queued".into(),
-        summary: None,
-        error: None,
-        error_code: None,
-        schedule_id: None,
-        operation_id: None,
-        task_id: None,
-        workflow_run_id: None,
-        created_at: now,
-        started_at: None,
-        finished_at: None,
-    };
-    assert!(sdb::insert_project_schedule_run(&run).await.unwrap());
+    let run = queued_run(Utc::now()).await;
     let input = json!({"trigger": "scheduled", "include": [], "schedule_run_id": run.id});
     let mut op = operations::record("*", KIND, input).await.unwrap();
     assert!(sdb::link_operation_run(&run.id, &op).await.unwrap());
