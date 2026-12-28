@@ -40,8 +40,8 @@ pub struct Numbered {
     pub change: Option<Change>,
     /// Something `wanted` was built from changed since ([`lan_changed`]), so no node is in sync with it.
     pub stale: bool,
-    /// The node said it holds something this Hub never sent it. That stands, whatever an older report of the node says,
-    /// until an operator's converge gives out a higher number or the node itself says otherwise.
+    /// The node said it holds something this Hub never sent it. That stands, whatever the node says before or after, until
+    /// an operator's converge gives out a higher number.
     pub conflict: bool,
 }
 

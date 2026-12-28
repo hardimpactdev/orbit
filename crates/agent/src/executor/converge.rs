@@ -552,16 +552,14 @@ mod tests {
             };
             assert_ne!(exprs(&before), exprs(&after), "{label} did not change");
         }
-        let stored: orbit_proto::firewall::TransportPorts = serde_json::from_slice::<Value>(
-            &fs::read(dir.path().join("firewall/applied.json")).unwrap(),
-        )
-        .and_then(|v| serde_json::from_value(v["transport_ports"].clone()))
-        .unwrap();
+        let stored: orbit_proto::firewall::TransportPorts =
+            serde_json::from_slice::<Value>(&fs::read(&rules).unwrap())
+                .and_then(|v| serde_json::from_value(v["transport_ports"].clone()))
+                .unwrap();
         assert_eq!(stored.nats.get(), 4352);
         assert_eq!(stored.agent_nats.get(), 4353);
         assert_eq!(stored.realtime.unwrap().get(), 4354);
         assert_eq!(stored.wireguard.unwrap().get(), 51822);
-        assert_eq!(fs::read(rules).unwrap(), old_rules);
 
         kernel.reboot();
         kernel

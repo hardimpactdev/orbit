@@ -13,6 +13,8 @@
 //!   sync, and gets what the Hub wants now once the change is committed ([`renumber`]) or with its next report.
 //! - A new number is given out only right after the node itself said what it holds ([`Queue::prepare`]). Its last report
 //!   does not count: it can be older than a revocation this Hub, restored from a backup, knows nothing about.
+//! - A node that reports no revision (its agent takes no snapshots, or such an agent changed its rules) is judged by the
+//!   rules it says it holds. A missing capability alone says nothing about a change ([`took`]).
 //! - A node that holds something this Hub never sent it (a Hub restored from a backup) gets nothing: only a converge an
 //!   operator starts goes past it ([`overrule`]).
 
@@ -347,17 +349,29 @@ pub async fn beside<'a>(
 }
 
 /// A converge an operator started: when `node` holds something this Hub never sent it, the Hub's own records get a
-/// higher revision, which the converge then delivers.
+/// higher revision, delivered in this one turn of the queue. A node that names no revision would otherwise contradict the
+/// records again before the converge could send them.
 ///
 /// # Errors
 ///
 /// As [`beside`].
 pub async fn overrule(state: &AppState, node: &str) -> Result<(), JobError> {
     let queue = Queue::enter(state, node).await?;
-    if takes(state, &queue.record().await?) {
-        queue.prepare(None, true, None).await?;
+    let record = queue.record().await?;
+    if !takes(state, &record) {
+        return Ok(());
     }
-    Ok(())
+    let Some(snapshot) = queue.prepare(None, true, None).await? else {
+        return Ok(());
+    };
+    if record.firewall.wanted == Some(snapshot.applied()) {
+        return Ok(());
+    }
+    let apply = Apply {
+        snapshot,
+        adds: None,
+    };
+    queue.send_alone(apply).await.map(drop)
 }
 
 /// Whether the last snapshot the Hub numbered for `node` holds what it wants now.
@@ -381,22 +395,14 @@ pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError
 /// connection compares the node with a snapshot built from the records; a later one with the number on `node`.
 pub(crate) fn reported(state: &AppState, node: &db::Node) {
     let numbered = &node.firewall;
-    // An agent that was rolled back to one without snapshots renders its former files: it holds no sent change.
+    // An agent switched to one without snapshots loads the rules this one kept, a change it applied among them.
     let rolled_back = !takes(state, node) && numbered.change.is_some();
     if !(takes(state, node) || rolled_back) || !state.presence.is_online(&node.name) {
         return;
     }
     let revision = numbered.wanted.map_or(0, |wanted| wanted.revision);
-    // The node reports what this Hub sent it again, for example after it was set up anew.
-    let resolved = numbered.conflict
-        && state
-            .node_states
-            .latest(&node.name)
-            .and_then(|report| report.firewall?.applied)
-            .is_some_and(|held| !held.conflicts_with(numbered.wanted));
     if numbered.change.is_none()
         && !numbered.stale
-        && !resolved
         && state.firewall_attempts.made(state, &node.name, revision)
     {
         return;
@@ -486,33 +492,41 @@ impl<'a> Queue<'a> {
         let numbered = self.record().await?.firewall;
         let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
         let first = numbered.wanted.is_none() || rules.iter().any(|rule| rule.held.is_none());
+        // A conflict stands until an operator converges the node, whatever the node says later.
+        if numbered.conflict && !operator && numbered.change.is_none() {
+            return Ok(None);
+        }
         let reported = self.applied();
         let ask = first
             || operator
             || numbered.change.is_some()
-            || numbered.conflict
-            || reported.is_some_and(|held| held.conflicts_with(numbered.wanted))
+            || reported.is_none_or(|held| held.conflicts_with(numbered.wanted))
             || self
                 .differs(&numbered, &rules, change, planned.clone())
                 .await?;
         let report = if ask { Some(self.ask().await?) } else { None };
         let applied = report.as_ref().map_or(reported, |report| report.applied);
-        // Rules of a node from before snapshots that this Hub has no record of: leaving them out would change access.
-        let unknown = applied.is_none()
-            && numbered.wanted.is_none()
+        // Without a revision the node's rules must be the ones on record: leaving out or adding one would change access.
+        let contradicts = applied.is_none()
             && report.as_ref().is_some_and(|report| {
-                report
-                    .rules
-                    .iter()
-                    .any(|held| !rules.iter().any(|rule| wire(rule).as_ref() == Ok(held)))
+                contradicts(
+                    report,
+                    &rules,
+                    numbered.change.as_ref().map(|saved| saved.rule),
+                )
             });
-        let conflict = unknown || applied.is_some_and(|held| held.conflicts_with(numbered.wanted));
+        let conflict = numbered.conflict
+            || contradicts
+            || applied.is_some_and(|held| held.conflicts_with(numbered.wanted));
         // The node answered for the saved change too, also when that answer is a conflict.
-        if let (Some(saved), Some(report)) = (&numbered.change, &report) {
-            let ended = if conflict {
+        if let (Some(saved), Some(wanted), Some(report)) =
+            (&numbered.change, numbered.wanted, &report)
+        {
+            let rule = rules.iter().find(|rule| rule.id == saved.rule);
+            let ended = if took(saved, rule, wanted, report) {
+                confirmed(saved, wanted, report)
+            } else if conflict {
                 Ended::Refused(conflict_code(self.node))
-            } else if applied == numbered.wanted {
-                confirmed(saved, report)
             } else {
                 Ended::Refused(operations::interrupt::CODE.into())
             };
@@ -529,7 +543,7 @@ impl<'a> Queue<'a> {
         if let Some(report) = report.filter(|_| first) {
             let holds: Vec<i64> = rules
                 .iter()
-                .filter(|rule| wire(rule).is_ok_and(|rule| report.rules.contains(&rule)))
+                .filter(|rule| holds(&report, rule))
                 .map(|rule| rule.id)
                 .collect();
             fdb::settle_unknown(self.node, &holds)
@@ -636,17 +650,32 @@ impl<'a> Queue<'a> {
         Ok(())
     }
 
-    /// Settles the change sent to an agent that takes no snapshots any more.
+    /// Settles the change sent to a node whose agent takes no snapshots any more, from the rules that agent loaded.
     async fn give_up(&self) -> Result<(), JobError> {
         let record = self.record().await?;
-        match record.firewall.change {
-            Some(saved) if !takes(self.state, &record) => {
-                let code = unsupported(self.node);
-                let code = super::rule_failure(code).code().to_owned();
-                self.settle(&saved, &Ended::Refused(code)).await
-            }
-            _ => Ok(()),
+        let fdb::Numbered {
+            wanted: Some(wanted),
+            change: Some(saved),
+            ..
+        } = &record.firewall
+        else {
+            return Ok(());
+        };
+        if takes(self.state, &record) {
+            return Ok(());
         }
+        let report = self.ask().await?;
+        let rule = fdb::get(self.node, saved.rule).await.map_err(db_err)?;
+        let ended = if took(saved, rule.as_ref(), *wanted, &report) {
+            confirmed(saved, *wanted, &report)
+        } else {
+            Ended::Refused(
+                super::rule_failure(unsupported(self.node))
+                    .code()
+                    .to_owned(),
+            )
+        };
+        self.settle(saved, &ended).await
     }
 
     /// Records how a sent rule change ended. Anything but the node's own success is settled from what it says it applied.
@@ -682,9 +711,10 @@ impl<'a> Queue<'a> {
             Err(error) => error,
         };
         let error = super::rule_failure(error);
+        let rule = fdb::get(self.node, change.rule).await.map_err(db_err)?;
         match self.ask().await {
-            Ok(report) if report.applied == Some(wanted) => {
-                let ended = confirmed(change, &report);
+            Ok(report) if took(change, rule.as_ref(), wanted, &report) => {
+                let ended = confirmed(change, wanted, &report);
                 self.settle(change, &ended).await?;
                 Ok(Answer::Ended(ended))
             }
@@ -718,7 +748,14 @@ impl<'a> Queue<'a> {
     /// Numbers and sends the snapshot without a change the node refused. Its higher revision also keeps an order of the
     /// change that is still under way from being applied late.
     async fn take_back(&self) {
-        if let Err(error) = self.deliver(None).await {
+        let sent = async {
+            // The agent can have been switched to one without snapshots since the change was sent.
+            if takes(self.state, &self.record().await?) {
+                self.deliver(None).await?;
+            }
+            Ok::<_, JobError>(())
+        };
+        if let Err(error) = sent.await {
             tracing::warn!(node = self.node, code = error.code(), %error, "the node keeps its former firewall revision until it returns or converges");
         }
     }
@@ -748,13 +785,40 @@ impl<'a> Queue<'a> {
     }
 }
 
-/// The outcome of `change` on a node whose `report` names the snapshot that carried it.
-fn confirmed(change: &Change, report: &Report) -> Ended {
+/// Whether the node took `change`, which the snapshot `wanted` carried, as its `report` tells: by the snapshot it names, or
+/// by the rules it holds when it names none.
+fn took(change: &Change, rule: Option<&fdb::Rule>, wanted: Applied, report: &Report) -> bool {
+    match report.applied {
+        Some(applied) => applied == wanted,
+        None => rule.is_some_and(|rule| holds(report, rule)) != change.removes,
+    }
+}
+
+fn holds(report: &Report, rule: &fdb::Rule) -> bool {
+    wire(rule).is_ok_and(|rule| report.rules.contains(&rule))
+}
+
+/// Whether the node holds a rule this Hub has no record of, or not exactly the recorded ones it acknowledged. The rule of an
+/// `open` change, and rules recorded before snapshots, are what the node's report is still to settle.
+fn contradicts(report: &Report, rules: &[fdb::Rule], open: Option<i64>) -> bool {
+    let unknown = report
+        .rules
+        .iter()
+        .any(|held| !rules.iter().any(|rule| wire(rule).as_ref() == Ok(held)));
+    unknown
+        || rules
+            .iter()
+            .filter(|rule| Some(rule.id) != open)
+            .any(|rule| rule.held.is_some_and(|held| held != holds(report, rule)))
+}
+
+/// The outcome of `change` on a node that took it with the snapshot `wanted`.
+fn confirmed(change: &Change, wanted: Applied, report: &Report) -> Ended {
     Ended::Applied(Outcome {
         held: change.held,
         table: report.table.clone(),
         rules: report.rules.len(),
-        revision: report.applied.map_or(0, |applied| applied.revision),
+        revision: wanted.revision,
     })
 }
 

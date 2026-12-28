@@ -119,6 +119,7 @@ sequenceDiagram
         opt the answer is lost or an error
           GW->>N: Ask what it applied<br/>firewall.list
           %%> - the revision and digest decide: when they are the sent ones, the change took effect and the Operation succeeds
+          %%> - a node that names no revision, because its agent was switched to one without snapshots, is judged by the rules it says it holds
           %%> - when the node says it holds something this Hub never sent it, the change ends with `firewall_rule.revision_conflict`, the node is marked, and nothing follows it, not even the snapshot without the change
           %%> - when the node cannot be asked, the rule and the Operation stay as they are until its next state report settles both, however long it is away. The order is not sent again. A cancel ends the wait; the report then still settles the rule
         end

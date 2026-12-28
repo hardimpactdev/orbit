@@ -78,24 +78,31 @@ async fn create_sends_the_rule_in_canonical_form_and_records_it(app: Application
 fn firewall_agent() -> Application {
     crate::app::testing_with(|state| {
         state.firewall_ports = configured_ports();
-        let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+        let holds = std::sync::Mutex::new(None::<orbit_proto::firewall::Snapshot>);
+        let agent = crate::bus::fake::Agent::new(move |kind, params| match kind {
             action::FIREWALL_APPLY => {
-                let applied = json!({"changed": true, "table": "orbit_firewall", "rules": 1});
+                let take = || {
+                    let sent = serde_json::from_value(params["snapshot"].clone()).unwrap();
+                    *holds.lock().unwrap() = Some(sent);
+                    json!({"changed": true, "table": "orbit_firewall", "rules": 1})
+                };
                 let rules = params["snapshot"]["rules"].as_array().unwrap();
                 match rules.iter().find(|rule| rule["id"] == params["adds"]) {
                     Some(rule) if rule["action"] == "allow" => match rule["port"].as_str() {
                         Some("443") if rule["protocol"] == "tcp" => Ok(json!({"protected": true})),
-                        Some("5432") => Ok(applied),
+                        Some("5432") => Ok(take()),
                         _ => Err(orbit_proto::ActionError::coded(
                             "firewall.allow_unavailable",
                             "the external firewall controls inbound access",
                         )),
                     },
-                    _ => Ok(applied),
+                    _ => Ok(take()),
                 }
             }
             rpc::kind::FIREWALL_LIST => Ok(
-                json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [
+                json!({"table": "orbit_firewall", "present": true, "in_sync": true,
+                    "rules": holds.lock().unwrap().as_ref().map(|held| held.rules.clone()).unwrap_or_default(),
+                    "applied": holds.lock().unwrap().as_ref().map(|held| held.applied()), "live": [
                     {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "tcp", "port": "9001", "source": "any", "comment": "orbit:rule-1"},
                     {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "tcp", "port": "9012", "source": "any", "comment": "orbit:rule-2"},
                     {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "udp", "port": "9004", "source": "any", "comment": "operator-rule"}

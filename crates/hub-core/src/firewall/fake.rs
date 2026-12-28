@@ -27,6 +27,8 @@ pub struct Node {
     pub fails: Option<&'static str>,
     /// It cannot read its table, so no one learns what it holds.
     pub unreadable: bool,
+    /// Its agent is one from before snapshots: it names no revision, takes none, and holds the rules it was left.
+    pub earlier: bool,
     /// What another Hub has it hold by the time the next snapshot arrives.
     pub overtaken_by: Option<Snapshot>,
 }
@@ -74,6 +76,9 @@ impl Node {
     fn apply(&mut self, Apply { snapshot, adds }: Apply) -> Result<Value, ActionError> {
         let refuse = |code: &str| Err(ActionError::coded(code, "refused by the test node"));
         let answer = |changed, rules: usize| json!({"table": "orbit_firewall", "changed": changed, "rules": rules});
+        if self.earlier {
+            return refuse("action.unknown");
+        }
         if let Some(other) = self.overtaken_by.take() {
             self.held = Some(other);
         }
@@ -140,7 +145,7 @@ impl Node {
             in_sync: true,
             rules: self.table().to_vec(),
             live,
-            applied: self.applied(),
+            applied: self.applied().filter(|_| !self.earlier),
         }))
     }
 }
@@ -159,7 +164,9 @@ pub fn announce(state: &AppState, node: &str) {
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
-    let applied = agent.firewall(node, |firewall| firewall.applied());
+    let applied = agent.firewall(node, |firewall| {
+        firewall.applied().filter(|_| !firewall.earlier)
+    });
     let mut report: NodeState = serde_json::from_value(json!({
         "node": node, "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
     }))

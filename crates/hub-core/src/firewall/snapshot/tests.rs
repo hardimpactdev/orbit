@@ -403,13 +403,61 @@ async fn a_waiting_change_ends_when_the_node_reports_a_conflict(app: Application
     );
     assert_eq!(agent.firewall("n1", |f| f.applied()).unwrap().revision, 9);
 
-    // A node set up anew holds nothing of the other Hub's any more, and says so.
-    let fresh = Snapshot::new(1, Vec::new(), state.firewall_ports.transport(), Vec::new());
-    agent.firewall("n1", |f| f.held = Some(fresh));
-    reports(state, "n1").await;
+    // Whatever the node says later, only an operator ends it.
+    let ports = state.firewall_ports.transport();
+    let older = Snapshot::new(1, Vec::new(), ports, Vec::new());
+    for says in [Some(older), None] {
+        agent.firewall("n1", |f| f.held.clone_from(&says));
+        let conn = presence::ConnId::new("test", 2 + u64::from(says.is_none()));
+        presence::test_connect(state, "n1", conn, Utc::now()).await;
+        reports(state, "n1").await;
+        let skipped = deliver(state, "n1").await.unwrap();
+        assert_eq!(skipped["skipped"], REVISION_CONFLICT);
+        assert!(numbered("n1").await.conflict);
+        assert_eq!(agent.firewall("n1", |f| f.held.clone()), says);
+    }
+    overrule(state, "n1").await.unwrap();
+    deliver(state, "n1").await.unwrap();
     let numbered = numbered("n1").await;
     assert!(!numbered.conflict);
     assert_eq!(agent.firewall("n1", |f| f.applied()), numbered.wanted);
+}
+
+/// A restored Hub, and a node that names no revision because an earlier agent changed its rules: they contradict the
+/// Hub's records, so an allow revoked meanwhile stays closed.
+#[laravel::test(app = app)]
+async fn rules_without_a_revision_that_contradict_the_records_are_a_conflict(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    node(state, "n1", Node::default()).await;
+    let allow = held(state, "n1", "allow", "8080").await;
+    let sent = orders(state);
+    agent.firewall("n1", |f| f.held = None);
+    let state = &restarted(state);
+    reports(state, "n1").await;
+    assert_eq!(orders(state), sent);
+    assert!(numbered("n1").await.conflict);
+
+    // An operator's converge puts the records in place, though the node still contradicts them when it starts.
+    overrule(state, "n1").await.unwrap();
+    assert_eq!(
+        agent.firewall("n1", |f| f.rules()),
+        [allow.rule.unsigned_abs()]
+    );
+    assert!(!numbered("n1").await.conflict);
+
+    // The same rules without a revision are no conflict: the node only gets its number again.
+    let wired = wire(&rule("n1", &allow).await.unwrap()).unwrap();
+    agent.firewall("n1", |f| {
+        f.held = None;
+        f.before = vec![wired];
+    });
+    deliver(state, "n1").await.unwrap();
+    assert!(!numbered("n1").await.conflict);
+    assert_eq!(
+        agent.firewall("n1", |f| f.applied()),
+        numbered("n1").await.wanted
+    );
 }
 
 #[laravel::test(app = app)]
@@ -519,13 +567,13 @@ async fn failed_removal_keeps_the_rule(app: Application) {
 /// Runs `change` until the node holds its answer back.
 async fn unanswered(
     state: &AppState,
-    node: &'static str,
+    node: &str,
     sent: &Change,
 ) -> tokio::task::JoinHandle<Result<Ended, JobError>> {
     let agent = state.bus.agent().unwrap();
     agent.hold_kind(action::FIREWALL_APPLY);
-    let (hub, sent) = (state.clone(), sent.clone());
-    let task = laravel::task::spawn(async move { change(&hub, node, &sent).await });
+    let (hub, node, sent) = (state.clone(), node.to_owned(), sent.clone());
+    let task = laravel::task::spawn(async move { change(&hub, &node, &sent).await });
     agent.wait_for_held_receipt().await;
     agent.hold(false);
     task
@@ -651,29 +699,127 @@ async fn lost_answer_is_settled_from_the_report(app: Application) {
     assert!(held.revision > late.snapshot.revision);
 }
 
-/// The agent's update rolled back to one without snapshots before it could tell what it applied.
+/// The agent is switched to one from before snapshots while a change waits for its answer. That agent loads the rules the
+/// node kept, so they decide, and the next update goes on with them.
 #[laravel::test(app = app)]
-async fn an_agent_rolled_back_during_a_change_settles_it_as_refused(app: Application) {
+async fn an_agent_switched_back_during_a_change_settles_it_by_the_rules_it_loaded(
+    app: Application,
+) {
+    let state = &*crate::testing::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for removes_rule in [false, true] {
+        for applied in [true, false] {
+            let name = format!("n-{removes_rule}-{applied}");
+            let name = &*name.leak();
+            node(state, name, Node::default()).await;
+            let kept = held(state, name, "deny", "25").await;
+            let sent = if removes_rule {
+                Change {
+                    held: true,
+                    ..removes(name, &kept).await
+                }
+            } else {
+                adds(name, "allow", "8080").await
+            };
+            let before = agent.firewall(name, |f| f.clone());
+            let task = unanswered(state, name, &sent).await;
+            if !applied {
+                agent.keep_firewall(name, before);
+            }
+            agent.firewall(name, |f| f.unreadable = true);
+            lose_answer(state);
+            drop(Queue::enter(state, name).await.unwrap());
+
+            agent.firewall(name, |f| f.earlier = true);
+            state
+                .node_states
+                .record_known_roles(name, Default::default());
+            // An agent without the capability that cannot say what it holds settles nothing.
+            reports(state, name).await;
+            assert!(!task.is_finished(), "{name}");
+            assert_eq!(numbered(name).await.change.as_ref(), Some(&sent));
+            agent.firewall(name, |f| f.unreadable = false);
+            reports(state, name).await;
+            let ended_as = task.await.unwrap();
+            ended(&sent).await;
+            assert_eq!(ended_as.is_ok(), applied, "{name}: {ended_as:?}");
+            assert_eq!(numbered(name).await.change, None);
+
+            // The records say what that agent enforces, and stay so when it is updated.
+            let recorded = async || {
+                let rules = fdb::list(Some(name)).await.unwrap();
+                let held = rules.iter().filter(|rule| rule.held == Some(true));
+                held.map(|rule| rule.id.unsigned_abs()).collect::<Vec<_>>()
+            };
+            let enforced = agent.firewall(name, |f| f.rules());
+            assert_eq!(recorded().await, enforced, "{name}");
+            let open = rule(name, &sent).await;
+            let status = open.map(|rule| rule.status);
+            let expected = match (removes_rule, applied) {
+                (true, true) => None,
+                (false, true) => Some(status::ACTIVE),
+                (_, false) => Some(status::FAILED),
+            };
+            assert_eq!(status.as_deref(), expected, "{name}");
+
+            agent.firewall(name, |f| f.earlier = false);
+            announce(state, name);
+            let conn = presence::ConnId::new("test", 2);
+            presence::test_connect(state, name, conn, Utc::now()).await;
+            reports(state, name).await;
+            assert_eq!(agent.firewall(name, |f| f.rules()), enforced, "{name}");
+            assert_eq!(recorded().await, enforced, "{name}");
+            let numbered = numbered(name).await;
+            assert_eq!(agent.firewall(name, |f| f.applied()), numbered.wanted);
+            assert!(!numbered.conflict);
+        }
+    }
+}
+
+/// The new agent applied the change and was switched back before it answered: the earlier one gets the order again and
+/// does not know it.
+#[laravel::test(app = app)]
+async fn an_order_an_earlier_agent_does_not_know_is_settled_by_its_rules(app: Application) {
     let state = &*crate::testing::state(&app).await;
     let agent = state.bus.agent().unwrap();
     node(state, "n1", Node::default()).await;
-    deliver(state, "n1").await.unwrap();
-    let added = adds("n1", "deny", "25").await;
-    let task = unanswered(state, "n1", &added).await;
-    agent.firewall("n1", |f| f.unreadable = true);
-    lose_answer(state);
-    drop(Queue::enter(state, "n1").await.unwrap());
-    state
-        .node_states
-        .record_known_roles("n1", Default::default());
-    reports(state, "n1").await;
-    task.await.unwrap().unwrap_err();
-    let record = rule("n1", &added).await.unwrap();
-    assert_eq!(
-        (record.status.as_str(), record.held),
-        (status::FAILED, Some(false))
-    );
-    assert_eq!(numbered("n1").await.change, None);
+    let first = held(state, "n1", "deny", "25").await;
+    let taken = adds("n1", "allow", "8080").await;
+    let not_taken = adds("n1", "allow", "8081").await;
+    let loaded = {
+        let rules = [&first, &taken].map(async |change| {
+            let rule = rule("n1", change).await.unwrap();
+            wire(&rule).unwrap()
+        });
+        futures::future::join_all(rules).await
+    };
+    for (sent, applied) in [(&not_taken, false), (&taken, true)] {
+        // The switch falls between the Hub's question and its order.
+        reports(state, "n1").await;
+        let before = agent.firewall("n1", |f| f.held.clone().unwrap());
+        let task = {
+            agent.hold_kind(action::FIREWALL_APPLY);
+            let (hub, sent) = (state.clone(), sent.clone());
+            let task = laravel::task::spawn(async move { change(&hub, "n1", &sent).await });
+            agent.wait_for_held_receipt().await;
+            agent.hold(false);
+            task
+        };
+        let mut left = before;
+        if applied {
+            left.rules.clone_from(&loaded);
+        }
+        agent.firewall("n1", |f| {
+            f.held = Some(left);
+            f.earlier = true;
+        });
+        lose_answer(state);
+        assert_eq!(task.await.unwrap().is_ok(), applied);
+        ended(sent).await;
+        let record = rule("n1", sent).await.unwrap();
+        assert_eq!(record.held, Some(applied));
+        agent.firewall("n1", |f| f.earlier = false);
+    }
 }
 
 #[laravel::test(app = app)]
