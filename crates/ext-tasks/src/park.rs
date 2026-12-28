@@ -1,6 +1,7 @@
-//! Puts a task's task instance to sleep once the task only waits on its open pull request (`task/park-and-wake`), so
-//! a waiting task holds no task slot: core counts only awake task instances against a node's `task_slots`, and the
-//! sleep's power change wakes the start queue. A stopped Mac VM returns its host slot to the shared pool.
+//! Puts a task's task instance to sleep once the task only waits on its open pull request, also as an approved draft
+//! whose hosted CI still runs (`task/park-and-wake`), so a waiting task holds no task slot: core counts only awake task
+//! instances against a node's `task_slots`, and the sleep's power change wakes the start queue. A stopped Mac VM returns
+//! its host slot to the shared pool.
 //!
 //! Nothing polls and no timer runs. The extension looks at parking after each step that can leave a task only
 //! waiting: a publication or republication that ends ([`crate::publish::schedule`]), the end of a wake
@@ -217,8 +218,8 @@ fn refused(task: i64, instance: i64, code: &str) {
     );
 }
 
-/// Task `task`'s awake task instance when the task only waits on its open pull request or on
-/// human attention with no active turn/check/publication in flight, read under the task lock;
+/// Task `task`'s awake task instance when the task only waits on its open pull request, on hosted CI of its approved
+/// draft or on human attention with no active turn/check/publication in flight, read under the task lock;
 /// `None` when anything is pending or running, or the task must stay awake.
 async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     let Some(row) = store::get(task).await? else {
@@ -237,7 +238,7 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
         tasks::status_of(&row)?.active()
             && workflow::parkable_attention(host, task, attention.reason).await?
     } else {
-        false
+        workflow::approved_draft_awaits_ci(task).await?
     };
     if !waiting {
         return Ok(None);

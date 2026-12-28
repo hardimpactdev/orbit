@@ -707,6 +707,8 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         // Both the recovered publication and the receipt trigger a background
         // read followed by a park check. Let those release the task lock.
         crate::extensions::settle_background().await;
+        // The approved draft only waits for hosted CI now, so the task looks at parking a second time.
+        assert_eq!((sleeps(), operations("instance.sleep").await.len()), (2, 2));
         // Green CI completes the round. The next request asks about the new head.
         github.lock().unwrap().moved_green=true;
         app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
@@ -716,8 +718,9 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
             .unwrap().scalar().await.unwrap().unwrap();
         assert_eq!(rounds, 1);
         assert!(github.lock().unwrap().queued.is_empty());
-        // Only the first failed publication parked: the retry and the completed round started no sleep.
-        assert_eq!((sleeps(), operations("instance.sleep").await.len()), (1, 1));
+        // Only the first failed publication and the approved draft parked: the retry and the completed round started no
+        // sleep.
+        assert_eq!((sleeps(), operations("instance.sleep").await.len()), (2, 2));
     })
     .await;
 }

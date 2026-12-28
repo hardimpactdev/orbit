@@ -84,6 +84,8 @@ sequenceDiagram
           %%> - Ignore late checks for the rejected head. The repair is held for task:start when the reviews stop converging or reach four (see `task/review`).
         else CI already red or turns red after approval
           G->>D: Keep draft open · one repair with related failures and any findings unless held or exhausted
+          %%> - A failure that finished before the other checks and is proven related records red CI at once. The repair starts then on an approved head, else with the verdict of the reviewer at work. The remaining checks of that head start no second round. A failure that is not related waits for settled CI, and so does a head that waits for a person, a rerun, an outage or the base branch. Orbit checks that again under the task lock before it records or sends anything.
+          %%> - Recorded red CI joins a change request only while a check is still red. After a green rerun, or when CI cannot be read, the findings go back at once by themselves and spend no CI repair.
           %%> - Each failure is attributed first, as below. Findings that return early carry only finished failures of required checks that the change can have caused. The first required failure is kept as the head's first CI result whosever it is. When no failed job can be tied to a red required summary, that summary is kept, and its output is never sent. Other failures never delay or join them.
         else approved for every objective
           G->>D: Wait for green CI on the same head · ignore duplicates and stale heads
@@ -125,9 +127,9 @@ sequenceDiagram
   opt automated task waiting on its pull request
     G->>I: Park the task Instance<br/>instance.sleep · see task/park-and-wake
     %%> Checks:
-    %%> - The unflagged task waits on its approved published head. No turn, check, publication, wake or fixup is pending. See task/park-and-wake for eligible idle attention reasons.
+    %%> - The unflagged task waits on its approved published head, ready or still a draft whose hosted CI runs. No turn, check, publication, wake or fixup is pending. See task/park-and-wake for eligible idle attention reasons.
     %%> What it does:
-    %%> - the task stays `waiting_for_review` and keeps its checkout and receipts. A refused or failed park leaves the Instance awake with its slot and adds no attention flag
+    %%> - the task keeps its status, `reviewing` for a draft and `waiting_for_review` once it is ready, and keeps its checkout and receipts. A refused or failed park leaves the Instance awake with its slot and adds no attention flag
     %%> - Linux freezes the container if its memory fits in swap. Otherwise it stays awake and keeps its slot
     %%> - on macOS, `vmpal stop` releases the running slot to the shared Mac pool. The VM keeps its pinned `host` and needs a slot there to wake (see `task/slot-release`)
   end
@@ -174,7 +176,7 @@ sequenceDiagram
     else red CI on the published head
       G->>GH: Check settled CI on the published head or evicted merge group
       %%> Checks:
-      %%> - every selected check run and commit status on the published head has finished and at least one failed; while one still runs, a later event decides, whichever run ends last
+      %%> - every selected check run and commit status on the published head has finished and at least one failed; while one still runs, a later event decides, whichever run ends last. Only a managed draft repairs a proven related failure earlier (above)
       %%> - the task is `waiting_for_review` with no `needs_attention` flag and is not an interactive task still edited before `task:finish` (after `task:finish` an interactive task is treated as an automated one), the pull request is open on the task's branch with the published head, and GitHub does not report it `mergeable: false`, which a conflict round handles
       %%> - one round per head: a redelivery or a later event on the same head changes nothing; a check of no trusted account is needed
       %%> - a queued pull request leaves the merge queue before the round is recorded, and only for red CI that records a round or flags `check_failed`: red CI the task ignores leaves the queue alone; when GitHub cannot be read or refuses, nothing is recorded and a later event on the head retries
