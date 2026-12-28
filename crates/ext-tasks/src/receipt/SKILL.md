@@ -18,7 +18,9 @@ Keep the receipt out of the working tree.
 EOF
 ```
 
-Describe what you verified in `verification_summary`. Omit `candidate_commit`
+Describe what you verified in `verification_summary`. On a repair, name every
+finding ID from the prompt with what you changed and the evidence that its
+condition holds. Omit `candidate_commit`
 to use the checkout's `HEAD`. The optional `check_results` field defaults to
 `[]`. Each entry needs a nonblank `command` and a `status` of `passed`,
 `failed` or `skipped`. Never claim an unrun command passed.
@@ -107,11 +109,15 @@ only those findings and the regressions the repair introduced or exposed:
   `still_blocking`. Orbit keeps a `still_blocking` finding as it was raised, so
   leave it out of `blocking_findings`.
 - Number a new regression from the next free ID and set `repair_regression` to
-  `introduced` or `exposed`. Say in the description how the repair did so.
+  `introduced` or `exposed`. Prove it in `regression_evidence`:
+  `changed_location` is what the repair changed (a file with its line or
+  symbol), `cause` is how that change introduced or exposed the defect, and
+  `failure` is the material failure someone can observe. Orbit refuses a new
+  finding without all three.
 - Approve only when every listed finding is `resolved`.
 
 ```json
-{"verdict":"changes_requested","finding_outcomes":[{"id":"F1","outcome":"resolved","evidence":"The empty cart renders."},{"id":"F2","outcome":"still_blocking","evidence":"The second caller still skips the lock."}],"blocking_findings":[{"id":"F3","category":"regression","description":"Every checkout with a coupon now fails, because the repair drops the discount.","resolution_condition":"A checkout with a coupon keeps its discount.","repair_regression":"introduced"}]}
+{"verdict":"changes_requested","finding_outcomes":[{"id":"F1","outcome":"resolved","evidence":"The empty cart renders."},{"id":"F2","outcome":"still_blocking","evidence":"The second caller still skips the lock."}],"blocking_findings":[{"id":"F3","category":"regression","description":"Every checkout with a coupon now fails, because the repair drops the discount.","resolution_condition":"A checkout with a coupon keeps its discount.","repair_regression":"introduced","regression_evidence":{"changed_location":"src/cart.rs, Cart::total","cause":"The repair returns before it applies the discount.","failure":"A checkout with a coupon charges the full price."}}]}
 ```
 
 The `repair` scope starts at the last reviewed commit. It leaves out changes

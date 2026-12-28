@@ -3,8 +3,9 @@ use std::fmt::Write as _;
 use chrono::Utc;
 use orbit_extension::{
     HostResult,
-    task_merge::{FeedbackSource, GitHubFeedback},
+    task_merge::{Eviction, FeedbackSource, GitHubFeedback},
 };
+use orbit_proto::instance_check::Commit;
 
 use crate::{database_error, store};
 
@@ -19,10 +20,21 @@ pub(crate) async fn completed(task: i64, source: &FeedbackSource) -> HostResult<
     .map_err(database_error)
 }
 
-/// How many red CI rounds the task had.
+/// What a red CI repair the implementer got was sent for, which decides the green CI that proves its failure repaired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CiCharge {
+    /// The checks of a managed draft. Green CI on a later published head repairs them.
+    Draft,
+    /// A Ready pull request, whose head was green before, as after a merge queue failure. Another green head proves
+    /// nothing about it, only a green rerun of what failed does.
+    Ready,
+}
+
+/// How many consecutive red CI repairs the implementer got without the failure being repaired. A recorded repair that was
+/// never sent is not one ([`charge`]).
 pub(crate) async fn red_rounds(task: i64) -> HostResult<u32> {
     let count = store::sql(
-        "SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source LIKE ?2",
+        "SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source LIKE ?2 AND ci_charge IN ('draft', 'ready')",
     )?
     .bind(task)
     .bind(format!("{}%", FeedbackSource::CHECKS))
@@ -31,6 +43,99 @@ pub(crate) async fn red_rounds(task: i64) -> HostResult<u32> {
     .map_err(database_error)?
     .unwrap_or(0);
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Counts the red CI repair recorded as `source`, once: its turn reached the implementer.
+pub(crate) async fn charge(task: i64, source: &str, charge: CiCharge) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_feedback_fixups SET ci_charge = ?3
+         WHERE task_id = ?1 AND source = ?2 AND ci_charge = 'none'",
+    )?
+    .bind(task)
+    .bind(source)
+    .bind(match charge {
+        CiCharge::Draft => "draft",
+        CiCharge::Ready => "ready",
+    })
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// Ends the count of the repairs that green checks GitHub reported on the published `head` prove done. A head without any
+/// check proves nothing, and neither does the head itself about a merge queue eviction. The rows stay, so no head gets a second repair and none counts twice.
+pub(crate) async fn recovered(task: i64, head: &Commit) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_feedback_fixups SET ci_charge = 'recovered'
+         WHERE task_id = ?1 AND (ci_charge = 'draft' OR (ci_charge = 'ready' AND source = ?2 AND ci_eviction IS NULL))",
+    )?
+    .bind(task)
+    .bind(FeedbackSource::Checks(head.clone()).key())
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// Marks the repair recorded as `source` as one of a merge queue eviction, with the red checks it is for. From then on only
+/// [`eviction_recovered`] ends its count.
+pub(crate) async fn record_eviction(
+    task: i64,
+    source: &str,
+    eviction: &Eviction,
+) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_feedback_fixups SET ci_eviction = ?3 WHERE task_id = ?1 AND source = ?2",
+    )?
+    .bind(task)
+    .bind(source)
+    .bind(
+        serde_json::to_string(eviction)
+            .map_err(laravel::Error::from)
+            .map_err(database_error)?,
+    )
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// The counted repairs of merge queue evictions, by source.
+pub(crate) async fn counted_evictions(task: i64) -> HostResult<Vec<(String, Eviction)>> {
+    store::sql(
+        "SELECT source, ci_eviction FROM task_feedback_fixups
+         WHERE task_id = ?1 AND ci_charge = 'ready' AND ci_eviction IS NOT NULL ORDER BY rowid",
+    )?
+    .bind(task)
+    .select()
+    .await
+    .map_err(database_error)?
+    .iter()
+    .map(|row| {
+        let eviction: String = row.try_get(1).map_err(database_error)?;
+        Ok((
+            row.try_get(0).map_err(database_error)?,
+            serde_json::from_str(&eviction)
+                .map_err(laravel::Error::from)
+                .map_err(database_error)?,
+        ))
+    })
+    .collect()
+}
+
+/// Ends the count of the eviction repair `source`. The pull request's own hold is not part of it and stays.
+pub(crate) async fn eviction_recovered(task: i64, source: &str) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_feedback_fixups SET ci_charge = 'recovered'
+         WHERE task_id = ?1 AND source = ?2 AND ci_charge = 'ready'",
+    )?
+    .bind(task)
+    .bind(source)
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
 }
 
 pub(crate) async fn pending(task: i64) -> HostResult<bool> {
@@ -127,10 +232,11 @@ pub(crate) async fn complete(task: i64, source: &str) -> HostResult<()> {
     Ok(())
 }
 
+/// Records the repair of `source`, which also keeps it from being recorded again. Red CI is counted when it is sent.
 pub(crate) async fn append(task: i64, source: &str, brief: &str) -> HostResult<()> {
     store::sql(
-        "INSERT INTO task_feedback_fixups (task_id, source, subtask_id, brief, completed_at)
-             VALUES (?1, ?2, NULL, ?3, NULL)",
+        "INSERT INTO task_feedback_fixups (task_id, source, subtask_id, brief, completed_at, ci_charge)
+             VALUES (?1, ?2, NULL, ?3, NULL, 'none')",
     )?
     .bind(task)
     .bind(source)
@@ -212,6 +318,10 @@ mod tests {
             database.query(statement).statement().await.unwrap();
         }
 
+        // The rows recorded before the charge was kept go on counting.
+        for statement in crate::feedback_ci_charge_migration::STATEMENTS {
+            database.query(statement).statement().await.unwrap();
+        }
         let after: String = store::sql(dump).unwrap().scalar().await.unwrap().unwrap();
         assert_eq!(after, before);
         for _ in 0..2 {

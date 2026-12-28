@@ -185,7 +185,7 @@ impl ProductContract {
 }
 
 const CONN_SERVER_CONTRACT: ProductContract = ProductContract {
-    id: "agent-station",
+    id: "conn-server",
     verified_artifact_prefix: "apple-signing-verified-conn-server-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-conn-server-darwin-arm64"),
     build_job: "Apple signing inputs / Build Conn Server unsigned (macos-arm64)",
@@ -204,7 +204,7 @@ const CONN_SERVER_CONTRACT: ProductContract = ProductContract {
 };
 
 const DARWIN_AGENT_CONTRACT: ProductContract = ProductContract {
-    id: "darwin-technician",
+    id: "darwin-agent",
     verified_artifact_prefix: "apple-signing-verified-agent-darwin-arm64",
     // `release-orbit-agent-darwin-arm64` also exists on historical commits predating
     // `apple-signing-inputs.yml`, so only signing-specific jobs/artifacts imply signing intent.
@@ -234,7 +234,7 @@ pub const CONN_MAC_AUTHORIZE_STEP_NAME: &str = "Authorize pinned Conn signing in
 pub const CONN_MAC_UNPINNED_BOOTSTRAP_STEP_NAME: &str = "Record unpinned Conn bootstrap readiness";
 
 const CONN_MAC_CONTRACT: ProductContract = ProductContract {
-    id: "commander",
+    id: "conn",
     verified_artifact_prefix: "apple-signing-verified-conn-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-conn-darwin-arm64"),
     build_job: "Apple signing inputs / Build Conn unsigned (macos-arm64)",
@@ -251,49 +251,6 @@ const CONN_MAC_CONTRACT: ProductContract = ProductContract {
     build_after_checks_verdict: true,
     max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
-};
-
-// The names that runs of commits before the workflow renames carry. The live workflow never writes them.
-const LEGACY_CONN_SERVER_CONTRACT: ProductContract = ProductContract {
-    verified_artifact_prefix: "apple-signing-verified-station-darwin-arm64",
-    stage_artifact_prefix: Some("apple-signing-stage-station-darwin-arm64"),
-    build_job: "Apple signing inputs / Build Station unsigned (macos-arm64)",
-    attest_job: "Apple signing inputs / Attest Station unsigned provenance",
-    verify_job: "Apple signing inputs / Verify Station unsigned provenance",
-    verify_steps: &[
-        "Verify Station provenance and manifest",
-        "Upload verified Station signing input",
-        "Confirm verified Station artifact record",
-    ],
-    ..CONN_SERVER_CONTRACT
-};
-
-const LEGACY_DARWIN_AGENT_CONTRACT: ProductContract = ProductContract {
-    verified_artifact_prefix: "apple-signing-verified-technician-darwin-arm64",
-    attest_job: "Apple signing inputs / Attest Darwin Technician provenance",
-    verify_job: "Apple signing inputs / Verify Darwin Technician provenance",
-    verify_steps: &[
-        "Verify Darwin Technician provenance and archive",
-        "Upload verified Darwin Technician signing input",
-        "Confirm verified Darwin Technician artifact record",
-    ],
-    ..DARWIN_AGENT_CONTRACT
-};
-
-const LEGACY_CONN_MAC_CONTRACT: ProductContract = ProductContract {
-    verified_artifact_prefix: "apple-signing-verified-commander-darwin-arm64",
-    stage_artifact_prefix: Some("apple-signing-stage-commander-darwin-arm64"),
-    build_job: "Apple signing inputs / Build Commander unsigned (macos-arm64)",
-    attest_job: "Apple signing inputs / Attest Commander unsigned provenance",
-    verify_job: "Apple signing inputs / Verify Commander unsigned provenance",
-    verify_steps: &[
-        "Verify Commander provenance and bundle",
-        "Authorize pinned Commander signing input",
-        "Upload verified Commander signing input",
-        "Confirm verified Commander artifact record",
-    ],
-    unpinned_bootstrap_step: Some("Record unpinned Commander bootstrap readiness"),
-    ..CONN_MAC_CONTRACT
 };
 
 const ORBIT_APP_CONTRACT: ProductContract = ProductContract {
@@ -357,16 +314,6 @@ impl SigningProduct {
         }
     }
 
-    // The complete older generation of names, for the products whose CI names changed.
-    const fn legacy_contract(self) -> Option<&'static ProductContract> {
-        match self {
-            Self::ConnServer => Some(&LEGACY_CONN_SERVER_CONTRACT),
-            Self::DarwinAgent => Some(&LEGACY_DARWIN_AGENT_CONTRACT),
-            Self::ConnMac => Some(&LEGACY_CONN_MAC_CONTRACT),
-            Self::OrbitMacApp | Self::RemoteControl => None,
-        }
-    }
-
     /// Stable machine-readable product identifier.
     #[must_use]
     pub const fn id(self) -> &'static str {
@@ -401,17 +348,14 @@ pub struct CiPipelineContract {
     pub allowed_build_runner_labels: Vec<String>,
     pub max_outer_zip_bytes: u64,
     pub max_inner_payload_bytes: u64,
-    /// The older generation of job, step and artifact names that historical runs carry.
-    pub legacy: Option<Box<CiPipelineContract>>,
     pub builtin_product: Option<SigningProduct>,
 }
 
 impl CiPipelineContract {
-    fn from_static_contract(
-        product: SigningProduct,
-        contract: &ProductContract,
-        legacy: Option<Box<Self>>,
-    ) -> Self {
+    /// Builds an owned [`CiPipelineContract`] from a built-in Orbit [`SigningProduct`].
+    #[must_use]
+    pub fn from_product(product: SigningProduct) -> Self {
+        let contract = product.contract();
         Self {
             id: contract.id.to_owned(),
             repository: APPROVED_REPOSITORY.to_owned(),
@@ -437,18 +381,8 @@ impl CiPipelineContract {
             allowed_build_runner_labels: Vec::new(),
             max_outer_zip_bytes: contract.max_outer_zip_bytes,
             max_inner_payload_bytes: contract.max_inner_payload_bytes,
-            legacy,
             builtin_product: Some(product),
         }
-    }
-
-    /// Builds an owned [`CiPipelineContract`] from a built-in Orbit [`SigningProduct`].
-    #[must_use]
-    pub fn from_product(product: SigningProduct) -> Self {
-        let legacy = product
-            .legacy_contract()
-            .map(|contract| Box::new(Self::from_static_contract(product, contract, None)));
-        Self::from_static_contract(product, product.contract(), legacy)
     }
 
     /// Builds an owned [`CiPipelineContract`] from a validated Hub [`ReleasePipeline`].
@@ -481,7 +415,6 @@ impl CiPipelineContract {
             allowed_build_runner_labels: pipeline.source.allowed_build_runner_labels.clone(),
             max_outer_zip_bytes: max_inner.saturating_add(OUTER_ZIP_OVERHEAD_BYTES),
             max_inner_payload_bytes: max_inner,
-            legacy: None,
             builtin_product: None,
         }
     }
@@ -492,44 +425,12 @@ impl CiPipelineContract {
         format!("{}-{run_id}-{run_attempt}", self.verified_artifact_prefix)
     }
 
-    fn contracts(&self) -> impl Iterator<Item = &Self> {
-        std::iter::once(self).chain(self.legacy.as_deref())
-    }
-
     fn owns_artifact(&self, name: &str) -> bool {
         matches_prefix(name, &self.verified_artifact_prefix)
             || self
                 .stage_artifact_prefix
                 .as_deref()
                 .is_some_and(|prefix| matches_prefix(name, prefix))
-    }
-
-    fn has_distinct_evidence(
-        &self,
-        other: &Self,
-        jobs: &[WorkflowJob],
-        artifacts: &[WorkflowArtifact],
-    ) -> bool {
-        if artifacts.iter().any(|a| self.owns_artifact(&a.name)) {
-            return true;
-        }
-        jobs.iter().any(|job| {
-            if job.name == self.build_job {
-                return self.build_job != other.build_job;
-            }
-            if job.name == self.attest_job {
-                return self.attest_job != other.attest_job;
-            }
-            if self.verify_job == other.verify_job {
-                return false;
-            }
-            job.name == self.verify_job
-                || (job.name == other.verify_job
-                    && job.steps.iter().any(|step| {
-                        self.verify_steps.iter().any(|s| s == &step.name)
-                            || self.unpinned_bootstrap_step.as_deref() == Some(step.name.as_str())
-                    }))
-        })
     }
 }
 
@@ -569,18 +470,16 @@ impl VerifiedCiSigningInput {
         self.product
     }
 
-    /// Returns whether this candidate matches `contract` (or its complete legacy generation).
+    /// Returns whether this candidate matches `contract`.
     #[must_use]
     pub fn matches_contract(&self, contract: &CiPipelineContract) -> bool {
         self.pipeline_id == contract.id
             && self.repository.eq_ignore_ascii_case(&contract.repository)
             && self.workflow_path == contract.workflow_path
-            && contract.contracts().any(|c| {
-                self.producer_job_name == c.build_job
-                    && self.attest_job_name == c.attest_job
-                    && self.verify_job_name == c.verify_job
-                    && self.artifact_name == c.verified_artifact_name(self.run_id, self.run_attempt)
-            })
+            && self.producer_job_name == contract.build_job
+            && self.attest_job_name == contract.attest_job
+            && self.verify_job_name == contract.verify_job
+            && self.artifact_name == contract.verified_artifact_name(self.run_id, self.run_attempt)
     }
 
     #[cfg(test)]
@@ -1919,22 +1818,19 @@ fn matches_prefix(name: &str, prefix: &str) -> bool {
 }
 
 fn has_contract_signing_intent(
-    root: &CiPipelineContract,
+    contract: &CiPipelineContract,
     jobs: &[WorkflowJob],
     artifacts: &[WorkflowArtifact],
 ) -> bool {
-    root.contracts().any(|contract| {
-        artifacts
-            .iter()
-            .any(|artifact| contract.owns_artifact(&artifact.name))
-            || jobs.iter().any(|job| {
-                (job.name == contract.attest_job
-                    || job.name == contract.verify_job
-                    || (contract.build_job_implies_signing_intent
-                        && job.name == contract.build_job))
-                    && !(job.status == "completed" && job.conclusion.as_deref() == Some("skipped"))
-            })
-    })
+    artifacts
+        .iter()
+        .any(|artifact| contract.owns_artifact(&artifact.name))
+        || jobs.iter().any(|job| {
+            (job.name == contract.attest_job
+                || job.name == contract.verify_job
+                || (contract.build_job_implies_signing_intent && job.name == contract.build_job))
+                && !(job.status == "completed" && job.conclusion.as_deref() == Some("skipped"))
+        })
 }
 
 #[cfg(test)]
@@ -1965,7 +1861,7 @@ fn verify_product_in_run(
     reason = "internal CI contract verification helper"
 )]
 fn verify_contract_in_run(
-    root_contract: &CiPipelineContract,
+    contract: &CiPipelineContract,
     run: &WorkflowRun,
     sha: &str,
     check_run_name: &str,
@@ -1987,9 +1883,9 @@ fn verify_contract_in_run(
 
     if !is_canonical_workflow_push(
         run,
-        &root_contract.repository,
-        &root_contract.branch,
-        &root_contract.workflow_path,
+        &contract.repository,
+        &contract.branch,
+        &contract.workflow_path,
         sha,
     ) {
         return reject(
@@ -1997,24 +1893,10 @@ fn verify_contract_in_run(
             None,
             format!(
                 "workflow run does not match the approved branch push for {}",
-                root_contract.id
+                contract.id
             ),
         );
     }
-
-    let contract = match root_contract.legacy.as_deref() {
-        Some(legacy) if legacy.has_distinct_evidence(root_contract, jobs, artifacts) => {
-            if root_contract.has_distinct_evidence(legacy, jobs, artifacts) {
-                return reject(
-                    "macos_signing.ci_provenance_mismatch",
-                    None,
-                    format!("mixed CI naming generations for {}", root_contract.id),
-                );
-            }
-            legacy
-        }
-        _ => root_contract,
-    };
 
     if contract.gate_jobs.iter().any(|g| g == check_run_name) && !required_check_passed {
         return reject(
@@ -2292,12 +2174,12 @@ fn verify_contract_in_run(
     }
 
     ProductDiscovery::Candidate(VerifiedCiSigningInput {
-        pipeline_id: root_contract.id.clone(),
-        product: root_contract.builtin_product,
-        repository: root_contract.repository.clone(),
+        pipeline_id: contract.id.clone(),
+        product: contract.builtin_product,
+        repository: contract.repository.clone(),
         repository_id: run.repository.id,
         source_commit: sha.to_owned(),
-        workflow_path: root_contract.workflow_path.clone(),
+        workflow_path: contract.workflow_path.clone(),
         run_id: run.id,
         run_number: run.run_number,
         run_attempt: run.run_attempt,
@@ -2911,31 +2793,26 @@ mod tests {
     }
 
     #[test]
-    fn signing_names_must_form_one_complete_generation_per_product() {
+    fn renamed_products_accept_only_their_one_complete_contract() {
         let run = serde_json::from_value(make_run(42, 4, 2, COMMIT_A)).unwrap();
         let now = Utc::now();
-        for (product, old, new, target) in [
+        for (product, id, target) in [
             (
                 SigningProduct::ConnServer,
-                "Station",
-                "Conn Server",
+                "conn-server",
                 "conn-server-darwin-arm64",
             ),
             (
                 SigningProduct::DarwinAgent,
-                "Darwin Technician",
-                "Orbit Agent",
+                "darwin-agent",
                 "agent-darwin-arm64",
             ),
-            (
-                SigningProduct::ConnMac,
-                "Commander",
-                "Conn",
-                "conn-darwin-arm64",
-            ),
+            (SigningProduct::ConnMac, "conn", "conn-darwin-arm64"),
         ] {
-            let legacy = product.legacy_contract().expect("renamed product");
-            let job = |id, name: &str, steps: &[&str]| {
+            let contract = product.contract();
+            assert_eq!(product.id(), id);
+            assert_eq!(SigningProduct::from_id(id), Some(product));
+            let job = |id, name: &str, steps: &[&str]| -> WorkflowJob {
                 let label = if id == 2 { "xcode-27" } else { "ubuntu-24.04" };
                 let end = id * 10;
                 serde_json::from_value(make_job(
@@ -2951,11 +2828,11 @@ mod tests {
                 ))
                 .unwrap()
             };
-            let jobs: Vec<WorkflowJob> = vec![
+            let jobs = vec![
                 job(1, CHECKS_VERDICT_JOB_NAME, &[]),
-                job(2, legacy.build_job, &[]),
-                job(3, legacy.attest_job, &[]),
-                job(4, legacy.verify_job, legacy.verify_steps),
+                job(2, contract.build_job, &[]),
+                job(3, contract.attest_job, &[]),
+                job(4, contract.verify_job, contract.verify_steps),
                 job(5, REQUIRED_CHECKS_JOB_NAME, &[]),
             ];
             let artifact = |name: &str| -> WorkflowArtifact {
@@ -2974,104 +2851,64 @@ mod tests {
             let verify = |jobs: &[WorkflowJob], artifacts: &[WorkflowArtifact]| {
                 verify_product_in_run(product, &run, COMMIT_A, true, jobs, artifacts, now)
             };
-            let old_artifact = artifact(&legacy.verified_artifact_name(42, 2));
-            let ProductDiscovery::Candidate(old_input) =
-                verify(&jobs, std::slice::from_ref(&old_artifact))
-            else {
-                panic!("rejected legacy {product:?}");
-            };
-            assert!(old_input.matches_signing_contract());
-            assert_eq!(old_input.verify_job_name, legacy.verify_job);
-            if let Some(step) = legacy.unpinned_bootstrap_step {
-                let mut bootstrap = jobs.clone();
-                for step in &mut bootstrap[3].steps[1..] {
-                    step.conclusion = Some("skipped".into());
-                }
-                bootstrap[3].steps.push(WorkflowStep {
-                    name: step.into(),
-                    status: "completed".into(),
-                    conclusion: Some("success".into()),
-                });
-                assert!(matches!(verify(&bootstrap, &[]), ProductDiscovery::None));
-            }
-
-            let mut renamed = jobs.clone();
-            for job in &mut renamed {
-                job.name = job.name.replace(old, new);
-                for step in &mut job.steps {
-                    step.name = step.name.replace(old, new);
-                }
-            }
-            let mut artifacts = vec![artifact(&format!("apple-signing-verified-{target}-42-2"))];
-            if legacy.stage_artifact_prefix.is_some() {
-                artifacts.push(artifact(&format!("apple-signing-stage-{target}-42-2")));
-            }
-            assert!(has_contract_signing_intent(
-                &CiPipelineContract::from_product(product),
-                &[],
-                &artifacts
-            ));
-            let ProductDiscovery::Candidate(mut input) = verify(&renamed, &artifacts) else {
+            let verified = artifact(&format!("apple-signing-verified-{target}-42-2"));
+            let artifacts = std::slice::from_ref(&verified);
+            let ProductDiscovery::Candidate(mut input) = verify(&jobs, artifacts) else {
                 panic!("rejected live {product:?}");
             };
+            assert_eq!(input.pipeline_id, id);
             assert!(input.matches_signing_contract());
-            // The live names are the product's own contract, never the fallback's.
-            assert_eq!(input.verify_job_name, product.contract().verify_job);
-            assert_eq!(input.verify_job_name, renamed[3].name);
             input.workflow_path = ".github/workflows/forged.yml".into();
             assert!(!input.matches_signing_contract());
 
+            // A run under any other spelling shows no intent to sign this product, and is never a candidate.
+            let other = [artifact("apple-signing-verified-other-darwin-arm64-42-2")];
+            let mut respelled = jobs.clone();
+            for job in &mut respelled[1..4] {
+                job.name.push_str(" (other)");
+            }
+            let owned = CiPipelineContract::from_product(product);
+            assert!(!has_contract_signing_intent(&owned, &respelled, &other));
+
+            // One other job, step or artifact name refuses the run, as all of them do.
             let rejects = |jobs: &[WorkflowJob], artifacts: &[WorkflowArtifact]| {
                 assert!(
                     matches!(verify(jobs, artifacts), ProductDiscovery::Rejected(_)),
                     "{product:?}"
                 );
             };
-            if old != new {
-                rejects(&jobs, &artifacts);
-                rejects(&renamed, &[old_artifact]);
-                for idx in [1, 2, 3] {
-                    if jobs[idx].name != renamed[idx].name {
-                        let mut mixed = renamed.clone();
-                        mixed[idx].name.clone_from(&jobs[idx].name);
-                        rejects(&mixed, &artifacts);
-                    }
-                }
-                let mut mixed = renamed.clone();
-                mixed[3].steps.clone_from(&jobs[3].steps);
-                rejects(&mixed, &artifacts);
-                let mut duplicate = renamed.clone();
-                duplicate.push(jobs[2].clone());
-                rejects(&duplicate, &artifacts);
-            } else {
-                let mut mixed = renamed.clone();
-                mixed[3].name = "Apple signing inputs / Verify Conn unsigned provenance".into();
-                rejects(&mixed, &artifacts);
+            rejects(&respelled, &other);
+            rejects(&jobs, &other);
+            for idx in [1, 2, 3] {
+                let mut mixed = jobs.clone();
+                mixed[idx].name.clone_from(&respelled[idx].name);
+                rejects(&mixed, artifacts);
             }
-            if let Some(prefix) = legacy.stage_artifact_prefix {
-                let mixed = [artifacts[0].clone(), artifact(&format!("{prefix}-42-2"))];
-                rejects(&renamed, &mixed);
+            for required in contract.verify_steps {
+                let mut mixed = jobs.clone();
+                let step = mixed[3]
+                    .steps
+                    .iter_mut()
+                    .find(|step| step.name == *required)
+                    .expect("verify step");
+                step.name.push_str(" (other)");
+                rejects(&mixed, artifacts);
             }
-            if product == SigningProduct::ConnMac {
-                let mut mixed = renamed.clone();
-                mixed[3].steps[1].name = legacy.verify_steps[1].into();
-                rejects(&mixed, &artifacts);
-                let steps = &mut renamed[3].steps;
-                steps.push(WorkflowStep {
-                    name: CONN_MAC_UNPINNED_BOOTSTRAP_STEP_NAME.into(),
+
+            if let Some(bootstrap) = contract.unpinned_bootstrap_step {
+                let mut unpinned = jobs.clone();
+                unpinned[3].steps.push(WorkflowStep {
+                    name: bootstrap.into(),
                     status: "completed".into(),
                     conclusion: Some("success".into()),
                 });
-                rejects(&renamed, &artifacts);
-                for step in &mut renamed[3].steps[1..4] {
+                rejects(&unpinned, artifacts);
+                for step in &mut unpinned[3].steps[1..4] {
                     step.conclusion = Some("skipped".into());
                 }
-                assert!(matches!(
-                    verify(&renamed, &artifacts[1..]),
-                    ProductDiscovery::None
-                ));
-                renamed[3].steps[4].name = legacy.unpinned_bootstrap_step.unwrap().into();
-                rejects(&renamed, &[]);
+                assert!(matches!(verify(&unpinned, &[]), ProductDiscovery::None));
+                unpinned[3].steps[4].name.push_str(" (other)");
+                rejects(&unpinned, &[]);
             }
         }
     }
@@ -5141,7 +4978,7 @@ mod tests {
         );
         assert_eq!(per_commit_calls.load(Ordering::SeqCst), 0);
 
-        // 3. Direct negative verification checks on Commander: missing verify step, untrusted
+        // 3. Direct negative verification checks on Conn: missing verify step, untrusted
         //    runner, post-verify substitution, and expired artifact all fail closed.
         let run_parsed: WorkflowRun = serde_json::from_value(run_b.clone()).unwrap();
         let base_jobs: Vec<WorkflowJob> = serde_json::from_value(json!(jobs_b)).unwrap();
@@ -5209,7 +5046,7 @@ mod tests {
             ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_artifact_expired"
         ));
 
-        // 4. Historical pre-activation Commander run missing `"Authorize pinned Conn signing input"`
+        // 4. Historical pre-activation Conn run missing `"Authorize pinned Conn signing input"`
         //    must NEVER be signed (rejected with `ci_verify_step_missing`).
         let mut pre_activation_jobs = base_jobs.clone();
         pre_activation_jobs[3]
@@ -6068,7 +5905,6 @@ mod tests {
             allowed_build_runner_labels: vec!["macos-runner-b".into()],
             max_outer_zip_bytes: MAX_UNSIGNED_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
             max_inner_payload_bytes: MAX_UNSIGNED_ARCHIVE_BYTES,
-            legacy: None,
             builtin_product: None,
         };
         let base = run.created_at;

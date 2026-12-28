@@ -43,7 +43,7 @@ If the Agent is restarting, Orbit retries the pending review with the same model
 Read the task’s [attention reason](/concepts/tasks#when-a-task-needs-attention) before choosing a retry.
 
 - **Retrying a publication**: On a task flagged `publish_failed` outside a conflict round, `task:start` publishes the checked commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Hub's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag with the new error, and the Operation fails with that error. When the task instance sleeps, the Operation fails with `409 tasks.instance_waking` and the wake publishes once the task instance is awake. An idle automated Instance can park again. A recorded merge takes precedence over publication and starts guarded cleanup. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
-- **Review limits.** When the reviews [stopped converging](/concepts/tasks#review-rounds-have-a-limit) or the CI repairs ran out, a start sends the held repair for one more round. The review count stays. After the fourth review, a start needs `guidance` that corrects the approach, otherwise it answers `409 tasks.not_ready`. That correction starts again at the first review and keeps the unresolved findings. The start body rejects `evidence` with `422 validation_failed`.
+- **Review limits.** When the reviews [stopped converging](/concepts/tasks#review-rounds-have-a-limit) or the CI repairs ran out, a start sends the held repair for one more round. The review count stays. After the last review, a start needs `guidance` that corrects the approach, otherwise it answers `409 tasks.not_ready`. That correction starts again at the first review and keeps the unresolved findings. The start body rejects `evidence` with `422 validation_failed`.
 
 ### Guide a repair round
 
@@ -61,7 +61,7 @@ Any other startable task refuses it with `409 tasks.guidance_unused`: a `todo` t
 
 - **One round.** The round's check repairs, its automatic stalled-turn retry and its review receive the same guidance. The recorded verdict clears it. If you start the same round again with more guidance, the later text follows the earlier one.
 - **Repeats.** While the guided turn waits to be sent, for example for a wake, the same guidance is accepted and added once. Different guidance is refused with `409 tasks.guidance_unused`, and the saved prompt stays.
-- **Steering, not evidence.** Guidance checks no objective and replaces no CI result. Only after the fourth review does it start the review count again. [`task:show`](/api/task/show) does not return it.
+- **Steering, not evidence.** Guidance checks no objective and replaces no CI result. Only after the last review does it start the review count again. [`task:show`](/api/task/show) does not return it.
 - **Keep secrets out.** Orbit stores the text and sends it to both agents.
 
 ### Provisioning and capacity

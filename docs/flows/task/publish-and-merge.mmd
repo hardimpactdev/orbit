@@ -202,7 +202,7 @@ sequenceDiagram
       %%> - Unrelated: no changed path reaches its package. Shared: other work fails the same way, and the failure names no changed file.
       %%> - Infrastructure: the job ended before the repository's code ran, and its log names a GitHub or network outage. An unknown action, or a setup failure without that evidence, is uncertain.
       %%> - Uncertain: anything else, such as a missing scope without a match, a changed file whose failure other work has too, a job cut off after its checkout, or history that could not be read in full without a match.
-      alt at least one related failure and fewer than two post-publication repairs
+      alt at least one related failure and fewer than two post-publication repairs in a row
         G->>D: Record one fixup with only the related failures, redacted logs and independent findings for this head
         %%> - Failures that are not related stay out of the brief, start no rerun while the repair works, and are attributed again on the next published head.
       else no related failure · base branch tip fails every check the same way
@@ -229,10 +229,10 @@ sequenceDiagram
           G->>D: Attribute it again · no second rerun for this head
           %%> - A repeated infrastructure failure only flags needs_attention.
         end
-      else two repairs already ran
+      else two repairs in a row left CI red
         G->>D: Flag needs_attention<br/>review_limit · keep draft and findings
         %%> What it does:
-        %%> - This budget is separate from the review loop. Inspect the failing checks. An idle automated task can park while waiting for attention.
+        %%> - This budget is separate from the review loop. It counts the repairs the implementer got since CI was last proven repaired (see `task/review`). Inspect the failing checks. An idle automated task can park while waiting for attention.
       end
     end
     opt a fixup or conflict round started

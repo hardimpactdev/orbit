@@ -13,8 +13,8 @@ use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
     task_merge::{
-        LivePullRequest, MergeEvent, MergedPullRequest, PullRequestState, TaskMergePolicy,
-        TaskMergeQueue, TaskReviews,
+        EvictedCheck, Eviction, LivePullRequest, MergeEvent, MergedPullRequest, PullRequestState,
+        TaskMergePolicy, TaskMergeQueue, TaskReviews,
     },
 };
 use orbit_proto::instance_check::Commit;
@@ -724,6 +724,8 @@ struct Ci {
     statuses: Vec<CommitStatus>,
     /// Explain a failed required workflow without adding jobs to the gate or review evidence.
     failed_siblings: Vec<CheckRun>,
+    /// Every check run GitHub reported, also those the base branch does not require. Admission ignores this field.
+    reported: Vec<CheckRun>,
     /// Completed non-infrastructure failures across the head, preserved even while a required
     /// aggregate check is still pending. Admission ignores this field.
     early_failures: Vec<CheckRun>,
@@ -794,6 +796,78 @@ impl Ci {
         (!required || aggregate) && self.failure().is_some()
     }
 
+    /// The attempts that were red on this destroyed merge `group`, as the repair's brief lists them. When none finished
+    /// red, as in a timeout, those that had not finished.
+    fn eviction(&self, group: &Commit) -> Eviction {
+        let attempts = |red: fn(&CheckRun) -> bool| {
+            self.runs
+                .iter()
+                .chain(&self.failed_siblings)
+                .filter(move |run| red(run))
+                .map(|run| {
+                    Some(EvictedCheck {
+                        name: run.name.clone(),
+                        app: run.app.as_ref().map(|app| app.id),
+                        run: run.workflow_run(),
+                        id: Some(run.id?),
+                    })
+                })
+        };
+        let statuses = self
+            .statuses
+            .iter()
+            .filter(|status| matches!(status.state.as_str(), "failure" | "error"))
+            .map(|status| {
+                Some(EvictedCheck {
+                    name: status.context.clone(),
+                    app: None,
+                    run: None,
+                    id: None,
+                })
+            });
+        let red = attempts(CheckRun::failed)
+            .chain(statuses)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|red| {
+                if red.is_empty() {
+                    attempts(|run| run.status != "completed").collect()
+                } else {
+                    Some(red)
+                }
+            })
+            .filter(|red: &Vec<_>| !red.is_empty());
+        match red {
+            Some(checks) => Eviction {
+                group: Some(group.clone()),
+                checks,
+            },
+            None => Eviction::default(),
+        }
+    }
+
+    /// Whether this read of the merge group is green because a newer attempt of each of `checks` succeeded. Jobs the base
+    /// branch does not require are looked up among all the checks GitHub reported.
+    fn repairs(&self, checks: &[EvictedCheck]) -> bool {
+        let passed = |run: &CheckRun| run.conclusion.as_deref() == Some("success");
+        self.green
+            && !checks.is_empty()
+            && checks.iter().all(|red| match red.id {
+                Some(id) => {
+                    let mut attempts = self.reported.iter().filter(|run| {
+                        run.name == red.name
+                            && run.app.as_ref().map(|app| app.id) == red.app
+                            && run.workflow_run() == red.run
+                    });
+                    attempts.clone().all(passed)
+                        && attempts.any(|run| run.id.is_some_and(|newer| newer > id))
+                }
+                None => self
+                    .statuses
+                    .iter()
+                    .any(|status| status.context == red.name),
+            })
+    }
+
     fn action_checks(&self) -> HostResult<Vec<orbit_extension::ActionCheck>> {
         let mut checks = Vec::new();
         for run in &self.runs {
@@ -860,6 +934,7 @@ impl Ci {
             })
             .cloned()
             .collect();
+        let reported = runs.clone();
         let mut failed_siblings = Vec::<CheckRun>::new();
         let required_runs = runs
             .iter()
@@ -924,6 +999,7 @@ impl Ci {
             runs,
             statuses,
             failed_siblings,
+            reported,
             early_failures,
             required: required.to_vec(),
             required_runs,
@@ -1525,5 +1601,77 @@ mod tests {
         assert_eq!(ci.early_failures[0].name, "CI and monorepo tooling");
         // Its workflow is known to feed the required aggregate.
         assert_eq!(ci.required_runs, BTreeSet::from([99]));
+    }
+
+    /// The base branch requires only the summary, so nothing but the comparison looks at the failed `lint` behind it. A
+    /// rerun keeps the workflow run and gives the job a new ID.
+    #[test]
+    fn a_job_of_another_workflow_never_stands_in_for_an_evicted_one() {
+        const RUN: u64 = 7;
+        const OTHER: u64 = 8;
+        let group = Commit::parse(&"a".repeat(40)).unwrap();
+        let read = |jobs: &[(&str, u64, u64, &str)]| {
+            let runs = jobs
+                .iter()
+                .map(|(name, run, id, conclusion)| CheckRun {
+                    id: Some(*id),
+                    name: (*name).into(),
+                    status: "completed".into(),
+                    conclusion: Some((*conclusion).into()),
+                    head_sha: group.as_str().into(),
+                    details_url: Some(format!(
+                        "https://github.com/o/r/actions/runs/{run}/job/{id}"
+                    )),
+                    app: Some(crate::github::CheckApp {
+                        id: GITHUB_ACTIONS_APP_ID,
+                        slug: None,
+                    }),
+                })
+                .collect();
+            let required = [RequiredCheck {
+                context: REQUIRED_CHECKS.into(),
+                app_id: Some(i64::try_from(GITHUB_ACTIONS_APP_ID).unwrap()),
+            }];
+            Ci::from_checks("o/r", "main", group.clone(), runs, vec![], &required)
+        };
+        let evicted = read(&[
+            (REQUIRED_CHECKS, RUN, 1, "failure"),
+            ("lint", RUN, 2, "failure"),
+            ("lint", OTHER, 3, "success"),
+        ])
+        .eviction(&group);
+        let summary = (REQUIRED_CHECKS, RUN, 11, "success");
+        let other = ("lint", OTHER, 13, "success");
+        for (case, jobs, repaired) in [
+            ("the job is gone", vec![summary, other], false),
+            (
+                "it is still red",
+                vec![summary, ("lint", RUN, 2, "failure"), other],
+                false,
+            ),
+            (
+                "its rerun failed",
+                vec![summary, ("lint", RUN, 12, "failure"), other],
+                false,
+            ),
+            (
+                "its rerun passed",
+                vec![summary, ("lint", RUN, 12, "success"), other],
+                true,
+            ),
+            (
+                "its rerun passed, the other job did not",
+                vec![
+                    summary,
+                    ("lint", RUN, 12, "success"),
+                    ("lint", OTHER, 13, "failure"),
+                ],
+                true,
+            ),
+        ] {
+            let ci = read(&jobs);
+            assert!(ci.green, "{case}");
+            assert_eq!(ci.repairs(&evicted.checks), repaired, "{case}");
+        }
     }
 }

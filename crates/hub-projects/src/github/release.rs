@@ -613,8 +613,8 @@ mod tests {
 
         // Both builds span asset pages. Only the Hub has another (excluded) build at HEAD.
         let agent = format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz");
-        let app_state = format!("orbit-gateway-{GREEN}-linux-x86_64");
-        let excluded = format!("orbit-gateway-{HEAD}-linux-x86_64");
+        let app_state = format!("orbit-hub-{GREEN}-linux-x86_64");
+        let excluded = format!("orbit-hub-{HEAD}-linux-x86_64");
         let page1_names: Vec<_> = (0..96)
             .map(|i| format!("other-{i}"))
             .chain([
@@ -694,9 +694,9 @@ mod tests {
 
         // HEAD has a broken zero-byte Conn Server tarball; FAILED has a valid pair but failed check;
         // GREEN has a complete valid Linux Conn Server pair spanning pages 1 & 2.
-        let head_conn_server = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
-        let failed_conn_server = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");
-        let green_conn_server = format!("orbit-station-{GREEN}-linux-x86_64.tar.gz");
+        let head_conn_server = format!("conn-server-{HEAD}-linux-x86_64.tar.gz");
+        let failed_conn_server = format!("conn-server-{FAILED}-linux-x86_64.tar.gz");
+        let green_conn_server = format!("conn-server-{GREEN}-linux-x86_64.tar.gz");
         let mut page1_entries: Vec<(String, u64)> =
             (0..95).map(|i| (format!("other-{i}"), 1)).collect();
         page1_entries.extend([

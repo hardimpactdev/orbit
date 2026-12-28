@@ -37,6 +37,10 @@ pub(crate) fn catalog() -> Value {
                 "items":{"type":"object","additionalProperties":false,"required":["id","category","description","resolution_condition"],
                 "properties":{"id":finding,"resolution_condition":{"type":"string","pattern":"\\S","description":"What a later reviewer can observe once this is resolved."},
                     "repair_regression":{"type":"string","enum":["introduced","exposed"],"description":"Required for a new finding of a repair review: whether the repair introduced or exposed the regression."},
+                    "regression_evidence":{"type":"object","additionalProperties":false,"required":["changed_location","cause","failure"],"description":"Required with repair_regression: why the repair is to blame.",
+                        "properties":{"changed_location":{"type":"string","pattern":"\\S","description":"What the repair changed, such as a file with its line or symbol."},
+                            "cause":{"type":"string","pattern":"\\S","description":"How that change introduced or exposed the defect."},
+                            "failure":{"type":"string","pattern":"\\S","description":"The material failure someone can observe."}}},
                     "category":{"type":"string","enum":["regression","destructive","failure_state","race","contract","validation","outcome_missing","docs","other"]},"description":text}}},
             "title":text,"body":text
         },
@@ -1324,6 +1328,8 @@ mod tests {
 
         let mut regression = finding("F3");
         regression["repair_regression"] = json!("introduced");
+        let without_evidence = regression.clone();
+        regression["regression_evidence"] = json!({"changed_location":"src/lock.rs, write","cause":"The repair drops the lock early.","failure":"Two writers lose a write."});
         let outcomes = json!([
             {"id":"F1","outcome":"resolved","evidence":"The lock covers the write."},
             {"id":"F2","outcome":"still_blocking","evidence":"The second caller skips it."},
@@ -1343,6 +1349,11 @@ mod tests {
                 "must be a finding ID such as F1",
             ),
             (Value::Null, json!([open]), "resolution_condition: missing"),
+            (
+                outcomes.clone(),
+                json!([without_evidence]),
+                "regression_evidence: missing",
+            ),
             (
                 Value::Null,
                 json!([finding("F1"), finding("F1")]),

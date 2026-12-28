@@ -3865,7 +3865,7 @@ pub(crate) enum ReconcileOutcome {
     not(test),
     expect(
         dead_code,
-        reason = "production automation calls reconcile_products so Chromium runs between Conn Server/Technician and Conn"
+        reason = "production automation calls reconcile_products so Chromium runs between Conn Server/Orbit Agent and Conn"
     )
 )]
 pub(crate) async fn reconcile<D, F, G, GF>(
@@ -3899,7 +3899,7 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "reconciles a selected product subset so Conn Server/Technician, Chromium, and Conn stay error-isolated"
+    reason = "reconciles a selected product subset so Conn Server/Orbit Agent, Chromium, and Conn stay error-isolated"
 )]
 pub(crate) async fn reconcile_products<D, F, G, GF>(
     app_state: &AppState,
@@ -4120,16 +4120,29 @@ enum ResolvedSlot {
     },
 }
 
+/// The name `candidate`'s replay keys are formed under: its product's id, or the one an upgrade recorded for a commit that
+/// was first signed under a former id. The retained output is bound to its key, so a commit never changes the name.
+async fn replay_name(candidate: &VerifiedCiSigningInput) -> db::Result<String> {
+    let recorded = db::sql(
+        "SELECT name FROM macos_signing_replay_names WHERE product = ?1 AND source_commit = ?2",
+    )?
+    .bind(&candidate.pipeline_id)
+    .bind(&candidate.source_commit)
+    .scalar::<String>()
+    .await?;
+    Ok(recorded.unwrap_or_else(|| candidate.pipeline_id.clone()))
+}
+
 async fn peek_slot_state(
     caller_scope: &str,
+    replay_name: &str,
     candidate: &VerifiedCiSigningInput,
     recovery: RecoveryPolicy,
 ) -> db::Result<PreDownloadSlotState> {
     let mut last_recoverable: Option<(u32, String, Operation)> = None;
 
     for attempt in 0..=recovery.max_recovery_attempts {
-        let key =
-            slot_idempotency_key_for_id(&candidate.pipeline_id, &candidate.source_commit, attempt);
+        let key = slot_idempotency_key_for_id(replay_name, &candidate.source_commit, attempt);
         let Some(rec) = idb::find(caller_scope, action::MACOS_APP_SIGN, &key).await? else {
             break;
         };
@@ -4190,6 +4203,7 @@ async fn peek_slot_state(
 
 async fn resolve_signing_slot(
     caller_scope: &str,
+    replay_name: &str,
     candidate: &VerifiedCiSigningInput,
     bound: &BoundSigningInput,
     recovery: RecoveryPolicy,
@@ -4197,8 +4211,7 @@ async fn resolve_signing_slot(
     let mut last_recoverable: Option<(u32, String, Operation)> = None;
 
     for attempt in 0..=recovery.max_recovery_attempts {
-        let key =
-            slot_idempotency_key_for_id(&candidate.pipeline_id, &candidate.source_commit, attempt);
+        let key = slot_idempotency_key_for_id(replay_name, &candidate.source_commit, attempt);
         let Some(rec) = idb::find(caller_scope, action::MACOS_APP_SIGN, &key).await? else {
             break;
         };
@@ -4239,7 +4252,7 @@ async fn resolve_signing_slot(
     let Some((last_attempt, last_key, last_op)) = last_recoverable else {
         return Ok(ResolvedSlot::UseKey {
             attempt: 0,
-            key: slot_idempotency_key_for_id(&candidate.pipeline_id, &candidate.source_commit, 0),
+            key: slot_idempotency_key_for_id(replay_name, &candidate.source_commit, 0),
         });
     };
 
@@ -4276,11 +4289,7 @@ async fn resolve_signing_slot(
 
     Ok(ResolvedSlot::UseKey {
         attempt: next_attempt,
-        key: slot_idempotency_key_for_id(
-            &candidate.pipeline_id,
-            &candidate.source_commit,
-            next_attempt,
-        ),
+        key: slot_idempotency_key_for_id(replay_name, &candidate.source_commit, next_attempt),
     })
 }
 
@@ -4359,7 +4368,8 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    let primary_key = idempotency_key_for_id(&candidate.pipeline_id, &candidate.source_commit);
+    let replay_name = &replay_name(candidate).await?;
+    let primary_key = idempotency_key_for_id(replay_name, &candidate.source_commit);
     let target_node = signing_node_hint(app_state);
     let hub = match hub_caller(app_state).await {
         Ok(caller) => caller,
@@ -4509,6 +4519,7 @@ where
     // Inspect existing slots BEFORE downloading or spending a fresh one-use signing key.
     let active_pre_admission_key = match peek_slot_state(
         &hub.idempotency_scope,
+        replay_name,
         candidate,
         recovery,
     )
@@ -4565,11 +4576,7 @@ where
             let expected_key = match slot {
                 PreDownloadSlotState::Fresh => primary_key.clone(),
                 PreDownloadSlotState::ReadyForRecovery { next_attempt } => {
-                    slot_idempotency_key_for_id(
-                        &candidate.pipeline_id,
-                        &candidate.source_commit,
-                        next_attempt,
-                    )
+                    slot_idempotency_key_for_id(replay_name, &candidate.source_commit, next_attempt)
                 }
                 _ => unreachable!(),
             };
@@ -4809,73 +4816,80 @@ where
     let input_sha256 = bound.input_sha256.clone();
     let input_bytes = bound.input_bytes;
 
-    let (attempt, key) =
-        match resolve_signing_slot(&hub.idempotency_scope, candidate, &bound, recovery).await? {
-            ResolvedSlot::UseKey { attempt, key } => (attempt, key),
-            ResolvedSlot::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
-            ResolvedSlot::Conflict {
-                conflicting_key,
-                message,
-            } => {
-                let err = SignError::IdempotencyConflict(message);
-                record_sign_error(
-                    target_node.as_deref(),
-                    candidate,
-                    &conflicting_key,
-                    Some((&input_sha256, input_bytes)),
-                    release_version.as_deref(),
-                    &err,
-                )
-                .await?;
-                return Ok(CandidateOutcome::Done);
-            }
-            ResolvedSlot::CoolingDown {
+    let (attempt, key) = match resolve_signing_slot(
+        &hub.idempotency_scope,
+        replay_name,
+        candidate,
+        &bound,
+        recovery,
+    )
+    .await?
+    {
+        ResolvedSlot::UseKey { attempt, key } => (attempt, key),
+        ResolvedSlot::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
+        ResolvedSlot::Conflict {
+            conflicting_key,
+            message,
+        } => {
+            let err = SignError::IdempotencyConflict(message);
+            record_sign_error(
+                target_node.as_deref(),
+                candidate,
+                &conflicting_key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+                &err,
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+        ResolvedSlot::CoolingDown {
+            last_attempt,
+            last_key,
+            last_operation_id,
+            error_code: code,
+            next_retry_at,
+            deadline,
+        } => {
+            record_recoverable_if_new(
+                target_node.as_deref(),
+                candidate,
+                &last_key,
                 last_attempt,
-                last_key,
+                recovery.max_recovery_attempts,
                 last_operation_id,
-                error_code: code,
+                &code,
+                &format!(
+                    "waiting until {} to retry after {code} on {}",
+                    next_retry_at.to_rfc3339(),
+                    target_node.as_deref().unwrap_or("signing node")
+                ),
                 next_retry_at,
-                deadline,
-            } => {
-                record_recoverable_if_new(
-                    target_node.as_deref(),
-                    candidate,
-                    &last_key,
-                    last_attempt,
-                    recovery.max_recovery_attempts,
-                    last_operation_id,
-                    &code,
-                    &format!(
-                        "waiting until {} to retry after {code} on {}",
-                        next_retry_at.to_rfc3339(),
-                        target_node.as_deref().unwrap_or("signing node")
-                    ),
-                    next_retry_at,
-                    Some((&input_sha256, input_bytes)),
-                    release_version.as_deref(),
-                )
-                .await?;
-                return Ok(CandidateOutcome::RetryAfter(deadline));
-            }
-            ResolvedSlot::BudgetExhausted {
-                last_key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+            )
+            .await?;
+            return Ok(CandidateOutcome::RetryAfter(deadline));
+        }
+        ResolvedSlot::BudgetExhausted {
+            last_key,
+            last_operation_id,
+            error_code: code,
+        } => {
+            record_recovery_exhausted(
+                target_node.as_deref(),
+                candidate,
+                &last_key,
+                recovery.max_recovery_attempts,
                 last_operation_id,
-                error_code: code,
-            } => {
-                record_recovery_exhausted(
-                    target_node.as_deref(),
-                    candidate,
-                    &last_key,
-                    recovery.max_recovery_attempts,
-                    last_operation_id,
-                    &code,
-                    Some((&input_sha256, input_bytes)),
-                    release_version.as_deref(),
-                )
-                .await?;
-                return Ok(CandidateOutcome::Done);
-            }
-        };
+                &code,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
 
     // Fence against concurrent disable, pause, or Hub self-update right before Hub dispatch.
     if !gate_open().await? {
@@ -6135,127 +6149,132 @@ where
         return Ok(CandidateOutcome::Done);
     }
 
-    let active_pre_admission_key =
-        match peek_slot_state(&hub.idempotency_scope, candidate, recovery).await? {
-            PreDownloadSlotState::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
-            PreDownloadSlotState::CoolingDown {
+    let active_pre_admission_key = match peek_slot_state(
+        &hub.idempotency_scope,
+        &candidate.pipeline_id,
+        candidate,
+        recovery,
+    )
+    .await?
+    {
+        PreDownloadSlotState::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
+        PreDownloadSlotState::CoolingDown {
+            last_attempt,
+            last_key,
+            last_operation_id,
+            error_code: code,
+            next_retry_at,
+            deadline,
+        } => {
+            record_recoverable_if_new(
+                target_node,
+                candidate,
+                &last_key,
                 last_attempt,
-                last_key,
+                recovery.max_recovery_attempts,
                 last_operation_id,
-                error_code: code,
+                &code,
+                &format!(
+                    "waiting until {} to retry after {code} on {}",
+                    next_retry_at.to_rfc3339(),
+                    target_node.unwrap_or("signing node")
+                ),
                 next_retry_at,
-                deadline,
-            } => {
-                record_recoverable_if_new(
-                    target_node,
-                    candidate,
-                    &last_key,
-                    last_attempt,
-                    recovery.max_recovery_attempts,
-                    last_operation_id,
-                    &code,
-                    &format!(
-                        "waiting until {} to retry after {code} on {}",
-                        next_retry_at.to_rfc3339(),
-                        target_node.unwrap_or("signing node")
-                    ),
-                    next_retry_at,
-                    None,
-                    None,
-                )
-                .await?;
+                None,
+                None,
+            )
+            .await?;
+            return Ok(CandidateOutcome::RetryAfter(deadline));
+        }
+        PreDownloadSlotState::BudgetExhausted {
+            last_key,
+            last_operation_id,
+            error_code: code,
+        } => {
+            record_recovery_exhausted(
+                target_node,
+                candidate,
+                &last_key,
+                recovery.max_recovery_attempts,
+                last_operation_id,
+                &code,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+        slot @ (PreDownloadSlotState::Fresh | PreDownloadSlotState::ReadyForRecovery { .. }) => {
+            let expected_key = match slot {
+                PreDownloadSlotState::Fresh => primary_key.clone(),
+                PreDownloadSlotState::ReadyForRecovery { next_attempt } => {
+                    slot_idempotency_key_for_id(
+                        &candidate.pipeline_id,
+                        &candidate.source_commit,
+                        next_attempt,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            if let Some(deadline) = pending_pre_admission_retry_cooldown(
+                &hub.idempotency_scope,
+                candidate,
+                &expected_key,
+            )
+            .await?
+            {
                 return Ok(CandidateOutcome::RetryAfter(deadline));
             }
-            PreDownloadSlotState::BudgetExhausted {
-                last_key,
-                last_operation_id,
-                error_code: code,
-            } => {
-                record_recovery_exhausted(
-                    target_node,
-                    candidate,
-                    &last_key,
-                    recovery.max_recovery_attempts,
-                    last_operation_id,
-                    &code,
-                    None,
-                    None,
-                )
-                .await?;
-                return Ok(CandidateOutcome::Done);
-            }
-            slot
-            @ (PreDownloadSlotState::Fresh | PreDownloadSlotState::ReadyForRecovery { .. }) => {
-                let expected_key = match slot {
-                    PreDownloadSlotState::Fresh => primary_key.clone(),
-                    PreDownloadSlotState::ReadyForRecovery { next_attempt } => {
-                        slot_idempotency_key_for_id(
-                            &candidate.pipeline_id,
-                            &candidate.source_commit,
-                            next_attempt,
-                        )
-                    }
-                    _ => unreachable!(),
-                };
-                if let Some(deadline) = pending_pre_admission_retry_cooldown(
-                    &hub.idempotency_scope,
-                    candidate,
-                    &expected_key,
-                )
-                .await?
-                {
-                    return Ok(CandidateOutcome::RetryAfter(deadline));
+            let presence = snapshot_mini_presence(app_state);
+            match check_generic_signing_fleet_ready(
+                app_state,
+                signing.target_id.as_str(),
+                &signing.node_selector,
+            )
+            .await?
+            {
+                SigningFleetReadiness::Ready => {}
+                SigningFleetReadiness::BusyNode => {
+                    return Ok(CandidateOutcome::WaitForMiniNode);
                 }
-                let presence = snapshot_mini_presence(app_state);
-                match check_generic_signing_fleet_ready(
-                    app_state,
-                    signing.target_id.as_str(),
-                    &signing.node_selector,
-                )
-                .await?
-                {
-                    SigningFleetReadiness::Ready => {}
-                    SigningFleetReadiness::BusyNode => {
-                        return Ok(CandidateOutcome::WaitForMiniNode);
-                    }
-                    SigningFleetReadiness::BusySigning => {
-                        return Ok(CandidateOutcome::WaitForMiniSigning);
-                    }
-                    SigningFleetReadiness::WaitForPresence { code, message } => {
-                        record_audit_if_new(
-                            target_node,
-                            candidate,
-                            &primary_key,
-                            "transient",
-                            "failed",
-                            Some(code),
-                            Some(&message),
-                            None,
-                            None,
-                        )
-                        .await?;
-                        return Ok(CandidateOutcome::WaitForMiniPresence(presence));
-                    }
-                    SigningFleetReadiness::NotConfigured { code, message } => {
-                        record_audit_if_new(
-                            target_node,
-                            candidate,
-                            &primary_key,
-                            "transient",
-                            "failed",
-                            Some(code),
-                            Some(&message),
-                            None,
-                            None,
-                        )
-                        .await?;
-                        return Ok(CandidateOutcome::Done);
-                    }
+                SigningFleetReadiness::BusySigning => {
+                    return Ok(CandidateOutcome::WaitForMiniSigning);
                 }
-                expected_key
+                SigningFleetReadiness::WaitForPresence { code, message } => {
+                    record_audit_if_new(
+                        target_node,
+                        candidate,
+                        &primary_key,
+                        "transient",
+                        "failed",
+                        Some(code),
+                        Some(&message),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(CandidateOutcome::WaitForMiniPresence(presence));
+                }
+                SigningFleetReadiness::NotConfigured { code, message } => {
+                    record_audit_if_new(
+                        target_node,
+                        candidate,
+                        &primary_key,
+                        "transient",
+                        "failed",
+                        Some(code),
+                        Some(&message),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(CandidateOutcome::Done);
+                }
             }
-            PreDownloadSlotState::VerifyExisting => primary_key.clone(),
-        };
+            expected_key
+        }
+        PreDownloadSlotState::VerifyExisting => primary_key.clone(),
+    };
 
     let storage_root = match retention_storage_root(database_path) {
         Ok(root) => root,
@@ -6393,73 +6412,80 @@ where
     let input_sha256 = bound.input_sha256.clone();
     let input_bytes = bound.input_bytes;
 
-    let (attempt, key) =
-        match resolve_signing_slot(&hub.idempotency_scope, candidate, &bound, recovery).await? {
-            ResolvedSlot::UseKey { attempt, key } => (attempt, key),
-            ResolvedSlot::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
-            ResolvedSlot::Conflict {
-                conflicting_key,
-                message,
-            } => {
-                let err = SignError::IdempotencyConflict(message);
-                record_sign_error(
-                    target_node,
-                    candidate,
-                    &conflicting_key,
-                    Some((&input_sha256, input_bytes)),
-                    release_version.as_deref(),
-                    &err,
-                )
-                .await?;
-                return Ok(CandidateOutcome::Done);
-            }
-            ResolvedSlot::CoolingDown {
+    let (attempt, key) = match resolve_signing_slot(
+        &hub.idempotency_scope,
+        &candidate.pipeline_id,
+        candidate,
+        &bound,
+        recovery,
+    )
+    .await?
+    {
+        ResolvedSlot::UseKey { attempt, key } => (attempt, key),
+        ResolvedSlot::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
+        ResolvedSlot::Conflict {
+            conflicting_key,
+            message,
+        } => {
+            let err = SignError::IdempotencyConflict(message);
+            record_sign_error(
+                target_node,
+                candidate,
+                &conflicting_key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+                &err,
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+        ResolvedSlot::CoolingDown {
+            last_attempt,
+            last_key,
+            last_operation_id,
+            error_code: code,
+            next_retry_at,
+            deadline,
+        } => {
+            record_recoverable_if_new(
+                target_node,
+                candidate,
+                &last_key,
                 last_attempt,
-                last_key,
+                recovery.max_recovery_attempts,
                 last_operation_id,
-                error_code: code,
+                &code,
+                &format!(
+                    "waiting until {} to retry after {code} on {}",
+                    next_retry_at.to_rfc3339(),
+                    target_node.unwrap_or("signing node")
+                ),
                 next_retry_at,
-                deadline,
-            } => {
-                record_recoverable_if_new(
-                    target_node,
-                    candidate,
-                    &last_key,
-                    last_attempt,
-                    recovery.max_recovery_attempts,
-                    last_operation_id,
-                    &code,
-                    &format!(
-                        "waiting until {} to retry after {code} on {}",
-                        next_retry_at.to_rfc3339(),
-                        target_node.unwrap_or("signing node")
-                    ),
-                    next_retry_at,
-                    Some((&input_sha256, input_bytes)),
-                    release_version.as_deref(),
-                )
-                .await?;
-                return Ok(CandidateOutcome::RetryAfter(deadline));
-            }
-            ResolvedSlot::BudgetExhausted {
-                last_key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+            )
+            .await?;
+            return Ok(CandidateOutcome::RetryAfter(deadline));
+        }
+        ResolvedSlot::BudgetExhausted {
+            last_key,
+            last_operation_id,
+            error_code: code,
+        } => {
+            record_recovery_exhausted(
+                target_node,
+                candidate,
+                &last_key,
+                recovery.max_recovery_attempts,
                 last_operation_id,
-                error_code: code,
-            } => {
-                record_recovery_exhausted(
-                    target_node,
-                    candidate,
-                    &last_key,
-                    recovery.max_recovery_attempts,
-                    last_operation_id,
-                    &code,
-                    Some((&input_sha256, input_bytes)),
-                    release_version.as_deref(),
-                )
-                .await?;
-                return Ok(CandidateOutcome::Done);
-            }
-        };
+                &code,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
 
     if !gate_open().await? {
         return Ok(CandidateOutcome::Done);

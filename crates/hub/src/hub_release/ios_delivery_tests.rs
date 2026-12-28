@@ -2956,3 +2956,76 @@ async fn non_forced_reconcile_readmits_after_cancelled_interrupted_or_superseded
         "permanent failure with tool.status == 'failed' must stay blocked on non-forced reconcile"
     );
 }
+
+/// An iOS pipeline of Orbit's own repository may have a macOS product's former id. What it delivered before the products
+/// were renamed is still delivered.
+#[laravel::test(app = crate::app::testing)]
+async fn the_signing_upgrade_keeps_an_ios_pipeline_and_what_it_delivered(app: Application) {
+    record_serving().await;
+    change(Change::Enable).await.unwrap();
+    let agent = Agent::new(move |_, _| unreachable!("test only checks admission"));
+    let app_state = with_fake_agent(&app, Arc::clone(&agent)).await;
+    let id = automation::FORMER_PRODUCT_IDS[2];
+    setup_delivery_mac(
+        &app_state,
+        &agent,
+        DELIVERY_MAC,
+        "10.44.0.21",
+        &[],
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        default_targets(id, "primary-phone"),
+    )
+    .await;
+    let mut pipeline = make_ios_pipeline(id, id, "primary-phone", NodeSelector::default(), 0, 0, 0);
+    pipeline.source.repository = "hardimpactdev/orbit".into();
+    pipeline.source.workflow_path = ".github/workflows/ci.yml".into();
+    upsert_release_pipeline(&pipeline).await.unwrap();
+
+    let reconcile = async |commit: &str, run_id: u64| {
+        let candidate = VerifiedCiSigningInput {
+            repository: pipeline.source.repository.clone(),
+            workflow_path: pipeline.source.workflow_path.clone(),
+            ..verified_candidate(id, commit, run_id, 1)
+        };
+        let inspection = inspection_for(
+            &[COMMIT_B, COMMIT_A],
+            vec![(id, ProductDiscovery::Candidate(candidate))],
+        );
+        let stored = get_release_pipeline(id).await.unwrap().expect("pipeline");
+        assert_eq!(stored.pipeline, pipeline);
+        reconcile_pipelines(
+            &app_state,
+            Some(AGENT_FRESH),
+            &[&stored.pipeline],
+            &inspection,
+            &IosDeliveryReconcileOptions::default(),
+            || async { Ok(true) },
+        )
+        .await
+        .unwrap()
+        .started
+    };
+    let delivered = reconcile(COMMIT_A, 900).await;
+    assert_eq!(delivered.len(), 1);
+    mark_operation_succeeded(delivered[0], Utc::now()).await;
+
+    crate::app::upgrade_signing_product_names().await;
+
+    let settled = settled_watermark(id).await.unwrap().expect("watermark");
+    assert_eq!(
+        (settled.source_commit.as_str(), settled.run_id),
+        (COMMIT_A, 900)
+    );
+    // Another run of the commit finds the delivery by its key, and the next commit is delivered as usual.
+    assert!(reconcile(COMMIT_A, 901).await.is_empty());
+    let next = reconcile(COMMIT_B, 902).await;
+    assert_eq!(next.len(), 1);
+    let operation = db::get_operation(next[0]).await.unwrap().unwrap();
+    assert_eq!(
+        operation.input["idempotency_key"],
+        json!(idempotency_key(id, COMMIT_B))
+    );
+}

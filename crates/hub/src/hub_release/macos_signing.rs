@@ -59,7 +59,7 @@ use crate::AppState;
 /// the Hub, while remaining outside the public API catalogue, `/api/v1` `Api` middleware, OpenAPI,
 /// and MCP.
 pub(crate) const CONN_SERVER_PROOF_ROUTE: &str =
-    "/api/v1/internal/macos-signing/proof/agent-station-0.7.7";
+    "/api/v1/internal/macos-signing/proof/conn-server-0.7.7";
 
 /// Request header carrying the signed ASCII decimal Unix epoch seconds timestamp.
 pub(crate) const PROOF_TIMESTAMP_HEADER: &str = "x-orbit-proof-timestamp";

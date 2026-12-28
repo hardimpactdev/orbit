@@ -620,7 +620,7 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
     // it remains absent from the public API catalogue and MCP.
     let proof_route = (
         "POST",
-        "/api/v1/internal/macos-signing/proof/agent-station-0.7.7",
+        "/api/v1/internal/macos-signing/proof/conn-server-0.7.7",
     );
     assert_eq!(
         proof_route.1,

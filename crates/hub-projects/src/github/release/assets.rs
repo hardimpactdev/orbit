@@ -51,7 +51,7 @@ pub enum Binary {
 }
 
 impl Binary {
-    /// The build's current asset name: the Hub's is `orbit-hub-<sha>`, the Conn Server's `conn-server-<sha>`.
+    /// The build's asset name: the Hub's is `orbit-hub-<sha>`, the Conn Server's `conn-server-<sha>`.
     pub fn asset(self, sha: &str) -> String {
         match self {
             Self::Hub => format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
@@ -66,21 +66,12 @@ impl Binary {
     }
 
     /// Every name the build may be published under, preferred first. The Hub's compressed archive comes before the
-    /// bare binary. A Hub build from before `orbit-hub-<sha>` was published has only its `orbit-gateway-<sha>` name,
-    /// and a Conn Server build from before `conn-server-<sha>` only its `orbit-station-<sha>` one.
+    /// bare binary.
     fn published_names(self, sha: &str) -> Vec<String> {
         let name = self.asset(sha);
         match self {
-            Self::Hub => vec![
-                format!("{name}.tar.gz"),
-                name,
-                format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
-            ],
-            Self::ConnServer(platform) => vec![
-                name,
-                format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
-            ],
-            Self::Agent(_) | Self::Dns => vec![name],
+            Self::Hub => vec![format!("{name}.tar.gz"), name],
+            Self::Agent(_) | Self::ConnServer(_) | Self::Dns => vec![name],
         }
     }
 }
@@ -598,27 +589,11 @@ mod tests {
     }
 
     #[test]
-    fn renamed_pairs_prefer_the_new_name_and_never_mix_names() {
-        let linux = Platform::LinuxX86_64;
-        for (binary, new, old, suffix) in [
-            (
-                Binary::ConnServer(linux),
-                "conn-server",
-                "orbit-station",
-                ".tar.gz",
-            ),
-            (Binary::Hub, "orbit-hub", "orbit-gateway", ""),
-        ] {
-            assert_renamed_pairs(binary, new, old, suffix);
-        }
-    }
-
-    #[test]
     fn a_compressed_hub_is_preferred_and_the_bare_binary_still_counts() {
         let sha = "a".repeat(40);
         let bare = Binary::Hub.asset(&sha);
         assert_eq!(
-            Binary::Hub.published_names(&sha)[..2],
+            Binary::Hub.published_names(&sha),
             [format!("{bare}.tar.gz"), bare]
         );
     }
@@ -984,20 +959,16 @@ mod tests {
         );
     }
 
-    fn assert_renamed_pairs(binary: Binary, new: &str, old: &str, suffix: &str) {
+    #[test]
+    fn a_pair_is_found_only_whole_and_under_the_builds_own_name() {
         let sha = "a".repeat(40);
-        let new = format!("{new}-{sha}-linux-x86_64{suffix}");
-        let old = format!("{old}-{sha}-linux-x86_64{suffix}");
-        let (new_sum, old_sum) = (format!("{new}.sha256"), format!("{old}.sha256"));
-        let found = |assets: &[(&str, u64)]| {
-            let builds = Builds {
-                api: String::new(),
-                repository: String::new(),
-                token: Zeroizing::new(String::new()),
-                client: orbit_http::hardened_client(Duration::from_secs(1), Duration::from_secs(1))
-                    .build()
-                    .unwrap(),
-                assets: assets
+        for binary in [Binary::ConnServer(Platform::LinuxX86_64), Binary::Hub] {
+            let own = binary.asset(&sha);
+            let other = format!("other-{own}");
+            let (own_sum, other_sum) = (format!("{own}.sha256"), format!("{other}.sha256"));
+            let found = |assets: &[(&str, u64)]| {
+                let mut builds = unopened("");
+                builds.assets = assets
                     .iter()
                     .map(|&(name, size)| {
                         let asset = Asset {
@@ -1008,23 +979,19 @@ mod tests {
                         };
                         (name.to_owned(), asset)
                     })
-                    .collect(),
+                    .collect();
+                builds
+                    .pair(binary, &sha)
+                    .map(|(asset, checksum)| (asset.name.clone(), checksum.name.clone()))
             };
-            builds
-                .pair(binary, &sha)
-                .map(|(asset, checksum)| (asset.name.clone(), checksum.name.clone()))
-        };
-        let new_pair = Some((new.clone(), new_sum.clone()));
-        let old_pair = Some((old.clone(), old_sum.clone()));
-        let both = [(&*new, 9), (&*new_sum, 9), (&*old, 9), (&*old_sum, 9)];
-        assert_eq!(found(&both), new_pair);
-        assert_eq!(found(&both[2..]), old_pair);
-        // An incomplete or unusable new pair falls back to the whole old one.
-        assert_eq!(found(&[both[0], both[2], both[3]]), old_pair);
-        assert_eq!(found(&[(&*new, 0), both[1], both[2], both[3]]), old_pair);
-        // An archive under one name and a checksum under the other is no pair.
-        assert_eq!(found(&[both[0], both[3]]), None);
-        assert_eq!(found(&[both[1], both[2]]), None);
+            let other_pair = [(&*other, 9), (&*other_sum, 9)];
+            let pair = Some((own.clone(), own_sum.clone()));
+            assert_eq!(found(&[(&*own, 9), (&*own_sum, 9)]), pair);
+            assert_eq!(found(&other_pair), None);
+            assert_eq!(found(&[(&*own, 9), other_pair[0], other_pair[1]]), None);
+            assert_eq!(found(&[(&*own_sum, 9), other_pair[0]]), None);
+            assert_eq!(found(&[(&*own, 0), (&*own_sum, 9)]), None);
+        }
     }
 
     #[test]

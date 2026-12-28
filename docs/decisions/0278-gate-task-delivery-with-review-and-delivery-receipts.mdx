@@ -72,12 +72,12 @@ A repository needs no knowledge of Orbit's task flow:
 - **What it contains:**
   - `verdict`: `approved` or `changes_requested`.
   - `commit`: the exact reviewed commit SHA that the verdict binds to.
-  - `blocking_findings`: structured blocking findings grouped by category (`regression`, `destructive`, `failure_state`, `race`, `contract`, `validation`, `outcome_missing`, `docs`, `other`), empty when `approved`. Each has a stable `id` (`F1`, `F2`), a `resolution_condition` and, when a repair review raises it, `repair_regression` (`introduced` or `exposed`).
+  - `blocking_findings`: structured blocking findings grouped by category (`regression`, `destructive`, `failure_state`, `race`, `contract`, `validation`, `outcome_missing`, `docs`, `other`), empty when `approved`. Each has a stable `id` (`F1`, `F2`), a `resolution_condition` and, when a repair review raises it, `repair_regression` (`introduced` or `exposed`) with `regression_evidence` (the changed location, the cause and the failure).
   - `finding_outcomes`: on a repair review, `resolved` or `still_blocking` with evidence for each finding the review before left open.
   - Pull request `title` and `body` when `approved`, so the Gateway can open or update the pull request without the task instance calling the Gateway.
 - **What the Gateway does on it:**
   1. Validates the JSON payload against the review receipt schema, checks that `commit` matches the checked candidate commit, and records it in `task_handoffs`.
-  2. On `changes_requested`: routes the blocking findings back to the implementer agent for the next round, while each review leaves fewer blockers than the one before and at most four reviews have run.
+  2. On `changes_requested`: routes the blocking findings back to the implementer agent for the next round, while the reviews [make progress and stay within their limit](/concepts/tasks#review-rounds-have-a-limit).
   3. On `approved`: runs the Gateway-internal `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` Operations according to the task's publish mode, pushing the task branch with a short-lived GitHub App token and opening or updating a ready-for-review pull request with the title and body from the receipt.
 
 ### Missing or invalid receipts

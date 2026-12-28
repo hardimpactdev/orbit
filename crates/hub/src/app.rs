@@ -818,6 +818,18 @@ pub(crate) async fn to_present_names() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Upgrades a database as a release without the signing products' present names left it.
+#[cfg(test)]
+pub(crate) async fn upgrade_signing_product_names() {
+    for undo in [
+        "DROP TABLE macos_signing_replay_names",
+        "DELETE FROM migrations WHERE migration = '2026_12_28_100000_signing_product_names'",
+    ] {
+        crate::db::sql(undo).unwrap().statement().await.unwrap();
+    }
+    migrate().await.unwrap();
+}
+
 /// A test application with a private database, a fresh key and an offline NATS client.
 #[cfg(test)]
 pub fn testing() -> Application {
