@@ -2414,3 +2414,128 @@ async fn orbit_manual_admission_shows_and_ends_an_unread_policy() {
     })
     .await;
 }
+
+/// What GitHub shows once the rules of `main` can be read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Eligible,
+    /// Someone queued the pull request meanwhile.
+    Queued,
+    /// The same, while the rules still cannot be read.
+    QueuedUnread,
+    ChecksRun,
+}
+
+/// A merged pull request lets the next one of its group in without any event of that one. The read made for it then ends
+/// what an earlier failed read showed on it, whatever its admission still waits for.
+#[tokio::test]
+async fn orbit_a_merged_predecessor_ends_the_unread_policy_of_the_next_task() {
+    for recovery in [
+        Recovery::Eligible,
+        Recovery::Queued,
+        Recovery::QueuedUnread,
+        Recovery::ChecksRun,
+    ] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, Entry::Dependency).await;
+            let first = orbit.task.unwrap();
+            let next: i64 = db::sql(
+                "SELECT task_id FROM task_publications WHERE json_extract(pull_request, '$.number') = 62",
+            )
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+            let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            close(&github, 61, true);
+
+            rules_unavailable(&mut github.lock().unwrap());
+            assert_eq!(queue.task_published(first).await.unwrap_err().code, UNREAD);
+            assert_eq!(cause(&orbit.s, next).await, UNREAD_CAUSE, "{recovery:?}");
+            assert_eq!(admission_refusal(&orbit.s, next).await, UNREAD);
+            no_writes(&github);
+
+            {
+                let mut gh = github.lock().unwrap();
+                if recovery != Recovery::QueuedUnread {
+                    gh.rules = None;
+                }
+                match recovery {
+                    Recovery::Eligible => {}
+                    Recovery::Queued | Recovery::QueuedUnread => gh.queued.push(62),
+                    Recovery::ChecksRun => gh.actions = vec![(REQUIRED, "in_progress", None)],
+                }
+            }
+            // Only deliveries about the first task's pull request, the last one twice.
+            for _ in 0..2 {
+                let delivered = queue.task_published(first).await;
+                assert_eq!(delivered.is_err(), recovery == Recovery::QueuedUnread);
+                for op in operations("tasks.dependency_merge").await {
+                    assert_eq!(
+                        settled(&app, op.id, next).await.status,
+                        db::Status::Succeeded
+                    );
+                }
+                assert_eq!(cause(&orbit.s, next).await, Value::Null, "{recovery:?}");
+                let waits = if recovery == Recovery::ChecksRun {
+                    json!(CI)
+                } else {
+                    Value::Null
+                };
+                assert_eq!(admission_refusal(&orbit.s, next).await, waits, "{recovery:?}");
+                let expected: &[u64] = if recovery == Recovery::Eligible { &[62] } else { &[] };
+                assert_eq!(enqueues(&github), expected, "{recovery:?}");
+                assert!(merges(&github).is_empty());
+            }
+        })
+        .await;
+    }
+}
+
+/// A manual attempt that reads the rules ends the warning though the checks still run, keeps what the task waits for, and
+/// a rule read that fails again shows again.
+#[tokio::test]
+async fn orbit_a_manual_attempt_ends_the_unread_policy_while_checks_run() {
+    const RETRY: &str = "tasks.pr_merge.ci_retry";
+    for waits in [None, Some(RETRY)] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, Entry::Manual).await;
+            let task = orbit.task.unwrap();
+            if waits.is_some() {
+                sql(
+                    "UPDATE tasks SET admission_refusal = 'tasks.pr_merge.ci_retry',
+                         admission_refused_head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                         admission_refused_at = strftime('%Y-%m-%dT%H:%M:%fZ')",
+                )
+                .await;
+            }
+            for _ in 0..2 {
+                rules_unavailable(&mut github.lock().unwrap());
+                orbit.admit().await;
+                assert_eq!(orbit.reason().await.unwrap(), UNREAD);
+                assert_eq!(cause(&orbit.s, task).await, UNREAD_CAUSE);
+                assert_eq!(
+                    admission_refusal(&orbit.s, task).await,
+                    waits.unwrap_or(UNREAD)
+                );
+
+                {
+                    let mut gh = github.lock().unwrap();
+                    gh.rules = None;
+                    gh.actions = vec![(REQUIRED, "in_progress", None)];
+                }
+                orbit.admit().await;
+                assert_eq!(orbit.reason().await.unwrap(), CI);
+                assert_eq!(cause(&orbit.s, task).await, Value::Null);
+                assert_eq!(admission_refusal(&orbit.s, task).await, json!(waits));
+                no_writes(&github);
+            }
+        })
+        .await;
+    }
+}

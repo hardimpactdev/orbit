@@ -1451,7 +1451,7 @@ async fn policy_unread(
     if managed && decided.is_err_and(|refusal| refusal.code == orbit::UNREAD) {
         Box::pin(orbit::show_unread(&**reviews, repository, task, pull)).await?;
     } else {
-        problem::settle(task, Decision::Policy, None).await?;
+        orbit::hide_unread(&**reviews, task).await?;
     }
     Err(unread)
 }

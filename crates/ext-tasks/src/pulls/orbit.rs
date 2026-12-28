@@ -146,7 +146,7 @@ pub(super) async fn show_unread(
         Err(_) => crate::publish::admitted(task).await?.is_some(),
     };
     if queued {
-        return problem::settle(task, Decision::Policy, None).await;
+        return hide_unread(reviews, task).await;
     }
     problem::settle(task, Decision::Policy, Some(HoldReason::PolicyUnread)).await?;
     if !waits(reviews, task).await? {
@@ -157,18 +157,23 @@ pub(super) async fn show_unread(
     Ok(())
 }
 
-/// Ends what [`show_unread`] showed, once the policy was read completely.
+/// Ends what [`show_unread`] showed: its hold and its own refusal, never another one.
+pub(super) async fn hide_unread(reviews: &dyn TaskReviews, task: i64) -> HostResult<()> {
+    problem::settle(task, Decision::Policy, None).await?;
+    if reviews.admission_refusal(task).await?.as_deref() == Some(UNREAD) {
+        reviews.set_admission_refusal(task, None).await?;
+    }
+    Ok(())
+}
+
+/// The policy was read completely for the pull request of `task`, whatever admission decides next.
 pub(super) async fn policy_read(
     reviews: &dyn TaskReviews,
     repository: &Repository,
     task: i64,
 ) -> HostResult<()> {
-    if !is_orbit(&repository.name) {
-        return Ok(());
-    }
-    problem::settle(task, Decision::Policy, None).await?;
-    if reviews.admission_refusal(task).await?.as_deref() == Some(UNREAD) {
-        reviews.set_admission_refusal(task, None).await?;
+    if is_orbit(&repository.name) {
+        hide_unread(reviews, task).await?;
     }
     Ok(())
 }

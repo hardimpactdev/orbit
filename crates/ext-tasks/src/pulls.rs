@@ -369,7 +369,6 @@ async fn single(
     let result = admit(host, reviews, task, &repository, &pull).await;
     match &result {
         Ok(()) => {
-            orbit::policy_read(reviews, &repository, task).await?;
             reviews.set_admission_refusal(task, None).await?;
             clear_merge_refused(task).await?;
         }
@@ -706,6 +705,8 @@ async fn eligible_with(
                 &read
             }
         };
+        // This task's own read, also when another task's delivery or a person asked for it.
+        orbit::policy_read(reviews, repository, task).await?;
         if ci_gate == CiGate::Orbit {
             orbit::policy(ci)?;
         }
