@@ -26,7 +26,7 @@ pub(crate) type Ends = Arc<Mutex<Vec<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<
 /// macOS can give a wildcard socket an ephemeral port that a parallel test already holds on 127.0.0.1. It then delivers
 /// what the peer sends to that more specific socket, and the handshake never completes. Only one socket can hold this
 /// exact address and port.
-fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
+pub(super) fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
     let port = port.unwrap_or(0);
     let loopback = std::net::Ipv4Addr::LOCALHOST;
     let socket = std::net::UdpSocket::bind((loopback.to_ipv6_mapped(), port))
@@ -37,12 +37,12 @@ fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
 }
 
 /// The binds a test still expects, in order: a port, or `None` for an open one.
-type ExpectedBinds = Arc<Mutex<VecDeque<Option<u16>>>>;
+pub(super) type ExpectedBinds = Arc<Mutex<VecDeque<Option<u16>>>>;
 
 /// A binder that takes exactly the `expected` binds, in order, and fails the test on any other. It serves the port of
 /// `held` from `held` itself, so no parallel test can take that port before the engine asks for it. An open bind gets
 /// another port, as on a Mac. A test ends by checking that no expected bind is left.
-fn bind_as_expected(
+pub(super) fn bind_as_expected(
     held: std::net::UdpSocket,
     expected: impl Into<VecDeque<Option<u16>>>,
 ) -> (Arc<SocketBinder>, ExpectedBinds) {
@@ -1008,13 +1008,23 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
 
+/// Runs the controller until it promotes `key`, whose probe is answered or about to be.
+///
+/// The controller's clock is paused, and moves only when the controller has nothing left to do but wait for a deadline.
+/// The confirmation is there before the controller starts, so a promotion on it takes no time at all. One that waited
+/// for the settle deadline instead shows as time passed, however fast or slow the machine is.
 async fn await_promotion(wg: &WireGuardManager, key: &str) {
     use orbit_proto::state::WireGuardPeerPath;
 
+    let confirmed = &wg.active.probe_confirmed;
+    or_hung(confirmed.notified()).await;
+    confirmed.notify_one();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     let changed = Arc::new(Notify::new());
     let stop = CancellationToken::new();
     let task = controller(wg, Arc::clone(&changed), &stop);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    or_hung(async {
         loop {
             changed.notified().await;
             let peers = wg.observe().unwrap().peers.unwrap();
@@ -1027,10 +1037,15 @@ async fn await_promotion(wg: &WireGuardManager, key: &str) {
             }
         }
     })
-    .await
-    .expect("controller promoted the authenticated LAN peer");
+    .await;
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "the controller promotes an authenticated LAN peer on its confirmation, not at a deadline"
+    );
     stop.cancel();
     task.await.unwrap();
+    tokio::time::resume();
 }
 
 async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
@@ -1729,7 +1744,7 @@ async fn lan_restart_survivor_side_recovers() {
 }
 
 /// Sent from the engine's own socket, so it reaches the peer after everything the engine sent before it.
-const MARKER: &[u8] = b"marker";
+pub(super) const MARKER: &[u8] = b"marker";
 
 /// The other Mac of a restart test (`10.44.0.10`, [`KEY_B`]), moved by hand: it has no timers, controller or task, so
 /// the test decides when each datagram is read and answered.
@@ -1887,10 +1902,10 @@ impl HandPeer {
 }
 
 /// Ends a test whose engine never sends what the test waits for. Nothing in the test is timed against it.
-async fn or_hung(test: impl Future<Output = ()>) {
+pub(super) async fn or_hung<T>(test: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), test)
         .await
-        .expect("the engine never sent what the test waits for");
+        .expect("the engine never sent what the test waits for")
 }
 
 fn assert_probe_requested(wg: &WireGuardManager) {
