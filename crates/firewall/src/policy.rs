@@ -9,12 +9,15 @@
 //!   `FirewallRuleOrder`, and host/role floor (`WireGuard` interface, Incus bridge host services and Docker/WireGuard
 //!   forwarding guarded by Incus NIC ACLs, WireGuard-to-Docker DNAT, public role ports including `ct status dnat`, and
 //!   Docker container outbound — keeping WAN locked out of managed database ports).
+//!   Two of its rules admit SSH and `WireGuard` ahead of everything an operator denies, but only during an emergency
+//!   opening ([`emergency`]).
 //! - On shared hosts with an external active `ufw` ([`PolicyMode::Coexist`]), both base chains keep `policy accept`
 //!   with the minimal loopback and established/related floor so only explicit operator rules drop.
 //!
 //! The table's comment carries the hash of the policy and rules (`sha256=<hex>`): the read-back compares it, and
 //! [`describe`] reads each live operator rule back from its expressions (skipping `floor:*` rules).
 
+pub mod emergency;
 pub mod observe;
 pub mod process_egress;
 
@@ -717,7 +720,7 @@ pub fn floor(chain: &str) -> Vec<(String, Vec<Expr>, Action)> {
 }
 
 /// Floor rules placed BEFORE operator rules: loopback, established/related, and (in [`PolicyMode::Enforce`]) invalid
-/// drop, ICMP/ICMPv6, DHCP, SSH, and `WireGuard` UDP lockout protection.
+/// drop, the emergency opening, ICMP/ICMPv6, DHCP, SSH, and `WireGuard` UDP lockout protection.
 #[must_use]
 pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
     let mut out: Vec<(String, Vec<Expr>, Action)> = Vec::new();
@@ -734,6 +737,7 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
         return out;
     }
     out.push(("floor:invalid".to_owned(), ct_state(1), Action::Drop));
+    out.extend(emergency::rules(chain));
     if chain != "input" {
         return out;
     }
@@ -1081,6 +1085,11 @@ pub fn render_with_policy(
     let mut out = Ruleset {
         table: table.to_owned(),
         comment: table_comment(&hash_with_policy(input, forward, host)),
+        sets: if default_drop {
+            emergency::sets()
+        } else {
+            Vec::new()
+        },
         ..Ruleset::default()
     };
     for ((chain, hook, priority), rules) in CHAINS.into_iter().zip([input, forward]) {

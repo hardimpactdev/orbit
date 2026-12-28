@@ -7943,7 +7943,15 @@
                 "else": {
                   "required": [
                     "command"
-                  ]
+                  ],
+                  "properties": {
+                    "command": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
                 },
                 "properties": {
                   "target_type": {
@@ -7987,14 +7995,17 @@
                     "description": "Use `systemd` with a command, or `docker` with a pinned image on a node."
                   },
                   "command": {
-                    "type": "array",
+                    "type": [
+                      "array",
+                      "null"
+                    ],
                     "minItems": 1,
                     "maxItems": 64,
                     "items": {
                       "type": "string",
                       "maxLength": 4096
                     },
-                    "description": "Command and arguments, starting with an absolute path. For an Instance, the first argument may also be a program name on the container's `PATH`."
+                    "description": "`systemd`: required, the command and its arguments, starting with an absolute path. For an Instance, the first argument may also be a program name on the container's `PATH`. `docker`: optional literal arguments that replace the image's `CMD` and keep its `ENTRYPOINT`, without a shell. The first is not empty. Omitted or `null` runs the image's own `CMD`. An image with a shell-form `ENTRYPOINT` ignores it. Read responses return it unredacted, so keep secrets in `environment`."
                   },
                   "image": {
                     "type": [
@@ -8161,7 +8172,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`process.name_taken`, `process.target_inactive` when the target Instance is asleep or not active, `process.operation_busy` after waiting up to 30 s for an Instance Operation, or `operation.idempotency_conflict`); or the Process would collide with a development-server preset on port 5173 (`process.container_port_conflict`).",
+            "description": "Conflict (`process.name_taken`, `process.target_inactive` when the target Instance is asleep or not active, `process.operation_busy` after waiting up to 30 s for an Instance Operation, `process.docker_command_unsupported` when the node's agent has not reported that it runs a Docker `command`, or `operation.idempotency_conflict`); or the Process would collide with a development-server preset on port 5173 (`process.container_port_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8582,11 +8593,17 @@
                     "description": "Must equal the stored runtime."
                   },
                   "command": {
-                    "type": "array",
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "minItems": 1,
+                    "maxItems": 64,
                     "items": {
-                      "type": "string"
+                      "type": "string",
+                      "maxLength": 4096
                     },
-                    "description": "systemd only."
+                    "description": "Replaces the whole command, with the rules of `process:create`. `docker`: `null` clears it, so the image's own `CMD` runs again; refused for a container whose startup an extension manages. A `systemd` Process needs a command, so `null` is refused."
                   },
                   "working_directory": {
                     "type": [
@@ -8690,7 +8707,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), the change would stop serving an address and port that an attached Instance uses or serve it from another container port (`process.node_service_endpoint_in_use`), or `Idempotency-Key` belongs to another `process.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds the Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), the change would stop serving an address and port that an attached Instance uses or serve it from another container port (`process.node_service_endpoint_in_use`), the node's agent has not reported that it runs a Docker `command` the update would send (`process.docker_command_unsupported`), or `Idempotency-Key` belongs to another `process.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -36154,7 +36171,8 @@
           "runtime": {
             "type": "string",
             "enum": [
-              "systemd"
+              "systemd",
+              "docker"
             ],
             "description": "Execution runtime."
           },
@@ -36186,7 +36204,16 @@
           "runtime_config": {
             "type": "object",
             "additionalProperties": true,
-            "description": "`command`, `working_directory`, `environment`, `environment_file`, `restart_policy`, `required_mount_paths`, and `user` as stored; environment values are `[REDACTED]`."
+            "description": "The stored configuration. `systemd`: `command`, `working_directory`, `environment`, `environment_file`, `restart_policy`, `required_mount_paths`, and `user`. `docker`: `image`, `command`, `environment`, `ports`, `volumes`, `egress`, and `restart_policy`. Environment values are `[REDACTED]`.",
+            "properties": {
+              "command": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The stored command, unredacted. Absent on a Docker Process that runs its image's own `CMD`."
+              }
+            }
           },
           "created_at": {
             "type": "string",
@@ -42882,9 +42909,10 @@
               "node_offline",
               "unsaved_work",
               "blocker_ended",
+              "merge_refused",
               "unknown"
             ],
-            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `unknown`: another Hub version recorded a reason this one does not know."
+            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `merge_refused`: GitHub permanently refused to merge or enqueue the pull request (for example missing `workflows` permission or a repository rule violation). `unknown`: another Hub version recorded a reason this one does not know."
           },
           "message": {
             "type": [

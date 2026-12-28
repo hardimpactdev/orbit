@@ -223,12 +223,15 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         return Ok(Red::Round(false));
     }
     let refusal = reviews.admission_refusal(red.task).await?;
-    // Whose the failures are comes first: neither a wake nor a shared repair starts from a job's name alone. A merge
-    // group's failure is GitHub's decision and keeps its own path.
-    let (attribution, elsewhere) = if head {
+    // Whose the failures are comes first: neither a wake nor a shared repair starts from a job's name alone.
+    // Only a bare eviction with no failing merge-group check to inspect has nothing to attribute.
+    let (attribution, elsewhere) = if matches!(red.checked, Checked::Evicted(_)) {
+        (None, None)
+    } else {
         let route = route::route(&*host, &*reviews, &red, &failing).await?;
         // Without a repair to combine them with, independent findings go back alone, whatever CI is waiting for.
-        if !matches!(route, Route::Repair(_))
+        if head
+            && !matches!(route, Route::Repair(_))
             && let Some(returned) = return_rejection(&host, &*reviews, &red).await?
         {
             return Ok(returned);
@@ -238,8 +241,6 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             Route::Repair(attribution) => (Some(attribution), None),
             Route::Elsewhere(attribution) => (None, Some(attribution)),
         }
-    } else {
-        (None, None)
     };
     // An eviction names no check to compare with the base branch: its checks there are not read. Neither are those of a
     // failure the task repairs.

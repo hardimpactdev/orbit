@@ -43,6 +43,8 @@ impl Netfilter for &Kernel {
             .map_or_default(|t| Live {
                 present: true,
                 comment: Some(t.comment.clone()),
+                sets: t.sets.clone(),
+                elements: t.elements.iter().map(|(_, e)| e.clone()).collect(),
                 chains: t.chains.clone(),
                 rules: t.rules.clone(),
                 packets: vec![Some(0); t.rules.len()],
@@ -60,6 +62,7 @@ fn enforce_firewall(kernel: &Kernel, policy: policy::HostPolicy) -> Firewall<&Ke
         table: "orbit_firewall".into(),
         rules: Vec::new(),
         policy,
+        emergency: None,
     }
 }
 
@@ -467,4 +470,32 @@ fn coexist_mode_installs_cluster_lan_allows_and_keeps_operator_allows_refused() 
     fw.policy.cluster_lan_allows.clear();
     assert!(fw.sync().unwrap());
     assert!(kernel.tables.borrow().is_empty());
+}
+
+#[test]
+fn an_element_that_expires_is_no_difference_and_one_that_stays_is() {
+    let kernel = Kernel::default();
+    let mut fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    assert!(fw.sync().unwrap());
+    let observed = |in_sync, emergency| Observed { in_sync, emergency };
+    assert_eq!(fw.observe().unwrap(), observed(true, false));
+
+    fw.emergency = Some(policy::emergency::Opening {
+        ssh_ports: vec![22],
+        interface: None,
+        left: std::time::Duration::from_secs(60),
+    });
+    // The table matches already, so only a reload takes the opening in.
+    assert!(!fw.sync().unwrap());
+    fw.reload().unwrap();
+    fw.emergency = None;
+    assert_eq!(fw.observe().unwrap(), observed(true, true));
+    assert!(!fw.sync().unwrap(), "a repair leaves the opening alone");
+
+    kernel.tables.borrow_mut()[0].elements[0].1.expires_ms = None;
+    assert_eq!(fw.observe().unwrap(), observed(false, true));
+    assert!(fw.sync().unwrap());
+    assert_eq!(fw.observe().unwrap(), observed(true, false));
+    kernel.tables.borrow_mut()[0].sets.pop();
+    assert!(!fw.observe().unwrap().in_sync);
 }

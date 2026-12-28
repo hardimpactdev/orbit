@@ -335,6 +335,11 @@ pub fn serve(
                     .map_err(|error| {
                         laravel::Error::msg(format!("Instance inventory: {error:#}"))
                     })?;
+                orbit_hub_core::node_requests::register_firewall_confirmation(&state, &mut ready)
+                    .await
+                    .map_err(|error| {
+                        laravel::Error::msg(format!("firewall confirmation: {error:#}"))
+                    })?;
                 let requests = crate::conn_relay::start(&state).await.map_err(|error| {
                     laravel::Error::msg(format!("Conn relay inventory: {error:#}"))
                 })?;
@@ -715,6 +720,7 @@ pub(crate) fn answer_over_bus(state: &AppState, egress: orbit_hub_core::egress::
     egress.answer_nodes(&state.asks);
     crate::managed::answer_nodes(state);
     orbit_hub_core::node_requests::answer_instance_inventory(state);
+    orbit_hub_core::node_requests::answer_firewall_confirmation(state);
     crate::objects::answer_nodes(state, |api, node, request| {
         Box::pin(crate::github::credentials::answer(api, node, request))
     });

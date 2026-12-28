@@ -1685,6 +1685,10 @@ async fn take_node_state(
     if over != Over::Nats {
         presence.reported_over_bus(&node_record.name, observed_at);
     }
+    // Before the seal key, which lets the first orders go out: they carry what the agent says it can take.
+    state
+        .node_states
+        .record_known_roles(&node_record.name, known_roles);
     // The same report over a new connection is news: it confirms what the last connection took along.
     let was_ready = state.presence.ai_router_direct_ready(&node_record.name);
     if let Some(agent) = observed.agent.clone() {
@@ -1722,9 +1726,6 @@ async fn take_node_state(
             }
         });
     }
-    state
-        .node_states
-        .record_known_roles(&node_record.name, known_roles);
     // The broker's clock can be ahead of the Hub's.
     let at = stored.min(Utc::now());
     let updated = record_state(state, &node_record, observed, at, queue_events).await;
@@ -2458,6 +2459,16 @@ mod tests {
             "orbit-agent websocket-apps"
         ));
         assert!(!is_main_agent_connection("beast", "orbit-agent-switch"));
+        // A node name has no space, so the firewall's confirmation can never be taken for a node's main connection.
+        assert!(!is_main_agent_connection(
+            "beast",
+            orbit_proto::firewall::confirm::CONNECTION
+        ));
+        assert!(!orbit_proto::is_subject_token(
+            orbit_proto::firewall::confirm::CONNECTION
+                .strip_prefix("orbit-agent ")
+                .unwrap()
+        ));
         assert!(!is_main_agent_connection("beast", "orbit-hub"));
         assert!(!is_main_agent_connection("beast", ""));
 
@@ -3588,6 +3599,8 @@ mod tests {
             detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
             transport_ports: None,
             in_sync: Some(true),
+            unconfirmed: None,
+            emergency_open: None,
             wireguard_listen_port: None,
             applied: None,
         });

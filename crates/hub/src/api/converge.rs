@@ -675,6 +675,8 @@ mod tests {
                     detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
                     transport_ports: Some(state.firewall_ports.transport()),
                     in_sync: Some(true),
+                    unconfirmed: None,
+                    emergency_open: None,
                     wireguard_listen_port: None,
                     applied: None,
                 }),
@@ -1434,12 +1436,23 @@ mod tests {
             runs
         };
         assert!(converges()[0].params.get("firewall_snapshot").is_none());
+        // Nor does the node take it for a request to try what this Hub did not confirm.
+        assert!(
+            converges()[0]
+                .params
+                .get(orbit_proto::firewall::confirm::RETRY_PARAM)
+                .is_none()
+        );
         assert_eq!(applied(), ahead.applied());
 
         let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(converges()[1].params["firewall_snapshot"]["revision"], 10);
+        assert_eq!(
+            converges()[1].params[orbit_proto::firewall::confirm::RETRY_PARAM],
+            true
+        );
         assert_eq!(applied().revision, 10);
         let record = db::get_node("n1").await.unwrap().unwrap();
         assert_eq!(record.firewall.wanted, Some(applied()));

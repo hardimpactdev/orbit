@@ -28,7 +28,7 @@ A Process uses either `systemd` or `docker`:
 | Runtime | Required | Optional | Default working directory |
 | --- | --- | --- | --- |
 | `systemd` | `name`, `command` (1–64 arguments, max 4,096 bytes each; absolute path on a node, or absolute path / bare program name in an Instance) | `working_directory`, `environment`, `restart_policy`, `restart_on_deploy`, `required_mount_paths`, `health_check`, `user` (node only), `tool` (node only), `start` | Instance application directory, or selected node account home (`~`) |
-| `docker` | `name`, `image` (pinned as `repository@sha256:<64 lowercase hex>`) | `environment`, `ports`, `volumes`, `restart_policy`, `restart_on_deploy`, `health_check`, `start` | The image's own `WORKDIR` and command |
+| `docker` | `name`, `image` (pinned as `repository@sha256:<64 lowercase hex>`) | `command` (1–64 arguments, max 4,096 bytes each, in place of the image's `CMD`), `environment`, `ports`, `volumes`, `egress`, `restart_policy`, `restart_on_deploy`, `health_check`, `start` | The image's own `WORKDIR` |
 
 - **Names and ownership:** Systemd units are named `orbit-process-<id>-<name>.service` and carry `X-Orbit-Process-ID=<id>`. Docker containers are named `orbit-process-<id>-<name>` and carry `orbit.managed=true`, `orbit.container.kind` (`process-confined` for confined containers, `process` otherwise), `orbit.process.id=<id>`, and `orbit.process.spec=<sha256>` labels. `orbit-agent` verifies these ownership markers before replacing, controlling, or removing any unit or container. A container with the same name that Orbit did not create is never replaced (`process.name_collision`).
 - **`restart_policy`:** `systemd` accepts `never`, `on-failure`, `always` (default), or `unless-stopped`. `docker` accepts `never` (Docker `no`), `always`, or `unless-stopped` (default). On an `app-dev` node, a Docker Process's `always` becomes `unless-stopped`, so a Process you stopped stays down after a reboot.
@@ -36,6 +36,14 @@ A Process uses either `systemd` or `docker`:
 - **`required_mount_paths`:** Up to 64 unique canonical absolute paths on a `systemd` Process, rendered as `RequiresMountsFor=` in the unit file.
 - **`ports` and `volumes` (`docker`):** Up to 100 TCP port mappings in `[host_ip:]host_port:container_port[/tcp]` form (defaulting `host_ip` to `127.0.0.1` so ports are never exposed on all interfaces by accident) and up to 100 `{source, target, read_only}` volumes (an absolute `source` is a bind mount; a name is a named Docker volume).
 - **`start`:** Defaults to `true` on create. Pass `start: false` to install a Process stopped.
+
+### Docker commands
+
+A Docker Process runs its image's `ENTRYPOINT` with the image's `CMD`. Set `command` to replace the `CMD`, for example `["serve"]` for an image whose entrypoint expects a subcommand. The arguments reach the container exactly as written, without a shell, and the `ENTRYPOINT` cannot be changed. Clear the override by sending `command: null` to [`process:update`](/api/process/update); the container is replaced and runs the image's `CMD` again.
+
+An image that declares its `ENTRYPOINT` in shell form (`ENTRYPOINT serve` instead of `ENTRYPOINT ["serve"]`) ignores `CMD`. That is how Docker works, so `command` has no effect on it.
+
+`command` is not secret: API responses return it unredacted, and anyone who can run `docker inspect` on the node can read it. Keep secrets in `environment`.
 
 ### Docker outbound connections
 
@@ -200,7 +208,7 @@ A `health_check` is a command without a shell that exits `0` when the Process se
 
 #### How a Docker update replaces the container
 
-Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. Any change to the container's image, environment (including removing or clearing variables), mounts, ports, or `restart_policy` changes its `orbit.process.spec` label and replaces the container. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, settings, and writable layer and is checked with its previous `health_check`, and the Hub restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
+Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. Any change to the container's image, `command`, environment (including removing or clearing variables), mounts, ports, or `restart_policy` changes its `orbit.process.spec` label and replaces the container. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, `command`, settings, and writable layer and is checked with its previous `health_check`, and the Hub restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
 
 ### Desired state and live status
 

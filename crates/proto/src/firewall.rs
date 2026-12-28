@@ -3,9 +3,11 @@
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub mod audit;
+pub mod confirm;
 mod snapshot;
 
 pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};
@@ -254,12 +256,50 @@ pub struct FirewallState {
     /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,
+    /// Where the node stands with a table that differs from its last confirmed one, which every other field describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<Unconfirmed>,
+    /// The emergency opening an operator started on the node's console, while the kernel holds it open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_open: Option<EmergencyOpen>,
+}
+
+/// A table that the node's facts or orders ask for and the Hub has not confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unconfirmed {
+    /// The agent has yet to try it.
+    Untried,
+    /// It is loaded and waits for the Hub. Or it is confirmed, and `ufw` still has to delete rules that it takes away:
+    /// until then `applied` names the former snapshot.
+    Waiting,
+    /// It was tried, and the confirmed table is back. The agent tries it again only when an order asks for it.
+    Reverted,
+}
+
+/// An emergency opening of the node's firewall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyOpen {
+    /// When it closes by itself. None when the node holds no record of who opened it.
+    pub until: Option<DateTime<Utc>>,
 }
 
 impl FirewallState {
-    /// Whether the observer found a mismatch that the local firewall can repair.
+    /// Whether the node needs a converge: its table, its mode or an unconfirmed change.
     pub fn needs_reconcile(self) -> bool {
-        self.detected_mode.is_some_and(|mode| mode != self.mode) || self.in_sync != Some(true)
+        self.detected_mode.is_some_and(|mode| mode != self.mode)
+            || self.in_sync != Some(true)
+            || self.unconfirmed.is_some()
+    }
+
+    /// Whether the agent has something to do by itself: load the confirmed table again, or try a changed one once. A
+    /// waiting one counts too: it is another change's, which has its turn, or one that a crash left behind.
+    pub fn repairs_itself(self) -> bool {
+        self.in_sync != Some(true)
+            || matches!(
+                self.unconfirmed,
+                Some(Unconfirmed::Untried | Unconfirmed::Waiting)
+            )
     }
 }
 

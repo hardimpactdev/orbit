@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Failure;
-use crate::nft::{self, Dumped, Element, Ruleset, Set};
+use crate::nft::{self, Dumped, Element, Ruleset};
 use crate::nl::{self, Socket};
 use crate::policy::observe::Observer;
 use crate::store::{Live, LiveRule, Netfilter};
@@ -105,6 +105,18 @@ impl NodeNetfilter {
             }
         }
         if live.present {
+            for dumped in Self::dump(nft::MSG_GETSET, family, Some(table))? {
+                if let Dumped::Set { table: owner, set } = dumped
+                    && owner == table
+                {
+                    // A set that rules fill can be large, and says nothing about the table.
+                    if !set.dynamic {
+                        live.elements
+                            .extend(Self::set_elements(family, table, &set.name)?);
+                    }
+                    live.sets.push(set);
+                }
+            }
             for dumped in Self::dump(nft::MSG_GETCHAIN, family, Some(table))? {
                 if let Dumped::Chain {
                     table: owner,
@@ -143,6 +155,18 @@ impl NodeNetfilter {
         Self::ask(|seq| nft::dump_request(kind, family, seq, table))
     }
 
+    fn set_elements(family: u8, table: &str, set: &str) -> Result<Vec<Element>, Failure> {
+        let dumped = Self::ask(|seq| nft::elements_request(family, seq, table, set))?;
+        Ok(dumped
+            .into_iter()
+            .filter_map(|dumped| match dumped {
+                Dumped::Elements(elements) => Some(elements),
+                _ => None,
+            })
+            .flatten()
+            .collect())
+    }
+
     fn ask(request: impl Fn(u32) -> Vec<u8>) -> Result<Vec<Dumped>, Failure> {
         nft::collect_dump(
             || seq(1),
@@ -170,32 +194,18 @@ impl Netfilter for NodeNetfilter {
 }
 
 impl Observer for NodeNetfilter {
-    fn sets(&self, table: &str) -> Result<Vec<Set>, Failure> {
-        Ok(Self::dump(nft::MSG_GETSET, nft::FAMILY_INET, Some(table))?
-            .into_iter()
-            .filter_map(|dumped| match dumped {
-                Dumped::Set { table: owner, set } if owner == table => Some(set),
-                _ => None,
-            })
-            .collect())
-    }
-
     fn elements(&self, table: &str, set: &str) -> Result<Vec<Element>, Failure> {
-        let dumped = Self::ask(|seq| nft::elements_request(nft::FAMILY_INET, seq, table, set))?;
-        Ok(dumped
-            .into_iter()
-            .filter_map(|dumped| match dumped {
-                Dumped::Elements(elements) => Some(elements),
-                _ => None,
-            })
-            .flatten()
-            .collect())
+        Self::set_elements(nft::FAMILY_INET, table, set)
     }
 }
 
 #[cfg(test)]
 #[path = "kernel_observe_tests.rs"]
 mod observe_tests;
+
+#[cfg(test)]
+#[path = "kernel_emergency_tests.rs"]
+mod emergency_tests;
 
 #[cfg(test)]
 mod tests {
@@ -227,6 +237,7 @@ mod tests {
                 source: "2001:db8::/64".into(),
             }],
             policy,
+            emergency: None,
         };
         let (input, forward) = rules::table_rules(&firewall.rules);
         let mut changed =

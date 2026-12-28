@@ -219,7 +219,7 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Hub's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Hub's object relay for its own in-bucket's objects
-/// ([`orbit_proto::object`]). A node can request its Instances' AI Router credentials and its own AI router access, and receive committed access updates.
+/// ([`orbit_proto::object`]). A node can ask the Hub to confirm its firewall ([`orbit_proto::firewall::confirm`]) and request its Instances' AI Router credentials and its own AI router access, and receive committed access updates.
 /// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
@@ -238,6 +238,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::conn::observation_subject(prefix, node),
         orbit_proto::conn::inventory_subject(prefix, node),
         orbit_proto::instance_inventory::subject(prefix, node),
+        orbit_proto::firewall::confirm::subject(prefix, node),
         orbit_proto::managed::subject(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
@@ -1998,15 +1999,17 @@ mod unit_tests {
     }
 
     #[test]
-    fn instance_inventory_publish_only_on_the_authenticated_node_subject() {
+    fn a_node_asks_for_its_inventory_and_firewall_only_on_its_own_subjects() {
         for websocket in [false, true] {
             let (publish, subscribe) = node_permissions("alt", "mac", websocket);
-            let inventory = |s: &&String| s.ends_with(".instance_inventory");
-            assert_eq!(
-                publish.iter().filter(inventory).collect::<Vec<_>>(),
-                ["alt.agent.mac.instance_inventory"]
-            );
-            assert!(!subscribe.iter().any(|s| s.ends_with(".instance_inventory")));
+            for endpoint in ["instance_inventory", "firewall_confirm"] {
+                let asks = |s: &&String| s.ends_with(&format!(".{endpoint}"));
+                assert_eq!(
+                    publish.iter().filter(asks).collect::<Vec<_>>(),
+                    [&format!("alt.agent.mac.{endpoint}")]
+                );
+                assert!(!subscribe.iter().any(|s| asks(&s)));
+            }
             assert!(!publish.iter().any(|s| s.starts_with("_INBOX.")));
         }
     }

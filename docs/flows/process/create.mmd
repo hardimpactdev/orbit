@@ -18,13 +18,14 @@ sequenceDiagram
   %%> Optional:
   %%> - `start` defaults to `true` (`false` installs stopped and disabled)
   %%> - `systemd`: `command`, `working_directory`, `environment`, `restart_policy`, `restart_on_deploy`, `required_mount_paths`, `health_check`, `user` (node only; an Instance runs as `www-data`), `tool`
-  %%> - `docker` (node only): pinned `image` (`repository@sha256:<64 hex>`), `environment`, `ports` (TCP), `volumes`, `restart_policy`, `restart_on_deploy`, `health_check`
-  %% deviation: start defaults to true instead of Orbit's false; supports linking a systemd Process to a Tool; Docker requires pinned repository@sha256 digest and runs the image's own command
+  %%> - `docker` (node only): pinned `image` (`repository@sha256:<64 hex>`), `command` (literal arguments in place of the image's `CMD`; left out or `null` keeps the `CMD`), `environment`, `ports` (TCP), `volumes`, `restart_policy`, `restart_on_deploy`, `health_check`
+  %% deviation: start defaults to true instead of Orbit's false; supports linking a systemd Process to a Tool; Docker requires pinned repository@sha256 digest and keeps the image's ENTRYPOINT, with an optional command in place of its CMD
   %% not built yet: production release directory validation
   Note over GW: Validate and record<br/>Process: creating · process.create
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and strict JSON body (`422 validation.failed`)
   %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`), a target node runs Linux (`422 process.platform_unsupported`), and `name` is free (`409 process.name_taken`)
+  %%> - a `docker` `command` is 1 to 64 one-line arguments of at most 4,096 bytes, the first not empty (`422 validation.failed`, also for `[]`), and the node's agent has reported the capability `process.docker_command` (`409 process.docker_command_unsupported`)
   %%> - for an Instance, verifies the Instance is `active` and awake (`409 process.target_inactive`) and waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
   %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder and `environment_file` to `{application}/.env` for an Instance
@@ -72,6 +73,7 @@ sequenceDiagram
         %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, leaving any earlier file alone until the container is created and cleaning up the candidate on failure.
       end
       A->>N: Create and start container<br/>orbit-process-{id}-{name} · labels
+      %%> A `command` becomes the container's `Cmd`, word for word and without a shell. The image's `ENTRYPOINT` is never overridden.
       %%> Creates the container with `orbit.managed`, `orbit.container.kind` (process-confined for a confined container so an older agent refuses to replace it), and `orbit.process.id` labels, mounts, TCP ports, and `restart_policy`. Starts it when `start` is `true`; leaves it stopped when `start` is `false`.
       A->>N: Check container state and health<br/>5 s stability · health_check
       %%> Verifies the container stays running and passes `health_check` and any Docker `HEALTHCHECK` when started.

@@ -365,7 +365,23 @@ async fn single(
     if pull.head.name != branch.name {
         return Err(outside_task());
     }
-    admit(host, reviews, task, &repository, &pull).await
+    let result = admit(host, reviews, task, &repository, &pull).await;
+    match &result {
+        Ok(()) => {
+            reviews.set_admission_refusal(task, None).await?;
+            clear_merge_refused(task).await?;
+        }
+        Err(refusal) if is_permanent_merge_refusal_code(refusal.code) => {
+            reviews
+                .set_admission_refusal(task, Some(refusal.code.to_owned()))
+                .await?;
+            if let Some(head) = Commit::parse(&pull.head.sha) {
+                flag_merge_refused(task, &repository.name, pull.number, &head, refusal).await?;
+            }
+        }
+        Err(_) => {}
+    }
+    result
 }
 
 /// One connection to a Project's repository. A reconciliation pass shares it, so clones share the App bot's account ID
@@ -1092,8 +1108,9 @@ async fn direct_merge(
         .await
     {
         Ok(()) => Ok(()),
-        // A 409 means the expected head changed. Let the next read check its review and CI.
-        Err(Error::Http(status)) if status.is_client_error() && status != StatusCode::CONFLICT => {
+        // A 409 means the expected head changed; 408 and 429 (including local rate-limit shedding)
+        // are transient and should retry rather than permanently holding the head.
+        Err(Error::Http(status)) if is_permanent_direct_merge_status(status) => {
             state::record_dequeue(
                 repository.project,
                 pull.number,
@@ -1101,10 +1118,166 @@ async fn direct_merge(
                 Some(state::DIRECT_MERGE_REFUSED),
             )
             .await?;
-            Err(state::direct_merge_refused(head))
+            let details = mutation_details("direct_merge", &QueueError::from(Error::Http(status)));
+            Err(state::direct_merge_refused(head, Some(details)))
         }
         Err(error) => Err(mutation_error("direct_merge", error)),
     }
+}
+
+/// Transient GraphQL `UNPROCESSABLE` messages that can clear on a later retry without human action.
+const TRANSIENT_UNPROCESSABLE: [&str; 13] = [
+    "checks pending",
+    "status check",
+    "expected head",
+    "head branch was modified",
+    "already in the merge queue",
+    "already queued",
+    "not mergeable",
+    "mergeability",
+    "temporarily",
+    "try again",
+    "in progress",
+    "is pending",
+    "are pending",
+];
+
+/// Whether a GraphQL `enqueuePullRequest` error is a permanent refusal (permission, workflow
+/// scope, branch/repository rule) rather than a transient race or outage that should retry.
+pub(super) fn is_permanent_enqueue_refusal(failure: &QueueError) -> bool {
+    if failure.error != Error::GraphQl {
+        return false;
+    }
+    match failure.kind.as_deref() {
+        Some(kind) if kind.eq_ignore_ascii_case("FORBIDDEN") => true,
+        Some(kind) if kind.eq_ignore_ascii_case("UNPROCESSABLE") => {
+            let Some(message) = failure
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+            else {
+                return false;
+            };
+            let lower = message.to_ascii_lowercase();
+            !TRANSIENT_UNPROCESSABLE
+                .iter()
+                .any(|transient| lower.contains(transient))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an HTTP status from GitHub's direct merge endpoint is a permanent refusal rather than a
+/// transient timeout (`408`), head conflict (`409`), rate limit (`429`), or server error (`5xx`).
+pub(super) fn is_permanent_direct_merge_status(status: StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// Whether `code` is a permanent GitHub merge or merge-queue refusal that should flag `needs_attention`.
+pub(super) fn is_permanent_merge_refusal_code(code: &str) -> bool {
+    matches!(
+        code,
+        "tasks.pr_merge.enqueue_refused" | "tasks.pr_merge.direct_merge_refused"
+    )
+}
+
+/// Formats an actionable attention message for a permanent GitHub merge or merge-queue refusal,
+/// carrying the bounded, redacted GitHub error reason when available.
+pub(super) fn merge_refusal_attention_message(
+    repository: &str,
+    number: u64,
+    head: &Commit,
+    refusal: &Refusal,
+) -> String {
+    let details = refusal.details.as_ref();
+    if refusal.code == "tasks.pr_merge.enqueue_refused" {
+        let reason = details
+            .and_then(|d| d.get("graphql_message"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let kind = details
+            .and_then(|d| d.get("graphql_type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (reason, kind) {
+            (Some(reason), _) => format!(
+                "GitHub refused to enqueue pull request #{number} ({repository}, head {}): {reason}. Fix the repository or GitHub App permission, then push a new commit, reopen the pull request, or merge it manually.",
+                head.as_str()
+            ),
+            (None, Some(kind)) => format!(
+                "GitHub refused to enqueue pull request #{number} ({repository}, head {}) ({kind}). Fix the repository or GitHub App permission, then push a new commit, reopen the pull request, or merge it manually.",
+                head.as_str()
+            ),
+            (None, None) => format!(
+                "GitHub refused to enqueue pull request #{number} ({repository}, head {}). Fix the repository or GitHub App permission, then push a new commit, reopen the pull request, or merge it manually.",
+                head.as_str()
+            ),
+        }
+    } else {
+        let status = details
+            .and_then(|d| d.get("status"))
+            .and_then(serde_json::Value::as_u64);
+        match status {
+            Some(status) => format!(
+                "GitHub refused to merge pull request #{number} ({repository}, head {}) (HTTP {status}). Check branch rules or GitHub App permissions, then push a new commit, reopen the pull request, or merge it manually.",
+                head.as_str()
+            ),
+            None => format!(
+                "GitHub refused to merge pull request #{number} ({repository}, head {}). Check branch rules or GitHub App permissions, then push a new commit, reopen the pull request, or merge it manually.",
+                head.as_str()
+            ),
+        }
+    }
+}
+
+/// Records `AttentionReason::MergeRefused` on `task` when GitHub permanently refused to merge
+/// or enqueue its pull request, preserving any unrelated existing attention flag.
+pub(super) async fn flag_merge_refused(
+    task: i64,
+    repository: &str,
+    number: u64,
+    head: &Commit,
+    refusal: &Refusal,
+) -> HostResult<()> {
+    let existing = crate::tasks::find(task).await?;
+    if let Some(attention) = existing.attention.as_ref() {
+        if attention.reason != crate::model::AttentionReason::MergeRefused {
+            return Ok(());
+        }
+        // Keep the existing detailed GitHub refusal message when a repeat hit comes from the stored hold.
+        if refusal.details.is_none() {
+            return Ok(());
+        }
+    }
+    let message = merge_refusal_attention_message(repository, number, head, refusal);
+    crate::flag_attention(
+        task,
+        crate::model::AttentionReason::MergeRefused,
+        Some(&message),
+    )
+    .await?;
+    crate::park::schedule(task).await;
+    Ok(())
+}
+
+/// Clears `AttentionReason::MergeRefused` on `task` once its hold clears or admission succeeds.
+pub(super) async fn clear_merge_refused(task: i64) -> HostResult<()> {
+    if crate::tasks::find(task)
+        .await?
+        .attention
+        .as_ref()
+        .is_some_and(|attention| attention.reason == crate::model::AttentionReason::MergeRefused)
+    {
+        crate::clear_attention(task).await?;
+    }
+    Ok(())
 }
 
 async fn enqueue(
@@ -1127,7 +1300,12 @@ async fn enqueue(
         Ok(_) => state::release_dequeue(repository.project, pull.number).await,
         Err(failure) if failure.error == Error::GraphQl => {
             // Mergeability can be unknown on the first read or change as the base advances.
-            let current = repository.pull(pull.number).await?;
+            // Use an author-compatible reread so standalone trusted-author PRs reach the permanent
+            // refusal hold instead of failing with `outside_author`.
+            let current = repository.pull_any(pull.number).await?;
+            if current.user.id != pull.user.id || current.user.kind != pull.user.kind {
+                return Err(outside_author());
+            }
             if current.state == "open"
                 && !current.draft
                 && !current.merged
@@ -1143,16 +1321,26 @@ async fn enqueue(
             ) {
                 return Err(merge_queue_unavailable());
             }
+            if is_permanent_enqueue_refusal(&failure) {
+                state::record_dequeue(
+                    repository.project,
+                    pull.number,
+                    &head,
+                    Some(state::ENQUEUE_REFUSED),
+                )
+                .await?;
+                let details = mutation_details("enqueue", &failure);
+                return Err(state::enqueue_refused(&head, Some(details)));
+            }
             Err(mutation_error("enqueue", failure))
         }
         Err(failure) => Err(mutation_error("enqueue", failure)),
     }
 }
 
-fn mutation_error(mutation: &str, failure: impl Into<QueueError>) -> Refusal {
+fn mutation_details(mutation: &str, failure: &QueueError) -> serde_json::Value {
     use serde_json::json;
 
-    let failure = failure.into();
     let mut details = match failure.error {
         Error::GraphQl => {
             let reason = match mutation {
@@ -1165,6 +1353,10 @@ fn mutation_error(mutation: &str, failure: impl Into<QueueError>) -> Refusal {
         Error::Http(status) => {
             let reason = if mutation == "direct_merge" && status == StatusCode::CONFLICT {
                 "head_changed"
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                "rate_limited"
+            } else if status == StatusCode::REQUEST_TIMEOUT {
+                "timeout"
             } else if status.is_server_error() {
                 "server_error"
             } else {
@@ -1176,6 +1368,12 @@ fn mutation_error(mutation: &str, failure: impl Into<QueueError>) -> Refusal {
         _ => json!({"reason": "other"}),
     };
     details["mutation"] = mutation.into();
+    details
+}
+
+fn mutation_error(mutation: &str, failure: impl Into<QueueError>) -> Refusal {
+    let failure = failure.into();
+    let details = mutation_details(mutation, &failure);
     github_error(failure.error).with_details(details)
 }
 
@@ -1695,5 +1893,145 @@ mod tests {
             assert!(ci.green, "{case}");
             assert_eq!(ci.repairs(&evicted.checks), repaired, "{case}");
         }
+    }
+
+    #[test]
+    fn permanent_enqueue_refusal_distinguishes_policy_and_permission_errors_from_transient_ones() {
+        let graphql = |kind: Option<&str>, message: Option<&str>| QueueError {
+            error: Error::GraphQl,
+            kind: kind.map(str::to_owned),
+            message: message.map(str::to_owned),
+        };
+
+        // Permanent refusals: missing workflows permission, repository rules, FORBIDDEN.
+        for case in [
+            graphql(
+                Some("UNPROCESSABLE"),
+                Some(
+                    "Pull request refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission",
+                ),
+            ),
+            graphql(
+                Some("UNPROCESSABLE"),
+                Some("Repository rule violations found: Commits must have verified signatures."),
+            ),
+            graphql(
+                Some("FORBIDDEN"),
+                Some("Resource not accessible by integration"),
+            ),
+            graphql(Some("FORBIDDEN"), None),
+        ] {
+            assert!(
+                is_permanent_enqueue_refusal(&case),
+                "expected permanent: {case:?}"
+            );
+        }
+
+        // Transient / retryable errors stay retried via tasks.pr_merge.github.
+        for case in [
+            graphql(Some("UNPROCESSABLE"), Some("Checks pending. [REDACTED]")),
+            graphql(
+                Some("UNPROCESSABLE"),
+                Some("Required status check \"Required checks\" is expected."),
+            ),
+            graphql(
+                Some("UNPROCESSABLE"),
+                Some("Expected head oid does not match current head."),
+            ),
+            graphql(
+                Some("UNPROCESSABLE"),
+                Some("Pull request is already in the merge queue."),
+            ),
+            graphql(
+                Some("UNPROCESSABLE"),
+                Some("Pull request is not mergeable."),
+            ),
+            graphql(Some("UNPROCESSABLE"), Some("Checks are pending.")),
+            graphql(Some("UNPROCESSABLE"), Some("   ")),
+            graphql(Some("UNPROCESSABLE"), None),
+            graphql(Some("INTERNAL"), Some("Something went wrong")),
+            graphql(Some("RATE_LIMITED"), Some("API rate limit exceeded")),
+            graphql(None, Some("Something went wrong")),
+            QueueError::from(Error::Transport),
+            QueueError::from(Error::Http(StatusCode::BAD_GATEWAY)),
+        ] {
+            assert!(
+                !is_permanent_enqueue_refusal(&case),
+                "expected transient: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_refusal_attention_message_surfaces_github_reason() {
+        let head = Commit::parse(&"a".repeat(40)).unwrap();
+        let details = mutation_details(
+            "enqueue",
+            &QueueError {
+                error: Error::GraphQl,
+                kind: Some("UNPROCESSABLE".into()),
+                message: Some(
+                    "Pull request refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission"
+                        .into(),
+                ),
+            },
+        );
+        let refusal = state::enqueue_refused(&head, Some(details));
+        let msg = merge_refusal_attention_message("hardimpactdev/orbit", 42, &head, &refusal);
+        assert!(msg.contains("pull request #42"), "{msg}");
+        assert!(msg.contains("without workflows permission"), "{msg}");
+        assert!(msg.contains(head.as_str()), "{msg}");
+
+        let direct_details = mutation_details(
+            "direct_merge",
+            &QueueError::from(Error::Http(StatusCode::METHOD_NOT_ALLOWED)),
+        );
+        let direct = state::direct_merge_refused(&head, Some(direct_details));
+        let direct_msg = merge_refusal_attention_message("hardimpactdev/orbit", 42, &head, &direct);
+        assert!(direct_msg.contains("HTTP 405"), "{direct_msg}");
+        assert!(direct_msg.contains("pull request #42"), "{direct_msg}");
+    }
+
+    #[test]
+    fn direct_merge_status_classifies_transient_408_409_429_and_5xx_as_retryable() {
+        for permanent in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(
+                is_permanent_direct_merge_status(permanent),
+                "expected permanent: {permanent}"
+            );
+        }
+        for transient in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::CONFLICT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                !is_permanent_direct_merge_status(transient),
+                "expected transient: {transient}"
+            );
+        }
+
+        let rate_limited = mutation_details(
+            "direct_merge",
+            &QueueError::from(Error::Http(StatusCode::TOO_MANY_REQUESTS)),
+        );
+        assert_eq!(rate_limited["reason"], "rate_limited");
+        assert_eq!(rate_limited["status"], 429);
+
+        let timeout = mutation_details(
+            "direct_merge",
+            &QueueError::from(Error::Http(StatusCode::REQUEST_TIMEOUT)),
+        );
+        assert_eq!(timeout["reason"], "timeout");
+        assert_eq!(timeout["status"], 408);
     }
 }

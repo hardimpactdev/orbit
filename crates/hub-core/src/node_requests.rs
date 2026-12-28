@@ -7,6 +7,7 @@ use std::future::{Future, ready};
 use async_nats::{Client, HeaderMap, Message, Subject, Subscriber};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
+use orbit_proto::firewall::confirm;
 use orbit_proto::{ask, instance_inventory, subject};
 
 /// A request admitted on the authenticated node\'s subject.
@@ -228,6 +229,62 @@ pub fn answer_instance_inventory(state: &crate::AppState) {
     state.asks.on(ask::INSTANCES, answer);
 }
 
+/// Answers the nodes that ask whether their changed firewall still lets them reach the Hub.
+pub async fn register_firewall_confirmation(
+    state: &crate::AppState,
+    ready: &mut crate::ready::ReadySubscribers,
+) -> anyhow::Result<()> {
+    let mut requests =
+        NodeRequests::subscribe(&state.nats, confirm::subject(&state.subject_prefix, "*")).await?;
+    ready.listen("firewall confirmation", async move {
+        // A node puts its former table back when it waits too long, so one slow read holds up no other node.
+        requests
+            .serve(16, |request| async move {
+                let reply = confirmation(&request).await?;
+                request.reply.json(&reply).await
+            })
+            .await;
+    });
+    Ok(())
+}
+
+async fn confirmation(request: &NodeRequest) -> anyhow::Result<confirm::Reply> {
+    let asked: confirm::Request = serde_json::from_slice(&request.payload)
+        .map_err(|_| anyhow::anyhow!("malformed firewall confirmation request"))?;
+    let confirmed = confirm_issued(&request.node, asked)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    confirmed.ok_or_else(|| {
+        anyhow::anyhow!(
+            "node {} holds firewall revision {}, which this Hub never gave out to it",
+            request.node,
+            asked.applied.revision
+        )
+    })
+}
+
+/// The answer to `asked`; none when the Hub never gave that snapshot out to `node`.
+async fn confirm_issued(
+    node: &str,
+    asked: confirm::Request,
+) -> crate::db::Result<Option<confirm::Reply>> {
+    let issued = crate::db::firewall::issued(node, asked.applied).await?;
+    Ok(issued.then(|| asked.confirm(node)))
+}
+
+/// Confirms the nodes' firewalls over the message bus from now on.
+pub fn answer_firewall_confirmation(state: &crate::AppState) {
+    let answer = async |node: String, payload: Bytes| {
+        let asked: confirm::Request = crate::asks::read(&payload)?;
+        let confirmed = confirm_issued(&node, asked).await?;
+        confirmed.ok_or_else(|| {
+            let why = "the Hub never gave this firewall snapshot out to the node";
+            crate::asks::Failure::from(crate::asks::Refusal::new(crate::asks::DENIED, why))
+        })
+    };
+    state.asks.on(ask::FIREWALL_CONFIRM, answer);
+}
+
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn test_message(subject: String, reply: Option<&str>, payload: Vec<u8>) -> Message {
     Message {
@@ -437,6 +494,101 @@ mod tests {
                 .to_string()
                 .contains("synthetic-secret")
         );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_firewall_is_confirmed_only_for_a_revision_issued_to_that_node(
+        app: laravel::Application,
+    ) {
+        use orbit_proto::firewall::{Snapshot, TransportPorts};
+        use std::num::NonZeroU16;
+
+        let state = crate::testing::state(&app).await;
+        for node in ["a", "b"] {
+            crate::db::insert_node(node, "host", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            crate::db::set_nats_key(node, &format!("fixture-{node}"))
+                .await
+                .unwrap();
+        }
+        let applied = |revision, port| {
+            let ports = TransportPorts::bootstrap(NonZeroU16::new(port).unwrap());
+            Snapshot::new(revision, Vec::new(), ports, Vec::new()).applied()
+        };
+        for (revision, port) in [(1, 4251), (2, 4252)] {
+            crate::db::firewall::number("a", applied(revision, port), None)
+                .await
+                .unwrap();
+        }
+        answer_firewall_confirmation(&state);
+        // Over both transports alike. The bus says why it has no answer.
+        let over_bus = async |node: &str, asked: confirm::Request| {
+            let payload = serde_json::to_vec(&asked).unwrap();
+            let answer = state.asks.test_ask(ask::FIREWALL_CONFIRM, node, payload);
+            let answer = answer.await.map_err(|refusal| refusal.code)?;
+            Ok::<_, String>(asked.confirmed_by(node, &answer))
+        };
+        let answer = async |node: &str, applied| {
+            let asked = confirm::Request::fresh(applied);
+            let bus = over_bus(node, asked).await;
+            let message = test_message(
+                confirm::subject("alt", node),
+                Some(&format!("_INBOX.{node}.abc")),
+                serde_json::to_vec(&asked).unwrap(),
+            );
+            let mut requests =
+                NodeRequests::fixture(&state.nats, confirm::subject("alt", "*"), [message]);
+            let request = requests.next().await.unwrap();
+            let reply = confirmation(&request).await.ok();
+            let confirmed =
+                reply.map(|reply| asked.confirmed_by(node, &serde_json::to_vec(&reply).unwrap()));
+            assert_eq!(bus.as_ref().ok().copied(), confirmed, "{bus:?}");
+            confirmed
+        };
+        // The one it holds after it put a newer one back counts as well.
+        assert_eq!(answer("a", applied(2, 4252)).await, Some(true));
+        assert_eq!(answer("a", applied(1, 4251)).await, Some(true));
+        // Another node's, one never given out, and a number with other content get no answer.
+        assert_eq!(answer("b", applied(2, 4252)).await, None);
+        assert_eq!(answer("a", applied(3, 4252)).await, None);
+        assert_eq!(answer("a", applied(2, 4251)).await, None);
+        assert_eq!(answer("a", applied(u64::MAX, 4252)).await, None);
+        let foreign = over_bus("b", confirm::Request::fresh(applied(2, 4252))).await;
+        assert_eq!(foreign, Err(crate::asks::DENIED.to_owned()));
+        let malformed = state
+            .asks
+            .test_ask(ask::FIREWALL_CONFIRM, "a", "synthetic-secret");
+        assert_eq!(malformed.await.unwrap_err().code, crate::asks::INVALID);
+        // A Hub rolled back to an earlier release numbers a snapshot without this table. It counts all the same, also
+        // once the next one replaced it.
+        let digest = applied(3, 4253).digest.to_string();
+        crate::db::sql(
+            "UPDATE nodes SET firewall_revision = 3, firewall_digest = ?1 WHERE name = 'a'",
+        )
+        .unwrap()
+        .bind(digest)
+        .update()
+        .await
+        .unwrap();
+        assert_eq!(answer("a", applied(3, 4253)).await, Some(true));
+        crate::db::firewall::number("a", applied(4, 4254), None)
+            .await
+            .unwrap();
+        assert_eq!(answer("a", applied(3, 4253)).await, Some(true));
+        // A node this far behind has to take a newer one first.
+        crate::db::firewall::number("a", applied(150, 4255), None)
+            .await
+            .unwrap();
+        assert_eq!(answer("a", applied(4, 4254)).await, None);
+        assert_eq!(answer("a", applied(150, 4255)).await, Some(true));
+        // Nor does a node that is no longer enrolled.
+        crate::db::sql("UPDATE nodes SET nats_key = NULL WHERE name = 'a'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        assert_eq!(answer("a", applied(150, 4255)).await, None);
     }
 
     fn invalid_requests() -> Vec<Message> {

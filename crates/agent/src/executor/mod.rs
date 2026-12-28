@@ -137,7 +137,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::BULK_RELEASE => bulk::release(ctx, &req.params),
         action::PING => ping::ping(ctx, &req.params).map_err(ActionError::from),
         action::ROLE_ADD => role::add(ctx, &req.params),
-        action::ROLE_REMOVE => role::remove(ctx, &req.params).map_err(ActionError::from),
+        action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => {
             node_remove::node_remove(ctx, &req.params).map_err(ActionError::from)
         }
@@ -294,8 +294,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::TOOL_MANAGER_LIST => {
             crate::observer::tool_manager_list(ctx, &req.params).map_err(ActionError::from)
         }
-        action::VPN_CONVERGE => vpn::converge(ctx, &req.params).map_err(ActionError::from),
-        action::DNS_CONVERGE => roles::dns::converge(ctx, &req.params).map_err(ActionError::from),
+        action::VPN_CONVERGE => vpn::converge(ctx, &req.params),
+        action::DNS_CONVERGE => roles::dns::converge(ctx, &req.params),
         action::NODE_WIREGUARD_CONVERGE => {
             vpn::node_converge(ctx, &req.params).map_err(ActionError::from)
         }

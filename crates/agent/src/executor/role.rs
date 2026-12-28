@@ -275,13 +275,16 @@ pub fn seed_role_settings_if_missing(
 /// Hub's enrollment sends none) it starts nothing and the role is recorded; the Orbit Agent never serves port 53.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     super::bulk::pin_hub_key(ctx, params)?;
-    add_with(ctx, params, super::firewall::sync)
+    let role = role_param(params)?;
+    add_with(ctx, params, |settings, sent| {
+        super::firewall::sync(settings, sent, role)
+    })
 }
 
 fn add_with(
     ctx: &Context,
     params: &Value,
-    sync_firewall: impl FnOnce(&Settings, &super::firewall::Sent) -> Result<(), String>,
+    sync_firewall: impl FnOnce(&Settings, &super::firewall::Sent) -> Result<(), ActionError>,
 ) -> Result<Value, ActionError> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
@@ -294,6 +297,7 @@ fn add_with(
     let mail = parse_mail_target(params)?;
     let provider_clis = parse_provider_clis(params)?;
     let _lock = lock(&ctx.roles)?;
+    let order = super::firewall::RoleOrder::begin(&ctx.roles)?;
     adopt_name(&ctx.roles, role)?;
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
@@ -355,6 +359,7 @@ fn add_with(
     if let Some(mail) = mail {
         out["mail"] = mail;
     }
+    order.done();
     Ok(out)
 }
 
@@ -455,15 +460,16 @@ fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
 ///
 /// The Hub's role goes under whichever name the node recorded it ([`adopt_name`]): a rename the Hub did not see finish
 /// leaves the node the other name, and the Hub never sends this order for a rename.
-pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn remove(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let role = role_param(params)?;
-    let firewall = super::firewall::Sent::of(params).map_err(|error| error.to_string())?;
+    let firewall = super::firewall::Sent::of(params)?;
     let purge = match &params["purge"] {
         Value::Null => false,
         Value::Bool(b) => *b,
         _ => return Err("params.purge must be a boolean".into()),
     };
     let _lock = lock(&ctx.roles)?;
+    let order = super::firewall::RoleOrder::begin(&ctx.roles)?;
     adopt_name(&ctx.roles, role)?;
     let s = &ctx.roles.effective();
     let remaining = installed_roles(&s.role_marks())
@@ -493,7 +499,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     match fs::remove_file(&mark) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("forget role {role}: {e}")),
+        Err(e) => return Err(format!("forget role {role}: {e}").into()),
     }
     if role == "app-dev" {
         roles::ai_forwarder::disable(ctx)?;
@@ -504,13 +510,14 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     } else {
         None
     };
-    super::firewall::sync(s, &firewall)?;
+    super::firewall::sync(s, &firewall, role)?;
     let mut out = report(role, "removed", steps);
     if let Some(vpn) = vpn {
         out["vpn"] = vpn;
     }
     out["purged"] = json!(purge);
     out["kept_for"] = json!(remaining);
+    order.done();
     Ok(out)
 }
 
@@ -532,6 +539,17 @@ pub fn lock(s: &roles::Settings) -> Result<orbit_host::FileLock, String> {
     let path = format!("{}/roles.lock", s.state);
     orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &path, orbit_host::LOCK_WAIT)
         .map_err(|f| format!("{}: {}", f.code, f.detail))
+}
+
+/// The node's role lock when no order holds it.
+pub fn try_lock(s: &roles::Settings) -> Result<Option<orbit_host::FileLock>, String> {
+    let path = format!("{}/roles.lock", s.state);
+    let wait = std::time::Duration::ZERO;
+    match orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &path, wait) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(failure) if failure.code == "host.lock_busy" => Ok(None),
+        Err(failure) => Err(format!("{}: {}", failure.code, failure.detail)),
+    }
 }
 
 fn report(role: &str, done: &str, steps: Vec<Value>) -> Value {

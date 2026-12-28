@@ -2,7 +2,13 @@
 //! rules) on shared hosts where an external active `ufw` owns host policy, and lists every rule for the audit. Never
 //! touches rules Orbit did not create.
 
-use std::{collections::BTreeSet, io, net::Ipv4Addr, num::NonZeroU16, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    net::Ipv4Addr,
+    num::NonZeroU16,
+    time::{Duration, Instant},
+};
 
 use orbit_command::{BoundedCommand, Error};
 use orbit_proto::firewall::{
@@ -110,19 +116,35 @@ pub struct ClusterLanSync {
     pub changed: bool,
     /// Diagnostics for desired rules skipped because an existing unowned UFW deny/reject rule matches.
     pub diagnostics: Vec<String>,
+    /// Orbit's own rules that were not asked for and stay after [`ClusterLanStep::Add`].
+    pub stale: Vec<ClusterLanAllow>,
 }
 
-/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, adding missing rules and deleting only stale
-/// rules tagged for `prefix`. Never touches or takes over rules Orbit did not create: an existing unowned matching
-/// allow is left as-is, and an existing unowned matching deny/reject is left as-is and reported in `diagnostics`.
+/// What a sync does with the rules it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClusterLanStep {
+    /// Adds those that are missing, beside Orbit's other ones, which it names.
+    Add,
+    /// Deletes them. They are Orbit's own, as [`Self::Add`] named them: it reads nothing.
+    Delete,
+}
+
+/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, as `step` says. It deletes only rules tagged for
+/// `prefix`. Never touches or takes over rules Orbit did not create: an existing unowned matching allow is left as-is,
+/// and an existing unowned matching deny/reject is left as-is and reported in `diagnostics`.
+///
+/// All its commands together end by `until`. Without it each has its own limit.
 ///
 /// # Errors
-/// Returns an error for an invalid name prefix or failed UFW command.
+/// Returns an error for an invalid name prefix, a failed UFW command, or one that did not end in time.
 pub fn sync_cluster_lan(
     prefix: &str,
     allows: &[ClusterLanAllow],
+    step: ClusterLanStep,
+    until: Option<Instant>,
 ) -> Result<ClusterLanSync, String> {
-    sync_cluster_lan_with(UFW, prefix, allows).map_err(|err| err.to_string())
+    sync_cluster_lan_with(UFW, prefix, allows, step, until).map_err(|err| err.to_string())
 }
 
 fn cluster_lan_comment(prefix: &str, allow: ClusterLanAllow) -> String {
@@ -274,11 +296,29 @@ fn parse_unowned_cluster_lan(line: &str) -> Option<UnownedRule> {
     })
 }
 
-fn sync_cluster_lan_with(
+/// [`sync_cluster_lan`] with the program `ufw`.
+///
+/// # Errors
+/// As [`sync_cluster_lan`].
+pub fn sync_cluster_lan_with(
     ufw: &str,
     prefix: &str,
     allows: &[ClusterLanAllow],
+    step: ClusterLanStep,
+    until: Option<Instant>,
 ) -> io::Result<ClusterLanSync> {
+    let run = |args: &[&str]| {
+        let left = until.map_or(UFW_LIMIT, |until| {
+            UFW_LIMIT.min(until.saturating_duration_since(Instant::now()))
+        });
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ufw did not finish in time",
+            ));
+        }
+        run_within(ufw, args, left)
+    };
     if !orbit_proto::is_name_prefix(prefix) {
         return Err(io::Error::other(format!("invalid name prefix: {prefix}")));
     }
@@ -287,10 +327,19 @@ fn sync_cluster_lan_with(
         .copied()
         .filter(|allow| allow.source.is_private())
         .collect();
-    if !desired.is_empty() && !status(ufw)? {
+    if step == ClusterLanStep::Delete {
+        for rule in &desired {
+            edit(&run, prefix, *rule, &["--force", "delete", "allow"])?;
+        }
+        return Ok(ClusterLanSync {
+            changed: !desired.is_empty(),
+            ..ClusterLanSync::default()
+        });
+    }
+    if !desired.is_empty() && !run(&["status"])?.map_or(Ok(false), |text| active(&text))? {
         return Ok(ClusterLanSync::default());
     }
-    let Some(added) = run(ufw, &["show", "added"])? else {
+    let Some(added) = run(&["show", "added"])? else {
         return Ok(ClusterLanSync::default());
     };
     let mut owned = BTreeSet::new();
@@ -303,29 +352,6 @@ fn sync_cluster_lan_with(
         }
     }
     let mut out = ClusterLanSync::default();
-    for stale in owned.difference(&desired) {
-        let source = stale.source.to_string();
-        let port = stale.port.to_string();
-        let comment = cluster_lan_comment(prefix, *stale);
-        let args = [
-            "--force",
-            "delete",
-            "allow",
-            "in",
-            "proto",
-            stale.protocol.as_str(),
-            "from",
-            &source,
-            "to",
-            "any",
-            "port",
-            &port,
-            "comment",
-            &comment,
-        ];
-        run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
-        out.changed = true;
-    }
     for rule in desired.difference(&owned) {
         let matching: Vec<UnownedRule> = unowned
             .iter()
@@ -350,27 +376,37 @@ fn sync_cluster_lan_with(
         {
             continue;
         }
-        let source = rule.source.to_string();
-        let port = rule.port.to_string();
-        let comment = cluster_lan_comment(prefix, *rule);
-        let args = [
-            "allow",
-            "in",
-            "proto",
-            rule.protocol.as_str(),
-            "from",
-            &source,
-            "to",
-            "any",
-            "port",
-            &port,
-            "comment",
-            &comment,
-        ];
-        run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
+        edit(&run, prefix, *rule, &["allow"])?;
         out.changed = true;
     }
+    out.stale = owned.difference(&desired).copied().collect();
     Ok(out)
+}
+
+/// Runs `verb` for Orbit's own `rule`.
+fn edit(
+    run: &dyn Fn(&[&str]) -> io::Result<Option<String>>,
+    prefix: &str,
+    rule: ClusterLanAllow,
+    verb: &[&str],
+) -> io::Result<()> {
+    let (source, port) = (rule.source.to_string(), rule.port.to_string());
+    let comment = cluster_lan_comment(prefix, rule);
+    let rule = [
+        "in",
+        "proto",
+        rule.protocol.as_str(),
+        "from",
+        &source,
+        "to",
+        "any",
+        "port",
+        &port,
+        "comment",
+        &comment,
+    ];
+    run(&[verb, &rule].concat())?.ok_or(io::ErrorKind::NotFound)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

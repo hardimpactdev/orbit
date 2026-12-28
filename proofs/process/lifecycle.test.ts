@@ -49,6 +49,7 @@ test(
             invalid("POST", "/processes", { ...systemd, name: "bad-user", user: "root" }),
             invalid("POST", "/processes", { ...systemd, name: "Bad_Name" }),
             invalid("POST", "/processes", { ...docker, name: "bad-tag", image: "alpine:3" }),
+            invalid("POST", "/processes", { ...docker, name: "bad-command", command: [] }),
             // No list of destinations opens them all.
             invalid("POST", "/processes", { ...docker, name: "bad-egress", egress: [{ destination: "0.0.0.0/0", protocol: "tcp", port: 443 }] }),
             invalid("POST", "/processes", { ...docker, name: "bad-egress", egress: null }),

@@ -133,8 +133,8 @@ fn audit_flows_carry_interface_and_path() {
             key: vec![
                 10, 44, 0, last, 10, 44, 0, 1, protocol, 0, 0, 0, high, low, 0, 0,
             ],
-            packets: u64::from(last),
-            expires_ms: days_left * day,
+            packets: Some(u64::from(last)),
+            expires_ms: Some(days_left * day),
         }
     };
     *kernel.elements.borrow_mut() = vec![

@@ -2,7 +2,7 @@
 //! and the dumps the executor reads back.
 //!
 //! It follows the kernel UAPI headers `linux/netfilter/nf_tables.h` (`NFT_MSG_*`, `NFTA_*`, `NFT_META_*`, `NFT_CT_*`,
-//! `NFT_PAYLOAD_*`, `NFT_REG*`, `NFT_SET_*`, `NFT_DYNSET_*`, `NFT_CMP_*`), `linux/netfilter/nfnetlink.h` (`NFNL_SUBSYS_NFTABLES`,
+//! `NFT_PAYLOAD_*`, `NFT_REG*`, `NFT_SET_*`, `NFT_DYNSET_*`, `NFT_LOOKUP_*`, `NFT_CMP_*`), `linux/netfilter/nfnetlink.h` (`NFNL_SUBSYS_NFTABLES`,
 //! `NFNL_MSG_BATCH_*`), `linux/netfilter.h` (`NF_DROP`, `NF_ACCEPT`, `NF_INET_*`, `NFPROTO_*`) and
 //! `linux/netfilter/nf_conntrack_common.h` (`IP_CT_*` state bits, `IPS_DST_NAT`). The comment encoding is libnftnl's
 //! user-data TLV layout (type, length, value), so `nft list` shows Orbit's comments; no library code is copied.
@@ -75,17 +75,27 @@ const SET_KEY_LEN: u16 = 5;
 const SET_DESC: u16 = 9;
 const SET_ID: u16 = 10;
 const SET_TIMEOUT: u16 = 11;
+const SET_USERDATA: u16 = 13;
 const SET_DESC_SIZE: u16 = 1;
 const ELEMENTS_TABLE: u16 = 1;
 const ELEMENTS_SET: u16 = 2;
 const ELEMENTS_LIST: u16 = 3;
 const ELEMENT_KEY: u16 = 1;
+const ELEMENT_TIMEOUT: u16 = 4;
 const ELEMENT_EXPIRATION: u16 = 5;
 const ELEMENT_EXPR: u16 = 7;
+/// `NFT_SET_TIMEOUT`: elements expire.
+const SET_TIMED: u32 = 0x10;
 /// `NFT_SET_TIMEOUT | NFT_SET_EVAL`: elements expire, and rules add them.
-const SET_DYNAMIC: u32 = 0x10 | 0x20;
+const SET_DYNAMIC: u32 = SET_TIMED | 0x20;
 /// `NFT_DYNSET_OP_UPDATE`: add the element, or restart the timeout of the one that is there.
 const DYNSET_UPDATE: u32 = 1;
+
+/// `nft`'s number for an interface name as a set's key.
+pub(crate) const TYPE_IFNAME: u32 = 41;
+/// libnftnl's user-data TLV that says a set's keys are in host byte order (type 0, `BYTEORDER_HOST_ENDIAN`). Without it
+/// `nft list` shows an interface name as nothing.
+const HOST_ORDER: [u8; 2] = [0, 4];
 
 /// `NFT_REG_VERDICT`.
 pub const REG_VERDICT: u32 = 0;
@@ -247,6 +257,13 @@ pub enum Expr {
         /// The first register of the key.
         key: u32,
     },
+    /// `lookup`: ends the rule unless the value that starts at register `key` is an element of a [`Set`].
+    Lookup {
+        /// The set's name.
+        set: String,
+        /// The first register of the key.
+        key: u32,
+    },
     /// `immediate` into the verdict register.
     Verdict(Verdict),
     /// An expression this crate does not write, read back by its name.
@@ -287,7 +304,8 @@ pub struct Rule {
     pub exprs: Vec<Expr>,
 }
 
-/// A set that rules fill with [`Expr::Record`]: each element has its own counter and expires.
+/// A set whose elements expire. Rules fill it with [`Expr::Record`], each element with its own counter, or the agent
+/// does ([`Ruleset::elements`]) and rules read it with [`Expr::Lookup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Set {
     /// The name.
@@ -296,21 +314,23 @@ pub struct Set {
     pub key_type: u32,
     /// The key's length in bytes.
     pub key_len: u32,
-    /// The most elements it holds.
+    /// The most elements it holds; 0 for no limit.
     pub size: u32,
-    /// How long an element lives after its last packet, in milliseconds.
+    /// How long an element lives after its last packet, in milliseconds; 0 where each element brings its own.
     pub timeout_ms: u64,
+    /// Whether rules fill it.
+    pub dynamic: bool,
 }
 
-/// One live element of a [`Set`].
+/// One element of a [`Set`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
     /// The key's bytes.
     pub key: Vec<u8>,
-    /// The packets its counter holds.
-    pub packets: u64,
-    /// The time left until it expires, in milliseconds.
-    pub expires_ms: u64,
+    /// The packets its counter holds, when it has one.
+    pub packets: Option<u64>,
+    /// The time left until it expires, in milliseconds. None for one that stays, which Orbit never adds.
+    pub expires_ms: Option<u64>,
 }
 
 /// A whole table: its name, its comment (which carries the policy's identity), sets, chains and rules in order.
@@ -320,8 +340,10 @@ pub struct Ruleset {
     pub table: String,
     /// The table comment.
     pub comment: String,
-    /// Sets its rules fill.
+    /// Its sets.
     pub sets: Vec<Set>,
+    /// The elements it is loaded with, each with the name of its set.
+    pub elements: Vec<(String, Element)>,
     /// Chains, in creation order.
     pub chains: Vec<Chain>,
     /// Rules, in order within each chain.
@@ -378,6 +400,7 @@ fn expr(w: &mut Writer, e: &Expr) {
         Expr::Ct { .. } => "ct",
         Expr::Counter => "counter",
         Expr::Record { .. } => "dynset",
+        Expr::Lookup { .. } => "lookup",
         Expr::Verdict(_) => "immediate",
         Expr::Other(name) => name.as_str(),
     };
@@ -453,6 +476,11 @@ fn expr(w: &mut Writer, e: &Expr) {
             w.close();
             w.close();
         }
+        // NFTA_LOOKUP_SET 1, SREG 2.
+        Expr::Lookup { set, key } => {
+            w.string(1, set);
+            w.be32(2, *key);
+        }
         Expr::Verdict(verdict) => {
             w.be32(1, REG_VERDICT);
             w.open(2);
@@ -525,13 +553,40 @@ pub(crate) fn replace_family(
             );
             w.string(SET_TABLE, table);
             w.string(SET_NAME, &set.name);
-            w.be32(SET_FLAGS, SET_DYNAMIC);
+            w.be32(SET_FLAGS, if set.dynamic { SET_DYNAMIC } else { SET_TIMED });
             w.be32(SET_KEY_TYPE, set.key_type);
             w.be32(SET_KEY_LEN, set.key_len);
             w.be32(SET_ID, id);
-            w.be64(SET_TIMEOUT, set.timeout_ms);
-            w.open(SET_DESC);
-            w.be32(SET_DESC_SIZE, set.size);
+            if set.timeout_ms > 0 {
+                w.be64(SET_TIMEOUT, set.timeout_ms);
+            }
+            if set.size > 0 {
+                w.open(SET_DESC);
+                w.be32(SET_DESC_SIZE, set.size);
+                w.close();
+            }
+            if set.key_type == TYPE_IFNAME {
+                let order = [&HOST_ORDER[..], &1u32.to_ne_bytes()].concat();
+                w.bytes(SET_USERDATA, &order);
+            }
+            w.end();
+        }
+        for (set, element) in &ruleset.elements {
+            w.begin(
+                SUBSYS | MSG_NEWSETELEM,
+                nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
+                next(),
+                &nfgen(family, 0),
+            );
+            w.string(ELEMENTS_TABLE, table);
+            w.string(ELEMENTS_SET, set);
+            w.open(ELEMENTS_LIST);
+            w.open(LIST_ELEM);
+            data(&mut w, ELEMENT_KEY, &element.key);
+            if let Some(left) = element.expires_ms {
+                w.be64(ELEMENT_TIMEOUT, left);
+            }
+            w.close();
             w.close();
             w.end();
         }
@@ -645,7 +700,7 @@ pub enum Dumped {
         /// The expressions, in order.
         exprs: Vec<Expr>,
     },
-    /// A set that rules fill, and the table that owns it.
+    /// A set whose elements expire, and the table that owns it.
     Set {
         /// The table.
         table: String,
@@ -656,25 +711,28 @@ pub enum Dumped {
     Elements(Vec<Element>),
 }
 
-/// One element as the kernel dumps it. Every element of a [`Set`] has a key, a counter and an expiry.
+/// One element as the kernel dumps it.
 fn element(attrs: &[(u16, &[u8])]) -> Result<Element, &'static str> {
-    let counter = nl::attrs(nl::find(attrs, ELEMENT_EXPR).ok_or("a set element has no counter")?)?;
-    if nl::find(&counter, EXPR_NAME)
-        .and_then(nl::string)
-        .as_deref()
-        != Some("counter")
-    {
-        return Err("a set element has another expression than a counter");
-    }
-    let counter = nl::attrs(nl::find(&counter, EXPR_DATA).unwrap_or_default())?;
+    let packets = nl::find(attrs, ELEMENT_EXPR)
+        .map(|counter| {
+            let counter = nl::attrs(counter)?;
+            if nl::find(&counter, EXPR_NAME)
+                .and_then(nl::string)
+                .as_deref()
+                != Some("counter")
+            {
+                return Err("a set element has another expression than a counter");
+            }
+            let counter = nl::attrs(nl::find(&counter, EXPR_DATA).unwrap_or_default())?;
+            nl::find(&counter, 2)
+                .and_then(nl::be64)
+                .ok_or("a set element's counter has no packets")
+        })
+        .transpose()?;
     Ok(Element {
         key: data_value(attrs, ELEMENT_KEY)?,
-        packets: nl::find(&counter, 2)
-            .and_then(nl::be64)
-            .ok_or("a set element's counter has no packets")?,
-        expires_ms: nl::find(attrs, ELEMENT_EXPIRATION)
-            .and_then(nl::be64)
-            .ok_or("a set element has no expiry")?,
+        packets,
+        expires_ms: nl::find(attrs, ELEMENT_EXPIRATION).and_then(nl::be64),
     })
 }
 
@@ -790,6 +848,11 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
                 key: reg(4),
             }
         }
+        // NFTA_LOOKUP_DREG 3 and FLAGS 5 are a map's and an inverted lookup.
+        "lookup" if nl::find(data, 3).is_none() && num(5) == 0 => Expr::Lookup {
+            set: nl::find(data, 1).and_then(nl::string).unwrap_or_default(),
+            key: reg(2),
+        },
         "immediate" if num(1) == REG_VERDICT => {
             let nested = nl::attrs(nl::find(data, 2).unwrap_or_default())?;
             let verdict = nl::attrs(nl::find(&nested, DATA_VERDICT).unwrap_or_default())?;
@@ -880,7 +943,7 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
         MSG_NEWSET => {
             let num = |kind| nl::find(&attrs, kind).and_then(nl::be32).unwrap_or(0);
             let desc = nl::attrs(nl::find(&attrs, SET_DESC).unwrap_or_default())?;
-            (num(SET_FLAGS) == SET_DYNAMIC).then(|| Dumped::Set {
+            matches!(num(SET_FLAGS), SET_TIMED | SET_DYNAMIC).then(|| Dumped::Set {
                 table: text(SET_TABLE),
                 set: Set {
                     name: text(SET_NAME),
@@ -892,6 +955,7 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
                     timeout_ms: nl::find(&attrs, SET_TIMEOUT)
                         .and_then(nl::be64)
                         .unwrap_or(0),
+                    dynamic: num(SET_FLAGS) == SET_DYNAMIC,
                 },
             })
         }
@@ -1017,6 +1081,7 @@ mod tests {
             table: "t".into(),
             comment: "c".into(),
             sets: Vec::new(),
+            elements: Vec::new(),
             chains: vec![Chain {
                 name: "input".into(),
                 base: Some((Hook::INPUT, 0, true)),
@@ -1163,44 +1228,88 @@ mod tests {
     }
 
     #[test]
-    fn a_set_and_the_rule_that_fills_it_round_trip() {
+    fn sets_their_elements_and_the_rules_that_name_them_round_trip() {
+        let rule = |expr| Rule {
+            chain: "input".into(),
+            comment: "r".into(),
+            exprs: vec![expr],
+        };
         let ruleset = Ruleset {
             table: "t".into(),
             comment: "c".into(),
-            sets: vec![Set {
-                name: "flows".into(),
-                key_type: 0x1c_730d,
-                key_len: 16,
-                size: 1024,
-                timeout_ms: 2_592_000_000,
-            }],
+            sets: vec![
+                Set {
+                    name: "flows".into(),
+                    key_type: 0x1c_730d,
+                    key_len: 16,
+                    size: 1024,
+                    timeout_ms: 2_592_000_000,
+                    dynamic: true,
+                },
+                Set {
+                    name: "ports".into(),
+                    key_type: 13,
+                    key_len: 2,
+                    size: 0,
+                    timeout_ms: 0,
+                    dynamic: false,
+                },
+            ],
+            elements: vec![(
+                "ports".into(),
+                Element {
+                    key: vec![0, 22],
+                    packets: None,
+                    expires_ms: Some(90_000),
+                },
+            )],
             chains: Vec::new(),
-            rules: vec![Rule {
-                chain: "input".into(),
-                comment: "r".into(),
-                exprs: vec![Expr::Record {
+            rules: vec![
+                rule(Expr::Record {
                     set: "flows".into(),
                     key: REG32,
-                }],
-            }],
+                }),
+                rule(Expr::Lookup {
+                    set: "ports".into(),
+                    key: REG32,
+                }),
+            ],
         };
         let (buf, _) = replace_batch("t", Some(&ruleset), 1);
-        let read: Vec<_> = nl::messages(&buf)
-            .unwrap()
-            .into_iter()
-            .filter_map(|m| match parse(m.kind, m.payload).unwrap()? {
-                Dumped::Set { table, set } => Some((table, Ok(set))),
-                Dumped::Rule { table, exprs, .. } => Some((table, Err(exprs))),
-                _ => None,
+        let messages = nl::messages(&buf).unwrap();
+        let read: Vec<_> = messages
+            .iter()
+            .filter_map(|m| parse(m.kind, m.payload).unwrap())
+            .filter(|dumped| matches!(dumped, Dumped::Set { .. } | Dumped::Rule { .. }))
+            .map(|dumped| match dumped {
+                Dumped::Set { table, set } => (table, Ok(set)),
+                Dumped::Rule { table, exprs, .. } => (table, Err(exprs)),
+                _ => unreachable!(),
             })
             .collect();
+        let t = || "t".to_owned();
         assert_eq!(
             read,
             [
-                ("t".to_owned(), Ok(ruleset.sets[0].clone())),
-                ("t".to_owned(), Err(ruleset.rules[0].exprs.clone())),
+                (t(), Ok(ruleset.sets[0].clone())),
+                (t(), Ok(ruleset.sets[1].clone())),
+                (t(), Err(ruleset.rules[0].exprs.clone())),
+                (t(), Err(ruleset.rules[1].exprs.clone())),
             ],
             "a set comes before the rule that names it"
+        );
+        // The element is sent with its timeout. A dump answers with what is left of it.
+        let sent = messages
+            .iter()
+            .find(|m| m.kind == SUBSYS | MSG_NEWSETELEM)
+            .unwrap();
+        let attrs = nl::attrs(&sent.payload[4..]).unwrap();
+        let list = nl::attrs(nl::find(&attrs, ELEMENTS_LIST).unwrap()).unwrap();
+        let element = nl::attrs(list[0].1).unwrap();
+        assert_eq!(data_value(&element, ELEMENT_KEY).unwrap(), [0, 22]);
+        assert_eq!(
+            nl::find(&element, ELEMENT_TIMEOUT).and_then(nl::be64),
+            Some(90_000)
         );
     }
 
@@ -1218,10 +1327,10 @@ mod tests {
             w.string(EXPR_NAME, "counter");
             w.open(EXPR_DATA);
             w.be64(1, 999);
-            w.be64(2, element.packets);
+            w.be64(2, element.packets.unwrap());
             w.close();
             w.close();
-            w.be64(ELEMENT_EXPIRATION, element.expires_ms);
+            w.be64(ELEMENT_EXPIRATION, element.expires_ms.unwrap());
             w.close();
         }
         w.close();
@@ -1234,13 +1343,13 @@ mod tests {
         let elements = [
             Element {
                 key: vec![10, 44, 0, 2, 10, 44, 0, 1, 6, 0, 0, 0, 0x15, 0x38, 0, 0],
-                packets: 7,
-                expires_ms: 2_591_999_000,
+                packets: Some(7),
+                expires_ms: Some(2_591_999_000),
             },
             Element {
                 key: vec![1; 16],
-                packets: u64::MAX,
-                expires_ms: 1,
+                packets: Some(u64::MAX),
+                expires_ms: Some(1),
             },
         ];
         // The elements of one set can span messages.
@@ -1252,11 +1361,17 @@ mod tests {
             collect_dump(|| 5, start).unwrap(),
             elements.map(|element| Dumped::Elements(vec![element]))
         );
-        // An element without a counter is no flow with zero packets.
+        // An element without a counter has no zero packets, and one without an expiry stays.
         let mut bare = Writer::new();
         data(&mut bare, ELEMENT_KEY, &[1; 16]);
-        bare.be64(ELEMENT_EXPIRATION, 1);
-        assert!(element(&nl::attrs(&bare.finish()).unwrap()).is_err());
+        assert_eq!(
+            element(&nl::attrs(&bare.finish()).unwrap()).unwrap(),
+            Element {
+                key: vec![1; 16],
+                packets: None,
+                expires_ms: None,
+            }
+        );
     }
 
     fn table_msg(seq: u32, flags: u16, name: &str) -> Vec<u8> {

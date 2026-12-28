@@ -1,8 +1,8 @@
 //! `firewall.audit`: who reached what over `WireGuard`, and what else lets machines in, read live and changing nothing.
 //!
 //! Every section is read on a thread of its own, all at once and up to [`SECTION_LIMIT`]. One that fails or stalls
-//! becomes an error of that section alone. Only the policy table is read under the firewall lock: a change to it is
-//! several steps, while `ufw`, Docker and procfs can take seconds that no firewall change should wait for.
+//! becomes an error of that section alone. Nothing here takes the firewall's turn: a change can wait for the Hub, and the
+//! kernel replaces a table in one step.
 //!
 //! Text that people or programs chose (rule comments, container and process names, `ufw` lines) is redacted, stripped of
 //! control characters and capped. [`Audit::fit`] cuts the lists to keep the reply small.
@@ -26,7 +26,7 @@ use orbit_proto::firewall::audit::{
     Audit, Flow, Flows, Listener, PublishedPort, RuleCounter, Section, Status,
 };
 
-use super::{HostFirewall, LOCK, listeners};
+use super::{HostFirewall, listeners};
 use crate::executor::processes::docker;
 use crate::executor::roles;
 
@@ -163,8 +163,7 @@ fn failed(section: &str, failure: &Failure) -> String {
 
 /// The mode, and the counters of the policy table.
 fn rules<N: Netfilter + Copy>(host: &HostFirewall<'_, N>) -> Rules {
-    let _guard = LOCK.lock().expect("firewall lock is poisoned");
-    let (mode, stored) = match host.load() {
+    let (mode, stored) = match host.held() {
         Ok(stored) => match stored.mode {
             Some(mode) => (mode, stored),
             None => return (None, Section::error("firewall_audit.not_restored")),
@@ -177,7 +176,7 @@ fn rules<N: Netfilter + Copy>(host: &HostFirewall<'_, N>) -> Rules {
     let section = match host.netfilter.read(&super::table(&host.roles.prefix)) {
         Ok(live) if live.present => counters(&live),
         // A shared host has no table until something needs one.
-        Ok(_) => match host.firewall(mode, &stored).plan() {
+        Ok(_) => match host.confirmed_firewall(&stored).plan() {
             Ok((None, _)) => Section::without(Status::Absent),
             Ok((Some(_), _)) => Section::error("firewall_audit.table_missing"),
             Err(failure) => Section::error(failed("rules", &failure)),

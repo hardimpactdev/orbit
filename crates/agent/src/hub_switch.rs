@@ -277,7 +277,7 @@ impl HubTarget {
         let handoff = nats::Handoff::in_state_dir(&roles.state);
         let roles = roles.clone();
         let mut target = Self::new(host, move || {
-            firewall::sync(&roles, &firewall::Sent::Nothing)
+            firewall::moving(&roles, &firewall::Sent::Nothing, |listen| listen())
         });
         target.bootstrap = Some(bootstrap);
         target.broker = Some((nats::Paths::default(), handoff));
@@ -1698,21 +1698,24 @@ mod tests {
                 node.firewall
                     .lock()
                     .unwrap()
-                    .configure(&node.roles, None)
+                    .moving(&node.roles, &firewall::Sent::Nothing, |listen| listen())
                     .unwrap();
                 node
             }
 
             /// The target a fresh process builds, as at each of the daemon's three call sites.
             fn target(&self) -> HubTarget {
-                let (roles, firewall, syncs) = (
+                let (roles, kernel, syncs) = (
                     self.roles.clone(),
                     self.firewall.clone(),
                     self.syncs.clone(),
                 );
                 HubTarget::new(self.vpn.host.clone(), move || {
                     *syncs.lock().unwrap() += 1;
-                    firewall.lock().unwrap().configure(&roles, None)
+                    kernel
+                        .lock()
+                        .unwrap()
+                        .moving(&roles, &firewall::Sent::Nothing, |listen| listen())
                 })
             }
 
@@ -1810,7 +1813,10 @@ mod tests {
             };
             let (roles, firewall) = (node.roles.clone(), node.firewall.clone());
             let target = HubTarget::new(offline, move || {
-                firewall.lock().unwrap().configure(&roles, None)
+                firewall
+                    .lock()
+                    .unwrap()
+                    .moving(&roles, &firewall::Sent::Nothing, |listen| listen())
             });
             let rolled = Stager::new(node.store.clone(), target)
                 .broker_unreachable()

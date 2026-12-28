@@ -62,6 +62,8 @@ A failed Operation's `error` starts with its code:
 | `firewall_rule.conflict`, `firewall_rule.overlap`, `firewall_rule.id_taken`, `firewall_rule.limit` | The node's own rules refused it; `limit` means the node holds 512 rules. |
 | `firewall_rule.allow_unavailable` | An external active firewall controls inbound access on this shared host, so operator `allow` rules are refused. |
 | `firewall_rule.protected_port` | The node refused a `deny` overlapping a WireGuard listen port that the node protects. |
+| `firewall_rule.unconfirmed` | With the changed table the node did not reach the Hub over a new connection within 20 seconds. The former table is loaded again (see [Node firewall](/architecture#keep-a-changed-table-only-when-the-hub-confirms-it)). |
+| `firewall_rule.busy` | Another firewall change on the node did not end within 60 seconds. |
 | `firewall_rule.apply_failed`, `firewall_rule.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
 | `firewall_rule.read_failed`, `firewall_rule.store_failed` | The node could not read its table or save its snapshot. |
 | `firewall_rule.revision_conflict` | The node holds a firewall this Hub never sent it, for example after the Hub was restored from a backup. Run [`node:converge`](/api/node/converge) to replace it with the Hub's rules. |

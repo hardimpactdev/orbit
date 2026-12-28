@@ -32,6 +32,9 @@ pub const WEBSOCKET_APPS: &str = "websocket-apps";
 pub const CONN_INVENTORY: &str = "conn-inventory";
 /// Every Instance the Hub records on the node ([`crate::instance_inventory`]).
 pub const INSTANCES: &str = "instances";
+/// One [`crate::firewall::confirm::Request`]. It proves that the node still reaches the Hub only over a connection that the
+/// node opened after it loaded the table.
+pub const FIREWALL_CONFIRM: &str = "firewall-confirm";
 /// What a Mac's settings should be ([`crate::managed`]).
 pub const MANAGED: &str = "managed";
 /// Whether the node forwards model requests.
@@ -43,7 +46,7 @@ pub const MODEL_CREDENTIAL: &str = "model-credential";
 
 /// The last token of each NATS subject `<prefix>.agent.<node>.<endpoint>` on which a node tells or asks the Hub something,
 /// and what does the same over the bus. The Hub subscribes to no other one, so none can be without its counterpart.
-pub const NODE_ENDPOINTS: [(&str, &[&str]); 13] = [
+pub const NODE_ENDPOINTS: [(&str, &[&str]); 14] = [
     ("progress", &[PROGRESS]),
     ("conn_observations", &[CHAT]),
     ("schedule_runs", &[SCHEDULE_RUN]),
@@ -54,6 +57,7 @@ pub const NODE_ENDPOINTS: [(&str, &[&str]); 13] = [
     ("websocket_apps", &[WEBSOCKET_APPS]),
     ("conn_inventory", &[CONN_INVENTORY]),
     ("instance_inventory", &[INSTANCES]),
+    ("firewall_confirm", &[FIREWALL_CONFIRM]),
     ("managed", &[MANAGED]),
     ("model_forwarding", &[MODEL_FORWARDING]),
     ("model_access", &[MODEL_ACCESS]),

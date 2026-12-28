@@ -69,6 +69,9 @@ pub struct DockerInput {
     pub runtime: String,
     /// `repository@sha256:<64 hex>`: the version.
     pub image: String,
+    /// Literal arguments in place of the image's `CMD`; the image's `ENTRYPOINT` stays.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
     /// Values reach the container only through a root-only file.
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
@@ -115,6 +118,14 @@ impl DockerInput {
             .is_some_and(|g| self.startup.is_some() || !orbit_proto::docker::valid_egress(g))
         {
             return Err(invalid("egress"));
+        }
+        // A startup configuration carries its own command.
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|c| self.startup.is_some() || !orbit_proto::docker::valid_command(c))
+        {
+            return Err(invalid("command"));
         }
         if self.runtime
             != if self.egress.is_some() {
@@ -439,6 +450,10 @@ fn spec_hash(input: &DockerInput, restart: &str) -> String {
         "ports": input.ports,
         "restart": restart,
     });
+    // Only when present, so a container made before this member existed keeps its hash.
+    if let Some(command) = &input.command {
+        canonical["command"] = json!(command);
+    }
     if let Some(egress) = &input.egress {
         canonical["egress"] = json!(egress);
     }
@@ -504,10 +519,10 @@ fn order(
             mounts,
             ports,
             restart,
-            command: input
-                .startup
-                .as_ref()
-                .and_then(|startup| startup.command.clone()),
+            command: match &input.startup {
+                Some(startup) => startup.command.clone(),
+                None => input.command.clone(),
+            },
             files: input
                 .startup
                 .as_ref()
@@ -1132,6 +1147,9 @@ mod tests {
         /// The container's `orbit.process.spec` label, mirroring `orbit_docker::drift`'s label comparison.
         spec: RefCell<Option<String>>,
         parked_spec: RefCell<Option<String>>,
+        /// The container's `Cmd` override, and the parked one's.
+        command: RefCell<Option<Vec<String>>>,
+        parked_command: RefCell<Option<Vec<String>>>,
         /// The container's output, oldest first.
         output: RefCell<Vec<Piece>>,
         /// Health check commands that fail when run (`command[0]` matches).
@@ -1164,6 +1182,8 @@ mod tests {
             *self.0.container.borrow_mut() = back;
             let back_spec = self.0.parked_spec.borrow_mut().take();
             *self.0.spec.borrow_mut() = back_spec;
+            let back_command = self.0.parked_command.borrow_mut().take();
+            *self.0.command.borrow_mut() = back_command;
             Ok(())
         }
     }
@@ -1253,11 +1273,13 @@ mod tests {
             let spec = order.spec.labels.get(SPEC).cloned();
             let before = w.container.borrow_mut().replace(now);
             let before_spec = std::mem::replace(&mut *w.spec.borrow_mut(), spec.clone());
+            let before_command = w.command.replace(order.spec.command);
             match before {
                 Some(b) if b.image == image && before_spec == spec => Ok((0, None)),
                 Some(b) => {
                     *w.parked.borrow_mut() = Some(b);
                     *w.parked_spec.borrow_mut() = before_spec;
+                    *w.parked_command.borrow_mut() = before_command;
                     Ok((1, Some(Box::new(Park(w.clone())))))
                 }
                 None => Ok((1, None)),
@@ -2015,6 +2037,107 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out["outcome"], "unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_must_be_literal_argv_and_never_sits_beside_a_startup() {
+        let with = |command: Value| {
+            let mut params = json!({
+                "process_id": 7, "name": "redis", "runtime": "docker", "image": OLD, "start": true
+            });
+            params["command"] = command;
+            serde_json::from_value::<DockerInput>(params).unwrap()
+        };
+        for good in [
+            json!(["serve"]),
+            json!(["bin/x", "", "--flag"]),
+            json!(null),
+        ] {
+            assert!(with(good.clone()).validate().is_ok(), "{good}");
+        }
+        for bad in [json!([]), json!([""]), json!(["serve", "a\nb"])] {
+            assert_eq!(
+                with(bad.clone()).validate().unwrap_err().code(),
+                "process.invalid",
+                "{bad}"
+            );
+        }
+        let mut managed = with(json!(["serve"]));
+        managed.startup = Some(orbit_proto::docker::DockerStartup {
+            command: None,
+            files: BTreeMap::new(),
+            host_network: false,
+            host_inspection: None,
+            healthcheck_command: None,
+        });
+        assert_eq!(managed.validate().unwrap_err().code(), "process.invalid");
+        managed.command = None;
+        assert!(managed.validate().is_ok());
+    }
+
+    #[test]
+    fn a_command_recreates_the_container_only_when_it_changes_and_comes_back_on_rollback() {
+        let plain = input(OLD);
+        // The hash of this spec from before `command` existed: such a container must not be recreated.
+        assert_eq!(
+            spec_hash(&plain, "unless-stopped"),
+            "c74324997c4844970d1c547329acdf8a06c1790c66445ee2a271a169265fa7ca"
+        );
+        let with = |command: &[&str]| {
+            let mut input = input(OLD);
+            input.command = Some(command.iter().map(|arg| (*arg).to_owned()).collect());
+            input
+        };
+        let ordered = order(&with(&["serve", "$X; `id`"]), "test", false, "orbit").unwrap();
+        assert_eq!(
+            ordered.spec.command.as_deref(),
+            Some(["serve".to_owned(), "$X; `id`".to_owned()].as_slice())
+        );
+        assert_eq!(ordered.spec.entrypoint, None);
+
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        let change = |next: &DockerInput| {
+            update(&engine, &place, next, &Counted::default(), Timing::DEFAULT)
+        };
+        create(&engine, &place, &plain).unwrap();
+        for (next, outcome) in [
+            (with(&["serve"]), "applied"),
+            (with(&["serve"]), "unchanged"),
+            (with(&["serve", "--debug"]), "applied"),
+        ] {
+            assert_eq!(
+                change(&next).unwrap()["outcome"],
+                outcome,
+                "{:?}",
+                next.command
+            );
+            assert_eq!(*world.command.borrow(), next.command);
+        }
+        control(&engine, &prefix, &target("docker"), Control::Restart).unwrap();
+        assert_eq!(
+            change(&with(&["serve", "--debug"])).unwrap()["outcome"],
+            "unchanged"
+        );
+
+        // A command that fails its check goes, and the previous container is back with its own.
+        world.failing_health.borrow_mut().push("redis-cli".into());
+        let error = change(&with(&["wrong"])).unwrap_err();
+        assert_eq!(error.code(), "process.upgrade_rolled_back", "{error}");
+        assert_eq!(*world.command.borrow(), with(&["serve", "--debug"]).command);
+        world.failing_health.borrow_mut().clear();
+
+        // Cleared, the container is the one an order without a command always made.
+        assert_eq!(change(&plain).unwrap()["outcome"], "applied");
+        assert_eq!(*world.command.borrow(), None);
+        assert_eq!(change(&plain).unwrap()["outcome"], "unchanged");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

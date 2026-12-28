@@ -89,6 +89,7 @@ words!(pub AttentionReason {
     NodeOffline = "node_offline",
     UnsavedWork = "unsaved_work",
     BlockerEnded = "blocker_ended",
+    MergeRefused = "merge_refused",
     Unknown = "unknown",
 });
 
@@ -167,6 +168,9 @@ pub enum AttentionReason {
     /// A task in `blocked_by` ended `cancelled` or `failed`, or is gone with its Project: the task keeps waiting until
     /// the blocker is removed from `blocked_by`.
     BlockerEnded,
+    /// GitHub permanently refused to merge or enqueue the pull request (such as a missing GitHub App permission or
+    /// repository rule violation).
+    MergeRefused,
     /// A stored reason this version does not know. Never set, only read.
     Unknown,
 }
