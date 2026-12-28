@@ -140,12 +140,17 @@ async fn failed_job(client: &ActionsClient, workflow: i64, job: &Job) -> Result<
 }
 
 /// Bounded, redacted tail of an unidentified failure's log: up to [`MAX_EXCERPT_LINES`] non-empty
-/// lines and [`MAX_EXCERPT_BYTES`] bytes, stripped of ANSI escapes and credentials.
+/// lines and [`MAX_EXCERPT_BYTES`] bytes. ANSI escapes, timestamps, and control characters are
+/// stripped before credential redaction so no sensitive value can be reconstructed afterwards.
 pub(super) fn diagnostic_excerpt(log: &str) -> Option<String> {
-    let redacted = orbit_redact::redact_credentials(log);
-    let mut lines: Vec<String> = redacted
+    let cleaned = strip_ansi(log)
         .lines()
         .map(clean_excerpt_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let redacted = orbit_redact::redact_credentials(&cleaned);
+    let mut lines: Vec<&str> = redacted
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .rev()
         .take(MAX_EXCERPT_LINES)
@@ -161,6 +166,55 @@ pub(super) fn diagnostic_excerpt(log: &str) -> Option<String> {
     let start = joined.ceil_char_boundary(joined.len() - MAX_EXCERPT_BYTES);
     let tail = &joined[start..];
     (!tail.trim().is_empty()).then(|| tail.to_owned())
+}
+
+/// Drops ANSI CSI and OSC escape sequences before control-character filtering and redaction.
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        out.push_str(&input[copied..i]);
+        i += 1;
+        if i >= bytes.len() {
+            copied = i;
+            break;
+        }
+        match bytes[i] {
+            b'[' => {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b']' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        copied = i;
+    }
+    out.push_str(&input[copied..]);
+    out
 }
 
 fn clean_excerpt_line(line: &str) -> String {

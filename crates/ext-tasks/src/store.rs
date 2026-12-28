@@ -701,6 +701,13 @@ pub(crate) async fn observe_head(task: i64, head: &str) -> Result<bool> {
     Ok(changed)
 }
 
+/// Base branch and concrete checks a task is waiting on during a shared base-branch repair.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct AwaitedBase {
+    pub branch: String,
+    pub checks: Vec<String>,
+}
+
 /// Records which `checks` of base branch `branch` the task waits for, so a read finds the shared repairs that concern it.
 pub(crate) async fn await_base(task: i64, branch: &str, checks: &[&str]) -> Result<()> {
     sql("UPDATE tasks SET base_checks = ?2 WHERE id = ?1")?
@@ -709,6 +716,15 @@ pub(crate) async fn await_base(task: i64, branch: &str, checks: &[&str]) -> Resu
         .statement()
         .await?;
     Ok(())
+}
+
+/// Reads the base branch and checks recorded by [`await_base`], if any.
+pub(crate) async fn awaited_base(task: i64) -> Result<Option<AwaitedBase>> {
+    let raw: Option<String> = sql("SELECT base_checks FROM tasks WHERE id = ?1")?
+        .bind(task)
+        .scalar()
+        .await?;
+    Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
 /// The reserved clone name survives an interrupted create. The ID is set only once the clone is ready.

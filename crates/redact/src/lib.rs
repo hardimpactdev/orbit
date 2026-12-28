@@ -192,6 +192,9 @@ struct Patterns {
     jwt: Regex,
     word: Regex,
     escape: Regex,
+    osc_escape: Regex,
+    cookie_quoted: Regex,
+    cookie_header: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -240,6 +243,14 @@ fn patterns() -> &'static Patterns {
             word: compile(r"(?-u)[A-Za-z0-9]+"),
             // A terminal escape sequence (CSI): colour and cursor codes carry no evidence and would split a token from its margin.
             escape: compile(r"(?-u)\x1b\[[0-?]*[ -/]*[@-~]"),
+            // Operating System Command (OSC) escape sequence, terminated by BEL or ST.
+            osc_escape: compile(r"(?-u)\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"),
+            // Quoted HTTP Cookie / Set-Cookie headers in JSON or structured dumps.
+            cookie_quoted: compile(
+                r#"(?i-u)(["'](?:Set-)?Cookie["']\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,}\r\n]+)"#,
+            ),
+            // Plain HTTP Cookie / Set-Cookie header lines.
+            cookie_header: compile(r"(?i-u)\b((?:Set-)?Cookie)\s*:\s*\S[^\r\n]*"),
         }
     })
 }
@@ -257,6 +268,7 @@ pub fn redact_credentials(text: &str) -> String {
     let p = patterns();
     // Escape sequences go first, so a colour code never shields a token, and none is kept in stored output.
     let stripped = p.escape.replace_all(text.as_bytes(), b"".as_slice());
+    let stripped = p.osc_escape.replace_all(&stripped, b"".as_slice());
     let bytes: &[u8] = &stripped;
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
@@ -269,6 +281,13 @@ pub fn redact_credentials(text: &str) -> String {
     }
     out.extend_from_slice(&bytes[copied..]);
     let text = redact_text(&into_string(out));
+    let cookies = p
+        .cookie_quoted
+        .replace_all(text.as_bytes(), b"${1}\"[REDACTED]\"".as_slice());
+    let cookies = p
+        .cookie_header
+        .replace_all(&cookies, b"${1}: [REDACTED]".as_slice());
+    let text = into_string(cookies.into_owned());
     // A tail cut inside a PEM block holds its end without its start: everything through the last `-----END ...-----` goes.
     match text.rfind("-----END ") {
         Some(end) => {
@@ -1161,5 +1180,44 @@ mod tests {
         assert!(is_valid_property_name("normal_key"));
         assert!(!is_valid_property_name("bad\nkey"));
         assert!(!is_valid_property_name("bad\u{2028}key"));
+    }
+
+    #[test]
+    fn redact_credentials_strips_osc_escapes_and_redacts_cookie_headers() {
+        let input = concat!(
+            "\x1b]0;build-window\x07Cookie: session_id=synthetic_cookie_secret; theme=dark\n",
+            "Set-Cookie: sid=synthetic_set_cookie_secret; HttpOnly; Path=/\n",
+            "{\"Cookie\": \"sid=json_cookie_secret\", \"Set-Cookie\": \"a=json_set_cookie\"}\n",
+            "{'Cookie': 'sid=single_quoted_secret'}\n",
+        );
+        let redacted = redact_credentials(input);
+        assert!(
+            !redacted.contains("\x1b]") && !redacted.contains("build-window"),
+            "{redacted}"
+        );
+        for leaked in [
+            "synthetic_cookie_secret",
+            "synthetic_set_cookie_secret",
+            "json_cookie_secret",
+            "json_set_cookie",
+            "single_quoted_secret",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
+        }
+        assert!(redacted.contains("Cookie: [REDACTED]"), "{redacted}");
+        assert!(redacted.contains("Set-Cookie: [REDACTED]"), "{redacted}");
+        assert!(
+            redacted.contains("\"Cookie\": \"[REDACTED]\""),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("\"Set-Cookie\": \"[REDACTED]\""),
+            "{redacted}"
+        );
+        assert!(redacted.contains("'Cookie': \"[REDACTED]\""), "{redacted}");
+        // Idempotent across repeated calls.
+        assert_eq!(redact_credentials(&redacted), redacted);
+        // `redact_text` keeps its golden contract for non-header cookie identifiers.
+        assert_eq!(redact_text("session_cookie=abc"), "session_cookie=abc");
     }
 }

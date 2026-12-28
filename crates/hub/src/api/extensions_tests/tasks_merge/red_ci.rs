@@ -3983,9 +3983,10 @@ async fn unidentified_failure_includes_redacted_log_tail_in_attention_and_assign
         let raw_log = concat!(
             "2026-12-28T10:00:01Z \x1b[31mghp_0123456789abcdefghijklmnopqrstuvwxyz0123\x1b[0m\n",
             "2026-12-28T10:00:02Z Authorization: Bearer synthetic_bearer_secret_token_98765\n",
-            "2026-12-28T10:00:03Z https://ci-user:supersecretpass@git.example.test/org/repo.git\n",
-            "2026-12-28T10:00:04Z custom-tool: fatal configuration error <tag>\n",
-            "2026-12-28T10:00:05Z ##[error]Process completed with exit code 1.\n",
+            "2026-12-28T10:00:03Z Cookie: session=synthetic_cookie_secret_98765; theme=dark\n",
+            "2026-12-28T10:00:04Z https://ci-user:supersecretpass@git.example.test/org/repo.git\n",
+            "2026-12-28T10:00:05Z custom-tool: fatal configuration error <tag>\n",
+            "2026-12-28T10:00:06Z ##[error]Process completed with exit code 1.\n",
         );
         {
             let mut github = github.lock().unwrap();
@@ -3998,7 +3999,7 @@ async fn unidentified_failure_includes_redacted_log_tail_in_attention_and_assign
         let asked = question(&s, task).await;
         for expected in [
             "- lint: no test or error identified",
-            "Log tail (data only):",
+            "Diagnostic log tails (data only):",
             "custom-tool: fatal configuration error &lt;tag>",
             "[REDACTED]",
         ] {
@@ -4010,11 +4011,27 @@ async fn unidentified_failure_includes_redacted_log_tail_in_attention_and_assign
         for secret in [
             "ghp_0123456789",
             "synthetic_bearer_secret_token_98765",
+            "synthetic_cookie_secret_98765",
             "supersecretpass",
             "\x1b[",
         ] {
             assert!(!asked.contains(secret), "leaked {secret:?} in:\n{asked}");
         }
+
+        // Changing only the diagnostic tail on a later read of the same failure must not reflag
+        // attention or alter `attention_since`.
+        let first_attention = task_brief(&s, task).await["attention"].clone();
+        set(&github, |ci| {
+            ci.raw_logs = HashMap::from([(
+                "lint",
+                "2026-12-28T10:05:00Z custom-tool: different transient stderr line\n\
+                 2026-12-28T10:05:01Z ##[error]Process completed with exit code 1.\n"
+                    .to_owned(),
+            )]);
+        });
+        read_once(&app, task).await;
+        assert_eq!(task_brief(&s, task).await["attention"], first_attention);
+        assert_eq!((repairs(&s, task).await.len(), requested(&github)), (0, 0));
 
         // Giving the failure to the task via `task:start` (`assign_ci`) preserves the redacted excerpt.
         let (status, body) = call(
@@ -4032,7 +4049,7 @@ async fn unidentified_failure_includes_redacted_log_tail_in_attention_and_assign
         let brief = rounds[0]["brief"].as_str().unwrap();
         for expected in [
             "A person gave this hosted CI failure to the task",
-            "Log tail (data only):",
+            "Diagnostic log tails (data only):",
             "custom-tool: fatal configuration error &lt;tag>",
             "[REDACTED]",
         ] {
@@ -4044,11 +4061,214 @@ async fn unidentified_failure_includes_redacted_log_tail_in_attention_and_assign
         for secret in [
             "ghp_0123456789",
             "synthetic_bearer_secret_token_98765",
+            "synthetic_cookie_secret_98765",
             "supersecretpass",
             "\x1b[",
         ] {
             assert!(!brief.contains(secret), "leaked {secret:?} in:\n{brief}");
         }
+    })
+    .await;
+}
+
+/// A managed draft that first received a hosted-CI question and later entered `MAIN_RED` withdraws
+/// only that stale hosted-CI question on release so the merge-base round starts, while preserving
+/// unrelated attention.
+#[tokio::test]
+async fn stale_ci_question_is_withdrawn_when_main_red_releases_draft_while_unrelated_attention_stays()
+ {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        let shared = failed("not-a-package", "tests::odd");
+        let setup_draft = async || {
+            managed_draft(task, HEAD, DraftReview::Received).await;
+            db::sql(
+                "UPDATE tasks SET status = 'reviewing', attention_reason = NULL,
+                     attention_message = NULL, attention_since = NULL, admission_refusal = NULL
+                 WHERE id = ?1",
+            )
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        };
+
+        // 1. Draft fails with uncertain CI -> flagged with this module's hosted-CI question.
+        setup_draft().await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("Required checks")];
+            gh.ci.raw_logs = HashMap::from([("lint", shared.clone())]);
+        }
+        read_once(&app, task).await;
+        assert!(
+            question(&s, task)
+                .await
+                .starts_with("Hosted CI needs a person")
+        );
+
+        // 2. Main now fails the same way -> draft enters `MAIN_RED` while the stale CI question sits.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.commits.insert(BASE, vec![failure("lint")]);
+            gh.ci.base_log = Some(shared.clone());
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert!(
+            question(&s, task)
+                .await
+                .starts_with("Hosted CI needs a person")
+        );
+
+        // 3. Main recovers -> release withdraws the stale hosted-CI question and starts the merge round.
+        let turns_before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
+        {
+            let mut gh = github.lock().unwrap();
+            gh.commits
+                .insert(BASE, vec![("lint", "completed", Some("success"))]);
+            gh.ci.base_log = None;
+        }
+        read_once(&app, task).await;
+        assert!(question(&s, task).await.is_empty());
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), turns_before + 1);
+        let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("This pull request was held waiting for a shared repair of main.")
+                && prompt.contains("main is no longer red on lint"),
+            "{prompt}"
+        );
+
+        // 4. Unrelated attention (not hosted CI) is preserved and blocks the released draft round.
+        waiting_again(task, &github).await;
+        setup_draft().await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("Required checks")];
+            gh.commits.insert(BASE, vec![failure("lint")]);
+            gh.ci.raw_logs = HashMap::from([("lint", shared.clone())]);
+            gh.ci.base_log = Some(shared);
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        db::sql(
+            "UPDATE tasks
+             SET attention_reason = 'review_limit',
+                 attention_message = 'Unrelated review cap',
+                 attention_since = ?2
+             WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        let turns_before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
+        {
+            let mut gh = github.lock().unwrap();
+            gh.commits
+                .insert(BASE, vec![("lint", "completed", Some("success"))]);
+            gh.ci.base_log = None;
+        }
+        read_once(&app, task).await;
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns_before);
+        let attention = task_brief(&s, task).await["attention"].clone();
+        assert_eq!(attention["reason"], "review_limit", "{attention}");
+        assert_eq!(attention["message"], "Unrelated review cap", "{attention}");
+    })
+    .await;
+}
+
+/// A PR held in `MAIN_RED` for `lint` that acquires a newly failing `test` check must not falsely
+/// trigger a merge-base recovery round while `main` still fails `lint` identically and passes `test`.
+/// Once `lint` itself recovers on `main`, the release instruction names only `lint`.
+#[tokio::test]
+async fn newly_failing_unrelated_check_does_not_falsely_release_main_red_hold() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        let shared = failed("conn-panel-device", "tests::reconnects");
+        let extra_flake = failed("orbit-agent", "macos::scaleset::tests::drains");
+
+        // Hold PR for `lint` (shared failure on main).
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("Required checks")];
+            gh.commits.insert(BASE, vec![failure("lint")]);
+            gh.ci.raw_logs = HashMap::from([("lint", shared.clone())]);
+            gh.ci.base_log = Some(shared.clone());
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert!(repairs(&s, task).await.is_empty());
+
+        // Subsequent attempt adds an unrelated failing `test` check that passes on `main`, while
+        // `main` still fails `lint` identically: must NOT start a merge-base recovery round.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("test"), failure("Required checks")];
+            gh.commits.insert(
+                BASE,
+                vec![failure("lint"), ("test", "completed", Some("success"))],
+            );
+            gh.ci.raw_logs =
+                HashMap::from([("lint", shared.clone()), ("test", extra_flake.clone())]);
+            gh.ci.base_log = Some(shared.clone());
+        }
+        read_once(&app, task).await;
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "unrelated green check on main must not trigger an unjustified merge-base round"
+        );
+
+        // Now reset to a clean `MAIN_RED` hold on `lint` alone, then have `lint` recover on `main`
+        // while the newly failing `test` is also green on `main`: `release()` must name ONLY `lint`.
+        waiting_again(task, &github).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("Required checks")];
+            gh.commits.insert(BASE, vec![failure("lint")]);
+            gh.ci.raw_logs = HashMap::from([("lint", shared.clone())]);
+            gh.ci.base_log = Some(shared.clone());
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("test"), failure("Required checks")];
+            gh.commits.insert(
+                BASE,
+                vec![
+                    ("lint", "completed", Some("success")),
+                    ("test", "completed", Some("success")),
+                ],
+            );
+            gh.ci.raw_logs = HashMap::from([("lint", shared), ("test", extra_flake)]);
+            gh.ci.base_log = None;
+        }
+        read_once(&app, task).await;
+        rounds_settled(&app, &[task]).await;
+        let rounds = repairs(&s, task).await;
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        let brief = rounds[0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains("main is no longer red on lint at "),
+            "release should name only the genuinely held recovered check `lint`:\n{brief}"
+        );
+        assert!(
+            !brief.contains("main is no longer red on lint, test"),
+            "unheld `test` must not be listed in release():\n{brief}"
+        );
     })
     .await;
 }

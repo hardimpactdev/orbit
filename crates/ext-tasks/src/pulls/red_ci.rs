@@ -262,13 +262,15 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         spent.then_some(HoldReason::BaseRepairSpent),
     )
     .await?;
-    if matches!(shared, Shared::Held(_) | Shared::Settling) {
+    if matches!(shared, Shared::Held(_)) {
         let checks: Vec<_> = failing
             .iter()
             .filter(|check| check.concrete())
             .map(|check| check.name)
             .collect();
         crate::store::await_base(red.task, red.base_branch, &checks).await?;
+    }
+    if matches!(shared, Shared::Held(_) | Shared::Settling) {
         reviews
             .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
             .await?;
@@ -339,7 +341,12 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             return Ok(Red::Not);
         }
         let group = crate::tasks::find(red.task).await?;
-        if group.attention.is_some()
+        let held_by_attention = if released {
+            route::blocked(&group)
+        } else {
+            group.attention.is_some()
+        };
+        if held_by_attention
             || group.ended_at.is_some()
             || group.merged_at.is_some()
             // Carried since the check above.
@@ -355,6 +362,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             || live.merged
         {
             return Ok(Red::Not);
+        }
+        if released {
+            // Withdraw only this module's stale hosted-CI question; unrelated attention was already
+            // preserved via `route::blocked(&group)` above.
+            route::withdraw_question(red.task).await?;
         }
         // Reading the logs can take long enough for the base to move again.
         if live.mergeable == Some(false) {
@@ -713,10 +725,10 @@ fn format_summary(
             base_branch
         ),
     };
-    let has_non_aggregate = failing.iter().any(|check| !repairs::aggregate(check.name));
+    let has_concrete = failing.iter().any(Failing::concrete);
     let shown: Vec<&Failing<'_>> = failing
         .iter()
-        .filter(|check| !has_non_aggregate || !repairs::aggregate(check.name))
+        .filter(|check| !has_concrete || !repairs::aggregate(check.name))
         .collect();
     let start = body.len();
     for (listed, check) in shown.iter().enumerate() {
@@ -902,6 +914,9 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     }
     if !checks {
         withdraw(&repository, &pull, &publication.commit).await?;
+    } else if admission == FeedbackAdmission::Recorded {
+        // Withdraw only this module's stale hosted-CI question so dispatch_feedback can start the round.
+        route::withdraw_question(task).await?;
     }
     // The round's turn may first wake the task instance, which can outlast the webhook request: it runs as its own
     // Operation under the task lock, so GitHub closing the delivery never drops it.
@@ -1408,7 +1423,8 @@ mod tests {
         );
         assert!(!text.contains("Required checks"), "{text}");
 
-        // Aggregate-only fallback when zero concrete/non-aggregate failures exist.
+        // Aggregate-only fallback when zero concrete failures exist, including when a merge group
+        // has a failed aggregate alongside an unfinished non-aggregate check.
         let aggregates_only = [
             failing_check("Required checks", "failure"),
             failing_check("Checks verdict", "failure"),
@@ -1418,5 +1434,17 @@ mod tests {
             assert!(text.contains("- Required checks (failure)\n"), "{text}");
             assert!(text.contains("- Checks verdict (failure)\n"), "{text}");
         }
+        let group_aggregate_and_unfinished = [
+            failing_check("Required checks", "failure"),
+            failing_check("test", UNFINISHED),
+        ];
+        let text = format_summary(
+            Checked::Group(&group),
+            &head,
+            "main",
+            &group_aggregate_and_unfinished,
+        );
+        assert!(text.contains("- Required checks (failure)\n"), "{text}");
+        assert!(text.contains("- test (did not finish)\n"), "{text}");
     }
 }

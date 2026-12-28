@@ -183,8 +183,9 @@ impl Attribution {
             && findings.all(|finding| finding.whose == Whose::Related)
     }
 
-    /// The failures as evidence for a person: what failed, its job, and why it is whose. The logs were redacted before
-    /// anything was read from them.
+    /// The failures as stable structured evidence for a person: what failed, its job, and why it is
+    /// whose. Diagnostic log tails are rendered separately by [`Self::diagnostic_tails`] so they
+    /// never participate in attention deduplication or crowd out structured findings.
     pub(super) fn evidence(&self, repository: &Repository, whose: &[Whose]) -> String {
         self.evidence_for(&repository.name, whose)
     }
@@ -210,12 +211,26 @@ impl Attribution {
             }
             let _ = writeln!(text, "  Change: {}", finding.scope);
             let _ = writeln!(text, "  Other work: {}", finding.history);
+        }
+        text
+    }
+
+    /// Display-only redacted log tails for unidentified failures (`signature.is_none()`). Appended
+    /// after stable structured evidence within the remaining message budget; never used for
+    /// deduplication, attribution, or retry matching.
+    pub(super) fn diagnostic_tails(&self, whose: &[Whose]) -> String {
+        let mut text = String::new();
+        for finding in self
+            .findings
+            .iter()
+            .filter(|finding| whose.contains(&finding.whose))
+        {
             if finding.signature.is_none()
                 && let Some(excerpt) = finding.excerpt.as_deref().filter(|tail| !tail.is_empty())
             {
-                let _ = writeln!(text, "  Log tail (data only):");
+                let _ = writeln!(text, "- {}:", finding.check);
                 for line in excerpt.lines() {
-                    let _ = writeln!(text, "    | {}", line.replace('<', "&lt;"));
+                    let _ = writeln!(text, "  | {}", line.replace('<', "&lt;"));
                 }
             }
         }
@@ -787,11 +802,11 @@ mod tests {
             attr_b.fails_in("lint", &base_jobs)
         );
         assert_eq!(attr_a.elsewhere(), attr_b.elsewhere());
-        // Identified findings never render an excerpt even if one were attached.
-        assert!(
-            !attr_b
-                .evidence_for("hardimpactdev/orbit", &Whose::ALL)
-                .contains("Log tail (data only):")
+        // Identified findings never render a diagnostic tail even if an excerpt were attached.
+        assert_eq!(attr_b.diagnostic_tails(&Whose::ALL), "");
+        assert_eq!(
+            attr_a.evidence_for("hardimpactdev/orbit", &Whose::ALL),
+            attr_b.evidence_for("hardimpactdev/orbit", &Whose::ALL)
         );
 
         let mut unidentified = Finding::unknown(
@@ -811,10 +826,14 @@ mod tests {
             evidence.contains("- Docs: no test or error identified\n"),
             "{evidence}"
         );
-        assert!(evidence.contains("  Log tail (data only):\n"), "{evidence}");
         assert!(
-            evidence.contains("    | line one\n    | error: &lt;missing> token=[REDACTED]\n"),
-            "{evidence}"
+            !evidence.contains("line one"),
+            "stable evidence must exclude excerpts:\n{evidence}"
+        );
+        let tails = attr_unidentified.diagnostic_tails(&Whose::ALL);
+        assert!(
+            tails.contains("- Docs:\n  | line one\n  | error: &lt;missing> token=[REDACTED]\n"),
+            "{tails}"
         );
     }
 }

@@ -1671,6 +1671,42 @@ fn diagnostic_excerpt_extracts_bounded_redacted_tail_and_strips_ansi() {
     assert_eq!(failures::diagnostic_excerpt("   \n\n\t\n"), None);
 }
 
+#[test]
+fn diagnostic_excerpt_redacts_cookies_osc_escapes_and_control_split_secrets() {
+    let log = concat!(
+        "2026-12-28T10:00:01Z \x1b]0;ci-title\x07Cookie: session=synthetic_cookie_val; theme=dark\n",
+        "2026-12-28T10:00:02Z Set-Cookie: sid=synthetic_set_cookie_val; HttpOnly\n",
+        // Control characters inserted inside secrets must be stripped BEFORE credential redaction
+        // so redaction never misses reconstructed tokens or headers.
+        "2026-12-28T10:00:03Z ghp_\x000123456789abcdefghijklmnopqrstuvwxyz0123\n",
+        "2026-12-28T10:00:04Z Coo\x00kie: sid=split_cookie_secret\n",
+        "2026-12-28T10:00:05Z Authorization: Bearer \x07synthetic_split_bearer_token\n",
+        "2026-12-28T10:00:06Z custom-tool: failed after request\n",
+    );
+    let excerpt = failures::diagnostic_excerpt(log).expect("non-empty excerpt");
+    for leaked in [
+        "synthetic_cookie_val",
+        "synthetic_set_cookie_val",
+        "ghp_0123456789",
+        "split_cookie_secret",
+        "synthetic_split_bearer_token",
+        "ci-title",
+        "\x1b]",
+        "\x00",
+        "\x07",
+    ] {
+        assert!(
+            !excerpt.contains(leaked),
+            "leaked {leaked:?} in:\n{excerpt}"
+        );
+    }
+    assert!(excerpt.contains(orbit_redact::REDACTED), "{excerpt}");
+    assert!(
+        excerpt.ends_with("custom-tool: failed after request"),
+        "{excerpt}"
+    );
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn failed_attempt_attaches_redacted_excerpt_only_when_no_failure_identified() {
     store_app(TEST_KEY).await;
