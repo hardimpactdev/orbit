@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of dev/fanout/fanout-fleet.py: node:remove request bodies (offline+force, online with roles -> force,
 # online without roles -> no body), operation:show polling, guard refusal handling without looping, and the running-binary
-# attestation (a stale running process despite a matching symlink, MainPID 0 and other unobservable evidence).
+# attestation (a stale running process despite a matching symlink, MainPID 0 and other unobservable evidence), and the inner
+# guests' journal cap and `apt-get clean` around the converge.
 #   bash dev/fanout/tests/fleet.test.sh
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -989,8 +990,193 @@ class PublishTest(unittest.TestCase):
         self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) for _, argv in guests.calls))
 
 
+
+class GuestDiskTest(unittest.TestCase):
+    """converge's journal cap and apt-get clean, with the real guest scripts over one folder per guest. A fake `incus` runs
+    them with fake systemctl, journalctl and apt-get, which log to one file and fail where fail/<guest>.<tool> exists."""
+
+    SECRET = "token=synthetic-secret"
+    CAP = ["systemctl restart systemd-journald", "journalctl --rotate --vacuum-size=100M"]
+    TOOLS = {
+        # The outer incus (--project) runs its command here; the inner one runs it in the guest's folder.
+        "incus": """
+if [ "$1" = --project ]; then
+    [ "$3" = exec ] || exit 0
+    while [ "$1" != -- ]; do shift; done; shift
+    [ "$1" != /usr/local/sbin/fanout-fleet ] || { shift; exec python3 "$FLEET_PY" "$@"; }
+    exec "$@"
+fi
+[ "$1 $3" = "exec --" ] || exit 64
+export GUEST=$2; shift 3
+[ ! -e "$BOX/fail/$GUEST.stopped" ] || { echo "Error: Instance is not running $SECRET" >&2; exit 1; }
+for arg do
+    shift
+    [ "$arg" != /etc/systemd/journald.conf.d ] || arg=$BOX/$GUEST$arg
+    set -- "$@" "$arg"
+done
+exec "$@"
+""",
+        "systemctl": """
+echo "$GUEST systemctl $*" >>"$BOX/log"
+[ ! -e "$BOX/fail/$GUEST.systemctl" ] || { echo "$SECRET"; echo "$SECRET" >&2; exit 5; }
+""",
+        "journalctl": """
+echo "$GUEST journalctl $*" >>"$BOX/log"
+[ ! -e "$BOX/fail/$GUEST.journalctl" ] || { echo "$SECRET"; echo "$SECRET" >&2; exit 6; }
+""",
+        "apt-get": """
+echo "$GUEST apt-get $*" >>"$BOX/log"
+if [ -e "$BOX/fail/$GUEST.apt-get" ]; then
+    echo "E: Could not get lock /var/cache/apt/archives/lock. It is held by process 7 ($SECRET)" >&2
+    exit 100
+fi
+[ "$*" != clean ] || rm -f "$BOX/$GUEST"/var/cache/apt/archives/*.deb
+""",
+    }
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.box = Path(folder.name)
+        (self.box / "bin").mkdir()
+        (self.box / "fail").mkdir()
+        for name, body in self.TOOLS.items():
+            tool = self.box / "bin" / name
+            tool.write_text("#!/bin/sh" + body)
+            tool.chmod(0o755)
+        self.guests = [fleet.HUB_GUEST, *fleet.NODES]
+        for name in self.guests:
+            for path in ("var/cache/apt/archives/a.deb", "var/lib/apt/lists/InRelease"):
+                (self.box / name / path).parent.mkdir(parents=True)
+                (self.box / name / path).write_text("x")
+        env = {"BOX": str(self.box), "SECRET": self.SECRET, "FLEET_PY": sys.argv[1],
+               "PATH": f"{self.box / 'bin'}:{os.environ['PATH']}"}
+        for change in (patch.dict(os.environ, env), patch.object(fleet, "api", side_effect=self.api),
+                       patch.object(fleet, "check", return_value=0)):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def api(self, method, path, body=None):
+        if method == "POST":
+            self.assertEqual((path, body), ("/nodes/converge", {"nodes": list(fleet.NODES), "full": True}))
+            with (self.box / "log").open("a") as log:
+                log.write("hub converge\n")
+            return 202, {"data": {"id": "op"}}
+        return 200, {"data": {"kind": "node.converge", "status": "succeeded"}}
+
+    def converge(self):
+        """The log of one converge, and its error (None when it succeeded)."""
+        log = self.box / "log"
+        log.write_text("")
+        out, error = io.StringIO(), None
+        with contextlib.redirect_stdout(out):
+            try:
+                self.assertEqual(fleet.converge(), 0)
+            except SystemExit as e:
+                error = str(e)
+        self.assertNotIn("synthetic-secret", out.getvalue() + (error or ""))
+        return log.read_text().splitlines(), error
+
+    def ran(self, log, name):
+        return [line.removeprefix(f"{name} ") for line in log if line.startswith(f"{name} ")]
+
+    def drop_in(self, name):
+        return self.box / name / "etc/systemd/journald.conf.d/10-orbit-size.conf"
+
+    def break_tool(self, name, tool):
+        marker = self.box / "fail" / f"{name}.{tool}"
+        marker.touch()
+        return marker
+
+    def test_every_guest_is_capped_before_the_converge_and_cleaned_after_it(self):
+        log, error = self.converge()
+        self.assertIsNone(error)
+        middle = log.index("hub converge")
+        for name in self.guests:
+            self.assertEqual(self.drop_in(name).read_text(), "[Journal]\nSystemMaxUse=100M\n")
+            self.assertEqual(self.ran(log[:middle], name), self.CAP)
+            self.assertEqual(self.ran(log[middle:], name), ["apt-get clean"])
+            self.assertFalse((self.box / name / "var/cache/apt/archives/a.deb").exists())
+            self.assertEqual((self.box / name / "var/lib/apt/lists/InRelease").read_text(), "x")
+
+    def test_a_settled_guest_restarts_nothing_until_its_drop_in_changes(self):
+        self.converge()
+        log, error = self.converge()
+        self.assertIsNone(error)
+        self.assertEqual([line for line in log if "journal" in line], [])
+        self.drop_in("app-dev").write_text("[Journal]\n")
+        log, error = self.converge()
+        self.assertIsNone(error)
+        self.assertIn("SystemMaxUse=100M", self.drop_in("app-dev").read_text())
+        self.assertEqual([line for line in log if "journal" in line], [f"app-dev {step}" for step in self.CAP])
+
+    def test_a_drop_in_without_the_settled_record_is_finished(self):
+        self.drop_in(fleet.HUB_GUEST).parent.mkdir(parents=True)
+        self.drop_in(fleet.HUB_GUEST).write_text("[Journal]\nSystemMaxUse=100M\n")
+        log, error = self.converge()
+        self.assertIsNone(error)
+        self.assertEqual(self.ran(log, fleet.HUB_GUEST)[:2], self.CAP)
+
+    def test_a_failed_restart_or_vacuum_is_finished_by_the_next_converge(self):
+        for tool, words in (("systemctl", "cannot restart systemd-journald (exit 5)"),
+                            ("journalctl", "cannot vacuum the journal (exit 6)")):
+            for earlier in ("no cap", "a settled cap that drifted"):
+                with self.subTest(tool=tool, earlier=earlier):
+                    for name in self.guests:
+                        shutil.rmtree(self.box / name / "etc", ignore_errors=True)
+                    if earlier != "no cap":
+                        self.converge()
+                        self.drop_in("app-prod").write_text("[Journal]\n")
+                    marker = self.break_tool("app-prod", tool)
+                    log, error = self.converge()
+                    self.assertEqual(error, f"app-prod: the journal cap failed: {words}")
+                    self.assertNotIn("hub converge", log)
+                    self.assertIn("SystemMaxUse=100M", self.drop_in("app-prod").read_text())
+                    marker.unlink()
+                    log, error = self.converge()
+                    self.assertIsNone(error)
+                    self.assertEqual([line for line in log if "journal" in line], [f"app-prod {s}" for s in self.CAP])
+
+    def test_a_stopped_guest_fails_by_name_after_the_others_are_capped(self):
+        self.break_tool("app-dev", "stopped")
+        log, error = self.converge()
+        self.assertEqual(error, "app-dev: the journal cap failed: the guest is not running")
+        self.assertNotIn("hub converge", log)
+        for name in (fleet.HUB_GUEST, "app-prod"):
+            self.assertEqual(self.ran(log, name), self.CAP)
+
+    def test_a_held_apt_lock_fails_the_converge(self):
+        self.break_tool(fleet.HUB_GUEST, "apt-get")
+        log, error = self.converge()
+        self.assertEqual(error, f"{fleet.HUB_GUEST}: apt-get clean failed: another process holds the APT "
+                                "lock /var/cache/apt/archives/lock")
+        self.assertIn("hub converge", log)
+
+    def test_wait_fleet_frees_the_journals_before_the_hub_is_healthy(self):
+        # The Hub answers only once every guest's journal is vacuumed: a full inner volume keeps NATS and the Hub down.
+        script = r"""
+. "$1/fanout-common.sh"
+sleep() { SECONDS=$((SECONDS + 20)); }
+wait_outer_systemd() { :; }
+hub_health() { [ "$(grep -c 'journalctl --rotate --vacuum-size=100M' "$BOX/log")" = 3 ]; }
+hub_env_ensure() { echo hub_env_ensure >>"$BOX/log"; }
+hub_db_ready() { echo hub_db_ready >>"$BOX/log"; }
+nats_auth_ensure() { echo nats_auth_ensure >>"$BOX/log"; }
+hub_unit_fix() { echo hub_unit_fix >>"$BOX/log"; }
+wait_fleet c 120
+"""
+        (self.box / "log").write_text("")
+        run = subprocess.run(["bash", "-c", script, "t", str(Path(sys.argv[1]).parent)], capture_output=True, text=True,
+                             env={**os.environ, "FANOUT_HOST": "beast", "PROG": "t"})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        log = (self.box / "log").read_text().splitlines()
+        self.assertEqual(log[-4:], ["hub_env_ensure", "hub_db_ready", "nats_auth_ensure", "hub_unit_fix"])
+        for name in self.guests:
+            self.assertEqual(self.ran(log[:-4], name), self.CAP)
+
+
 suite = unittest.TestSuite()
-for case in (FleetRemoveTest, AttestTest, RetentionTest, PublishTest):
+for case in (FleetRemoveTest, AttestTest, RetentionTest, PublishTest, GuestDiskTest):
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)

@@ -85,12 +85,6 @@ write_files:
   content: |
     [Manager]
     DefaultEnvironment="HTTP_PROXY=$PROXY" "HTTPS_PROXY=$PROXY" "NO_PROXY=$NOPROXY" "http_proxy=$PROXY" "https_proxy=$PROXY" "no_proxy=$NOPROXY"
-# The guests share the base's inner volume: an unbounded journal fills it, and NATS JetStream stops below 512 MiB free.
-# fanout-common.sh (JOURNALD_CAP_SH) keeps the same file in an existing guest.
-- path: /etc/systemd/journald.conf.d/10-orbit-size.conf
-  content: |
-    [Journal]
-    SystemMaxUse=100M
 # Nested Incus cannot load AppArmor profiles: run it without them, as Orbit's instance-fleet-node.yml does.
 - path: /etc/systemd/system/incus.service.d/50-orbit-nested.conf
   content: |
@@ -145,8 +139,6 @@ CI
   rc=0
   incus exec "$n" -- cloud-init status --wait >/dev/null 2>&1 </dev/null || rc=$?
   [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "inner-setup: cloud-init failed in $n (exit $rc)" >&2; exit 1; }
-  # journald started before cloud-init wrote its size cap.
-  incus exec "$n" -- systemctl restart systemd-journald </dev/null
   if [ "$6" = app ]; then
     incus exec "$n" -- sh -c 'test -f /etc/ssh/ssh_host_ed25519_key.pub && (systemctl is-active -q ssh || systemctl is-active -q ssh.socket)' </dev/null \
       || { echo "inner-setup: sshd or host key not ready in $n" >&2; exit 1; }

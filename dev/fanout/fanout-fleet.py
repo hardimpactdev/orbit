@@ -11,9 +11,13 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
                           flipped, the unit restarted) and waits until each is online. orbit-clone.sh runtime and refresh
                           run it after a new runtime.
   fanout-fleet.py converge
-                          one full node.converge of every app node (POST /nodes/converge with `full`), so every role runs
-                          with the current agent's steps and settings. Exits 1 when the Operation fails. orbit-base.sh
-                          refresh runs it after join.
+                          caps the journal of the Hub's guest and every app node (as `journals`), then one full
+                          node.converge of every app node (POST /nodes/converge with `full`), so every role runs with the
+                          current agent's steps and settings, then `apt-get clean` in every guest. Exits 1 when a step
+                          fails, naming the guest. orbit-base.sh refresh runs it after join.
+  fanout-fleet.py journals
+                          only converge's journal cap, which needs no healthy Hub: wait_fleet (fanout-common.sh) runs it to
+                          free the inner volume when the Hub does not come up. A settled guest changes nothing.
   fanout-fleet.py check   one line per node: online, agent, roles, then the running-binary attestation. Exits 1 when a node
                           is offline, a role is not active, or the attestation fails.
   fanout-fleet.py attest [--json] [node...]
@@ -435,13 +439,77 @@ def agents():
     return finish_publish(publications, observations, healthy)
 
 
+# Every inner guest keeps its journal under 100 MiB. The guests share the inner volume, and an unbounded journal fills it:
+# below 512 MiB free NATS JetStream stops and the inner Hub cannot start. The settled record is written last and dropped
+# first, so a run that stopped before the restart or the vacuum is finished by the next one. journald reads only *.conf.
+# Only the script's own words reach its output: a tool's message could quote more than the failure.
+JOURNAL_DIR = "/etc/systemd/journald.conf.d"
+JOURNAL_CAP = r"""
+f=$1/10-orbit-size.conf; settled=$1/.10-orbit-size.settled
+want='[Journal]
+SystemMaxUse=100M'
+fail() { echo "$1"; exit 1; }
+holds() { [ "$(cat "$1" 2>/dev/null)" = "$want" ]; }
+if holds "$f" && holds "$settled"; then exit 0; fi
+{ rm -f "$settled" && mkdir -p "$1" && printf '%s\n' "$want" >"$f"; } 2>/dev/null || fail "cannot write $f"
+systemctl restart systemd-journald >/dev/null 2>&1 || fail "cannot restart systemd-journald (exit $?)"
+journalctl --rotate --vacuum-size=100M >/dev/null 2>&1 || fail "cannot vacuum the journal (exit $?)"
+{ printf '%s\n' "$want" >"$settled"; } 2>/dev/null || fail "cannot write $settled"
+echo "journal capped at 100M"
+"""
+
+
+def in_every_guest(what, step):
+    """Runs step(name) in the Hub's guest and every app node, all of them even when one fails, then exits naming each
+    guest that failed. step returns the finished command and its own reason for a failure, if it knows one. The raw output
+    of incus and the guest's tools stays out of the error: it can quote a guest's configuration."""
+    names = [HUB_GUEST, *NODES]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(zip(names, pool.map(step, names)))
+    failed = []
+    for name, (result, reason) in results:
+        if result.returncode == 0:
+            continue
+        if "Instance is not running" in result.stderr:
+            reason = "the guest is not running"
+        failed.append(f"{name}: {what} failed: {reason or f'exit {result.returncode}'}")
+    if failed:
+        sys.exit("; ".join(failed))
+    return results
+
+
+def cap_journals():
+    def cap(name):
+        result = guest(name, "sh", "-c", JOURNAL_CAP, "journal", JOURNAL_DIR, check=False)
+        return result, result.stdout.strip()
+
+    for name, (_, change) in in_every_guest("the journal cap", cap):
+        if change:
+            say(f"{name}: {change}")
+
+
+def clean_apt():
+    """Empties the package archives in every guest. The package lists stay: the agent reads them to verify security
+    updates (crates/agent/src/observer/kernel/security.rs)."""
+    def clean(name):
+        result = guest(name, "env", "LC_ALL=C", "apt-get", "clean", check=False)
+        held = re.search(r"Could not get lock (/var/(?:cache|lib)/apt/[a-z]+/lock)", result.stderr)
+        return result, held and f"another process holds the APT lock {held[1]}"
+
+    in_every_guest("apt-get clean", clean)
+    say("apt-get clean in every guest")
+
+
 def converge():
-    """Every role on every app node run again with the current agent, so no role keeps settings an older agent wrote."""
+    """The guests' journal cap, before anything needs a healthy Hub; every role on every app node run again with the
+    current agent, so no role keeps settings an older agent wrote; then the package archives that left behind."""
+    cap_journals()
     status, res = api("POST", "/nodes/converge", {"nodes": list(NODES), "full": True})
     if status != 202:
         sys.exit(f"node:converge answered {status}: {res}")
     say(f"node:converge (full) of {', '.join(NODES)}")
     follow(res["data"]["id"], ROLE_WAIT, "converge")
+    clean_apt()
     return check()
 
 
@@ -532,8 +600,8 @@ def check(observations=None, healthy=None):
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode not in ("join", "agents", "converge", "check", "attest"):
-        sys.exit("usage: fanout-fleet.py join|agents|converge|check|attest [--json] [node...]")
+    if mode not in ("join", "agents", "converge", "journals", "check", "attest"):
+        sys.exit("usage: fanout-fleet.py join|agents|converge|journals|check|attest [--json] [node...]")
     if mode == "attest":
         args = sys.argv[2:]
         as_json = "--json" in args
@@ -553,5 +621,7 @@ if __name__ == "__main__":
         sys.exit(agents())
     if mode == "converge":
         sys.exit(converge())
+    if mode == "journals":
+        sys.exit(cap_journals())
     if mode == "check":
         sys.exit(check())

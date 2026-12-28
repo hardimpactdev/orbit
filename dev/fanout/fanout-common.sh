@@ -371,25 +371,6 @@ fi
 if systemctl is-failed --quiet orbit-hub; then systemctl reset-failed orbit-hub; systemctl start orbit-hub; echo "restarted"; fi'
 hub_unit_fix() { ig "$1" "$INNER_HUB" sh -c "$HUB_UNIT_FIX" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
-# Every inner guest keeps its journal under 100 MiB. The guests share the inner volume, and an unbounded journal fills
-# it: below 512 MiB free NATS JetStream stops and the inner Hub cannot start. inner-setup.sh writes the same drop-in for
-# a new guest. journald restarts only when the file changed, and then trims the journal to the cap.
-# shellcheck disable=SC2016 # expanded in the inner guest
-JOURNALD_CAP_SH='set -e; d=$1; f=$d/10-orbit-size.conf
-want=$(printf "[Journal]\nSystemMaxUse=100M\n")
-mkdir -p "$d"
-if [ ! -f "$f" ] || [ "$(cat "$f")" != "$want" ]; then
-  printf "%s\n" "$want" > "$f"
-  systemctl restart systemd-journald
-  echo "journal capped at 100M"
-fi'
-journald_cap() { # journald_cap <ct>
-  local ct=$1 guest
-  for guest in "${INNER_GUESTS[@]}"; do
-    ig "$ct" "$guest" sh -c "$JOURNALD_CAP_SH" journald /etc/systemd/journald.conf.d | sed "s/^/[$PROG] $ct inner $guest: /"
-  done
-}
-
 # Waits for the container's systemd, the inner guests and a healthy inner Hub.
 wait_outer_systemd() {
   local ct=$1 i
@@ -400,6 +381,8 @@ wait_outer_systemd() {
   die "systemd in $ct did not reach running/degraded within 120s"
 }
 
+# When the Hub stays down, repairs once what can keep it down: the journals first, because NATS JetStream does not start on
+# a full inner volume, whatever else is repaired.
 wait_fleet() {
   local ct=$1 bound=${2:-240} phase=${3:-ready} out="" started=$SECONDS fixed=0
   say "waiting for systemd and the inner fleet in $ct"
@@ -407,11 +390,11 @@ wait_fleet() {
   while ((SECONDS - started < bound)); do
     out=$(hub_health "$ct" "$phase" 2>&1) && break
     if [ "$fixed" = 0 ] && ((SECONDS - started > 30)); then
+      fleet_journals "$ct" || warn "the inner guests' journals in $ct are not all capped"
       hub_env_ensure "$ct" || true
       hub_db_ready "$ct" || true
       nats_auth_ensure "$ct" || true
       hub_unit_fix "$ct" || true
-      journald_cap "$ct" || true
       fixed=1
     fi
     sleep 3
@@ -728,8 +711,13 @@ fleet_agents() { # fleet_agents <ct>
   cx "$ct" "$FLEET_TOOL" agents || die "the inner nodes in $ct did not come online with the Hub's agent"
 }
 
-# One full node.converge of every inner node (fanout-fleet.py converge): every role runs again with the current agent, so a
-# role keeps no settings an older agent wrote. Fails when the Operation fails.
+# The inner guests' journal cap alone (fanout-fleet.py journals), which frees the inner volume without a healthy Hub.
+fleet_journals() { # fleet_journals <ct>
+  tooling_push "$1" && cx "$1" "$FLEET_TOOL" journals
+}
+
+# The inner fleet converged (fanout-fleet.py converge): every guest's journal capped, one full node.converge of every inner
+# node, so a role keeps no settings an older agent wrote, and every guest's package archives emptied. Fails when a step fails.
 fleet_converge() { # fleet_converge <ct>
   local ct=$1
   if [ "$DRY_RUN" = 1 ]; then say "dry run: would run fanout-fleet converge in $ct"; return 0; fi

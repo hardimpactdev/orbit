@@ -16,7 +16,8 @@
 #              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (gateway and agent,
 #              release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
 #              (orbit-runtime-refresh), trust the Fleet Root CA in gateway, check the inner Hub, keep the inner fleet
-#              joined (fanout-fleet.py join), converge both nodes in full,
+#              joined (fanout-fleet.py join), cap the inner guests' journals, converge both nodes in full and empty the
+#              guests' package archives (fanout-fleet.py converge),
 #              stop cleanly, snapshot the container and its inner volume as base-<YYYYMMDD-HHMM>-<orbit sha12>, record
 #              it and prune.
 #   snapshot   stop the base cleanly and snapshot it as it is (no update).
@@ -184,7 +185,6 @@ bring_current() {
     say "$BASE: no runtime installed yet (initial seed); skipping pre-build gateway health check"
   fi
   hub_unit_fix "$BASE"
-  journald_cap "$BASE"
   hub_env_ensure "$BASE"
   hub_proxy_ensure "$BASE"
   inner_limits "$BASE"
@@ -226,7 +226,8 @@ cmd_refresh() {
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files); container-local Rust toolchain
   3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
   4. the inner Hub's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
-     the agent, every role active); one full node.converge of app-dev and app-prod (fanout-fleet.py converge), which must succeed
+     the agent, every role active); fanout-fleet.py converge, which must succeed: every inner guest's journal
+     capped at 100M, one full node.converge of app-dev and app-prod, apt-get clean in every inner guest
   5. stop ${INNER_GUESTS[*]}, then $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
 EOF
     return
