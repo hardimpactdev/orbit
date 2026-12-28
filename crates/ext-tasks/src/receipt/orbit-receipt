@@ -35,6 +35,7 @@ CATEGORIES = (
     "other",
 )
 REGRESSIONS = ("introduced", "exposed")
+REGRESSION_EVIDENCE = ("changed_location", "cause", "failure")
 OUTCOMES = ("resolved", "still_blocking")
 
 
@@ -172,17 +173,33 @@ def validate_findings(errors, receipt, verdict):
     new = []
     for index, finding in list_of_objects(errors, receipt, "blocking_findings"):
         where = "blocking_findings[{}].".format(index)
-        unknown(errors, finding, ("id", "category", "description", "resolution_condition", "repair_regression"), where)
+        unknown(errors, finding, ("id", "category", "description", "resolution_condition", "repair_regression", "regression_evidence"), where)
         if finding.get("category") not in CATEGORIES:
             errors.append(where + "category: must be one of " + ", ".join(CATEGORIES))
         nonblank(errors, finding, "description", where)
         if "repair_regression" in finding and finding["repair_regression"] not in REGRESSIONS:
             errors.append(where + "repair_regression: must be one of " + ", ".join(REGRESSIONS))
+        if "regression_evidence" in finding:
+            evidence = finding["regression_evidence"]
+            if isinstance(evidence, dict):
+                unknown(errors, evidence, REGRESSION_EVIDENCE, where + "regression_evidence.")
+                for field in REGRESSION_EVIDENCE:
+                    nonblank(errors, evidence, field, where + "regression_evidence.")
+            else:
+                errors.append(where + "regression_evidence: must be an object")
         key = finding_id(errors, finding, where, seen)
         if outcomes.get(key) == "resolved":
             errors.append(where + "id: " + key + " is resolved in finding_outcomes")
         if outcomes.get(key) != "still_blocking" or "resolution_condition" in finding:
             nonblank(errors, finding, "resolution_condition", where)
+        if outcomes.get(key) != "still_blocking":
+            if "repair_regression" in finding and "regression_evidence" not in finding:
+                errors.append(
+                    where + "regression_evidence: missing; a repair regression needs an object with "
+                    + ", ".join(REGRESSION_EVIDENCE)
+                )
+            if "regression_evidence" in finding and "repair_regression" not in finding:
+                errors.append(where + "repair_regression: missing; it must be one of " + ", ".join(REGRESSIONS))
         if key and key not in outcomes:
             new.append(int(key[1:]))
     new.sort()

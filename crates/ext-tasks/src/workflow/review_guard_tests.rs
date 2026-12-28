@@ -1,5 +1,5 @@
-//! The review round guard: an unchanged candidate is refused, and a delivery loop stops with `review_limit` at the first
-//! review that leaves no fewer blockers than the one before, or after four.
+//! The review round guard: an unchanged candidate is refused, and a delivery loop stops with `review_limit` once its
+//! reviews show no progress or its last review is still blocked.
 
 use laravel::Application;
 use orbit_extension::task_merge::{
@@ -55,6 +55,18 @@ pub(super) fn blocker(id: &str, description: &str) -> Value {
         "description": description,
         "resolution_condition": format!("{description} no longer happens."),
     })
+}
+
+/// A new blocker of a repair review, with the evidence it needs.
+pub(super) fn regression(id: &str, description: &str) -> Value {
+    let mut finding = blocker(id, description);
+    finding["repair_regression"] = json!("introduced");
+    finding["regression_evidence"] = json!({
+        "changed_location": "src/cart.rs, Cart::total",
+        "cause": "The repair returns early.",
+        "failure": description,
+    });
+    finding
 }
 
 /// A change request with an outcome for each earlier finding and the `new` blockers.
@@ -124,7 +136,12 @@ async fn as_legacy(task: i64, count: u8) {
         receipt.as_object_mut().unwrap().remove("finding_outcomes");
         for finding in receipt["blocking_findings"].as_array_mut().unwrap() {
             let finding = finding.as_object_mut().unwrap();
-            for field in ["id", "resolution_condition", "repair_regression"] {
+            for field in [
+                "id",
+                "resolution_condition",
+                "repair_regression",
+                "regression_evidence",
+            ] {
                 finding.remove(field);
             }
         }
@@ -148,6 +165,11 @@ fn unnumbered(commit: &Commit, findings: &[&str]) -> Value {
 /// A verdict that leaves exactly `count` blockers: it keeps the oldest unresolved ones, resolves the rest and raises new
 /// regressions for what is missing.
 async fn leaving(task: i64, commit: &Commit, count: usize) -> Value {
+    keeping(task, commit, count, count).await
+}
+
+/// A verdict that leaves exactly `count` blockers, at most `kept` of them unresolved ones.
+async fn keeping(task: i64, commit: &Commit, count: usize, kept: usize) -> Value {
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let inventory = workflow.review.history.inventory();
     let ids: Vec<_> = inventory
@@ -162,7 +184,7 @@ async fn leaving(task: i64, commit: &Commit, count: usize) -> Value {
         .map(|(at, id)| {
             (
                 id.as_str(),
-                if at < count {
+                if at < kept {
                     "still_blocking"
                 } else {
                     "resolved"
@@ -174,16 +196,14 @@ async fn leaving(task: i64, commit: &Commit, count: usize) -> Value {
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
         return approve_resolved(commit, &ids);
     }
-    let new: Vec<_> = (0..count.saturating_sub(ids.len()))
+    let new: Vec<_> = (0..count - ids.len().min(kept))
         .map(|n| {
-            let mut new = blocker(
-                &format!("F{}", usize::from(inventory.used) + n + 1),
-                "It breaks",
-            );
+            let id = format!("F{}", usize::from(inventory.used) + n + 1);
             if inventory.repair {
-                new["repair_regression"] = json!("introduced");
+                regression(&id, "It breaks")
+            } else {
+                blocker(&id, "It breaks")
             }
-            new
         })
         .collect();
     blocked(commit, &outcomes, &new)
@@ -484,25 +504,86 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
     assert_eq!(flagged(distinct.id).await.unwrap().0, "check_failed");
 }
 
+/// What a review leaves open: the oldest findings of the review before it, or only new regressions.
+#[derive(Debug, Clone, Copy)]
+enum Left {
+    Kept(usize),
+    New(usize),
+}
+
 /// Every case runs until it stops or is approved: the blockers each review leaves, and what stops the last one.
 #[laravel::test(app = app)]
 async fn review_progress_bounds_rounds(_app: Application) {
-    type Case<'a> = (&'a [usize], Option<(&'a str, &'a str)>);
+    use Left::{Kept, New};
+    type Case<'a> = (&'a [Left], Option<&'a [&'a str]>);
     let first = group_task().await;
-    let cases: [Case<'_>; 8] = [
-        (&[3, 3], Some(("not converging", "3 → 3"))),
-        (&[2, 3], Some(("not converging", "2 → 3"))),
-        (&[4, 2, 2], Some(("not converging", "4 → 2 → 2"))),
+    let cases: [Case<'_>; 18] = [
+        // Real progress finishes by itself, also with one review that only replaced findings or with a final review.
+        (&[Kept(8), Kept(4), New(4), Kept(1), Kept(0)], None),
+        (&[Kept(4), Kept(3), Kept(2), Kept(1), Kept(0)], None),
+        (&[Kept(4), New(3), New(2), New(1), Kept(0)], None),
+        (&[Kept(4), Kept(3), Kept(1), Kept(0)], None),
+        (&[Kept(2), Kept(0)], None),
+        (&[Kept(0)], None),
+        // The same findings, or more of them, are no progress.
         (
-            &[5, 4, 3, 2],
-            Some(("Review limit reached", "5 → 4 → 3 → 2")),
+            &[Kept(4), Kept(4)],
+            Some(&[
+                "not converging",
+                "4 → 4.",
+                "Resolved: none. Still open: F1, F2, F3, F4. New: none.",
+            ]),
         ),
-        (&[4, 3, 1, 0], None),
-        (&[2, 0], None),
-        (&[0], None),
         (
-            &[4, 3, 1, 1],
-            Some(("Review limit reached", "4 → 3 → 1 → 1")),
+            &[Kept(2), New(3)],
+            Some(&["not converging", "2 → 3.", "Resolved: F1, F2."]),
+        ),
+        (
+            &[Kept(4), Kept(2), Kept(2)],
+            Some(&["not converging", "4 → 2 → 2."]),
+        ),
+        // Replacing findings counts as progress once in a loop.
+        (
+            &[Kept(3), New(3), New(3)],
+            Some(&[
+                "not converging",
+                "3 → 3 → 3.",
+                "Resolved: F4, F5, F6. Still open: none. New: F7, F8, F9.",
+            ]),
+        ),
+        (
+            &[Kept(3), New(3), Kept(3)],
+            Some(&["not converging", "3 → 3 → 3."]),
+        ),
+        // The fourth review is the last one unless it went down to one blocker.
+        (
+            &[Kept(5), Kept(4), Kept(3), Kept(2)],
+            Some(&["Review limit reached: 4 reviews", "5 → 4 → 3 → 2."]),
+        ),
+        (
+            &[Kept(4), New(4), Kept(3), New(3)],
+            Some(&["Review limit reached: 4 reviews", "4 → 4 → 3 → 3."]),
+        ),
+        (
+            &[Kept(4), Kept(3), Kept(1), Kept(1)],
+            Some(&["Review limit reached: 4 reviews", "4 → 3 → 1 → 1."]),
+        ),
+        (
+            &[Kept(4), Kept(3), Kept(1), New(1)],
+            Some(&["Review limit reached: 4 reviews", "4 → 3 → 1 → 1."]),
+        ),
+        // No sixth review, whatever the fifth one left.
+        (
+            &[Kept(4), Kept(3), Kept(2), Kept(1), Kept(1)],
+            Some(&["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."]),
+        ),
+        (
+            &[Kept(4), Kept(3), Kept(2), Kept(1), New(1)],
+            Some(&["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."]),
+        ),
+        (
+            &[Kept(8), Kept(4), New(4), New(1), New(1)],
+            Some(&["Review limit reached: 5 reviews", "8 → 4 → 4 → 1 → 1."]),
         ),
     ];
     for (case, (counts, stopped)) in cases.into_iter().enumerate() {
@@ -518,11 +599,15 @@ async fn review_progress_bounds_rounds(_app: Application) {
             store::save(group.id, &initial).await.unwrap();
             group.id
         };
-        for (at, count) in counts.iter().enumerate() {
+        for (at, left) in counts.iter().enumerate() {
+            let (count, kept) = match *left {
+                Kept(count) => (count, count),
+                New(count) => (count, 0),
+            };
             let head = sha(u8::try_from(case * 10 + at + 1).unwrap());
             let run = format!("{case}-{at}");
             checked(task, &run, &head).await;
-            let verdict = leaving(task, &head, *count).await;
+            let verdict = keeping(task, &head, count, kept).await;
             review(task, &format!("review-{run}"), &verdict).await;
             let last = at + 1 == counts.len();
             assert_eq!(
@@ -531,7 +616,7 @@ async fn review_progress_bounds_rounds(_app: Application) {
                 "{counts:?} after review {}",
                 at + 1
             );
-            if *count > 0 {
+            if count > 0 {
                 let workflow = store::workflow(task).await.unwrap().unwrap();
                 assert_eq!(workflow.review.history.completed(), at + 1, "{counts:?}");
                 assert_eq!(
@@ -545,9 +630,12 @@ async fn review_progress_bounds_rounds(_app: Application) {
                 );
             }
         }
-        if let Some((why, history)) = stopped {
-            assert_review_limit(flagged(task).await, &[why, history, "F1 [regression]"]);
-            assert!(implementer_prompt(task).await.contains("F1 [regression]"));
+        if let Some(expected) = stopped {
+            let workflow = store::workflow(task).await.unwrap().unwrap();
+            let open = workflow.review.history.unresolved().unwrap()[0].id.unwrap();
+            let open = format!("{open} [regression]");
+            assert_review_limit(flagged(task).await, &[expected, &[&open]].concat());
+            assert!(implementer_prompt(task).await.contains(&open));
             assert_eq!(tasks::find(task).await.unwrap().status, "running");
             assert!(!dispatch_pending(task).await.unwrap());
         } else {
@@ -567,7 +655,7 @@ async fn review_progress_bounds_rounds(_app: Application) {
     }
 }
 
-/// `task:start` after a loop that did not converge sends one more repair in the same loop. After its fourth review only
+/// `task:start` after a loop that did not converge sends one more repair in the same loop. After its last review only
 /// guidance goes on, and that explicit correction begins a new loop whose first review covers the whole change and still
 /// decides what is unresolved.
 #[laravel::test(app = app)]
@@ -596,9 +684,11 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     assert!(step(3, 2).await.contains("- Repair review:"));
     assert!(flagged(task).await.is_none(), "3 → 2 goes on");
     step(4, 1).await;
+    assert!(flagged(task).await.is_none(), "one blocker is left");
+    step(5, 1).await;
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached", "3 → 3 → 2 → 1"],
+        &["Review limit reached", "3 → 3 → 2 → 1 → 1"],
     );
 
     let before = json!(store::workflow(task).await.unwrap().unwrap());
@@ -608,7 +698,7 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     release(Some("Compute the total on the server."))
         .await
         .unwrap();
-    let prompt = step(5, 2).await;
+    let prompt = step(6, 2).await;
     assert!(prompt.contains("- First review:") && !prompt.contains("Repair diff:"));
     assert!(prompt.contains("- Unresolved findings (1). New ones start at F4:"));
     assert!(
@@ -617,7 +707,7 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     );
     let workflow = store::workflow(task).await.unwrap().unwrap();
     assert_eq!(workflow.review.history.completed(), 1);
-    step(6, 0).await;
+    step(7, 0).await;
     assert!(flagged(task).await.is_none());
     assert_eq!(
         tasks::find(task).await.unwrap().status,
@@ -655,13 +745,14 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         );
     }
     assert_eq!(completed().await, (1, Some(sha(1))));
-    assert_eq!(feedback::red_rounds(task).await.unwrap(), 1);
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 0, "not sent yet");
     let prompt = implementer_prompt(task).await;
     assert!(prompt.contains("lint failed") && prompt.contains("F4 [regression]"));
 
     // A failed check sends another repair turn, and an unchanged candidate is refused: neither is a review.
     deliver(task, "unchanged", &sha(1)).await;
     assert!(run_check(task).await.is_some());
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 1);
     assert!(implementer_prompt(task).await.contains("F4 [regression]"));
     assert_eq!(completed().await, (1, Some(sha(1))));
 
@@ -727,7 +818,8 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     assert_eq!(recovery_of(task).await, Recovery::None);
     assert_eq!(completed().await, (3, Some(sha(4))));
 
-    // The released round is review 4. Red CI joins it with the second CI repair still unspent: the loop stops anyway.
+    // The released round is review 4. Red CI joins it with the second CI repair still unspent: the loop stops anyway, and
+    // the repair it holds costs nothing.
     assert!(start(task).await);
     tasks_store::clear(task, Utc::now()).await.unwrap();
     let head = publish_checked(task, 5).await;
@@ -744,7 +836,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         &["Review limit reached", "4 → 3 → 3 → 2", "lint failed again"],
     );
     assert!(!dispatch_pending(task).await.unwrap());
-    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 1);
 
     // A correction begins the next loop. Approval closes it, and red CI on the approved head starts at review 1.
     tasks::transaction(Box::pin(prepare_start_with(task, Some("Start over."))))
@@ -753,14 +845,299 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     tasks_store::clear(task, Utc::now()).await.unwrap();
     assert_eq!(completed().await, (0, None));
     let head = publish_checked(task, 6).await;
+    assert_eq!(
+        feedback::red_rounds(task).await.unwrap(),
+        2,
+        "now it is sent"
+    );
     let verdict = leaving(task, &head, 0).await;
     review(task, "review-5", &verdict).await;
     observe_ci(task, &head, CiOutcome::Green, None)
         .await
         .unwrap();
+    assert_eq!(
+        feedback::red_rounds(task).await.unwrap(),
+        0,
+        "CI is repaired"
+    );
     assert!(tasks::transaction(join(task, &head, None)).await.unwrap());
     assert!(flagged(task).await.is_none());
     assert_eq!(completed().await, (0, None));
+}
+
+/// One blocker is left after four reviews. A replayed verdict, a reload, a start and a conflict round count nothing again
+/// and all keep the one final review, which the Hub sends. A second conflict after it cannot win another.
+#[laravel::test(app = super::wake_tests::app)]
+async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Application) {
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let history = async || store::workflow(task).await.unwrap().unwrap().review.history;
+    for (n, left) in [(1, 4), (2, 3), (3, 2), (4, 1)] {
+        let head = publish_checked(task, n).await;
+        let verdict = leaving(task, &head, left).await;
+        review(task, &format!("review-{n}"), &verdict).await;
+        if n < 4 {
+            assert!(
+                tasks::transaction(return_findings(task, &head, None))
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+    let earned = history().await;
+    assert_eq!((earned.completed(), earned.spent()), (4, false));
+    assert_eq!(earned.stop(), None);
+
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    let conflict = async |head: Commit, base: u8| {
+        let round = MergeRound {
+            head,
+            base: sha(base),
+            base_branch: "main".into(),
+        };
+        tasks::transaction(begin_merge_round(
+            task,
+            implementer,
+            round,
+            Uuid::now_v7(),
+            "Merge main.",
+        ))
+        .await
+        .unwrap();
+    };
+    conflict(sha(4), 0xb0).await;
+    assert!(
+        !tasks::transaction(return_findings(task, &sha(4), None))
+            .await
+            .unwrap(),
+        "the conflict round has the findings"
+    );
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    store::save(task, &saved).await.unwrap();
+    assert!(!start(task).await);
+    assert_eq!(history().await, earned);
+    assert!(flagged(task).await.is_none());
+
+    publish_checked(task, 5).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(4)));
+    let verdict = leaving(task, &sha(5), 1).await;
+    answer(task, &verdict).await;
+    conflict(sha(5), 0xb1).await;
+    assert_review_limit(
+        flagged(task).await,
+        &["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."],
+    );
+    assert!(!dispatch_pending(task).await.unwrap());
+    assert_eq!(recovery_of(task).await, Recovery::None);
+    assert!(history().await.spent());
+}
+
+/// The final review needs proof: a review whose findings are unknown, or a last review of the same commit, earns none.
+#[test]
+fn the_final_review_needs_a_complete_inventory_and_a_new_commit() {
+    let findings = |ids: std::ops::RangeInclusive<u16>| -> Vec<Value> {
+        ids.map(|id| blocker(&format!("F{id}"), "It breaks"))
+            .collect()
+    };
+    let round = |handoff: i64, commit: u8, blockers: Option<Vec<Value>>| json!({"handoff": handoff, "commit": sha(commit).as_str(), "blockers": blockers});
+    let spent = |rounds: [Value; 4]| {
+        serde_json::from_value::<History>(json!({"rounds": rounds}))
+            .unwrap()
+            .spent()
+    };
+    let first = round(1, 1, Some(findings(1..=4)));
+    let second = round(2, 2, Some(findings(1..=3)));
+    let third = round(3, 3, Some(findings(1..=2)));
+    let last = round(4, 4, Some(findings(1..=1)));
+    assert!(!spent([
+        first.clone(),
+        second.clone(),
+        third.clone(),
+        last.clone()
+    ]));
+    let same = round(4, 3, Some(findings(1..=1)));
+    assert!(spent([first.clone(), second.clone(), third.clone(), same]));
+    let unknown = round(4, 4, None);
+    assert!(spent([first.clone(), second, third.clone(), unknown]));
+    let unread = round(2, 2, None);
+    assert!(spent([first, unread, third, last]));
+}
+
+/// A repair of red CI counts once Conn has its turn, however often the turn is sent again.
+#[laravel::test(app = super::wake_tests::app)]
+async fn a_ci_repair_counts_when_conn_accepts_it(_app: Application) {
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let head = publish_checked(task, 1).await;
+    review(task, "review-1", &approval_of(&head)).await;
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    assert!(
+        tasks::transaction(join(task, &head, Some("lint failed")))
+            .await
+            .unwrap()
+    );
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 0);
+    for _ in 0..2 {
+        resume(&host, task).await.unwrap();
+        assert_eq!(feedback::red_rounds(task).await.unwrap(), 1);
+    }
+}
+
+/// A repair of red CI that the review guard holds was never sent, so it costs none of the CI repairs, however often its
+/// events come again. It counts when a start sends it, and not at all when a conflict round takes its place.
+#[tokio::test]
+async fn a_held_ci_repair_costs_nothing() {
+    for conflicts in [false, true] {
+        super::wake_tests::app()
+            .scope(async || {
+                let task = group_task().await.id;
+                let rounds = async || feedback::red_rounds(task).await.unwrap();
+                let head = publish_checked(task, 1).await;
+                let verdict = leaving(task, &head, 2).await;
+                review(task, "review-1", &verdict).await;
+                assert!(
+                    tasks::transaction(return_findings(task, &head, None))
+                        .await
+                        .unwrap()
+                );
+                let head = publish_checked(task, 2).await;
+                let verdict = leaving(task, &head, 2).await;
+                review(task, "review-2", &verdict).await;
+                observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+                for _ in 0..2 {
+                    assert!(
+                        !tasks::transaction(join(task, &head, Some("lint failed")))
+                            .await
+                            .unwrap()
+                    );
+                }
+                let (_, message) = flagged(task).await.unwrap();
+                assert!(message.contains("not converging") && message.contains("lint failed"));
+                assert!(!message.contains("CI repair limit reached"), "{message}");
+                assert!(!dispatch_pending(task).await.unwrap());
+                assert!(start(task).await);
+                assert_eq!(rounds().await, 0, "the held repair is not sent");
+                if conflicts {
+                    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+                    let round = MergeRound {
+                        head,
+                        base: sha(0xb0),
+                        base_branch: "main".into(),
+                    };
+                    tasks::transaction(begin_merge_round(
+                        task,
+                        implementer,
+                        round,
+                        Uuid::now_v7(),
+                        "Merge main.",
+                    ))
+                    .await
+                    .unwrap();
+                    accept(task, "conflict", Role::Implementer, "Merge main.").await;
+                    assert_eq!(rounds().await, 0, "the CI repair never went out");
+                } else {
+                    accept(task, "released", Role::Implementer, "lint failed").await;
+                    assert_eq!(rounds().await, 1);
+                }
+            })
+            .await;
+    }
+}
+
+/// Only repairs of an unresolved failure add up. Verified green CI on the draft ends the count, but proves nothing about
+/// a failure of the Ready pull request, as in the merge queue: only a green rerun of that head does.
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_ci_ends_the_count_of_the_repairs_it_proves(_app: Application) {
+    let task = group_task().await.id;
+    let rounds = async || feedback::red_rounds(task).await.unwrap();
+    let ready_failure = FeedbackSource::Checks(sha(0xa0)).key();
+    feedback::append(task, &ready_failure, "Merge queue")
+        .await
+        .unwrap();
+    feedback::complete(task, &ready_failure).await.unwrap();
+    feedback::charge(task, &ready_failure, feedback::CiCharge::Ready)
+        .await
+        .unwrap();
+    let head = publish_checked(task, 1).await;
+    review(task, "review-1", &approval_of(&head)).await;
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    assert!(
+        tasks::transaction(join(task, &head, Some("lint failed")))
+            .await
+            .unwrap()
+    );
+    let head = publish_checked(task, 2).await;
+    assert_eq!(rounds().await, 2);
+    observe_ci(task, &head, CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert_eq!(rounds().await, 1, "the merge queue failure still counts");
+    // The same head turns red after all: its repair is the second in a row and still goes out.
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    review(task, "review-2", &approval_of(&head)).await;
+    assert!(
+        tasks::transaction(join(task, &head, Some("test failed")))
+            .await
+            .unwrap()
+    );
+    let head = publish_checked(task, 3).await;
+    assert_eq!(rounds().await, 2);
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    review(task, "review-3", &approval_of(&head)).await;
+    assert!(
+        !tasks::transaction(join(task, &head, Some("test failed")))
+            .await
+            .unwrap()
+    );
+    assert_review_limit(
+        flagged(task).await,
+        &[
+            "CI repair limit reached: 2 hosted CI repairs in a row",
+            "test failed",
+        ],
+    );
+    assert_eq!(rounds().await, 2, "the held repair is not sent");
+}
+
+/// The implementer gets every open finding with its regression evidence, and must answer each ID with evidence.
+#[laravel::test(app = app)]
+async fn a_repair_prompt_asks_for_evidence_on_every_open_finding(_app: Application) {
+    let task = group_task().await.id;
+    round(
+        task,
+        "1",
+        &sha(1),
+        &blocked(
+            &sha(1),
+            &[],
+            &[
+                blocker("F1", "Totals are wrong."),
+                blocker("F2", "Empty carts crash."),
+                blocker("F3", "Taxes are lost."),
+            ],
+        ),
+    )
+    .await;
+    let outcomes = [
+        ("F1", "resolved"),
+        ("F2", "still_blocking"),
+        ("F3", "resolved"),
+    ];
+    let new = regression("F4", "Coupons are ignored.");
+    round(task, "2", &sha(2), &blocked(&sha(2), &outcomes, &[new])).await;
+    let prompt = implementer_prompt(task).await;
+    for expected in [
+        "- F2 [regression] Empty carts crash.",
+        "- F4 [regression] Coupons are ignored.",
+        "  Changed: src/cart.rs, Cart::total\n  Cause: The repair returns early.\n  Failure: Coupons are ignored.",
+        "Resolve every one of them in this turn: F2, F4.",
+        "In verification_summary, name each ID",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    assert!(!prompt.contains("F1 [regression]"), "{prompt}");
 }
 
 /// A workflow saved before the history was kept: its rounds stay spent, its last findings are numbered from the stored
@@ -1842,6 +2219,7 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
     assert_eq!(reason, "review_limit");
     assert!(
         findings.contains("missing validation")
+            && findings.contains("CI repair limit reached")
             && findings.contains("CI regression")
             && findings.contains("Use task:start")
     );
@@ -1893,7 +2271,7 @@ async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
 
     // Third post-publish red CI hits POST_PUBLISH_LIMIT, flags review_limit, persists the fix-up
-    // row, and queues a held fixup turn so follow-up repairs and conflict checks keep the brief.
+    // row, and queues a held fixup turn so follow-up repairs and conflict checks keep the brief. It counts once sent.
     let third_source = FeedbackSource::Checks(head3.clone()).key();
     assert_eq!(
         record_feedback(task, red(&head3, "Merge queue failure 3"))
@@ -1901,7 +2279,7 @@ async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_
             .unwrap(),
         FeedbackAdmission::Ignored
     );
-    assert_eq!(feedback::red_rounds(task).await.unwrap(), 3);
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
     assert!(
         feedback::request(task, &third_source)
             .await
@@ -2084,6 +2462,9 @@ async fn green_rerun_recovers_ready_pr_at_limit_and_respects_human_redraft(_app:
             .await
             .unwrap();
         feedback::complete(ready_task, &key).await.unwrap();
+        feedback::charge(ready_task, &key, feedback::CiCharge::Ready)
+            .await
+            .unwrap();
     }
     assert_eq!(
         record_feedback(

@@ -1329,6 +1329,9 @@ pub(super) async fn accept(
     };
     // The tests name each dispatch's handoff ID after its run.
     remember(&mut active.handoffs, run);
+    if role == Role::Implementer {
+        charge_ci_repair(task, &mut workflow).await.unwrap();
+    }
     store::save(task, &workflow).await.unwrap();
     (id, conversation)
 }

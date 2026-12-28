@@ -1523,7 +1523,7 @@ async fn carried_draft_joins_red_ci_only_beside_verified_hosted_jobs() {
             queue.task_published(task).await.unwrap();
             crate::extensions::settle_background().await;
             assert_eq!(base_updates::hosted(task).await.as_deref(), Some("red"));
-            assert_eq!(repaired().await, i64::from(!exhausted));
+            assert_eq!(repaired().await, 1);
             let state = db::sql(
                 "SELECT json_extract(state, '$.review.rejected'), coalesce(json_extract(state, '$.review.held'), 0)
                  FROM task_workflows WHERE task_id = ?1",
@@ -1531,9 +1531,15 @@ async fn carried_draft_joins_red_ci_only_beside_verified_hosted_jobs() {
             .unwrap().bind(task).select_one().await.unwrap().unwrap();
             assert_eq!(state.try_get::<Option<String>>(0).unwrap().as_deref(), Some(head));
             assert_eq!(state.try_get::<bool>(1).unwrap(), exhausted);
+            if exhausted {
+                // Recorded, so this head gets no second repair, but never sent, so it is not counted.
+                let charge = db::sql("SELECT ci_charge FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2")
+                    .unwrap().bind(task).bind(repair.as_str()).scalar::<String>().await.unwrap();
+                assert_eq!(charge.as_deref(), Some("none"));
+            }
             // The join happened once.
             refresh().await;
-            assert_eq!(repaired().await, i64::from(!exhausted));
+            assert_eq!(repaired().await, 1);
             assert_eq!(github.lock().unwrap().ready_calls, 0);
         })
         .await;

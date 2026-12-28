@@ -1560,7 +1560,17 @@ async fn green_draft_at_review_limit_parks_without_overwriting_admission() {
             "tasks.pr_merge.auto_merge_off"
         );
         assert_eq!(operations("instance.sleep").await.len(), 1);
-        assert_eq!(repairs(&s, task).await.len(), 2);
+        // The held repair is recorded, but it was never sent, so it is not counted.
+        assert_eq!(repairs(&s, task).await.len(), 3);
+        let counted = db::sql(
+            "SELECT count(*) FROM task_feedback_fixups WHERE task_id = ?1 AND ci_charge <> 'none'",
+        )
+        .unwrap()
+        .bind(task)
+        .scalar::<i64>()
+        .await
+        .unwrap();
+        assert_eq!(counted, Some(2));
         assert_eq!(github.lock().unwrap().ready_calls, 0);
     })
     .await;
