@@ -205,6 +205,12 @@ function Agents({ agents }: { agents: readonly AgentRecord[] }) {
   );
 }
 
+/** What the breadcrumbs call the task. */
+export function taskCrumb(id: number) {
+  const task = findTask(id);
+  return task ? taskKey(task) : "Unknown task";
+}
+
 export function MissionControlTaskPage({
   id,
   section,
@@ -225,7 +231,7 @@ export function MissionControlTaskPage({
   if (!found)
     return (
       <article className="mc-detail">
-        <MissionControlBreadcrumb list="Tasks" current="Unknown task" onBack={onBack} />
+        <MissionControlBreadcrumb list="Tasks" current={taskCrumb(id)} onBack={onBack} />
         <p className="mc-detail-missing">This task is not in the lab’s fixtures.</p>
       </article>
     );
@@ -240,7 +246,7 @@ export function MissionControlTaskPage({
   return (
     <DetailPage
       list="Tasks"
-      current={taskKey(task)}
+      current={taskCrumb(id)}
       onBack={onBack}
       title={<h2>{task.title}</h2>}
       actions={<TaskMenu task={task} record={record} prompt={prompt} />}

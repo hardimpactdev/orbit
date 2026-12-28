@@ -1,5 +1,47 @@
-/* Plain breadcrumbs: text, not controls. The bar has the page's own inset (`--page-pad`), so the
-   first word lines up with the title and the live status with the title's actions. */
+/* Plain breadcrumbs: text, not controls. When there is no room, the list's name gives way first. */
+.mc-trail {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+/* 28px high to click; the 4px at each side hold the focus ring off the text and move nothing. */
+.mc-trail > a {
+  flex: 0 1000 auto;
+  min-width: 3em;
+  margin-inline: -4px;
+  padding-inline: 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  color: inherit;
+  line-height: 28px;
+  text-decoration: none;
+  text-overflow: ellipsis;
+}
+.mc-trail > a:hover {
+  color: var(--ink);
+}
+.mc-trail > a:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+.mc-trail-separator {
+  flex: none;
+  color: color-mix(in srgb, var(--muted) 60%, transparent);
+}
+.mc-trail-current {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+/* The bar has the page's own inset (`--page-pad`), so the first word lines up with the title and the
+   live status with the title's actions. Below 720px the section bar has the breadcrumbs instead. */
 .mc-crumbs {
   display: flex;
   flex: none;
@@ -8,36 +50,9 @@
   min-height: 49px;
   padding: 8px var(--page-pad);
   border-bottom: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 20px;
-  white-space: nowrap;
 }
-/* 28px high to click; the 4px at each side hold the focus ring off the text and move nothing. */
-.mc-crumbs > a {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  height: 28px;
-  margin-inline: -4px;
-  padding-inline: 4px;
-  border-radius: 4px;
-  color: inherit;
-  text-decoration: none;
-}
-.mc-crumbs > a:hover {
-  color: var(--ink);
-}
-.mc-crumbs > a:focus-visible {
-  outline: 1px solid var(--native-focus);
-}
-.mc-crumbs-separator {
-  color: color-mix(in srgb, var(--muted) 60%, transparent);
-}
-.mc-crumbs-current {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ink);
-  font-weight: 500;
-  text-overflow: ellipsis;
+@container mc (max-width: 719.98px) {
+  .mc-crumbs {
+    display: none;
+  }
 }

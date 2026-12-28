@@ -1,6 +1,14 @@
-// The breadcrumb bar of Mission Control's task and pull request pages.
+// Where a detail page is: its list, then the open item. On its own bar on top of the page, or in
+// Mission Control's section bar when the panel is narrow.
 import type { ReactNode } from "react";
 import "./MissionControlBreadcrumb.css";
+
+export interface Trail {
+  /** The list's name, which links back to it. */
+  readonly list: string;
+  readonly current: string;
+  readonly onBack: () => void;
+}
 
 /** The open section's list: this page's address without the open item. */
 function listHref() {
@@ -9,24 +17,9 @@ function listHref() {
   return url.href;
 }
 
-export function MissionControlBreadcrumb({
-  list,
-  current,
-  beside,
-  onBack,
-  children,
-}: {
-  /** The list's name, which links back to it. */
-  list: string;
-  current: string;
-  /** What stands right after the current item, such as the database ID. */
-  beside?: ReactNode;
-  onBack: () => void;
-  /** What stands at the right end of the bar. */
-  children?: ReactNode;
-}) {
+export function BreadcrumbTrail({ list, current, onBack }: Trail) {
   return (
-    <nav className="mc-crumbs" aria-label="Breadcrumb">
+    <nav className="mc-trail" aria-label="Breadcrumb">
       <a
         href={listHref()}
         onClick={(event) => {
@@ -38,14 +31,22 @@ export function MissionControlBreadcrumb({
       >
         {list}
       </a>
-      <span className="mc-crumbs-separator" aria-hidden="true">
+      <span className="mc-trail-separator" aria-hidden="true">
         /
       </span>
-      <span className="mc-crumbs-current" aria-current="page">
+      <span className="mc-trail-current" aria-current="page">
         {current}
       </span>
-      {beside}
-      {children}
     </nav>
+  );
+}
+
+/** The page's own bar, from 720px of panel width. */
+export function MissionControlBreadcrumb({ children, ...trail }: Trail & { children?: ReactNode }) {
+  return (
+    <div className="mc-crumbs">
+      <BreadcrumbTrail {...trail} />
+      {children}
+    </div>
   );
 }

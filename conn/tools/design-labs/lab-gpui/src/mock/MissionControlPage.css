@@ -25,7 +25,7 @@
   overflow: hidden auto;
 }
 
-/* The breadcrumbs stay on top. They scroll in the same box as the page, so both end at one edge. */
+/* The page's own breadcrumbs stay on top. They scroll in the same box as the page, so both end at one edge. */
 .mc-detail-scroll > .mc-crumbs {
   position: sticky;
   top: 0;
@@ -160,6 +160,11 @@
   background: var(--bg);
   box-shadow: none;
   scrollbar-width: none;
+}
+@container mc (max-width: 719.98px) {
+  .mc-detail .detail-tabs {
+    top: 0;
+  }
 }
 .mc-detail .detail-tabs > button:first-child {
   padding-inline-start: 0;

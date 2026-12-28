@@ -2,6 +2,7 @@
 // width, one bar with a section menu below that. Only Tasks and Pull requests open here.
 import { Fragment, useId, useRef, useState } from "react";
 import { Icon } from "./Icon";
+import { BreadcrumbTrail, type Trail } from "./MissionControlBreadcrumb";
 import { PULL_REQUESTS } from "./pullRequestFixture";
 import { BOARD_TASKS } from "./tasksFixture";
 import "./MissionControlNav.css";
@@ -118,7 +119,8 @@ export function MissionControlSidebar({ current, onOpen }: Props) {
   );
 }
 
-export function MissionControlBar({ current, onOpen }: Props) {
+/** On a detail page the bar holds its breadcrumbs, so a narrow panel has one bar, not two. */
+export function MissionControlBar({ current, onOpen, trail }: Props & { trail?: Trail | undefined }) {
   const id = useId();
   const menu = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -149,7 +151,11 @@ export function MissionControlBar({ current, onOpen }: Props) {
           }}
         />
       </div>
-      <span className="mc-bar-title">{sections.find((entry) => entry.id === current)?.label}</span>
+      {trail ? (
+        <BreadcrumbTrail {...trail} />
+      ) : (
+        <span className="mc-bar-title">{sections.find((entry) => entry.id === current)?.label}</span>
+      )}
       <button type="button" className="mc-bar-button" aria-label="Live updates" data-tip="Live">
         <i className="mc-bar-live" />
       </button>

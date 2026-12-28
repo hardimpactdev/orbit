@@ -129,6 +129,12 @@ function CopyBranch({ name }: { name: string }) {
   );
 }
 
+/** What the breadcrumbs call the pull request. */
+export function pullRequestCrumb(id: string) {
+  const pr = findPullRequest(id);
+  return pr ? `#${pr.number}` : id;
+}
+
 interface Props {
   id: string;
   section: string;
@@ -143,7 +149,7 @@ export function MissionControlPullRequestPage(props: Props) {
   if (!pr)
     return (
       <article className="mc-detail">
-        <MissionControlBreadcrumb list="Pull requests" current={props.id} onBack={props.onBack} />
+        <MissionControlBreadcrumb list="Pull requests" current={pullRequestCrumb(props.id)} onBack={props.onBack} />
         <p className="mc-detail-missing">This pull request is not in the lab’s fixtures.</p>
       </article>
     );
@@ -245,7 +251,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
   return (
     <DetailPage
       list="Pull requests"
-      current={`#${pr.number}`}
+      current={pullRequestCrumb(pullRequestId(pr))}
       onBack={onBack}
       title={
         titleDraft === null ? (
