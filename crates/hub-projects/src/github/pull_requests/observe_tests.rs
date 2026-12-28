@@ -1309,7 +1309,9 @@ async fn a_failed_summary_answers_the_whole_burst(_app: Application) {
         run.run(Duration::from_secs(3)).await;
         run.deliver(younger.0, younger.1);
         let reads = run.follow(Duration::from_secs(15)).await;
-        assert_eq!(reads, [Read::Pull(1), detail.clone()], "{burst}");
+        // The second summary only repairs the row.
+        let expected = [Read::Pull(1), detail.clone(), Read::Pull(1)];
+        assert_eq!(reads, expected, "{burst}");
         assert_eq!(run.published, 1, "{burst}");
         assert!(run.observer.hinted().is_empty(), "{burst}");
         run.open().await;
@@ -1327,4 +1329,96 @@ async fn a_failed_summary_answers_the_whole_burst(_app: Application) {
     let reads = run.follow(Duration::from_secs(15)).await;
     let twice = [Read::Pull(1), detail.clone(), Read::Pull(1), detail];
     assert_eq!((run.published, reads), (2, twice.to_vec()));
+}
+
+/// A failed summary leaves the row at the old head. It is read again, so a later status of the new head finds its reader.
+#[laravel::test(app = crate::app::testing)]
+async fn a_failed_summary_of_a_push_still_learns_its_head(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.open().await;
+    run.reads();
+    run.published = 0;
+
+    lock(&run.github).heads = BTreeMap::from([(1, OTHER_HEAD)]);
+    lock(&run.github).contexts = json!([check("IN_PROGRESS", json!(null))]);
+    lock(&run.github).dropped = Some(Read::Pull(1));
+    let push = json!({"ref": "refs/heads/feat-1", "before": HEAD, "after": OTHER_HEAD});
+    run.deliver("push", push);
+    run.run(Duration::from_secs(2)).await;
+    run.deliver("pull_request", synchronize(1));
+    let reads = run.follow(Duration::from_secs(13)).await;
+    assert_eq!(reads, [Read::Pull(1), Read::Detail(1), Read::Pull(1)]);
+    // The second notice tells the list of the new head. The views stay warm.
+    assert_eq!(run.published, 2);
+    assert_eq!(run.row().await["headSha"], OTHER_HEAD);
+    assert_eq!(
+        run.detail().await.unwrap()["checks"][0]["status"],
+        "pending"
+    );
+    assert!(run.observer.hinted().is_empty());
+
+    lock(&run.github).contexts = json!([check("COMPLETED", json!("SUCCESS"))]);
+    run.deliver("status", json!({"sha": OTHER_HEAD}));
+    run.run(Duration::from_millis(5_100)).await;
+    assert_eq!((run.published, run.reads()), (3, vec![Read::Pull(1)]));
+    assert_eq!(
+        run.detail().await.unwrap()["checks"][0]["status"],
+        "success"
+    );
+}
+
+/// While the head of a pull request is unknown, a status of a commit waits for it: also when another pull request has
+/// that commit, and through more than one failure.
+#[laravel::test(app = crate::app::testing)]
+async fn a_status_waits_for_a_head_that_no_read_has_found(_app: Application) {
+    let mut run = Loop::start().await;
+    lock(&run.github).heads = BTreeMap::from([(2, OTHER_HEAD)]);
+    run.run(MINUTE).await;
+    run.detail().await.unwrap();
+    run.reads();
+    run.published = 0;
+
+    lock(&run.github).head = OTHER_HEAD;
+    lock(&run.github).dropped = Some(Read::Pull(1));
+    run.deliver("pull_request", synchronize(1));
+    run.run(Duration::from_secs(2)).await;
+    // Already there when the first read begins, so its notice serves #1. #2 gets its own read.
+    run.deliver("status", json!({"sha": OTHER_HEAD}));
+    let reads = run.follow(Duration::from_secs(6)).await;
+    assert_eq!(reads, [Read::Pull(1), Read::Detail(1), Read::Pull(2)]);
+
+    // This one comes later, and the next read of #1, at ten seconds, fails too. The third one finds the head.
+    lock(&run.github).dropped = Some(Read::Pull(1));
+    run.deliver("status", json!({"sha": OTHER_HEAD}));
+    let reads = run.follow(Duration::from_secs(5)).await;
+    assert_eq!(reads, [Read::Pull(1), Read::Pull(2)]);
+    let reads = run.follow(Duration::from_secs(15)).await;
+    assert_eq!(reads, [Read::Pull(1), Read::Detail(1)]);
+    assert!(run.observer.hinted().is_empty());
+
+    // With every head known again, a commit of no pull request is forgotten.
+    run.deliver("status", json!({"sha": "c".repeat(40)}));
+    assert_eq!(run.follow(Duration::from_secs(10)).await, []);
+    assert!(run.observer.hinted().is_empty());
+}
+
+/// Retries thin out and end, and the safety sync takes over.
+#[laravel::test(app = crate::app::testing)]
+async fn an_unreadable_summary_is_retried_ever_less(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.reads();
+    run.published = 0;
+    lock(&run.github).refuse = Some((503, "Service unavailable"));
+    run.deliver("pull_request", synchronize(1));
+    run.run(8 * MINUTE).await;
+    // At 5, 10, 20, 40, 80, 160 and 320 seconds.
+    assert_eq!(run.reads(), vec![Read::Pull(1); 7]);
+    assert_eq!(run.published, 1);
+    lock(&run.github).refuse = None;
+    run.run(2 * MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Closed]);
+    run.run(2 * PERIOD).await;
+    assert!(!run.reads().contains(&Read::Pull(1)));
 }
