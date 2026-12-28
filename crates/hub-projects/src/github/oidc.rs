@@ -428,7 +428,7 @@ async fn fetch_jwks(jwks_url: &str) -> Result<HashMap<String, RsaJwk>, OidcError
 
     let response = client
         .get(jwks_url)
-        .header(reqwest::header::USER_AGENT, "orbit-gateway")
+        .header(reqwest::header::USER_AGENT, "orbit-hub")
         .timeout(Duration::from_secs(5))
         .send()
         .await

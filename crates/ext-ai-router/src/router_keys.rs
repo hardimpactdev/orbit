@@ -322,34 +322,74 @@ pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
     result
 }
 
-/// Lists the client key `new` at the router of `config`, before the setup there replaces the present one with it, so the
-/// relay goes on. A router that does not answer refuses the setup when it holds node keys, since its list is closed then.
-/// The present key stays listed: the operator can have given it to others.
+/// Runs `replace`, which saves a setup for the present router with the client key `new`. Where the router lists the client
+/// key it replaces, the router takes `new` first, so the relay goes on. The present key stays listed: the operator can have
+/// given it to others.
+///
+/// Until the setup is saved, `new` is recorded as a key that ended. So whatever stops this half way, the next
+/// [`reconcile`] deletes it at the router. A router that does not answer refuses the setup, which then changed nothing.
 pub(crate) async fn succeed_relay(
     host: &dyn Host,
     config: &Config,
     new: &Secret,
+    replace: impl Future<Output = HostResult<()>> + Send,
 ) -> HostResult<()> {
     let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
-    let Some(old) = relay_key(host).await? else {
-        return Ok(());
+    let Some(old) = relay_key(host)
+        .await?
+        .filter(|old| old.expose() != new.expose())
+    else {
+        return replace.await;
     };
-    if old.expose() == new.expose() {
-        return Ok(());
+    let failed = |error: FetchError| {
+        tracing::warn!(
+            ?error,
+            "the relay's new client key could not be listed at CLIProxyAPI"
+        );
+        unavailable()
+    };
+    let router = Management::new(config).map_err(failed)?;
+    let [old_listed, new_listed] = router.lists([&old, new]).await.map_err(failed)?;
+    // An earlier attempt that stopped half way left its record, and maybe the key at the router.
+    let mut recorded = recorded(host, new).await?;
+    if recorded.is_empty() {
+        if new_listed || !old_listed {
+            return replace.await;
+        }
+        host.database()?
+            .query(
+                "INSERT INTO ai_router_node_keys (nats_key, router_key, created_at)
+                 VALUES ('', ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            )
+            .bind(encrypt(new.expose().to_owned()).await?)
+            .statement()
+            .await
+            .map_err(database_error)?;
+        recorded = self::recorded(host, new).await?;
     }
-    let succeeded = async { Management::new(config)?.succeed_client_key(&old, new).await }.await;
-    let Err(error) = succeeded else {
-        return Ok(());
-    };
-    tracing::warn!(
-        ?error,
-        "the relay's new client key could not be listed at CLIProxyAPI"
-    );
-    if rows(host).await?.is_empty() {
+    router.succeed_client_key(&old, new).await.map_err(failed)?;
+    orbit_extension::transaction(database_error, async {
+        replace.await?;
+        for id in recorded {
+            host.database()?
+                .query("DELETE FROM ai_router_node_keys WHERE id = ?1")
+                .bind(id)
+                .statement()
+                .await
+                .map_err(database_error)?;
+        }
         Ok(())
-    } else {
-        Err(unavailable())
-    }
+    })
+    .await
+}
+
+/// The records of `key` as one that ended at the present router.
+async fn recorded(host: &dyn Host, key: &Secret) -> HostResult<Vec<i64>> {
+    let rows = rows(host).await?.into_iter();
+    Ok(rows
+        .filter(|row| row.node.is_none() && row.key.expose() == key.expose())
+        .map(|row| row.id)
+        .collect())
 }
 
 async fn change(

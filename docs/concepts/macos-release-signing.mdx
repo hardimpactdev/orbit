@@ -9,7 +9,7 @@ Orbit signs approved macOS release artifacts through the internal `macos.app_sig
 
 ## Call boundary and approval
 
-General release signing stays internal to trusted Hub Rust orchestration only (`orbit_hub_core::macos_signing` and `gateway_release::macos_signing`). Orbit does not expose a public HTTP endpoint, an MCP tool, a generic `node:action` passthrough, or a CI signing command. Signing credentials never leave `mini` and never exist on CI.
+General release signing stays internal to trusted Hub Rust orchestration only (`orbit_hub_core::macos_signing` and `hub_release::macos_signing`). Orbit does not expose a public HTTP endpoint, an MCP tool, a generic `node:action` passthrough, or a CI signing command. Signing credentials never leave `mini` and never exist on CI.
 
 Every core signing call requires both of the following:
 
@@ -65,7 +65,7 @@ The helper is strictly optional while it rolls out. A Conn release without `conn
 
 ## Automatic release signing
 
-Automatic Hub signing for Conn Server, Darwin Agent, the pinned Chromium (CEF) runtime, and Conn Desktop runs inside the existing Hub release automation loop (`gateway_release::automation`) only when automation is enabled, adopted, unpaused, and idle. It never runs in parallel with a Hub self-update or a fleet rollout, adds no new background service or feature flag, and does not change autoswap behavior. Reconciliation executes in isolated phases:
+Automatic Hub signing for Conn Server, Darwin Agent, the pinned Chromium (CEF) runtime, and Conn Desktop runs inside the existing Hub release automation loop (`hub_release::automation`) only when automation is enabled, adopted, unpaused, and idle. It never runs in parallel with a Hub self-update or a fleet rollout, adds no new background service or feature flag, and does not change autoswap behavior. Reconciliation executes in isolated phases:
 
 1. **Conn Server and Darwin Agent** run first and are never published publicly.
 2. **Pinned Chromium (CEF) runtime** runs in its own isolated phase so Chromium errors never block Conn Server, Agent, Conn, Polar, or main Hub and fleet releases.

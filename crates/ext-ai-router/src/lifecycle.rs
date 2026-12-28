@@ -91,15 +91,11 @@ pub(super) async fn setup(
     let moves = previous
         .as_ref()
         .is_none_or(|previous| router_origin(&previous.url) != router_origin(&input.url));
-    if let Some(new) = &input.client_key
-        && !moves
-    {
-        let config = Config {
-            url: input.url.clone(),
-            management_key: Secret::new(input.management_key.clone()),
-        };
-        router_keys::succeed_relay(&*host, &config, &Secret::new(new.clone())).await?;
-    }
+    let present = Config {
+        url: input.url.clone(),
+        management_key: Secret::new(input.management_key.clone()),
+    };
+    let new_client_key = input.client_key.clone().map(Secret::new);
     let management_key = encrypt(input.management_key).await?;
     let client_key = match input.client_key {
         Some(key) => Some(encrypt(key).await?),
@@ -133,6 +129,13 @@ pub(super) async fn setup(
     // The nodes' keys belong to one router. The next one gives each node its own again.
     if moves {
         router_keys::leave(&*host, previous.as_ref(), save).await?;
+    } else if let Some(new) = &new_client_key {
+        let saved = router_keys::succeed_relay(&*host, &present, new, save).await;
+        if saved.is_err() {
+            // The router can have the key of the setup that was not saved.
+            node_access::refresh_keys(access.clone(), host.clone());
+        }
+        saved?;
     } else {
         save.await?;
     }

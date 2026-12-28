@@ -49,7 +49,7 @@ pub const DEFAULT_ACCEPT: &str = "application/vnd.github+json";
 pub const GITHUB_API_VERSION: &str = "2022-11-28";
 
 /// Default `User-Agent` header value.
-pub const DEFAULT_USER_AGENT: &str = "orbit-gateway";
+pub const DEFAULT_USER_AGENT: &str = "orbit-hub";
 
 /// Injectable clock for deterministic testing.
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;

@@ -928,7 +928,7 @@ async fn ss_refresh_session(
     );
     Json(json!({
         "sessionId": sid,
-        "ownerName": "orbit-gateway",
+        "ownerName": "orbit-hub",
         "messageQueueUrl": queue_url,
         "messageQueueAccessToken": CANARY_QUEUE_TOKEN,
     }))
@@ -3732,7 +3732,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
                     repository_id: REPO_A_ID,
                     scale_set_name: label,
                     runner_group_id: 1,
-                    owner_name: &format!("orbit-gateway-{run_id}"),
+                    owner_name: &format!("orbit-hub-{run_id}"),
                 },
                 now,
             )
@@ -4106,7 +4106,7 @@ async fn restart_reconciliation_signaled_waits_for_verified_receipt_and_cleans_s
                 repository_id: REPO_A_ID,
                 scale_set_name: REPO_A_LABEL_A,
                 runner_group_id: 1,
-                owner_name: "orbit-gateway-nick-signaled-0",
+                owner_name: "orbit-hub-nick-signaled-0",
             },
             now,
         )

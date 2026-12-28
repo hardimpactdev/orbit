@@ -66,6 +66,7 @@
       "    %%> - Apply the same development PHP settings as create before setup and reconcile the verified bridge when starting the classic web unit, including an unchanged revision.",
       "    %%> - `fetch`: fetches the branch into the node's mirror; verifies `commit` is on the branch's first-parent chain (`deployment.commit_not_on_branch`)",
       "    %%> - `probe`: refuses tracked changes (`deployment.checkout_dirty`), a wrong or diverged branch (`deployment.branch_diverged`), or a commit older than `HEAD` (`deployment.commit_behind_checkout`)",
+      "    %%> - before the agent publishes the receipt, also on failure, it refreshes this container's egress owner only",
       "    A--)N: Progress per phase<br/>orbit.agent.{node}.progress",
       "    N--)G: Record Operation progress",
       "    alt workspace at commit and seed holds it",

@@ -497,7 +497,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), a node converge is queued or running (operation.target_busy), or the rollback target or requested backup is unavailable, or that release cannot read the current database without restore_database (hub.release_not_prepared).",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), a node converge is queued or running (operation.target_busy), or the rollback target or requested backup is unavailable, or that release is from before the Hub's records were renamed (hub.release_not_prepared).",
             "content": {
               "application/json": {
                 "schema": {
@@ -18468,7 +18468,7 @@
             "description": "The setup input is invalid."
           },
           "503": {
-            "description": "The snapshot bucket could not be created, or the router holds node keys and could not list a new `cliproxy_client_key` (`ai_router.node_keys_unavailable`). The setup did not change."
+            "description": "The snapshot bucket could not be created, or CLIProxyAPI did not answer while the Hub checked or listed a new `cliproxy_client_key` (`ai_router.node_keys_unavailable`). The setup did not change."
           }
         }
       },

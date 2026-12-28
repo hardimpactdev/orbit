@@ -408,6 +408,15 @@ impl<'a> Management<'a> {
         .await
     }
 
+    /// Which of `keys` the router lists.
+    pub(crate) async fn lists<const N: usize>(
+        &self,
+        keys: [&Secret; N],
+    ) -> Result<[bool; N], FetchError> {
+        let (listed, _) = self.client_keys().await?;
+        Ok(keys.map(|key| listed.iter().any(|held| held == key.expose())))
+    }
+
     /// Adds the client key `new`, which the operator gave the Hub in place of `old`, where the router lists `old`. An open
     /// router takes it already, and one that no longer lists `old` has an operator who decides what it takes.
     pub(crate) async fn succeed_client_key(

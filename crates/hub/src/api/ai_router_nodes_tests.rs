@@ -1503,3 +1503,133 @@ async fn live_nats_another_client_key_in_the_setup_succeeds_the_one_the_router_l
         })
         .await;
 }
+
+/// Only nodes that use the relay, so the Hub holds no node key, and a router whose operator lists its clients. One failed
+/// request must not cost them the relay.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_relay_without_node_keys_survives_a_failed_client_key_change() {
+    const NEXT: &str = "operator-next-key";
+    let live = Following::start().await;
+    let (router, url) = Cliproxy::start(Some(&["unrelated", OPERATOR])).await;
+    live.app
+        .scope(async || {
+            let app = &live.app;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            let (status, body) = post_setup(app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            // An agent that never asks for a router key.
+            let nats_key = KeyPair::new_user();
+            node("relayed", "10.44.0.41").await;
+            credentials("relayed", &nats_key).await;
+            db::access::set_address("relayed", Some("10.44.0.41"))
+                .await
+                .unwrap();
+            let relay = async || relayed(app, "relayed", &nats_key).await;
+            assert_eq!(relay().await, StatusCode::OK);
+
+            router.leaves();
+            let (status, body) = post_setup_with(app, &url, NEXT).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], "ai_router.node_keys_unavailable");
+            *router.away.lock().unwrap() = None;
+            tick().await;
+            assert_eq!(router.keys(), ["unrelated", OPERATOR]);
+            assert_eq!(relay().await, StatusCode::OK);
+
+            let (status, body) = post_setup_with(app, &url, NEXT).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            tick().await;
+            assert_eq!(router.keys(), ["unrelated", OPERATOR, NEXT]);
+            assert_eq!(node_keys().await, 0);
+            // The operator ends the old key, and it stays ended.
+            *router.keys.lock().unwrap() = Some(vec!["unrelated".into(), NEXT.into()]);
+            tick().await;
+            assert!(!router.serves(OPERATOR));
+            assert_eq!(relay().await, StatusCode::OK);
+        })
+        .await;
+}
+
+/// A setup that is not saved grants nothing at the router: not when the snapshot bucket fails before it, and not when the
+/// Hub cannot save it, or stops, after the router took the key.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_client_key_whose_setup_failed_ends_at_the_router() {
+    use async_nats::jetstream::{self, kv};
+    const BUCKET: &str = "orbit_ai_router_snapshot";
+    const NEXT: &str = "operator-next-key";
+    let node = Following::start().await;
+    let (router, url) = Cliproxy::start(Some(&["unrelated", OPERATOR])).await;
+    node.app
+        .scope(async || {
+            let app = &node.app;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            let (status, body) = post_setup(app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            node.enroll().await;
+            db::access::set_address("first", Some("10.44.0.41"))
+                .await
+                .unwrap();
+            until("the node's router key", || node.ready()).await;
+            let first = router.keys()[2].clone();
+            let kept = ["unrelated", OPERATOR, &first];
+            let relay = async || relayed(app, "first", &node.nats_key).await;
+            let unchanged = async |why: &str| {
+                tick().await;
+                recorded(1).await;
+                assert_eq!(router.keys(), kept, "{why}");
+                assert!(!router.serves(NEXT), "{why}");
+                assert_eq!(relay().await, StatusCode::OK, "{why}");
+            };
+
+            // A bucket of another shape cannot be confirmed.
+            let js = jetstream::new(node.live.hub.clone());
+            js.delete_key_value(BUCKET).await.unwrap();
+            js.create_key_value(kv::Config {
+                bucket: BUCKET.into(),
+                history: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let writes = *router.version.lock().unwrap();
+            let (status, body) = post_setup_with(app, &url, NEXT).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], "ai_router.snapshot_unavailable");
+            assert_eq!(*router.version.lock().unwrap(), writes, "nothing was written");
+            unchanged("the bucket failed").await;
+            js.delete_key_value(BUCKET).await.unwrap();
+
+            // The router takes the key, and then the Hub cannot save the setup.
+            sql("CREATE TRIGGER stopped BEFORE UPDATE ON ai_router_setups
+                 BEGIN SELECT RAISE(ABORT, 'stopped'); END")
+            .await;
+            let writes = *router.version.lock().unwrap();
+            let (status, body) = post_setup_with(app, &url, NEXT).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(!body.to_string().contains(NEXT));
+            assert!(*router.version.lock().unwrap() > writes);
+            unchanged("the setup was not saved").await;
+            sql("DROP TRIGGER stopped").await;
+
+            // The router took the key, and its answer or the Hub was lost before anything else happened.
+            db::sql(
+                "INSERT INTO ai_router_node_keys (nats_key, router_key, created_at) VALUES ('', ?1, '')",
+            )
+            .unwrap()
+            .bind(encrypted(NEXT).await)
+            .statement()
+            .await
+            .unwrap();
+            router.keys.lock().unwrap().as_mut().unwrap().push(NEXT.into());
+            // A retry takes the attempt over.
+            let (status, body) = post_setup_with(app, &url, NEXT).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            tick().await;
+            assert_eq!(node_keys().await, 1);
+            assert_eq!(router.keys(), ["unrelated", OPERATOR, &first, NEXT]);
+            assert_eq!(relay().await, StatusCode::OK);
+        })
+        .await;
+}

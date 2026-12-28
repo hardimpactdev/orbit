@@ -308,20 +308,18 @@ async fn admit(
         }
     }
 
-    if let Request::Rollback(id, body) = &request
-        && !body.restore_database
-    {
+    if let Request::Rollback(id, _) = &request {
         guard().await?;
         let (settings, id) = (service.settings.clone(), id.clone());
         let reads = tokio::task::spawn_blocking(move || {
-            settings.reads_current_database(&settings.version(&id)?.commit)
+            settings.reads_database(&settings.version(&id)?.commit)
         })
         .await;
         // A release that cannot be read is refused below, as any that is not kept.
         if matches!(reads, Ok(Ok(false))) {
             return Err(ApiError::conflict(
                 "hub.release_not_prepared",
-                "The previous release cannot read the current database. Roll back to it with restore_database.",
+                "The previous release is from before the Hub's records were renamed and cannot read its database.",
             ));
         }
     }
@@ -717,29 +715,33 @@ mod tests {
             let error = refused(&current, id, restore_database).await;
             assert_eq!(error.code, "hub.release_not_prepared");
         }
-        // A release from before the rename reads only its own backup.
+        std::fs::create_dir(&snapshot).unwrap();
+        // A release from before the rename reads neither the current database nor a backup.
         let former_dir = tempfile::tempdir().unwrap();
         let former = retained(former_dir.path(), "hub before the rename").await;
-        let error = refused(&former, id, false).await;
-        assert_eq!(error.code, "hub.release_not_prepared");
-        assert!(
-            error.message.contains("restore_database"),
-            "{}",
-            error.message
-        );
+        for restore_database in [false, true] {
+            let error = refused(&former, id, restore_database).await;
+            assert_eq!(error.code, "hub.release_not_prepared");
+            assert!(
+                error.message.contains("records were renamed"),
+                "{}",
+                error.message
+            );
+        }
         assert_eq!(records::list().await.unwrap().len(), 1);
 
-        std::fs::create_dir(&snapshot).unwrap();
-        for (service, restore_database) in [(&current, false), (&former, true)] {
+        for restore_database in [false, true] {
             under_open_converges(async || {
-                let error = refused(service, id, restore_database).await;
+                let error = refused(&current, id, restore_database).await;
                 assert_eq!(records::list().await.unwrap().len(), 1);
                 error
             })
             .await;
         }
-        for (service, restore_from) in [(&current, None), (&former, Some(snapshot))] {
-            let (mut op, record) = rollback(service, id, restore_from.is_some()).await.unwrap();
+        for restore_from in [None, Some(snapshot)] {
+            let (mut op, record) = rollback(&current, id, restore_from.is_some())
+                .await
+                .unwrap();
             assert_eq!(op.kind, release::KIND);
             assert_eq!(op.node, SERVING_NODE);
             assert_eq!(
@@ -760,7 +762,7 @@ mod tests {
                 .assert_json_path("data.pause.record", record.id);
 
             // An open release refuses the next one.
-            let error = refused(service, id, false).await;
+            let error = refused(&current, id, false).await;
             assert_eq!(error.code, "hub.release_in_progress");
             let failure =
                 release::ResultRecord::failed("hub.release_prepare_failed", "test".into());

@@ -56,6 +56,6 @@ On success, `result` is the agent's answer: `repositories` (`name`, `status`, op
 | `422` | `tool.scope_invalid` | `tool_ids` names a Tool that converge does not apply: one being removed, an Orbit-delivered app, or one recorded only for Simulators that are off. |
 | `500` | `internal` | Internal database error. |
 | `502` | `hub.agent_asset_unavailable` | The Hub could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
-| `503` | `hub.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while converging a macOS `agent` Tool. |
+| `503` | `hub.agent_assets_disabled` | `ORBIT_HUB_RELEASE_URL` is unconfigured while converging a macOS `agent` Tool. |
 
 The Operation fails with `tool.node_offline` when the node is offline. Each failed Tool carries its own code, as listed for [`tool:install`](/api/tool/install#error-codes) and [`tool:update`](/api/tool/update#error-codes).
