@@ -117,6 +117,13 @@ impl Hint {
             .map(|(change, _)| *change)
             .max()
     }
+
+    /// Marks what was reported for `target` up to the report `read` as answered, and returns it.
+    fn answer(&mut self, target: Target, read: u64) -> Option<Change> {
+        let change = self.open(target, read);
+        self.answered.insert(target, read);
+        change
+    }
 }
 
 #[derive(Debug, Default)]
@@ -540,23 +547,47 @@ impl PrObserver {
                 Subject::Push { .. } => false,
             };
             if about && *repository_id == item.repository_id {
-                change = change.max(hint.open(target, read));
-                hint.answered.insert(target, read);
+                change = change.max(hint.answer(target, read));
             }
         }
         change
     }
 
+    /// [`Self::answer`] for a read of `target` that failed. It found no head, so the stored row says which hints are about
+    /// the pull request, a push to its branch included. The eviction that follows serves all of them.
+    async fn answer_failed(&self, target: Target, read: u64) -> Option<Change> {
+        let waiting = self.waiting(|_| true);
+        if waiting.is_empty() {
+            return None;
+        }
+        let mut targets = Targets::load().await;
+        let mut change = None;
+        for (key, repository) in waiting {
+            if targets
+                .of(key.0, &key.1, &repository)
+                .await
+                .contains(&target)
+                && let Some(hint) = self.queue().hints.get_mut(&key)
+            {
+                change = change.max(hint.answer(target, read));
+            }
+        }
+        change
+    }
+
+    /// The waiting hints that `wanted` picks, each with its repository's name.
+    fn waiting(&self, wanted: impl Fn(&Hint) -> bool) -> Vec<((i64, Subject), String)> {
+        let queue = self.queue();
+        let hints = queue.hints.iter().filter(|(_, hint)| wanted(hint));
+        hints
+            .map(|(key, hint)| (key.clone(), hint.repository.clone()))
+            .collect()
+    }
+
     /// Drops the waiting hints that reads have answered for every pull request they are about, so the next report opens
     /// a window of its own.
     async fn settle(&self) {
-        let answered: Vec<((i64, Subject), String)> = self
-            .queue()
-            .hints
-            .iter()
-            .filter(|(_, hint)| !hint.answered.is_empty())
-            .map(|(key, hint)| (key.clone(), hint.repository.clone()))
-            .collect();
+        let answered = self.waiting(|hint| !hint.answered.is_empty());
         if answered.is_empty() {
             return;
         }
@@ -626,7 +657,8 @@ impl PrObserver {
                     if self.stopped(project_id, &error, &mut work, news).await {
                         return;
                     }
-                    // The hint stands without its summary. Those still waiting get a read of their own.
+                    // The hints stand without the summary.
+                    let hinted = hinted.max(self.answer_failed((project_id, number), read).await);
                     self.evict(project_id, number, hinted, news);
                     news.awaited |= hinted.is_some();
                 }

@@ -32,6 +32,7 @@ sequenceDiagram
     %%> - the first hint opens it and later hints do not extend it; the widest change wins
     %%> - finds its projects by repository ID, and by name for a project that never synced
     %%> - a read answers every hint that arrived before it began and is about the PR, by its number or by the head the read finds, so a push and the checks of its new head share one read
+    %%> - a summary read that fails answers the hints that the stored row matches, a push to its branch included
     %%> - a head that several PRs share stays hinted for those not read yet
     %%> - a hint that arrives after the read started gets the next one, so the last event is never lost
   else Hub startup or 10-minute safety tick

@@ -63,6 +63,8 @@ struct GitHub {
     heads: BTreeMap<i64, &'static str>,
     /// Runs when GitHub gets such a read, before it answers.
     during: Option<(Read, Box<dyn FnOnce() + Send>)>,
+    /// The next such read loses its connection.
+    dropped: Option<Read>,
     state: &'static str,
     runs: BTreeMap<&'static str, i64>,
     /// Fields that replace those of every pull request.
@@ -263,6 +265,7 @@ impl Loop {
             head: HEAD,
             heads: BTreeMap::new(),
             during: None,
+            dropped: None,
             state: "PENDING",
             runs: BTreeMap::from([("SUCCESS", 4), ("IN_PROGRESS", 3)]),
             fields: json!({}),
@@ -296,7 +299,14 @@ impl Loop {
             )
             .with("api.github.com/graphql", move |req: &Request| {
                 let token = req.headers()["authorization"].to_str().unwrap().to_owned();
-                lock(&reads).graphql(&token, &json(req))
+                let mut github = lock(&reads);
+                let answer = github.graphql(&token, &json(req));
+                let read = github.reads.last().map(|(_, read)| read.clone());
+                if github.dropped.is_some() && github.dropped == read {
+                    github.dropped = None;
+                    return client::failed_connection();
+                }
+                answer.into()
             })
             .prevent_stray_requests();
         let (base, started) = (Utc::now(), Instant::now());
@@ -1265,4 +1275,56 @@ async fn other_work_never_consumes_a_readers_retry(_app: Application) {
     assert_eq!(run.published, 1);
     run.run(MINUTE).await;
     assert_eq!((run.published, run.reads()), (2, vec![]));
+}
+
+/// A summary that fails still answers every event that was there before it, so the burst stays one refill.
+#[laravel::test(app = crate::app::testing)]
+async fn a_failed_summary_answers_the_whole_burst(_app: Application) {
+    let mut run = Loop::start().await;
+    lock(&run.github).heads = BTreeMap::from([(2, OTHER_HEAD)]);
+    run.run(MINUTE).await;
+    let status = || ("status", json!({"sha": HEAD}));
+    let check = || {
+        let run = json!({"head_sha": HEAD, "pull_requests": [{"number": 1}]});
+        (
+            "check_run",
+            json!({"action": "completed", "check_run": run}),
+        )
+    };
+    let push = json!({"ref": "refs/heads/feat-1", "before": HEAD, "after": OTHER_HEAD});
+    let [detail, activity, diff] = [Read::Detail(1), Read::Activity(1), Read::Diff];
+    for (older, younger, refilled) in [
+        (status(), check(), vec![]),
+        (check(), status(), vec![]),
+        // The widest change of the burst decides what is read again.
+        (check(), ("push", push), vec![activity, diff]),
+    ] {
+        let burst = format!("{} then {}", older.0, younger.0);
+        run.observer.detail_cache().clear();
+        run.open().await;
+        run.reads();
+        run.published = 0;
+        lock(&run.github).dropped = Some(Read::Pull(1));
+        run.deliver(older.0, older.1);
+        run.run(Duration::from_secs(3)).await;
+        run.deliver(younger.0, younger.1);
+        let reads = run.follow(Duration::from_secs(15)).await;
+        assert_eq!(reads, [Read::Pull(1), detail.clone()], "{burst}");
+        assert_eq!(run.published, 1, "{burst}");
+        assert!(run.observer.hinted().is_empty(), "{burst}");
+        run.open().await;
+        assert_eq!(run.reads(), refilled, "{burst}");
+    }
+
+    // A report that arrives while the failing read is under way still gets the next one.
+    run.published = 0;
+    let observer = Arc::clone(&run.observer);
+    let late = move || observer.hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
+    lock(&run.github).during = Some((Read::Pull(1), Box::new(late)));
+    lock(&run.github).dropped = Some(Read::Pull(1));
+    let (event, body) = status();
+    run.deliver(event, body);
+    let reads = run.follow(Duration::from_secs(15)).await;
+    let twice = [Read::Pull(1), detail.clone(), Read::Pull(1), detail];
+    assert_eq!((run.published, reads), (2, twice.to_vec()));
 }
