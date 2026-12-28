@@ -1117,7 +1117,7 @@ async fn enrolling_an_app_finds_the_package_its_pipeline_delivers(app: Applicati
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(report.installed, [FRESH_HOST], "{report:?}");
     assert_eq!(report.skipped_pinned, [DELIVERY_HOST]);
-    let orders = orders.lock().expect("lock");
+    let orders = std::mem::take(&mut *orders.lock().expect("lock"));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].app, ApprovedMacApp::ConnServer);
     assert_eq!(orders[0].source_commit, COMMIT_V2);
