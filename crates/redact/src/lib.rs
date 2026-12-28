@@ -245,9 +245,9 @@ fn patterns() -> &'static Patterns {
             escape: compile(r"(?-u)\x1b\[[0-?]*[ -/]*[@-~]"),
             // Operating System Command (OSC) escape sequence, terminated by BEL or ST.
             osc_escape: compile(r"(?-u)\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"),
-            // Quoted HTTP Cookie / Set-Cookie headers in JSON or structured dumps.
+            // Quoted HTTP Cookie / Set-Cookie headers in JSON or structured dumps (scalar or array-valued).
             cookie_quoted: compile(
-                r#"(?i-u)(["'](?:Set-)?Cookie["']\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,}\r\n]+)"#,
+                r#"(?i-u)(["'](?:Set-)?Cookie["']\s*:\s*)(?:\[(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\]"'])*(?:\]|\z)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,}\r\n]+)"#,
             ),
             // Plain HTTP Cookie / Set-Cookie header lines.
             cookie_header: compile(r"(?i-u)\b((?:Set-)?Cookie)\s*:\s*\S[^\r\n]*"),
@@ -1219,5 +1219,53 @@ mod tests {
         assert_eq!(redact_credentials(&redacted), redacted);
         // `redact_text` keeps its golden contract for non-header cookie identifiers.
         assert_eq!(redact_text("session_cookie=abc"), "session_cookie=abc");
+
+        // Array-valued Cookie / Set-Cookie headers (compact, brackets inside values, multi-line,
+        // single-quoted, and truncated) are redacted in full while sibling fields stay intact.
+        let arrays = concat!(
+            "{\"Set-Cookie\":[\"theme=dark\",\"sid=synthetic_array_secret\"],\"Host\":\"example.test\"}\n",
+            "{\"Set-Cookie\":[\"pref=[a]\",\"sid=bracket_array_secret\"],\"Ok\":true}\n",
+            "{\n  \"Set-Cookie\": [\n    \"theme=dark\",\n    \"sid=multiline_array_secret\"\n  ],\n  \"Keep\": \"yes\"\n}\n",
+            "{'Cookie': ['a=1', 'sid=single_array_secret'], 'Host': 'example.test'}\n",
+        );
+        let redacted_arrays = redact_credentials(arrays);
+        for leaked in [
+            "theme=dark",
+            "synthetic_array_secret",
+            "bracket_array_secret",
+            "multiline_array_secret",
+            "single_array_secret",
+        ] {
+            assert!(
+                !redacted_arrays.contains(leaked),
+                "leaked {leaked}: {redacted_arrays}"
+            );
+        }
+        assert!(
+            redacted_arrays.contains("{\"Set-Cookie\":\"[REDACTED]\",\"Host\":\"example.test\"}"),
+            "{redacted_arrays}"
+        );
+        assert!(
+            redacted_arrays.contains("{\"Set-Cookie\":\"[REDACTED]\",\"Ok\":true}"),
+            "{redacted_arrays}"
+        );
+        assert!(
+            redacted_arrays.contains("\"Keep\": \"yes\""),
+            "{redacted_arrays}"
+        );
+        assert!(
+            redacted_arrays.contains("{'Cookie': \"[REDACTED]\", 'Host': 'example.test'}"),
+            "{redacted_arrays}"
+        );
+        assert_eq!(redact_credentials(&redacted_arrays), redacted_arrays);
+
+        let truncated = "{\"Set-Cookie\":[\"theme=dark\",\"sid=truncated_array_secret";
+        let redacted_truncated = redact_credentials(truncated);
+        assert!(
+            !redacted_truncated.contains("truncated_array_secret")
+                && !redacted_truncated.contains("theme=dark"),
+            "{redacted_truncated}"
+        );
+        assert_eq!(redacted_truncated, "{\"Set-Cookie\":\"[REDACTED]\"");
     }
 }
