@@ -23,7 +23,7 @@ enum WebLink {
                 if before.isLetter || before.isNumber || "+-".contains(before) { continue }
             }
             let end = addressEnd(in: text, of: scheme)
-            guard let url = URL(string: String(text[scheme.lowerBound..<end])), isWeb(url) else { continue }
+            guard let url = url(String(text[scheme.lowerBound..<end])), isWeb(url) else { continue }
             found.append((scheme.lowerBound..<end, url))
             from = end
         }
@@ -35,7 +35,7 @@ enum WebLink {
     static func whole(_ code: String) -> URL? {
         let text = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.range(of: "^https?://[^\\s<>\"`]+$", options: [.regularExpression, .caseInsensitive]) != nil,
-              let url = URL(string: text), isWeb(url) else { return nil }
+              let url = url(text), isWeb(url) else { return nil }
         return url
     }
 
@@ -83,13 +83,26 @@ enum WebLink {
         return text
     }
 
+    /// The URL `address` spells. `URL(string:)` escapes an address with a character that needs it
+    /// as a whole, its `%20` to `%2520` too, so past the host only what is not escaped yet is.
+    private static func url(_ address: String) -> URL? {
+        if let url = URL(string: address, encodingInvalidCharacters: false) { return url }
+        guard let host = address.range(of: "^[a-z]+://[^/?#]*", options: [.regularExpression, .caseInsensitive]) else {
+            return URL(string: address)
+        }
+        let rest = address[host.upperBound...]
+            .replacingOccurrences(of: "%(?![0-9A-Fa-f]{2})", with: "%25", options: .regularExpression)
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.union(CharacterSet(charactersIn: "#%")))
+        return rest.flatMap { URL(string: address[host] + $0) }
+    }
+
     /// Whether the Markdown parser made this link from bare text. It also links `www.` hosts, mail
     /// and `ftp:` addresses, and takes a closing quote or bracket into an address, so
     /// ``matches(in:)`` alone decides what bare text links to. What follows the label in the source
     /// tells: a written link goes on with `](`, or stands in `<` and `>`.
     private static func isGuess(_ url: URL, over label: AttributedSubstring, in source: String) -> Bool {
         let text = String(label.characters)
-        guard ["", "http://", "mailto:"].contains(where: { URL(string: $0 + text) == url }) else { return false }
+        guard ["", "http://", "mailto:"].contains(where: { self.url($0 + text) == url }) else { return false }
         // The parser gives no position to an address it finds at the start of a piece of text.
         guard let last = label.runs.reversed().first?.markdownSourcePosition else { return true }
         let bytes = source.utf8
@@ -121,8 +134,8 @@ enum WebLink {
                 if brackets == 0 { break scan }
                 brackets -= 1
             case "<", ">", "\"", "`", "“", "”": break scan
-            // Without a quote to close, an apostrophe is the address's own.
-            case "'" where quoted: break scan
+            // Inside a word (`O'Brien`), or without a quote to close, an apostrophe is the address's own.
+            case "'" where quoted && !wordGoesOn(text[text.index(after: end)...]): break scan
             default:
                 if character.isWhitespace { break scan }
             }
@@ -153,11 +166,22 @@ enum WebLink {
             // A quote right before the address holds it.
             if next == line.endIndex { return true }
             let word = line[..<index].reversed().prefix { $0.isLetter || $0.isNumber }
-            let inWord = !word.isEmpty && (line[next].isLetter || line[next].isNumber)
+            let inWord = !word.isEmpty && wordGoesOn(line[next...])
             let prefixed = word.count == 1 && "bfruBFRU".contains(word.first!)
             if !inWord || (prefixed && !open) { open.toggle() }
         }
         return open
+    }
+
+    /// Whether `rest`, the text after an apostrophe, continues its word: `O'Brien`, `Guns_N'_Roses`,
+    /// `L'%C3%89cole`. A closing quote has no word right after it.
+    private static func wordGoesOn(_ rest: Substring) -> Bool {
+        guard let next = rest.first else { return false }
+        if next == "%" {
+            let escape = rest.dropFirst().prefix(2)
+            return escape.count == 2 && escape.allSatisfy(\.isHexDigit)
+        }
+        return next.isLetter || next.isNumber || next == "_"
     }
 
     /// The length of the `mark` (`**` is 2) still open at the end of `line`, where an address

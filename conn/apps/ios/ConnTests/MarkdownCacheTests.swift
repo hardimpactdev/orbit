@@ -151,6 +151,19 @@ final class MarkdownCacheTests: XCTestCase {
         }
     }
 
+    /// An address keeps the escapes it has; only characters that need one get one.
+    func testAddressesKeepTheirEscapes() throws {
+        for (address, target) in [("https://a.test/a%20b", "https://a.test/a%20b"), ("https://a.test/é", "https://a.test/%C3%A9"),
+                                  ("https://a.test/a%20b/é?q=%26ü#ö", "https://a.test/a%20b/%C3%A9?q=%26%C3%BC#%C3%B6"),
+                                  ("https://a.test/a%20b/{id}", "https://a.test/a%20b/%7Bid%7D"),
+                                  ("https://a.test/100%/é", "https://a.test/100%25/%C3%A9"),
+                                  ("https://é.test/a%20b/é", "https://xn--9ca.test/a%20b/%C3%A9")] {
+            for text in [WebLink.verbatim(address), WebLink.markdown(address), WebLink.markdown("`\(address)`")] {
+                XCTAssertEqual(try links(text), ["\(address) -> \(target)"], address)
+            }
+        }
+    }
+
     /// A mark at the end of an address is part of it unless one opened before the address.
     func testAddressesKeepTheirOwnTrailingMarks() throws {
         for address in ["https://a.test/item_", "https://docs.test/api#object.__init__", "https://a.test/g*", "https://a.test/x~"] {
@@ -188,6 +201,20 @@ final class MarkdownCacheTests: XCTestCase {
         XCTAssertEqual(try links(WebLink.verbatim("A='https://a.test/item_' B='https://docs.test/api#object.__init__'")),
                        ["https://a.test/item_ -> https://a.test/item_",
                         "https://docs.test/api#object.__init__ -> https://docs.test/api#object.__init__"])
+        let name = "https://example.test/people/O'Brien"
+        let sentence = "See '\(name)'."
+        XCTAssertEqual(String(WebLink.verbatim(sentence).characters), sentence)
+        XCTAssertEqual(try places(WebLink.verbatim(sentence)), ["5+\(name.count) \(name)"])
+        for address in [name, "https://a.test/Guns_N'_Roses", "https://a.test/L'%C3%89cole", "https://a.test/Rock_'n'_roll"] {
+            for source in ["'\(address)'", "See '\(address)'.", "URL='\(address)'", "CMD='curl \(address)'", "{'url':'\(address)','b':'c'}",
+                           "('\(address)')", "'\(address)'?", "See \(address)."] {
+                for text in [WebLink.verbatim(source), WebLink.markdown(source)] {
+                    XCTAssertEqual(try links(text), ["\(address) -> \(address)"], source)
+                }
+            }
+        }
+        XCTAssertEqual(try links(WebLink.verbatim("'\(name)' and '\(address)'")),
+                       ["\(name) -> \(name)", "\(address) -> \(address)"])
         for own in ["https://a.test/foldl'", "https://a.test/it's"] {
             for source in [own, "See \(own).", "I don't know \(own)", "'x' is \(own), ok"] {
                 XCTAssertEqual(try links(WebLink.verbatim(source)), ["\(own) -> \(own)"], source)
