@@ -1737,3 +1737,200 @@ async fn process_update_refuses_preset_processes(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     wait(&s, res["data"]["id"].as_str().unwrap()).await;
 }
+
+const BRIDGE: &str = "10.0.0.1:5435:5432";
+const WIREGUARD: &str = "10.0.0.2:5435:5432";
+const IN_USE: &str = "process.node_service_endpoint_in_use";
+
+fn service_image(digit: &str) -> String {
+    format!("postgres@sha256:{}", digit.repeat(64))
+}
+
+/// A Docker Process that publishes `ports`, with Instance 5 attached to `10.0.0.1:5435`.
+async fn attached_service(app: &Application, ports: Value) -> (TestState, i64) {
+    let s = with_node(app).await;
+    mark_online(&s, "n1").await;
+    with_instance().await;
+    let id = recorded(
+        "docker",
+        json!({"image": service_image("a"), "environment": {"PGDATA": "/data"}, "ports": ports}),
+    )
+    .await;
+    attach(5, id, [10, 0, 0, 1]).await;
+    (s, id)
+}
+
+async fn attach(instance: i64, process: i64, address: [u8; 4]) {
+    db::node_services::insert(&db::node_services::Target {
+        id: 0,
+        instance_id: instance,
+        process_id: process,
+        node: "n1".into(),
+        address: address.into(),
+        port: 5435,
+        host_env_key: "DB_HOST".into(),
+        port_env_key: "DB_PORT".into(),
+    })
+    .await
+    .unwrap();
+}
+
+async fn operation_count() -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn stored_spec(id: i64) -> Value {
+    json!(db::processes::get_process(id).await.unwrap().unwrap().spec)
+}
+
+/// The update is admitted and its Operation succeeds, so the spec it names is the stored one.
+async fn updates(s: &TestState, id: i64, patch: Value) {
+    let (status, res) = call(s, Method::PATCH, &format!("{P}/{id}"), Some(patch.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{patch}: {res}");
+    let done = wait(s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{patch}: {done}");
+    let spec = stored_spec(id).await;
+    for (key, value) in patch.as_object().unwrap() {
+        assert_eq!(&spec[key], value, "{patch}");
+    }
+}
+
+/// The request is refused with `expected`, records no Operation, contacts no node and leaves the spec as it was.
+async fn refuses(
+    s: &TestState,
+    id: i64,
+    method: Method,
+    action: &str,
+    patch: Option<Value>,
+    expected: (StatusCode, &str),
+) {
+    let agent = s.bus.agent().unwrap();
+    let before = (
+        stored_spec(id).await,
+        operation_count().await,
+        agent.runs().len(),
+    );
+    let uri = format!("{P}/{id}{action}");
+    let (status, res) = call(s, method.clone(), &uri, patch.clone()).await;
+    assert_eq!(
+        (status, code(&res)),
+        expected,
+        "{method} {action} {patch:?}: {res}"
+    );
+    let after = (
+        stored_spec(id).await,
+        operation_count().await,
+        agent.runs().len(),
+    );
+    assert_eq!(after, before, "{method} {action} {patch:?}");
+}
+
+async fn refuses_ports(s: &TestState, id: i64, ports: Value) {
+    let patch = Some(json!({"ports": ports}));
+    refuses(
+        s,
+        id,
+        Method::PATCH,
+        "",
+        patch,
+        (StatusCode::CONFLICT, IN_USE),
+    )
+    .await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn withdrawing_an_unattached_sibling_binding_succeeds(app: Application) {
+    let (s, id) = attached_service(&app, json!([BRIDGE, WIREGUARD])).await;
+    updates(&s, id, json!({"image": service_image("b")})).await;
+    updates(&s, id, json!({"ports": [BRIDGE]})).await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn an_update_that_stops_serving_an_attached_endpoint_is_refused(app: Application) {
+    let (s, id) = attached_service(&app, json!([BRIDGE, WIREGUARD])).await;
+    for ports in [
+        json!([WIREGUARD]),
+        json!(["10.0.0.3:5435:5432", WIREGUARD]),
+        json!(["10.0.0.1:5436:5432", WIREGUARD]),
+        json!(["10.0.0.1:5435:5433", WIREGUARD]),
+        json!(null),
+        json!([BRIDGE, "10.0.0.1:5435:5433", WIREGUARD]),
+    ] {
+        refuses_ports(&s, id, ports).await;
+    }
+    // Only TCP can be published, so this never reaches the guard.
+    refuses(
+        &s,
+        id,
+        Method::PATCH,
+        "",
+        Some(json!({"ports": ["10.0.0.1:5435:5432/udp", WIREGUARD]})),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed"),
+    )
+    .await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn a_wildcard_binding_serves_an_attached_endpoint(app: Application) {
+    let (s, id) = attached_service(&app, json!([BRIDGE])).await;
+    updates(&s, id, json!({"ports": ["0.0.0.0:5435:5432"]})).await;
+    refuses_ports(&s, id, json!(["0.0.0.0:5435:5433"])).await;
+    // Without a host address the port is published on loopback only.
+    refuses_ports(&s, id, json!(["5435:5432"])).await;
+    updates(&s, id, json!({"ports": [BRIDGE]})).await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn every_attachment_on_a_port_is_checked(app: Application) {
+    let (s, id) = attached_service(&app, json!([BRIDGE, WIREGUARD])).await;
+    db::sql(
+        "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+         VALUES (6, 1, 'n1', 'second', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    attach(6, id, [10, 0, 0, 2]).await;
+    refuses_ports(&s, id, json!([BRIDGE])).await;
+    refuses_ports(&s, id, json!([WIREGUARD])).await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn an_endpoint_already_unserved_does_not_block_an_update(app: Application) {
+    let (s, id) = attached_service(&app, json!([WIREGUARD])).await;
+    updates(&s, id, json!({"image": service_image("b")})).await;
+    updates(&s, id, json!({"ports": [BRIDGE, WIREGUARD]})).await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn stop_and_destroy_refuse_while_attached(app: Application) {
+    let (s, served) = attached_service(&app, json!([BRIDGE])).await;
+    let unserved = recorded_named(
+        "unserved",
+        "docker",
+        json!({"image": service_image("a"), "ports": [WIREGUARD]}),
+    )
+    .await;
+    // One Instance names each pair of keys once.
+    db::sql("UPDATE instance_node_service_targets SET host_env_key = 'OTHER_HOST'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    attach(5, unserved, [10, 0, 0, 1]).await;
+    for id in [served, unserved] {
+        let stop = (StatusCode::CONFLICT, IN_USE);
+        refuses(&s, id, Method::POST, "/stop", None, stop).await;
+        let destroy = (
+            StatusCode::CONFLICT,
+            "process.required_by_instance_node_service",
+        );
+        refuses(&s, id, Method::DELETE, "", None, destroy).await;
+    }
+}

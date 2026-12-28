@@ -26,6 +26,7 @@
       "  %%> Requirements:",
       "  %%> - WireGuard peer identity and node access (`403`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation.failed`)",
       "  %%> - Process exists (`404 not_found`), owning Instance (if any) is `active` and awake (`409 process.target_inactive`), a node Process's node runs Linux (`422 process.platform_unsupported`), `runtime` unchanged (`422 process.target_unsupported`), and no other Operation holds it (`409 operation.target_busy`)",
+      "  %%> - every attached Node service endpoint (the address and TCP port an Instance's attachment recorded) that the stored spec serves is still served by the same container port (`409 process.node_service_endpoint_in_use`). A binding serves an endpoint when its host port matches and its host address is the endpoint's or `0.0.0.0`. Other bindings may change freely, and an endpoint the stored spec does not serve blocks nothing",
       "  %%> - `systemd`: optional `tool` updates the linked Tool (`null` clears); `docker`: pinned `image` (`repository@sha256:<64 hex>`)",
       "  %%> Result:",
       "  %%> - records the merged spec encrypted at rest (retaining replaced environment values for log redaction) and starts a `process.update` Operation",

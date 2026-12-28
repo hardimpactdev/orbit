@@ -88,10 +88,11 @@ test(
         around = surroundings(w, node);
         const { images } = around;
         const bridge = script(w, node, `ip -4 -o addr show dev orbitinst0 scope global | awk 'NR==1 { split($4, a, "/"); print a[1] }'`);
+        const elsewhere = w.ips[node];
         const service = (await run(
           "POST",
           "/processes",
-          { target_type: "node", target_id: node, name: "service", runtime: "docker", image: images.one, ports: [`${bridge}:19870:80`] },
+          { target_type: "node", target_id: node, name: "service", runtime: "docker", image: images.one, ports: [`${bridge}:19870:80`, `${elsewhere}:19870:80`] },
           { kind: "process.create", node, seconds: 120 },
         )).input.process as number;
         const targets = `/instances/${first.id}/node-service-targets`;
@@ -140,6 +141,18 @@ test(
         expect(moved).toMatchObject({ status: 409, code: "process.node_service_endpoint_in_use" });
         const removed = call("DELETE", "/processes/" + service);
         expect(removed).toMatchObject({ status: 409, code: "process.required_by_instance_node_service" });
+        // The other address may go, because no Instance uses it. The Node itself asks: what an
+        // Instance may reach is restricted.
+        const fromNode = (address: string) =>
+          script(w, node, `curl -sS --noproxy '*' --max-time 3 http://${address}:19870/ 2>/dev/null || echo "refused $?"`);
+        expect([fromNode(bridge), fromNode(elsewhere)]).toEqual(["one", "one"]);
+        await run("PATCH", "/processes/" + service, { ports: [`${bridge}:19870:80`] }, { kind: "process.update", node, seconds: 120 });
+        expect([fromNode(bridge), fromNode(elsewhere)]).toEqual(["one", "refused 7"]);
+        expect(use()).toBe("one");
+        expect(list()).toHaveLength(1);
+        expect(list()[0]).toMatchObject({ id: attached.id, address: bridge, port: 19870 });
+        const readdressed = update({ ports: [`${elsewhere}:19870:80`] });
+        expect(readdressed).toMatchObject({ status: 409, code: "process.node_service_endpoint_in_use" });
         await run("PATCH", "/processes/" + service, { image: images.two }, { kind: "process.update", node, seconds: 120 });
         expect(use()).toBe("two");
         expect(reach(second)).toMatch(/^refused (7|28)$/);

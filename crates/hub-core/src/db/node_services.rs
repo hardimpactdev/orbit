@@ -19,16 +19,19 @@ pub struct Target {
     pub port_env_key: String,
 }
 
+fn address(row: &Row, column: usize) -> Result<Ipv4Addr> {
+    row.try_get::<String>(column)?
+        .parse()
+        .map_err(|_| laravel::Error::msg("invalid Node service address"))
+}
+
 fn row(row: &Row) -> Result<Target> {
-    let address: String = row.try_get(4)?;
     Ok(Target {
         id: row.try_get(0)?,
         instance_id: row.try_get(1)?,
         process_id: row.try_get(2)?,
         node: row.try_get(3)?,
-        address: address
-            .parse()
-            .map_err(|_| laravel::Error::msg("invalid Node service address"))?,
+        address: address(row, 4)?,
         port: row.try_get(5)?,
         host_env_key: row.try_get(6)?,
         port_env_key: row.try_get(7)?,
@@ -76,8 +79,16 @@ pub async fn delete(instance: i64, target: i64) -> Result<()> {
     Ok(())
 }
 
-/// Distinct published ports still required by one or more Instances.
-pub async fn required_ports(process: i64) -> Result<Vec<u16>> {
-    sql("SELECT DISTINCT port FROM instance_node_service_targets WHERE process_id = ?1 ORDER BY port")?
-        .bind(process).select().await?.iter().map(|row| row.try_get(0)).collect()
+/// The distinct address and TCP port pairs that attached Instances use of a Process.
+pub async fn endpoints(process: i64) -> Result<Vec<(Ipv4Addr, u16)>> {
+    sql(
+        "SELECT DISTINCT address, port FROM instance_node_service_targets
+        WHERE process_id = ?1 ORDER BY address, port",
+    )?
+    .bind(process)
+    .select()
+    .await?
+    .iter()
+    .map(|row| Ok((address(row, 0)?, row.try_get(1)?)))
+    .collect()
 }

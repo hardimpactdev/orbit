@@ -24,6 +24,7 @@
       "  %%> Requirements:",
       "  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), positive integer `process`, and valid body (`422 validation.failed`, including missing `instance_id` for an Instance Process)",
       "  %%> - Process exists (`404 not_found`), `instance_id` matches owner (`409 process.instance_mismatch`), owning Instance (if any) is awake in any lifecycle status, so a `failed` Instance still removes its Processes (`409 process.target_inactive` if asleep), no other Operation holds it (`409 operation.target_busy`), and for an Instance waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)",
+      "  %%> - no Instance has a Node service attachment to the Process, whatever its ports (`409 process.required_by_instance_node_service`)",
       "  %%> Result:",
       "  %%> - records a `process.destroy` Operation as `running`; the Process record stays unchanged until node removal succeeds (before a production Instance's first release, deletes the record without node contact with `release: \"pending\"`)",
       "  alt refused or dependency blocks",
