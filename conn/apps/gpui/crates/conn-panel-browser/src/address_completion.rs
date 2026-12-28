@@ -6,6 +6,8 @@
 //! replaces it, and Escape, a blur or another tab takes it out again. Accepting a match opens the
 //! address it stands for, not the text in the field.
 
+use std::ops::Range;
+
 use conn_theme::Tokens;
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
@@ -56,9 +58,55 @@ pub(crate) struct AddressCompletion {
     /// The addresses offered, newest first.
     urls: Vec<String>,
     highlighted: Option<usize>,
-    /// The edit whose change comes next: the text it left, and whether it put text in. A deletion
-    /// must not bring back what it took out.
-    edit: Option<(String, bool)>,
+    /// What was selected in the field while it showed the preview: what composed text replaces.
+    selection: Range<usize>,
+    /// The edits not taken by [`Self::edited`] yet, folded into one.
+    edit: Option<Edit>,
+}
+
+/// What the user's edits made of the field.
+#[derive(Debug)]
+struct Edit {
+    text: String,
+    /// How much of `text`, from its start, is typed. The rest is what is left of a preview.
+    typed: usize,
+    /// The last edit put text in, so a match may be completed. A deletion must not bring back what
+    /// it took out.
+    inserted: bool,
+}
+
+/// How much of the text is typed after `replaced` of it became `new_end - replaced.start` bytes,
+/// when `typed` bytes were before. An edit that begins inside the preview takes the preview up to
+/// there, so all of the text is typed then (`None`).
+fn typed_after(typed: usize, replaced: &Range<usize>, new_end: usize) -> Option<usize> {
+    (replaced.start <= typed).then(|| new_end + typed.saturating_sub(replaced.end))
+}
+
+/// What of `old` a replacement of `selection` took to make it `new`, and where the new text ends.
+/// Without such a replacement, the smallest one that does.
+fn replacement(old: &str, new: &str, selection: &Range<usize>) -> (Range<usize>, usize) {
+    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+    let tail = old.len().saturating_sub(selection.end);
+    if let Some(new_end) = new.len().checked_sub(tail)
+        && new_end >= selection.start
+        && old_bytes.get(..selection.start) == new_bytes.get(..selection.start)
+        && old_bytes.get(old.len() - tail..) == new_bytes.get(new_end..)
+    {
+        return (selection.clone(), new_end);
+    }
+    let start = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(old.len().min(new.len()), |((at, _), _)| at);
+    let tail: usize = old[start..]
+        .chars()
+        .rev()
+        .zip(new[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    (start..old.len() - tail, new.len() - tail)
 }
 
 impl AddressCompletion {
@@ -67,36 +115,76 @@ impl AddressCompletion {
         !self.urls.is_empty()
     }
 
-    /// What the user typed, without the preview.
+    /// What the user typed, without the preview. Text being composed counts: the field reports no
+    /// change for it until it is committed.
     pub(crate) fn draft(&self, input: &Entity<InputState>, cx: &App) -> String {
-        let text = input.read(cx).value();
-        if self.preview.as_deref() == Some(text.as_ref()) {
-            self.draft.clone()
-        } else {
-            text.to_string()
+        let mut text = input.read(cx).value().to_string();
+        match &self.preview {
+            Some(preview) if *preview == text => self.draft.clone(),
+            Some(preview) => {
+                let (replaced, new_end) = replacement(preview, &text, &self.selection);
+                if let Some(typed) = typed_after(self.draft.len(), &replaced, new_end) {
+                    text.truncate(typed);
+                }
+                text
+            }
+            None => text,
+        }
+    }
+
+    /// The field changed in any way: notes the selection a composition would replace.
+    pub(crate) fn note_selection(&mut self, input: &Entity<InputState>, cx: &App) {
+        let input = input.read(cx);
+        if self.preview.as_deref() == Some(input.value().as_ref()) {
+            self.selection = input.selected_range();
         }
     }
 
     /// The edits of the change that [`Self::edited`] hears of next.
     pub(crate) fn note_edits(&mut self, event: &InputEditsEvent) {
-        let edits = event.edits();
-        let inserted = edits
-            .iter()
-            .any(|(edit, _)| edit.new_end_byte > edit.start_byte);
-        self.edit = edits.last().map(|(_, text)| (text.to_string(), inserted));
+        for (edit, text) in event.edits() {
+            let text = text.to_string();
+            let previewed = self
+                .edit
+                .is_none()
+                .then_some(self.preview.as_ref())
+                .flatten();
+            let (replaced, new_end) = match previewed {
+                // Composed text is reported as one edit of the whole field.
+                Some(preview) if edit.start_byte == 0 && edit.old_end_byte == preview.len() => {
+                    replacement(preview, &text, &self.selection)
+                }
+                _ => (edit.start_byte..edit.old_end_byte, edit.new_end_byte),
+            };
+            // Without a preview all of the field was typed, and stays so.
+            let before = match (&self.edit, previewed) {
+                (Some(edit), _) if edit.typed < edit.text.len() => Some(edit.typed),
+                (None, Some(_)) => Some(self.draft.len()),
+                _ => None,
+            };
+            let typed = before
+                .and_then(|typed| typed_after(typed, &replaced, new_end))
+                .unwrap_or(text.len());
+            self.edit = Some(Edit {
+                typed,
+                inserted: edit.new_end_byte > edit.start_byte,
+                text,
+            });
+        }
     }
 
-    /// The user changed the field's text, which `urls` start with. Offers them while the field has
-    /// the keyboard, and completes the first one after text typed at the end. `false` for a change
-    /// that a later one, queued behind it, has already overtaken.
+    /// The user changed the field. Takes what is left of a preview out of it, offers what `find`
+    /// has for the typed text while the field has the keyboard, and completes the first match after
+    /// text typed at the end. Returns the typed text, or `None` for a change that a later one,
+    /// queued behind it, has already overtaken.
     pub(crate) fn edited(
         &mut self,
-        urls: Vec<String>,
+        find: impl FnOnce(&str) -> Vec<String>,
         input: &Entity<InputState>,
         window: &mut Window,
         cx: &mut App,
-    ) -> bool {
-        let (text, caret, focused) = {
+    ) -> Option<String> {
+        let (mut text, caret, focused) = {
             let input = input.read(cx);
             (
                 input.value().to_string(),
@@ -104,27 +192,28 @@ impl AddressCompletion {
                 input.focus_handle(cx).is_focused(window),
             )
         };
-        let inserted = match self.edit.take() {
-            Some((left, _)) if left != text => return false,
-            edit => edit.is_some_and(|(_, inserted)| inserted),
-        };
+        if self.edit.as_ref().is_some_and(|edit| edit.text != text) {
+            return None;
+        }
+        let edit = self.edit.take();
+        let inserted = edit.as_ref().is_some_and(|edit| edit.inserted);
+        text.truncate(edit.map_or(text.len(), |edit| edit.typed));
+        let caret = caret.min(text.len());
         let had_preview = self.preview.take().is_some();
-        let at_end = caret == text.len();
-        self.draft = text;
+        self.urls = if focused { find(&text) } else { Vec::new() };
+        self.draft.clone_from(&text);
         self.highlighted = None;
-        self.urls = if focused { urls } else { Vec::new() };
-        if inserted && at_end && self.is_open() {
+        if inserted && caret == text.len() && self.is_open() {
             self.highlight(0, input, window, cx);
         } else if had_preview {
             // The field's undo history holds the preview this edit replaced. Setting the text
             // clears it, so undo cannot bring the preview back as typed text.
-            let draft = self.draft.clone();
             input.update(cx, |input, cx| {
-                input.set_value(draft, window, cx);
+                input.set_value(text.clone(), window, cx);
                 input.set_selected_range(caret..caret, cx);
             });
         }
-        true
+        Some(text)
     }
 
     /// Highlights match `index` and previews it in the field.
@@ -145,6 +234,7 @@ impl AddressCompletion {
         self.highlighted = Some(index);
         self.preview = Some(text.clone());
         let rest = self.draft.len()..text.len();
+        self.selection = rest.clone();
         input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             // The caret stays at the typed text, so a long address does not scroll it away.
@@ -161,7 +251,8 @@ impl AddressCompletion {
         cx: &mut App,
     ) -> bool {
         let count = self.urls.len();
-        if count == 0 {
+        // While text is composed the arrows belong to the composition.
+        if count == 0 || self.draft(input, cx) != self.draft {
             return false;
         }
         let index = match (self.highlighted, down) {

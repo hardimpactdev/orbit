@@ -535,6 +535,7 @@ mod tests {
             last_visited_at: NOW - ago_ms,
             title: title.map(str::to_owned),
             completable: false,
+            redirected_to: None,
         }
     }
 

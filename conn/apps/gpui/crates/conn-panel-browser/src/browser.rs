@@ -407,8 +407,8 @@ impl BrowserPanel {
             window,
             |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let urls = this.completions(input.read(cx).value().as_ref());
-                    if this.completion.edited(urls, input, window, cx) {
+                    let find = this.completer();
+                    if this.completion.edited(find, input, window, cx).is_some() {
                         cx.notify();
                     }
                 }
@@ -438,6 +438,10 @@ impl BrowserPanel {
                 this.completion.note_edits(event);
             }),
         );
+
+        subscriptions.push(cx.observe(&url_input, |this, input, cx| {
+            this.completion.note_selection(&input, cx);
+        }));
 
         let focus_handle = cx.focus_handle();
         subscriptions.push(cx.on_focus(&focus_handle, window, |this, _window, _cx| {
@@ -619,25 +623,38 @@ impl BrowserPanel {
                 visit.at_ms,
                 self.visits.environment_hostname(),
             );
-            if visit.confirmed {
-                BrowserHistory::global().confirm_visit(key, &visit.url);
+            if let Some(page) = &visit.page {
+                BrowserHistory::global().confirm_visit(
+                    key,
+                    &visit.url,
+                    page,
+                    self.visits.environment_hostname(),
+                );
             }
         }
     }
 
-    /// The addresses of this project that loaded before and start with `typed`, newest first.
-    pub(crate) fn completions(&self, typed: &str) -> Vec<String> {
-        self.visits.project_key().map_or_else(Vec::new, |key| {
-            BrowserHistory::global().completions(key, typed, MAX_COMPLETIONS)
-        })
+    /// Finds the addresses of this project that loaded before and start with the typed text,
+    /// newest first.
+    pub(crate) fn completer(&self) -> impl FnOnce(&str) -> Vec<String> + use<> {
+        let key = self.visits.project_key().map(str::to_owned);
+        move |typed| {
+            key.map_or_else(Vec::new, |key| {
+                BrowserHistory::global().completions(&key, typed, MAX_COMPLETIONS)
+            })
+        }
     }
 
-    /// Takes a load report of the page. The opened address may complete once it loaded.
+    /// Takes a load report of the page. The page of the opened address may complete once it loaded,
+    /// in the project it was opened in: this tab can be another project's by then.
     fn load_reported(&mut self, report: LoadReport) {
-        if let Some(url) = self.visits.load_reported(report)
-            && let Some(key) = self.visits.project_key()
-        {
-            BrowserHistory::global().confirm_visit(key, &url);
+        if let Some(visit) = self.visits.load_reported(report) {
+            BrowserHistory::global().confirm_visit(
+                &visit.project_key,
+                &visit.opened,
+                &visit.page,
+                visit.environment_hostname.as_deref(),
+            );
         }
     }
 
@@ -692,14 +709,9 @@ impl BrowserPanel {
             (view.url(), view.title())
         };
         if let Some((opened, title)) = self.visits.title_for(&url, &title)
-            && let Some(key) = self.visits.project_key()
+            && let Some((key, hostname)) = self.visits.opened_in()
         {
-            BrowserHistory::global().set_title(
-                key,
-                &opened,
-                &title,
-                self.visits.environment_hostname(),
-            );
+            BrowserHistory::global().set_title(key, &opened, &title, hostname);
         }
     }
 
@@ -734,6 +746,18 @@ impl BrowserPanel {
             url: url.to_owned(),
             status,
         }));
+    }
+
+    /// What the address field offers for `typed` in the project of `key`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn completions_for_test(key: &str, typed: &str) -> Vec<String> {
+        BrowserHistory::global().completions(key, typed, MAX_COMPLETIONS)
+    }
+
+    /// Restarts the app's history: what its file does not keep is gone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn restart_history_for_test() {
+        BrowserHistory::global().restart_for_test();
     }
 
     /// How many addresses this tab was asked to open.
@@ -2364,7 +2388,7 @@ impl BrowserPanel {
     }
 
     pub fn go_back(&mut self, cx: &mut Context<'_, Self>) {
-        self.visits.load_asked();
+        self.visits.left();
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -2375,7 +2399,7 @@ impl BrowserPanel {
     }
 
     pub fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
-        self.visits.load_asked();
+        self.visits.left();
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -2386,7 +2410,8 @@ impl BrowserPanel {
     }
 
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
-        self.visits.load_asked();
+        let url = self.current_url();
+        self.visits.retried(&url);
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -3898,7 +3923,7 @@ impl Render for BrowserPanel {
                     &self.load_error_retry_focus,
                     &self.tokens,
                     cx.listener(move |this, _, _, cx| {
-                        this.visits.load_asked();
+                        this.visits.retried(&retry_url);
                         this.user_load = true;
                         #[cfg(any(test, feature = "test-support"))]
                         this.retries_for_test.push(retry_url.clone());

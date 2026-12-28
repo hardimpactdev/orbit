@@ -15,9 +15,16 @@ pub(super) fn mount_cloned_app(
     cx: &mut TestAppContext,
     key: &str,
 ) -> (AnyWindowHandle, Entity<ConnMacApp>) {
+    mount_app_of(cx, [key, key])
+}
+
+/// The shell of `mount_two_thread_app`: `thread-selected` is in a clone of the first repository,
+/// `thread-other` in one of the second.
+fn mount_app_of(cx: &mut TestAppContext, keys: [&str; 2]) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();
     for project in &mut shell.projects {
+        let key = keys[usize::from(project.id == "proj-other")];
         let mut value = serde_json::to_value(&*project).expect("a project encodes");
         value["repositoryIdentity"] = json!({
             "canonicalKey": key,
@@ -805,4 +812,250 @@ fn with_focus_on_page(page: &Page, window: &mut gpui_kit::Window, cx: &mut gpui_
     page.upgrade()
         .expect("the page is alive")
         .update(cx, |panel, cx| panel.focus_for_test(window, cx));
+}
+
+/// Runs `test` in each toolbar, in an app of its own. (A second app in one test would bind Enter
+/// twice, so tests that press it take one toolbar each.)
+fn in_each_toolbar(cx: &mut TestAppContext, mut test: impl FnMut(&mut TestAppContext, &str)) {
+    for (declarative, name) in [(true, "declarative"), (false, "in-process")] {
+        let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
+        test(cx, name);
+    }
+}
+
+fn completions(key: &str, typed: &str) -> Vec<String> {
+    BrowserPanelHandle::completions_for_test(key, typed)
+}
+
+/// A page that finishes after the user went to another project counts for the project it was opened
+/// in, and only there, also when the other one has a record of the same address.
+#[gpui_kit::test]
+fn a_background_page_completes_only_in_the_project_it_was_opened_in(cx: &mut TestAppContext) {
+    const URL: &str = "http://localhost:3000/slow";
+    in_each_toolbar(cx, |cx, name| {
+        let (first, second) = (format!("bg-a/{name}"), format!("bg-b/{name}"));
+        let (window, app) = mount_app_of(cx, [&first, &second]);
+        let failed = open_page(cx, window, &app, "thread-other", URL);
+        assert_eq!(context(cx, &failed).as_deref(), Some(second.as_str()));
+        with_page(cx, &failed, |panel, _| panel.load_for_test(URL, 500));
+
+        let slow = open_page(cx, window, &app, "thread-selected", URL);
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+        render_frames(cx, window);
+        assert_eq!(
+            context(cx, &slow).as_deref(),
+            Some(second.as_str()),
+            "{name}: the parked page is shown the new project"
+        );
+        with_page(cx, &slow, |panel, _| panel.load_for_test(URL, 200));
+
+        for restarted in [false, true] {
+            if restarted {
+                BrowserPanelHandle::restart_history_for_test();
+            }
+            assert_eq!(completions(&first, "localhost"), [URL], "{name}");
+            assert!(completions(&second, "localhost").is_empty(), "{name}");
+            assert_eq!(urls(&second), [URL], "{name}: the failed attempt stays");
+        }
+
+        // Two clones of one repository are one project.
+        let both = format!("bg-clones/{name}");
+        let (window, app) = mount_cloned_app(cx, &both);
+        let slow = open_page(cx, window, &app, "thread-selected", URL);
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+        render_frames(cx, window);
+        with_page(cx, &slow, |panel, _| panel.load_for_test(URL, 200));
+        assert_eq!(completions(&both, "localhost"), [URL], "{name}");
+    });
+}
+
+/// `/docs` that redirects to `/docs/`: the page completes, the address that was opened does not and
+/// stays in Recently used.
+#[gpui_kit::test]
+fn a_redirects_final_page_completes_and_the_opened_address_stays_a_recent(cx: &mut TestAppContext) {
+    const OPENED: &str = "https://docs.test/docs";
+    const FINAL: &str = "https://docs.test/docs/";
+    in_each_toolbar(cx, |cx, name| {
+        for final_failed_before in [false, true] {
+            let key = format!("redirect-{final_failed_before}/{name}");
+            let (window, app) = mount_cloned_app(cx, &key);
+            let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+            let mut recents = vec![OPENED.to_owned()];
+            with_page(cx, &page, |panel, cx| {
+                if final_failed_before {
+                    panel.navigate(FINAL, cx);
+                    panel.load_for_test(FINAL, 503);
+                    recents.push(FINAL.to_owned());
+                }
+                panel.navigate(OPENED, cx);
+            });
+            assert!(completions(&key, "docs").is_empty(), "{name}: in flight");
+            with_page(cx, &page, |panel, _| {
+                panel.load_for_test(FINAL, 200);
+                panel.load_for_test("https://docs.test/linked", 200);
+            });
+            assert_eq!(completions(&key, "docs"), [FINAL], "{name}");
+            BrowserPanelHandle::restart_history_for_test();
+            assert_eq!(completions(&key, "docs"), [FINAL], "{name}");
+            assert_eq!(urls(&key), recents, "{name}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn an_address_pasted_in_capitals_completes(cx: &mut TestAppContext) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(true));
+    pastes_capitals(cx, "history-test/capitals-declarative");
+}
+
+#[gpui_kit::test]
+fn an_address_pasted_in_capitals_completes_in_process(cx: &mut TestAppContext) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(false));
+    pastes_capitals(cx, "history-test/capitals-in-process");
+}
+
+fn pastes_capitals(cx: &mut TestAppContext, key: &str) {
+    const PAGE: &str = "https://docs.test/Guide";
+    let (window, app) = mount_cloned_app(cx, key);
+    let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+    let input = address_input(cx, &app, &page);
+    let submit = |cx: &mut TestAppContext, text: &str| {
+        let panel = cx.read(|cx| {
+            let right = app.read(cx).right_panel_for_test().read(cx);
+            right.declarative_browser_for_test()
+        });
+        let (tx, mut told): (_, Submits) = tokio::sync::mpsc::unbounded_channel();
+        if let Some(panel) = &panel {
+            cx.update(|cx| panel.update(cx, |panel, _| panel.set_inbound_observer_for_test(tx)));
+        }
+        type_address(cx, window, &input, text);
+        press(cx, window, "enter");
+        let tab = cx
+            .read(|cx| app.read(cx).right_panel_tabs().browser_ids().last())
+            .expect("the tab is open");
+        while let Ok(message) = told.try_recv() {
+            if let conn_panel_proto::PanelInbound::UiEvent {
+                kind: conn_panel_proto::UiEventKind::Submit { value },
+                ..
+            } = message
+            {
+                let panel = panel.as_ref().expect("the declarative toolbar submits");
+                cx.update(|cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.navigate_tab(tab, "thread:thread-selected", value, None, cx);
+                    })
+                });
+            }
+        }
+        render_frames(cx, window);
+    };
+    // What is hidden in one spelling is hidden in every spelling.
+    for hidden in [
+        "HTTPS://user:pw@Docs.test/Guide",
+        "HTTPS://Docs.test/Guide?tab=1",
+    ] {
+        submit(cx, hidden);
+        assert_eq!(target(cx, &page), hidden);
+        with_page(cx, &page, |panel, _| panel.load_for_test(PAGE, 200));
+        assert!(completions(key, "docs").is_empty(), "{hidden}");
+    }
+    submit(cx, "HTTPS://Docs.test/Guide");
+    with_page(cx, &page, |panel, _| panel.load_for_test(PAGE, 200));
+    for (typed, completed) in [
+        ("dOCS.t", "dOCS.test/Guide"),
+        ("hTTps://DOCS", "hTTps://DOCS.test/Guide"),
+        ("docs.test/guide", "docs.test/guide"),
+    ] {
+        type_address(cx, window, &input, typed);
+        assert_eq!(
+            cx.read(|cx| input.read(cx).value().to_string()),
+            completed,
+            "{typed}"
+        );
+    }
+}
+
+/// Types `text` over what the address field holds.
+fn type_address(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    input: &Entity<gpui_kit::component::input::InputState>,
+    text: &str,
+) {
+    cx.update_window(window, |_, window, cx| {
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        window.input(text, cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    render_frames(cx, window);
+}
+
+/// An edit in the typed text in front of a preview leaves only what was typed, through Escape, a
+/// blur and another tab. A page the tab then goes to takes its place.
+#[gpui_kit::test]
+fn an_edit_before_the_preview_keeps_only_typed_text(cx: &mut TestAppContext) {
+    const PAGE: &str = "https://docs.test/Guide";
+    in_each_toolbar(cx, |cx, name| {
+        let key = format!("edit-before/{name}");
+        let (window, app) = mount_cloned_app(cx, &key);
+        let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+        with_page(cx, &page, |panel, cx| {
+            panel.navigate(PAGE, cx);
+            panel.load_for_test(PAGE, 200);
+            panel.navigate("about:blank", cx);
+        });
+        render_frames(cx, window);
+        let input = address_input(cx, &app, &page);
+        let value = |cx: &mut TestAppContext| cx.read(|cx| input.read(cx).value().to_string());
+        let edit = |cx: &mut TestAppContext, insert: bool| {
+            type_address(cx, window, &input, "docs");
+            assert_eq!(value(cx), "docs.test/Guide", "{name}");
+            cx.update_window(window, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_selected_range(2..2, cx));
+                if insert {
+                    window.input("x", cx);
+                } else {
+                    window.press("backspace", cx);
+                }
+            })
+            .expect("the window is open");
+            render_frames(cx, window);
+        };
+        for (insert, typed) in [(true, "doxcs"), (false, "dcs")] {
+            edit(cx, insert);
+            assert_eq!(value(cx), typed, "{name}");
+            press(cx, window, "escape");
+            assert_eq!(value(cx), typed, "{name}: Escape");
+            edit(cx, insert);
+            cx.update_window(window, |_, window, cx| {
+                with_focus_on_page(&page, window, cx);
+            })
+            .expect("the window is open");
+            render_frames(cx, window);
+            assert_eq!(value(cx), typed, "{name}: blur");
+        }
+
+        if name == "in-process" {
+            // The declarative toolbar's drafts live in its child, which a test of its own covers.
+            let id = cx
+                .read(|cx| app.read(cx).right_panel_tabs().browser_ids().last())
+                .expect("the tab is open");
+            open_page(cx, window, &app, "thread-selected", "about:blank");
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.select_right_panel_surface(conn_state::PanelSurface::Browser(id), cx)
+                })
+            });
+            render_frames(cx, window);
+            assert_eq!(value(cx), "dcs", "{name}: tab return");
+        }
+        cx.update_window(window, |_, window, cx| window.click(open_row(PAGE), cx))
+            .expect("the row is on screen");
+        render_frames(cx, window);
+        assert_eq!(value(cx), PAGE, "{name}: the page's address");
+    });
 }
