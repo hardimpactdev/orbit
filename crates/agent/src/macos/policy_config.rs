@@ -369,6 +369,11 @@ impl AppleSigningPolicy {
                     bundle.id
                 ));
             }
+            refuse_former_id(
+                "apple-signing.toml bundles[]",
+                &bundle.id,
+                FORMER_BUNDLE_IDS,
+            )?;
             validate_signing_bundle(bundle, &self.identity, state_dir)?;
         }
         let mut seen_binary_ids = BTreeSet::new();
@@ -385,6 +390,11 @@ impl AppleSigningPolicy {
                     binary.id
                 ));
             }
+            refuse_former_id(
+                "apple-signing.toml binaries[]",
+                &binary.id,
+                FORMER_BINARY_IDS,
+            )?;
             if !is_valid_binary_filename(&binary.binary_name) {
                 return Err(format!(
                     "apple-signing.toml binaries[{:?}].binary_name {:?} is invalid",
@@ -424,6 +434,23 @@ impl AppleSigningPolicy {
     #[must_use]
     pub(crate) fn binary(&self, id: &str) -> Option<&SigningBinaryPolicy> {
         self.binaries.iter().find(|b| b.id == id)
+    }
+}
+
+/// IDs that named a built-in target before, each with the one that does now. An entry under such an ID was written to
+/// restrict that built-in and restricts nothing any more, so the file is refused until its operator renames it. Without
+/// that, orders for the built-in would fall through to the built-in's own, wider policy.
+type FormerIds = &'static [(&'static str, &'static str)];
+const FORMER_APP_IDS: FormerIds = &[("commander", "conn"), ("station", "conn_server")];
+const FORMER_BUNDLE_IDS: FormerIds = &[("conn_gpui", "conn"), ("station", "conn_server")];
+const FORMER_BINARY_IDS: FormerIds = &[("darwin_technician", "darwin_agent")];
+
+fn refuse_former_id(entry: &str, id: &str, former: FormerIds) -> Result<(), String> {
+    match former.iter().find(|(name, _)| *name == id) {
+        Some((_, present)) => Err(format!(
+            "{entry}.id {id:?} no longer names a built-in target; rename the entry to {present:?}"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -832,6 +859,7 @@ impl AppInstallPolicy {
                     app.id
                 ));
             }
+            refuse_former_id("app-install.toml apps[]", &app.id, FORMER_APP_IDS)?;
             validate_app_install_target(app)?;
         }
         Ok(())
@@ -3973,5 +4001,93 @@ allow_team_signed_apps = false
 allowed_bundle_id_prefixes = ["com.example.", "com.example."]
 "#,
         );
+    }
+
+    /// An entry under an ID a built-in target had before restricted that target. It is refused, not ignored, and the node
+    /// advertises nothing from its file; renamed, the same entry applies.
+    #[test]
+    fn an_entry_under_a_former_built_in_id_refuses_the_whole_file() {
+        let app = |id: &str| {
+            format!(
+                r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+[[apps]]
+id = "{id}"
+allowed_scopes = ["applications"]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#
+            )
+        };
+        let signing = |table: &str| {
+            format!(
+                r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+{table}
+"#
+            )
+        };
+        let bundle = |id: &str| {
+            signing(&format!(
+                r#"
+[[bundles]]
+id = "{id}"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#
+            ))
+        };
+        let binary = |id: &str| {
+            signing(&format!(
+                r#"
+[[binaries]]
+id = "{id}"
+binary_name = "acme-cli"
+identifiers = ["com.example.acme.cli"]
+"#
+            ))
+        };
+        let load = |file: &str, content: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            write_policy(dir.path(), file, content, 0o600);
+            let caps = discover_local_capabilities_with_security(dir.path(), false);
+            let error = if file == APP_INSTALL_POLICY_FILE {
+                load_app_install_with_security(dir.path(), false).err()
+            } else {
+                load_apple_signing_with_security(dir.path(), false).err()
+            };
+            (error, caps.capabilities)
+        };
+        for (file, content, former) in [
+            (
+                APP_INSTALL_POLICY_FILE,
+                &app as &dyn Fn(&str) -> String,
+                FORMER_APP_IDS,
+            ),
+            (APPLE_SIGNING_POLICY_FILE, &bundle, FORMER_BUNDLE_IDS),
+            (APPLE_SIGNING_POLICY_FILE, &binary, FORMER_BINARY_IDS),
+        ] {
+            for (id, present) in former {
+                let (error, capabilities) = load(file, &content(id));
+                let error = error.expect(id);
+                assert!(
+                    error.contains(&format!("rename the entry to {present:?}")),
+                    "{error}"
+                );
+                assert!(capabilities.is_empty(), "{id}: {capabilities:?}");
+                let (error, capabilities) = load(file, &content(present));
+                assert_eq!(error, None, "{present}");
+                assert!(!capabilities.is_empty(), "{present}");
+            }
+        }
     }
 }

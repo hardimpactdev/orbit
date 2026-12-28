@@ -3197,7 +3197,8 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(answer["data"]["package"], "canonical-pkg");
         assert_eq!(answer["data"]["display_name"], "Alias App");
 
-        // Disabled built-in override keyed via `delivery.target_id = "conn_server"` blocks enrolling `"conn_server"`.
+        // A disabled built-in override an earlier release saved as `station` blocks enrolling `"conn_server"` after the
+        // upgrade. Nobody can save one under that name any more.
         let disabled_conn_server = ReleasePipeline {
             id: TargetId::parse("conn-server-override").unwrap(),
             kind: PipelineKind::MacosApp,
@@ -3209,28 +3210,65 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             storage: pipeline.storage,
             delivery: Some(PipelineDelivery {
                 enabled: false,
-                target_id: TargetId::parse("conn_server").unwrap(),
+                target_id: TargetId::parse("station").unwrap(),
                 scope: MacAppInstallScope::Applications,
                 node_selector: NodeSelector::default(),
                 restart_if_running: false,
             }),
             ios_delivery: None,
         };
-        upsert_release_pipeline(&disabled_conn_server)
-            .await
-            .unwrap();
-        let (status, answer) = post(
+        assert!(
+            upsert_release_pipeline(&disabled_conn_server)
+                .await
+                .is_err()
+        );
+        // So does a pipeline that delivers Conn for Mac under a former id and package: enrolling finds the present one.
+        let former_conn = ReleasePipeline {
+            id: TargetId::parse("commander").unwrap(),
+            package: Some("commander".into()),
+            delivery: disabled_conn_server
+                .delivery
+                .clone()
+                .map(|delivery| PipelineDelivery {
+                    enabled: true,
+                    target_id: TargetId::parse("conn").unwrap(),
+                    ..delivery
+                }),
+            ..disabled_conn_server.clone()
+        };
+        orbit_hub_core::testing::upgrade_mac_app_names(&[disabled_conn_server, former_conn]).await;
+        for package in ["conn_server", "station"] {
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({
+                    "node": "mac-dev",
+                    "manager": "orbit",
+                    "package": package,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["error"]["code"], "tool.package_invalid", "{package}");
+        }
+        let (_, answer) = post(
             &state,
             "/api/v1/tools",
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "conn_server",
+                "package": "conn",
             }),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-        assert_eq!(answer["error"]["code"], "tool.package_invalid");
+        assert_eq!(answer["data"]["id"], cmd_id, "{answer}");
+        let packages: Vec<String> = tdb::list_orbit_apps()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.package)
+            .collect();
+        assert_eq!(packages, ["canonical-pkg", "conn"]);
     })
     .await;
 }

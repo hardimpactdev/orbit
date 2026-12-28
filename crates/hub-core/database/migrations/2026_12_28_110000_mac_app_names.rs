@@ -1,4 +1,9 @@
+use std::collections::BTreeSet;
+
 use laravel::db::Transaction;
+use orbit_proto::macos_app_install::ApprovedMacApp;
+
+use crate::release_pipelines::{PipelineKind, ReleasePipeline};
 
 /// The Mac apps recorded as Tools under a former package, each with its present one and its display name.
 const APPS: [(&str, &str, &str); 2] = [
@@ -59,13 +64,66 @@ const OPERATIONS: [&str; 2] = [
        AND json_extract(params, '$.repository') = 'hardimpactdev/orbit'",
 ];
 
+/// Upgrades the names of built-in targets in every saved release pipeline, whose ids stay. Returns each id a built-in
+/// app's Tools were recorded under because its pipeline named no package, with the app.
+async fn upgrade_pipelines(
+    tx: &mut Transaction<'_>,
+) -> laravel::Result<BTreeSet<(String, ApprovedMacApp)>> {
+    let mut packages = BTreeSet::new();
+    for row in tx
+        .query("SELECT id, config_json FROM release_pipelines")
+        .select()
+        .await?
+    {
+        let (id, config) = (row.try_get::<String>(0)?, row.try_get::<String>(1)?);
+        // The Hub refuses a row it cannot read wherever it lists pipelines, so there is nothing to upgrade.
+        let Ok(mut pipeline) = serde_json::from_str::<ReleasePipeline>(&config) else {
+            continue;
+        };
+        let implicit = pipeline.package.is_none();
+        if !pipeline.upgrade_former_names().is_empty() {
+            let config = serde_json::to_string(&pipeline)
+                .map_err(|err| laravel::Error::msg(format!("encode release pipeline: {err}")))?;
+            tx.query("UPDATE release_pipelines SET config_json = ?2 WHERE id = ?1")
+                .bind(id.as_str())
+                .bind(config)
+                .statement()
+                .await?;
+        }
+        if implicit
+            && pipeline.kind == PipelineKind::MacosApp
+            && ApprovedMacApp::from_slug(&id).is_none()
+            && let Some(app) = ApprovedMacApp::from_slug(pipeline.effective_package())
+        {
+            packages.insert((id, app));
+        }
+    }
+    Ok(packages)
+}
+
 /// Gives the Tool rows of Orbit's Mac apps their present packages, and the signing Operations of Orbit's own releases the
 /// present names of their targets. A release that is already signed is delivered from its Operation, so it has to name
-/// its target as the Hub now does. The Operations' idempotency keys and fingerprints stay.
+/// its target as the Hub now does. The Operations' idempotency keys and fingerprints stay. Saved release pipelines keep
+/// deciding about the same apps.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    for (former, present, display_name) in APPS {
+    let mut packages: Vec<(String, &str, &str)> = APPS
+        .into_iter()
+        .map(|(former, present, name)| (former.to_owned(), present, name))
+        .collect();
+    for (id, app) in upgrade_pipelines(tx).await? {
+        let name = match app {
+            ApprovedMacApp::ConnMac => "Conn for Mac",
+            ApprovedMacApp::ConnServer => "Conn Server",
+            ApprovedMacApp::Orbit => "Orbit",
+            ApprovedMacApp::RemoteControl => "Orbit Remote Control",
+        };
+        if !packages.iter().any(|(former, ..)| *former == id) {
+            packages.push((id, app.slug(), name));
+        }
+    }
+    for (former, present, display_name) in packages {
         for statement in TOOLS {
-            let mut query = tx.query(statement).bind(former).bind(present);
+            let mut query = tx.query(statement).bind(former.as_str()).bind(present);
             if statement.contains("?3") {
                 query = query.bind(display_name);
             }

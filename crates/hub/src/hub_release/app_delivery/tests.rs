@@ -1026,6 +1026,155 @@ async fn a_file_managed_pipeline_stays_the_one_configuration_across_the_upgrade(
     assert!(!stands_for_a_product(&source, &pipeline));
 }
 
+/// How an operator configured a built-in app before the upgrade.
+struct FormerConfig {
+    id: &'static str,
+    package: Option<&'static str>,
+    target: &'static str,
+    app: ApprovedMacApp,
+    delivers: bool,
+}
+
+/// Takes `config` through the upgrade of a Mac that runs the app's V1, pinned, under the package that release used, and
+/// through three later starts of the Hub, each importing the operator's file again before a delivery pass with V2
+/// published. Nothing installs, and the one Tool row stays the app's.
+async fn a_former_config_stays_in_force(app: Application, config: FormerConfig, saved: bool) {
+    let agent = Agent::new(|kind, _| panic!("dispatched {kind}"));
+    let app_state = hub_with_agent(&app, Arc::clone(&agent)).await;
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&app_state, &agent).await;
+    setup_macos_node(
+        &app_state,
+        &agent,
+        DELIVERY_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    let FormerConfig {
+        id,
+        package,
+        target,
+        app,
+        delivers,
+    } = config;
+    let toml = conn_pipeline_toml(id, &ArtifactKey::macos_app(app).as_str(), delivers)
+        .replace(
+            "target_id = \"conn\"\n",
+            &format!("target_id = \"{target}\"\n"),
+        )
+        .replace(
+            "kind = \"macos_app\"",
+            &package.map_or_else(
+                || "kind = \"macos_app\"".to_owned(),
+                |package| format!("kind = \"macos_app\"\npackage = \"{package}\""),
+            ),
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("release-pipelines.toml");
+    std::fs::write(&file, &toml).unwrap();
+
+    let enrolled = if delivers {
+        let tool = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, package.unwrap_or(id), None, t0)
+            .await
+            .unwrap();
+        tools::mark_orbit_app_installed(tool.id, COMMIT_V1, None, false, t0)
+            .await
+            .unwrap();
+        tools::set_pinned(tool.id, true).await.unwrap();
+        Some(tool.id)
+    } else {
+        None
+    };
+    match app {
+        ApprovedMacApp::ConnMac => {
+            publish_conn_mac_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 50_000_000, t0).await
+        }
+        _ => {
+            publish_conn_server_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 50_000_000, t0, true)
+                .await
+        }
+    };
+    let pipelines = if saved {
+        toml::from_str::<release_pipelines::ReleasePipelinesFile>(&toml)
+            .unwrap()
+            .pipelines
+    } else {
+        Vec::new()
+    };
+    orbit_hub_core::testing::upgrade_mac_app_names(&pipelines).await;
+
+    for start in 1..=3 {
+        // The first pass runs on what the upgrade saved, the later ones on what the file imports.
+        if start > 1 || !saved {
+            release_pipelines::import_file_from_path(&file)
+                .await
+                .expect("import");
+        }
+        let report =
+            reconcile_with_options(&app_state, &test_opts(t0 + TimeDelta::hours(start))).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(report.installed.is_empty(), "{report:?}");
+        let held = if delivers {
+            vec![DELIVERY_HOST]
+        } else {
+            vec![]
+        };
+        assert_eq!(report.skipped_pinned, held, "{report:?}");
+        // A disabled app is not even considered, where every other one is.
+        assert_eq!(report.apps.contains_key(&app), delivers, "{report:?}");
+        assert!(report.apps.contains_key(&ApprovedMacApp::Orbit));
+        let rows = tools::list_orbit_apps().await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|t| (
+                    t.id,
+                    t.package.as_str(),
+                    t.installed_version.as_deref(),
+                    t.pinned
+                ))
+                .collect::<Vec<_>>(),
+            enrolled
+                .map(|id| (id, app.slug(), Some(COMMIT_V1), true))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        let records = release_pipelines::list_release_pipelines().await.unwrap();
+        let ids: Vec<_> = records.iter().map(|r| r.pipeline.id.as_str()).collect();
+        assert_eq!(ids, [id]);
+    }
+}
+
+/// The names of a former configuration, a test for each.
+macro_rules! former_config_tests {
+    ($($name:ident: $id:expr, $package:expr, $target:expr, $app:ident, $delivers:expr, $saved:expr;)+) => {
+        $(
+            #[laravel::test(app = crate::app::testing)]
+            async fn $name(app: Application) {
+                let config = FormerConfig {
+                    id: $id,
+                    package: $package,
+                    target: $target,
+                    app: ApprovedMacApp::$app,
+                    delivers: $delivers,
+                };
+                a_former_config_stays_in_force(app, config, $saved).await;
+            }
+        )+
+    };
+}
+
+former_config_tests! {
+    a_pin_holds_for_a_pipeline_with_a_former_id: "commander", None, "conn", ConnMac, true, true;
+    a_pin_holds_for_a_former_package: "commander", Some("commander"), "commander", ConnMac, true, true;
+    a_pin_holds_for_a_former_target: "station", Some("station"), "station", ConnServer, true, true;
+    a_pin_holds_for_a_pipeline_known_by_its_own_id: "server-mac", None, "station", ConnServer, true, true;
+    a_disabled_delivery_stays_disabled: "conn-server-override", Some("conn-server-custom"), "station", ConnServer, false, true;
+    a_disabled_delivery_only_the_file_holds_stays_disabled: "conn-server-override", Some("conn-server-custom"), "station", ConnServer, false, false;
+}
+
 async fn publish_conn_server_release(
     commit: &str,
     release_version: &str,

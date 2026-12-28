@@ -3213,7 +3213,8 @@ async fn no_prune_touches_a_retired_key() {
 async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
     use crate::release_pipelines::{
         NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
-        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+        PipelineStorage, RELEASE_PIPELINES_SCHEMA_VERSION, ReleasePipeline, ReleasePipelinesFile,
+        RolloutConfig, import_file_from_path,
     };
     use orbit_proto::macos_app_install::MacAppInstallScope;
     use orbit_proto::macos_signing::TargetId;
@@ -3241,7 +3242,7 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
             )
             .await
             .expect("configure S3");
-            upsert_release_pipeline(&ReleasePipeline {
+            let pipeline = ReleasePipeline {
                 id: TargetId::parse("server-mac").unwrap(),
                 kind: PipelineKind::MacosApp,
                 enabled: true,
@@ -3278,15 +3279,25 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                 }),
                 delivery: Some(PipelineDelivery {
                     enabled: true,
-                    target_id: TargetId::parse("conn_server").unwrap(),
+                    target_id: TargetId::parse("station").unwrap(),
                     scope: MacAppInstallScope::Applications,
                     node_selector: NodeSelector::default(),
                     restart_if_running: true,
                 }),
                 ios_delivery: None,
-            })
-            .await
-            .expect("upsert pipeline");
+            };
+            // The operator's file, which every start of the Hub imports again.
+            let file = tempfile::tempdir().expect("tempdir");
+            let path = file.path().join("release-pipelines.toml");
+            let config = ReleasePipelinesFile {
+                schema: RELEASE_PIPELINES_SCHEMA_VERSION,
+                rollout: RolloutConfig::default(),
+                pipelines: vec![pipeline.clone()],
+            };
+            std::fs::write(&path, toml::to_string(&config).expect("toml")).expect("write");
+            let start = async || {
+                import_file_from_path(&path).await.expect("import");
+            };
 
             // r0 is the rollback, r2 runs, r3 is wanted and r5 is the newest. Nothing holds r1 and r4.
             let dest = mock.destination();
@@ -3356,6 +3367,14 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
             };
             want(3).await;
 
+            // The release before recorded the installs under the pipeline's id, and `station` as the target.
+            testing::upgrade_mac_app_names(&[pipeline]).await;
+            start().await;
+            assert_eq!(
+                db::tools::get(tool.id).await.unwrap().unwrap().package,
+                "conn_server"
+            );
+
             let pinned = async || {
                 super::prune::collect_protected_pins(&PruneOptions::default())
                     .await
@@ -3379,6 +3398,7 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                 ..options.clone()
             };
             for prune in [&targeted, &options] {
+                start().await;
                 let report = run_prune(Some(&mock.client), prune).await;
                 assert!(report.errors.is_empty(), "{:?}", report.errors);
                 assert_eq!(in_s3(), [true, false, true, true, false, true]);
@@ -3390,6 +3410,7 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                 .unwrap();
             assert_eq!(pinned().await, revisions(&[2, 5]));
             for prune in [&targeted, &options] {
+                start().await;
                 let report = run_prune(Some(&mock.client), prune).await;
                 assert!(report.errors.is_empty(), "{:?}", report.errors);
                 assert_eq!(in_s3(), [false, false, true, false, false, true]);

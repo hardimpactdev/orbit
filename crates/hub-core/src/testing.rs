@@ -434,3 +434,30 @@ pub fn file_builder(
         });
     })
 }
+
+/// Saves `pipelines` unchecked, as a release that knew other names for the built-in targets left them, and upgrades the
+/// database to the present names.
+pub async fn upgrade_mac_app_names(pipelines: &[crate::release_pipelines::ReleasePipeline]) {
+    for pipeline in pipelines {
+        crate::db::sql(
+            "INSERT OR REPLACE INTO release_pipelines (id, kind, enabled, repository, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .expect("prepare pipeline")
+        .bind(pipeline.id.as_str())
+        .bind(pipeline.kind.as_str())
+        .bind(i64::from(pipeline.enabled))
+        .bind(&pipeline.source.repository)
+        .bind(serde_json::to_string(pipeline).expect("encode pipeline"))
+        .bind(crate::db::ts(chrono::Utc::now()))
+        .statement()
+        .await
+        .expect("save pipeline");
+    }
+    crate::db::sql("DELETE FROM migrations WHERE migration = '2026_12_28_110000_mac_app_names'")
+        .expect("prepare migration record")
+        .statement()
+        .await
+        .expect("forget migration");
+    crate::app::migrate().await.expect("migrate");
+}

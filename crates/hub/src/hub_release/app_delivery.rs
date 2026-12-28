@@ -271,10 +271,10 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
             continue;
         }
         let package_name = pipeline.effective_package().to_owned();
-        let (target_id, scope, node_selector, restart_if_running, has_delivery_config) =
+        let target_id = pipeline.delivery_target().to_owned();
+        let (scope, node_selector, restart_if_running, has_delivery_config) =
             match pipeline.delivery {
                 Some(delivery) => {
-                    let target_id = delivery.target_id.as_str().to_owned();
                     if !delivery.enabled {
                         // Allow a config row with the same target_id to disable a built-in app's delivery.
                         specs.retain(|spec| {
@@ -283,7 +283,6 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
                         continue;
                     }
                     (
-                        target_id,
                         delivery.scope,
                         delivery.node_selector,
                         delivery.restart_if_running,
@@ -291,7 +290,6 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
                     )
                 }
                 None => (
-                    pipeline.id.as_str().to_owned(),
                     MacAppInstallScope::Applications,
                     NodeSelector::default(),
                     false,

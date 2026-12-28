@@ -7212,6 +7212,89 @@ mod tests {
         }
     }
 
+    /// A local policy that forbids restarting Conn Server holds under the app's present ID. Under a former one the file is
+    /// refused, so the order never falls through to the built-in permission: the live job and app stay as they are.
+    #[tokio::test]
+    async fn a_local_restart_restriction_on_conn_server_never_falls_through() {
+        for (id, restart, expected) in [
+            ("station", true, Err(error_code::HOST_REFUSED)),
+            ("station", false, Err(error_code::HOST_REFUSED)),
+            ("conn_server", true, Err(error_code::POLICY_VIOLATION)),
+            ("conn_server", false, Ok(())),
+        ] {
+            let (fetcher, server, mut orders) =
+                spawn_conn_server_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut env = test_env(&tmp);
+            env.trusted_team_ids_override = None;
+            write_app_install_policy_fixture(
+                &env.state_dir,
+                &format!(
+                    r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+
+[[apps]]
+id = "{id}"
+icon_name = "AppIcon"
+commit_plist_key = "ConnServerCommit"
+allowed_scopes = ["applications"]
+allow_restart_if_running = false
+
+[[apps.identities]]
+app_names = ["Conn Server.app"]
+bundle_id = "dev.hardimpact.conn.server"
+executable = "conn-server"
+
+[[apps.reload_launch_agents]]
+label = "dev.hardimpact.conn.server"
+required = true
+"#
+                ),
+            );
+            let live_app = env.system_applications_dir.join("Conn Server.app");
+            let live_exec = live_app.join("Contents/MacOS/conn-server");
+            let uid = env.primary_user_uid().unwrap();
+            let target = format!("gui/{uid}/dev.hardimpact.conn.server");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            verifier.running.store(true, Ordering::SeqCst);
+            verifier.set_launchd_job(
+                &target,
+                FakeLaunchdJob {
+                    print_before: fake_launchctl_print(&target, "running", Some(2001), &live_exec),
+                    print_after: None,
+                    replacement_pid: None,
+                },
+            );
+            orders[0].restart_if_running = restart;
+            let result = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&orders[0]).unwrap(),
+                &RunControls::default(),
+            )
+            .await;
+            let case = format!("{id}, restart {restart}: {result:?}");
+            assert_eq!(
+                result.as_ref().map(drop).map_err(|err| err.code()),
+                expected,
+                "{case}"
+            );
+            assert_eq!(live_app.exists(), expected.is_ok(), "{case}");
+            assert_eq!(
+                fetcher.requests.load(Ordering::SeqCst),
+                usize::from(expected.is_ok()),
+                "{case}"
+            );
+            assert!(
+                verifier.kickstart_calls.lock().unwrap().is_empty(),
+                "{case}"
+            );
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn conn_server_restart_leaves_unloaded_stopped_or_foreign_jobs_alone() {
         let (fetcher, server, orders) = spawn_conn_server_archives(&[
