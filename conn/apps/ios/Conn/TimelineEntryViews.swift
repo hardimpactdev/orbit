@@ -507,22 +507,30 @@ struct TimelineEntryRow: View, Equatable {
 struct MessageActions {
     /// Opens a Conn thread link in the app. `nil`: links do nothing.
     var openLink: ((ThreadLink) -> Void)?
+    /// Opens a web page (`http` or `https`) in the app. `nil`: the system opens it.
+    var openWebURL: ((URL) -> Void)?
     /// Starts a draft from a template. `nil`: the template shows as its text.
     var template: ((String) -> Void)?
 
     static var inert: MessageActions { MessageActions() }
 
-    var isInert: Bool { openLink == nil && template == nil }
+    var isInert: Bool { openLink == nil && openWebURL == nil && template == nil }
 
     enum LinkOutcome: Equatable { case handled, system, discarded }
 
-    /// Thread links (`conn://thread/…`, `orbit://thread/…`) open in the app,
-    /// other links go to the system, and an inert message's links go nowhere.
+    /// Thread links (`conn://thread/…`, `orbit://thread/…`) and web pages open in the app, other
+    /// links go to the system, and an inert message's links go nowhere.
     func route(_ url: URL) -> LinkOutcome {
-        guard let openLink else { return .discarded }
-        guard let link = ThreadLink(url: url) else { return .system }
-        openLink(link)
-        return .handled
+        if let link = ThreadLink(url: url) {
+            guard let openLink else { return .discarded }
+            openLink(link)
+            return .handled
+        }
+        if let openWebURL, WebLink.isWeb(url) {
+            openWebURL(url)
+            return .handled
+        }
+        return openLink == nil && openWebURL == nil ? .discarded : .system
     }
 
     var openURL: OpenURLAction {

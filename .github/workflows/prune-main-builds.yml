@@ -1,6 +1,6 @@
 name: Prune main builds
 
-# Retention of the Hub, agent and DNS builds on builds-main, after ci.yml's main push run has completed. It is a
+# Retention of the Hub, agent, DNS and message bus builds on builds-main, after ci.yml's main push run has completed. It is a
 # workflow of its own because the Hub signs and activates a commit only once that whole run has completed: a slow
 # deletion in ci.yml would hold a release back even from a job that nothing needs. Nothing waits for this one, and
 # what it leaves, the next run prunes. The Linux Conn Server has its own retention (conn-server-linux.yml).

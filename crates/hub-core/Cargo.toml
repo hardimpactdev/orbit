@@ -10,6 +10,7 @@ aes-gcm = "0.11"
 orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-bulk = { path = "../bulk" }
+orbit-bus-proto.workspace = true
 orbit-command = { path = "../command" }
 orbit-broker-inspect = { path = "../broker-inspect" }
 orbit-extension = { path = "../extension" }

@@ -506,17 +506,17 @@ pub(crate) async fn awaited_rollouts(
     let Some(needs) = needs else {
         return Ok(AwaitedRollouts::Waiting);
     };
-    if !needs.hub && !needs.agent && !needs.dns && needs.other {
+    if !needs.hub && !needs.agent && !needs.server && needs.other {
         return Ok(AwaitedRollouts::Untracked);
     }
-    if !needs.agent && !needs.dns {
+    if !needs.agent && !needs.server {
         return Ok(AwaitedRollouts::Commits(Vec::new()));
     }
     let (hub, agent) = fleet::state().await?.rolled_out();
     let awaited: Option<Vec<String>> = [
         needs.agent.then_some(agent),
-        // A node takes a new `orbit-dns` when it converges for the Hub that brings it.
-        needs.dns.then_some(hub),
+        // A node takes a new `orbit-dns` or `orbit-bus` when it converges for the Hub that brings it.
+        needs.server.then_some(hub),
     ]
     .into_iter()
     .flatten()

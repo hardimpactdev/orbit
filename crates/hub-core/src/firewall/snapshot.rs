@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use orbit_proto::firewall::{
     Applied, Apply, ClusterLanAllow, ClusterLanProtocol, FirewallRule, Report, Snapshot, Transport,
-    Verdict,
+    TransportPorts, Verdict,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::rpc::{self, FirewallList};
@@ -908,6 +908,9 @@ async fn content(
     let cluster_lan = cluster_lan_allows(&nodes, &clusters, &departing, listen_port)
         .remove(node)
         .unwrap_or_default();
+    // An agent from before the message bus refuses a snapshot that names its port, or, switched back to with a stored one,
+    // forgets it and reports another digest for the same revision. The port is fixed, so the `bus` node knows it anyway.
+    let ports = TransportPorts { bus: None, ..ports };
     Ok(Snapshot::new(0, rules, ports, cluster_lan))
 }
 

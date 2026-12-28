@@ -117,12 +117,11 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   const callable = (job) => `name: x\non:\n  workflow_call:\n  workflow_dispatch:\njobs:\n${job}`;
   for (const reviewed of reviewedList) {
     const isLinux = reviewed.runsOn.includes("'orbit-linux'");
-    const isMiniVm = reviewed.runsOn.includes("'orbit-mini-vm'");
     const isStudio = reviewed.runsOn.includes("'orbit-studio'");
-    const flagVar = isLinux ? "ORBIT_LINUX_CI_ENABLED" : (isMiniVm ? "ORBIT_MINI_VM_ENABLED" : "ORBIT_NICK_CI_ENABLED");
-    const otherFlagVar = (isLinux || isMiniVm) ? "ORBIT_NICK_CI_ENABLED" : "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = isLinux ? "orbit-linux" : (isMiniVm ? "orbit-mini-vm" : (isStudio ? "orbit-studio" : "orbit-nick"));
-    const otherRunnerLabel = (isLinux || isMiniVm) ? "orbit-nick" : "orbit-mini-vm";
+    const flagVar = isLinux ? "ORBIT_LINUX_CI_ENABLED" : "ORBIT_NICK_CI_ENABLED";
+    const otherFlagVar = isLinux ? "ORBIT_NICK_CI_ENABLED" : "ORBIT_MINI_VM_ENABLED";
+    const runnerLabel = isLinux ? "orbit-linux" : (isStudio ? "orbit-studio" : "orbit-nick");
+    const otherRunnerLabel = isLinux ? "orbit-nick" : "orbit-mini-vm";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
       (reviewed.allowWorkflowCall ? callable : workflow)(`  ${jobName}:\n    runs-on: ${expr}\n`);
@@ -180,6 +179,8 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       reviewed.runsOn.replace("hardimpactdev/orbit", "other/orbit"),
       reviewed.runsOn.replace(`vars.${flagVar} == 'true' && `, ""),
       reviewed.runsOn.replace(flagVar, otherFlagVar),
+      // The retired Mini VM route, with the full trust predicate.
+      reviewed.runsOn.replace(flagVar, "ORBIT_MINI_VM_ENABLED").replace(`'${runnerLabel}'`, "'orbit-mini-vm'"),
       reviewed.runsOn.replace("&& !endsWith(github.actor, '[bot]') ", ""),
       reviewed.runsOn.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'", "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
       reviewed.runsOn.replace(" && github.actor_id == '18613261'", ""),
@@ -285,9 +286,8 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
   for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
     const { job, runsOn } = reviewed;
     const isLinux = runsOn.includes("'orbit-linux'");
-    const isMiniVm = runsOn.includes("'orbit-mini-vm'");
     const isStudio = runsOn.includes("'orbit-studio'");
-    const trusted = isLinux ? "orbit-linux" : (isMiniVm ? "orbit-mini-vm" : (isStudio ? "orbit-studio" : "orbit-nick"));
+    const trusted = isLinux ? "orbit-linux" : (isStudio ? "orbit-studio" : "orbit-nick");
     const fallback = isLinux ? "ubuntu-24.04" : "xcode-27";
     expressions.add(runsOn);
     // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
@@ -304,7 +304,7 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
-  NodeAssert.equal(expressions.size, 2);
+  NodeAssert.equal(expressions.size, 1);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -317,15 +317,17 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  * The only jobs allowed on a runner that is not GitHub-hosted:
  * - Orbit's nightly Core YAML job (schedule and manual runs on main, an isolated task runner that
  *   is not the signing Mac, contents: read only);
- * - The seven reviewed macOS CI/build opt-in jobs under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`
- *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
+ * - The nine reviewed macOS CI/build opt-in jobs under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`
+ *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-studio`):
  *   - `.github/workflows/ci.yml` `macos-agent`,
  *   - `.github/workflows/ci.yml` `release-agent-darwin`,
  *   - `.github/workflows/macos-ipc.yml` `swift`,
  *   - `.github/workflows/conn-gpui-checks.yml` `macos`,
  *   - `.github/workflows/conn-ios-checks.yml` `apple`,
  *   - `.github/workflows/apple-signing-inputs.yml` `build-conn-server`,
- *   - `.github/workflows/apple-signing-inputs.yml` `build-conn`;
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-conn`,
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-orbit`,
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-ios`;
  * - The two reviewed `conn-server-release.yml` macOS jobs under
  *   `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
  *   - `.github/workflows/conn-server-release.yml` `macos`,

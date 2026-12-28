@@ -430,6 +430,39 @@ impl ConnMacApp {
             .map(|d| (d.draft_id.clone(), d.project_id.clone()))
     }
 
+    /// Deletes `thread_id`, as the confirmed `Delete thread` does.
+    pub(crate) fn delete_thread_for_test(&mut self, thread_id: &str, cx: &mut Context<'_, Self>) {
+        self.delete_thread_now(thread_id, &std::collections::HashSet::new(), cx);
+    }
+
+    /// Ends a profile read as `outcome`, a failed one included.
+    pub(crate) fn finish_profile_read_for_test(
+        &mut self,
+        outcome: Result<crate::orbit_sync::OrbitFetchResult, conn_desktop::orbit::ProfileError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.finish_orbit_fetch(outcome, false, cx);
+    }
+
+    /// Starts as a Mac with Orbit on that has not listed the fleet yet, or ends that wait with
+    /// `fleet`, as a fleet read does.
+    pub(crate) fn await_fleet_for_test(
+        &mut self,
+        fleet: Option<conn_desktop::orbit::OrbitFleet>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match fleet {
+            None => {
+                self.orbit.forget_fleet();
+                self.orbit.fleet_pending = true;
+            }
+            Some(fleet) => {
+                self.orbit.apply_fleet(fleet);
+                self.sync_linked_environments(cx);
+            }
+        }
+    }
+
     #[must_use]
     pub(crate) fn thread_menu_copy_open_for_test(&self) -> bool {
         self.thread_menu.as_ref().is_some_and(|m| m.copy_open)

@@ -26,6 +26,9 @@ sequenceDiagram
   else nats from an agentless Node that is not the serving Hub
     G-->>C: 422 role.relocate_agentless_remote with no Operation
     Note over G: Only the local serving Hub runs its side in-process
+  else bus cannot move
+    G-->>C: 409 or 422 with no Operation
+    Note over G: Destination without a WireGuard address, Orbit Agent that does not know bus (bus.agent_unsupported), no verified orbit-bus build (bus.pin_missing), or an agentless source that is not the serving Hub (role.relocate_agentless_remote)
   else other refusal
     G-->>C: 403, 404, 409, or 422
   else admitted
@@ -78,6 +81,15 @@ sequenceDiagram
       G->>T: Stage the pull pinned to the source's certificate
       G->>G: Prepare every agent's switch to the new broker, then switch all but a managed source
       T-->>G: Broker staged while the old broker still serves
+    else bus
+      T->>T: Start orbit-bus.service with a certificate for its own WireGuard address
+      T-->>G: Listens on 4470/udp while the source's bus still runs
+      Note over S: The source stops its bus before it loses the role
+      alt source has an Orbit Agent
+        G->>S: Stop orbit-bus.service and delete its build and config (role.remove bus)
+      else source is the agentless serving Hub
+        G->>G: sudo systemctl disable --now orbit-bus.service (bus.source_not_stopped when it fails)
+      end
     end
     alt destination ready
       G->>G: Activate destination and transfer Route ownership
@@ -175,12 +187,17 @@ sequenceDiagram
         Note over S: A failed resolver convergence or removal leaves the target active and the source removing or failed, never active, a new request continues
       else nats
         G->>S: Retire the fenced broker, whose role row the cutover already moved
+      else bus
+        Note over G: The cutover moved the role's one row to the destination after the source stopped, at most one node holds bus
       else other roles
         G->>S: Remove role
         S-->>G: Removal result
       end
     else preparation fails
-      G->>T: Clean up destination preparation (vpn: roll back every staged switch, dns: role.remove dns on the target)
+      opt bus, and the source was told to stop
+        G->>S: Install its bus again (role.add bus), unchanged when it still runs
+      end
+      G->>T: Clean up destination preparation (vpn: roll back every staged switch, dns or bus: role.remove on the target)
       Note over S: Source role stays active, and every agent's nats switch rolls back
     end
     C->>G: GET /api/v1/operations/{id}

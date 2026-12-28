@@ -46,6 +46,8 @@ struct KnownPorts {
     broker_external: bool,
     #[serde(default)]
     bulk: Option<NonZeroU16>,
+    #[serde(default)]
+    bus: Option<NonZeroU16>,
 }
 
 impl Snapshot {
@@ -248,6 +250,17 @@ mod tests {
             later.pointer_mut(at).unwrap()["added_later"] = json!("eth0");
             assert!(serde_json::from_value::<Apply>(later).is_err(), "{at:?}");
         }
+    }
+
+    /// This build takes the message bus's port, should a later Hub send it, and leaves no trace of it when there is none.
+    #[test]
+    fn the_bus_port_is_known_and_optional() {
+        let mut named = snapshot();
+        assert!(!json!(named).to_string().contains("bus"));
+        named.transport_ports.bus = Some(super::super::BUS_PORT);
+        let sent: Snapshot = serde_json::from_value(json!(named)).unwrap();
+        assert_eq!(sent, named);
+        assert_ne!(sent.digest(), snapshot().digest());
     }
 
     #[test]

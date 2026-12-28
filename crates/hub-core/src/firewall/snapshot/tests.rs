@@ -1054,3 +1054,31 @@ async fn an_agent_without_snapshots_converges_and_keeps_its_table(app: Applicati
     assert_eq!(error.code(), "firewall_rule.snapshot_unsupported");
     assert_eq!(orders(state), 0);
 }
+
+/// An agent that takes snapshots but is from before the message bus refuses a member it does not know. One switched back to
+/// would forget the member and report another digest for the revision, which stands as a conflict.
+#[laravel::test(app = app)]
+async fn a_snapshot_leaves_out_the_bus_port(app: Application) {
+    let state = crate::testing::state(&app).await;
+    node(&state, "a", Node::default()).await;
+    held(&state, "a", "allow", "8080").await;
+    assert_eq!(
+        state.firewall_ports.transport().bus,
+        Some(orbit_proto::firewall::BUS_PORT),
+        "other orders name it"
+    );
+    let runs = state.bus.agent().unwrap().runs();
+    let sent = runs
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    let ports = sent.params["snapshot"]["transport_ports"]
+        .as_object()
+        .unwrap();
+    let mut members: Vec<&str> = ports.keys().map(String::as_str).collect();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        ["agent_nats", "bulk", "nats", "realtime", "wireguard"]
+    );
+}

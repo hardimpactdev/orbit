@@ -109,13 +109,14 @@ async fn pushes_that_need_no_hub_are_deployed_up_to_the_first_that_does() {
     store_app(TEST_KEY).await;
     let hub: &[&str] = &["orbit-hub"];
     let dns: &[&str] = &["orbit-dns"];
+    let bus: &[&str] = &["orbit-bus"];
     let agent: &[&str] = &["orbit-agent"];
 
     assert_eq!(deployed(&[]).await, sha(1));
     // Docs, then an Agent, which each merge answers for itself.
     let main = [pushed(2, Some((1, &[]))), pushed(3, Some((2, agent)))];
     assert_eq!(deployed(&main).await, sha(3));
-    for needed in [hub, dns] {
+    for needed in [hub, dns, bus] {
         let main = [
             pushed(2, Some((1, &[]))),
             pushed(3, Some((2, needed))),
@@ -160,7 +161,7 @@ async fn a_merge_needs_what_its_own_push_planned() {
     let main = [
         pushed(2, Some((1, &["orbit-agent"]))),
         pushed(3, None),
-        pushed(4, Some((2, &["orbit-hub", "orbit-dns"]))),
+        pushed(4, Some((2, &["orbit-hub", "orbit-bus"]))),
         pushed(5, None),
         pushed(6, Some((5, &[]))),
     ];
@@ -173,7 +174,7 @@ async fn a_merge_needs_what_its_own_push_planned() {
     };
     let hub = Needs {
         hub: true,
-        dns: true,
+        server: true,
         ..Needs::default()
     };
     assert_eq!(needs(2).await, Some(agent));
@@ -267,7 +268,7 @@ async fn a_batch_answers_for_each_of_its_merges_alone() {
     assert_eq!(http.recorded().len(), sent, "one read tells of them all");
 
     // A Hub anywhere in the batch holds the whole push back, but not the credit of the others.
-    for needed in [&["orbit-hub"][..], &["orbit-dns"][..]] {
+    for needed in [&["orbit-hub"][..], &["orbit-dns"][..], &["orbit-bus"][..]] {
         for main in [batch(1, &[needed, conn]), batch(1, &[conn, needed])] {
             assert_eq!(deployed(&main).await, sha(1), "{needed:?}");
         }

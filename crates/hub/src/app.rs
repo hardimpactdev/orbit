@@ -596,7 +596,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
         converge_runtimes: Some(operations::converge::converge_runtimes),
-        dns_pin: Some(|state, node| Box::pin(operations::converge::dns_pin_params(state, node))),
+        server_pin: Some(|state, server, node| {
+            Box::pin(operations::converge::server_pin(state, server, node))
+        }),
         check_scheduled_operation: Some(|kind, project| {
             Box::pin(async move {
                 match kind {

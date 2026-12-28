@@ -59,7 +59,7 @@ sequenceDiagram
       G->>H: Check the exact SHA of each published candidate, newest first
       Note over G: Skip unsuccessful checks and require strict descent from the previous SHA
       %%> Checks:
-      %%> - `Linux deploy ready` decides for a Linux Hub, Agent or `orbit-dns` build: it proves every selected check and the Linux pairs without waiting for the Apple signing inputs. While it is pending or failed, `Required checks` never stands in for it
+      %%> - `Linux deploy ready` decides for a Linux Hub, Agent, `orbit-dns` or `orbit-bus` build: it proves every selected check and the Linux pairs without waiting for the Apple signing inputs. While it is pending or failed, `Required checks` never stands in for it
       %%> - a missing `Linux deploy ready` is pending. `Required checks` decides only on a commit whose own `.github/workflows/ci.yml` has it and does not have `Linux deploy ready`; when that file is missing or names neither, nothing is proven and the commit waits
       %%> - `Required checks` also decides for the Conn Server
       %%> - a check set with `ORBIT_HUB_RELEASE_CHECK` stands alone

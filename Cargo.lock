@@ -3437,6 +3437,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zeroize",
  "zip",
 ]
@@ -4173,6 +4174,7 @@ dependencies = [
  "orbit-atomic-file",
  "orbit-broker-inspect",
  "orbit-bulk",
+ "orbit-bus-proto",
  "orbit-command",
  "orbit-extension",
  "orbit-github-api",

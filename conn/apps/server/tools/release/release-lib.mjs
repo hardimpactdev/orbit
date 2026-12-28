@@ -1254,8 +1254,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
 }
 
 /**
- * The seven reviewed non-hosted `runs-on` exceptions for macOS CI/build jobs (all routed via
- * `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
+ * The nine reviewed non-hosted `runs-on` exceptions for macOS CI/build jobs (all routed via
+ * `ORBIT_NICK_CI_ENABLED` -> `orbit-studio`):
  * - `.github/workflows/ci.yml` `macos-agent`
  * - `.github/workflows/ci.yml` `release-agent-darwin`
  * - `.github/workflows/macos-ipc.yml` `swift`
@@ -1263,6 +1263,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
  * - `.github/workflows/conn-ios-checks.yml` `apple`
  * - `.github/workflows/apple-signing-inputs.yml` `build-conn-server`
  * - `.github/workflows/apple-signing-inputs.yml` `build-conn`
+ * - `.github/workflows/apple-signing-inputs.yml` `build-orbit`
+ * - `.github/workflows/apple-signing-inputs.yml` `build-ios`
  * Each routes to its fixed self-hosted runner label only under its exact expression on
  * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs from
  * `orbit-nckrtl[bot]` (user ID 331678173) including reruns by owner `nckrtl`, human pushes to `main`, or
@@ -1290,7 +1292,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/macos-ipc.yml",
     job: "swift",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/conn-gpui-checks.yml",

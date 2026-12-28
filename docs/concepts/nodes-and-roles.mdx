@@ -138,6 +138,7 @@ A **role** is a named responsibility assigned to a node. A single machine can ho
 | `vpn` | Runs the fleet's [WireGuard hub and private DNS](/concepts/vpn). Installs no package: the node agent drives the kernel's WireGuard over netlink and carries out hub and peer convergence (Hub VPN endpoints are being built). |
 | `ingress` | Runs the public edge web proxy for [Routes](/concepts/routes). |
 | `nats` | Owns the fleet's NATS/JetStream broker. This is the singleton, immutable broker role. Its protected ports are client NATS, agent NATS and the control-plane NATS WebSocket. Holding the role records broker ownership only. It installs no software and moves no broker. Broker installation, adoption and relocation come in later work, so the broker keeps running where it runs today, next to the Hub. |
+| `bus` | Runs the fleet's message bus, `orbit-bus.service`, on the node's WireGuard address at `4470/udp`. At most one node holds it. Orbit doesn't send anything over it yet: it runs idle beside the NATS broker. |
 
 Manage roles on an existing node with:
 
@@ -173,12 +174,12 @@ Conflicting roles cannot share a node. Every recorded role status (`active`, `pe
 | `app-prod` | `hub`, `app-dev` |
 | `database` | `hub`, `vpn`, `ingress` |
 
-`websocket`, `mail-dev` and `nats` may share a node with any role.
+`websocket`, `mail-dev`, `nats` and `bus` may share a node with any role.
 
 Additional admission rules protect fleet-wide invariants and serialize changes per node:
 
 - **The Hub's role has a former name.** Requests and answers name it `hub` alone. A node may still record it under the former name, and no second node can hold it under either. Adding `hub` with [`node:role:add`](/api/node/role-add) renames the record on that node without installing, removing or restarting anything. The node itself moves to the name `hub` with [`orbit-hub hub-rename`](/guides/rename-the-hub-node).
-- **Singleton roles.** `hub`, `vpn`, `websocket`, `mail-dev`, and `nats` are singleton roles held by at most one node in the fleet at a time, in any status (not counting a `failed` role on a node that never checked in). Requesting one already held by another node returns `422 validation.failed` on [`node:role:add`](/api/node/role-add) or `422 node.role_conflict` on [`node:add`](/api/node/add). [`node:converge`](/api/node/converge) also refuses to activate a singleton role on a second node (`422 node.role_conflict`).
+- **Singleton roles.** `hub`, `vpn`, `websocket`, `mail-dev`, `nats`, and `bus` are singleton roles held by at most one node in the fleet at a time, in any status (not counting a `failed` role on a node that never checked in). Requesting one already held by another node returns `422 validation.failed` on [`node:role:add`](/api/node/role-add) or `422 node.role_conflict` on [`node:add`](/api/node/add). [`node:converge`](/api/node/converge) also refuses to activate a singleton role on a second node (`422 node.role_conflict`).
 - **Protected roles.** `vpn` and `nats` are protected after enrollment. They are given at [`node:add`](/api/node/add) and can never be added, removed, or relocated later through [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), or [`node:role:relocate`](/api/node/role-relocate) (`422 validation.failed`, `"Role [<role>] is protected from generic mutation."`). `nats` moves only through dedicated broker adoption and relocation, which is not built yet.
 - **One node Operation per node.** Only one node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) runs per node at a time. A competing request returns `409 operation.target_busy` ("Another Operation owns this target."). The claim survives a Hub stop and start. [`node:converge`](/api/node/converge) returns `409 node.busy` only for a role left `pending` or `removing` with no Operation running for it.
 - **Relocation requirements.** [`node:role:relocate`](/api/node/role-relocate) holds both the source and target nodes (`409 operation.target_busy` if either is held) and requires the source node's role to be `active` (`422 validation.failed` otherwise).

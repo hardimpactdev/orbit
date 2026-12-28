@@ -31,12 +31,12 @@ def needs(selected, *, releases=(), apple_signing=(), **overrides):
     return out
 
 
-def check(results, selected, *, proved=False, event="pull_request", hub=False, agent=False, dns=False,
+def check(results, selected, *, proved=False, event="pull_request", hub=False, agent=False, dns=False, bus=False,
           publish=True, ref="refs/heads/main", repo="hardimpactdev/orbit",
           conn_server=False, agent_signing=False, conn=False, orbit=False, polar=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
-                   hub_changed=hub, agent_changed=agent, dns_changed=dns, publish=publish,
+                   hub_changed=hub, agent_changed=agent, dns_changed=dns, bus_changed=bus, publish=publish,
                    apple_sign_conn_server=conn_server, apple_sign_agent=agent_signing,
                    apple_sign_conn=conn, apple_sign_orbit=orbit,
                    apple_deliver_polar=polar)
@@ -128,6 +128,19 @@ class GateTests(unittest.TestCase):
         env["DNS_CHANGED"] = "false"
         self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
                                         capture_output=True).returncode, 1)
+
+    def test_a_bus_only_merge_publishes_linux_without_the_macos_agent(self):
+        selected = ["rust", "rust-clippy"]
+        linux = needs(selected, releases=("release-binaries", "publish"))
+        self.assertEqual(check(linux, selected, event="push", bus=True), [])
+        self.assertTrue(check(needs(selected, releases=RELEASE_JOBS), selected, event="push", bus=True))
+        self.assertTrue(check(needs(selected), selected, event="push", bus=True))
+        self.assertEqual(check(needs(selected), selected, event="push", bus=True, publish=False), [])
+        for changed, code in (("true", 0), ("false", 1)):
+            env = {**os.environ, "NEEDS": json.dumps(linux), "SELECTED": json.dumps(selected), "EVENT": "push",
+                   "REF": "refs/heads/main", "PUBLISH": "true", "BUS_CHANGED": changed}
+            self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
+                                            capture_output=True).returncode, code)
 
     def test_docs_and_conn_only_changes_never_release(self):
         for selected in (["docs"], ["conn-checks"], CONN):
