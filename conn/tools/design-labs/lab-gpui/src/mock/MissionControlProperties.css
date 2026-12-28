@@ -50,3 +50,149 @@
 .panel dd .mc-state-pill[data-state="closed"] {
   --fill: light-dark(color-mix(in oklab, var(--native-error) 80%, white), var(--native-error));
 }
+
+/* The property list. One label column for both pages: 120px, or the longest label when that is
+   wider, so no label is ever cut. Every row is 28px high at every width. */
+.panel .mc-properties {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(max-content, 120px) minmax(0, 1fr);
+  column-gap: 12px;
+  margin: 0;
+  /* The slots start 2.5px early, so the shapes in them stand on the page's inset. */
+  padding: 0 var(--page-pad) 0 calc(var(--page-pad) - 2.5px);
+  font-size: 14px;
+  line-height: 20px;
+}
+.mc[data-property-icons="none"] .mc-properties {
+  padding-inline-start: var(--page-pad);
+}
+.panel .mc-properties > div {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  height: 28px;
+  min-height: 0;
+}
+.panel .mc-properties dt {
+  width: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.panel .mc-properties dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+}
+.panel .mc-properties dd span {
+  color: inherit;
+}
+.panel .mc-properties dd .mc-quiet {
+  color: var(--muted);
+}
+.panel .mc-properties dd .mc-warn {
+  color: var(--mc-warn);
+}
+.panel .mc-properties dd .mc-alarm {
+  color: var(--mc-bad);
+}
+/* The part of a value that gives way when the row is too narrow. */
+.mc-properties .mc-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-properties dd > :is(.mc-menu-button, .mc-copy) {
+  margin-block: -2px;
+  margin-inline-start: -2px;
+}
+.mc-property-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  margin-inline: -4px;
+  padding: 0 4px;
+  border-radius: 6px;
+}
+.mc-property-link:hover {
+  background: var(--hover);
+}
+.mc-property-link:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+.panel .mc-state-icon[data-tone] {
+  display: inline-flex;
+  flex: none;
+  color: var(--muted);
+}
+.mc-state-icon .icon {
+  width: 14px;
+  height: 14px;
+}
+.panel .mc-state-icon[data-tone="good"] {
+  color: var(--mc-good);
+}
+.panel .mc-state-icon[data-tone="busy"] {
+  color: var(--mc-busy);
+}
+.panel .mc-state-icon[data-tone="warning"] {
+  color: var(--mc-warn);
+}
+.panel .mc-state-icon[data-tone="bad"] {
+  color: var(--mc-bad);
+}
+.panel .mc-state-icon[data-tone="merged"] {
+  color: light-dark(#8759bd, #bb97e9);
+}
+.mc-state-icon[data-turns] svg {
+  animation: working-turn 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mc-state-icon[data-turns] svg {
+    animation: none;
+  }
+}
+.mc-line-diff {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.panel .mc-line-diff [data-kind="added"] {
+  color: var(--mc-good);
+}
+.panel .mc-line-diff [data-kind="removed"] {
+  color: var(--mc-bad);
+}
+.mc-pills {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+.mc-pill,
+.mc-pills-more {
+  flex: none;
+  font-size: 12px;
+  line-height: 18px;
+}
+.mc-pill {
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: var(--raised);
+  font-weight: 500;
+}
+.mc-pill[data-hidden] {
+  position: absolute;
+  visibility: hidden;
+}
+.panel .mc-properties .mc-pills-more {
+  padding: 1px 4px;
+  color: var(--muted);
+}

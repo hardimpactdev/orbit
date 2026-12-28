@@ -10,7 +10,6 @@
   flex-direction: column;
   min-height: 100%;
   --mc-pr-pad-x: 20px;
-  --mc-crumbs-inset: var(--mc-pr-pad-x);
   --mc-pr-file-pad-x: 6px;
   /* `file-diff.svg` (16x16 viewBox, rendered at 16px) starts its left page stroke at x = 2.5. */
   --mc-pr-file-icon-inset: 2.5px;
@@ -30,6 +29,27 @@
   :is(p, input) {
     margin: 0;
   }
+  .mc-pr-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .mc-pr-nav > .mc-pr-back {
+    height: 32px;
+    padding-inline: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--raised);
+    color: var(--ink);
+  }
+  .mc-pr-nav > .mc-pr-back:hover {
+    background: var(--hover);
+  }
+  .mc-pr-nav button,
   .mc-pr-toolbar button,
   .mc-pr-tools {
     display: inline-flex;
@@ -45,13 +65,9 @@
   }
   .mc-pr-title {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: 8px;
     padding: 14px var(--mc-pr-pad-x);
-  }
-  /* The 28px details toggle centres on the title's first 24px line without making it taller. */
-  .mc-pr-title > .tool {
-    margin-block: -2px;
   }
   &.mc-pr .mc-pr-title h2 {
     margin: 0;
@@ -66,6 +82,7 @@
     line-height: 24px;
     font-weight: 500;
   }
+  .mc-pr-state,
   .mc-pr-label {
     border-radius: 10px;
     background: var(--raised);
@@ -75,6 +92,15 @@
       system-ui,
       sans-serif;
     white-space: nowrap;
+  }
+  .mc-pr-state[data-state="Open"] {
+    color: var(--mc-pr-added);
+  }
+  .mc-pr-state[data-state="Merged"] {
+    color: light-dark(#7c4ac1, #bf9ee9);
+  }
+  .mc-pr-state[data-state="Closed"] {
+    color: var(--mc-pr-removed);
   }
   &.mc-pr > .detail-tabs {
     padding-inline: var(--mc-pr-pad-x);
@@ -90,9 +116,6 @@
     padding-block: 16px;
     /* Align the metadata `file-diff` stroke with the 20px text rail. */
     padding-inline: calc(var(--mc-pr-pad-x) - var(--mc-pr-file-icon-inset)) var(--mc-pr-pad-x);
-  }
-  [data-property-icons="none"] &.mc-pr .mc-pr-meta {
-    padding-inline-start: var(--mc-pr-pad-x);
   }
   &.mc-pr .mc-pr-meta > div {
     display: flex;
@@ -954,25 +977,27 @@
   .mc-pr {
     --mc-pr-pad-x: 14px;
     min-width: 0;
-    .mc-crumbs {
+    .mc-pr-nav {
       flex-wrap: wrap;
+      padding-top: 8px;
     }
     .mc-pr-nav-end {
       flex-wrap: wrap;
       justify-content: flex-end;
     }
+    &.mc-pr .mc-pr-title {
+      align-items: flex-start;
+      flex-wrap: wrap;
+    }
     &.mc-pr .mc-pr-title h2 {
+      flex-basis: 100%;
       white-space: normal;
       overflow-wrap: anywhere;
       display: -webkit-box;
       -webkit-line-clamp: 3;
       -webkit-box-orient: vertical;
     }
-    /* Metadata stacks its label above the value instead of a fixed 112px column. The first label
-       starts as far below the title as a task page's first row does. */
-    &.mc-pr .mc-pr-meta {
-      padding-top: 20px;
-    }
+    /* Metadata stacks its label above the value instead of a fixed 112px column. */
     &.mc-pr .mc-pr-meta > div {
       flex-direction: column;
       align-items: flex-start;

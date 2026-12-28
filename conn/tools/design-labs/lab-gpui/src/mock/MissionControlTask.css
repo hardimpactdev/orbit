@@ -3,6 +3,9 @@
   --mc-info: var(--status-info);
   --mc-success: var(--status-success);
 }
+.mc-task .td-back {
+  color: var(--ink);
+}
 .mc-live {
   margin-inline-start: auto;
   color: color-mix(in srgb, var(--muted) 70%, transparent);
@@ -85,15 +88,6 @@
 /* Key-value rows. Values are in the foreground colour unless they are marked quiet. */
 .panel .mc-task .td-meta dd span:not(.td-quiet, .mc-tone, .mc-alarm, .td-glyph, [data-kind]) {
   color: inherit;
-}
-/* The pull request page's column: a 16px slot whose glyphs start on the title's left edge. */
-.mc[data-property-icons="balanced"] .mc-task .td-meta dt {
-  margin-inline-start: -2.5px;
-  width: 122.5px;
-}
-[data-property-icons="original"] .mc-task .mc-property-icon {
-  width: 14px;
-  height: 14px;
 }
 .mc-fixed {
   flex: none;

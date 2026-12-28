@@ -180,7 +180,7 @@ export function Brief({ source }: { source: string }) {
   return <div className="td-brief">{blocks}</div>;
 }
 
-function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
+export function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
   return (
     <div className="td-meta-row">
       <dt>
@@ -200,12 +200,15 @@ interface PanelProps {
   onNavigate?: ((section: string) => void) | undefined;
 }
 
-function Nav({
+export function Nav({
   task,
   onBack,
+  children,
 }: {
   task?: { id: number; key: string } | undefined;
   onBack: () => void;
+  /** What stands at the right end of the bar. */
+  children?: ReactNode;
 }) {
   return (
     <nav className="td-nav" aria-label="Task breadcrumbs">
@@ -224,12 +227,13 @@ function Nav({
           <DatabaseId id={task.id} />
         </>
       )}
+      {children}
     </nav>
   );
 }
 
 /** The global database ID sits beside the project ID, quieter, and copies as a bare number. */
-export function DatabaseId({ id }: { id: number }) {
+function DatabaseId({ id }: { id: number }) {
   const [copied, setCopied] = useState<"copied" | "unavailable" | null>(null);
   const tip =
     copied === "copied"
@@ -253,14 +257,10 @@ export function DatabaseId({ id }: { id: number }) {
   );
 }
 
-export function Unavailable({
-  id,
-  onBack,
-  nav = <Nav onBack={onBack} />,
-}: Pick<PanelProps, "id" | "onBack"> & { nav?: ReactNode }) {
+export function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
   return (
     <section className="td" aria-label={`Task #${id}`} data-state="unavailable">
-      {nav}
+      <Nav onBack={onBack} />
       <div className="td-unavailable" role="status">
         <Glyph name="unplug" size={20} />
         <div>

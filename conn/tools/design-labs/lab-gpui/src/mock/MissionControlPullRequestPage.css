@@ -1,0 +1,101 @@
+/* The merge button and its method menu: one control, level with the title's first line. */
+.mc-merge {
+  display: inline-flex;
+  align-items: stretch;
+  height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--raised);
+}
+.mc-merge > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 8px;
+  border-radius: 7px 0 0 7px;
+  font-weight: 500;
+}
+.mc-merge > .mc-merge-method {
+  padding: 0 6px;
+  border-left: 1px solid var(--line);
+  border-radius: 0 7px 7px 0;
+  color: var(--muted);
+}
+.mc-merge:not([data-hold]) > button:hover {
+  background: var(--hover);
+}
+.mc-merge > button:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 0;
+}
+.mc-merge > button > .icon {
+  width: 14px;
+  height: 14px;
+}
+.mc-merge:not([data-hold]) > button:first-child > .icon {
+  color: var(--mc-good);
+}
+.mc-merge[data-hold] > button {
+  color: color-mix(in srgb, var(--muted) 75%, transparent);
+  cursor: default;
+}
+.mc-copy {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.mc-copy:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.mc-copy:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+.mc-copy .icon {
+  width: 14px;
+  height: 14px;
+}
+.mc-title-form {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  min-width: 0;
+}
+.mc-title-form input {
+  flex: 1;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  font-size: 14px;
+}
+.mc-title-form button {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+}
+/* The shipped tabs stand on this page's inset, at every width. */
+.mc-page .mc-detail .mc-pr.mc-detail-tab {
+  --mc-pr-pad-x: var(--page-pad);
+  flex: 1 0 auto;
+  min-height: 0;
+}
+.mc-detail-tab .mc-detail-plain .mc-pr-markdown {
+  max-width: 760px;
+}
+.mc-detail-tab .mc-detail-plain .mc-pr-markdown > :first-child {
+  margin-top: 0;
+}
+/* A failure is red here too, as on the rest of the page. */
+.mc-page .mc-detail-tab .mc-pr-check-indicator[data-status="Failed"] {
+  color: var(--mc-bad);
+}

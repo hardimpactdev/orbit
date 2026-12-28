@@ -1,0 +1,114 @@
+/* One line at every width. Colour belongs to the icons and to the one or two stages that speak. */
+.mc-delivery-line {
+  flex: none;
+  padding: 16px var(--page-pad) 8px;
+}
+.mc-delivery-line h3 {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+.mc-stages {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+}
+.mc-stages li {
+  display: flex;
+  flex: none;
+  align-items: center;
+  color: var(--muted);
+}
+/* The hairline between two stages gives way before a label does. */
+.mc-stages .mc-stage-rule {
+  flex: 0 1 28px;
+  min-width: 4px;
+  height: 1px;
+  margin-inline: 8px;
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
+}
+.mc-stages :is(button, .mc-stage) {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: inherit;
+}
+.mc-stages button:hover .mc-stage-label {
+  color: var(--ink);
+}
+.mc-stages button:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -1px;
+}
+.mc-stages li[data-speaks] {
+  color: var(--ink);
+}
+/* A stage to come is there, but it does not ask to be read. */
+.mc-stages li[data-state="pending"] .mc-state-icon {
+  opacity: 0.6;
+}
+.mc-stage-word[data-tone="busy"] {
+  color: var(--mc-busy);
+}
+.mc-stage-word[data-tone="bad"] {
+  color: var(--mc-bad);
+}
+.mc-stage-word[data-tone="warning"] {
+  color: var(--mc-warn);
+}
+.mc-stages[data-compact] li:not([data-speaks], [data-reached]) .mc-stage-label {
+  display: none;
+}
+/* Close to its limit the line gets a size smaller before it gives up its labels. */
+@container mc-page (max-width: 639.98px) {
+  .mc-stages {
+    font-size: 12px;
+  }
+  .mc-stages :is(button, .mc-stage) {
+    gap: 4px;
+  }
+  .mc-stages .mc-stage-rule {
+    margin-inline: 4px;
+  }
+}
+.mc-delivery-line summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin-top: 4px;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  list-style: none;
+}
+.mc-delivery-line summary::-webkit-details-marker {
+  display: none;
+}
+.mc-delivery-line summary:hover {
+  color: var(--ink);
+}
+.mc-delivery-line summary:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+.mc-delivery-line summary .icon {
+  width: 12px;
+  height: 12px;
+}
+.mc-delivery-line details[open] summary .icon {
+  rotate: 90deg;
+}
+.mc-delivery-line details > div {
+  padding-top: 8px;
+}

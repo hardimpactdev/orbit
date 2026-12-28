@@ -1,12 +1,12 @@
-/* Plain breadcrumbs: text, not controls. The bar starts at the page title's own inset (`--td-pad`
-   on a task, `--mc-crumbs-inset` on a pull request), so the first word lines up with the title. */
+/* Plain breadcrumbs: text, not controls. The bar has the page's own inset (`--page-pad`), so the
+   first word lines up with the title and the live status with the title's actions. */
 .mc-crumbs {
   display: flex;
   flex: none;
   align-items: center;
   gap: 8px;
   min-height: 49px;
-  padding: 8px 8px 8px var(--mc-crumbs-inset, var(--td-pad));
+  padding: 8px var(--page-pad);
   border-bottom: 1px solid var(--line);
   color: var(--muted);
   font-size: 13px;

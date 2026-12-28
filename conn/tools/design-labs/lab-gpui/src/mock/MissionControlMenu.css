@@ -1,0 +1,92 @@
+.mc-menu-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.mc-menu-button:is(:hover, [aria-expanded="true"]) {
+  background: var(--hover);
+  color: var(--ink);
+}
+.mc-menu-button:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+/* The edit pencil in a property row: small, and quiet until the row is used. */
+.mc-menu-button.mc-menu-edit {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+.mc-menu-edit .icon {
+  width: 14px;
+  height: 14px;
+}
+.mc-menu:popover-open {
+  position: fixed;
+  inset: calc(anchor(bottom) + 4px) anchor(right) auto auto;
+  position-try-fallbacks: flip-block;
+  display: grid;
+  box-sizing: border-box;
+  min-width: 184px;
+  max-width: 320px;
+  max-height: 320px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--pop);
+  box-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.6);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+/* Under the left edge of its button, moved only as far as it must to stay on the page. */
+.mc-menu[data-align="start"]:popover-open {
+  inset: calc(anchor(bottom) + 4px) auto auto min(anchor(left), calc(anchor(--mc-page right) - 248px));
+  width: 240px;
+}
+.mc-menu button {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  text-align: left;
+  white-space: nowrap;
+}
+.mc-menu button:is(:hover, :focus-visible) {
+  background: var(--hover);
+  outline: 0;
+}
+.mc-menu button > span:not(.icon) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-menu small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.mc-menu button > .icon {
+  width: 14px;
+  height: 14px;
+}
+.mc-menu button[data-danger] {
+  color: var(--native-errorForeground);
+}
+.mc-menu hr {
+  width: 100%;
+  height: 1px;
+  margin: 4px 0;
+  border: 0;
+  background: var(--line);
+}

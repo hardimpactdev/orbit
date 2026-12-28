@@ -7,8 +7,6 @@ import remarkGfm from "remark-gfm";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { StatusRing } from "../../../lab-ios/src/components/Icon";
 import { Icon, Tool } from "./Icon";
-import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
-import { PropertyIcon, StatePill } from "./MissionControlProperties";
 import {
   checksSummary,
   findPullRequest,
@@ -115,7 +113,7 @@ function MetaRow({ icon, label, children }: { icon: string; label: string; child
   return (
     <div>
       <dt>
-        <PropertyIcon name={icon} original={icon === "tag" ? { name: "layers" } : {}} />
+        <Icon name={icon} />
         {label}
       </dt>
       <dd>{children}</dd>
@@ -123,7 +121,7 @@ function MetaRow({ icon, label, children }: { icon: string; label: string; child
   );
 }
 
-function MarkdownBody({ content, emptyText }: { content: string; emptyText?: string }) {
+export function MarkdownBody({ content, emptyText }: { content: string; emptyText?: string }) {
   if (!content.trim())
     return emptyText ? (
       <div className="mc-pr-markdown">
@@ -137,7 +135,7 @@ function MarkdownBody({ content, emptyText }: { content: string; emptyText?: str
   );
 }
 
-function Reactions({ reactions = [] }: { reactions?: PullRequestComment["reactions"] }) {
+export function Reactions({ reactions = [] }: { reactions?: PullRequestComment["reactions"] }) {
   const [own, setOwn] = useState<Record<string, boolean>>({});
   const count = (emoji: string) => {
     const saved = reactions.find((reaction) => reaction.emoji === emoji);
@@ -245,7 +243,7 @@ const duration = (seconds: number) =>
   seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 const checkFilters = ["All", "Passed", "Running", "Queued", "Failed", "Skipped"] as const;
 
-function Checks({ checks }: { checks: readonly CheckRun[] }) {
+export function Checks({ checks }: { checks: readonly CheckRun[] }) {
   const [filter, setFilter] = useState<"All" | CheckStatus>("All");
   const having = (status: "All" | CheckStatus) =>
     status === "All" ? checks : checks.filter((check) => check.status === status);
@@ -329,7 +327,7 @@ function statusLine(pr: PullRequestRecord) {
   return { failed: "Checks failed", running: "Checks running", passed: "Checks passed" }[checks.result];
 }
 
-function Timeline({ pr, onJump }: { pr: PullRequestRecord; onJump: (path: string) => void }) {
+export function Timeline({ pr, onJump }: { pr: PullRequestRecord; onJump: (path: string) => void }) {
   const [filter, setFilter] = useState<"all" | "unresolved" | "comments" | "commits">("all");
   const [newestFirst, setNewestFirst] = useState(false);
   const [draft, setDraft] = useState("");
@@ -512,7 +510,7 @@ function Timeline({ pr, onJump }: { pr: PullRequestRecord; onJump: (path: string
   );
 }
 
-function Code({
+export function Code({
   pr,
   file,
   onFile,
@@ -782,12 +780,25 @@ export function MissionControlPullRequest(props: {
     return (
       <div className="mc-pr-scroll">
         <section className="mc-pr">
-          <MissionControlBreadcrumb list="Pull requests" current={props.id} onBack={props.onBack} />
+          <Breadcrumb label={props.id} onBack={props.onBack} />
           <p className="mc-pr-unavailable">Pull request unavailable in this preview.</p>
         </section>
       </div>
     );
   return <PullRequestPage key={props.id} {...props} pr={pr} />;
+}
+
+function Breadcrumb({ label, onBack, children }: { label: string; onBack: () => void; children?: ReactNode }) {
+  return (
+    <nav className="mc-pr-nav" aria-label="Pull request breadcrumb">
+      <button type="button" className="mc-pr-back" onClick={onBack}>
+        <Icon name="chevron-left" /> Pull requests
+      </button>
+      <span aria-hidden="true">/</span>
+      <span aria-current="page">{label}</span>
+      {children}
+    </nav>
+  );
 }
 
 function PullRequestPage({
@@ -849,7 +860,7 @@ function PullRequestPage({
   return (
     <div className="mc-pr-scroll">
       <section className="mc-pr" aria-label={`Pull request #${pr.number}`}>
-        <MissionControlBreadcrumb list="Pull requests" current={`#${pr.number}`} onBack={onBack}>
+        <Breadcrumb label={`#${pr.number}`} onBack={onBack}>
           <div className="mc-pr-nav-end">
             {pr.state === "open" && <MergeControl />}
             <div className="panel-tools">
@@ -860,7 +871,7 @@ function PullRequestPage({
               </MenuTool>
             </div>
           </div>
-        </MissionControlBreadcrumb>
+        </Breadcrumb>
         <div className="mc-pr-title">
           {titleDraft === null ? (
             <h2 data-tip={title}>{title}</h2>
@@ -890,6 +901,9 @@ function PullRequestPage({
               <Tool icon="close" label="Cancel editing" onClick={() => setTitleDraft(null)} />
             </form>
           )}
+          <span className="mc-pr-state" data-state={stateLabels[pr.state]}>
+            {stateLabels[pr.state]}
+          </span>
           <Tool
             label={condensed ? "Show details" : "Hide details"}
             icon={condensed ? "chevron-down" : "chevron-up"}
@@ -897,81 +911,75 @@ function PullRequestPage({
             onClick={() => setCondensed(!condensed)}
           />
         </div>
-        <dl className="mc-pr-meta">
-          <MetaRow icon="pull-request" label="Status">
-            <StatePill state={pr.state} />
-          </MetaRow>
-          {/* Hidden details leave the state in sight. */}
-          {!condensed && (
-            <>
-                <MetaRow icon="folder-git" label="Repository">
-                  {pr.repo}
-                </MetaRow>
-                <MetaRow icon="agent" label="Author">
-                  {pr.author}
-                </MetaRow>
-                <MetaRow icon="clock" label="Updated at">
-                  {formatAge(pr.updated)}
-                </MetaRow>
-                <MetaRow icon="branch" label="Branch">
-                  <span className="mc-pr-branch">{pr.branch} → main</span>
-                  <Tool
-                    label={copy}
-                    icon={copy === "Branch copied" ? "check" : "copy"}
-                    onClick={async () => setCopy((await copyFeedText(pr.branch)) ? "Branch copied" : "Copy unavailable")}
-                    onPointerLeave={() => setCopy("Copy branch")}
+        {!condensed && (
+          <dl className="mc-pr-meta">
+            <MetaRow icon="folder-git" label="Repository">
+              {pr.repo}
+            </MetaRow>
+            <MetaRow icon="agent" label="Author">
+              {pr.author}
+            </MetaRow>
+            <MetaRow icon="clock" label="Updated at">
+              {formatAge(pr.updated)}
+            </MetaRow>
+            <MetaRow icon="branch" label="Branch">
+              <span className="mc-pr-branch">{pr.branch} → main</span>
+              <Tool
+                label={copy}
+                icon={copy === "Branch copied" ? "check" : "copy"}
+                onClick={async () => setCopy((await copyFeedText(pr.branch)) ? "Branch copied" : "Copy unavailable")}
+                onPointerLeave={() => setCopy("Copy branch")}
+              />
+            </MetaRow>
+            <MetaRow icon="file-diff" label="Changes">
+              <Counts added={pr.added} removed={pr.removed} />
+            </MetaRow>
+            <MetaRow icon="layers" label="Labels">
+              {labels.length ? (
+                labels.map((name) => (
+                  <span key={name} className="mc-pr-label">
+                    {name}
+                  </span>
+                ))
+              ) : (
+                <span className="mc-pr-muted">None</span>
+              )}
+              <MenuTool icon="edit" label="Edit labels" menuLabel="Labels" align="start">
+                {() => (
+                  <PickMenu
+                    title="Labels"
+                    options={allLabels}
+                    chosen={labels}
+                    onToggle={(name) => setLabels(toggled(labels, name))}
                   />
-                </MetaRow>
-                <MetaRow icon="file-diff" label="Changes">
-                  <Counts added={pr.added} removed={pr.removed} />
-                </MetaRow>
-                <MetaRow icon="tag" label="Labels">
-                  {labels.length ? (
-                    labels.map((name) => (
-                      <span key={name} className="mc-pr-label">
-                        {name}
-                      </span>
-                    ))
-                  ) : (
-                    <span className="mc-pr-muted">None</span>
-                  )}
-                  <MenuTool icon="edit" label="Edit labels" menuLabel="Labels" align="start">
-                    {() => (
-                      <PickMenu
-                        title="Labels"
-                        options={allLabels}
-                        chosen={labels}
-                        onToggle={(name) => setLabels(toggled(labels, name))}
-                      />
-                    )}
-                  </MenuTool>
-                </MetaRow>
-                <MetaRow icon="users" label="Reviewers">
-                  {reviewers.length ? reviewers.join(", ") : <span className="mc-pr-muted">None</span>}
-                  <MenuTool icon="edit" label="Request reviewers" menuLabel="Request reviewers" align="start">
-                    {() => (
-                      <PickMenu
-                        title="Request reviewers"
-                        options={allReviewers.map((name) => ({ name }))}
-                        chosen={reviewers}
-                        onToggle={(name) => setReviewers(toggled(reviewers, name))}
-                      />
-                    )}
-                  </MenuTool>
-                </MetaRow>
-                {mergeStatus.length > 0 && (
-                  <MetaRow icon="merge" label="Merge">
-                    {mergeStatus.map((item, index) => (
-                      <span key={item.text} className="mc-pr-merge-status" data-tone={item.tone}>
-                        {index > 0 && "· "}
-                        {item.text}
-                      </span>
-                    ))}
-                  </MetaRow>
                 )}
-            </>
-          )}
-        </dl>
+              </MenuTool>
+            </MetaRow>
+            <MetaRow icon="users" label="Reviewers">
+              {reviewers.length ? reviewers.join(", ") : <span className="mc-pr-muted">None</span>}
+              <MenuTool icon="edit" label="Request reviewers" menuLabel="Request reviewers" align="start">
+                {() => (
+                  <PickMenu
+                    title="Request reviewers"
+                    options={allReviewers.map((name) => ({ name }))}
+                    chosen={reviewers}
+                    onToggle={(name) => setReviewers(toggled(reviewers, name))}
+                  />
+                )}
+              </MenuTool>
+            </MetaRow>
+            {mergeStatus.length > 0 && (
+              <MetaRow icon="merge" label="Merge">
+                {mergeStatus.map((item, index) => (
+                  <span key={item.text} className="mc-pr-merge-status" data-tone={item.tone}>
+                    {index > 0 && "· "}
+                    {item.text}
+                  </span>
+                ))}
+              </MetaRow>
+            )}
+          </dl>
+        )}
         <nav className="detail-tabs" aria-label="Pull request sections">
           {SECTIONS.map((tab) => (
             <button key={tab.id} type="button" aria-pressed={tab.id === active} onClick={() => onSection(tab.id)}>

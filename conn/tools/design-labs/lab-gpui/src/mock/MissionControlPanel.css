@@ -15,6 +15,7 @@
   min-width: 0;
 }
 .mc-page {
+  anchor-name: --mc-page;
   container: mc-page / inline-size;
   position: relative;
   flex: 1;

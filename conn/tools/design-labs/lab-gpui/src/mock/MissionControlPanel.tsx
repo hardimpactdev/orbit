@@ -4,7 +4,9 @@ import type { ReactNode } from "react";
 import { useLabChoice, useLabRoute } from "./labState";
 import { MissionControlBar, MissionControlSidebar, openSection } from "./MissionControlNav";
 import { MissionControlPullRequest, PULL_REQUEST_STATES } from "./MissionControlPullRequest";
+import { MissionControlPullRequestPage } from "./MissionControlPullRequestPage";
 import { MissionControlTask } from "./MissionControlTask";
+import { MissionControlTaskPage } from "./MissionControlTaskPage";
 import { PROPERTY_ICONS, PropertyIconsContext, type PropertyIcons } from "./MissionControlProperties";
 import { TASK_STATES } from "./missionControlTasks";
 import { PullRequestsPanel } from "./PullRequestsPanel";
@@ -41,7 +43,7 @@ export function MissionControlPanel({
   const active = openSection(view);
   const onOpen = (id: string) => onRoute({ view: id });
   const onTask = (id: number) => onRoute({ view: "tasks", item: String(id) });
-  const onPr = (id: string) => onRoute({ view: "pull-requests", item: id });
+  const onPr = (id: string, tab = "") => onRoute({ view: "pull-requests", item: id, section: tab });
   useLabRoute(
     "Mission Control",
     "task",
@@ -58,7 +60,16 @@ export function MissionControlPanel({
     active === "pull-requests" ? stateOf(PULL_REQUEST_STATES, item) : "",
     (state) => onPr(PULL_REQUEST_STATES[state as keyof typeof PULL_REQUEST_STATES]),
   );
-  const propertyIcons = useLabChoice("Mission Control", "propertyIcons", "Property icons", PROPERTY_ICONS) as PropertyIcons;
+  // The redesigned detail pages, or the shipped ones they are compared with.
+  const redesigned = useLabChoice("Mission Control", "pages", "Detail pages", ["new", "current"]) !== "current";
+  const propertyIcons = useLabChoice(
+    "Mission Control",
+    "propertyIcons",
+    "Property icons",
+    PROPERTY_ICONS,
+    "balanced",
+    redesigned,
+  ) as PropertyIcons;
   return (
     <PropertyIconsContext value={propertyIcons}>
       <div className="mc" data-property-icons={propertyIcons}>
@@ -68,7 +79,19 @@ export function MissionControlPanel({
             <MissionControlBar current={active} onOpen={onOpen} />
             <div className="mc-page">
               {active === "tasks" &&
-                (item ? (
+                (!item ? (
+                  board({ onTask, onPr })
+                ) : redesigned ? (
+                  <MissionControlTaskPage
+                    key={item}
+                    id={Number(item)}
+                    section={section}
+                    onSection={(next) => onRoute({ view: active, item, section: next })}
+                    onBack={() => onRoute({ view: active })}
+                    onTask={onTask}
+                    onPr={onPr}
+                  />
+                ) : (
                   <MissionControlTask
                     key={item}
                     id={Number(item)}
@@ -77,23 +100,30 @@ export function MissionControlPanel({
                     onBack={() => onRoute({ view: active })}
                     onOpenPr={onPr}
                   />
-                ) : (
-                  board({ onTask, onPr })
                 ))}
               {active === "pull-requests" &&
-                (item ? (
+                (!item ? (
+                  <PullRequestsPanel
+                    view={section}
+                    onView={(next) => onRoute({ view: active, section: next })}
+                    onOpen={onPr}
+                  />
+                ) : redesigned ? (
+                  <MissionControlPullRequestPage
+                    id={item}
+                    section={section}
+                    file={file}
+                    onSection={(next, path = "") => onRoute({ view: active, item, section: next, file: path })}
+                    onBack={() => onRoute({ view: active })}
+                    onTask={onTask}
+                  />
+                ) : (
                   <MissionControlPullRequest
                     id={item}
                     section={section}
                     file={file}
                     onSection={(next, path = "") => onRoute({ view: active, item, section: next, file: path })}
                     onBack={() => onRoute({ view: active })}
-                  />
-                ) : (
-                  <PullRequestsPanel
-                    view={section}
-                    onView={(next) => onRoute({ view: active, section: next })}
-                    onOpen={onPr}
                   />
                 ))}
             </div>

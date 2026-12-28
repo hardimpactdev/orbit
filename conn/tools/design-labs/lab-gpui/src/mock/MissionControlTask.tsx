@@ -2,8 +2,6 @@
 // (breadcrumbs, key-value rows, brief, objectives) are the same components.
 import { useId, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
-import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
-import { PropertyIcon } from "./MissionControlProperties";
 import {
   recordedAt,
   STAGES,
@@ -16,15 +14,7 @@ import {
   type TaskTone,
 } from "./missionControlTasks";
 import { formatAge } from "./pullRequestFixture";
-import {
-  Brief,
-  DatabaseId,
-  DiffStat,
-  Glyph,
-  ObjectivesList,
-  prIcons,
-  Unavailable,
-} from "./TaskDetailPanel";
+import { Brief, DiffStat, Glyph, MetaRow, Nav, ObjectivesList, prIcons, Unavailable } from "./TaskDetailPanel";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
 import { checkedCount, formatCount, taskChanges, taskKey, taskPullRequest, type BoardTask } from "./tasksFixture";
 import "./DetailTabs.css";
@@ -129,18 +119,6 @@ function Actions({ actions }: { actions: readonly string[] }) {
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
-  return (
-    <div className="td-meta-row">
-      <dt>
-        <PropertyIcon name={icon} original={{ size: 14 }} />
-        <span className="td-meta-label">{label}</span>
-      </dt>
-      <dd>{children}</dd>
     </div>
   );
 }
@@ -371,7 +349,14 @@ function EvidenceSection({ title, children }: { title: string; children: ReactNo
   );
 }
 
-function Evidence({ record }: { record: TaskRecord }) {
+export function Evidence({
+  record,
+  time = recordedAt,
+}: {
+  record: TaskRecord;
+  /** How a recorded time reads; the shipped page prints the stored one. */
+  time?: (minutesAgo: number) => string;
+}) {
   const kept = record.agents.filter((agent) => agent.history);
   const open = record.findings.filter((finding) => finding.state === "Open");
   const earlier = record.findings.filter((finding) => finding.state !== "Open");
@@ -384,7 +369,7 @@ function Evidence({ record }: { record: TaskRecord }) {
           </strong>
           <span>{finding.description}</span>
           <small>
-            {short(finding.commit)} · {recordedAt(finding.minutesAgo)}
+            {short(finding.commit)} · {time(finding.minutesAgo)}
           </small>
         </li>
       ))}
@@ -400,7 +385,7 @@ function Evidence({ record }: { record: TaskRecord }) {
                 <span className="mc-evidence-lead">
                   <strong data-failed={check.status === "Failed" || undefined}>{check.status}</strong>
                   <small>
-                    {["Project check", short(check.commit), check.exit !== null && `exit ${check.exit}`, recordedAt(check.minutesAgo)]
+                    {["Project check", short(check.commit), check.exit !== null && `exit ${check.exit}`, time(check.minutesAgo)]
                       .filter(Boolean)
                       .join(" · ")}
                   </small>
@@ -419,7 +404,7 @@ function Evidence({ record }: { record: TaskRecord }) {
             {record.deliveries.map((delivery) => (
               <li key={delivery.commit}>
                 <small>
-                  Delivered {short(delivery.commit)} · {recordedAt(delivery.minutesAgo)}
+                  Delivered {short(delivery.commit)} · {time(delivery.minutesAgo)}
                 </small>
                 <span>{delivery.summary}</span>
                 <small>Reported by the agent: {delivery.reported.join(", ")}</small>
@@ -436,7 +421,7 @@ function Evidence({ record }: { record: TaskRecord }) {
                 <span className="mc-evidence-lead">
                   <strong>{review.verdict}</strong>
                   <small>
-                    {short(review.commit)} · {recordedAt(review.minutesAgo)}
+                    {short(review.commit)} · {time(review.minutesAgo)}
                   </small>
                 </span>
                 {review.title && <span>{review.title}</span>}
@@ -499,14 +484,7 @@ export function MissionControlTask({
   onOpenPr: (id: string) => void;
 }) {
   const found = taskRecord(id);
-  if (!found)
-    return (
-      <Unavailable
-        id={id}
-        onBack={onBack}
-        nav={<MissionControlBreadcrumb list="Tasks" current={`#${id}`} onBack={onBack} />}
-      />
-    );
+  if (!found) return <Unavailable id={id} onBack={onBack} />;
   const { task, record } = found;
   const active = TABS.find((tab) => tab === section) ?? "brief";
   const counts: Record<Tab, string | undefined> = {
@@ -517,16 +495,11 @@ export function MissionControlTask({
   };
   return (
     <section className="td mc-task" aria-label={`Task ${taskKey(task)}`}>
-      <MissionControlBreadcrumb
-        list="Tasks"
-        current={taskKey(task)}
-        beside={<DatabaseId id={task.id} />}
-        onBack={onBack}
-      >
+      <Nav task={{ id: task.id, key: taskKey(task) }} onBack={onBack}>
         <span className="mc-live" role="status">
           Live
         </span>
-      </MissionControlBreadcrumb>
+      </Nav>
       <div className="mc-task-head">
         <h2 className="td-title">{task.title}</h2>
         {record.problem && (
