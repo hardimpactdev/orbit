@@ -15,7 +15,7 @@ use laravel::{
     routing::Router,
     testing::TestRequest,
 };
-use orbit_ai_forwarder::CredentialDecision;
+use orbit_ai_forwarder::{AccessState, CredentialDecision};
 use orbit_extension::{Host, HostResult};
 use serde_json::{Value, json};
 use std::ops::Deref;
@@ -24,6 +24,12 @@ use std::ops::Deref;
 pub struct CredentialFixture {
     pub answer: for<'a> fn(&'a dyn Host, &'a str, &'a [u8]) -> BoxFuture<'a, CredentialDecision>,
     pub reissue: fn(&dyn Host, i64) -> BoxFuture<'_, HostResult<()>>,
+}
+
+/// What the Hub gives a node for its own access to the AI router, for tests without a NATS server.
+pub struct NodeAccessFixture {
+    pub state: for<'a> fn(&'a dyn Host, &'a str) -> BoxFuture<'a, HostResult<AccessState>>,
+    pub ensure_key: for<'a> fn(&'a dyn Host, &'a str) -> BoxFuture<'a, HostResult<()>>,
 }
 
 /// The bytes the AI Router's collector would have stored in `JetStream`, for tests without a NATS server.

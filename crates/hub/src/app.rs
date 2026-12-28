@@ -945,7 +945,7 @@ pub(crate) fn testing_on_builder(
     key: &str,
     agent: Arc<crate::bus::fake::Agent>,
     bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
-    change: fn(&mut AppState),
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
 ) -> ApplicationBuilder {
     initialize_test_database(path);
     let env = Env::from_iter([
@@ -963,6 +963,7 @@ pub(crate) fn testing_on_builder(
             let agent = Arc::clone(&agent);
             let bootstrap = Arc::clone(&bootstrap);
             let path = file.clone();
+            let change = change.clone();
             async move {
                 api::tests::seed_serving().await?;
                 let mut state = with_access_hooks(AppState::offline().await);

@@ -15,7 +15,7 @@ curl -s -X DELETE "$HUB/api/v1/ai-router"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Teardown**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored setup and credentials), `ai-router:destroy` removes the setup record and deletes the `orbit_ai_router_snapshot` bucket.
+- **Teardown**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored setup and credentials), `ai-router:destroy` removes the setup record, deletes the nodes' client keys in CLIProxyAPI, and deletes the `orbit_ai_router_snapshot` bucket. If CLIProxyAPI does not answer, the teardown still succeeds and the Hub deletes the keys when it is back. If the Hub cannot decrypt the stored setup, remove its `orbit-node-` keys yourself.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-destroy` when `ai-router` is enabled.
 
 ## Error codes

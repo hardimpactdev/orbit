@@ -11,9 +11,9 @@ Configure AI Router with the CLIProxyAPI endpoint and keys, ensure the `orbit_ai
 curl -s -X POST "$HUB/api/v1/ai-router" \
   -H "Content-Type: application/json" \
   -d '{
-    "base_url": "https://router.example.com",
-    "management_key": "mgmt-secret",
-    "client_key": "client-secret"
+    "cliproxy_url": "https://router.example.com",
+    "cliproxy_management_key": "mgmt-secret",
+    "cliproxy_client_key": "client-secret"
   }'
 ```
 
@@ -21,7 +21,9 @@ curl -s -X POST "$HUB/api/v1/ai-router" \
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Encrypted storage**: Stores `management_key` and `client_key` encrypted in `ai_router_setups`. Credentials are covered by `APP_KEY` rotation even while the extension is disabled, and are never returned in responses or Activity records.
+- **Node keys**: The Hub creates a CLIProxyAPI client key for each node that forwards models. Changing `cliproxy_url` deletes the nodes' keys at the previous router and creates new ones at the next. If the previous router does not answer, setup still succeeds and the Hub deletes the keys there when it is back. A `cliproxy_client_key` that replaces the present one is added to the router's client keys if the present one is listed there. If the setup then fails, the Hub removes the new key again. See [One router key per node](/concepts/ai-router#one-router-key-per-node).
+- **Unreadable setup**: If the Hub cannot decrypt the stored setup, it refuses a new one with `500 internal` and changes nothing. Call [`ai-router:destroy`](/api/ai-router/destroy) first, then set it up again.
+- **Encrypted storage**: Stores `cliproxy_management_key` and `cliproxy_client_key` encrypted in `ai_router_setups`. Credentials are covered by `APP_KEY` rotation even while the extension is disabled, and are never returned in responses or Activity records.
 - **Snapshot bucket and collector**: Ensures the NATS KV bucket `orbit_ai_router_snapshot` exists and notifies the in-process collector to collect immediately.
 - **Model families**: On a new setup no family has a released version. A family name such as `opus` is unavailable until you [release a version](/api/ai-router/model-release). Exact model IDs work at once. Running setup again keeps the released versions and pins.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-setup` when `ai-router` is enabled.
@@ -32,5 +34,7 @@ curl -s -X POST "$HUB/api/v1/ai-router" \
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `ai-router` extension switch is off. |
-| `422` | `validation.failed` | Missing or invalid `base_url` or key fields. |
+| `422` | `validation.failed` | Missing or invalid `cliproxy_url` or key fields. |
+| `500` | `internal` | The Hub cannot read or store the setup. |
+| `503` | `ai_router.node_keys_unavailable` | CLIProxyAPI did not answer, so the Hub could not check or list the new `cliproxy_client_key`. The setup did not change. Send it again when CLIProxyAPI is back. |
 | `503` | `service_unavailable` | NATS is unreachable. |

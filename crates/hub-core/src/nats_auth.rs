@@ -219,7 +219,7 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Hub's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Hub's object relay for its own in-bucket's objects
-/// ([`orbit_proto::object`]). A node can request its model guard snapshot, its Instances' AI Router credentials and receive committed guard updates.
+/// ([`orbit_proto::object`]). A node can request its model guard snapshot, its Instances' AI Router credentials and its own AI router access, and receive committed guard and access updates.
 /// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
@@ -251,6 +251,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     publish.push(orbit_ai_forwarder::task_guard_subject(prefix, node));
     publish.push(orbit_ai_forwarder::credential_subject(prefix, node));
     publish.push(orbit_ai_forwarder::activation_subject(prefix, node));
+    publish.push(orbit_ai_forwarder::access_subject(prefix, node));
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
@@ -259,6 +260,8 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::egress::updates(prefix, node),
         orbit_ai_forwarder::guard_subject(prefix, node),
         orbit_ai_forwarder::activation_changed(prefix),
+        orbit_ai_forwarder::access_updates(prefix, node),
+        orbit_ai_forwarder::access_changed(prefix),
     ];
     if websocket {
         publish.push(orbit_proto::websocket_apps::snapshot_subject(prefix, node));
@@ -1398,7 +1401,7 @@ mod unit_tests {
         let users = async || {
             let mut kept = Vec::new();
             let mut revoked = 0;
-            for (conn, user, _) in fetch_connz(&live.hub, PAGE).await.unwrap() {
+            for (conn, user, _, _) in fetch_connz(&live.hub, PAGE).await.unwrap() {
                 if user == "node-a" {
                     revoked += 1;
                 } else {
@@ -2031,7 +2034,15 @@ mod unit_tests {
         assert!(publish.contains(&json!("alt.agent.a.progress")));
         assert!(publish.contains(&json!("alt.agent.a.schedule_runs")));
         assert!(publish.contains(&json!("alt.agent.a.power")));
-        assert!(publish.contains(&json!("alt.agent.a.ai_router_credential")));
+        for kept in [
+            "ai_router_credential",
+            "ai_router_guards",
+            "ai_router_task_guard",
+            "model_forwarding",
+            "model_access",
+        ] {
+            assert!(publish.contains(&json!(format!("alt.agent.a.{kept}"))));
+        }
         assert!(publish.contains(&json!("alt.agent.a.egress_policy")));
         assert_eq!(
             subscribe,
@@ -2042,7 +2053,9 @@ mod unit_tests {
                 json!("alt.conn.inventory_changed"),
                 json!("$KV.alt_egress_policy.a"),
                 json!("$KV.alt_ai_router_guards.a"),
-                json!("alt.model_forwarding.changed")
+                json!("alt.model_forwarding.changed"),
+                json!("alt.agent.a.model_access_updates"),
+                json!("alt.model_access.changed")
             ]
         );
         // One answer per received request, with room for the longest supported call. No inbox publish.

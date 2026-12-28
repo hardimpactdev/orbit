@@ -769,6 +769,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "broker": converge::broker_health(&db_node, liveness, reported.as_ref(), state.broker.agent_url()),
                 "dns_resolution": converge::dns_resolution_health(&db_node, liveness, reported.as_ref()),
                 "private_route": converge::private_route_health(&db_node, liveness, reported.as_ref(), intended),
+                "ai_router_direct_ready": state.presence.ai_router_direct_ready(&n.name),
                 "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
                 "lan_ip": n.lan_ip,

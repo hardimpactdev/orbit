@@ -18468,7 +18468,7 @@
             "description": "The setup input is invalid."
           },
           "503": {
-            "description": "The snapshot bucket could not be created."
+            "description": "The snapshot bucket could not be created, or CLIProxyAPI did not answer while the Hub checked or listed a new `cliproxy_client_key` (`ai_router.node_keys_unavailable`). The setup did not change."
           }
         }
       },
@@ -33039,6 +33039,10 @@
           },
           "private_route": {
             "$ref": "#/components/schemas/PrivateRouteHealth"
+          },
+          "ai_router_direct_ready": {
+            "type": "boolean",
+            "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and from an agent that uses the Hub's relay."
           },
           "reboot_required": {
             "type": [
