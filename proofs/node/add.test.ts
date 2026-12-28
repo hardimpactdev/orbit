@@ -44,6 +44,8 @@ test(
       expect(installed).toContain("incus-base installed");
       expect(installed).toContain("incus-client installed");
       expect(installed).not.toContain("incus installed");
+      // The packages Incus and Caddy were installed from are gone.
+      expect(exec(w, name, ["find", "/var/cache/orbit", "-name", "*.deb"])).toBe("");
 
       // One image, under its own name and the one that Instance creates use. What built it is gone.
       const images = query(w, "images").filter((image: any) => image.aliases.some((a: any) => a.name.startsWith(stable)));
@@ -52,6 +54,7 @@ test(
       const names = image.aliases.map((a: any) => a.name).toSorted();
       expect(names).toEqual([stable, expect.stringMatching(/^orbit-instance-[0-9a-f]{12}$/)]);
       expect(query(w, "instances")).toEqual([]);
+      expect(query(w, "images").filter((i: any) => i.cached)).toEqual([]);
       facts.push({ image: { names, type: image.type, size: image.size } });
 
       // Containers of it boot, hold what the recipe made, and share no identity.

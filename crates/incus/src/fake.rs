@@ -1555,7 +1555,9 @@ fn list_images(docs: &BTreeMap<String, Doc>, target: &str) -> Option<Value> {
                     .filter(|alias| alias["target"] == fingerprint)
                     .map(|alias| json!({"name": alias["name"]}))
                     .collect();
-                json!({"fingerprint": doc.body["fingerprint"], "aliases": names})
+                let mut image = doc.body.clone();
+                image["aliases"] = names.into();
+                image
             })
         })
         .collect();

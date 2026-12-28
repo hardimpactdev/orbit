@@ -152,6 +152,9 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         expect(fixed.status).toBe("converged");
         expect(fixed.roles["app-dev"].status).toBe("converged");
         expect(fixed.roles["app-dev"].changed).toContain("file " + caddy);
+        // Every step ran again, and none downloaded a package it had installed.
+        expect(fixed.roles["app-dev"].changed.filter((step: string) => /^(incus install|caddy binary )/.test(step))).toEqual([]);
+        expect(exec(w, name, ["find", "/var/cache/orbit", "-name", "*.deb"])).toBe("");
         expect(sum(caddy)).toBe(unit);
         expect(exec(w, name, ["systemctl", "is-active", "orbit-caddy"])).toBe("active");
         await health(name, "healthy");

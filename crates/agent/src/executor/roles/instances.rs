@@ -17,19 +17,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use orbit_incus::{
     FileKind, FileOwner, FilePath, Local, NetworkRequest, PoolQuery, PoolRequest, ProfileRequest,
-    ProjectRequest, VolumeRequest,
+    ProjectRequest, RemoteImage, VolumeRequest,
 };
 use serde_json::{Value, json};
 
 use super::instance_image::{self, Definition, GuestStep, Pace};
-use super::{Settings, Step, access, egress, fetch, pins, runner, runtime};
+use super::{Settings, Step, access, egress, pins, runner, runtime};
 use crate::executor::{instance_lock, schedules::reporter};
-use runtime::Flavor;
+use runtime::{Download, Flavor};
 
 pub(crate) mod pkg_cache;
 
@@ -307,8 +307,27 @@ pub fn path(s: &Settings) -> String {
     path_for(s, &Runtime::Legacy)
 }
 
-fn incus_deb(s: &Settings, name: &str) -> String {
-    format!("{}/debs/{name}_{}.deb", s.cache(), pins::INCUS_VERSION)
+/// Incus's pinned Debian packages, in the cache folder [`incus_install`] empties of them. `vm` is the metapackage only
+/// hosts that already have it upgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncusDebs {
+    pub(super) vm: Download,
+    pub(super) base: Download,
+    pub(super) client: Download,
+}
+
+impl IncusDebs {
+    fn of(s: &Settings) -> Self {
+        let deb = |name: &str, pin: pins::Artifact| {
+            let dest = format!("{}/debs/{name}_{}.deb", s.cache(), pins::INCUS_VERSION);
+            Download::at(pin.url, pin.sha256, dest)
+        };
+        Self {
+            vm: deb("incus", pins::INCUS_DEB),
+            base: deb("incus-base", pins::INCUS_BASE_DEB),
+            client: deb("incus-client", pins::INCUS_CLIENT_DEB),
+        }
+    }
 }
 
 /// The writable Vite+ home inside every Instance container (Orbit's `/var/lib/orbit/vite-plus-home`).
@@ -942,8 +961,8 @@ impl ImageBuild {
 
 /// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`)
 /// ([`instance_image::converge`]), then best-effort prunes superseded `<stable>-<12hex>` images in
-/// the same project not aliased as `stable` and not referenced by any container's
-/// `volatile.base_image`.
+/// the same project not aliased as `stable`, and the stock image Incus cached for the build, that no
+/// container's `volatile.base_image` references.
 pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let gateway = crate::executor::instance::incus::bridge_address(&build.bridge)?
         .ok_or_else(|| format!("bridge {} has no IPv4 address", build.bridge))?;
@@ -968,7 +987,8 @@ fn converge_image<A>(
     admit: impl FnOnce(&str, &str) -> Result<A, String>,
 ) -> Result<bool, String> {
     let changed = instance_image::converge(local, &image_definition(build, recipe), pace, admit)?;
-    let pruned = prune_old_images(local, &build.project, &build.image);
+    let stock = RemoteImage::parse(&build.stock).ok();
+    let pruned = prune_old_images(local, &build.project, &build.image, stock.as_ref());
     Ok(changed || !pruned.is_empty())
 }
 
@@ -982,17 +1002,17 @@ fn image_definition<'a>(build: &'a ImageBuild, recipe: &'a [GuestStep]) -> Defin
     }
 }
 
-/// Prune superseded Incus downloads, leaving other packages in the shared cache alone.
-fn prune_stale_debs(dir: &Path) -> bool {
+/// The Incus packages of any version in the cache folder `dir`, which other packages share.
+fn cached_debs(dir: &Path) -> Vec<PathBuf> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
             tracing::warn!(dir = %dir.display(), error = %error, "failed reading deb cache directory for pruning");
-            return false;
+            return Vec::new();
         }
     };
-    let mut changed = false;
+    let mut debs = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
@@ -1002,39 +1022,44 @@ fn prune_stale_debs(dir: &Path) -> bool {
             }
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((package, version)) = name.strip_suffix(".deb").and_then(|n| n.split_once('_'))
-        else {
-            continue;
-        };
-        if !matches!(package, "incus" | "incus-base" | "incus-client")
-            || version == pins::INCUS_VERSION
-        {
-            continue;
+        let incus = name
+            .strip_suffix(".deb")
+            .and_then(|n| n.split_once('_'))
+            .is_some_and(|(package, _)| matches!(package, "incus" | "incus-base" | "incus-client"));
+        if incus && entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+            debs.push(entry.path());
         }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
+    }
+    debs
+}
+
+/// Best-effort deletion of the cached packages `debs`, once Incus is installed and ready.
+fn prune_debs(debs: &[PathBuf]) -> bool {
+    let mut changed = false;
+    for path in debs {
+        match std::fs::remove_file(path) {
             Ok(()) => {
-                tracing::info!(path = %path.display(), "pruned stale incus deb");
+                tracing::info!(path = %path.display(), "pruned cached incus deb");
                 changed = true;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(path = %path.display(), error = %error, "failed to prune stale incus deb");
+                tracing::warn!(path = %path.display(), error = %error, "failed to prune cached incus deb");
             }
         }
     }
     changed
 }
 
-/// Best-effort pruning of older `<stable_alias>-*` images in `project` not aliased as `stable_alias`
-/// and not referenced by any container's `volatile.base_image`. Returns the fingerprints deleted.
-fn prune_old_images(local: &Local, project: &str, stable_alias: &str) -> Vec<String> {
+/// Best-effort pruning of older `<stable_alias>-*` images in `project` not aliased as `stable_alias`, and of the
+/// downloads of `stock` Incus cached for a build ([`RemoteImage::is_cached_as`]), which the next build downloads again.
+/// An image any container's `volatile.base_image` names stays. Returns the fingerprints deleted.
+fn prune_old_images(
+    local: &Local,
+    project: &str,
+    stable_alias: &str,
+    stock: Option<&RemoteImage>,
+) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let images_path = format!("/1.0/images?project={project}&recursion=1");
     let images = match local.query::<Value>(&images_path, deadline) {
@@ -1102,17 +1127,15 @@ fn prune_old_images(local: &Local, project: &str, stable_alias: &str) -> Vec<Str
             .flatten()
             .filter_map(|alias| alias.get("name").and_then(Value::as_str))
             .collect();
-        if aliases.is_empty()
-            || aliases.contains(&stable_alias)
-            || !aliases.iter().all(|name| is_versioned(name))
-            || in_use.contains(fingerprint)
-        {
+        let superseded = !aliases.is_empty() && aliases.iter().all(|name| is_versioned(name));
+        let cached_stock = stock.is_some_and(|stock| stock.is_cached_as(image));
+        if !(superseded || cached_stock) || in_use.contains(fingerprint) {
             continue;
         }
         let target = format!("/1.0/images/{fingerprint}?project={project}");
         match local.change::<Value>("DELETE", &target, None, None, deadline) {
             Ok(()) => {
-                tracing::info!(%project, %fingerprint, "pruned superseded instance image");
+                tracing::info!(%project, %fingerprint, "pruned unused instance image");
                 pruned.push(fingerprint.to_owned());
             }
             Err(error) => {
@@ -1121,7 +1144,7 @@ fn prune_old_images(local: &Local, project: &str, stable_alias: &str) -> Vec<Str
                     %fingerprint,
                     code = error.code,
                     detail = %error.detail,
-                    "failed to prune superseded instance image"
+                    "failed to prune unused instance image"
                 );
             }
         }
@@ -1130,19 +1153,13 @@ fn prune_old_images(local: &Local, project: &str, stable_alias: &str) -> Vec<Str
 }
 
 pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
-    let base = incus_deb(s, "incus-base");
-    let client = incus_deb(s, "incus-client");
     let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
-        fetch(&pins::INCUS_BASE_DEB, base.clone()),
-        fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
         Step::Remove {
             path: legacy_incus_apt_pin(s),
         },
         Step::IncusInstall {
-            vm: incus_deb(s, "incus"),
-            base,
-            client,
+            packages: Box::new(IncusDebs::of(s)),
             nested_conf: nested_conf(s),
         },
         // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own. Git keeps each Instance's mirror on the node.
@@ -1397,13 +1414,7 @@ fn incus_apt<'a>(vm: Option<&'a str>, base: &'a str, client: &'a str) -> Vec<&'a
 /// # Errors
 ///
 /// A write, verified download, package operation, restart or readiness check fails.
-pub fn incus_install(
-    vm: &str,
-    base: &str,
-    client: &str,
-    nested_conf: &str,
-) -> Result<bool, String> {
-    let mut changed = false;
+pub fn incus_install(debs: &IncusDebs, nested_conf: &str) -> Result<bool, String> {
     let mut dropin = false;
     if in_container() && std::fs::read_to_string(nested_conf).ok().as_deref() != Some(NESTED_CONF) {
         if let Some(folder) = Path::new(nested_conf).parent() {
@@ -1417,37 +1428,51 @@ pub fn incus_install(
         )?;
         runner::manager()?;
         dropin = true;
-        changed = true;
     }
-    if let Some(plan) = incus_plan(&crate::observer::packages::installed(), pins::INCUS_VERSION) {
-        let vm = if plan == IncusPackages::WithVm {
-            let pin = pins::INCUS_DEB;
-            runner::fetch(pin.url, pin.sha256, Path::new(vm))?;
-            Some(vm)
-        } else {
-            None
-        };
+    let plan = incus_plan(&crate::observer::packages::installed(), pins::INCUS_VERSION);
+    incus_apply(plan, dropin, debs, |argv, env| {
+        runner::command_env(argv, env).map(drop)
+    })
+}
+
+/// Carries `plan` out through `run`: downloads its packages, installs them in one apt transaction and waits for Incus.
+/// Then no cached Incus package stays. A failure keeps the verified ones, so the next run installs them without a
+/// download, or, when they are installed by then, waits for Incus again before it deletes them.
+fn incus_apply(
+    plan: Option<IncusPackages>,
+    dropin: bool,
+    debs: &IncusDebs,
+    mut run: impl FnMut(&[&str], &[(&str, &str)]) -> Result<(), String>,
+) -> Result<bool, String> {
+    let installs = plan.is_some();
+    if let Some(plan) = plan {
+        let vm = (plan == IncusPackages::WithVm).then_some(&debs.vm);
+        for deb in vm.into_iter().chain([&debs.base, &debs.client]) {
+            deb.obtain()?;
+        }
         let env = [
             ("DEBIAN_FRONTEND", "noninteractive"),
             ("NEEDRESTART_MODE", "l"),
         ];
-        runner::command_env(
+        run(
             &["apt-get", "-o", "DPkg::Lock::Timeout=300", "update", "-q"],
             &env,
         )?;
-        runner::command_env(&incus_apt(vm, base, client), &env)?;
-        changed = true;
+        let vm = vm.map(|deb| deb.dest.as_str());
+        run(&incus_apt(vm, &debs.base.dest, &debs.client.dest), &env)?;
     } else if dropin {
         // An Incus that started before the drop-in takes it now.
-        runner::command(&["systemctl", "try-restart", "incus.service"])?;
+        run(&["systemctl", "try-restart", "incus.service"], &[])?;
     }
-    if changed {
-        runner::command(&["incus", "admin", "waitready", "--timeout", "60"])?;
+    let cached = Path::new(&debs.base.dest)
+        .parent()
+        .map(cached_debs)
+        .unwrap_or_default();
+    if installs || dropin || !cached.is_empty() {
+        run(&["incus", "admin", "waitready", "--timeout", "60"], &[])?;
     }
-    if let Some(dir) = Path::new(base).parent() {
-        changed |= prune_stale_debs(dir);
-    }
-    Ok(changed)
+    let pruned = prune_debs(&cached);
+    Ok(installs || dropin || pruned)
 }
 
 /// What a container host's removal acts on: its project, bridge, the pool and the role's owner key on it, the shared
@@ -7336,28 +7361,253 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prune_stale_debs_keeps_pinned_incus_debs_and_deletes_older_versions() {
-        let dir = tempfile::tempdir().unwrap();
-        let debs = dir.path();
-        let current = ["incus", "incus-base", "incus-client"]
-            .map(|name| format!("{name}_{}.deb", pins::INCUS_VERSION));
-        let old = [
-            "incus_6.0.0.deb",
-            "incus-base_6.0.0.deb",
-            "incus-client_6.0.0.deb",
-        ];
-        let mut keep = current
-            .iter()
-            .map(String::as_str)
-            .chain(["notes.txt", "caddy_1.deb"]);
-        for name in keep.clone().chain(old) {
-            std::fs::write(debs.join(name), b"deb").unwrap();
+    /// Pinned packages under `cache`, those of `held` already downloaded. None can be downloaded: a fetch of an absent
+    /// one fails before it reaches the network.
+    fn incus_debs(cache: &Path, held: &[&str]) -> IncusDebs {
+        let folder = cache.join("debs");
+        let deb = |name: &str| {
+            let path = folder.join(format!("{name}_{}.deb", pins::INCUS_VERSION));
+            let mut digest = "0".repeat(64);
+            if held.contains(&name) {
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(&path, name).unwrap();
+                digest = orbit_agent_tools::agent_install::runtime::sha256_file(&path).unwrap();
+            }
+            Download::at("file:///absent", &digest, path.to_str().unwrap().to_owned())
+        };
+        IncusDebs {
+            vm: deb("incus"),
+            base: deb("incus-base"),
+            client: deb("incus-client"),
         }
-        assert!(prune_stale_debs(debs));
-        assert!(keep.all(|name| debs.join(name).is_file()));
-        assert!(old.iter().all(|name| !debs.join(name).exists()));
-        assert!(!prune_stale_debs(debs));
+    }
+
+    /// Runs [`incus_apply`] with every command answered by the first word of `fail` it names, and returns the result with
+    /// what ran: `update`, the package files of an install, `restart` or `ready`.
+    fn apply_incus(
+        plan: Option<IncusPackages>,
+        dropin: bool,
+        debs: &IncusDebs,
+        fail: &str,
+    ) -> (Result<bool, String>, Vec<String>) {
+        let mut ran = Vec::new();
+        let result = incus_apply(plan, dropin, debs, |argv, _| {
+            let what = match argv {
+                ["apt-get", .., "update", "-q"] => "update".to_owned(),
+                ["apt-get", ..] => {
+                    let at = argv.iter().position(|arg| *arg == "--").unwrap();
+                    let files = &argv[at + 1..];
+                    assert!(files.iter().all(|file| Path::new(file).is_file()));
+                    let names = files.iter().map(|f| std::fs::read_to_string(f).unwrap());
+                    format!("install {}", names.collect::<Vec<_>>().join(" "))
+                }
+                ["systemctl", "try-restart", "incus.service"] => "restart".to_owned(),
+                ["incus", "admin", "waitready", ..] => "ready".to_owned(),
+                other => panic!("unexpected {other:?}"),
+            };
+            let failed = what.split(' ').next() == Some(fail);
+            ran.push(what);
+            if failed {
+                Err(format!("{fail} failed"))
+            } else {
+                Ok(())
+            }
+        });
+        (result, ran)
+    }
+
+    #[test]
+    fn an_incus_install_deletes_every_cached_incus_package_and_nothing_else() {
+        for (plan, held, install) in [
+            (
+                IncusPackages::BaseAndClient,
+                &["incus-base", "incus-client"][..],
+                "install incus-base incus-client",
+            ),
+            (
+                IncusPackages::WithVm,
+                &["incus", "incus-base", "incus-client"][..],
+                "install incus incus-base incus-client",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let debs = incus_debs(dir.path(), held);
+            let folder = dir.path().join("debs");
+            std::fs::write(folder.join("incus-base_6.0.0.deb"), "old").unwrap();
+            std::fs::create_dir(folder.join("incus_dir.deb")).unwrap();
+            let part = dir.path().join("runtime-parts/bridge");
+            std::fs::create_dir(part.parent().unwrap()).unwrap();
+            let others = [folder.join("notes.txt"), folder.join("caddy_1.deb"), part];
+            for other in &others {
+                std::fs::write(other, "keep").unwrap();
+            }
+            let (result, ran) = apply_incus(Some(plan), false, &debs, "");
+            assert_eq!(result, Ok(true));
+            assert_eq!(ran, ["update", install, "ready"]);
+            assert!(cached_debs(&folder).is_empty());
+            assert!(others.iter().all(|other| other.is_file()));
+            assert!(folder.join("incus_dir.deb").is_dir());
+        }
+    }
+
+    #[test]
+    fn an_unchanged_incus_downloads_nothing_and_drops_packages_cached_earlier() {
+        let dir = tempfile::tempdir().unwrap();
+        let debs = incus_debs(dir.path(), &[]);
+        let nothing = (Ok(false), Vec::new());
+        assert_eq!(apply_incus(None, false, &debs, ""), nothing);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let debs = incus_debs(dir.path(), &["incus-base", "incus-client"]);
+        assert_eq!(
+            apply_incus(None, false, &debs, ""),
+            (Ok(true), vec!["ready".to_owned()])
+        );
+        assert!(cached_debs(&dir.path().join("debs")).is_empty());
+        assert_eq!(apply_incus(None, false, &debs, ""), nothing);
+        // A new drop-in still restarts Incus and waits for it.
+        assert_eq!(
+            apply_incus(None, true, &debs, ""),
+            (Ok(true), vec!["restart".to_owned(), "ready".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_failed_incus_install_keeps_its_verified_packages_for_the_retry() {
+        let plan = || Some(IncusPackages::BaseAndClient);
+        let both = ["incus-base", "incus-client"];
+        let dir = tempfile::tempdir().unwrap();
+        let cached = || cached_debs(&dir.path().join("debs")).len();
+
+        // The client cannot be downloaded: nothing runs and the verified base stays.
+        let debs = incus_debs(dir.path(), &["incus-base"]);
+        let (result, ran) = apply_incus(plan(), false, &debs, "");
+        assert_eq!(result.unwrap_err(), "invalid download URL");
+        assert!(ran.is_empty());
+        assert_eq!(cached(), 1);
+
+        // No package can be downloaded again, so each retry installs the ones kept.
+        let debs = incus_debs(dir.path(), &both);
+        for fail in ["update", "install", "ready"] {
+            let (result, _) = apply_incus(plan(), false, &debs, fail);
+            assert_eq!(result, Err(format!("{fail} failed")));
+            assert_eq!(cached(), 2, "{fail}");
+        }
+        // Installed but never ready: the next runs wait again before the packages go.
+        assert!(apply_incus(None, false, &debs, "ready").0.is_err());
+        assert_eq!(cached(), 2);
+        assert_eq!(
+            apply_incus(None, false, &debs, ""),
+            (Ok(true), vec!["ready".to_owned()])
+        );
+        assert_eq!(cached(), 0);
+    }
+
+    #[test]
+    fn the_incus_step_alone_downloads_the_pinned_packages() {
+        for flavor in [Flavor::Development, Flavor::Production] {
+            let steps = install(&settings("alt"), flavor);
+            assert!(!steps.iter().any(|st| matches!(st, Step::Fetch { .. })));
+            let deb = |name: &str, pin: pins::Artifact| {
+                let version = pins::INCUS_VERSION;
+                let dest = format!("/var/cache/alt/debs/{name}_{version}.deb");
+                Download::at(pin.url, pin.sha256, dest)
+            };
+            let expected = IncusDebs {
+                vm: deb("incus", pins::INCUS_DEB),
+                base: deb("incus-base", pins::INCUS_BASE_DEB),
+                client: deb("incus-client", pins::INCUS_CLIENT_DEB),
+            };
+            assert!(steps.iter().any(
+                |st| matches!(st, Step::IncusInstall { packages, .. } if **packages == expected)
+            ));
+        }
+    }
+
+    /// An image as Incus lists its own cached download of [`STOCK_IMAGE`].
+    fn cached_stock(fingerprint: &str) -> Value {
+        json!({
+            "fingerprint": fingerprint,
+            "cached": true,
+            "aliases": [],
+            "update_source": {
+                "server": "https://images.linuxcontainers.org",
+                "protocol": "simplestreams",
+                "alias": "ubuntu/26.04",
+                "certificate": "",
+                "image_type": "container",
+            },
+        })
+    }
+
+    #[test]
+    fn prune_old_images_deletes_only_the_unused_cached_stock_image() {
+        let stock = RemoteImage::parse(STOCK_IMAGE).unwrap();
+        let with = |pointer: &str, value: Value| {
+            let mut image = cached_stock("");
+            *image.pointer_mut(pointer).unwrap() = value;
+            image
+        };
+        let without = |field: &str| {
+            let mut image = cached_stock("");
+            image.as_object_mut().unwrap().remove(field);
+            image
+        };
+        let kept = [
+            with("/cached", json!(false)),
+            with("/cached", json!("true")),
+            with("/aliases", json!([{"name": "operator-keep"}])),
+            with("/aliases", json!([{}])),
+            with("/aliases", json!("none")),
+            with(
+                "/update_source/server",
+                json!("https://cloud-images.ubuntu.com/releases"),
+            ),
+            with(
+                "/update_source/server",
+                json!("https://images.linuxcontainers.org/"),
+            ),
+            with("/update_source/protocol", json!("incus")),
+            with("/update_source/alias", json!("ubuntu/26.04/cloud")),
+            with("/update_source", Value::Null),
+            without("cached"),
+            without("aliases"),
+            without("update_source"),
+            // The last one is the stock image itself, which a container was made from.
+            cached_stock(""),
+        ];
+        let fingerprint = |n: usize| format!("{n:064x}");
+        let mut images = vec![
+            cached_stock(&fingerprint(100)),
+            with("/aliases", Value::Null),
+        ];
+        images[1]["fingerprint"] = json!(fingerprint(101));
+        for (n, mut image) in kept.into_iter().enumerate() {
+            image["fingerprint"] = json!(fingerprint(n));
+            images.push(image);
+        }
+        let used = images.last().unwrap()["fingerprint"].clone();
+        let fake = orbit_incus::fake::Fake::new();
+        for image in &images {
+            let fingerprint = image["fingerprint"].as_str().unwrap();
+            fake.insert(
+                &format!("/1.0/images/{fingerprint}?project=orbit-instances"),
+                image.clone(),
+            );
+        }
+        fake.insert(
+            "/1.0/images?project=orbit-instances&recursion=1",
+            json!(images),
+        );
+        fake.insert(
+            "/1.0/instances?project=orbit-instances&recursion=1",
+            json!([{"name": "instance-1", "config": {"volatile.base_image": used}}]),
+        );
+        let local = Local::at(&fake.socket());
+        let prune = |stock| prune_old_images(&local, "orbit-instances", "orbit-instance", stock);
+        assert_eq!(prune(None), Vec::<String>::new());
+        assert_eq!(prune(Some(&stock)), [fingerprint(100), fingerprint(101)]);
+        let deleted = fake.calls().iter().filter(|c| c.method == "DELETE").count();
+        assert_eq!(deleted, 2);
     }
 
     #[test]
@@ -7444,7 +7694,8 @@ mod tests {
         // Deliberately omit `failing_old_fp` doc so DELETE returns 404 (best-effort warn, no error).
 
         let local = Local::at(&fake.socket());
-        let pruned = prune_old_images(&local, "orbit-instances", "orbit-instance");
+        let stock = RemoteImage::parse(STOCK_IMAGE).unwrap();
+        let pruned = prune_old_images(&local, "orbit-instances", "orbit-instance", Some(&stock));
         assert_eq!(pruned, vec![unused_old_fp.to_owned()]);
         assert!(
             fake.doc(&format!(
@@ -7484,12 +7735,13 @@ mod tests {
         super::converge_image(local, build, recipe, pace, |_, _| Ok(()))
     }
 
-    /// A build that ends with the stable alias read back at the new image prunes superseded images
-    /// no container uses and keeps the ones a container was made from; a failed build prunes nothing.
+    /// A build that ends with the stable alias read back at the new image prunes the cached stock image and
+    /// superseded images no container uses and keeps the ones a container was made from; a failed build prunes nothing.
     #[test]
     fn a_new_image_retires_unused_old_images_and_a_failed_build_retires_none() {
         let old_used = "b".repeat(64);
         let old_unused = "c".repeat(64);
+        let stock = "e".repeat(64);
         let project = "orbit-instances";
         let seed = |fake: &orbit_incus::fake::Fake| {
             for (fp, alias) in [
@@ -7505,6 +7757,10 @@ mod tests {
                     json!({"name": alias, "target": fp, "description": ""}),
                 );
             }
+            fake.insert(
+                &format!("/1.0/images/{stock}?project={project}"),
+                cached_stock(&stock),
+            );
             fake.insert(
                 &format!("/1.0/images/aliases/orbit-instance?project={project}"),
                 json!({"name": "orbit-instance", "target": old_used, "description": ""}),
@@ -7543,6 +7799,7 @@ mod tests {
             let image = |fp: &str| fake.doc(&format!("/1.0/images/{fp}?project={project}"));
             assert!(image(&old_used).is_some(), "a used image stays");
             assert_eq!(image(&old_unused).is_none(), built);
+            assert_eq!(image(&stock).is_none(), built);
             let stable = fake
                 .doc(&format!(
                     "/1.0/images/aliases/orbit-instance?project={project}"
@@ -7930,6 +8187,8 @@ mod tests {
 
     #[test]
     fn prune_old_images_fails_closed_when_instance_list_errors_or_is_malformed() {
+        let stock = RemoteImage::parse(STOCK_IMAGE).unwrap();
+        let stock_fp = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         let unused_fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         for bad_instances in [None, Some(json!({"unexpected": true}))] {
             let fake = orbit_incus::fake::Fake::new();
@@ -7938,21 +8197,28 @@ mod tests {
                 json!([{
                     "fingerprint": unused_fp,
                     "aliases": [{"name": "orbit-instance-333333333333"}]
-                }]),
+                }, cached_stock(stock_fp)]),
             );
-            fake.insert(
-                &format!("/1.0/images/{unused_fp}?project=orbit-instances"),
-                json!({"fingerprint": unused_fp}),
-            );
+            for fp in [unused_fp, stock_fp] {
+                fake.insert(
+                    &format!("/1.0/images/{fp}?project=orbit-instances"),
+                    json!({"fingerprint": fp}),
+                );
+            }
             if let Some(doc) = bad_instances {
                 fake.insert("/1.0/instances?project=orbit-instances&recursion=1", doc);
             }
             let local = Local::at(&fake.socket());
-            assert!(prune_old_images(&local, "orbit-instances", "orbit-instance").is_empty());
             assert!(
-                fake.doc(&format!("/1.0/images/{unused_fp}?project=orbit-instances"))
-                    .is_some()
+                prune_old_images(&local, "orbit-instances", "orbit-instance", Some(&stock))
+                    .is_empty()
             );
+            for fp in [unused_fp, stock_fp] {
+                assert!(
+                    fake.doc(&format!("/1.0/images/{fp}?project=orbit-instances"))
+                        .is_some()
+                );
+            }
             assert!(fake.calls().iter().all(|c| c.method == "GET"));
         }
     }

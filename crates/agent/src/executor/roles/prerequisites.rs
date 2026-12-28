@@ -91,6 +91,12 @@ pub(super) fn check_paths(steps: &[Step]) -> Result<(), ActionError> {
             Step::RuntimeAgentCli { archive, .. } | Step::RuntimeRelease { archive, .. } => {
                 archive.check_destination().map_err(conflict)?;
             }
+            Step::CaddyBinary { package, .. } => package.check_destination().map_err(conflict)?,
+            Step::IncusInstall { packages, .. } => {
+                for package in [&packages.vm, &packages.base, &packages.client] {
+                    package.check_destination().map_err(conflict)?;
+                }
+            }
             Step::Release {
                 prefix,
                 package,

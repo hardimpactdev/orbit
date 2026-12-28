@@ -29,7 +29,7 @@ pub fn bun(minor: &str) -> Option<&'static Minor> {
     BUN_MINORS.iter().find(|m| m.minor == minor)
 }
 
-/// The Debian packages the role steps fetch and install from a pinned `.deb`, by artifact. A Tool never writes them.
+/// The Debian packages the role steps install from a pinned `.deb`, by artifact. A Tool never writes them.
 pub const DEB_PACKAGES: &[(&Artifact, &str)] = &[
     (&CADDY_DEB, "caddy"),
     (&INCUS_DEB, "incus"),

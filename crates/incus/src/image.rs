@@ -19,6 +19,8 @@ use crate::{Failure, Local};
 
 /// The `images:` remote the `incus` client knows by default.
 const IMAGES_SERVER: &str = "https://images.linuxcontainers.org";
+/// How Incus reads that server.
+const IMAGES_PROTOCOL: &str = "simplestreams";
 
 /// An image on a public simplestreams server, which Incus downloads and caches itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,20 @@ impl RemoteImage {
                     format!("{name:?} is not an image of the images remote"),
                 )
             })
+    }
+
+    /// Whether `image`, as Incus lists it, is its own cached download of exactly this image: the same server, protocol
+    /// and alias, and no local alias. A field that is missing or of another shape makes it another image.
+    #[must_use]
+    pub fn is_cached_as(&self, image: &Value) -> bool {
+        let source = &image["update_source"];
+        image["cached"] == true
+            && image.get("aliases").is_some_and(|aliases| {
+                aliases.is_null() || aliases.as_array().is_some_and(Vec::is_empty)
+            })
+            && source["server"] == self.server.as_str()
+            && source["protocol"] == IMAGES_PROTOCOL
+            && source["alias"] == self.alias.as_str()
     }
 }
 
@@ -252,7 +268,7 @@ impl Local {
                 "type": "image",
                 "mode": "pull",
                 "server": source.server,
-                "protocol": "simplestreams",
+                "protocol": IMAGES_PROTOCOL,
                 "alias": source.alias,
             },
         });

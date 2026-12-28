@@ -662,26 +662,25 @@ pub enum Step {
         root: String,
         keep: Box<runtime::Layout>,
     },
-    /// Caddy's binary taken out of its pinned Debian package `deb`, without installing the package, at `binary`
-    /// (`<versions>/<version>/caddy`), checked by its version before it is published ([`caddy::binary::install`]).
+    /// Caddy's binary taken out of its pinned Debian package, without installing the package, at `binary`
+    /// (`<versions>/<version>/caddy`), checked by its version before it is published ([`caddy::binary::install`]). The
+    /// package is downloaded only when `binary` is not installed.
     CaddyBinary {
-        deb: String,
+        package: runtime::Download,
         binary: String,
         version: String,
     },
-    /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
+    /// Best-effort cleanup of superseded Caddy binaries and every cached Caddy package, once Caddy runs.
     CaddyPrune {
         versions_dir: String,
         keep_version: String,
         cache_dir: String,
-        keep_deb: String,
     },
     /// Install or upgrade Incus from verified pins, including the VM metapackage only on hosts
-    /// that already have it. Nested hosts also need the AppArmor drop-in ([`instances::incus_install`]).
+    /// that already have it. The packages are downloaded only for that and deleted once Incus is ready. Nested hosts
+    /// also need the AppArmor drop-in ([`instances::incus_install`]).
     IncusInstall {
-        vm: String,
-        base: String,
-        client: String,
+        packages: Box<instances::IncusDebs>,
         nested_conf: String,
     },
     /// Refuses a container host's removal while anything still uses it ([`instances::host_free`]).
@@ -872,8 +871,9 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
     steps
 }
 
-/// The apt packages the steps of `role` install: every alternative of a [`Step::Packages`] entry and the package of each
-/// pinned `.deb` the role fetches ([`pins::DEB_PACKAGES`]). A Tool never installs, updates, adopts or removes them.
+/// The apt packages the steps of `role` install: every alternative of a [`Step::Packages`] entry, and the packages of the
+/// pinned `.deb`s its Caddy and Incus steps install on a fresh node. A Tool never installs, updates, adopts or removes
+/// them.
 pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> {
     install(role, s)
         .iter()
@@ -883,11 +883,8 @@ pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> 
                 .flat_map(|entry| entry.split('|'))
                 .map(str::to_owned)
                 .collect(),
-            Step::Fetch { url, .. } => pins::DEB_PACKAGES
-                .iter()
-                .filter(|(artifact, _)| url == artifact.url)
-                .map(|(_, package)| (*package).to_owned())
-                .collect(),
+            Step::CaddyBinary { .. } => vec!["caddy".into()],
+            Step::IncusInstall { .. } => vec!["incus-base".into(), "incus-client".into()],
             _ => Vec::new(),
         })
         .collect()
