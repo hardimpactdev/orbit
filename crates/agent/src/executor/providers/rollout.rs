@@ -64,7 +64,15 @@ impl Host<'_> {
             return None;
         }
         let id = dir.file_name()?.to_str()?;
-        runtime::conn_server::is_conn_server_id(id).then(|| id.to_owned())
+        // The second form is a folder on disk from before releases were named by digest. A host may still run
+        // one: it must be recognized to be replaced. Nothing installs one now.
+        let valid = runtime::conn_server::is_conn_server_id(id)
+            || id.split_once("-station-").is_some_and(|(version, sha)| {
+                runtime::conn_server::is_semver_release(version)
+                    && (12..=40).contains(&sha.len())
+                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
+            });
+        valid.then(|| id.to_owned())
     }
 
     fn outcome_path(&self) -> PathBuf {

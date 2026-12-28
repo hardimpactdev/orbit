@@ -2,7 +2,7 @@ use super::*;
 use orbit_proto::conn_server::{ConnServerIdentity, ConnServerPin, HostConnServerOutcome};
 use std::os::unix::fs::symlink;
 
-const OLD: &str = "0.7.7";
+const OLD: &str = "0.7.7-station-4ca9442a0171";
 const IDLE: &[&str] = &["health", "env", "shell", "stopped", "shell", "logout"];
 /// What the restarted server answers.
 const READY: &[&str] = &["env", "health"];
