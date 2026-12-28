@@ -1138,3 +1138,76 @@ fn an_edit_before_the_preview_keeps_only_typed_text(cx: &mut TestAppContext) {
         assert_eq!(value(cx), PAGE, "{name}: the page's address");
     });
 }
+
+/// Local addresses through the panel: a redirect to another loopback spelling completes as it
+/// loaded, a failed address is reopened from Recently used as it was typed, and removing a page
+/// that signed the user in leaves the login its root led to.
+#[gpui_kit::test]
+fn local_redirects_and_removals_keep_recents_and_completions_apart(cx: &mut TestAppContext) {
+    const IP: &str = "http://127.0.0.1:5173/app";
+    const LOCALHOST: &str = "http://localhost:5173/app";
+    const START: &str = "https://app.test/start";
+    const LOGIN: &str = "https://app.test/login";
+    const DASHBOARD: &str = "https://app.test/dashboard";
+    let visit = |cx: &mut TestAppContext, page: &Page, opened: &str, landed: &str, status| {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        with_page(cx, page, |panel, cx| {
+            panel.navigate(opened, cx);
+            panel.load_for_test(landed, status);
+        });
+    };
+    in_each_toolbar(cx, |cx, name| {
+        let mount = |cx: &mut TestAppContext, key: &str| {
+            let (window, app) = mount_cloned_app(cx, key);
+            let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+            (window, app, page)
+        };
+
+        let key = format!("local-redirect/{name}");
+        let (window, app, page) = mount(cx, &key);
+        visit(cx, &page, IP, LOCALHOST, 200);
+        BrowserPanelHandle::restart_history_for_test();
+        assert_eq!(completions(&key, "http://"), [LOCALHOST], "{name}");
+        assert_eq!(urls(&key), [IP], "{name}");
+        let input = address_input(cx, &app, &page);
+        type_address(cx, window, &input, "local");
+        assert_eq!(
+            cx.read(|cx| input.read(cx).value().to_string()),
+            "localhost:5173/app",
+            "{name}"
+        );
+
+        let key = format!("local-failed/{name}");
+        let (window, _, page) = mount(cx, &key);
+        visit(cx, &page, START, LOCALHOST, 200);
+        visit(cx, &page, IP, IP, 503);
+        BrowserPanelHandle::restart_history_for_test();
+        assert_eq!(urls(&key), [IP, START], "{name}");
+        assert_eq!(completions(&key, "http://"), [LOCALHOST], "{name}");
+        with_page(cx, &page, |panel, cx| panel.navigate("about:blank", cx));
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, cx| window.click(open_row(IP), cx))
+            .expect("the failed address is listed");
+        assert_eq!(target(cx, &page), IP, "{name}");
+
+        let key = format!("local-removed/{name}");
+        let (window, _, page) = mount(cx, &key);
+        visit(cx, &page, START, LOGIN, 200);
+        visit(cx, &page, START, DASHBOARD, 200);
+        visit(cx, &page, DASHBOARD, DASHBOARD, 200);
+        with_page(cx, &page, |panel, cx| panel.navigate("about:blank", cx));
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            // The button shows while the pointer is on its row.
+            window.hover(open_row(DASHBOARD), cx);
+            window.render_frame(cx);
+            window.click(remove_row(DASHBOARD), cx);
+        })
+        .expect("the dashboard is listed");
+        for _ in 0..2 {
+            assert_eq!(completions(&key, "app"), [LOGIN], "{name}");
+            assert_eq!(urls(&key), [START], "{name}");
+            BrowserPanelHandle::restart_history_for_test();
+        }
+    });
+}

@@ -534,8 +534,7 @@ mod tests {
             url: url.to_owned(),
             last_visited_at: NOW - ago_ms,
             title: title.map(str::to_owned),
-            completed_at: None,
-            redirected_from: None,
+            ..HistoryEntry::default()
         }
     }
 
