@@ -120,7 +120,7 @@ Orbit keeps the task Instance for CI repairs, feedback and conflict resolution. 
 
 - **Waiting for review.** A confirmed merge starts [guarded cleanup](/api/task/complete), even if a person merged a different head or publication failed.
 - **Running or reviewing.** If the merge event confirms the recorded publication landed on the default branch, cleanup can begin immediately. Otherwise Orbit holds the merge with `pull_request_merged` and lets the agents finish. The next final approval starts cleanup. You can also use `task:complete` to end the round.
-- **Closed without merging.** Orbit checks the live pull request again under the task lock. If it is still closed and unmerged, Orbit runs [cancellation](/api/task/cancel). A reopened pull request stops this cancellation. Reopening after teardown cannot restart the task.
+- **Closed without merging.** Orbit checks the live pull request again under the task lock. If it is still closed and unmerged, Orbit runs [cancellation](/api/task/cancel), unless an earlier one is already held for `unsaved_work`. A reopened pull request stops this cancellation. Reopening after teardown cannot restart the task.
 
 Hub startup resumes unfinished **recorded** merges. If the webhook was missed, the [periodic refresh](#while-the-pull-request-is-open) can discover the merge. For a task in `waiting_for_review`, [task:complete](/api/task/complete) can check GitHub immediately. It never publishes or accepts a substitute pull request.
 
@@ -368,6 +368,7 @@ Usage and line-diff metrics are **pull-only**: the Hub pulls them from Conn Serv
 | [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |
 | [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
+| [`task:recovery-bundle`](/api/task/recovery-bundle) | `task-recovery-bundle` | Read the commits a cancelled task never published. |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
 | [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task back for a fixup round on its open pull request, bound to its head (`tasks.request_changes`). |
 | [`task:resolve-conflicts`](/api/task/resolve-conflicts) | `task-resolve-conflicts` | Ask the task's implementer to resolve a conflict GitHub confirmed on its published pull request, or retry that fix's publication (`tasks.resolve_conflicts`). |

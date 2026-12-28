@@ -4715,7 +4715,7 @@ pub(crate) fn is_parkable_attention_reason(reason: AttentionReason) -> bool {
 
 /// Whether the task's `unsaved_work` is the one its implementer's handoff left, not that of an end that kept the
 /// Instance. The agent holds the first; an end flags only the task and keeps the Instance as it found it.
-async fn handoff_holds_work(task: i64) -> HostResult<bool> {
+pub(crate) async fn handoff_holds_work(task: i64) -> HostResult<bool> {
     let held = store::agent_attention(task).await?;
     let shown = tasks_store::get(task).await?.and_then(|row| row.attention);
     Ok(

@@ -1971,8 +1971,12 @@ fn extract_meta_from_json_rejects_cef_binding_on_conn_server() {
     // A release that names another app or an earlier identity of its own is not delivered.
     for (spec, release, id) in [
         (&conn_mac_spec, &desktop, "dev.hardimpact.conn.server"),
-        (&conn_mac_spec, &desktop, "com.nckrtl.conn"),
-        (&conn_server_spec, &conn_server_ok, "com.nckrtl.conn-server"),
+        (&conn_mac_spec, &desktop, "com.example.conn"),
+        (
+            &conn_server_spec,
+            &conn_server_ok,
+            "com.example.conn-server",
+        ),
     ] {
         let mut release = release.clone();
         release["bundle_id"] = json!(id);

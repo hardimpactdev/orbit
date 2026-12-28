@@ -2003,7 +2003,7 @@ mod tests {
     /// The label before the present one is no installation of this agent: it is neither found, moved nor unloaded.
     #[test]
     fn an_earlier_label_is_not_adopted() {
-        const EARLIER: &str = "dev.hardimpact.orbit-agent";
+        const EARLIER: &str = "com.example.orbit-agent";
         let f = SwapFixture::new();
         fs::remove_file(plist_path(&f.dir, DEFAULT_UNIT)).unwrap();
         let path = plist_path(&f.dir, EARLIER);

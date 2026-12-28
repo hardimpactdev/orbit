@@ -317,17 +317,13 @@ impl Incoming {
     }
 }
 
-/// The new copy's command line: `prior` without any earlier handover flags or those that say how
-/// this process came to own the state, then this launch's.
+/// The new copy's command line: `prior` without any earlier handover flags or the one that made
+/// this process wait for the state, then this launch's.
 pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch) -> Vec<String> {
     let mut args = Vec::new();
     let mut prior = prior.into_iter();
     while let Some(arg) = prior.next() {
-        if arg == crate::app_transition::UPDATE_FROM_FLAG {
-            prior.next();
-            continue;
-        }
-        if arg == crate::app_transition::WAIT_FLAG {
+        if arg == crate::state_owner::WAIT_FLAG {
             continue;
         }
         if arg.starts_with(FLAG_PREFIX) {
@@ -1023,14 +1019,6 @@ pub(crate) fn bundle_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Asks the app `pid` to quit, as the system's own Quit does: it saves and shuts down cleanly.
-pub(crate) fn quit_app(pid: u32) {
-    #[cfg(target_os = "macos")]
-    mac::quit_app(pid);
-    #[cfg(not(target_os = "macos"))]
-    let _ = pid;
-}
-
 /// Whether this app is the active app.
 pub(crate) fn app_active() -> bool {
     #[cfg(target_os = "macos")]
@@ -1422,13 +1410,6 @@ mod mac {
         Some(PathBuf::from(path?.to_string()))
     }
 
-    pub(super) fn quit_app(pid: u32) {
-        if let Some(app) = running_app(pid) {
-            // SAFETY: `-[NSRunningApplication terminate]` takes nothing and returns a `BOOL`.
-            let _: bool = unsafe { objc2::msg_send![&*app, terminate] };
-        }
-    }
-
     pub(super) fn activate_app(pid: u32) -> bool {
         /// `NSApplicationActivateIgnoringOtherApps`, which has no effect since macOS 14.
         const IGNORING_OTHER_APPS: usize = 1 << 1;
@@ -1676,8 +1657,6 @@ mod tests {
     fn arguments_drop_earlier_handover_flags_and_append_this_launch() {
         let prior = strings(&[
             "--keep",
-            "--update-from",
-            "9",
             "--wait-for-state",
             "--handover-from",
             "1",

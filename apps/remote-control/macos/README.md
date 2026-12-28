@@ -63,7 +63,7 @@ released. Capture runs only while a connection is open.
 
 `Resources/dev.hardimpact.orbit.remote-control.helper.plist` is a LaunchAgent template; the bundle carries it in `Contents/Resources`.
 `orbit-remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.orbit/remote-control/screen.sock`) and `__LOG_PATH__`
-(`~/Library/Logs/orbit-remote-control-helper.log`), retires Conn Server's `com.nckrtl.conn-screen` job
+(`~/Library/Logs/orbit-remote-control-helper.log`)
 and loads the Orbit helper with `launchctl bootstrap gui/$(id -u)`.
 
 The agent has no `KeepAlive`. On macOS 27, launchd starts the helper once when it loads the agent, to set up the

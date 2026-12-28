@@ -627,6 +627,5 @@ release must prove each one first.
   OpenSSH only).
 - That `xcode-27` (GitHub-hosted, macOS 27) can run the GPUI checks within 90 minutes from a cold cache,
   with the CEF download, for every event.
-- TCC grants keyed by the bundle id `dev.hardimpact.conn.server`. The id was
-  `com.nckrtl.conn-server` before, so grants given to that id do not carry over; DROP-IN.md says
+- TCC grants keyed by the bundle id `dev.hardimpact.conn.server`; DROP-IN.md says
   what is still unproven there.

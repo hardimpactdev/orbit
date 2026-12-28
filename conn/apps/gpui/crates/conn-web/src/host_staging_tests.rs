@@ -381,7 +381,7 @@ fn staging_directories_must_be_private_with_safe_ancestors() {
 #[test]
 fn a_release_bundle_stages_only_a_verified_pinned_copy() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let conn_mac = write_nested_conn_mac(tmp.path(), &host_plist()).expect("commander");
+    let conn_mac = write_nested_conn_mac(tmp.path(), &host_plist()).expect("Conn.app");
     let verifier = MockVerifier::accepting();
     let pins = release_pins(&conn_mac, &verifier).expect("pins");
     let source = tmp

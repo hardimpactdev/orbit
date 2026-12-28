@@ -174,8 +174,7 @@ serve-sim stream; claim those only after a test of each.
 **Install.** Keep the bundle at one path (`~/Applications/Conn Server.app`) and replace it in
 place on updates. The launchd job runs `Contents/MacOS/conn-server` and sets
 `AssociatedBundleIdentifiers` to `dev.hardimpact.conn.server`, which Apple documents for Login Items
-attribution; whether it changes TCC attribution is part of the test above. The bundle id was
-`com.nckrtl.conn-server` before; macOS asks again for grants given to that id. On macOS only, the
+attribution; whether it changes TCC attribution is part of the test above. On macOS only, the
 server finds the SDK host in `Contents/Resources` inside a `.app`, after the folder beside the
 binary. `CFBundleVersion` must be a build number that `CFBundleGetVersionNumber` can parse; the
 packager checks that before signing. The git commit goes in `ConnServerCommit`. The bundle is

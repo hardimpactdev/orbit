@@ -247,18 +247,6 @@ $repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bi
   run_daily "$repo" "$dest" -- --run || fail "--run: the installed binary did not run: $(cat "$repo/out.log")"
   [[ "$(tail -n 1 "$repo/out.log")" != "$dest" ]] || fail "--run: printed the path instead of running the app"
 
-  # The daily app from before the rename beside it is named, and stays as it is.
-  ! grep -q "old daily app" "$repo/out.log" || fail "old daily app: a warning without one"
-  mkdir -p "$repo/out/Conn.app/Contents"
-  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.nckrtl.conn.dev</string></dict></plist>\n' \
-    > "$repo/out/Conn.app/Contents/Info.plist"
-  cp -R "$repo/out/Conn.app" "$repo/old-daily.app"
-  run_daily "$repo" "$dest" || fail "old daily app: dev-daily.sh failed: $(cat "$repo/out.log")"
-  grep -q "warning: $repo/out/Conn.app is the old daily app" "$repo/out.log" \
-    || fail "old daily app: no warning: $(cat "$repo/out.log")"
-  diff -r "$repo/old-daily.app" "$repo/out/Conn.app" > /dev/null || fail "old daily app: it changed"
-  rm -r "$repo/out/Conn.app"
-
   # CONN_URL_SCHEMES names the schemes: the bundle declares each, in order, and claims them.
   schemes="$repo/out/Schemes.app"
   schemes_plist() { /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:$1" "$schemes/Contents/Info.plist" 2>/dev/null; }
@@ -350,9 +338,8 @@ claim dev.hardimpact.conn.dev conn conn-dev" ]] || fail "schemes: unexpected Lau
     fail "other app: no clear message: $(cat "$repo/out.log")"
   fi
   unchanged "other app"
-  # The release app Orbit installs, or a development bundle from before the rename, at the
-  # destination: neither is ever replaced.
-  for id in dev.hardimpact.conn com.nckrtl.conn.dev; do
+  # The release app Orbit installs, or another app, at the destination: neither is ever replaced.
+  for id in dev.hardimpact.conn com.example.other; do
     other="$repo/out/$id.app"
     cp -R "$dest" "$other"
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $id" "$other/Contents/Info.plist"

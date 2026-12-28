@@ -2692,24 +2692,19 @@ pub(crate) async fn end(
     end.check(&task)?;
     if matches!(end, End::Complete) {
         crate::merged::confirm(&host, &task).await?;
+        crate::retries::clear(id).await?;
     }
-    crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
         end.kind(),
         input.operation_input(id),
         lock,
         Box::pin(async move {
-            close(&worker, id, end, input.check()).await?;
+            run(&worker, id, end, input.check(), Asked::Request).await?;
             if input.force {
                 tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
-                return OperationOutput::new(serde_json::json!({
-                    "task_id": id,
-                    "force": true,
-                    "warning": teardown::FORCED,
-                }));
             }
-            Ok(OperationOutput::default())
+            crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
         }),
     )
     .await
@@ -2719,20 +2714,55 @@ pub(crate) async fn end(
 /// `tasks.complete` ([`End::kind`]).
 pub(crate) const CANCEL: &str = "tasks.cancel";
 
+/// Who asked for an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// An explicit request: a cancel starts a new attempt ([`store::open_cancel_attempt`]) and replaces the task's
+    /// automatic retries, once GitHub answered.
+    Request,
+    /// The Hub itself: a merge, a closed pull request, or a safety wake that resumes an end.
+    Hub,
+}
+
 /// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
 /// pull request (`crate::merged`) and an end its safety wake resumes share it. Unless `check` skips it, the task Instance is
 /// removed only once its unsaved work is known to be safe ([`teardown::guard`]): otherwise the end is held, or waits for
 /// its one safety wake, and the task stays open with its Instance.
+///
+/// A cancel closes the pull request only after that, so one that is held leaves it open. Each step proves again what the
+/// slow one before it could have made stale: the close reads the pull request live, and the work is read once more after
+/// it, before the Instance goes. The caller's task lock keeps every other step of Orbit out meanwhile.
 pub(crate) async fn close(
     worker: &Arc<dyn Host>,
     id: i64,
     end: End,
     check: teardown::Check,
 ) -> HostResult<()> {
+    run(worker, id, end, check, Asked::Hub).await
+}
+
+/// [`close`], for whoever `asked`.
+async fn run(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    end: End,
+    check: teardown::Check,
+    asked: Asked,
+) -> HostResult<()> {
     let task = group(id).await?;
     end.check(&task)?;
-    if matches!(end, End::Cancel) && task.ended_at.is_none() {
-        close_pull_request(worker, &task).await?;
+    let cancels = matches!(end, End::Cancel) && task.ended_at.is_none();
+    if cancels {
+        // Nothing of the task changes before GitHub answers: a merge wins, and an outage refuses.
+        settle_pull_request(worker, &task, PullRequestStep::Read).await?;
+    }
+    if matches!(end, End::Cancel) && asked == Asked::Request {
+        // Not before that answer: a cancel that an outage refused must leave the retries that would go on without it.
+        tasks::transaction(async {
+            crate::retries::clear(id).await?;
+            Ok(store::open_cancel_attempt(id).await?)
+        })
+        .await?;
     }
     // No start attempt still running may bind, wait, retry or release the reservation once the task ends.
     tasks::transaction(async { Ok(store::invalidate_attempt(id).await?) }).await?;
@@ -2752,31 +2782,45 @@ pub(crate) async fn close(
         .as_ref()
         .filter(|binding| binding.slot_held)
         .and_then(|binding| binding.host.clone());
-    if let Some(binding) = binding {
-        // Recover a clone created just before a Hub restart, even if its ID was never recorded here.
-        let instance = match binding.instance_id {
-            Some(instance) => Some(instance),
-            None => {
-                worker
-                    .restricted_instance(task.project_id, &binding.name)
-                    .await?
+    let instance = match &binding {
+        Some(binding) => match binding.instance_id {
+            Some(instance) => Some((binding, instance)),
+            // Recover a clone created just before a Hub restart, even if its ID was never recorded here.
+            None => worker
+                .restricted_instance(task.project_id, &binding.name)
+                .await?
+                .map(|instance| (binding, instance)),
+        },
+        None => None,
+    };
+    let guard = async |task: &Row| match instance {
+        Some((binding, instance)) if check != teardown::Check::Skip => {
+            teardown::guard(worker, task, binding, instance, end, check).await
+        }
+        _ => Ok(()),
+    };
+    guard(&task).await?;
+    if cancels && check != teardown::Check::Skip {
+        // An earlier hold is settled. It must not outlive a restart after the close: the reconciliation of the closed
+        // pull request finishes this cancel, and leaves a held one to a person.
+        teardown::release_hold(id).await?;
+    }
+    if cancels && settle_pull_request(worker, &task, PullRequestStep::Close).await? {
+        // An agent may have committed while GitHub closed the pull request. The task is read again too: the hold it was
+        // loaded with is cleared, and a guard that still saw it would refuse without recording its own.
+        guard(&group(id).await?).await?;
+    }
+    if let Some((_, instance)) = instance {
+        // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
+        // Instance, and only if this task owns it. Without an Instance, `store::end` below gives it back.
+        crate::reservation::release(id).await?;
+        let removed = remove(&**worker, &task, instance, end).await;
+        if let Err(error) = removed {
+            // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
+            if merged || merged_now(id).await? {
+                cleanup_failed(id, &error).await?;
             }
-        };
-        if let Some(instance) = instance {
-            if check != teardown::Check::Skip {
-                teardown::guard(worker, &task, &binding, instance, end, check).await?;
-            }
-            // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
-            // Instance, and only if this task owns it. Without an Instance, `store::end` below gives it back.
-            crate::reservation::release(id).await?;
-            let removed = remove(&**worker, &task, instance, end).await;
-            if let Err(error) = removed {
-                // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
-                if merged || merged_now(id).await? {
-                    cleanup_failed(id, &error).await?;
-                }
-                return Err(error);
-            }
+            return Err(error);
         }
     }
     tasks::transaction(async {
@@ -2824,19 +2868,41 @@ pub(crate) async fn close(
     Ok(())
 }
 
-/// `task:cancel` closes the task's published pull request first (`task/cancel`), taken out of the merge queue when it is
-/// queued, before anything of the task changes: GitHub that cannot be reached refuses with `github.unavailable` and
-/// leaves the task, its start attempt, its Project check, its Instance and its slot as they were, also with `force`.
-/// A pull request GitHub shows merged into the default branch wins: its merge is recorded, its end is scheduled as the
-/// merged webhook's would be, and the cancel is refused with `tasks.not_cancellable`.
-async fn close_pull_request(worker: &Arc<dyn Host>, task: &Row) -> HostResult<()> {
+/// What a cancel does with the task's published pull request.
+#[derive(Clone, Copy)]
+enum PullRequestStep {
+    /// Reads it before anything of the task changes: GitHub that cannot be reached refuses with `github.unavailable` and
+    /// leaves the task, its start attempt, its Project check, its Instance and its slot as they were, also with `force`.
+    Read,
+    /// Closes it, taken out of the merge queue when it is queued, once the task's work is safe. GitHub that cannot be
+    /// reached now refuses too, and leaves the pull request open and the task with its Instance.
+    Close,
+}
+
+/// Takes one `step` with the published pull request of a cancelled task (`task/cancel`), and answers whether there is one.
+/// A pull request GitHub shows merged into the default branch wins at either step: its merge is recorded, its end is
+/// scheduled as the merged webhook's would be, and the cancel is refused with `tasks.not_cancellable`.
+async fn settle_pull_request(
+    worker: &Arc<dyn Host>,
+    task: &Row,
+    step: PullRequestStep,
+) -> HostResult<bool> {
     let Some(pull) = crate::publish::pull_request(task.id).await? else {
-        return Ok(());
+        return Ok(false);
     };
-    let live = crate::conflict::merge_queue()
-        .await?
-        .close_pull_request(task.project_id, pull.number)
-        .await?;
+    let queue = crate::conflict::merge_queue().await?;
+    let live = match step {
+        PullRequestStep::Read => {
+            queue
+                .cancellable_pull_request(task.project_id, pull.number)
+                .await?
+        }
+        PullRequestStep::Close => {
+            queue
+                .close_pull_request(task.project_id, pull.number)
+                .await?
+        }
+    };
     if let PullRequestState::Merged(merged) = live
         && crate::merged::record_live(worker, task.project_id, task.id, &merged).await?
     {
@@ -2846,7 +2912,7 @@ async fn close_pull_request(worker: &Arc<dyn Host>, task: &Row) -> HostResult<()
             "The task's pull request merged while it was being cancelled. The merge is the task's result; it ends with task:complete.",
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Takes the last usage reading, captures the agents' histories and destroys the task's Instance, once

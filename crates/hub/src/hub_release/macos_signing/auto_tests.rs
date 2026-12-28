@@ -228,7 +228,7 @@ fn conn_server_manifest_binds_exact_layout_and_rejects_partial_or_unknown_helper
     assert!(release.helpers().is_empty());
     assert_eq!(release.bundle_id(), "dev.hardimpact.conn.server");
     let mut earlier = original.clone();
-    earlier["bundle"]["identifier"] = json!("com.nckrtl.conn-server");
+    earlier["bundle"]["identifier"] = json!("com.example.conn-server");
     assert!(matches!(bind(&earlier), Err(SignError::PolicyViolation(_))));
     for (path, mode) in [
         ("Helpers/Other.app/Contents/Info.plist", 0o644),
@@ -2739,7 +2739,7 @@ fn make_conn_mac_inner_zip(
     opts: ConnMacBundleOpts,
 ) -> Vec<u8> {
     let (name, id, exe) = if opts.earlier_identity {
-        ("Commander", "com.nckrtl.conn", "conn-app")
+        ("Conn Old", "com.example.conn", "conn-app")
     } else {
         ("Conn", "dev.hardimpact.conn", "conn")
     };
@@ -6093,7 +6093,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
         (
             "stale CFBundleName",
             ConnMacBundleOpts {
-                cf_bundle_name_override: Some("Commander"),
+                cf_bundle_name_override: Some("Conn Old"),
                 ..ConnMacBundleOpts::default()
             },
         ),
@@ -6120,7 +6120,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
             ..Default::default()
         },
         ConnMacBundleOpts {
-            bundle_name_override: Some("Conn GPUI.app"),
+            bundle_name_override: Some("Conn Preview.app"),
             ..Default::default()
         },
         ConnMacBundleOpts {
@@ -6139,7 +6139,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
         },
         ConnMacBundleOpts {
             nested_cef_host: true,
-            cef_host_identifier_override: Some("com.nckrtl.conn.cef-host"),
+            cef_host_identifier_override: Some("com.example.conn.cef-host"),
             ..Default::default()
         },
         ConnMacBundleOpts {
@@ -6296,7 +6296,7 @@ fn helper_free_plist_must_match_the_only_executable_in_the_archive() {
         (
             ApprovedBundle::Orbit,
             "dev.hardimpact.orbit",
-            "OrbitApp",
+            "OrbitOld",
             false,
         ),
         (
@@ -6307,7 +6307,7 @@ fn helper_free_plist_must_match_the_only_executable_in_the_archive() {
         ),
         (
             ApprovedBundle::OrbitAgent,
-            "dev.hardimpact.orbit-agent",
+            "com.example.orbit-agent",
             "orbit-agent",
             false,
         ),

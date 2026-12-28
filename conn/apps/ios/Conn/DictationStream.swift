@@ -234,7 +234,7 @@ final class DictationStream: DictationStreaming, @unchecked Sendable {
     private let timeline: DictationTimeline
     private let pause: Double
     private let onEarlyText: @Sendable (String) -> Void
-    private let queue = DispatchQueue(label: "com.nckrtl.conn.dictation.stream")
+    private let queue = DispatchQueue(label: "dev.hardimpact.conn.ios.dictation.stream")
     // Touched only on `queue`.
     private var framing = StreamFraming()
     private var failure: Error?

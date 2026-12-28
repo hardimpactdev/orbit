@@ -1,0 +1,52 @@
+---
+title: "task:recovery-bundle"
+sidebarTitle: "task:recovery-bundle"
+description: "Read the commits a cancelled task never published, as a Git bundle."
+---
+
+Get back the commits a cancelled task left unpublished. Before [`task:cancel`](/api/task/cancel#recovery-bundles) removes a task's Instance, Orbit stores the commits of its task branch that were never published. It stores a bundle only after it restored it onto the repository's default branch.
+
+List the task's bundles:
+
+```bash
+curl -s -H 'Accept: application/json' "$HUB/api/v1/tasks/1/recovery-bundle"
+```
+
+Download the newest one and restore it in a clone of the repository:
+
+```bash
+curl -s -o task-1.bundle "$HUB/api/v1/tasks/1/recovery-bundle"
+git fetch origin
+git fetch ./task-1.bundle task-1-fix-checkout:recovered/task-1-fix-checkout
+git switch recovered/task-1-fix-checkout
+```
+
+Use the `branch` of the bundle in place of `task-1-fix-checkout`. Its `restore` field holds these commands with the right names.
+
+| Argument | Meaning |
+| --- | --- |
+| `commit` | Only the bundle of this branch head, a full lowercase commit ID. |
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)), because the bundle holds source code.
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **JSON or bytes**: `Accept: application/json` answers the description of every bundle, newest first, and an empty list when the task has none. Any other request answers the bytes of one bundle.
+- **What a bundle needs**: It leaves out what its `base_commit` holds. That commit was on the repository's default branch when Orbit stored the bundle, so a clone of the repository can restore it. Rewriting the default branch without that commit breaks this.
+- **Verified**: Orbit checks the stored bytes against their SHA-256 before it answers them.
+- **Retention**: A bundle stays with its task, also after [`task:archive`](/api/task/archive). Deleting the Project deletes it.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-recovery-bundle` when `tasks` is enabled. It answers the description, not the bytes.
+
+## Flow
+
+<div className="flow-at" data-chart="task/recovery-bundle"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
+| `404` | `not_found` | Task not found, or it has no such bundle to download. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `422` | `validation_failed` | Invalid task identifier or `commit`, or another argument. |
+| `500` | `tasks.recovery_damaged` | The stored bundle is not the one Orbit verified. |

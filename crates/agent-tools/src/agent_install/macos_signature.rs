@@ -1521,7 +1521,7 @@ TeamIdentifier=not set\n";
     #[test]
     fn agent_requires_one_consistent_approved_identity() {
         const CURRENT: &str = "dev.hardimpact.orbit.agent";
-        const EARLIER: &str = "dev.hardimpact.orbit-agent";
+        const EARLIER: &str = "com.example.orbit-agent";
         const UNKNOWN: &str = "synthetic-untrusted-value";
         let binary = Path::new("/tmp/orbit-agent");
         for (id, requirement, valid) in [
@@ -1638,7 +1638,10 @@ TeamIdentifier=not set\n";
         for (label, bad_plist) in [
             (
                 "duplicate bundle id",
-                base.replace("<dict>", "<dict><key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>"),
+                base.replace(
+                    "<dict>",
+                    "<dict><key>CFBundleIdentifier</key><string>com.example.orbit-agent</string>",
+                ),
             ),
             (
                 "wrong bundle id",

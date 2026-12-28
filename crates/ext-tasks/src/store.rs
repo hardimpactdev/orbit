@@ -987,8 +987,20 @@ pub(crate) async fn teardown(task: i64) -> Result<Option<String>> {
     )
 }
 
+/// An explicit `task:cancel` starts a new attempt, which may wake a sleeping task instance once however often earlier
+/// ones did. An attempt that still waits for its wake keeps it: a request meanwhile joins that attempt.
+pub(crate) async fn open_cancel_attempt(task: i64) -> Result<()> {
+    sql("UPDATE task_instances SET safety_wake_cancel_at = NULL
+         WHERE task_id = ?1 AND teardown_end IS NULL")?
+    .bind(task)
+    .statement()
+    .await?;
+    Ok(())
+}
+
 /// Records, in the caller's transaction, that `end`'s teardown waits for the safety wake it spends now: the end, the
-/// spent wake and the wake request. Answers `false`, recording nothing, when `end`'s one safety wake was spent before.
+/// spent wake and the wake request. Answers `false`, recording nothing, when `end`'s safety wake was spent before: by any
+/// completion of the task, or by the same cancellation attempt ([`open_cancel_attempt`]).
 pub(crate) async fn request_safety_wake(task: i64, end: &str, now: DateTime<Utc>) -> Result<bool> {
     let statement = match safety_wake_end(end)? {
         SafetyWake::Cancel => {

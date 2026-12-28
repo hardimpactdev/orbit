@@ -53,9 +53,6 @@ its old binary but loses its old bundle folder; restart it. `scripts/test-dev-da
 the script in a scratch tree.
 
 `dev-hot.sh` and `dev-daily.sh` both own `/Applications/Conn Dev.app`, so run one at a time.
-Both used to install at `/Applications/Conn.app`. Orbit refuses to install the release app over such
-a leftover development bundle: quit it and move it away once. Unlike the current apps it does not
-check for others (below), so do not open it beside `Conn Dev.app`.
 
 `Conn.app` and `Conn Dev.app` keep drafts and session in the same files, so only one of them runs at
 a time. Opening one while the other runs, `dev-hot.sh` included, brings the running app to the front,
@@ -64,9 +61,8 @@ instead and opens the app once the other one has quit. To run two side by side, 
 files with `CONN_GPUI_CONFIG_DIR`, as the automation launchers (`run-app.sh`, `vm-run.sh`,
 `vm-parity.sh`, `dev-hot.sh --sandbox`) do. They also set `CONN_GPUI_CEF_DIR` and
 `CONN_GPUI_CONTROL_STATE_DIR`: two development builds on one browser profile replace each other's
-browser host, which closes its pages, and the last one started takes over a shared control socket. A
-release `Conn.app` still never runs beside a release
-`Commander.app`, whose browser profile and panel service it needs.
+browser host, which closes its pages, and the last one started takes over a shared control socket.
+
 `dev-hot.sh` builds into the installed bundle through its link and replaces the daily build in
 place. Run `dev-daily.sh` again afterwards to put the daily build back.
 

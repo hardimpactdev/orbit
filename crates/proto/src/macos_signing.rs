@@ -3000,14 +3000,14 @@ mod tests {
                 );
             }
             assert_eq!(identity.signed_helper_layout(&signed), Some(layout));
-            signed[0].1 = "com.nckrtl.conn.browser-panel";
+            signed[0].1 = "com.example.conn.browser-panel";
             assert!(identity.signed_helper_layout(&signed).is_none());
             for (root, id, exe) in [
-                (root, "com.nckrtl.conn", exe),
+                (root, "com.example.conn", exe),
                 (root, id, "conn-app"),
-                ("Commander.app", id, exe),
-                ("Conn GPUI.app", id, exe),
-                ("Commander.app", "com.nckrtl.conn", "conn-app"),
+                ("Conn Old.app", id, exe),
+                ("Conn Preview.app", id, exe),
+                ("Conn Old.app", "com.example.conn", "conn-app"),
             ] {
                 assert!(bundle.identity(root, id, exe, layout).is_none(), "{root}");
             }
@@ -3029,7 +3029,7 @@ mod tests {
             (
                 conn_server,
                 "Conn Server.app",
-                "com.nckrtl.conn-server",
+                "com.example.conn-server",
                 "conn-server",
                 false,
             ),
@@ -3038,7 +3038,7 @@ mod tests {
                 orbit,
                 "Orbit.app",
                 "dev.hardimpact.orbit",
-                "OrbitApp",
+                "OrbitOld",
                 false,
             ),
             (
@@ -3064,14 +3064,10 @@ mod tests {
             (
                 ApprovedBundle::Conn,
                 CONN_MAC_FLAT_CEF_HELPERS,
-                "com.nckrtl.conn",
+                "com.example.conn",
             ),
-            (ApprovedBundle::ConnServer, &[], "com.nckrtl.conn-server"),
-            (
-                ApprovedBundle::OrbitAgent,
-                &[],
-                "dev.hardimpact.orbit-agent",
-            ),
+            (ApprovedBundle::ConnServer, &[], "com.example.conn-server"),
+            (ApprovedBundle::OrbitAgent, &[], "com.example.orbit-agent"),
         ] {
             let mut order = AppSignOrder {
                 bundle: bundle.into(),
@@ -3110,7 +3106,7 @@ mod tests {
             assert!(order.validate().is_err(), "{id}");
         }
         let binary = BinarySignOrder {
-            expected_identifier: "dev.hardimpact.orbit-agent".into(),
+            expected_identifier: "com.example.orbit-agent".into(),
             ..darwin_agent_order()
         };
         assert!(binary.validate().is_err());
@@ -3935,10 +3931,10 @@ mod tests {
         assert!(conn_server.permitted_helpers().is_empty());
         assert_eq!(conn_server.helper_layouts(), &[&[][..]]);
         let mut legacy_order = order.clone();
-        legacy_order.helpers = serde_json::from_str(r#"["factory_portal"]"#).unwrap();
+        legacy_order.helpers = serde_json::from_str(r#"["retired_helper"]"#).unwrap();
         assert!(legacy_order.validate().is_err());
         let mut legacy_wire = serde_json::to_value(&receipt).unwrap();
-        legacy_wire["signed_helpers"] = serde_json::json!(["factory_portal"]);
+        legacy_wire["signed_helpers"] = serde_json::json!(["retired_helper"]);
         let legacy: AppSignReceipt = serde_json::from_value(legacy_wire).unwrap();
         for order in [&legacy_order, &order] {
             assert!(
@@ -4143,7 +4139,7 @@ mod tests {
         assert_eq!(ApprovedBinary::from_wire_name(earlier), None);
         assert_eq!(SignBinaryTarget::parse(earlier).unwrap().as_builtin(), None);
 
-        let retired = SignHelperTarget::parse("factory_portal").unwrap();
+        let retired = SignHelperTarget::parse("retired_helper").unwrap();
         assert_eq!(retired.as_builtin(), None);
         let order = AppSignOrder {
             helpers: vec![retired],
