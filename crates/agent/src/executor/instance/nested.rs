@@ -434,6 +434,11 @@ impl Inner {
         nested_fleet::volume(self.id)
     }
 
+    /// Where the volume is mounted on the node while its container runs, with the owners it holds on disk.
+    pub fn mount(&self) -> String {
+        super::rootfs::custom_volume(&self.pool, &self.project, &self.volume())
+    }
+
     fn names(&self, local: &Local) -> Result<Vec<String>, ActionError> {
         Ok(local
             .volume_names(&self.project, &self.pool, deadline(60))
@@ -1310,6 +1315,19 @@ mod tests {
             .unwrap()
             .nested_memory_cap_gib = Some(0);
         assert!(FeatureMemory::resolve(&settings, &f).is_err());
+    }
+
+    #[test]
+    fn the_inner_volume_is_mounted_under_its_project_and_id_on_the_node() {
+        let inner = Inner {
+            project: "orbit-nested".into(),
+            pool: "orbit-instances".into(),
+            id: 416,
+        };
+        assert_eq!(
+            inner.mount(),
+            "/var/lib/incus/storage-pools/orbit-instances/custom/orbit-nested_inner-416"
+        );
     }
 
     #[test]
