@@ -11,9 +11,9 @@ const NODES: [&str; 12] = [
 
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     orbit_extension::testing::reference_node_ids(tx).await?;
-    for (number, name) in (1..).zip(NODES) {
-        tx.query("INSERT INTO nodes (id, name) VALUES (printf('00000000-0000-4000-8000-%012d', ?1), ?2)")
-            .bind(number)
+    for name in NODES {
+        tx.query("INSERT INTO nodes (id, name) VALUES (?1, ?2)")
+            .bind(orbit_extension::testing::node_id(name))
             .bind(name)
             .statement()
             .await?;

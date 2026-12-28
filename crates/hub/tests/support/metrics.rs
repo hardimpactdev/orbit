@@ -1879,3 +1879,87 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     );
     server.abort();
 }
+
+/// A first deployment that fails leaves the placement and nothing that keeps its node. Once that node is gone, one that
+/// takes its name is no scraper and vouches for nobody, and Metrics is deployed again only after it was removed.
+#[laravel::test(app = testing_interrupted)]
+async fn a_placement_whose_node_is_gone_gives_its_name_no_privilege(app: Application) {
+    const REPLACEMENT_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 19);
+    seed_metrics_node(&app).await;
+    let deploy = async || app.post(METRICS).json(json!({"node": NODE})).await;
+    let started = accepted(&deploy().await);
+    assert_eq!(
+        outcome(&app, &started, "metrics.enable").await,
+        OperationStatus::Failed
+    );
+    let node = db::node_ids::require(NODE).await.unwrap().to_string();
+    let placed = async || {
+        db::sql("SELECT node FROM metrics_stack")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(placed().await.as_deref(), Some(node.as_str()));
+    // While the node is there it is the scraper, also under another name.
+    for name in ["renamed", NODE] {
+        db::sql("UPDATE nodes SET name = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(&node)
+            .bind(name)
+            .update()
+            .await
+            .unwrap();
+        for path in [DISCOVERY, TASK_INSIGHTS] {
+            app.get(path).with_ip(NODE_IP).await.assert_ok();
+        }
+        app.get(AUTHORIZE)
+            .with_ip(NODE_IP)
+            .header(PEER_HEADER, SERVING_IP.to_string())
+            .await
+            .assert_status(204);
+    }
+
+    let removed = app
+        .request(Method::DELETE, format!("/api/v1/nodes/{NODE}"))
+        .json(json!({"offline": true, "force": true}))
+        .await;
+    settled(&app, &accepted(&removed), "node.remove").await;
+    assert_eq!(placed().await.as_deref(), Some(node.as_str()));
+    seed_node(&app, NODE, REPLACEMENT_IP).await;
+    for path in [DISCOVERY, TASK_INSIGHTS] {
+        app.get(path)
+            .with_ip(REPLACEMENT_IP)
+            .await
+            .assert_status(403)
+            .assert_json_path("error.code", "metrics.scraper_required");
+    }
+    app.get(AUTHORIZE)
+        .with_ip(REPLACEMENT_IP)
+        .header(PEER_HEADER, SERVING_IP.to_string())
+        .await
+        .assert_forbidden();
+    deploy()
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "metrics.node_changed");
+
+    let disable = app.request(Method::DELETE, METRICS).await;
+    settled(&app, &accepted(&disable), "metrics.disable").await;
+    accepted(&deploy().await);
+    app.get(DISCOVERY).with_ip(REPLACEMENT_IP).await.assert_ok();
+}
+
+fn testing_interrupted() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let agent = Agent::new(|kind, _| match kind {
+            action::PROCESS_CREATE => Err(orbit_proto::ActionError::coded(
+                "process.failed",
+                "the container did not start",
+            )),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}

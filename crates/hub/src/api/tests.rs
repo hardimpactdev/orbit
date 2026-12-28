@@ -1250,6 +1250,52 @@ async fn operation_list_filters_and_pages(app: Application) {
     assert_eq!(by_kind["data"].as_array().unwrap().len(), 3);
     let (_, by_node) = call(&state, Method::GET, "/api/v1/operations?node=d", None).await;
     assert_eq!(by_node["data"].as_array().unwrap().len(), 1);
+    // The name of a node of today finds what that node did, and no node that had the name before: neither one the Hub
+    // knows nor one from before the nodes had identities.
+    let legacy = uuid::Uuid::new_v4();
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES (?1, 'd', 'node.converge', '{}', 'failed', '2026-01-01 00:00:00+00:00')",
+    )
+    .unwrap()
+    .bind(legacy.to_string())
+    .statement()
+    .await
+    .unwrap();
+    let of = async |filter: &str| -> Vec<Value> {
+        let path = format!("/api/v1/operations?{filter}");
+        let (status, page) = call(&state, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["data"].as_array().unwrap().iter();
+        rows.map(|row| row["id"].clone()).collect()
+    };
+    let earlier = [json!(legacy), removed["data"]["id"].clone()];
+    assert_eq!(of("node=d").await, earlier);
+    db::insert_node("d", "h", &[], Utc::now()).await.unwrap();
+    assert!(of("node=d").await.is_empty());
+    let own = crate::operations::record("d", "node.converge", json!({}))
+        .await
+        .unwrap();
+    let many = crate::operations::record("*", "node.converge", json!({"nodes": ["d"]}))
+        .await
+        .unwrap();
+    assert_eq!(of("node=d").await, [json!(own.id)]);
+    assert_eq!(of("node=*").await, [json!(many.id)]);
+    let all = of("").await;
+    for id in earlier.iter().chain(&[json!(own.id), json!(many.id)]) {
+        assert!(all.contains(id));
+        let path = format!("/api/v1/operations/{}", id.as_str().unwrap());
+        let (status, shown) = call(&state, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+    }
+    for id in [legacy, own.id, many.id] {
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .unwrap()
+            .bind(id.to_string())
+            .delete()
+            .await
+            .unwrap();
+    }
 
     let (_, p1) = call(&state, Method::GET, "/api/v1/operations?limit=3", None).await;
     let cursor = p1["meta"]["next_cursor"].as_str().unwrap();

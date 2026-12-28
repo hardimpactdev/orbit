@@ -76,6 +76,27 @@ pub mod testing {
         }
     }
 
+    /// The identity a test without the Hub's nodes gives the one called `name`, always the same.
+    #[must_use]
+    pub fn node_id(name: &str) -> String {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut hash = DefaultHasher::new();
+        name.hash(&mut hash);
+        format!(
+            "00000000-0000-4000-8000-{:012x}",
+            hash.finish() & 0xffff_ffff_ffff
+        )
+    }
+
+    /// The node `name` as a caller, with its [`node_id`].
+    #[must_use]
+    pub fn caller(name: &str) -> crate::Caller {
+        crate::Caller::Node {
+            id: node_id(name),
+            name: name.to_owned(),
+        }
+    }
+
     /// The Hub's nodes as an extension's queries read them: who each one is (`id`) and what it is called.
     pub const NODES: [&str; 2] = [
         "CREATE TABLE nodes (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL UNIQUE)",

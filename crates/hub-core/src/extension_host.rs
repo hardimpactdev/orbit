@@ -121,6 +121,7 @@ impl<S> HubHost<S> {
             max_concurrent_vms: node.settings.concurrent_vms(),
             task_instances: node.settings.task_instances,
             task_slots: node.settings.task_slots,
+            id: node.id.to_string(),
             name: node.name,
             platform: node.platform,
             roles: node

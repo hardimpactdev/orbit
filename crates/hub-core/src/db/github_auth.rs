@@ -9,6 +9,7 @@ use laravel::db::Row;
 use serde::Serialize;
 
 use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
+use crate::node_id::NodeId;
 
 /// GitHub App OAuth client credentials stored on Hub (`github_app_oauth`).
 pub struct AppOAuthConfig {
@@ -88,7 +89,9 @@ impl std::fmt::Debug for PersonalTokenRecord {
 /// Pending single-use OAuth PKCE state row (`github_oauth_states`).
 pub struct OAuthStateRecord {
     pub profile_id: i64,
-    pub caller_node: String,
+    /// The node that started the flow, which alone may finish it. `None` is one that was gone before nodes had
+    /// identities.
+    pub caller: Option<NodeId>,
     pub pkce_verifier: Encrypted<String>,
     /// The `redirect_uri` the flow started with.
     pub redirect_uri: String,
@@ -99,7 +102,7 @@ impl std::fmt::Debug for OAuthStateRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthStateRecord")
             .field("profile_id", &self.profile_id)
-            .field("caller_node", &self.caller_node)
+            .field("caller", &self.caller)
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
@@ -354,7 +357,7 @@ pub async fn delete_personal_token(profile_id: i64) -> Result<bool> {
 pub async fn insert_oauth_state(
     state_hash: &str,
     profile_id: i64,
-    caller_node: &str,
+    caller: NodeId,
     pkce_verifier: &str,
     redirect_uri: &str,
     expires_at: DateTime<Utc>,
@@ -368,11 +371,11 @@ pub async fn insert_oauth_state(
             .await?;
         sql(
             "INSERT INTO github_oauth_states (state_hash, profile_id, caller_node, pkce_verifier, expires_at, redirect_uri)
-             VALUES (?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .bind(state_hash)
         .bind(profile_id)
-        .bind(caller_node)
+        .bind(caller.to_string())
         .bind(&encrypted)
         .bind(ts(expires_at))
         .bind(redirect_uri)
@@ -390,7 +393,7 @@ pub async fn take_oauth_state(
 ) -> Result<Option<OAuthStateRecord>> {
     crate::db::transaction(async |_| {
         let row = sql(
-            "SELECT profile_id, COALESCE((SELECT name FROM node_names WHERE id = caller_node), caller_node), pkce_verifier, expires_at, redirect_uri
+            "SELECT profile_id, caller_node, pkce_verifier, expires_at, redirect_uri
              FROM github_oauth_states
              WHERE state_hash = ?1",
         )?
@@ -415,7 +418,7 @@ pub async fn take_oauth_state(
         }
         Ok(Some(OAuthStateRecord {
             profile_id: row.try_get(0)?,
-            caller_node: row.try_get(1)?,
+            caller: row.try_get::<String>(1)?.parse().ok(),
             pkce_verifier: row.try_get(2)?,
             redirect_uri,
             expires_at,

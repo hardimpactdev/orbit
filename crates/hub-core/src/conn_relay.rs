@@ -1579,6 +1579,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn a_lost_acknowledgement_does_not_repeat_an_observation() {
         let [id, _] = instances().await;
+        crate::testing::ensure_node("node-1").await;
         let payload = serde_json::to_vec(&observation(id, "a")).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut acks = Vec::new();

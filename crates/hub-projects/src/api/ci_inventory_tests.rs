@@ -236,6 +236,9 @@ async fn store_installations() {
 }
 
 async fn operation(kind: &str, params: Value) -> Uuid {
+    for node in ["sabre", "nick"] {
+        orbit_hub_core::testing::ensure_node(node).await;
+    }
     orbit_hub_core::operations::record("sabre", kind, params)
         .await
         .unwrap()

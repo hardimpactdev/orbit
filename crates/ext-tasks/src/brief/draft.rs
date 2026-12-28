@@ -309,14 +309,15 @@ fn write_canonical(out: &mut String, value: &Value) {
 ///   instance, may record one, as only such a caller reads it back.
 /// - A named `repo` must be the Project's own GitHub repository.
 ///
-/// Answers the caller scope that keys the submission.
+/// Answers who the caller is, which keys the submission: a node keeps its submissions when it is renamed, and one that
+/// takes its name has none of them.
 pub(crate) async fn authorize(
     host: &dyn Host,
     caller: &Caller,
     project: i64,
     draft: &Draft,
 ) -> Result<String, Refusal> {
-    let scope = caller.node().map(str::to_owned);
+    let scope = caller.node_id().map(str::to_owned);
     if draft.submission.is_some() && scope.is_none() {
         return Err(Refusal::new(
             403,
@@ -404,7 +405,7 @@ fn converted_replay(map: &Map<String, Value>, raw: &str, recorded: &str) -> bool
         && (1..(1 << defaults.len()) - 1).any(|mask| matches(&|bit, _| mask & (1 << bit) != 0))
 }
 
-/// The task an earlier submission of `id` by `caller` created, or a conflict when it was another request.
+/// The task an earlier submission of `id` by the node `caller` (its identity) created, or a conflict when it was another request.
 pub(crate) async fn replay(
     caller: &str,
     id: Uuid,

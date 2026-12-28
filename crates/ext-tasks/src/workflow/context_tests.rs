@@ -161,6 +161,7 @@ fn the_context_names_platform_and_boundaries() {
     let macos = context::render(&Facts {
         runner: Some(crate::runner::Runner {
             hint_node: Some("nick-vm".into()),
+            hint_id: None,
             vm_template: "macos-dev".into(),
         }),
         root: Some("apps/web/public".into()),

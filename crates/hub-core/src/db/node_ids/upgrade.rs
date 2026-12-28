@@ -1,17 +1,18 @@
 //! `2026_12_28_990000_node_ids`: gives every node an identity and moves every reference to it, and the way back for a
 //! release that does not stay (`hub_release::candidate`).
 //!
-//! A reference moves only when it can mean one node. A name names a node of today when a node has it and the record is
-//! not older than that node: an older one belongs to an earlier node of the same name. An idempotency scope or a
-//! hold's consumer names a node when its address and creation time are both that node's. What still decides something (a
-//! placement, a reservation, an open Operation) and names no such node fails the whole migration, which leaves the
-//! database as it was. What only records the past keeps the name it has, which no identity equals.
+//! A reference moves only when it can mean one node. A name names a node of today when a node has it and the reference was
+//! made since that node came: an older one belongs to an earlier node of the same name. A record that can change its node
+//! may be older than the node it names now, so other evidence of the assignment counts for it too ([`Moved`]). An
+//! idempotency scope or a hold's consumer names a node when its address and creation time are both that node's. What still
+//! decides something (a placement, a reservation, an open Operation) and names no such node fails the whole migration,
+//! which leaves the database as it was. What only records the past keeps the name it has, which no identity equals.
 
 use laravel::db::{AssertSqlSafe, Row, Transaction};
 use serde_json::Value;
 
 use super::{TARGETS, targets};
-use crate::db::{Result, hub_rename};
+use crate::db::{Result, hub_rename, replicas};
 use crate::node_id::NodeId;
 
 /// The migration's name in `migrations`.
@@ -23,8 +24,25 @@ struct Reference {
     column: &'static str,
     /// Whether the row still decides something, so that its node must be known.
     live: &'static str,
-    /// When the reference was made.
+    /// The earliest time the reference can be from. One to a node older than that is that node's.
     since: Option<&'static str>,
+    moved: Option<Moved>,
+}
+
+/// How to tell the node of a reference that its record may have got after it was made.
+struct Moved {
+    /// The Instance of the row, where it runs: its key leads to a node of today. `r` is the row.
+    instance: &'static str,
+    /// The latest time the reference can be from. One to a node younger than that is an earlier node's; for one in
+    /// between, today's node must be the only one that ever had the name.
+    until: Option<&'static str>,
+}
+
+impl Reference {
+    const fn moved(mut self, instance: &'static str, until: Option<&'static str>) -> Self {
+        self.moved = Some(Moved { instance, until });
+        self
+    }
 }
 
 const fn reference(
@@ -38,6 +56,7 @@ const fn reference(
         column,
         live,
         since,
+        moved: None,
     }
 }
 
@@ -61,7 +80,9 @@ const REFERENCES: [Reference; 22] = [
         "r.requester <> '' AND NOT EXISTS (SELECT 1 FROM vpn_peers p WHERE p.name = r.requester)",
         None,
     ),
-    reference("conn_environments", "node", ALWAYS, MADE),
+    // A transfer moves it with its Instance.
+    reference("conn_environments", "node", ALWAYS, MADE)
+        .moved("n.id = r.instance_id", Some("r.updated_at")),
     reference("conn_port_reservations", "node", ALWAYS, MADE),
     // A reservation counts only while its Operation runs.
     reference(
@@ -95,15 +116,31 @@ const REFERENCES: [Reference; 22] = [
         "runner_node",
         "r.status NOT IN ('completed', 'failed', 'cancelled')",
         MADE,
+    )
+    .moved(
+        "n.id = (SELECT b.instance_id FROM task_instances b WHERE b.task_id = r.id)",
+        Some("r.updated_at"),
     ),
     reference(
         "task_instances",
         "host",
         "r.slot_taken_at IS NOT NULL OR r.instance_id IS NOT NULL",
-        TASK_MADE,
+        Some(
+            "COALESCE(r.slot_taken_at, (SELECT t.created_at FROM tasks t WHERE t.id = r.task_id))",
+        ),
+    )
+    .moved("n.id = r.instance_id", None),
+    // A retry is recorded before it is due.
+    reference("task_retries", "node", TASK_OPEN, TASK_MADE).moved(
+        "n.id = (SELECT b.instance_id FROM task_instances b WHERE b.task_id = r.task_id)",
+        Some("r.next_at"),
     ),
-    reference("task_retries", "node", TASK_OPEN, TASK_MADE),
-    reference("task_start_failovers", "node", TASK_OPEN, TASK_MADE),
+    reference(
+        "task_start_failovers",
+        "node",
+        TASK_OPEN,
+        Some("r.failed_at"),
+    ),
     // What a node told before. It counts only when the same node tells it again.
     reference("conn_observations_taken", "node", "0", Some("r.taken_at")),
     // Who sent a draft before. A sender that is gone sends none again.
@@ -131,7 +168,9 @@ const NODES: &str = "CREATE TEMP TABLE identities (
         id TEXT NOT NULL PRIMARY KEY,
         name TEXT NOT NULL,
         scope TEXT,
-        created_at TEXT
+        created_at TEXT,
+        -- Whether an earlier node had the name: it left Operations from before this one.
+        reused INTEGER NOT NULL DEFAULT 0
     )";
 
 /// What `nodes` has besides its columns. [`undo`] leaves these out.
@@ -236,6 +275,26 @@ fn no_younger(since: Option<&str>) -> String {
     })
 }
 
+/// [`no_younger`] for `reference`, or what else shows that identity `i` is what it names.
+fn names(reference: &Reference) -> String {
+    let Reference {
+        column,
+        since: Some(since),
+        moved: Some(Moved { instance, until }),
+        ..
+    } = reference
+    else {
+        return no_younger(reference.since);
+    };
+    let until = until.map_or_else(String::new, |until| {
+        format!(" OR (julianday(i.created_at) <= julianday({until}) AND NOT i.reused)")
+    });
+    format!(
+        " AND (COALESCE(julianday(i.created_at) <= julianday({since}), 1)
+            OR EXISTS (SELECT 1 FROM instances n WHERE {instance} AND n.node = r.{column}){until})"
+    )
+}
+
 /// The condition that `r` is not what an earlier node left under a name the Hub's own node took since
 /// (`orbit-hub hub-rename`).
 fn not_former(table: &str) -> &'static str {
@@ -269,6 +328,12 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
             .statement()
             .await?;
     }
+    run(
+        tx,
+        "UPDATE identities SET reused = 1 WHERE EXISTS (SELECT 1 FROM operations o WHERE o.node = identities.name
+             AND o.kind <> 'node.add' AND julianday(o.created_at) < julianday(identities.created_at))",
+    )
+    .await?;
     let mut references = Vec::new();
     for reference in &REFERENCES {
         if has_table(tx, reference.table).await? {
@@ -283,7 +348,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
         let Reference { table, column, .. } = reference;
         let known = format!(
             "FROM identities i WHERE i.name = r.{column}{}{}",
-            no_younger(reference.since),
+            names(reference),
             not_former(table)
         );
         run(
@@ -310,6 +375,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
         .await?;
     }
     move_inputs(tx, Way::ToIds).await?;
+    move_replicas(tx, Way::ToIds).await?;
     rebuild(tx, Way::ToIds).await?;
     run(tx, "DROP TABLE identities").await
 }
@@ -320,14 +386,14 @@ async fn check(tx: &mut Transaction<'_>, reference: &Reference) -> Result<()> {
         table,
         column,
         live,
-        since,
+        ..
     } = reference;
     let unknown = texts(
         tx,
         format!(
             "SELECT r.{column} FROM {table} r WHERE r.{column} IS NOT NULL AND ({live})
                AND NOT EXISTS (SELECT 1 FROM identities i WHERE i.name = r.{column}{}) LIMIT 1",
-            no_younger(*since)
+            names(reference)
         ),
     )
     .await?;
@@ -436,6 +502,63 @@ async fn move_inputs(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
             }
         }
     }
+}
+
+/// Moves the source and destination in what replication made and has yet to remove, and in the key of a stage. A plan is
+/// as old as the Operation that is its generation. One that names no node of today keeps the name: what an earlier node
+/// has can no longer be removed there, and no other node is asked to.
+async fn move_replicas(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
+    let (from, to) = way.columns();
+    let made = match way {
+        Way::ToIds => no_younger(Some(
+            "(SELECT o.created_at FROM operations o WHERE o.id = ?2)",
+        )),
+        Way::ToNames => String::new(),
+    };
+    let node =
+        format!("SELECT i.{to} FROM identities i WHERE i.{from} = ?1 AND ?2 IS NOT NULL{made}");
+    let mut moved = Vec::new();
+    for row in rows(
+        tx,
+        "SELECT rowid, generation, staging, plan FROM instance_replica_resources ORDER BY rowid",
+    )
+    .await?
+    {
+        let (key, staging, plan): (String, bool, String) =
+            (row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
+        let resource = replicas::Recorded::read(&key, staging, &plan)?;
+        let mut plan = resource.plan.clone();
+        let generation = plan.generation.to_string();
+        let mut gone = false;
+        for end in [&mut plan.source, &mut plan.destination] {
+            gone |= tx
+                .query(AssertSqlSafe(format!(
+                    "SELECT NOT EXISTS (SELECT 1 FROM identities WHERE {from} = ?1 AND created_at IS NOT NULL)"
+                )))
+                .bind(&*end)
+                .scalar::<bool>()
+                .await?
+                .unwrap_or(true);
+            if let Some(found) = look_up(tx, node.clone(), end, &generation).await? {
+                *end = found;
+            }
+        }
+        if plan != resource.plan {
+            moved.push((gone, row.try_get::<i64>(0)?, resource.with(&plan)?));
+        }
+    }
+    // Two nodes can have had one name, and so one key for a stage. The one that is gone keeps its identity then, which the
+    // release before reads as a node it never meets.
+    moved.sort_by_key(|(gone, rowid, _)| (*gone, *rowid));
+    for (_, rowid, (key, plan)) in moved {
+        tx.query("UPDATE OR IGNORE instance_replica_resources SET generation = ?2, plan = ?3 WHERE rowid = ?1")
+            .bind(rowid)
+            .bind(key)
+            .bind(plan)
+            .statement()
+            .await?;
+    }
+    Ok(())
 }
 
 /// Each foreign key that leads to `nodes`, also through another table's key, as its table and column.
@@ -632,6 +755,7 @@ pub async fn undo(tx: &mut Transaction<'_>) -> Result<()> {
         .await?;
     }
     move_inputs(tx, Way::ToNames).await?;
+    move_replicas(tx, Way::ToNames).await?;
     rebuild(tx, Way::ToNames).await?;
     run(tx, "DROP TABLE identities").await
 }

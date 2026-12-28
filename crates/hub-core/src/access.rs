@@ -39,7 +39,10 @@ pub struct Caller {
 
 impl From<&Caller> for orbit_extension::Caller {
     fn from(caller: &Caller) -> Self {
-        Self::Node(caller.node.clone())
+        Self::Node {
+            id: caller.node_id.to_string(),
+            name: caller.node.clone(),
+        }
     }
 }
 

@@ -148,7 +148,8 @@ pub struct NewProofRecord<'a> {
 
 macro_rules! proof_columns {
     () => {
-        "operation_id, run_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), organization, installation_id, repository, \
+        "operation_id, run_id, COALESCE((SELECT name FROM nodes WHERE id = node), \
+         CASE phase WHEN 'cleaned' THEN (SELECT name FROM node_names WHERE id = node) END, node), organization, installation_id, repository, \
          repository_id, scale_set_name, runner_group_id, owner_name, scale_set_id, session_id, \
          runner_request_id, runner_name, container_name, image_alias, image_fingerprint, runner_id, \
          order_id, phase, hub_cleanup_verified, agent_cleanup_verified, quarantine_reason, \

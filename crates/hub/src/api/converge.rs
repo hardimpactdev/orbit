@@ -188,9 +188,8 @@ pub(crate) async fn admit_fleet(
     agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
     // Keep host adoption in the Conn Server worker, even on a retry or FIFO resume.
-    let mut input = json!({"nodes": names, "full": false, "agent_fleet": true});
-    let mut admitted =
-        admit_operation(state, MANY, input.clone(), names, None, false, None).await?;
+    let input = json!({"nodes": names, "full": false, "agent_fleet": true});
+    let mut admitted = admit_operation(state, MANY, input, names, None, false, None).await?;
     if let Some(pin) = agent_pin {
         if admitted.operation.status == db::Status::Running {
             let now = chrono::Utc::now();
@@ -206,14 +205,14 @@ pub(crate) async fn admit_fleet(
                 .await?;
             }
         } else {
-            // Persist the deferred pin in `operations.params` so a restart while queued preserves it.
-            input["deferred_agent_pin"] = json!(pin);
-            db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")?
+            // Persist the deferred pin in `operations.params` so a restart while queued preserves it. It joins what is
+            // stored, which names the nodes by their identities.
+            db::sql("UPDATE operations SET params = json_set(params, '$.deferred_agent_pin', json(?2)) WHERE id = ?1")?
                 .bind(admitted.operation.id.to_string())
-                .bind(input.to_string())
+                .bind(json!(pin).to_string())
                 .update()
                 .await?;
-            admitted.operation.input = input;
+            admitted.operation.input["deferred_agent_pin"] = json!(pin);
             admitted.deferred_agent_pin = Some(pin);
         }
     }

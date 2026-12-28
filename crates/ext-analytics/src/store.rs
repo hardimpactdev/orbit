@@ -23,8 +23,10 @@ pub(super) struct Runtime {
     pub clickhouse_password: Secret,
 }
 
+/// A placement whose node is gone shows its identity, which is no node's name, so no node that takes the name later is
+/// taken for it.
 pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
-    db.query("SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node), domain, deployment, route_id FROM analytics_stack WHERE id = 1")
+    db.query("SELECT COALESCE((SELECT name FROM nodes WHERE id = node), node), domain, deployment, route_id FROM analytics_stack WHERE id = 1")
         .select_one()
         .await
         .map_err(|_| storage_error())?

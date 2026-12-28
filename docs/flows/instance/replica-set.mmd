@@ -123,6 +123,7 @@ sequenceDiagram
       G->>D: After completion or Hub restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned temporary resources
       %%> Run cleanup orders for the same Node and generation one at a time. Other Nodes and generations can proceed in parallel.
+      %%> A record is the Node's it was made for. A renamed Node is still asked, by its current name. Another Node that takes the name is asked for nothing, and the record of a Node that is gone stays.
       opt No enabled destination of this source and no open transfer of the default
         G->>S: Claim the source stage, check again and remove the shared inner source stage
         %%> The agent refuses while a generation holds the stage or Incus still works on it. After a Hub binary rollback an older Hub keeps this record, sends nothing for it and cleans up everything else.

@@ -227,9 +227,12 @@ pub struct HostSlotOccupancy {
     pub quarantined_slots: usize,
 }
 
+// An order goes to the node by its name. One that is gone keeps its identity until the record is cleaned, so what it has
+// to clean up is never asked of a node that took its name.
 macro_rules! set_columns {
     () => {
-        "id, COALESCE((SELECT name FROM node_names WHERE id = node), node), organization, organization_id, installation_id, repository, repository_id, \
+        "id, COALESCE((SELECT name FROM nodes WHERE id = node), \
+         CASE phase WHEN 'cleaned' THEN (SELECT name FROM node_names WHERE id = node) END, node), organization, organization_id, installation_id, repository, repository_id, \
          scale_set_name, runner_group_id, owner_name, scale_set_id, session_id, phase, \
          quarantine_reason, created_at, updated_at"
     };
@@ -237,7 +240,8 @@ macro_rules! set_columns {
 
 macro_rules! assignment_columns {
     () => {
-        "operation_id, run_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), host_slot, set_record_id, organization, organization_id, \
+        "operation_id, run_id, COALESCE((SELECT name FROM nodes WHERE id = node), \
+         CASE phase WHEN 'cleaned' THEN (SELECT name FROM node_names WHERE id = node) END, node), host_slot, set_record_id, organization, organization_id, \
          installation_id, repository, repository_id, scale_set_name, runner_group_id, \
          workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, \
          scale_set_id, runner_request_id, queue_job_id, runner_name, runner_id, order_id, \
@@ -1088,4 +1092,48 @@ pub async fn list_uncleaned_assignments() -> Result<Vec<AssignmentSummary>> {
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::ensure_node;
+
+    /// What a node that is gone has to clean up is no node's that takes its name. Once it is over, people read the name.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_uncleaned_set_is_no_other_node_s_that_takes_the_name() {
+        ensure_node("nick").await;
+        let node = crate::db::node_ids::require("nick").await.unwrap();
+        let id = Uuid::new_v4();
+        insert_set(
+            &NewSetRecord {
+                id,
+                node: "nick",
+                organization: "acme",
+                organization_id: 1,
+                installation_id: 1,
+                repository: "acme/shop",
+                repository_id: 1,
+                scale_set_name: "set",
+                runner_group_id: 1,
+                owner_name: "set",
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let named = async || get_set(id).await.unwrap().unwrap().node;
+        assert_eq!(named().await, "nick");
+        sql("DELETE FROM nodes WHERE name = 'nick'")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        ensure_node("nick").await;
+        assert_eq!(named().await, node.to_string());
+        set_set_phase(id, SetPhase::Cleaned, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(named().await, "nick");
+    }
 }

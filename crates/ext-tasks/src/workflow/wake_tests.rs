@@ -620,6 +620,7 @@ impl Host for Fake {
         let online = !*self.node_offline.lock().unwrap();
         Box::pin(async move {
             Ok(Some(NodeFacts {
+                id: orbit_extension::testing::node_id(&name),
                 name,
                 platform: if mac { "macos" } else { "linux" }.into(),
                 online,
@@ -2972,7 +2973,7 @@ async fn answered(response: axum::response::Response) -> Uuid {
 }
 
 fn operator() -> orbit_extension::Caller {
-    orbit_extension::Caller::Node("operator".into())
+    orbit_extension::testing::caller("operator")
 }
 
 fn explicit(request: Uuid) -> wake::Input {
@@ -4630,7 +4631,7 @@ async fn task_wake_alone_resumes_nothing_and_replays_by_request_id(_app: Applica
     // Read access alone never wakes: a caller without Hub access is refused before anything is recorded.
     let refused = wake::explicit(
         Arc::clone(&host),
-        &orbit_extension::Caller::Node("reader".into()),
+        &orbit_extension::testing::caller("reader"),
         group.id,
         explicit(Uuid::new_v4()),
     )

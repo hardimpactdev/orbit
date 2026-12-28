@@ -47,29 +47,20 @@ pub(super) async fn enable(
         .ok_or_else(|| Refusal::new(422, "validation.failed", "Provide a node name."))?;
     let lock = host.try_lock(SLUG, LOCK)?;
     let db = host.database()?;
-    let placement = match store::stack(&db).await? {
-        Some(placement) if placement.node == input.node => placement,
-        Some(_) => {
-            return Err(Refusal::conflict(
-                "metrics.node_changed",
-                "Run metrics:disable before selecting another node.",
-            ));
-        }
-        None => store::Stack {
-            node: input.node,
-            domain: format!("metrics.{}", host.domain_suffix()),
-            deployment: Uuid::new_v4().simple().to_string(),
-            route_id: None,
-            readiness: store::Readiness::Initializing,
-        },
-    };
-    let node = host.node(&placement.node).await?.ok_or_else(|| {
-        Refusal::new(
-            404,
-            "not_found",
-            format!("Node {} not found.", placement.node),
-        )
-    })?;
+    let placed = store::stack(&db).await?;
+    if placed
+        .as_ref()
+        .is_some_and(|placed| placed.node != input.node)
+    {
+        return Err(Refusal::conflict(
+            "metrics.node_changed",
+            "Run metrics:disable before selecting another node.",
+        ));
+    }
+    let node = host
+        .node(&input.node)
+        .await?
+        .ok_or_else(|| Refusal::new(404, "not_found", format!("Node {} not found.", input.node)))?;
     if node.platform != "linux" || !node.online || !node.wireguard_peer || !node.serves_routes {
         return Err(Refusal::conflict(
             "metrics.node_unavailable",
@@ -82,6 +73,14 @@ pub(super) async fn enable(
             "Configure the Hub's WireGuard HTTP address.",
         )
     })?;
+    let placement = placed.unwrap_or_else(|| store::Stack {
+        node_id: node.id,
+        node: node.name,
+        domain: format!("metrics.{}", host.domain_suffix()),
+        deployment: Uuid::new_v4().simple().to_string(),
+        route_id: None,
+        readiness: store::Readiness::Initializing,
+    });
     stack::route(&*host, &placement).await?;
 
     let job_host = host.clone();
@@ -191,7 +190,7 @@ pub(super) async fn authorize(
         let db = host.database()?;
         let placement = store::stack(&db).await?.ok_or_else(denied)?;
         // Caddy overwrites this header. Only the authenticated node hosting Grafana can attest to it.
-        if caller.node() != Some(placement.node.as_str()) || peers.next().is_some() {
+        if caller.node_id() != Some(placement.node_id.as_str()) || peers.next().is_some() {
             return Err(denied());
         }
         let address: IpAddr = peer
@@ -250,8 +249,8 @@ impl TargetGroup {
     }
 }
 
-fn require_scraper(caller: Option<&Extension<Caller>>, node: &str) -> HostResult<()> {
-    if caller.and_then(|caller| caller.node()) != Some(node) {
+fn require_scraper(caller: Option<&Extension<Caller>>, placement: &store::Stack) -> HostResult<()> {
+    if caller.and_then(|caller| caller.node_id()) != Some(&placement.node_id) {
         return Err(scraper_required());
     }
     Ok(())
@@ -275,7 +274,7 @@ pub(super) async fn discovery(
     let db = host.database()?;
     let mut groups = Vec::new();
     if let Some(placement) = store::stack(&db).await? {
-        require_scraper(caller.as_ref(), &placement.node)?;
+        require_scraper(caller.as_ref(), &placement)?;
         let hub = host.node_http_address();
         let scraper = host
             .node(&placement.node)
@@ -406,7 +405,7 @@ pub(super) async fn task_insights(
         let placement = store::stack(&db).await?;
         if placement
             .as_ref()
-            .is_none_or(|stack| caller.node() != Some(stack.node.as_str()))
+            .is_none_or(|stack| caller.node_id() != Some(stack.node_id.as_str()))
         {
             return Err(scraper_required());
         }

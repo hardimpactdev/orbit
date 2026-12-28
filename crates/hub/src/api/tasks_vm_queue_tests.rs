@@ -882,3 +882,111 @@ async fn release_during_spillover_redrains_after_the_second_mac_refuses(app: App
 
 #[path = "tasks_provider_template_tests.rs"]
 mod provider_template;
+
+/// A runner's hint names the Mac it was set to. While that Mac is renamed the hint stays, and a Mac that takes its name
+/// is no choice until someone sets the runner again.
+#[laravel::test(app = mac_app)]
+async fn a_runner_hint_follows_its_mac_and_not_its_name(app: Application) {
+    let (s, project) = fixture(&app).await;
+    let hinted = async || -> Vec<Option<String>> {
+        db::sql(
+            "SELECT node FROM task_project_runners
+             UNION ALL SELECT runner_node FROM tasks WHERE runner_template IS NOT NULL",
+        )
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get(0).unwrap())
+        .collect()
+    };
+    let inherited = todo(&s, project, json!({})).await;
+    let own = todo(&s, project, json!({"runner": runner(MAC, "mac-other")})).await;
+    let mac = db::node_ids::require(MAC).await.unwrap().to_string();
+    assert_eq!(hinted().await, vec![Some(mac.clone()); 2]);
+
+    let rename = async |from: &str, to: &str| {
+        db::sql("UPDATE nodes SET name = ?2 WHERE name = ?1")
+            .unwrap()
+            .bind(from)
+            .bind(to)
+            .update()
+            .await
+            .unwrap();
+    };
+    rename(MAC, "nick-renamed").await;
+    let (_, shown) = call(&s, Method::GET, "/api/v1/projects/shop", None).await;
+    assert_eq!(shown["data"]["task_runner"]["node"], "nick-renamed");
+    for (task, title) in [(&inherited, "One"), (&own, "Two")] {
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            &format!("{T}/{}", task["id"]),
+            Some(json!({"title": title, "status": "backlog"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(hinted().await, vec![Some(mac.clone()); 2]);
+    rename("nick-renamed", MAC).await;
+
+    // The Mac is gone and another one has its name. It takes no pooled work and lists no template, so only a hint could
+    // choose it.
+    db::sql("DELETE FROM nodes WHERE name = ?1")
+        .unwrap()
+        .bind(MAC)
+        .delete()
+        .await
+        .unwrap();
+    node(&s, MAC, "macos", true).await;
+    let other = db::node_ids::require(MAC).await.unwrap().to_string();
+    assert_ne!(other, mac);
+    for task in [&inherited, &own] {
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            &format!("{T}/{}", task["id"]),
+            Some(json!({"title": "Three"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = task["id"].as_i64().unwrap();
+        db::sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .update()
+            .await
+            .unwrap();
+        let (status, body) = start(&s, task).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["details"]["node"], MAC, "{body}");
+        // The same start in the queue: a Mac that comes online drains it.
+        db::sql(
+            "INSERT INTO task_instances (task_id, name, queued_at, start_requested_at, waiting_code)
+             VALUES (?1, 'task-hint-' || ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?2)",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(INSTANCE_VM_LIMIT_REACHED)
+        .statement()
+        .await
+        .unwrap();
+    }
+    assert_eq!(hinted().await, vec![Some(mac.clone()); 2]);
+    orbit_hub_core::extensions::vm_capacity_raised(MAC)
+        .await
+        .unwrap();
+    crate::api::tests::admission_signals_settled(&app).await;
+    crate::extensions::settle_background().await;
+    assert_eq!(slots().await, 0);
+    assert!(creates(&s).is_empty());
+
+    // Someone chooses the new Mac.
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::extensions::settle_background().await;
+    created(&s, 1).await;
+    assert_eq!(slots().await, 1);
+    assert_eq!(hinted().await, [Some(other), Some(mac)]);
+}

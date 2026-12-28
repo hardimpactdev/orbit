@@ -1565,6 +1565,7 @@ mod tests {
 
     fn mac(name: &str) -> orbit_extension::NodeFacts {
         orbit_extension::NodeFacts {
+            id: orbit_extension::testing::node_id(name),
             name: name.into(),
             platform: "macos".into(),
             online: true,
@@ -1590,7 +1591,7 @@ mod tests {
     ) {
         store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
             .unwrap().statement().await.unwrap();
-        let runner = crate::runner::Runner::from_columns(None, Some("base".into())).unwrap();
+        let runner = crate::runner::Runner::from_columns(None, None, Some("base".into())).unwrap();
         let mut nodes = [mac("studio"), mac("nick")];
         for node in &mut nodes {
             node.task_instances = Some(true);
@@ -1634,11 +1635,18 @@ mod tests {
             requested(1).await,
         ];
 
-        let runner =
-            crate::runner::Runner::from_columns(Some("nick".into()), Some("base".into())).unwrap();
-        let other_runner =
-            crate::runner::Runner::from_columns(Some("studio".into()), Some("other".into()))
-                .unwrap();
+        let runner = crate::runner::Runner::from_columns(
+            Some(orbit_extension::testing::node_id("nick")),
+            Some("nick".into()),
+            Some("base".into()),
+        )
+        .unwrap();
+        let other_runner = crate::runner::Runner::from_columns(
+            Some(orbit_extension::testing::node_id("studio")),
+            Some("studio".into()),
+            Some("other".into()),
+        )
+        .unwrap();
         store::sql("INSERT INTO task_project_runners VALUES (1, (SELECT id FROM nodes WHERE name = 'nick'), 'base')")
             .unwrap()
             .statement()

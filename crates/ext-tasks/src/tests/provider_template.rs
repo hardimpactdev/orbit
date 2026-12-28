@@ -21,7 +21,7 @@ async fn fixture() -> NodeFacts {
 }
 
 fn runner() -> runner::Runner {
-    runner::Runner::from_columns(None, Some("base".into())).unwrap()
+    runner::Runner::from_columns(None, None, Some("base".into())).unwrap()
 }
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -71,8 +71,12 @@ async fn requested_on(node: Option<&str>, template: &str) -> (i64, runner::Runne
         .statement()
         .await
         .unwrap();
-    let runner =
-        runner::Runner::from_columns(node.map(str::to_owned), Some(template.to_owned())).unwrap();
+    let runner = runner::Runner::from_columns(
+        node.map(orbit_extension::testing::node_id),
+        node.map(str::to_owned),
+        Some(template.to_owned()),
+    )
+    .unwrap();
     (task, runner)
 }
 
@@ -230,6 +234,7 @@ async fn park(task: i64) {
 async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: Application) {
     let node = fixture().await;
     let other = NodeFacts {
+        id: orbit_extension::testing::node_id("studio"),
         name: "studio".into(),
         ..node.clone()
     };
@@ -315,7 +320,7 @@ async fn provider_template_not_verified_for_the_approved_set_only_waits_for_its_
     settle("refresh", "failed").await;
     assert_eq!(next(nodes).await, None);
 
-    let runner = runner::Runner::from_columns(None, Some("base".into())).unwrap();
+    let runner = runner::Runner::from_columns(None, None, Some("base".into())).unwrap();
     assert!(
         runner
             .waits_for(nodes)
@@ -425,6 +430,7 @@ async fn provider_template_withdrawn_on_two_macs_refreshes_the_free_one_beside_a
         ..fixture().await
     };
     let other = NodeFacts {
+        id: orbit_extension::testing::node_id("mini"),
         name: "mini".into(),
         ..withdrawn.clone()
     };
@@ -478,6 +484,7 @@ async fn provider_template_oldest_refresh_takes_a_shared_turn_whoever_checks_fir
 ) {
     let node = fixture().await;
     let mac = |name: &str| NodeFacts {
+        id: orbit_extension::testing::node_id(name),
         name: name.into(),
         ..node.clone()
     };
@@ -504,6 +511,7 @@ async fn provider_template_oldest_refresh_takes_a_shared_turn_whoever_checks_fir
 async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_app: Application) {
     let node = fixture().await;
     let studio = NodeFacts {
+        id: orbit_extension::testing::node_id("studio"),
         name: "studio".into(),
         vm_templates: vec!["other".into()],
         ..node.clone()
@@ -531,6 +539,7 @@ async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_ap
 async fn provider_template_yields_only_shared_work_while_another_mac_is_held(_app: Application) {
     let node = fixture().await;
     let studio = NodeFacts {
+        id: orbit_extension::testing::node_id("studio"),
         name: "studio".into(),
         vm_templates: vec!["base".into(), "other".into()],
         max_concurrent_vms: 2,

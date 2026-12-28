@@ -1570,7 +1570,8 @@ pub struct OperationSummary {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-/// A filter by node also finds what a node that is gone did under that name.
+/// A filter by node finds what the node that has the name now did, and only that. When no node has it, it finds what the
+/// ones that are gone did under it.
 ///
 /// Newest first, without input and result (see [`OperationSummary`]); the rowid backs list cursors.
 pub async fn list_operations(
@@ -1580,7 +1581,10 @@ pub async fn list_operations(
     sql(
         "SELECT rowid, id, COALESCE((SELECT name FROM node_names WHERE id = node), node), kind, status, error, created_at, finished_at, error_code
          FROM operations
-         WHERE (?1 IS NULL OR node = ?1 OR node IN (SELECT id FROM node_names WHERE name = ?1)) AND (?2 IS NULL OR kind = ?2)
+         WHERE (?1 IS NULL
+             OR node = (SELECT id FROM nodes WHERE name = ?1)
+             OR (NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
+                 AND (node = ?1 OR node IN (SELECT id FROM former_nodes WHERE name = ?1)))) AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
          ORDER BY rowid DESC LIMIT ?5",
     )?

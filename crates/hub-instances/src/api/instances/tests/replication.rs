@@ -2239,7 +2239,7 @@ async fn replication_missing_row_retires_stages_only_after_the_transfer_ends(app
     let (id, _, _) = nested_fixture(&s).await;
     let pending = replicas::pending().await.unwrap();
     assert!(!pending.iter().any(|r| r.stage.is_some()));
-    let plan = &pending.iter().find(|r| r.staging).unwrap().plan;
+    let plan = &pending.iter().find(|r| r.staging).unwrap().recorded;
     assert!(!replicas::stage_retired(plan, Stage::Inner).await.unwrap());
 
     let mut op = crate::operations::record(
@@ -2301,7 +2301,7 @@ async fn replication_replacing_the_default_retires_only_the_old_pair(app: Applic
     assert_eq!(stages.len(), 2);
     assert!(stages.iter().all(|r| r.plan.instance_id == old as u64));
     assert!(
-        replicas::stage_retired(&stages[0].plan, Stage::Inner)
+        replicas::stage_retired(&stages[0].recorded, Stage::Inner)
             .await
             .unwrap()
     );
@@ -2309,15 +2309,19 @@ async fn replication_replacing_the_default_retires_only_the_old_pair(app: Applic
         .iter()
         .find(|r| r.plan.instance_id == new as u64)
         .unwrap();
-    for (plan, retired) in [(&stages[0].plan, true), (&active.plan, false)] {
-        replicas::track_stage(plan, Stage::Source).await.unwrap();
+    for (resource, retired) in [(stages[0], true), (active, false)] {
+        replicas::track_stage(&resource.plan, Stage::Source)
+            .await
+            .unwrap();
         assert_eq!(
-            replicas::stage_retired(plan, Stage::Source).await.unwrap(),
+            replicas::stage_retired(&resource.recorded, Stage::Source)
+                .await
+                .unwrap(),
             retired
         );
     }
     assert!(
-        !replicas::stage_retired(&active.plan, Stage::Inner)
+        !replicas::stage_retired(&active.recorded, Stage::Inner)
             .await
             .unwrap()
     );
@@ -2337,7 +2341,9 @@ async fn replica_root_cleanup_requires_a_terminal_transfer_and_root_receipt(app:
     agent.wait_for_held_receipt().await;
     let pull = agent.runs().pop().unwrap().params;
     assert_eq!(pull["action"]["step"], "pull_root_refresh");
-    let plan = serde_json::from_value(pull["plan"].clone()).unwrap();
+    let plan = replicas::recorded(&serde_json::from_value(pull["plan"].clone()).unwrap())
+        .await
+        .unwrap();
     let count = db::sql("SELECT count(*) FROM instance_replica_resources WHERE generation GLOB 'root-stage:*' AND staging=0").unwrap().scalar::<i64>().await.unwrap();
     assert_eq!(count, Some(1));
     assert!(!replicas::stage_retired(&plan, Stage::Root).await.unwrap());
@@ -2366,7 +2372,7 @@ async fn replica_root_stage_survives_enabled_intent_and_retires_on_node_cascade(
     assert_eq!(result["status"], "succeeded");
     assert_replica_timings(&result["result"], false);
     let pending = replicas::pending().await.unwrap();
-    let plan = &pending.iter().find(|r| r.staging).unwrap().plan;
+    let plan = &pending.iter().find(|r| r.staging).unwrap().recorded;
     assert!(!replicas::stage_retired(plan, Stage::Root).await.unwrap());
     clusters::remove_member(cluster, "remote", Utc::now())
         .await
@@ -2440,6 +2446,12 @@ async fn replica_move_retires_only_the_old_source_after_the_new_transfer(app: Ap
     // Each source has its own shared stage. The old one waits for the transfer from the new one.
     for plan in [&old, &new] {
         replicas::track_stage(plan, Stage::Source).await.unwrap();
+    }
+    let [old, new] = [
+        replicas::recorded(&old).await.unwrap(),
+        replicas::recorded(&new).await.unwrap(),
+    ];
+    for plan in [&old, &new] {
         assert!(!replicas::stage_retired(plan, Stage::Source).await.unwrap());
     }
     assert!(!replicas::stage_retired(&old, Stage::Root).await.unwrap());
@@ -2837,4 +2849,77 @@ async fn an_app_dev_relocation_freezes_new_placements_on_its_nodes(app: Applicat
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+}
+
+/// What a disabled replica left on a node that was offline is that node's to remove. Another node that takes the name is
+/// asked for nothing, and what an enabled replica uses stays through a rename of its source.
+#[laravel::test(app=replica_app)]
+async fn replica_cleanup_follows_its_node_and_not_its_name(app: Application) {
+    use crate::{db::replicas, operations::replicas::cleanup};
+    let rename = async |from: &str, to: &str| {
+        db::sql("UPDATE nodes SET name = ?2 WHERE name = ?1")
+            .unwrap()
+            .bind(from)
+            .bind(to)
+            .update()
+            .await
+            .unwrap();
+    };
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    idb::set_seed(id, "seed-0000005", "0000005", Utc::now())
+        .await
+        .unwrap();
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    while cleanup(&s).await.unwrap() {}
+    assert!(replicas::pending().await.unwrap().is_empty());
+    let agent = s.bus.agent().unwrap();
+    let sent = agent.runs().len();
+
+    // Renamed, as `orbit-hub hub-rename` does with its own node: every stage is still in use.
+    rename("dev", "dev-renamed").await;
+    assert!(replicas::pending().await.unwrap().is_empty());
+    assert!(!cleanup(&s).await.unwrap());
+    assert_eq!(agent.runs().len(), sent);
+    rename("dev-renamed", "dev").await;
+
+    s.presence.forget("remote");
+    let disable = set(&s, id, "remote", false).await;
+    assert_eq!(done(&s, &disable).await["status"], "succeeded");
+    assert!(cleanup(&s).await.unwrap());
+    let left = replicas::pending().await.unwrap().len();
+    assert!(left > 0);
+    let sent = agent.runs().len();
+
+    // Under another name it is still asked for all of it.
+    rename("remote", "moved").await;
+    let named: Vec<_> = replicas::pending()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.plan.source.clone(), r.plan.destination.clone()))
+        .collect();
+    assert_eq!(named, vec![("dev".to_owned(), "moved".to_owned()); left]);
+    rename("moved", "remote").await;
+
+    // Another node takes the name, is online and has the same role.
+    clusters::remove_member(cluster, "remote", Utc::now())
+        .await
+        .unwrap();
+    db::sql("DELETE FROM nodes WHERE name='remote'")
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    db::insert_node("remote", "10.44.0.17", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    crate::presence::test_seen("remote", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    assert!(s.presence.is_online("remote"));
+    cleanup(&s).await.unwrap();
+    assert_eq!(agent.runs().len(), sent, "the other node is sent nothing");
+    assert_eq!(replicas::pending().await.unwrap().len(), left);
 }

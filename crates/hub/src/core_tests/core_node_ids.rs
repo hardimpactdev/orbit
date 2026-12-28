@@ -14,6 +14,13 @@ use crate::app;
 const AT: &str = "2026-12-18 00:00:00+00:00";
 const BEFORE: &str = "2026-12-17 00:00:00+00:00";
 
+/// What replication made and has yet to remove, as its source and its destination are named.
+fn replica_plan(source: &str, destination: &str) -> String {
+    format!(
+        r#"{{"generation":"0190a000-0000-4000-8000-000000000042","source":"{source}","destination":"{destination}","instance_id":42,"snapshot":"seed-abc1234","source_ip":"192.168.10.1","destination_ip":null,"port":8444,"nested":null}}"#
+    )
+}
+
 /// Every column without a foreign key that names a node, other than the activity log.
 const PLAIN: [(&str, &str); 22] = [
     ("analytics_runtime", "node"),
@@ -225,8 +232,12 @@ fn former(path: &Path) {
                 VALUES ('10.44.0.5 {AT} instance 7', 'k', 'f', 'e', 'c', '{AT}');
              INSERT INTO activities (request_id, command, method, path, status, caller_node, target_node, created_at)
                 VALUES ('r', 'c', 'GET', '/', 'ok', 'n1', 'n1', '{AT}');
+             INSERT INTO instance_replica_resources (generation, staging, plan) VALUES
+                ('0190a000-0000-4000-8000-000000000042', 1, '{plan}'),
+                ('root-stage:[42,\"n1\",\"n2\"]', 0, '{plan}');
              UPDATE sqlite_sequence SET seq = 90 WHERE name = 'tools';
-             PRAGMA journal_mode = DELETE;"
+             PRAGMA journal_mode = DELETE;",
+            plan = replica_plan("n1", "n2"),
         ))
         .unwrap();
         assert!(texts(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
@@ -360,6 +371,17 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
             format!("former-instance 10.44.0.5 {BEFORE} instance 42"),
             format!("no-instance 10.44.0.5 {AT} instance x"),
             "hub hub".into(),
+        ]
+    );
+    let plan = replica_plan(&n1, &n2);
+    assert_eq!(
+        texts(
+            &db,
+            "SELECT generation || ' ' || plan FROM instance_replica_resources ORDER BY rowid"
+        ),
+        [
+            format!("0190a000-0000-4000-8000-000000000042 {plan}"),
+            format!("root-stage:[42,\"{n1}\",\"{n2}\"] {plan}"),
         ]
     );
     assert_eq!(
@@ -501,6 +523,116 @@ fn a_reference_that_means_no_single_node_stops_the_upgrade() {
             assert!(refused.contains(reason), "{statement}: {refused}");
             assert_eq!(contents(&db), before, "{statement}");
         }
+    }
+}
+
+/// A node `new` that came after every record of [`former`]. No node is being removed: nothing moves off one that is.
+const NEW: &str = "DELETE FROM node_removals;
+    INSERT INTO nodes (name, host, created_at) VALUES ('new', 'h', '2026-12-20 00:00:00+00:00');";
+
+/// A Conn Server that moved with its Instance, and a task that got its Mac later, are older than their node. What shows
+/// that they were assigned to it since moves them.
+#[test]
+fn a_record_that_moved_to_a_younger_node_follows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (number, (moved, records)) in [
+        // As a transfer leaves the two, and by the Instance alone.
+        (
+            "UPDATE instances SET node = 'new', updated_at = '2026-12-21 00:00:00+00:00';
+             UPDATE conn_environments SET node = 'new', updated_at = '2026-12-21 00:00:00+00:00';",
+            &["conn_environments.node"][..],
+        ),
+        (
+            "UPDATE instances SET node = 'new'; UPDATE conn_environments SET node = 'new';",
+            &["conn_environments.node"],
+        ),
+        // As task:update, a slot, a retry and a failed copy leave a task from before the node.
+        (
+            "UPDATE tasks SET runner_node = 'new', updated_at = '2026-12-21 00:00:00+00:00';
+             UPDATE task_instances SET host = 'new', slot_taken_at = '2026-12-21 00:00:00+00:00';
+             UPDATE task_retries SET node = 'new', next_at = '2026-12-21 00:00:00+00:00';
+             UPDATE task_start_failovers SET node = 'new', failed_at = '2026-12-21 00:00:00+00:00';",
+            &[
+                "tasks.runner_node",
+                "task_instances.host",
+                "task_retries.node",
+                "task_start_failovers.node",
+            ],
+        ),
+        // The task's Instance runs there, also when an earlier node had the name.
+        (
+            "UPDATE instances SET node = 'new';
+             UPDATE conn_environments SET node = 'new';
+             UPDATE tasks SET runner_node = 'new';
+             UPDATE task_instances SET host = 'new', instance_id = (SELECT id FROM instances);
+             UPDATE task_retries SET node = 'new';
+             INSERT INTO operations (id, node, kind, params, status, created_at)
+                VALUES ('removed', 'new', 'node.remove', '{}', 'succeeded', '2026-12-19 00:00:00+00:00');",
+            &[
+                "conn_environments.node",
+                "tasks.runner_node",
+                "task_instances.host",
+                "task_retries.node",
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{number}.db"));
+        former(&path);
+        let db = open(&path);
+        db.execute_batch(&format!("{NEW}{moved}")).unwrap();
+        start(&path).unwrap();
+        let new = texts(&db, "SELECT id FROM nodes WHERE name = 'new'");
+        for record in records {
+            let (table, column) = record.split_once('.').unwrap();
+            assert_eq!(
+                texts(&db, &format!("SELECT {column} FROM {table}")),
+                new,
+                "{record}: {moved}"
+            );
+        }
+        let upgraded = contents(&db);
+        start(&path).unwrap();
+        assert_eq!(contents(&db), upgraded, "a restart changes nothing");
+    }
+}
+
+/// Nothing shows that these came after the node: they are from before it, or another node had the name.
+#[test]
+fn a_record_from_before_a_younger_node_stops_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    for (number, (statement, record)) in [
+        ("UPDATE conn_environments SET node = 'new';", "conn_environments.node"),
+        ("UPDATE tasks SET runner_node = 'new';", "tasks.runner_node"),
+        (
+            "UPDATE task_instances SET host = 'new', slot_taken_at = '2026-12-19 00:00:00+00:00';",
+            "task_instances.host",
+        ),
+        ("UPDATE task_retries SET node = 'new';", "task_retries.node"),
+        ("UPDATE task_start_failovers SET node = 'new';", "task_start_failovers.node"),
+        (
+            "UPDATE tasks SET runner_node = 'new', updated_at = '2026-12-21 00:00:00+00:00';
+             INSERT INTO operations (id, node, kind, params, status, created_at)
+                VALUES ('removed', 'new', 'node.remove', '{}', 'succeeded', '2026-12-19 00:00:00+00:00');",
+            "tasks.runner_node",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{number}.db"));
+        former(&path);
+        let db = open(&path);
+        db.execute_batch(&format!("{NEW}{statement}")).unwrap();
+        let before = contents(&db);
+        let refused = start(&path).unwrap_err();
+        assert!(
+            refused.contains(&format!("{record} names node \"new\"")),
+            "{statement}: {refused}"
+        );
+        assert_eq!(contents(&db), before, "{statement}");
     }
 }
 

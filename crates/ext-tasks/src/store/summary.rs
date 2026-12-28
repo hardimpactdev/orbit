@@ -142,7 +142,7 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
         load_details(&ids, &mut page).await?;
     }
     let rows = sql(
-        "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node), r.vm_template
+        "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, r.node, COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node), r.vm_template
          FROM projects p
          LEFT JOIN task_project_checks c ON c.project_id = p.id
          LEFT JOIN task_project_execution e ON e.project_id = p.id
@@ -166,7 +166,11 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
                         .map(str::parse)
                         .transpose()
                         .map_err(laravel::Error::msg)?,
-                    runner: runner::Runner::from_columns(row.try_get(7)?, row.try_get(8)?),
+                    runner: runner::Runner::from_columns(
+                        row.try_get(7)?,
+                        row.try_get(8)?,
+                        row.try_get(9)?,
+                    ),
                 },
             },
         );
@@ -266,7 +270,7 @@ async fn load_details(ids: &str, page: &mut Page) -> Result<()> {
         details.entry(id).or_default().review = review;
     }
     let rows = sql(
-        "SELECT t.task_id, (SELECT name FROM nodes WHERE id = i.node), v.template
+        "SELECT t.task_id, i.node, (SELECT name FROM nodes WHERE id = i.node), v.template
          FROM task_instances t JOIN instances i ON i.id = t.instance_id
          LEFT JOIN instance_vm_templates v ON v.instance_id = i.id
          WHERE t.task_id IN (SELECT value FROM json_each(?1))",
@@ -276,7 +280,7 @@ async fn load_details(ids: &str, page: &mut Page) -> Result<()> {
     .await?;
     for row in rows {
         details.entry(row.try_get(0)?).or_default().runner =
-            Runner::from_columns(row.try_get(1)?, row.try_get(2)?);
+            Runner::from_columns(row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
     }
     for (id, details) in details {
         page.tasks.entry(id).or_default().details = details;

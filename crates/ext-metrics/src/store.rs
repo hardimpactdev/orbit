@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(super) struct Stack {
+    /// The node it was placed on. A first deployment that did not finish leaves the record, and nothing that keeps the
+    /// node, so the node can be gone: only this identity tells whether a peer is the one that was chosen.
+    pub node_id: String,
+    /// What the node is called now, or its identity once it is gone, which is no node's name.
     pub node: String,
     pub domain: String,
     pub deployment: String,
@@ -145,7 +149,7 @@ pub(super) struct Credentials {
 }
 
 pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
-    db.query("SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node), domain, deployment, route_id, readiness FROM metrics_stack")
+    db.query("SELECT COALESCE((SELECT name FROM nodes WHERE id = node), node), domain, deployment, route_id, readiness, node FROM metrics_stack")
         .select_one()
         .await
         .map_err(|_| storage_error())?
@@ -165,14 +169,15 @@ pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
                     "ready" => Readiness::Ready,
                     _ => return Err(storage_error()),
                 },
+                node_id: row.try_get(5).map_err(|_| storage_error())?,
             })
         })
         .transpose()
 }
 
 pub(super) async fn place(db: &Connection, stack: &Stack) -> HostResult<()> {
-    db.query("INSERT INTO metrics_stack (id, node, domain, deployment, readiness) VALUES (1, (SELECT id FROM nodes WHERE name = ?1), ?2, ?3, 'initializing')")
-        .bind(&stack.node)
+    db.query("INSERT INTO metrics_stack (id, node, domain, deployment, readiness) VALUES (1, ?1, ?2, ?3, 'initializing')")
+        .bind(&stack.node_id)
         .bind(&stack.domain)
         .bind(&stack.deployment)
         .statement()

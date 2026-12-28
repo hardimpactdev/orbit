@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use laravel::Application;
-use orbit_extension::{Caller, task_merge::TaskReviews as _};
+use orbit_extension::task_merge::TaskReviews as _;
 use serde_json::{Value, json};
 
 use super::*;
@@ -102,7 +102,7 @@ fn unsent() -> Value {
 async fn problem(host: &Arc<Fake>, id: i64) -> Value {
     let reader = Reader {
         host: &**host,
-        caller: &Caller::Node("operator".into()),
+        caller: &orbit_extension::testing::caller("operator"),
     };
     let shown = tasks::read(reader, id).await.unwrap()["problem"].clone();
     for query in [

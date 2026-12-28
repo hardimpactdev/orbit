@@ -178,7 +178,7 @@ fn row(r: &SqlRow) -> Result<Row> {
             .map(crate::objective::from_stored)
             .transpose()?,
         issue: r.try_get(8)?,
-        runner: crate::runner::Runner::from_columns(r.try_get(17)?, r.try_get(18)?),
+        runner: crate::runner::Runner::from_columns(r.try_get(36)?, r.try_get(17)?, r.try_get(18)?),
         mode,
         attention,
         ready_at: opt_time(r, 12)?,
@@ -223,7 +223,7 @@ macro_rules! select {
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, \
              COALESCE((SELECT name FROM node_names WHERE id = runner_node), runner_node), runner_template, mode, merged_at, admission_refusal, archived_at, \
              merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since, \
-             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head FROM tasks ",
+             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node FROM tasks ",
             $tail
         ))
     };
@@ -416,7 +416,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
         "INSERT INTO tasks (project_id, title, brief, status, issue, ready_at, todo_since,
              created_at, updated_at, runner_node, runner_template, mode, objectives, number,
              blocked_wait_ms, blocked_wait_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, (SELECT id FROM nodes WHERE name = ?8), ?9, ?10, ?11, ?12,
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12,
              CASE WHEN ?6 IS NOT NULL THEN 0 END, ?6) RETURNING id",
     )?
     .bind(new.project_id)
@@ -426,7 +426,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.issue)
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
-    .bind(new.runner.and_then(|r| r.hint_node.as_deref()))
+    .bind(new.runner.and_then(|r| r.hint_id.as_deref()))
     .bind(new.runner.map(|r| r.vm_template.as_str()))
     .bind(new.mode.and_then(stored_mode))
     .bind(objectives_text(new.objectives))
@@ -450,7 +450,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, ready_at = ?5, updated_at = ?6,
-            runner_node = (SELECT id FROM nodes WHERE name = ?7), runner_template = ?8, mode = ?9, objectives = ?10, todo_since = ?11
+            runner_node = ?7, runner_template = ?8, mode = ?9, objectives = ?10, todo_since = ?11
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -459,7 +459,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(&r.status)
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
-    .bind(r.runner.as_ref().and_then(|r| r.hint_node.as_deref()))
+    .bind(r.runner.as_ref().and_then(|r| r.hint_id.as_deref()))
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .bind(stored_mode(r.mode))
     .bind(objectives_text(r.objectives.as_deref()))
@@ -1836,6 +1836,7 @@ pub(crate) async fn spillover(
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
 pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
     sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
+            CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN t.runner_template IS NULL THEN COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node)
                  ELSE COALESCE((SELECT name FROM node_names WHERE id = t.runner_node), t.runner_node) END,
             CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
@@ -1850,7 +1851,7 @@ pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> 
                 WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at, b.task_id")?
         .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?, r.try_get(3)?, r.try_get(4)?))))
         .collect()
 }
 
