@@ -300,7 +300,7 @@ pub(super) async fn attribute(
             .github_failed_attempt(
                 red.repository.project,
                 repository_id,
-                red.head.clone(),
+                red.ci.head.clone(),
                 run,
                 checks.clone(),
             )
@@ -350,6 +350,14 @@ async fn compare(
             match red.ci.feeds(attempt, &job.name) {
                 Some(true) => _ = result.required.insert(check),
                 Some(false) => continue,
+                // Merge-group runs often skip uploading the PR planner scope artifact, yet GitHub already evicted the
+                // merge group for the failed required summary in this workflow run.
+                None if matches!(red.checked, super::red_ci::Checked::Group(_))
+                    && attempt.scope.is_none()
+                    && red.ci.required_runs.contains(&attempt.run) =>
+                {
+                    _ = result.required.insert(check);
+                }
                 None => {
                     unknown(
                         "nothing shows that a required check needs this job".to_owned(),

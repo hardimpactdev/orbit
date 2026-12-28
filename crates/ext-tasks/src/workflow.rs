@@ -3691,6 +3691,11 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::Idle,
             "A task this task waits for ended without completing.",
         ),
+        // Flagged by a permanent GitHub merge or merge-queue refusal, never by an agent's event.
+        AttentionReason::MergeRefused => (
+            AgentState::Idle,
+            "GitHub refused to merge or enqueue the pull request.",
+        ),
         // Only ever read from a row another version stored.
         AttentionReason::Unknown => (AgentState::Idle, "The task needs attention."),
     };
@@ -4755,6 +4760,7 @@ pub(crate) fn is_parkable_attention_reason(reason: AttentionReason) -> bool {
         reason,
         AttentionReason::CheckFailed
             | AttentionReason::PublishFailed
+            | AttentionReason::MergeRefused
             | AttentionReason::ReviewLimit
             | AttentionReason::TurnFailed
             | AttentionReason::MissingReceipt

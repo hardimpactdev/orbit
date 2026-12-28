@@ -175,7 +175,11 @@ impl TaskReviews for Reviews {
     fn approved<'a>(&'a self, task: i64, commit: &'a Commit) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
             let group = crate::tasks::find(task).await?;
-            if crate::pulls::blocked(&group)
+            let blocked_for_approval = crate::pulls::blocked(&group)
+                && !group.attention.as_ref().is_some_and(|attention| {
+                    attention.reason == crate::model::AttentionReason::MergeRefused
+                });
+            if blocked_for_approval
                 || group.merged_at.is_some()
                 || group.status != "waiting_for_review"
                 || !workflow::repair_allows_merge(task, commit).await?

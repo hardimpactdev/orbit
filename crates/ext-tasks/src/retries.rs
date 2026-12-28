@@ -186,6 +186,7 @@ pub(crate) const fn retried_by(reason: AttentionReason) -> &'static [RetryKind] 
         | AttentionReason::NodeOffline
         | AttentionReason::UnsavedWork
         | AttentionReason::BlockerEnded
+        | AttentionReason::MergeRefused
         | AttentionReason::Unknown => &[],
     }
 }

@@ -58,6 +58,13 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
     let ended = task.ended_at.is_some() || status.ended();
     if let Some(attention) = &task.attention {
         let reason = attention.reason;
+        let stale_merge_refusal = reason == AttentionReason::MergeRefused
+            && data.card.pull.as_ref().is_some_and(|pull| {
+                task.merge
+                    .refused_head
+                    .as_deref()
+                    .is_some_and(|head| head != pull.commit.as_str())
+            });
         let moves_on = if ended {
             // Only what ending the task itself raised outlives its end.
             !matches!(
@@ -65,9 +72,10 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
                 AttentionReason::UnsavedWork | AttentionReason::CleanupFailed
             )
         } else {
-            retries::retried_by(reason)
-                .iter()
-                .any(|kind| data.retries.contains(kind))
+            stale_merge_refusal
+                || retries::retried_by(reason)
+                    .iter()
+                    .any(|kind| data.retries.contains(kind))
                 || works_on(data, reason)
         };
         return attention_text(reason, &data.publication)
@@ -210,6 +218,10 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
             "Waits for a task that did not complete",
             "A task this one waits for ended without completing. Remove it from the tasks this one waits for.",
         ),
+        AttentionReason::MergeRefused => text(
+            "GitHub refused the merge",
+            "GitHub refused to merge or enqueue the pull request. Read the task's attention message, fix the repository or app permission, then push a new commit, reopen the pull request or merge it by hand.",
+        ),
         AttentionReason::Unknown => text(
             "Needs a person",
             "Orbit has stopped working on this task and cannot continue by itself. Open the task to see what happened.",
@@ -310,6 +322,10 @@ fn refusal_text(code: &str) -> Refused {
         "tasks.pr_merge.direct_merge_refused" => Refused::AtOnce(text(
             "GitHub refused the merge",
             "GitHub did not let Orbit merge the pull request. Check the rules of the target branch, then reopen the pull request to retry or merge it by hand.",
+        )),
+        "tasks.pr_merge.enqueue_refused" => Refused::AtOnce(text(
+            "GitHub refused the merge queue",
+            "GitHub refused to enqueue the pull request. Read the task's attention message, fix the repository or app permission, then push a new commit, reopen the pull request or merge it by hand.",
         )),
         "tasks.pr_merge.conflict" => Refused::Stale(text(
             "Merge conflict",

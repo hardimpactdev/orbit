@@ -10,6 +10,8 @@ use orbit_proto::instance_check::Commit;
 const MANUAL: &str = "MANUAL";
 /// A refused squash merge uses the same head-scoped hold as a manual dequeue.
 pub(super) const DIRECT_MERGE_REFUSED: &str = "DIRECT_MERGE_REFUSED";
+/// A permanently refused merge-queue enqueue holds that head until a new commit or reopen.
+pub(super) const ENQUEUE_REFUSED: &str = "ENQUEUE_REFUSED";
 
 /// The reason a destroyed merge group gives when it took the pull request out of the queue, until the pull request's
 /// own dequeue names a more specific one.
@@ -17,14 +19,32 @@ const GROUP_DEQUEUED: &str = "dequeued";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
 pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
-pub(super) fn direct_merge_refused(head: &Commit) -> Refusal {
-    Refusal::conflict(
+pub(super) fn direct_merge_refused(head: &Commit, details: Option<serde_json::Value>) -> Refusal {
+    let refusal = Refusal::conflict(
         "tasks.pr_merge.direct_merge_refused",
         format!(
             "GitHub refused to merge head {}. Push a new commit, reopen the pull request or merge it manually.",
             head.as_str()
         ),
-    )
+    );
+    match details {
+        Some(details) => refusal.with_details(details),
+        None => refusal,
+    }
+}
+
+pub(super) fn enqueue_refused(head: &Commit, details: Option<serde_json::Value>) -> Refusal {
+    let refusal = Refusal::conflict(
+        "tasks.pr_merge.enqueue_refused",
+        format!(
+            "GitHub refused to enqueue head {}. Fix the repository or app permission, then push a new commit, reopen the pull request or merge it manually.",
+            head.as_str()
+        ),
+    );
+    match details {
+        Some(details) => refusal.with_details(details),
+        None => refusal,
+    }
 }
 
 /// The recorded admission hold of one pull request. Its head's first red check is recorded too, as audit evidence only:
@@ -54,13 +74,25 @@ impl PullState {
             .flatten()
     }
 
-    /// A dequeue or a refused direct merge holds only that head. Live CI decides ordinary check failures.
+    /// Whether GitHub permanently refused to merge or enqueue `head`.
+    pub(super) fn holds_merge_refusal(&self, head: &Commit) -> bool {
+        self.sha.as_deref() == Some(head.as_str())
+            && matches!(
+                self.reason.as_deref(),
+                Some(DIRECT_MERGE_REFUSED | ENQUEUE_REFUSED)
+            )
+    }
+
+    /// A dequeue or a refused direct merge or enqueue holds only that head. Live CI decides ordinary check failures.
     pub(super) fn hold(&self, head: &Commit) -> Option<Refusal> {
         if self.sha.as_deref() != Some(head.as_str()) {
             return None;
         }
         if self.reason.as_deref() == Some(DIRECT_MERGE_REFUSED) {
-            return Some(direct_merge_refused(head));
+            return Some(direct_merge_refused(head, None));
+        }
+        if self.reason.as_deref() == Some(ENQUEUE_REFUSED) {
+            return Some(enqueue_refused(head, None));
         }
         if self.evicted_for_ci(head) {
             return Some(Refusal::conflict(
@@ -511,9 +543,26 @@ mod tests {
             .await
             .unwrap();
         let state = read(project, 5).await.unwrap();
+        assert!(state.holds_merge_refusal(&x));
+        assert!(!state.holds_merge_refusal(&y));
         assert_eq!(
             state.hold(&x).unwrap().code,
             "tasks.pr_merge.direct_merge_refused"
+        );
+        assert!(state.hold(&y).is_none());
+        assert!(!state.evicted_for_ci(&x));
+        release_dequeue(project, 5).await.unwrap();
+        assert!(read(project, 5).await.unwrap().hold(&x).is_none());
+
+        record_dequeue(project, 5, &x, Some(ENQUEUE_REFUSED))
+            .await
+            .unwrap();
+        let state = read(project, 5).await.unwrap();
+        assert!(state.holds_merge_refusal(&x));
+        assert!(!state.holds_merge_refusal(&y));
+        assert_eq!(
+            state.hold(&x).unwrap().code,
+            "tasks.pr_merge.enqueue_refused"
         );
         assert!(state.hold(&y).is_none());
         assert!(!state.evicted_for_ci(&x));
