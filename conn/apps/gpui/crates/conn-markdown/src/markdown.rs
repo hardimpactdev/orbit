@@ -4826,6 +4826,38 @@ mod tests {
         }
     }
 
+    /// The marks that end a path are the address's own: what a click opens and Copy Link writes.
+    #[test]
+    fn a_user_messages_address_keeps_the_marks_that_end_its_path() {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        let url = "https://forge.test/org/repo/tree/main/__tests__";
+        for line in [
+            url.to_owned(),
+            format!("See {url}."),
+            format!("**{url}**"),
+            format!("**see {url}**."),
+        ] {
+            let StyledFlow {
+                ranges, targets, ..
+            } = build_styled_text_with_targets(
+                &parse_plain_inline_spans(&line, None),
+                &tokens,
+                None,
+                None,
+                false,
+                None,
+                None,
+                InlineLook::default(),
+            );
+            assert_eq!(targets, vec![ClickTarget::Url(url.to_owned())], "{line}");
+            let menu: Vec<_> = menu_targets(&ranges, &targets)
+                .into_iter()
+                .map(|(_, target)| target)
+                .collect();
+            assert_eq!(menu, vec![LinkMenuTarget::Web(url.to_owned())], "{line}");
+        }
+    }
+
     #[test]
     fn a_thread_link_written_as_code_opens_its_thread_in_the_app() {
         let spans = paragraph_spans("[`conn://thread/env-1/thr-1`](conn://thread/env-1/thr-1)");

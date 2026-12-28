@@ -247,7 +247,9 @@ fn next_document(text: &str, from: usize) -> Option<usize> {
 ///
 /// The address ends at whitespace, a quote, an angle bracket or a closing bracket it did not
 /// open, so `(https://a.test/x_(y))` gives `https://a.test/x_(y)`. A sentence's closing
-/// punctuation stays out of it. A scheme that only ends in `http` (`git+https://`) is not one.
+/// punctuation stays out of it, and so do the marks that close emphasis opened before it
+/// (`**https://a.test**`); marks of its own stay (`https://a.test/__tests__`). A scheme that only
+/// ends in `http` (`git+https://`) is not one.
 #[must_use]
 pub fn find_web_link(text: &str, from: usize) -> Option<Range<usize>> {
     text.get(from..)?
@@ -266,10 +268,12 @@ pub fn find_web_link(text: &str, from: usize) -> Option<Range<usize>> {
 /// The web address of [`find_web_link`] that starts exactly at byte `start` of `text`.
 pub(crate) fn web_link_at(text: &str, start: usize) -> Option<Range<usize>> {
     let rest = after_web_scheme(text.get(start..)?)?;
+    // `_https://a.test_` is emphasis; `name_https://` is a word.
     let inside_word = text[..start]
+        .trim_end_matches('_')
         .chars()
         .next_back()
-        .is_some_and(|before| before.is_alphanumeric() || matches!(before, '/' | '-' | '_' | '+'));
+        .is_some_and(|before| before.is_alphanumeric() || matches!(before, '/' | '-' | '+'));
     if inside_word {
         return None;
     }
@@ -285,11 +289,14 @@ pub(crate) fn web_link_at(text: &str, start: usize) -> Option<Range<usize>> {
     } else {
         &rest[..authority]
     };
-    let written = &written[..unopened_bracket(written).unwrap_or(written.len())];
-    // The marks GFM leaves out of an autolink's end, and a closing quote.
-    let written = written.trim_end_matches([
-        '.', ',', ';', ':', '!', '?', '\'', '\u{2019}', '*', '_', '~',
-    ]);
+    let mut written = &written[..unopened_bracket(written).unwrap_or(written.len())];
+    loop {
+        written = written.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '\u{2019}']);
+        match without_closing_marks(&text[..start], written) {
+            Some(inner) => written = inner,
+            None => break,
+        }
+    }
     let end = text.len() - rest.len() + written.len();
     is_whole_web_link(&text[start..end]).then_some(start..end)
 }
@@ -321,6 +328,62 @@ fn after_web_scheme(text: &str) -> Option<&str> {
 /// (`localhost's`, `{host}`), which in chat is the text around an address or a placeholder.
 fn is_authority_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '-' | '.' | '_' | '%' | ':' | '@' | '[' | ']')
+}
+
+/// `written` without the `*`, `_` or `~` marks at its end that close emphasis opened in `before`,
+/// the text the address follows. Marks that close a run the address opened itself, or that close
+/// nothing, are part of the address.
+fn without_closing_marks<'a>(before: &str, written: &'a str) -> Option<&'a str> {
+    let mark = written
+        .chars()
+        .next_back()
+        .filter(|ch| matches!(ch, '*' | '_' | '~'))?;
+    let inner = written.trim_end_matches(mark);
+    let run = written.len() - inner.len();
+    let own = open_marks(inner, mark, |_| true);
+    if own.contains(&run) {
+        return None;
+    }
+    // A mark in a path (`src/_x`) or in an earlier address opens nothing in the prose.
+    let around = open_marks(before, mark, |at| {
+        let word = before[..at].rsplit(char::is_whitespace).next();
+        !before[..at].ends_with('/') && word.is_none_or(|word| !word.contains("://"))
+    });
+    // One run may close both: `__https://a.test/__tests____`.
+    let closing = around.into_iter().rev().find(|len| {
+        *len == run
+            || run
+                .checked_sub(*len)
+                .is_some_and(|rest| own.contains(&rest))
+    })?;
+    Some(&written[..written.len() - closing])
+}
+
+/// The lengths of the runs of `mark` in `text` that open emphasis `text` does not close, in order.
+/// `may_open` is asked about the byte offset of a run that reads as an opening one.
+fn open_marks(text: &str, mark: char, may_open: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut open = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = text[at..].find(mark) {
+        let from = at + offset;
+        let after = text[from..].trim_start_matches(mark);
+        at = text.len() - after.len();
+        let before = text[..from].chars().next_back();
+        let next = after.chars().next();
+        let opens = before.is_none_or(|ch| !ch.is_alphanumeric())
+            && next.is_none_or(|ch| {
+                !ch.is_whitespace()
+                    && !matches!(ch, '/' | '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+            });
+        let closes = before.is_some_and(|ch| !ch.is_whitespace())
+            && (mark != '_' || next.is_none_or(|ch| !ch.is_alphanumeric()));
+        if opens && may_open(from) {
+            open.push(at - from);
+        } else if closes && let Some(opener) = open.iter().rposition(|len| *len == at - from) {
+            open.remove(opener);
+        }
+    }
+    open
 }
 
 /// The byte offset of the first `)` or `]` in `text` that nothing in `text` opened.
@@ -639,6 +702,20 @@ mod tests {
             ("https://menbasic.test's page", "https://menbasic.test"),
             ("`http://localhost:3000`", "http://localhost:3000"),
             ("**http://localhost:3000/a**", "http://localhost:3000/a"),
+            ("**http://localhost:3000**.", "http://localhost:3000"),
+            ("_http://beast/x_", "http://beast/x"),
+            ("**_http://beast/x._**", "http://beast/x"),
+            ("~~old: http://beast/x~~", "http://beast/x"),
+            ("**see http://beast/__tests__**", "http://beast/__tests__"),
+            ("__http://beast/__tests____", "http://beast/__tests__"),
+            ("_see http://beast/__tests___.", "http://beast/__tests__"),
+            ("http://beast/__tests__", "http://beast/__tests__"),
+            ("See http://beast/__tests__.", "http://beast/__tests__"),
+            ("(http://beast/__tests__)", "http://beast/__tests__"),
+            ("my_var __init__ http://beast/x__", "http://beast/x__"),
+            ("**Note** http://beast/*x*, ok", "http://beast/*x*"),
+            ("~/a and http://beast/x~", "http://beast/x~"),
+            ("src/_a http://beast/b_", "http://beast/b_"),
             (r#"{"url":"http://beast/x"}"#, "http://beast/x"),
             ("\u{201c}http://beast/x\u{201d}", "http://beast/x"),
             ("(http://beast/a_(b)).", "http://beast/a_(b)"),
@@ -652,6 +729,10 @@ mod tests {
         assert_eq!(
             web_links("http://localhost:3000,http://localhost:3001 conn://thread/e/t"),
             vec!["http://localhost:3000", "http://localhost:3001"]
+        );
+        assert_eq!(
+            web_links("http://beast/_a http://beast/b_"),
+            vec!["http://beast/_a", "http://beast/b_"]
         );
     }
 
@@ -669,6 +750,7 @@ mod tests {
             "localhost:3000",
             "git+https://a.test/x.git",
             "xhttps://a.test",
+            "x_https://a.test",
             "javascript:alert(1)",
             "data:text/html,hi",
             "vbscript:x",
