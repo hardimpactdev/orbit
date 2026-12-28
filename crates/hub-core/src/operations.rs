@@ -1605,7 +1605,8 @@ fn bus_work(kind: &str, params: &Value) -> BusWork {
 /// The transport a new order for `node` takes: the one that reaches it ([`crate::presence::Presence::transport`]), except that
 /// the bus must live as long as the order.
 ///
-/// - An order that stops the bus which its node runs would never be answered there, so it goes over NATS, or not at all.
+/// - An order that stops the bus which its node runs would never be answered there, so it goes over NATS, or not at all. Only a
+///   caller with another bus ready sends it over the bus ([`stop_bus`]).
 /// - One that starts or restarts that bus goes over NATS when that has the node.
 /// - The bus counts only while the records name one. While its role is being removed the nodes may still be on it.
 ///
@@ -1669,6 +1670,59 @@ async fn route(state: &AppState, node: &str, id: &str, work: BusWork) -> Result<
         }),
         Transport::Bus => Ok(Route::Bus),
     }
+}
+
+/// What became of the bus that [`stop_bus`] told a node to stop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BusStop {
+    /// The node answered that it stopped.
+    Answered(Value),
+    /// The order went over the bus itself, which is gone since. Only the node knows whether it finished: the same step sent again
+    /// ([`send_step`]) reaches it once it is on another bus, and its journal answers.
+    Gone,
+}
+
+/// Tells `node` to stop the message bus it runs, as the job's step `step`, for a caller that has another bus ready.
+///
+/// A node on NATS answers there. One that is on nothing but its own bus gets the order over that, although the answer cannot come
+/// back the same way. The order stays pinned to the bus, also to the next one, and never goes over NATS.
+///
+/// # Errors
+/// As [`send_step`].
+pub async fn stop_bus(
+    state: &AppState,
+    node: &str,
+    step: &str,
+    params: Value,
+) -> Result<BusStop, JobError> {
+    let id = step_order_id(action::ROLE_REMOVE, step);
+    let pinned = db::order_transports::pinned(&id, node).await;
+    let mut pinned = pinned.map_err(db_err)?;
+    if pinned.is_none()
+        && state.presence.transport(node) == Some(Transport::Bus)
+        && !state.presence.on_nats(node)
+    {
+        let bus = db::order_transports::pin(&id, node, Some(Transport::Bus)).await;
+        pinned = Some(bus.map_err(db_err)?);
+    }
+    let sent = send_order(state, node, action::ROLE_REMOVE, params, id);
+    if pinned != Some(Transport::Bus) {
+        return sent.await.map(BusStop::Answered);
+    }
+    tokio::select! {
+        biased;
+        sent = sent => sent.map(BusStop::Answered),
+        () = crate::bus_link::gone(state) => Ok(BusStop::Gone),
+    }
+}
+
+/// Whether the order of `kind` that the job sends as its step `step` went to `node` over the message bus.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn went_over_bus(node: &str, kind: &str, step: &str) -> Result<bool, JobError> {
+    let pinned = db::order_transports::pinned(&step_order_id(kind, step), node).await;
+    Ok(pinned.map_err(db_err)? == Some(Transport::Bus))
 }
 
 /// Tells `node` to cancel one of its orders, over the transport the order is pinned to. Each try takes up to `wait`, and the Hub

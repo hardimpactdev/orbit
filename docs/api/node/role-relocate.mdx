@@ -156,7 +156,7 @@ orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.servic
 
 When the command fails, the Operation fails with `bus.source_not_stopped`, and the Hub's Node keeps the role. The Hub can't start the unit: if it stopped halfway, run `systemctl enable --now orbit-bus.service` as root.
 
-A source with an Orbit Agent stops its own bus and answers over NATS. If that Node is on the bus but not on NATS, the Operation fails with `bus.node_not_on_nats` before the source stops anything, and the source keeps the role.
+A source with an Orbit Agent stops its own bus and answers over NATS. A source that is on nothing but its own bus can't answer while no bus runs for it. Orbit then moves the role as soon as the source's bus is gone, and the source confirms over the destination's bus that it stopped. Only then does the Operation succeed. If the source never confirms it, the Operation fails and the destination keeps the role.
 
 Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a restart of the Hub would start the old bus again. `After=` is enough.
 

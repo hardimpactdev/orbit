@@ -716,12 +716,12 @@ impl Presence {
             .map(|connection| connection.transport())
     }
 
-    /// Whether NATS reaches the node, whatever the bus has: it has a live main connection there, or is within its disconnect
-    /// grace.
+    /// Whether NATS reaches the node now, whatever the bus has: it has a live main connection there. Not within the disconnect
+    /// grace, as a node that moves to the bus does not come back.
     #[must_use]
     pub fn on_nats(&self, node: &str) -> bool {
         self.seen(node)
-            .is_some_and(|seen| !seen.connections.is_empty() || seen.leaving)
+            .is_some_and(|seen| !seen.connections.is_empty())
     }
 
     /// A receiver that changes on every connection change, agent update, expiry, or forget.

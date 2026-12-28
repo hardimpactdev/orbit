@@ -353,9 +353,63 @@ async fn a_failed_first_install_can_be_removed(app: Application) {
 struct Live {
     source: LiveBus,
     target: LiveBus,
-    /// What each node got over the bus, as `<node> <kind>`.
-    came: Arc<Mutex<Vec<String>>>,
+    came: Came,
     _agents: Vec<(Client, Serving)>,
+}
+
+/// What the nodes got over the bus.
+#[derive(Clone, Default)]
+struct Came {
+    /// Each order as `<node> <kind>`, and its id.
+    orders: Arc<Mutex<Vec<(String, String)>>>,
+    /// `src` began to stop its bus.
+    stopping: Arc<tokio::sync::Notify>,
+}
+
+impl Came {
+    fn names(&self) -> Vec<String> {
+        let orders = self.orders.lock().unwrap();
+        orders.iter().map(|(name, _)| name.clone()).collect()
+    }
+}
+
+/// The agent of `node` serves its orders on `bus`. On its own bus `src` never gets to answer `role.remove`: it stops that first.
+/// On any other its journal has the answer.
+async fn serves(
+    s: &TestState,
+    bus: &LiveBus,
+    node: &'static str,
+    own: bool,
+    came: &Came,
+) -> (Client, Serving) {
+    let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
+    let client = bus.enroll(s, node).await;
+    let came = came.clone();
+    let subject = fleet::to_node(node, fleet::ORDER);
+    let serving = client.serve_calls(&subject, move |request| {
+        let now = Utc::now().timestamp();
+        let order = Order::verify(&request.payload, hub.as_bytes(), node, now);
+        let came = came.clone();
+        async move {
+            let order = order?;
+            let name = format!("{node} {}", order.kind);
+            came.orders.lock().unwrap().push((name, order.order_id));
+            if own && order.kind == action::ROLE_REMOVE {
+                came.stopping.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let done = ActionResult::success(uuid::Uuid::nil(), json!({"removed": true}));
+            Ok(serde_json::to_vec(&done).unwrap().into())
+        }
+    });
+    let serving = within("serving", serving).await.unwrap();
+    within("the bus", async {
+        while s.presence.transport(node) != Some(Transport::Bus) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    (client, serving)
 }
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -377,32 +431,11 @@ async fn live(s: &TestState, alone: bool) -> Live {
     if alone {
         crate::presence::test_go_offline(s, "src", Utc::now()).await;
     }
-    let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
-    let came: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut agents = Vec::new();
-    for node in ["src", "dst"] {
-        let client = source.enroll(s, node).await;
-        let took = Arc::clone(&came);
-        let subject = fleet::to_node(node, fleet::ORDER);
-        let serving = client.serve_calls(&subject, move |request| {
-            let now = Utc::now().timestamp();
-            let order = Order::verify(&request.payload, hub.as_bytes(), node, now);
-            let took = Arc::clone(&took);
-            async move {
-                took.lock().unwrap().push(format!("{node} {}", order?.kind));
-                let done = ActionResult::success(uuid::Uuid::nil(), json!({}));
-                Ok(serde_json::to_vec(&done).unwrap().into())
-            }
-        });
-        let serving = within("serving", serving).await.unwrap();
-        within("the bus", async {
-            while s.presence.transport(node) != Some(Transport::Bus) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        agents.push((client, serving));
-    }
+    let came = Came::default();
+    let agents = vec![
+        serves(s, &source, "src", true, &came).await,
+        serves(s, &source, "dst", false, &came).await,
+    ];
     assert_eq!(s.presence.on_nats("src"), !alone);
     Live {
         source,
@@ -447,7 +480,7 @@ async fn a_source_on_its_own_bus_still_answers_that_it_stopped(app: Application)
     );
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(holders().await, active("dst"));
-    assert_eq!(*live.came.lock().unwrap(), ["dst role.add"]);
+    assert_eq!(live.came.names(), ["dst role.add"]);
     assert_eq!(orders(&s), ["src role.remove"]);
     usable(&s, "10.44.0.5").await;
     live.target.stop().await;
@@ -477,19 +510,116 @@ async fn the_node_that_runs_the_bus_answers_that_it_removed_it(app: Application)
         let sent = operations::send_action(&s, node, action::PING, json!({}));
         within("the next order", sent).await.unwrap();
     }
-    assert!(live.came.lock().unwrap().is_empty());
+    assert!(live.came.names().is_empty());
     assert_eq!(orders(&s), ["src role.remove", "src ping", "dst ping"]);
 }
 
-/// Without NATS nobody could hear that the source stopped its bus. So nothing is stopped, and the request says why at once.
+/// The source is on nothing but the bus that it stops. Its answer has no way back until the role moved, and the same order gets
+/// it over the target's bus.
 #[laravel::test(app = app::<WORKS>)]
-async fn a_source_on_nothing_but_its_own_bus_is_not_told_to_stop_it(app: Application) {
+async fn a_source_on_nothing_but_its_own_bus_confirms_it_on_the_targets(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, true).await;
+    let (now, bus) = (Utc::now(), "quic://10.44.0.2:4470".parse().unwrap());
+    let end = now.timestamp() + 900;
+    db::bus_access::ticketed("dst", &bus, &[7; 16], end, now)
+        .await
+        .unwrap();
+    let source = async {
+        live.came.stopping.notified().await;
+        assert_eq!(holders().await, active("src"));
+        live.source.stop().await;
+        // Its agent asks where the bus is, and comes back there. Until then nobody knows whether it finished.
+        while holders().await != active("dst") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let noted = db::bus_access::ticketed_at("dst", now).await.unwrap();
+        assert_eq!(noted.len(), 1, "the source did not confirm it yet");
+        serves(&s, &live.target, "src", false, &live.came).await
+    };
+    let (done, _agent) = tokio::join!(
+        within("the relocation", relocate(&s, "src")),
+        within("the source", source)
+    );
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["source"]["removed"], true, "{done}");
+    assert_eq!(holders().await, active("dst"));
+    let noted = db::bus_access::ticketed_at("dst", now).await.unwrap();
+    assert!(noted.is_empty(), "{noted:?}");
+    usable(&s, "10.44.0.5").await;
+    // One order, which went over the bus alone.
+    let names = live.came.names();
+    assert_eq!(names[0], "dst role.add");
+    assert!(names.len() >= 3 && names[1..].iter().all(|name| name == "src role.remove"));
+    let orders = live.came.orders.lock().unwrap().clone();
+    assert!(
+        orders[1..].iter().all(|(_, id)| *id == orders[1].1),
+        "{orders:?}"
+    );
+    assert!(self::orders(&s).is_empty(), "nothing went over NATS");
+}
+
+/// The Hub restarts right after the source's bus went, before the role moved. Every order so far went over that bus, and none
+/// can be asked about there any more.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_restarted_hub_finishes_the_move_from_a_bus_that_is_gone(app: Application) {
+    let s = state(&app).await;
+    holds(&s, "src").await;
+    let mut target = LiveBus::down(&s, "10.44.0.5").await;
+    let _source = LiveBus::down(&s, "10.44.0.2").await;
+    target.start().await;
+    for node in ["src", "dst"] {
+        crate::presence::test_go_offline(&s, node, Utc::now()).await;
+    }
+    let input = json!({"role": "bus", "from": "src", "local_source": false});
+    let kind = operations::kinds::ROLE_RELOCATE;
+    let op = operations::record("dst", kind, input).await.unwrap();
+    for step in [super::super::PREPARING, super::INSTALLED, super::STOPPING] {
+        db::put_operation_step(op.id, step, &json!({}), Utc::now())
+            .await
+            .unwrap();
+    }
+    let retire = format!("{}.role.remove.retire-source", op.id);
+    db::order_transports::pin(&retire, "src", Some(Transport::Bus))
+        .await
+        .unwrap();
+    s.locks.release(op.id);
+    laravel::task::spawn(bus_link::follow((*s).clone()));
+    operations::resume(&s).await.unwrap();
+    let came = Came::default();
+    let source = async {
+        while holders().await != active("dst") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        serves(&s, &target, "src", false, &came).await
+    };
+    let id = op.id.to_string();
+    let (done, _agent) = within("the relocation", async {
+        tokio::join!(finished(&s, &id), source)
+    })
+    .await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let orders = came.orders.lock().unwrap().clone();
+    assert!(
+        orders
+            .iter()
+            .all(|(name, id)| name == "src role.remove" && *id == retire)
+    );
+    assert!(!orders.is_empty() && self::orders(&s).is_empty());
+}
+
+/// Without another bus the node could never answer, nor get another order. So nothing is stopped, and the request says why at
+/// once.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_node_on_nothing_but_its_own_bus_keeps_it(app: Application) {
     let s = state(&app).await;
     let live = live(&s, true).await;
-    let done = within("the relocation", relocate(&s, "src")).await;
+    let path = "/api/v1/nodes/src/roles/bus";
+    let (_, reply) = call(&s, Method::DELETE, path, Some(json!({"force": true}))).await;
+    let id = reply["data"]["id"].as_str().unwrap();
+    let done = within("the removal", finished(&s, id)).await;
     assert_eq!(done["error_code"], "bus.node_not_on_nats", "{done}");
     assert_eq!(holders().await, active("src"));
-    let came = live.came.lock().unwrap().clone();
-    assert!(!came.contains(&"src role.remove".to_owned()), "{came:?}");
-    assert!(orders(&s).iter().all(|order| !order.starts_with("src")));
+    assert!(live.came.names().is_empty());
+    assert!(orders(&s).is_empty());
 }

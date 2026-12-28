@@ -796,6 +796,28 @@ async fn no_log_or_error_shows_an_orders_parameters(app: Application) {
         assert!(!receipt.ok && receipt.output["evidence"] == 7);
         assert_eq!(receipt.error_code.as_deref(), Some("instance.step_failed"));
     }
+    // A value of a `.env` file, which the order holds escaped and the command prints as it reads it.
+    let value = format!("{SECRET} pa$$\\word");
+    let environment = json!({"DB_PASSWORD": value, "PIN": "4711"});
+    let environment = crate::validation::instance::render_env(environment.as_object().unwrap());
+    assert!(!environment.contains(&value));
+    let said = format!("config:cache refused {value} and 4711");
+    *n1.orders.fails.lock().unwrap() = Some(ActionResult::failure(
+        Uuid::nil(),
+        JobError::coded("instance.step_failed", said),
+    ));
+    let id = new_order("n1").await;
+    for _ in 0..2 {
+        // The second answer is the journal's.
+        let params = json!({"environment": environment});
+        let sent = send_order(state, "n1", action::PING, params, id.clone());
+        let error = within("the order", sent).await.unwrap_err();
+        assert_eq!(error.code(), "instance.step_failed");
+        assert_eq!(
+            error.message(),
+            "instance.step_failed: config:cache refused [REDACTED] and [REDACTED]"
+        );
+    }
     let stored = db::sql("SELECT coalesce(secrets, '') FROM order_transports").unwrap();
     for row in stored.select().await.unwrap() {
         assert!(!row.try_get::<String>(0).unwrap().contains(SECRET));
@@ -804,4 +826,5 @@ async fn no_log_or_error_shows_an_orders_parameters(app: Application) {
     let log = std::fs::read_to_string(&path).unwrap();
     assert!(log.contains("the order has no answer yet"), "{log}");
     assert!(!log.contains(SECRET));
+    assert!(!log.contains("and 4711") && !log.contains("pa$$"));
 }

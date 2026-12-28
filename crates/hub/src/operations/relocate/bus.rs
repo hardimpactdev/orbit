@@ -8,9 +8,14 @@
 //! 3. Only then the cutover moves the role's one row to the target ([`Playbook::moves_row`]): SQLite keeps `bus` on one node
 //!    (`node_roles_single_bus`), so there is never a second holder, not even a `pending` one.
 //!
-//! Everything that can fail comes before the cutover, so a failed relocation always leaves the source as the one holder. It
-//! takes the bus off the target again, and a source with an agent that was told to stop gets its bus back
-//! ([`restore_source`]). A new request starts from the beginning.
+//! Everything that can fail comes before the cutover, so a failed relocation leaves the source as the one holder. It takes the
+//! bus off the target again, and a source with an agent that was told to stop gets its bus back ([`restore_source`]). A new
+//! request starts from the beginning.
+//!
+//! A source that is on nothing but its own bus is the exception: it gets `role.remove` over the bus that it stops, so no answer
+//! can come back there. Once that bus is gone the role moves, the Hub and the source go to the target's bus, and the same order
+//! sent again there is answered from the source's journal ([`confirm_source`]). Only then the relocation succeeds. If the source
+//! does not confirm it, the target keeps the role, as its bus is the one that runs.
 
 use futures::future::BoxFuture;
 use orbit_hub_core::{bus_link, bus_role};
@@ -20,14 +25,19 @@ use serde_json::{Map, Value, json};
 use super::{Admission, Movement, Playbook};
 use crate::api::{ApiError, ApiResult};
 use crate::operations::{
-    JobError, JobResult, cancel, install_role_step, load_step, record_step, require_online,
-    role_remove_params, send_step,
+    BusStop, JobError, JobResult, cancel, install_role_step, load_step, record_step,
+    require_online, role_remove_params, send_step, stop_bus, went_over_bus,
 };
 
 pub(super) struct Bus;
 
+/// Recorded once the target's bus listens. The target may have answered over the source's bus, which is gone when a resumed job
+/// would ask again.
+const INSTALLED: &str = "bus.target_installed";
 /// Recorded before the source is told to stop: from then on its bus may be down.
 const STOPPING: &str = "bus.source_stopping";
+/// The step that tells the source to stop its bus.
+const RETIRE: &str = "retire-source";
 /// Recorded once the source confirmed that its bus is stopped.
 const STOPPED: &str = "bus.source_stopped";
 
@@ -48,6 +58,17 @@ impl Playbook for Bus {
         Box::pin(admit(a))
     }
 
+    fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(async move {
+            if let Some(done) = load_step(INSTALLED).await? {
+                return Ok(done);
+            }
+            let done = m.add_role().await?;
+            record_step(INSTALLED, &done).await?;
+            Ok(done)
+        })
+    }
+
     /// The target listens already: its `role.add` answered. The source stops here, before it loses the role.
     fn verify<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         // A cancellation cannot leave the fleet between the two servers.
@@ -57,9 +78,14 @@ impl Playbook for Bus {
         }))
     }
 
-    /// The source stopped before the cutover: this only reports it.
-    fn retire<'a>(&'a self, _m: &'a Movement) -> BoxFuture<'a, JobResult> {
-        Box::pin(async move { Ok(load_step(STOPPED).await?.unwrap_or(Value::Null)) })
+    /// The source stopped before the cutover. This reports it, or asks the source for it when its answer had no way back.
+    fn retire<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(async move {
+            match load_step(STOPPED).await? {
+                Some(done) => Ok(done),
+                None => confirm_source(m).await,
+            }
+        })
     }
 
     fn rollback<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, Result<(), JobError>> {
@@ -97,33 +123,50 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
     )]))
 }
 
-/// Stops the source's bus. A resumed job does it again only when the source did not confirm it before.
+/// Stops the source's bus. A resumed job does it again only when the source did not confirm it before. Without an answer, as the
+/// bus went away under it, [`confirm_source`] gets it after the cutover.
 async fn stop_source(m: &Movement) -> Result<(), JobError> {
     if load_step(STOPPED).await?.is_some() {
         return Ok(());
     }
-    let out = if m.local_source {
+    if m.local_source {
         stop_local(m).await?;
-        json!({"role": BUS_ROLE, "stopped": true})
-    } else {
+        return stopped(m, &json!({"role": BUS_ROLE, "stopped": true})).await;
+    }
+    // A source that got the order over its own bus is gone with that until the role moved.
+    if !went_over_bus(&m.from, action::ROLE_REMOVE, RETIRE).await? {
         require_online(&m.state, &m.from).await?;
-        record_step(STOPPING, &json!({})).await?;
-        let params = role_remove_params(BUS_ROLE, false);
-        let mut out = send_step(
-            &m.state,
-            &m.from,
-            action::ROLE_REMOVE,
-            "retire-source",
-            params,
-        )
-        .await?;
-        orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
-        out
-    };
+    }
+    record_step(STOPPING, &json!({})).await?;
+    let params = role_remove_params(BUS_ROLE, false);
+    match stop_bus(&m.state, &m.from, RETIRE, params).await? {
+        BusStop::Answered(mut out) => {
+            orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
+            stopped(m, &out).await
+        }
+        BusStop::Gone => {
+            tracing::info!(node = %m.from, "the source's message bus is gone; the source confirms it on the target's");
+            Ok(())
+        }
+    }
+}
+
+/// Gets the source's answer over the target's bus, which holds the role by now. The order is the one the source got before, so
+/// nothing runs twice.
+async fn confirm_source(m: &Movement) -> JobResult {
+    let params = role_remove_params(BUS_ROLE, false);
+    let mut out = send_step(&m.state, &m.from, action::ROLE_REMOVE, RETIRE, params).await?;
+    orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
+    stopped(m, &out).await?;
+    Ok(out)
+}
+
+/// Notes that the source's bus stopped, as the source itself or its host said.
+async fn stopped(m: &Movement, out: &Value) -> Result<(), JobError> {
     bus_link::stopped(&m.from)
         .await
         .map_err(|error| error.to_string())?;
-    record_step(STOPPED, &out).await?;
+    record_step(STOPPED, out).await?;
     Ok(())
 }
 

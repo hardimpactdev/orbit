@@ -713,7 +713,7 @@ fn a_move_that_meets_late_work_leaves_the_agent_at_it() {
 
 /// An order that the serving node got over the message bus and has not finished, whose Operation is over or never was.
 const ON_BUS: &str = "INSERT INTO order_transports (order_id, node, transport, unfinished_until)
-     SELECT 'firewall-1', name, 'bus', unixepoch() + 600 FROM nodes WHERE nats_key = 'UAGENT'";
+     SELECT 'firewall-1', name, 'bus', 4102444800 FROM nodes WHERE nats_key = 'UAGENT'";
 const OFF_BUS: &str = "UPDATE order_transports SET unfinished_until = NULL";
 
 /// No Operation is open and NATS holds nothing, but the Agent works on an order from the message bus.
@@ -747,7 +747,7 @@ fn work_from_the_message_bus_is_never_renamed_away_under() {
 
     // The way back, before the Hub stops and just as it stops.
     f.rename.host.calls.clear();
-    f.exec("UPDATE order_transports SET unfinished_until = unixepoch() + 600");
+    f.exec("UPDATE order_transports SET unfinished_until = 4102444800");
     refused(run(f.rename.rollback()), "hub_rename.orders_open");
     assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
     f.exec("DELETE FROM order_transports");

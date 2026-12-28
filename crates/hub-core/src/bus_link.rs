@@ -50,6 +50,12 @@ const CONFIRM: Duration = Duration::from_secs(20);
 /// How long the Hub stays away from a bus on which another Hub took its place. Two that run at once must not take turns
 /// all the time, and one that ran by mistake must not end the link for good.
 const SUPERSEDED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long the Hub finds nobody at a bus that was told to stop before it counts as gone. A restart takes less.
+const GONE: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-fixtures")) {
+    1000
+} else {
+    15_000
+});
 /// How long a caller that goes on either way waits for the bus to know its change.
 const TELL: Duration = Duration::from_secs(5);
 
@@ -545,6 +551,22 @@ pub async fn usable(state: &AppState) -> Option<Usable> {
         endpoint: dialed.at,
         root: dialed.root,
     })
+}
+
+/// Returns once the Hub has had no connection to the bus for [`GONE`]. For whoever told the bus to stop: it proves nothing about
+/// one that nobody told.
+pub(crate) async fn gone(state: &AppState) {
+    let connected = || {
+        let client = state.bus_link.client();
+        client.is_some_and(|dialed| dialed.connection().is_some())
+    };
+    let mut since = Instant::now();
+    while since.elapsed() < GONE {
+        tokio::time::sleep(GONE / 20).await;
+        if connected() {
+            since = Instant::now();
+        }
+    }
 }
 
 /// Why a node got no certificate.

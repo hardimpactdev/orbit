@@ -38,7 +38,7 @@
       "  %%> Which transport:",
       "  %%> - the message bus while the node is on it, or else NATS; while neither has the node, the one its last order took, or NATS without any",
       "  %%> - a new order of an Operation whose record does not say that its transports are saved stays on NATS, where it may have gone already",
-      "  %%> - an order that stops the message bus on the node that runs it goes over NATS, as no answer could come over the bus: `bus.node_not_on_nats` when NATS does not have the node; one that starts or restarts that bus goes over NATS when it can",
+      "  %%> - an order that stops the message bus on the node that runs it goes over NATS, as no answer could come over the bus: `bus.node_not_on_nats` when NATS does not have the node. Only a relocation of the bus sends it over the bus then: the same order gets its answer over the next bus. One that starts or restarts that bus goes over NATS when it can",
       "  %%> - while the records name no bus, such as while its role is being removed, new orders go over NATS",
       "  %%> What it is for:",
       "  %%> - every retry, wait and cancellation of the order uses that transport, also after a Hub restart and when the node moves: the Hub never sends one order over both",
