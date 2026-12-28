@@ -6,13 +6,13 @@ use async_nats::jetstream::{
 };
 use axum::{Json, body::Bytes};
 use laravel::{container::Inject, crypt::Encrypted, model::FillValue};
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_extension::{Host, HostResult, Refusal, Secret};
 use serde::Deserialize;
 use url::Url;
 
 use crate::{
     api::{Data, Status},
-    collector::router_origin,
+    collector::{Config, router_origin},
     forwarding::GuardResponder,
     node_access::{self, NodeAccess},
     router_keys,
@@ -91,6 +91,15 @@ pub(super) async fn setup(
     let moves = previous
         .as_ref()
         .is_none_or(|previous| router_origin(&previous.url) != router_origin(&input.url));
+    if let Some(new) = &input.client_key
+        && !moves
+    {
+        let config = Config {
+            url: input.url.clone(),
+            management_key: Secret::new(input.management_key.clone()),
+        };
+        router_keys::succeed_relay(&*host, &config, &Secret::new(new.clone())).await?;
+    }
     let management_key = encrypt(input.management_key).await?;
     let client_key = match input.client_key {
         Some(key) => Some(encrypt(key).await?),

@@ -18468,7 +18468,7 @@
             "description": "The setup input is invalid."
           },
           "503": {
-            "description": "The snapshot bucket could not be created."
+            "description": "The snapshot bucket could not be created, or the router holds node keys and could not list a new `cliproxy_client_key` (`ai_router.node_keys_unavailable`). The setup did not change."
           }
         }
       },

@@ -346,6 +346,11 @@ pub(crate) fn router_origin(url: &str) -> &str {
         .trim_end_matches("/v8/management")
 }
 
+/// Whether a router with these client keys lets everyone in: it ignores blank ones.
+fn open(keys: &[String]) -> bool {
+    keys.iter().all(|key| key.trim().is_empty())
+}
+
 pub(crate) struct Management<'a> {
     http: Client,
     config: &'a Config,
@@ -369,46 +374,67 @@ impl<'a> Management<'a> {
             .header("Accept", "application/json")
     }
 
-    /// Adds and removes client keys in the router's list, and leaves every other key as it is. The router replaces the
-    /// list as a whole, so each write names the configuration it was read from and a concurrent change is read again.
+    /// Adds and removes node keys in the router's list, and leaves every other key as it is.
     ///
     /// A list without a key turns the router's client authentication off, and the first key turns it on. The Hub's own
-    /// client key `relay` goes along then: it worked on the open router, and the Hub's relay still sends it. A router that
-    /// is open stays open while there is no node key to add or remove.
+    /// client key `relay` goes along only then: it worked on the open router, and the Hub's relay still sends it. A closed
+    /// list without it is its operator's decision, such as a key they revoked, and stays that way.
     pub(crate) async fn change_client_keys(
         &self,
         add: &[Secret],
         remove: &[Secret],
         relay: Option<&Secret>,
     ) -> Result<(), FetchError> {
-        // The router ignores blank keys.
-        let blank = |key: &str| key.trim().is_empty();
-        let relay = relay.map(Secret::expose).filter(|key| !blank(key));
-        let only_relay = remove.is_empty() && add.iter().all(|key| Some(key.expose()) == relay);
-        for _ in 0..CLIENT_KEY_ATTEMPTS {
-            let (current, etag) = self.client_keys().await?;
-            if only_relay && current.iter().all(|key| blank(key)) {
-                return Ok(());
-            }
-            let mut next: Vec<&str> = current
+        self.edit_client_keys(|current| {
+            let mut next: Vec<String> = current
                 .iter()
-                .map(String::as_str)
                 .filter(|key| !remove.iter().any(|gone| gone.expose() == *key))
+                .cloned()
                 .collect();
-            if next.iter().all(|key| blank(key)) {
-                next.extend(relay);
+            if open(current) {
+                next.extend(relay.map(|key| key.expose().to_owned()));
             }
             for key in add {
-                if !next.contains(&key.expose()) {
-                    next.push(key.expose());
+                if !next.iter().any(|held| held == key.expose()) {
+                    next.push(key.expose().to_owned());
                 }
             }
-            // Never leave the list open, also one that was open before. Without a relay key, one that nobody holds closes it.
-            let closed;
-            if next.iter().all(|key| blank(key)) {
-                closed = random_key("orbit-closed")?;
-                next.push(closed.expose());
+            // Never leave the list open, also one that was open before. A key that nobody holds closes it.
+            if open(&next) {
+                next.push(random_key("orbit-closed")?.expose().to_owned());
             }
+            Ok(next)
+        })
+        .await
+    }
+
+    /// Adds the client key `new`, which the operator gave the Hub in place of `old`, where the router lists `old`. An open
+    /// router takes it already, and one that no longer lists `old` has an operator who decides what it takes.
+    pub(crate) async fn succeed_client_key(
+        &self,
+        old: &Secret,
+        new: &Secret,
+    ) -> Result<(), FetchError> {
+        self.edit_client_keys(|current| {
+            let mut next = current.to_vec();
+            let holds = |key: &Secret| current.iter().any(|held| held == key.expose());
+            if holds(old) && !holds(new) {
+                next.push(new.expose().to_owned());
+            }
+            Ok(next)
+        })
+        .await
+    }
+
+    /// Writes what `edit` makes of the router's list. The router replaces the list as a whole, so each write names the
+    /// configuration it was read from and a concurrent change is read again.
+    async fn edit_client_keys(
+        &self,
+        edit: impl Fn(&[String]) -> Result<Vec<String>, FetchError>,
+    ) -> Result<(), FetchError> {
+        for _ in 0..CLIENT_KEY_ATTEMPTS {
+            let (current, etag) = self.client_keys().await?;
+            let next = edit(&current)?;
             if next == current {
                 return Ok(());
             }

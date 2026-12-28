@@ -99,13 +99,16 @@ The Hub creates one CLIProxyAPI client key for each Linux `app-dev` node and eac
 | You issue [new node credentials](/api/node/credentials) | The node gets a new key and the old one ends. |
 | You [remove the node](/api/node/remove), or it loses the `app-dev` role | The key ends. No other node is affected. |
 | You set up another `cliproxy_url`, or destroy the setup | Every node key at that router ends. |
-| Someone deletes the key, or the Hub's own client key, in CLIProxyAPI | The Hub puts it back within five minutes while `ai-router` is enabled. |
+| Someone deletes the key in CLIProxyAPI | The Hub puts it back within five minutes while `ai-router` is enabled. |
 
 If CLIProxyAPI does not answer when a node key ends, the Hub tries again every five minutes, even while `ai-router` is disabled, and also at a router you no longer use. Until then it keeps the encrypted management key of that router. Node keys start with `orbit-node-`.
 
-The Hub also keeps its own `cliproxy_client_key` in CLIProxyAPI's list, because it relays the requests of nodes without a key. CLIProxyAPI accepts every client while its list is empty, so the first node key turns its client authentication on. If other clients call that router without a key, add keys for them before you set up `ai-router`. The Hub never leaves the list empty: without another key, it adds one that nobody holds, starting with `orbit-closed-`.
+CLIProxyAPI accepts every client while its list of client keys is empty, so the first node key turns its client authentication on. The Hub then lists its own `cliproxy_client_key` too, because it relays the requests of nodes without a key. If other clients call that router without a key, add keys for them before you set up `ai-router`. The Hub never leaves the list empty: without another key, it adds one that nobody holds, starting with `orbit-closed-`.
 
-To replace the Hub's client key, run [`ai-router:setup`](/api/ai-router/setup) with the new key first, then delete the old one in CLIProxyAPI.
+On a list that already holds keys, the Hub's client key is yours to manage: if you delete it there, the Hub does not put it back. To replace it, use either order:
+
+- Add the new key and delete the old one in CLIProxyAPI, then run [`ai-router:setup`](/api/ai-router/setup) with the new key. Nodes without their own key cannot use models in between.
+- Run [`ai-router:setup`](/api/ai-router/setup) with the new key, then delete the old one in CLIProxyAPI. The Hub lists the new key for you if the old one is still listed.
 
 The node calls the router itself, so it must be able to resolve and reach `cliproxy_url`, and must trust its certificate. [`node:show`](/api/node/show) reports `ai_router_direct_ready: true` while the node is online and sends model requests straight to the router.
 

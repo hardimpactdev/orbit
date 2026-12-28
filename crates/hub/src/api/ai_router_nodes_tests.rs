@@ -516,7 +516,7 @@ async fn a_list_that_appears_while_the_hub_reads_keeps_its_keys(app: Application
     let seal = node("first", "10.44.0.41").await;
     hub.ensure("first").await;
     let key = hub.key("first", &seal).await;
-    assert_eq!(router.keys(), ["someone-elses", OPERATOR, &key]);
+    assert_eq!(router.keys(), ["someone-elses", &key]);
 }
 
 /// What the Hub's relay answers `name`, which has the address `10.44.0.41`, for a model request.
@@ -581,20 +581,6 @@ async fn the_relay_works_from_the_first_node_key_on_an_open_router_to_its_remova
         let new = hub.key(&name, &seal).await;
         relays(&second, "after a rotation").await;
         assert!(router.serves(&new) && !router.serves(&old));
-
-        // The operator gives the Hub another client key, which the open router took as well.
-        db::sql("UPDATE ai_router_setups SET client_key = ?1")
-            .unwrap()
-            .bind(encrypted("another-client-key").await)
-            .statement()
-            .await
-            .unwrap();
-        tick().await;
-        relays(&second, "with another client key").await;
-        assert!(
-            router.serves(OPERATOR),
-            "a key that is not the Hub's to end"
-        );
 
         db::delete_role(&name, "app-dev").await.unwrap();
         tick().await;
@@ -859,6 +845,14 @@ impl Following {
 
 /// `ai-router:setup` for `url`, through the API.
 async fn post_setup(app: &Application, url: &str) -> (StatusCode, serde_json::Value) {
+    post_setup_with(app, url, OPERATOR).await
+}
+
+async fn post_setup_with(
+    app: &Application,
+    url: &str,
+    client_key: &str,
+) -> (StatusCode, serde_json::Value) {
     call(
         &state(app).await,
         Method::POST,
@@ -866,7 +860,7 @@ async fn post_setup(app: &Application, url: &str) -> (StatusCode, serde_json::Va
         Some(json!({
             "cliproxy_url": url,
             "cliproxy_management_key": MANAGEMENT,
-            "cliproxy_client_key": OPERATOR,
+            "cliproxy_client_key": client_key,
         })),
     )
     .await
@@ -1224,16 +1218,11 @@ async fn live_nats_a_key_registered_while_the_extension_goes_off_never_reaches_t
             setup(&url).await;
             router.leaves();
             crate::api::extensions::enable("ai-router").await.unwrap();
-            // The Hub's own check, and the one for the node that asked.
-            until("both attempts fail", || {
-                router.away.lock().unwrap().is_some_and(|tries| tries >= 2)
-            })
-            .await;
-            recorded(1).await;
-            router.returns().await;
+            // Holds the first write once the router is back, whichever attempt makes it.
             let (arrived, arrives) = oneshot::channel();
             let (go_on, waits) = oneshot::channel();
             *router.gate.lock().unwrap() = Some((arrived, waits));
+            router.returns().await;
             let disabled = async {
                 arrives.await.unwrap();
                 crate::api::extensions::disable("ai-router").await.unwrap();
@@ -1242,7 +1231,7 @@ async fn live_nats_a_key_registered_while_the_extension_goes_off_never_reaches_t
             tokio::time::timeout(LIMIT, async { tokio::join!(tick(), disabled) })
                 .await
                 .unwrap();
-            assert_eq!(router.keys().len(), 2, "the router took the key");
+            until("the router took the key", || router.keys().len() == 2).await;
             let hub = Hub::of(&node.app).await;
             let state: AccessState = (hub.fixture.state)(&*hub.host, "first").await.unwrap();
             assert!(state.router.is_none() && !state.router_pending);
@@ -1378,7 +1367,7 @@ async fn live_nats_a_router_left_while_it_was_away_loses_its_node_keys_after_a_h
 async fn keys_left_at_the_router_the_hub_is_back_at_end_through_the_present_setup(
     app: Application,
 ) {
-    let (router, url) = Cliproxy::start(Some(&["left-key"])).await;
+    let (router, url) = Cliproxy::start(Some(&["left-key", OPERATOR])).await;
     setup(&url).await;
     db::extensions::set("ai-router", true).await.unwrap();
     db::sql(
@@ -1398,4 +1387,119 @@ async fn keys_left_at_the_router_the_hub_is_back_at_end_through_the_present_setu
     tick().await;
     assert_eq!(router.keys(), [OPERATOR, &hub.key("first", &seal).await]);
     assert_eq!(node_keys().await, 1);
+}
+
+/// An operator replaces the Hub's client key at the router first, and names the new one in the setup later. The Hub checks
+/// its keys in between, with the revoked key still on record.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_client_key_revoked_at_the_router_is_never_put_back() {
+    const NEXT: &str = "operator-next-key";
+    let node = Following::start().await;
+    let (router, url) = Cliproxy::start(Some(&["unrelated", OPERATOR])).await;
+    let replace = |keys: &[&str]| {
+        *router.keys.lock().unwrap() = Some(keys.iter().map(|key| (*key).to_owned()).collect());
+        *router.version.lock().unwrap() += 1;
+    };
+    node.app
+        .scope(async || {
+            let app = &node.app;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            let (status, body) = post_setup(app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            // Without any node key there is nothing to write.
+            replace(&["unrelated", NEXT]);
+            tick().await;
+            assert_eq!(router.keys(), ["unrelated", NEXT]);
+
+            node.enroll().await;
+            db::access::set_address("first", Some("10.44.0.41"))
+                .await
+                .unwrap();
+            until("the node's router key", || node.ready()).await;
+            let hub = Hub::of(app).await;
+            let seal = self::node("second", "10.44.0.42").await;
+            hub.ensure("second").await;
+            let second = hub.key("second", &seal).await;
+            let first = router.keys()[2].clone();
+            tick().await;
+            crate::extensions::reconcile_runtime("ai-router").await;
+            tick().await;
+            let listed = ["unrelated", NEXT, &first, &second];
+            assert_eq!(router.keys(), listed);
+            assert!(!router.serves(OPERATOR));
+            let relay = async || relayed(app, "first", &node.nats_key).await;
+            assert_eq!(relay().await, StatusCode::BAD_GATEWAY);
+
+            // Again with the revoked key, as a setup that only replaces the management key does, then with the new one.
+            for (client_key, status) in
+                [(OPERATOR, StatusCode::BAD_GATEWAY), (NEXT, StatusCode::OK)]
+            {
+                let (answer, body) = post_setup_with(app, &url, client_key).await;
+                assert_eq!(answer, StatusCode::OK, "{body}");
+                tick().await;
+                assert_eq!(router.keys(), listed);
+                assert!(!router.serves(OPERATOR));
+                assert_eq!(relay().await, status);
+            }
+            for key in listed {
+                assert!(router.serves(key));
+            }
+
+            // The last node keys end on a list that holds nothing else. That closes it, and lets nobody back in.
+            replace(&[&first, &second]);
+            for name in ["first", "second"] {
+                db::delete_role(name, "app-dev").await.unwrap();
+            }
+            tick().await;
+            recorded(0).await;
+            for key in ["anyone", OPERATOR, NEXT, &first, &second] {
+                assert!(!router.serves(key));
+            }
+        })
+        .await;
+}
+
+/// The router was open until the first node key. An operator who gives the Hub another client key in the setup alone, as
+/// the open router allowed, keeps the relay.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_another_client_key_in_the_setup_succeeds_the_one_the_router_lists() {
+    let node = Following::start().await;
+    let (router, url) = Cliproxy::start(None).await;
+    node.app
+        .scope(async || {
+            let app = &node.app;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            let (status, body) = post_setup(app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) = post_setup_with(app, &url, "second-key").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(router.serves("anyone"), "nothing closes it yet");
+
+            node.enroll().await;
+            db::access::set_address("first", Some("10.44.0.41"))
+                .await
+                .unwrap();
+            until("the node's router key", || node.ready()).await;
+            assert!(router.serves("second-key") && !router.serves("anyone"));
+            let relay = async || relayed(app, "first", &node.nats_key).await;
+            assert_eq!(relay().await, StatusCode::OK);
+            let (status, body) = post_setup_with(app, &url, "third-key").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(router.serves("third-key"));
+            assert_eq!(relay().await, StatusCode::OK);
+
+            // A router that cannot list it refuses the setup, so the relay goes on with the key it has.
+            router.leaves();
+            let (status, body) = post_setup_with(app, &url, "fourth-key").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], "ai_router.node_keys_unavailable");
+            assert!(!body.to_string().contains("fourth-key"));
+            *router.away.lock().unwrap() = None;
+            assert_eq!(relay().await, StatusCode::OK);
+            assert!(!router.holds("fourth-key"));
+        })
+        .await;
 }

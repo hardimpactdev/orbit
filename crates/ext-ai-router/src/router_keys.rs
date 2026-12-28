@@ -5,8 +5,9 @@
 //! without a node until the router has deleted it, so an unreachable router delays the deletion and never the node's
 //! removal. The same holds for a router the Hub leaves: its keys stay recorded with the way to reach it.
 //!
-//! The Hub's own client key belongs in the list beside the nodes' keys, since the relay sends it for every node without a
-//! key of its own.
+//! The Hub's own client key, which the relay sends for every node without a key of its own, is its operator's. The Hub lists
+//! it only when a node key closes a router that was open to everyone, or when the setup replaces a listed one
+//! ([`succeed_relay`]). It never puts back one that is missing: it may be revoked.
 
 use std::collections::BTreeMap;
 
@@ -175,7 +176,7 @@ async fn relay_key(host: &dyn Host) -> HostResult<Option<Secret>> {
     .transpose()
 }
 
-/// Writes the recorded keys and the relay's to the router, then records that it has them. While the extension is off it
+/// Writes the recorded keys to the router, then records that it has them. While the extension is off it
 /// only ends the keys that ended here. Answers the nodes whose key the router accepts from now on. Called with the lock
 /// held.
 async fn settle(host: &dyn Host) -> HostResult<Vec<String>> {
@@ -183,27 +184,16 @@ async fn settle(host: &dyn Host) -> HostResult<Vec<String>> {
         .await?
         .into_iter()
         .partition(|row| row.node.is_some());
-    let enabled = host.extension_enabled(crate::SLUG).await?;
-    if !enabled {
+    if !host.extension_enabled(crate::SLUG).await? {
         held.clear();
     }
-    let idle = held.is_empty() && ended.is_empty();
-    if idle && !enabled {
+    if held.is_empty() && ended.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(config) = load_config(host).await? else {
-        return if idle {
-            Ok(Vec::new())
-        } else {
-            Err(unavailable())
-        };
-    };
+    let config = load_config(host).await?.ok_or_else(unavailable)?;
     let relay = relay_key(host).await?;
     let secrets = |rows: &[Row]| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
-    // The relay's key also when no node key changed: the setup can name another one since the list was closed.
-    let mut add: Vec<Secret> = relay.iter().filter(|_| enabled).cloned().collect();
-    add.extend(secrets(&held));
-    change(&config, &add, &secrets(&ended), relay.as_ref()).await?;
+    change(&config, &secrets(&held), &secrets(&ended), relay.as_ref()).await?;
     let db = host.database()?;
     for row in ended {
         db.query("DELETE FROM ai_router_node_keys WHERE id = ?1 AND node IS NULL")
@@ -330,6 +320,36 @@ pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
         }
     }
     result
+}
+
+/// Lists the client key `new` at the router of `config`, before the setup there replaces the present one with it, so the
+/// relay goes on. A router that does not answer refuses the setup when it holds node keys, since its list is closed then.
+/// The present key stays listed: the operator can have given it to others.
+pub(crate) async fn succeed_relay(
+    host: &dyn Host,
+    config: &Config,
+    new: &Secret,
+) -> HostResult<()> {
+    let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
+    let Some(old) = relay_key(host).await? else {
+        return Ok(());
+    };
+    if old.expose() == new.expose() {
+        return Ok(());
+    }
+    let succeeded = async { Management::new(config)?.succeed_client_key(&old, new).await }.await;
+    let Err(error) = succeeded else {
+        return Ok(());
+    };
+    tracing::warn!(
+        ?error,
+        "the relay's new client key could not be listed at CLIProxyAPI"
+    );
+    if rows(host).await?.is_empty() {
+        Ok(())
+    } else {
+        Err(unavailable())
+    }
 }
 
 async fn change(
