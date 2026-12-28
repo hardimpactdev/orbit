@@ -328,7 +328,7 @@ mod tests {
     /// An Operation runs while the Hub is updated. Its phases stay as they are, and its orders go on reporting.
     #[laravel::test(app = crate::testing::testing)]
     async fn the_orders_of_a_phase_join_the_phases_there_are(_app: laravel::Application) {
-        const MIGRATION: &str = "2026_12_28_980000_progress_orders";
+        const MIGRATION: &str = "2026_12_28_980000_node_reports";
         // It comes after every migration a running Hub may have.
         let later = sql("SELECT count(*) FROM migrations WHERE migration > ?1")
             .unwrap()
@@ -348,7 +348,8 @@ mod tests {
         let before = json!(list(op.id).await.unwrap());
         for statement in [
             "ALTER TABLE operation_progress DROP COLUMN orders",
-            "DELETE FROM migrations WHERE migration = '2026_12_28_980000_progress_orders'",
+            "DROP TABLE conn_observations_taken",
+            "DELETE FROM migrations WHERE migration = '2026_12_28_980000_node_reports'",
         ] {
             sql(statement).unwrap().statement().await.unwrap();
         }
