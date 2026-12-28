@@ -1051,9 +1051,39 @@ fn prune_debs(debs: &[PathBuf]) -> bool {
     changed
 }
 
+/// Whether `value` is an image fingerprint as Incus writes it.
+fn is_fingerprint(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The fingerprint of every image the listed `instances` were made from. `None` when one of them cannot be inspected:
+/// Incus lists an instance it failed to read without its configuration, and any image may be that one's. A readable
+/// configuration is never empty, since Incus keeps `volatile.*` keys of its own in it.
+fn images_in_use(instances: &[Value]) -> Option<BTreeSet<String>> {
+    let mut in_use = BTreeSet::new();
+    for instance in instances {
+        let mut readable = false;
+        for field in ["config", "expanded_config"] {
+            let config = match instance.get(field) {
+                None | Some(Value::Null) => continue,
+                Some(config) => config.as_object()?,
+            };
+            readable |= !config.is_empty();
+            if let Some(image) = config.get("volatile.base_image") {
+                in_use.insert(image.as_str().filter(|f| is_fingerprint(f))?.to_owned());
+            }
+        }
+        if !readable {
+            return None;
+        }
+    }
+    Some(in_use)
+}
+
 /// Best-effort pruning of older `<stable_alias>-*` images in `project` not aliased as `stable_alias`, and of the
 /// downloads of `stock` Incus cached for a build ([`RemoteImage::is_cached_as`]), which the next build downloads again.
-/// An image any container's `volatile.base_image` names stays. Returns the fingerprints deleted.
+/// An image any container's `volatile.base_image` names stays, and every image stays while a container cannot be
+/// inspected ([`images_in_use`]). Returns the fingerprints deleted.
 fn prune_old_images(
     local: &Local,
     project: &str,
@@ -1097,15 +1127,13 @@ fn prune_old_images(
         );
         return Vec::new();
     };
-    let in_use: BTreeSet<String> = instances
-        .iter()
-        .filter_map(|inst| {
-            inst.pointer("/config/volatile.base_image")
-                .or_else(|| inst.pointer("/expanded_config/volatile.base_image"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect();
+    let Some(in_use) = images_in_use(instances) else {
+        tracing::warn!(
+            %project,
+            "an incus instance has no readable configuration; pruning no images"
+        );
+        return Vec::new();
+    };
     let versioned_prefix = format!("{stable_alias}-");
     let is_versioned = |name: &str| {
         name.strip_prefix(&versioned_prefix)
@@ -1116,7 +1144,7 @@ fn prune_old_images(
         let Some(fingerprint) = image
             .get("fingerprint")
             .and_then(Value::as_str)
-            .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|f| is_fingerprint(f))
         else {
             continue;
         };
@@ -1636,7 +1664,7 @@ fn host_remove_with(
                 .as_str()
                 .and_then(|url| url.split('?').next())
                 .and_then(|path| path.strip_prefix("/1.0/images/"))
-                .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit()))
+                .filter(|f| is_fingerprint(f))
             else {
                 return Err(format!("incus listed image {image} in {}", r.project));
             };
@@ -8190,7 +8218,28 @@ mod tests {
         let stock = RemoteImage::parse(STOCK_IMAGE).unwrap();
         let stock_fp = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         let unused_fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-        for bad_instances in [None, Some(json!({"unexpected": true}))] {
+        let other_fp = "b".repeat(64);
+        // Each list also holds a healthy instance, so one uninspectable entry alone stops the pruning.
+        let beside = |entry: Value| {
+            let healthy = json!({"name": "ok", "config": {"volatile.base_image": other_fp}});
+            Some(json!([healthy, entry]))
+        };
+        for bad_instances in [
+            None,
+            Some(json!({"unexpected": true})),
+            beside(json!({"name": "instance-1", "status": "Error"})),
+            beside(json!({"name": "instance-1", "config": null, "expanded_config": null})),
+            beside(json!({"name": "instance-1", "config": {}, "expanded_config": {}})),
+            beside(json!({"name": "instance-1", "config": "unreadable"})),
+            beside(json!({"name": "instance-1", "config": {"volatile.base_image": null}})),
+            beside(json!({"name": "instance-1", "config": {"volatile.base_image": ""}})),
+            beside(json!({
+                "name": "instance-1",
+                "config": {"volatile.uuid": "1"},
+                "expanded_config": {"volatile.base_image": 7},
+            })),
+            beside(json!("instance-1")),
+        ] {
             let fake = orbit_incus::fake::Fake::new();
             fake.insert(
                 "/1.0/images?project=orbit-instances&recursion=1",
@@ -8220,6 +8269,41 @@ mod tests {
                 );
             }
             assert!(fake.calls().iter().all(|c| c.method == "GET"));
+        }
+    }
+
+    #[test]
+    fn prune_old_images_reads_references_from_either_configuration_and_prunes_without_instances() {
+        let stock = RemoteImage::parse(STOCK_IMAGE).unwrap();
+        let fp = "e".repeat(64);
+        for (instances, pruned) in [
+            (json!([]), true),
+            (json!([{"config": {"volatile.uuid": "1"}}]), true),
+            (json!([{"config": {"volatile.base_image": fp}}]), false),
+            (
+                json!([{"config": null, "expanded_config": {"volatile.base_image": fp}}]),
+                false,
+            ),
+            (
+                json!([{
+                    "config": {"volatile.uuid": "1"},
+                    "expanded_config": {"volatile.base_image": fp},
+                }]),
+                false,
+            ),
+        ] {
+            let fake = orbit_incus::fake::Fake::new();
+            let image = format!("/1.0/images/{fp}?project=orbit-instances");
+            fake.insert(&image, cached_stock(&fp));
+            fake.insert(
+                "/1.0/instances?project=orbit-instances&recursion=1",
+                instances.clone(),
+            );
+            let local = Local::at(&fake.socket());
+            let deleted =
+                prune_old_images(&local, "orbit-instances", "orbit-instance", Some(&stock));
+            assert_eq!(!deleted.is_empty(), pruned, "{instances}");
+            assert_eq!(fake.doc(&image).is_none(), pruned, "{instances}");
         }
     }
 
