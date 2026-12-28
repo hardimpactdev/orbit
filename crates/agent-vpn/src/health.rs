@@ -156,6 +156,7 @@ mod tests {
                     address: "10.6.0.6".parse().unwrap(),
                 },
             ],
+            split_dns: None,
         };
         hub::converge(&f.host, &input, || Ok(())).unwrap();
     }
