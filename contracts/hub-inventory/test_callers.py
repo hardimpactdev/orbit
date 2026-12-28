@@ -48,7 +48,7 @@ ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 # limits, non-call classification and per-site Conn decisions plant a copy of it here.
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
 PANELS_HELPER = """//! A test-only Hub helper, planted to exercise the inventory's rules.
-use super::gateway::HubRequest;
+use super::hub::HubRequest;
 
 impl OrbitProfileClient {
     pub async fn list_panels(&self) -> ProfileResult<Value> {
@@ -94,7 +94,7 @@ BEACON_SOURCE = """import Foundation
 
 /// A planted iPhone caller of two routes Hub does not serve, to exercise the inventory's rules.
 final class BeaconRegistry {
-    private static let hubBase = URL(string: "https://gateway.orbit/api/v1/conn")!
+    private static let hubBase = URL(string: "https://hub.orbit/api/v1/conn")!
 
     // MARK: - Hub calls
 
@@ -437,7 +437,7 @@ class Mutations(_MutationTestBase):
     def test_a_new_allowlist_arm(self):
         anchor = '(Get, Some(["environments", id, "session"])) => is_key(id),'
         # The planted arm lands on the line after the anchor; derive it so edits above the
-        # allowlist in gateway.rs do not move a hard-coded line number.
+        # allowlist in hub.rs do not move a hard-coded line number.
         site = line_of(HUB_CLIENT, anchor) + 1
         self.edit(HUB_CLIENT, anchor,
                   anchor + '\n'

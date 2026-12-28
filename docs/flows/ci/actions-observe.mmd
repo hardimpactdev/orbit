@@ -6,7 +6,7 @@ sequenceDiagram
   %% internal: `github:app:show` reports per source its state (`current`, `rate_limited` or `unknown`), the last complete reconciliation, the count of active attempts and the last refusal code (see `github/app-show`)
   autonumber
   %% lane T icon=workflow pill=triggers tone=gray
-  %% lane G icon=gateway pill=observes tone=blue
+  %% lane G icon=hub pill=observes tone=blue
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=green
   participant T as Hints and timers<br/>publication · webhooks · startup · tick

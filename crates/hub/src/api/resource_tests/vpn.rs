@@ -71,7 +71,8 @@ static SSH: LazyLock<Arc<FakeBootstrap>> = LazyLock::new(|| {
 });
 
 const AGENT_COMMIT: &str = "1111111111111111111111111111111111111111";
-const AGENT_RELEASE: &str = "https://gateway.orbit/api/v1/hub/agent-assets/1111111111111111111111111111111111111111/download";
+const AGENT_RELEASE: &str =
+    "https://hub.orbit/api/v1/hub/agent-assets/1111111111111111111111111111111111111111/download";
 
 fn vpn_bootstrap() -> Application {
     crate::app::testing_with(|state| {
@@ -353,7 +354,7 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     node("vpn", "10.44.0.1", Some("vpn")).await;
-    node("a-source", "10.44.0.61", Some("gateway")).await;
+    node("a-source", "10.44.0.61", Some("hub")).await;
     db::set_role("a-source", "websocket", "active", Utc::now())
         .await
         .unwrap();
@@ -387,18 +388,15 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
             .unwrap();
     }
     let serving = crate::api::tests::SERVING_IP.to_string();
-    // The first converge already answers `gateway.orbit` with the roleless serving host, not the `gateway` role.
+    // The first converge already answers `hub.orbit` with the roleless serving host, not the node with the `hub` role.
     let first = agent
         .runs()
         .into_iter()
         .rfind(|r| r.kind == action::VPN_CONVERGE)
         .expect("the explicit converge reaches the hub");
-    assert_eq!(
-        first.params["dns"]["records"]["gateway.orbit"],
-        json!(serving)
-    );
-    // Hub (`gateway`) does not relocate, so a websocket move covers relocation's DNS refresh. A `gateway` role
-    // write derives no DNS: `gateway.orbit` stays with the serving host.
+    assert_eq!(first.params["dns"]["records"]["hub.orbit"], json!(serving));
+    // The Hub's role does not relocate, so a websocket move covers relocation's DNS refresh. A `hub` role
+    // write derives no DNS: `hub.orbit` stays with the serving host.
     for (method, path, body, record, answer) in [
         (
             Method::POST,
@@ -411,14 +409,14 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
             Method::DELETE,
             "/api/v1/nodes/a-source/roles/hub",
             json!({"force": true}),
-            "gateway.orbit",
+            "hub.orbit",
             None,
         ),
         (
             Method::POST,
             "/api/v1/nodes/z-target/roles",
             json!({"role": "hub"}),
-            "gateway.orbit",
+            "hub.orbit",
             None,
         ),
     ] {
@@ -449,12 +447,12 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
                 let hub = hub.expect("a committed role change sends the hub new DNS");
                 assert_eq!(hub.params["dns"]["records"][record], answer, "{path}");
             }
-            None => assert!(hub.is_none(), "{path}: a gateway role write sends no DNS"),
+            None => assert!(hub.is_none(), "{path}: a hub role write sends no DNS"),
         }
         let (status, view) = call(&s, Method::GET, VPN, None).await;
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(
-            view["data"]["dns"]["records"]["gateway.orbit"],
+            view["data"]["dns"]["records"]["hub.orbit"],
             json!(serving),
             "{path}"
         );
@@ -468,11 +466,11 @@ async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: A
 
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
-    // `a-gw` sorts before the serving host and holds an active `gateway` role; `b-gw` holds a pending one.
+    // `a-gw` sorts before the serving host and holds an active `hub` role; `b-gw` holds a pending one.
     node("vpn", "10.44.0.1", Some("vpn")).await;
-    node("a-gw", "10.44.0.2", Some("gateway")).await;
+    node("a-gw", "10.44.0.2", Some("hub")).await;
     node("b-gw", "10.44.0.3", None).await;
-    db::set_role("b-gw", "gateway", "pending", Utc::now())
+    db::set_role("b-gw", "hub", "pending", Utc::now())
         .await
         .unwrap();
     db::record_seal_key("vpn", &agent.seal_key("vpn"))
@@ -508,7 +506,7 @@ async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: A
         .unwrap();
     assert!(!access::has_hub_authority(&s, "b-gw").await.unwrap());
 
-    // `gateway.orbit` answers with the serving host, in the view and in the hub's DNS.
+    // `hub.orbit` and its former name answer with the serving host, in the view and in the hub's DNS.
     let (status, reply) = call(
         &s,
         Method::PATCH,
@@ -535,7 +533,7 @@ async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: A
         assert_eq!(dns["records"]["a-gw.orbit"], "10.44.0.2");
     }
 
-    // Without `ORBIT_SERVING_NODE` nothing holds Hub authority or answers `gateway.orbit`, roles included.
+    // Without `ORBIT_SERVING_NODE` nothing holds Hub authority or answers `hub.orbit`, roles included.
     let mut unset = AppState::clone(&s);
     unset.serving_node = None;
     unset.node_http_address = None;
@@ -554,15 +552,15 @@ async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: A
 
     // An agentless serving host without a node record answers from `ORBIT_SERVING_ADDRESS`.
     let mut agentless = AppState::clone(&s);
-    agentless.serving_node = Some("hub-host".into());
+    agentless.serving_node = Some("bare-host".into());
     agentless.node_http_address = Some((std::net::Ipv4Addr::new(10, 44, 0, 9), 8080).into());
     assert!(
-        access::has_control_plane_authority(&agentless, "hub-host")
+        access::has_control_plane_authority(&agentless, "bare-host")
             .await
             .unwrap()
     );
     let view = vpn::view(&agentless).await.unwrap();
-    assert_eq!(view["dns"]["records"]["gateway.orbit"], "10.44.0.9");
+    assert_eq!(view["dns"]["records"]["hub.orbit"], "10.44.0.9");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -624,7 +622,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
     let agent = s.bus.agent().unwrap();
 
     // Fixture:
-    // - Serving Hub host (`gateway-host` at 10.44.0.7): agentless, zero ordinary role rows.
+    // - Serving Hub host (`hub-host` at 10.44.0.7): agentless, zero ordinary role rows.
     // - Distinct VPN domain (`mesh`): ordinary `<node>.mesh` answers cannot mask `.orbit` role answers.
     // - VPN hub role on `vpn` (10.44.0.1), application Reverb websocket role on `services` (10.44.0.20),
     //   and managed peer `beast` (10.44.0.5) with one requester LAN override.
@@ -677,7 +675,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
     assert!(access::has_hub_authority(&s, SERVING_NODE).await.unwrap());
     assert!(!access::has_hub_authority(&s, "beast").await.unwrap());
 
-    // Negative control: ungranted peer `beast` is refused on control-plane endpoints, naming `gateway-host`.
+    // Negative control: ungranted peer `beast` is refused on control-plane endpoints, naming `hub-host`.
     let beast_ip = Ipv4Addr::new(10, 44, 0, 5);
     for path in [VPN, "/api/v1/realtime"] {
         let refused = app.request(Method::GET, path).with_ip(beast_ip).await;
@@ -753,7 +751,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
 
     for dns in [&view["data"]["dns"], &hub_runs[0].params["dns"]] {
         // Ordinary host records under distinct domain `mesh`.
-        assert_eq!(dns["records"]["gateway-host.mesh"], SERVING_IP.to_string());
+        assert_eq!(dns["records"]["hub-host.mesh"], SERVING_IP.to_string());
         assert_eq!(dns["records"]["vpn.mesh"], "10.44.0.1");
         assert_eq!(dns["records"]["services.mesh"], "10.44.0.20");
         assert_eq!(dns["records"]["beast.mesh"], "10.44.0.5");
@@ -762,7 +760,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
 
         // Role-derived application Reverb record points to `services`, distinct from serving host and VPN hub.
         assert_eq!(dns["records"]["reverb.orbit"], "10.44.0.20");
-        // The roleless, agentless serving host alone answers `gateway.orbit`, distinct from the VPN hub.
+        // The roleless, agentless serving host alone answers `hub.orbit`, distinct from the VPN hub.
         for name in crate::vpn::zone::HUB_NAMES {
             assert_eq!(dns["records"][name], SERVING_IP.to_string(), "{name}");
         }
@@ -1018,9 +1016,14 @@ async fn serving_host_readopts_with_the_public_name_of_a_role_it_recorded_as_hub
 
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
-    db::set_role(SERVING_NODE, "gateway", "active", Utc::now())
-        .await
-        .unwrap();
+    db::set_role(
+        SERVING_NODE,
+        orbit_proto::LEGACY_HUB_ROLE,
+        "active",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     db::activate_adopted_agent(SERVING_NODE).await.unwrap();
     db::return_node_to_agentless(SERVING_NODE).await.unwrap();
     let held = async || {
@@ -1031,7 +1034,7 @@ async fn serving_host_readopts_with_the_public_name_of_a_role_it_recorded_as_hub
             .map(|r| (r.role, r.status))
             .collect::<Vec<_>>()
     };
-    let recorded = [("gateway".to_owned(), "active".to_owned())];
+    let recorded = [(orbit_proto::LEGACY_HUB_ROLE.to_owned(), "active".to_owned())];
     assert_eq!(held().await, recorded);
     let uri = format!("/api/v1/nodes/{SERVING_NODE}/roles");
     let (_, shown) = call(&s, Method::GET, &uri, None).await;

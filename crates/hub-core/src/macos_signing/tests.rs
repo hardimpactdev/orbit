@@ -579,20 +579,20 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
             .expect("serving caller")
     );
 
-    db::insert_node("hub-2", "10.44.0.8", &["gateway".into()], Utc::now())
+    db::insert_node("hub-2", "10.44.0.8", &["hub".into()], Utc::now())
         .await
         .expect("insert hub-2");
     db::access::set_address("hub-2", Some("10.44.0.8"))
         .await
         .expect("set address");
-    db::set_role("hub-2", "gateway", "active", Utc::now())
+    db::set_role("hub-2", "hub", "active", Utc::now())
         .await
         .expect("activate Hub role");
     let hub2 = access::caller("10.44.0.8".parse().expect("ip"))
         .await
         .expect("lookup")
         .expect("hub-2 caller");
-    // An active `gateway` role confers no Hub authority: only the serving host signs.
+    // An active `hub` role confers no Hub authority: only the serving host signs.
     let err = authorize_caller(&s, &hub2).await.unwrap_err();
     assert_eq!(err.code(), error_code::CALLER_FORBIDDEN, "{err}");
     assert_eq!(hub_caller(&s).await.expect("hub caller"), serving);

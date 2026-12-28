@@ -143,7 +143,6 @@ ALLOWED = (
     Allow("HTTP 502 and 504", ("BAD_GATEWAY", "GATEWAY_TIMEOUT", "bad_gateway", "gateway_timeout", "Bad Gateway",
                                "Gateway Timeout")),
     Allow("the network gateway of an Incus or Docker bridge", ("bridge_gateway",)),
-    Allow("the glyph a diagram lane draws", ("icon=gateway",)),
     Allow("the key a macOS bundle keeps the commit of the Orbit app in", ("OrbitAppCommit",)),
     Allow("the iPhone app keeps its bundle ID until its own cutover",
           ("com.nckrtl.conn.ios", "com.nckrtl.conn.ios.uitests")),

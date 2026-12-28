@@ -9,7 +9,7 @@
       "  %% kind: tool.pin",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane B icon=cloud pill=bus tone=teal",
       "  %% lane D icon=server pill=records tone=amber",
       "  participant C as HTTP / MCP<br/>API · MCP tools",

@@ -1,6 +1,6 @@
 # Role convergence (role add, converge, remove)
 
-`node:role:add NODE ROLE`, `node:role:add NODE ROLE --converge` and `node:role:remove NODE ROLE` for Omega's roles: `gateway`,
+`node:role:add NODE ROLE`, `node:role:add NODE ROLE --converge` and `node:role:remove NODE ROLE` for Omega's roles: `hub`,
 `app-dev`, `app-prod`, `database`, `websocket`. The add and the converge apply the same phases; the converge repairs drift on
 a role the node already has. Beast joins in slice 2 as a real app-dev node.
 
@@ -78,7 +78,7 @@ sequenceDiagram
 | Role | Orders | Check |
 | --- | --- | --- |
 | all | `package.ensure` per pinned package; `account.ensure` `orbit-*` accounts; `file.ensure` runtime folder link | Packages at their pins |
-| `gateway` | `file.ensure` NATS config and units; `systemd.unit.ensure` `nats-server`, `orbit-hub` | Units active; NATS answers |
+| `hub` | `file.ensure` NATS config and units; `systemd.unit.ensure` `nats-server`, `orbit-hub` | Units active; NATS answers |
 | `app-dev` | Incus: `package.ensure` (install the pinned base and client or upgrade an older version, include the VM package only if installed, then wait for Incus); `incus.pool.read`, then pool create **(new: `incus.pool.ensure`)**: btrfs dir on a nested node, a new dataset of the chosen zpool on a real node; `incus.network.ensure` bridge; `incus.project.ensure` `orbit-instances` (`omega-instances` on Beast); `incus.profile.ensure` default profile (root disk, port isolation, runtime folder read-only); `incus.acl.ensure` common NIC ACL; stock image build through a typed guest recipe (`incus.image.ensure`: a build container, commands with explicit argv and files written through the Incus file API, then publish under the alias; the image name's digest covers the whole recipe, so the first converge after the agent update rebuilds the image once and the same recipe never builds again); `file.ensure` + `systemd.unit.ensure` egress proxy; `file.ensure` ZFS ARC cap (real node). Caddy: `file.ensure` binary, base JSON config; `systemd.unit.ensure` (`caddy run --resume`); whole-config load through `admin.sock` | Pool, project, profile, image alias present; Caddy runs and applies the configuration |
 | `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep; on a non-nested node without other swap, `zram-swap.service`, which runs the agent's own `zram-swap` command | Same; `zram swap` drifts while swap is off |
 | `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |

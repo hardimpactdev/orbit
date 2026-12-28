@@ -40,7 +40,7 @@ pub struct NodeAccessFixture {
 pub struct SnapshotFixture(pub std::sync::Mutex<Option<Vec<u8>>>);
 
 /// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
-pub const SERVING_NODE: &str = "gateway-host";
+pub const SERVING_NODE: &str = "hub-host";
 pub const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);
 
 /// HTTP requests act as the test Hub's WireGuard peer unless a test sets another address.
@@ -367,7 +367,7 @@ pub fn builder(
             .tempdir_in(root)
             .expect("create test directory")
     });
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     std::fs::write(&path, template).expect("copy Hub template");
     test_app(crate::app::sqlite(
         path.to_str().expect("UTF-8 test database path"),

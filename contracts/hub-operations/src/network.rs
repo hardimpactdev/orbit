@@ -402,8 +402,8 @@ pub struct PrivateRouteHealth {
     /// UTC time of the private DNS probe (RFC 3339), or null without a usable observation.
     #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
     pub observed_at: Option<String>,
-    /// The private name the route is read for: `hub.orbit`, or `gateway.orbit` when that is the one the agent asked. The
-    /// Hub's zone answers both alike.
+    /// The private name the route is read for: `hub.orbit`, or its former name when that is the one the agent asked.
+    /// The Hub's zone answers both alike.
     pub name: String,
     /// The private resolver the Node selected and asked, as `address:port`, or null when unknown.
     pub resolver: Option<String>,

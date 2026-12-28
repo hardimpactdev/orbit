@@ -60,14 +60,14 @@ mod tests {
         DnsBinaryPin {
             commit: "a".repeat(40),
             sha256: "b".repeat(64),
-            url: "https://gateway.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
+            url: "https://hub.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
         }
     }
 
     #[test]
     fn dns_binary_pins_validate_and_redact_the_url() {
         assert_eq!(pin().validate(), Ok(()));
-        assert!(!format!("{:?}", pin()).contains("gateway.orbit"));
+        assert!(!format!("{:?}", pin()).contains("hub.orbit"));
         for broken in [
             DnsBinaryPin {
                 commit: "A".repeat(40),
@@ -78,7 +78,7 @@ mod tests {
                 ..pin()
             },
             DnsBinaryPin {
-                url: "http://gateway.orbit/x".into(),
+                url: "http://hub.orbit/x".into(),
                 ..pin()
             },
         ] {

@@ -2790,7 +2790,7 @@ fn a_hub_role_rename_at_a_restart_keeps_one_name() {
         interrupted_during(
             async |agent| {
                 lone(agent).await;
-                db::set_role("lone", "gateway", held, Utc::now())
+                db::set_role("lone", orbit_proto::LEGACY_HUB_ROLE, held, Utc::now())
                     .await
                     .unwrap();
                 (
@@ -2804,7 +2804,10 @@ fn a_hub_role_rename_at_a_restart_keeps_one_name() {
                 let node = db::get_node("lone").await.unwrap().unwrap();
                 let mut ordered = operations::converge::Target::of(&node, None).roles;
                 ordered.retain(|(role, _)| orbit_proto::is_hub_role(role));
-                assert_eq!(ordered, [("gateway".to_owned(), held.to_owned())]);
+                assert_eq!(
+                    ordered,
+                    [(orbit_proto::LEGACY_HUB_ROLE.to_owned(), held.to_owned())]
+                );
             },
         );
     }

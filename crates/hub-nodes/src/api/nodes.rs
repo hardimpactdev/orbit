@@ -402,7 +402,7 @@ fn default_ssh_user() -> String {
 }
 
 fn default_ssh_key() -> String {
-    "gateway".into()
+    "hub".into()
 }
 
 fn default_login_user() -> String {

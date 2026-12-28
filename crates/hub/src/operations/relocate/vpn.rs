@@ -1,5 +1,5 @@
 //! The `vpn` playbook: moves the WireGuard hub from its source to the target with no moment where two hubs are
-//! `active`, and leaves the private DNS, `gateway.orbit` and the NATS broker where they are.
+//! `active`, and leaves the private DNS, `hub.orbit` and the NATS broker where they are.
 //!
 //! `vpn` is protected from generic mutation ([`orbit_proto::IMMUTABLE_ROLES`]); this relocation is the one way to move
 //! it ([`Playbook::overrides_immutability`]). Admission fixes the whole plan in the Operation's input: the target's own

@@ -961,7 +961,7 @@ mod tests {
             private: Some(DnsProbeObservation {
                 source: Some(DnsResolverSource::PeerLink),
                 resolver: Some("10.6.0.1:53".into()),
-                name: Some("gateway.orbit".into()),
+                name: Some("hub.orbit".into()),
                 outcome: Some(DnsProbeOutcome::Resolved),
                 addresses: Some(vec!["10.6.0.2".into()]),
                 observed_at: Some("2026-12-18T00:00:01Z".into()),

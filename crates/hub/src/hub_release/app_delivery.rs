@@ -1223,7 +1223,7 @@ async fn reconcile_node(
         return false;
     }
 
-    // Check deterministic idempotency receipt for `(gateway, macos.app_install, base_idemp_key)`.
+    // Check deterministic idempotency receipt for `(hub, macos.app_install, base_idemp_key)`.
     let mut idemp_key = base_idemp_key.clone();
     match idb::find(
         IDEMPOTENCY_CALLER,

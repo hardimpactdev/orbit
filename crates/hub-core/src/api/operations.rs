@@ -376,22 +376,24 @@ mod tests {
     /// The stored Operation keeps the name the role is recorded under; its input and result show the public one.
     #[test]
     fn a_node_operation_shows_the_hub_role_under_its_public_name() {
-        let input = json!({"roles": ["gateway", "nats"], "role": "gateway", "node": "gateway"});
+        // The node has the former name too, and keeps it: only a role is shown under another name.
+        const FORMER: &str = orbit_proto::LEGACY_HUB_ROLE;
+        let input = json!({"roles": [FORMER, "nats"], "role": FORMER, "node": FORMER});
         let mut op = sample("node.converge", input, Utc::now(), Status::Succeeded);
-        op.result = Some(json!({"nodes": {"gateway": {
-            "roles": {"gateway": {"status": "converged"}},
-            "unchanged": ["role:gateway", "tool:apt/gateway"],
+        op.result = Some(json!({"nodes": {FORMER: {
+            "roles": {FORMER: {"status": "converged"}},
+            "unchanged": [format!("role:{FORMER}"), format!("tool:apt/{FORMER}")],
         }}}));
         let shown = view(op.clone());
         assert_eq!(
             shown["input"],
-            json!({"roles": ["hub", "nats"], "role": "hub", "node": "gateway"})
+            json!({"roles": ["hub", "nats"], "role": "hub", "node": FORMER})
         );
         assert_eq!(
             shown["result"],
-            json!({"nodes": {"gateway": {
+            json!({"nodes": {FORMER: {
                 "roles": {"hub": {"status": "converged"}},
-                "unchanged": ["role:hub", "tool:apt/gateway"],
+                "unchanged": ["role:hub", format!("tool:apt/{FORMER}")],
             }}})
         );
         let record = accepted_record(op).unwrap();

@@ -8,7 +8,7 @@
   - `src/events.rs` `aaee4090`: `AuthorityRevokedNotice`.
   - `src/subjects.rs` `ad65a632`: `TARGET_NOTICES`, `TARGET_NOTICES_FILTER`, `target_revoked`.
   - `src/client.rs` `c5a38d85`: the consumer name, the reply inbox, the open and pull subjects and payloads, the 5 s timeout, `Reply` (here `PullReply`), the open confirmation and the fenced decode of `RevocationSubscription`.
-- Grant and publisher, for the fixtures: `apps/gateway/app/Domain/Engine/NodeBusAccess.php` `84488447`, `apps/gateway/app/Infrastructure/Engine/EngineBus.php` `c6b63db7`, `apps/gateway/tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php` `f97a9875`.
+- Grant and publisher, for the fixtures, in that repository's Hub application: `app/Domain/Engine/NodeBusAccess.php` `84488447`, `app/Infrastructure/Engine/EngineBus.php` `c6b63db7`, `tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php` `f97a9875`.
 
 ## What changed
 

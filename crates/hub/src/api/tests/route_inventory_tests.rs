@@ -61,7 +61,7 @@ fn access(operation: &Operation) -> &'static str {
         return "project";
     }
     match access::scope(&operation.method, &operation.path, &params) {
-        Scope::Hub => "gateway",
+        Scope::Hub => "hub",
         Scope::Peer => "peer",
         Scope::Collection => "collection",
         Scope::Node(_) => "node",

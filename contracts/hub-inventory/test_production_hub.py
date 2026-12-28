@@ -1,4 +1,4 @@
-"""Unsupported Hub calls from Conn (Conn Desktop and iPhone) and Station (Conn Server).
+"""Unsupported Hub calls from Conn (Conn Desktop and iPhone) and Conn Server.
 
 Each case edits a sparse temp copy (`callers.py files`) of the real sources: a production-shaped
 caller file inside a scanned root, never a test path or dev scope, gains or loses a call to the

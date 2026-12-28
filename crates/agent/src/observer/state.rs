@@ -857,8 +857,8 @@ mod tests {
         // Hub installs nothing, so applying it touches nothing on the host.
         role::apply(
             &s,
-            "gateway",
-            &roles::install("gateway", &s),
+            "hub",
+            &roles::install("hub", &s),
             &mut roles::Run::default(),
         )
         .unwrap();
@@ -867,7 +867,7 @@ mod tests {
 
         let state = observe(&s, "n1", &key);
         assert_eq!(state.node, "n1");
-        assert!(state.roles["gateway"].in_sync());
+        assert!(state.roles["hub"].in_sync());
         assert!(!state.roles["websocket"].in_sync());
         assert_eq!(state.roles["websocket"].applied, None);
         assert!(state.tools.contains_key("apt"));
@@ -876,8 +876,8 @@ mod tests {
         assert_eq!(state.reserved["openssh-server"], "tool.package_protected");
 
         // A digest recorded for other steps (older code or settings) is not in sync.
-        fs::write(format!("{}/gateway", s.role_marks()), b"0000").unwrap();
-        assert!(!observe(&s, "n1", &key).roles["gateway"].in_sync());
+        fs::write(format!("{}/hub", s.role_marks()), b"0000").unwrap();
+        assert!(!observe(&s, "n1", &key).roles["hub"].in_sync());
         fs::remove_dir_all(&s.state).unwrap();
     }
 
@@ -885,7 +885,7 @@ mod tests {
     fn reported_digests_are_keyed_and_leak_no_setting() {
         let mut s = settings("keyed");
         s.instance_proxy = Some("http://user:sekret-proxy-login@proxy:3128".into());
-        role::apply(&s, "gateway", &[], &mut roles::Run::default()).unwrap();
+        role::apply(&s, "hub", &[], &mut roles::Run::default()).unwrap();
         let (a, b) = (SessionKey::new().unwrap(), SessionKey::new().unwrap());
         let (sa, sb) = (observe(&s, "n1", &a), observe(&s, "n1", &b));
         let body = serde_json::to_string(&sa).unwrap();
@@ -893,19 +893,19 @@ mod tests {
         assert!(!body.contains(&check::plan_digest(&[])));
         // Another key gives other digests for the same node.
         assert_ne!(sa.settings, sb.settings);
-        assert_ne!(sa.roles["gateway"].planned, sb.roles["gateway"].planned);
+        assert_ne!(sa.roles["hub"].planned, sb.roles["hub"].planned);
         fs::remove_dir_all(&s.state).unwrap();
     }
 
     #[test]
     fn the_stamp_changes_when_a_role_file_changes() {
         let s = settings("stamp");
-        role::apply(&s, "gateway", &[], &mut roles::Run::default()).unwrap();
+        role::apply(&s, "hub", &[], &mut roles::Run::default()).unwrap();
         let before = stamp(&s);
         assert_eq!(before, stamp(&s));
         // The stamp covers the role marks (and through them, each role's files).
         std::thread::sleep(Duration::from_millis(10));
-        fs::write(format!("{}/gateway", s.role_marks()), b"edited").unwrap();
+        fs::write(format!("{}/hub", s.role_marks()), b"edited").unwrap();
         assert_ne!(before, stamp(&s));
         fs::remove_dir_all(&s.state).unwrap();
     }
@@ -1414,7 +1414,7 @@ mod tests {
             private: Some(probe(
                 DnsResolverSource::PeerLink,
                 "10.6.0.1:53",
-                "gateway.orbit",
+                "hub.orbit",
                 private,
                 "10.6.0.2",
             )),

@@ -171,13 +171,13 @@ pub(crate) trait Playbook: Sync {
     }
 }
 
-/// Hub (`gateway`) stays on its serving host: no new request moves it. A relocation admitted before Hub moves were
+/// The Hub's role stays on its serving host: no new request moves it. A relocation admitted before Hub moves were
 /// refused still finishes its handoff after a Hub restart instead of failing mid-cutover.
 struct Hub;
 
 impl Playbook for Hub {
     fn role(&self) -> &'static str {
-        "gateway"
+        orbit_proto::LEGACY_HUB_ROLE
     }
 
     fn admits(&self) -> bool {

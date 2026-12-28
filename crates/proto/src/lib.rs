@@ -310,10 +310,10 @@ pub const ROLE_CONFLICT_PAIRS: &[(&str, &str)] = &[
     ("hub", "app-prod"),
     ("hub", "database"),
     ("hub", "ingress"),
-    ("gateway", "app-dev"),
-    ("gateway", "app-prod"),
-    ("gateway", "database"),
-    ("gateway", "ingress"),
+    (LEGACY_HUB_ROLE, "app-dev"),
+    (LEGACY_HUB_ROLE, "app-prod"),
+    (LEGACY_HUB_ROLE, "database"),
+    (LEGACY_HUB_ROLE, "ingress"),
     ("vpn", "database"),
     ("ingress", "app-dev"),
     ("ingress", "database"),
@@ -1222,15 +1222,8 @@ pub mod stream {
     /// The durable consumer the Hub reads every receipt from.
     pub const HUB_RECEIPTS: &str = "hub-receipts";
 
-    /// The name [`HUB_RECEIPTS`] had before. A work queue takes one of the two at a time, so the Hub hands the receipts
-    /// over from one to the other and never holds both.
-    pub const LEGACY_HUB_RECEIPTS: &str = "gateway-receipts";
-
     /// The durable consumer the Hub reads Conn observations from.
     pub const HUB_CONN: &str = "hub-conn";
-
-    /// The name [`HUB_CONN`] had before. It goes once [`HUB_CONN`] replayed what it had not acknowledged.
-    pub const LEGACY_HUB_CONN: &str = "gateway-conn";
 
     /// Orders one agent runs at once, each on its own task. A long order (a database import) holds one slot.
     pub const ORDER_SLOTS: usize = 8;
@@ -1885,11 +1878,11 @@ mod tests {
             ("app-prod", "vpn"),
             ("app-dev", "database"),
             ("app-dev", "vpn"),
-            ("gateway", "vpn"),
-            ("gateway", "websocket"),
+            (LEGACY_HUB_ROLE, "vpn"),
+            (LEGACY_HUB_ROLE, "websocket"),
             ("ingress", "vpn"),
             ("dns", "vpn"),
-            ("dns", "gateway"),
+            ("dns", LEGACY_HUB_ROLE),
             ("hub", "vpn"),
             ("hub", "websocket"),
             ("hub", "dns"),
@@ -1902,16 +1895,16 @@ mod tests {
 
     #[test]
     fn the_hub_role_has_two_names_with_the_same_rules() {
-        assert_eq!(other_hub_role_name("hub"), Some("gateway"));
-        assert_eq!(other_hub_role_name("gateway"), Some("hub"));
-        assert!(roles_conflict("hub", "gateway"));
-        assert_eq!(ownership_name("gateway"), ownership_name("hub"));
+        assert_eq!(other_hub_role_name("hub"), Some(LEGACY_HUB_ROLE));
+        assert_eq!(other_hub_role_name(LEGACY_HUB_ROLE), Some("hub"));
+        assert!(roles_conflict("hub", LEGACY_HUB_ROLE));
+        assert_eq!(ownership_name(LEGACY_HUB_ROLE), ownership_name("hub"));
         assert_eq!(ownership_name("vpn"), "vpn");
         for &role in ROLES.iter().filter(|role| !is_hub_role(role)) {
             assert_eq!(other_hub_role_name(role), None, "{role}");
             assert_eq!(
                 roles_conflict("hub", role),
-                roles_conflict("gateway", role),
+                roles_conflict(LEGACY_HUB_ROLE, role),
                 "{role}"
             );
         }
@@ -1925,7 +1918,7 @@ mod tests {
         }
         for role in [
             "hub",
-            "gateway",
+            LEGACY_HUB_ROLE,
             "vpn",
             "dns",
             "websocket",
@@ -1951,7 +1944,7 @@ mod tests {
         assert!(!is_mutable_role("unknown"));
         for role in [
             "hub",
-            "gateway",
+            LEGACY_HUB_ROLE,
             "app-dev",
             "app-prod",
             "database",
@@ -2088,7 +2081,7 @@ mod canonical_path_tests {
             assert!(is_workspace_file(ok), "{ok}");
         }
         for bad in [
-            "/etc/orbit/gateway.env",
+            "/etc/orbit/hub.env",
             "/etc/orbit/agent.env",
             "/var/lib/orbit/processes/7/a.env",
             "/srv/workspace",

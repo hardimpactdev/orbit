@@ -762,7 +762,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             );
             let health = converge::health(liveness, &items);
             let reported = state.node_states.reported(&n.name);
-            // `ORBIT_SERVING_ADDRESS` comes with every serving host, so the zone's `gateway.orbit` answer needs no
+            // `ORBIT_SERVING_ADDRESS` comes with every serving host, so the zone's `hub.orbit` answer needs no
             // read here; only a serving host without one falls back to its own VPN address.
             let intended = crate::vpn_zone::hub_answer(
                 crate::vpn_zone::serving(state.serving_node.as_deref(), state.node_http_address)

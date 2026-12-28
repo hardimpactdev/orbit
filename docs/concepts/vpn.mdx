@@ -3,7 +3,7 @@ title: "VPN and private DNS"
 description: "How the vpn node runs the fleet's WireGuard hub and private DNS, and how every other node keeps its tunnel and split DNS through node converge."
 ---
 
-Every node reaches the others through one WireGuard network. The node with the `vpn` [role](/concepts/nodes-and-roles#roles) is its **hub**: every other node, production nodes included, is a **peer** that connects to the hub. The hub also answers **private DNS**, the names only Orbit nodes resolve, such as `gateway.orbit` or a private Route domain.
+Every node reaches the others through one WireGuard network. The node with the `vpn` [role](/concepts/nodes-and-roles#roles) is its **hub**: every other node, production nodes included, is a **peer** that connects to the hub. The hub also answers **private DNS**, the names only Orbit nodes resolve, such as `hub.orbit` or a private Route domain.
 
 ## The hub
 
@@ -50,7 +50,7 @@ The hub answers from its zone:
 | A zone name asked for another type, such as `AAAA`, or one Orbit withholds | No records (NODATA). |
 | Any other name | The hub forwards the question to its own upstream resolvers. When none answers, the reply is `SERVFAIL`. |
 
-`hub.orbit` and `gateway.orbit` both answer with the Hub's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. That host is separate from the WireGuard hub, the node with the `vpn` role. No role, Route, imported answer or node name claims either name, and without a serving host the zone has neither. After a [Hub restore](/guides/restore-a-hub#check-the-restored-hub), check that `hub.orbit` answers with the new serving host. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
+`hub.orbit` and the Hub's former private name both answer with the Hub's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. That host is separate from the WireGuard hub, the node with the `vpn` role. No role, Route, imported answer or node name claims either name, and without a serving host the zone has neither. After a [Hub restore](/guides/restore-a-hub#check-the-restored-hub), check that `hub.orbit` answers with the new serving host. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
 
 `mailpit.<suffix>` wins over any wildcard or imported answer for the suffix. It answers with the WireGuard address of the [`mail-dev`](/concepts/nodes-and-roles#roles) node, or of the Router when that node belongs to an active Cluster in Router mode. In direct mode it answers with the node's address once `cluster:mode:set` has proved the name. In an active Cluster without either answer it does not resolve (NODATA), even when a suffix covers it.
 

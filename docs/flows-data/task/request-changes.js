@@ -13,7 +13,7 @@
       "  %% internal: review_approval_id is accepted alongside head_sha for compatibility and ignored",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane I icon=server pill=instance tone=amber",
       "  %% lane H icon=cloud pill=external tone=teal",

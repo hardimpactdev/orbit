@@ -11,7 +11,7 @@
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
       "  %% lane S icon=server pill=instance tone=amber",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  participant C as HTTP / MCP<br/>API · MCP tools · Hub",
       "  participant S as Conn Server<br/>redacted conversation exports",

@@ -947,7 +947,7 @@ fn probe_reason(probe: &DnsProbeObservation) -> Option<HealthReason> {
     }
 }
 
-/// The private (`hub.orbit`, or `gateway.orbit` from an older agent, through the private resolver) and public (a fixed
+/// The private (`hub.orbit`, or its former name from an older agent, through the private resolver) and public (a fixed
 /// name through the host resolver) DNS resolution of `node` from its last bucket report `report`, each read on its own.
 pub fn dns_resolution_health(
     node: &db::Node,
@@ -2608,7 +2608,7 @@ mod tests {
         // Every role in sync: an unrelated promotion, or a carried artifact at an older revision that the node already
         // runs, changes no input a role compares, so the node gets no order at all.
         let desired = Desired {
-            roles: ["gateway", "app-prod", "database", "websocket", "nats"]
+            roles: ["hub", "app-prod", "database", "websocket", "nats"]
                 .map(String::from)
                 .to_vec(),
             ..Default::default()
@@ -2629,12 +2629,7 @@ mod tests {
         assert_eq!(p.roles, ["database"]);
         assert_eq!(
             p.unchanged,
-            [
-                "role:gateway",
-                "role:app-prod",
-                "role:websocket",
-                "role:nats"
-            ]
+            ["role:hub", "role:app-prod", "role:websocket", "role:nats"]
         );
         assert!(!p.firewall && !p.unattended_apt && p.fleet_root_ca.is_none());
 
@@ -4159,12 +4154,12 @@ mod tests {
         assert_eq!(route.observed, Some(vec!["10.6.0.2".to_owned()]));
         assert_eq!(route.name, "hub.orbit");
 
-        // An agent from before the Hub's name changed asks `gateway.orbit`, which the zone answers alike.
+        // An agent from before the Hub's name changed asks its former name, which the zone answers alike.
         let mut older = verified.clone();
-        private_probe(&mut older).name = Some("gateway.orbit".into());
+        private_probe(&mut older).name = Some(crate::vpn_zone::LEGACY_HUB_NAME.into());
         assert_eq!(read(&older, Some(INTENDED)), (HealthStatus::Ok, None));
         let route = private_route_health(&node, Liveness::Online, Some(&older), Some(INTENDED));
-        assert_eq!(route.name, "gateway.orbit");
+        assert_eq!(route.name, crate::vpn_zone::LEGACY_HUB_NAME);
 
         let mismatch = (HealthStatus::Failing, Some(HealthReason::RouteMismatch));
         assert_eq!(

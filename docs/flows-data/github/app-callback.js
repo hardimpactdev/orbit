@@ -9,7 +9,7 @@
       "  %% kind: github.app.callback",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=target tone=amber",
       "  %% lane GH icon=server pill=target tone=purple",
       "  participant C as Browser<br/>GitHub redirect",

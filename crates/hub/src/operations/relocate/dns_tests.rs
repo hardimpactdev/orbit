@@ -124,7 +124,7 @@ fn app<const MODE: u8>() -> Application {
             Box::pin(async move {
                 pinned.then(|| {
                     json!({"commit": "c".repeat(40), "sha256": "a".repeat(64),
-                        "url": format!("https://gateway.test/dns/{node}")})
+                        "url": format!("https://hub.test/dns/{node}")})
                 })
             })
         });

@@ -3,6 +3,7 @@
 //! records is there, and a claimed node takes no new ones), so no removal can take a record along.
 
 use chrono::{DateTime, Utc};
+use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
 
 use super::{Result, sql, ts};
 use crate::{
@@ -42,19 +43,21 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     // Protected roles (the Hub's, `vpn` and the `dns` next to it) forbid removal when the role is `active` or the node has
     // ever checked in (`Node::has_checked_in`). A failed enrollment on a node that never checked in
     // can still be cleaned up with `offline` and `force`.
-    if owns(
-        "SELECT EXISTS (
+    let holds_the_hub_role = sql("SELECT EXISTS (
              SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
-             WHERE r.node = ?1 AND r.role IN ('hub', 'gateway')
+             WHERE r.node = ?1 AND r.role IN (?2, ?3)
                AND (
                  r.status = 'active'
                  OR n.seal_key IS NOT NULL
                  OR n.version IS NOT NULL
                )
-         )",
-    )
-    .await?
-    {
+         )")?
+    .bind(node)
+    .bind(HUB_ROLE)
+    .bind(LEGACY_HUB_ROLE)
+    .scalar::<i64>()
+    .await?;
+    if holds_the_hub_role.unwrap_or(0) > 0 {
         return Ok(Some(refusal(
             "node.hub_removal_forbidden",
             "The Hub Node cannot be removed.",

@@ -9,7 +9,7 @@
       "  %% kind: node.access.add",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=server pill=target tone=amber",
       "  participant C as HTTP<br/>API client",
       "  participant G as Hub<br/>orbit-hub",

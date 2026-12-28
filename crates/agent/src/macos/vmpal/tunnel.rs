@@ -1452,12 +1452,12 @@ destination: {target}
         let control_ip = Ipv4Addr::new(10, 200, 0, 99);
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control_ip));
         probe.state.lock().unwrap().resolved.insert(
-            ("gateway.internal.test".into(), 4222),
+            ("hub.internal.test".into(), 4222),
             Ok(vec![IpAddr::V4(control_ip)]),
         );
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            "nats://gateway.internal.test:4222".into(),
+            "nats://hub.internal.test:4222".into(),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(admitter.check(listen), Ok(()));
@@ -1467,7 +1467,7 @@ destination: {target}
         {
             let mut st = probe.state.lock().unwrap();
             st.resolved.insert(
-                ("gateway.internal.test".into(), 4222),
+                ("hub.internal.test".into(), 4222),
                 Ok(vec![IpAddr::V4(control_ip), lan_ip]),
             );
             st.routes
@@ -1803,9 +1803,9 @@ destination: {target}
             ControlTarget::Ip("fd44::2".parse().unwrap())
         );
         assert_eq!(
-            parse_control_endpoint("nats://gateway.orbit").unwrap(),
+            parse_control_endpoint("nats://hub.orbit").unwrap(),
             ControlTarget::Host {
-                host: "gateway.orbit".into(),
+                host: "hub.orbit".into(),
                 port: 4222,
             }
         );

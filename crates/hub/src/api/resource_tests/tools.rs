@@ -572,7 +572,7 @@ fn retrying_a_failed_tool_update_rolls_back_to_the_last_confirmed_intent() {
 
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -730,7 +730,7 @@ fn tool_converge_records_repository_outcomes_and_moves_only_confirmed_pins() {
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(reply);
     let app = crate::app::testing_on(
-        &dir.path().join("gateway.db"),
+        &dir.path().join("hub.db"),
         &key,
         std::sync::Arc::clone(&agent),
     );

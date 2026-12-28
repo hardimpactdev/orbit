@@ -15,7 +15,7 @@ use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
 use orbit_broker_handoff::{self as h, SourceRestart, marker};
 use orbit_proto::hub_switch::{BrokerHandoffStage, BrokerHandoffStep};
-use orbit_proto::{ActionError, action};
+use orbit_proto::{ActionError, LEGACY_HUB_ROLE, action};
 use serde_json::{Value, json};
 
 use super::{Host, Local, set_test_host};
@@ -213,7 +213,7 @@ impl Host for FakeHost {
     }
 }
 
-/// `src` holds the broker unless the local Hub does; `hub` is a managed `gateway` node.
+/// `src` holds the broker unless the local Hub does; `hub` is a managed node with the Hub's role.
 async fn fleet(agent: &Agent, local: bool) {
     let now = Utc::now();
     for (name, host, wg) in [
@@ -236,7 +236,7 @@ async fn fleet(agent: &Agent, local: bool) {
             .unwrap();
         crate::presence::test_heartbeat(name, now).await.unwrap();
     }
-    db::set_role("hub", "gateway", "active", now).await.unwrap();
+    db::set_role("hub", "hub", "active", now).await.unwrap();
     let holder = if local { SERVING } else { "src" };
     db::set_role(holder, "nats", "active", now).await.unwrap();
 }
@@ -291,7 +291,7 @@ impl Restart {
         std::fs::create_dir_all(&dir).unwrap();
         let host = host(&dir);
         Self {
-            path: dir.join("gateway.db"),
+            path: dir.join("hub.db"),
             dir,
             key: Encrypter::generate_key(Cipher::Aes256Cbc),
             agent,
@@ -400,7 +400,7 @@ async fn assert_key_never_recorded(agent: &Agent) {
 
 /// The Hub is stopped between the cutover (the broker row and the role moved, the source fenced) and the fleet's
 /// confirmation; the Hub that starts again dials the destination and finishes: every agent confirmed, the managed
-/// `gateway` node's firewall converged, the source retired. Nothing ran twice, and nothing rolled back.
+/// Hub node's firewall converged, the source retired. Nothing ran twice, and nothing rolled back.
 #[test]
 fn nats_relocate_resumes_cleanly_after_the_hub_restart_from_a_managed_source() {
     let run = Restart::new(agent(OK), |_| FakeHost::managed());
@@ -449,7 +449,7 @@ fn nats_relocate_resumes_cleanly_after_the_hub_restart_from_a_managed_source() {
             .collect();
         assert_eq!(converge.len(), 1);
         assert_eq!(converge[0].node, "hub");
-        assert_eq!(converge[0].params["roles"], json!(["gateway"]));
+        assert_eq!(converge[0].params["roles"], json!(["hub"]));
         assert!(converge[0].params["transport_ports"].is_object());
         assert_eq!(
             kinds(&run.agent, "src").last().unwrap(),
@@ -768,14 +768,17 @@ async fn the_hub_role_is_found_under_either_name_once_per_node(app: laravel::App
     for (name, host) in [("older", "10.0.0.41"), ("newer", "10.0.0.42")] {
         db::insert_node(name, host, &[], now).await.unwrap();
     }
-    db::set_role("older", "gateway", "active", now)
+    db::set_role("older", LEGACY_HUB_ROLE, "active", now)
         .await
         .unwrap();
     db::set_role("older", "hub", "failed", now).await.unwrap();
     db::set_role("newer", "hub", "active", now).await.unwrap();
     assert_eq!(
         super::hub_role_holders().await.unwrap(),
-        [("newer".to_owned(), "hub"), ("older".to_owned(), "gateway")]
+        [
+            ("newer".to_owned(), "hub"),
+            ("older".to_owned(), LEGACY_HUB_ROLE)
+        ]
     );
 }
 

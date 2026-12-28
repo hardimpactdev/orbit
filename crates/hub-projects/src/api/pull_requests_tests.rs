@@ -498,7 +498,7 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     assert_eq!(first.profile_id, 7);
     assert_eq!(first.caller_node, "mac");
     assert_eq!(first.pkce_verifier.as_str(), "test-verifier-12345");
-    assert_eq!(first.redirect_uri.as_deref(), Some(OAUTH_CALLBACK_URL));
+    assert_eq!(first.redirect_uri, OAUTH_CALLBACK_URL);
     assert!(
         github_auth::take_oauth_state(&state_hash, now)
             .await

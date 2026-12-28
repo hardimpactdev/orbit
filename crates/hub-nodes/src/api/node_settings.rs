@@ -9,7 +9,7 @@
 //!   re-converges only that node's WireGuard peer; a `lan_ip` resolver must answer the node's check there, or the change
 //!   is undone.
 //! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `websocket`
-//!   or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]). Hub (`gateway`) stays
+//!   or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]). The Hub's role stays
 //!   on its serving host: a request to move it is refused with `422 validation.failed`.
 //!
 //! Ported from Orbit's `UpdateNodeRequest`, `UpdateNodeAction::record`, `SetNodeWireGuardKeyRequest` and

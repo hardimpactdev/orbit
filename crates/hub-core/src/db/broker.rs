@@ -796,7 +796,7 @@ mod tests {
         use laravel::crypt::{Cipher, Encrypter};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.db");
+        let path = dir.path().join("hub.db");
         assert_eq!(read_stored(&path).unwrap(), None);
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -1196,7 +1196,7 @@ mod tests {
             "a failed nats row counts as a holder"
         );
         sql("INSERT INTO node_roles (node, role, status, created_at)
-             VALUES ('b', 'gateway', 'active', '2026-12-18 00:00:00+00:00')")
+             VALUES ('b', 'hub', 'active', '2026-12-18 00:00:00+00:00')")
         .unwrap()
         .statement()
         .await
@@ -1210,7 +1210,7 @@ mod tests {
         use laravel::crypt::{Cipher, Encrypter};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.db");
+        let path = dir.path().join("hub.db");
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let app = crate::testing::file_builder(&path, &key, agent).create();
@@ -1238,7 +1238,7 @@ mod tests {
     fn the_migration_resolves_only_stale_duplicate_nats_rows() {
         for (checked_in, migrates) in [(false, true), (true, false)] {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("gateway.db");
+            let path = dir.path().join("hub.db");
             let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
             let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
             let app = crate::testing::file_builder(&path, &key, agent).create();

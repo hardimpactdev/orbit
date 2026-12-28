@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn maintenance_serializes_each_node_and_keeps_pinned_tools_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("gateway.db");
+        let db_path = dir.path().join("hub.db");
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let agent = Agent::new(|kind, params| match kind {
             action::NODE_APT_UPGRADE => {
@@ -613,7 +613,7 @@ mod tests {
             }
             other => panic!("unexpected action {other}"),
         });
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;
@@ -863,7 +863,7 @@ mod tests {
             }
             other => panic!("unexpected action {other}"),
         });
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;
@@ -931,7 +931,7 @@ mod tests {
             }
             other => panic!("unexpected action {other}"),
         });
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;

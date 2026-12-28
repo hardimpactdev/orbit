@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn held_conn_tokens_move_to_the_new_key() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.db");
+        let path = dir.path().join("hub.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
         let first = hub(&path, &old, None);
@@ -416,7 +416,7 @@ mod tests {
     fn a_rotated_key_still_reads_and_the_values_move_to_the_new_key() {
         let dir = std::env::temp_dir().join(format!("orbit-hub-rotate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
 
@@ -500,7 +500,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("orbit-hub-rotate-apt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
 
@@ -553,7 +553,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("orbit-hub-rotate-steps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
         let first = hub(&path, &old, None);
@@ -647,7 +647,7 @@ mod tests {
         // `Encrypter::new(KEY, Cipher::Aes256Cbc).encrypt_string("stored-before-0.4.0")` in laravel-rust 0.3.0.
         const STORED: &str = "eyJpdiI6Ikx0eFhla3FmenlZeFplS0ZkT1dkUWc9PSIsInZhbHVlIjoiV2ttZXB4Y21tNlF1cWtmbmJVcVA0MzZEaFRyVThLaUQzOTg3N3R6YU1qWT0iLCJtYWMiOiI0MmRiMjQ5Y2IyYWViY2Y4ZDI3ZjAzZDA3ZWJhODE3MTgyNTU4YTJjOWVlZjJhZTM3MzAzMWYwYWMwZjNkMDEwIiwidGFnIjoiIn0=";
         let dir = tempfile::tempdir().unwrap();
-        let app = hub(&dir.path().join("gateway.db"), KEY, None);
+        let app = hub(&dir.path().join("hub.db"), KEY, None);
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             assert!(

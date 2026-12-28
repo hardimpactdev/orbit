@@ -306,8 +306,7 @@ fn the_hub_renews_due_intermediates_without_a_converge() {
     std::fs::create_dir_all(&dir).unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
-    let app =
-        crate::testing::file_builder(&dir.join("gateway.db"), &key, Arc::clone(&agent)).create();
+    let app = crate::testing::file_builder(&dir.join("hub.db"), &key, Arc::clone(&agent)).create();
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = (*app.resolve::<crate::AppState>().await).clone();
@@ -428,8 +427,7 @@ fn a_renewal_the_node_refuses_keeps_the_node_due() {
     std::fs::create_dir_all(&dir).unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Err("caddy load failed".into()));
-    let app =
-        crate::testing::file_builder(&dir.join("gateway.db"), &key, Arc::clone(&agent)).create();
+    let app = crate::testing::file_builder(&dir.join("hub.db"), &key, Arc::clone(&agent)).create();
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = (*app.resolve::<crate::AppState>().await).clone();

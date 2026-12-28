@@ -8,7 +8,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Hub can assign role
 ## Before you start
 
 - A running Orbit Hub reachable from an authorized WireGuard node (examples below use `https://hub.orbit`), or a coding agent connected to Orbit's MCP server.
-- An **Ubuntu 26.04 (`resolute`)** machine reachable over key-only SSH as `root` (or as an existing `login_user`), using a key in the Hub's key folder (`"gateway"` by default). Orbit checks `/etc/os-release` for Ubuntu 26.04 (`resolute`) before changing anything on the host.
+- An **Ubuntu 26.04 (`resolute`)** machine reachable over key-only SSH as `root` (or as an existing `login_user`), using a key in the Hub's key folder (`"hub"` by default). Orbit checks `/etc/os-release` for Ubuntu 26.04 (`resolute`) before changing anything on the host.
 - The machine's SSH host key fingerprint (`SHA256:<base64>`, as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it).
 - If `login_user` (`orbit` by default) already exists on the machine, it must not have `uid 0`, its home must not be `/`, and its SSH and sudoers paths must be real files and directories—Orbit writes no file through a symlink.
 - **Storage for `app-dev` on a real (non-nested) node**: either an existing ZFS parent dataset on the machine (passed in `settings.zfs_parent_dataset`, such as `"fast"`, so Orbit creates the child dataset `fast/orbit-instances`; bare root zpools are refused) or an existing ZFS Incus storage pool already created on a child dataset (`incus storage create orbit-instances zfs source=<zpool>/orbit-instances`). Without one, applying `app-dev` on a real node fails with `instance.host_unavailable`. (Nested nodes running inside a container create a btrfs pool automatically when `zfs_parent_dataset` is unset.)
@@ -50,7 +50,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Hub can assign role
           "host": "10.0.0.2",
           "ssh_port": 22,
           "ssh_user": "root",
-          "ssh_key": "gateway",
+          "ssh_key": "hub",
           "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
           "login_user": "orbit",
           "http_port": 80,
@@ -105,7 +105,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Hub can assign role
           "host": "10.0.0.2",
           "ssh_port": 22,
           "ssh_user": "root",
-          "ssh_key": "gateway",
+          "ssh_key": "hub",
           "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
           "login_user": "orbit",
           "http_port": 80,

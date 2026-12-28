@@ -9,7 +9,7 @@
       "  %% kind: database_server.close",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane A icon=server pill=executes tone=amber",
       "  %% lane D icon=database pill=service tone=indigo",
       "  participant C as Caller",

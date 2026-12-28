@@ -1182,7 +1182,7 @@ mod tests {
         fn check_fleet(&mut self, _commit: &str) -> Result<Value, ActionError> {
             self.call("check_fleet")
                 .map_err(|e| e.with_code("instance.nested_fleet_unhealthy"))?;
-            Ok(json!({"guests": ["gateway"]}))
+            Ok(json!({"guests": ["hub"]}))
         }
     }
 
@@ -1662,7 +1662,7 @@ mod tests {
         assert!(m.units_active);
 
         let deployed = deploy(&mut m, &deploy_plan(&steps)).unwrap();
-        assert_eq!(deployed["fleet"]["guests"], json!(["gateway"]));
+        assert_eq!(deployed["fleet"]["guests"], json!(["hub"]));
         // A retake that only follows a pending PHP index proves the fleet too, and answers it.
         m.index_pending = true;
         let retaken = deploy(

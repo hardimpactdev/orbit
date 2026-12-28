@@ -1367,7 +1367,7 @@ Link 1 (lo)
 
         write(
             &t.state.join("vpn/dns.json"),
-            r#"{"listen":"10.6.0.1","zone":{"records":{"gateway.orbit":"10.6.0.2"},"suffixes":{},"requesters":{},"overrides":{}}}"#,
+            r#"{"listen":"10.6.0.1","zone":{"records":{"hub.orbit":"10.6.0.2"},"suffixes":{},"requesters":{},"overrides":{}}}"#,
         );
         assert_eq!(
             private_resolver(&t),

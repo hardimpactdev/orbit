@@ -7611,7 +7611,7 @@ async fn queued_task_edit_unreviewed_start_and_reserved_refusal(app: Application
 async fn task_objective_order_promotion_and_atomic_queued_edit(app: Application) {
     let (s, project) = ready(&app).await;
     let blocker = backlog_task(&s, project).await;
-    let command = json!({"id":"tests","position":2,"title":"Queries pass","area":"Gateway","verify_command":"cargo test","directory":"."});
+    let command = json!({"id":"tests","position":2,"title":"Queries pass","area":"Hub","verify_command":"cargo test","directory":"."});
     let note = json!({"id":"empty","position":1,"title":"Empty search","verify_note":"Inspect the empty state"});
     for objectives in [json!([command]), json!([note]), json!([command, note])] {
         let (status, created) = create(&s, json!({"project_id":project,"title":"Search","brief":READY,"blocked_by":[blocker],"objectives":objectives})).await;

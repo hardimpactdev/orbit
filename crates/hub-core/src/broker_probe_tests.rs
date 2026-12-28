@@ -203,16 +203,18 @@ fn read_fleet_reads_holders_and_leaves_the_database_untouched() {
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
-        conn.execute_batch(
+        // The Hub's node still records its role under the former name.
+        conn.execute_batch(&format!(
             "CREATE TABLE nodes (name TEXT PRIMARY KEY, seal_key TEXT, version TEXT);
              CREATE TABLE node_roles (node TEXT, role TEXT, status TEXT, created_at TEXT);
              INSERT INTO nodes VALUES ('hub', 'seal-hub', '1'), ('broker-1', 'seal-b', '1'),
                                       ('ghost', NULL, NULL);
-             INSERT INTO node_roles VALUES ('hub', 'gateway', 'active', ''),
+             INSERT INTO node_roles VALUES ('hub', '{}', 'active', ''),
                                            ('broker-1', 'nats', 'active', ''),
                                            ('ghost', 'nats', 'failed', ''),
                                            ('hub', 'vpn', 'active', '');",
-        )
+            orbit_proto::LEGACY_HUB_ROLE
+        ))
         .unwrap();
     }
     // SQLite may leave its WAL index beside the file for a reader; the data must not change and no WAL frame may

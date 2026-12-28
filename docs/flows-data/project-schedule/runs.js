@@ -10,7 +10,7 @@
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
       "  %% lane A icon=workflow pill=executes tone=green",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=target tone=amber",
       "  participant C as HTTP / MCP<br/>API · MCP tools",
       "  participant A as Node agents<br/>orbit-agent",

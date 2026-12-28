@@ -857,8 +857,7 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "dns" => dns::install(s),
         // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
         "nats" => nats::install(s),
-        // The Hub's node runs the Hub from its own bootstrap; its role (`hub`, or `gateway` from an older Hub) installs
-        // nothing.
+        // The Hub's node runs the Hub from its own bootstrap; its role, under either of its names, installs nothing.
         _ => return Vec::new(),
     };
     let mut steps = vec![Step::OsRelease {
@@ -1412,7 +1411,7 @@ pub(crate) mod tests {
             packages("nats", &s).is_empty(),
             "the broker comes from its pinned release, not apt"
         );
-        assert!(packages("gateway", &s).is_empty());
+        assert!(packages("hub", &s).is_empty());
     }
 
     #[test]

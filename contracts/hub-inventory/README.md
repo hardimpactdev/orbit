@@ -134,7 +134,7 @@ Run `python3 contracts/hub_inventory.py check --require-callers` (or `--catalogu
 3L removed the test-only `GET /api/v1/conn/panels` helper (`list_panels`), which only its own
 tests ran and the allowlist refused.
 
-2D-3 removed managed mode (`managed/gateway.rs`, which posted the four `conn-managed-*` ids and
+2D-3 removed managed mode (Conn Server's `managed` module, which posted the four `conn-managed-*` ids and
 `managed/attention`) and the inactive native attention sender (`attention.rs`). 2D-7 removed the
 thread title upload (`thread_push.rs`), which posted the environment `threads` route
 (`conn-thread-record`).

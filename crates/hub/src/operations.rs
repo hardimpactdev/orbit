@@ -159,7 +159,7 @@ mod resume_tests {
             (Outcome::SwitchedBack, "hub.release_switched_back"),
         ] {
             let (mut op, _) = records::admit(
-                "gateway",
+                "hub",
                 records::Admission {
                     commit: &commit,
                     previous: &previous,
@@ -202,7 +202,7 @@ mod resume_tests {
     #[tokio::test]
     async fn every_durable_kind_has_a_recovery_job() {
         let state = AppState::offline().await;
-        let node_add = json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
+        let node_add = json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "hub",
             "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
             "harden_ssh": true, "roles": []});
         let transfer_from = |source: &str, destination: &str| {

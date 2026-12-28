@@ -972,7 +972,8 @@ mod tests {
 
     #[test]
     fn parses_proc_environ_preserving_equals_in_values() {
-        let raw = b"ORBIT_NATS_SEED=base64:abc==\0APP_KEY=base64:xyz=\0ORBIT_DB=/var/lib/orbit/gateway.db\0";
+        let raw =
+            b"ORBIT_NATS_SEED=base64:abc==\0APP_KEY=base64:xyz=\0ORBIT_DB=/var/lib/orbit/hub.db\0";
         let parsed = parse_proc_environ(raw);
         assert_eq!(
             parsed,
@@ -984,7 +985,7 @@ mod tests {
                 (OsString::from("APP_KEY"), OsString::from("base64:xyz=")),
                 (
                     OsString::from("ORBIT_DB"),
-                    OsString::from("/var/lib/orbit/gateway.db"),
+                    OsString::from("/var/lib/orbit/hub.db"),
                 ),
             ]
         );

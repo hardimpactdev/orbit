@@ -9,7 +9,7 @@
       "  %% kind: node.show",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  participant C as HTTP / MCP<br/>API · MCP tools",
       "  participant GW as Hub<br/>orbit-hub",
       "  C->>GW: node:show<br/>GET /api/v1/nodes/{node}",
