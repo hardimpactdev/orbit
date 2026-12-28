@@ -12,7 +12,8 @@
 //! The Hub's certificate and the root it trusts the bus by belong to one client. A replaced Fleet Root CA, or a certificate
 //! that gets old, makes a new one ([`outdated`]).
 //!
-//! The nodes learn the bus's address when they ask for their certificate ([`certify`]).
+//! The nodes learn the bus's address when they ask for their certificate ([`certify`]). Those that are on the bus count as
+//! online ([`presence::follow_bus`]), and the Hub answers there what it answers over NATS ([`crate::asks`]).
 
 use std::net::IpAddr;
 use std::sync::{PoisonError, RwLock};
@@ -27,7 +28,7 @@ use tokio::time::Instant;
 
 use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
 use crate::bus_access::SyncError;
-use crate::{AppState, bus_role, db, pki};
+use crate::{AppState, bus_role, db, pki, presence};
 
 /// How long the Hub's certificate lasts. Each client gets a new one, and makes way for the next after half of that.
 const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
@@ -260,11 +261,20 @@ pub async fn follow(state: AppState) {
                 said.clear();
                 tracing::info!(endpoint = %dialed.at, "following the message bus");
                 state.bus_link.hold(Some(dialed.clone()));
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let stopped = async { drop(stopped.await) };
+                let client = dialed.client.clone();
+                let mut online = std::pin::pin!(presence::follow_bus(&state, &client, stopped));
                 let superseded = tokio::select! {
                     () = give_lists(&state, &dialed) => true,
                     () = outdated(&state, &dialed) => false,
+                    () = answer_nodes(&state, &dialed.client) => false,
+                    () = &mut online => false,
                 };
                 state.bus_link.hold(None);
+                // It ends only now, so it was not over above.
+                drop(stop);
+                online.await;
                 if superseded {
                     tracing::error!(endpoint = %dialed.at, "another Hub took this one's place on the message bus");
                     tokio::select! {
@@ -285,6 +295,22 @@ pub async fn follow(state: AppState) {
             }
         }
         tokio::time::sleep(LOOK).await;
+    }
+}
+
+/// Answers the nodes over `client` until the caller gives it up. It is one service for the client's whole life, which opens it
+/// again on each connection. A node that is quicker than that finds nobody (`bus.no_service`), and asks again.
+///
+/// It is apart from the list of who may connect, so a bus that refuses the service still gets every revocation.
+async fn answer_nodes(state: &AppState, client: &Client) {
+    loop {
+        match state.asks.serve(client).await {
+            Ok(_serving) => std::future::pending().await,
+            Err(error) => {
+                tracing::warn!(%error, "the message bus does not take the Hub's answers; trying again");
+                tokio::time::sleep(RETRY).await;
+            }
+        }
     }
 }
 
@@ -859,6 +885,103 @@ mod tests {
         };
         tokio::time::timeout(LIMIT, left).await.unwrap();
         assert_eq!(usable(&state).await, None);
+    }
+
+    /// Whoever is on the bus is online and answered there, from the start and after the Hub lost the bus in any way. No
+    /// connection adds a second service, and each request is answered once. NATS has its nodes all along.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_nodes_on_the_bus_are_online_and_answered_after_every_reconnect(app: Application) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use orbit_bus_proto::fleet::to_hub;
+
+        use crate::presence::{self, ConnId, Transport};
+
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        let keys = [(), ()].map(|()| NodeKey::generate().unwrap());
+        node("a", "10.44.0.21").await;
+        for (name, address, key) in [
+            ("both", "10.44.0.22", &keys[0]),
+            ("moved", "10.44.0.23", &keys[1]),
+        ] {
+            node(name, address).await;
+            db::set_nats_key(name, &key.public()).await.unwrap();
+        }
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&asked);
+        state.asks.on("count", move |node: String, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<_, crate::asks::Failure>(node) }
+        });
+        laravel::task::spawn(follow(state.clone()));
+        presence::test_connect(&state, "both", ConnId::new("test", 1), Utc::now()).await;
+        let on_transports = async |both: Option<Transport>, moved: Option<Transport>| {
+            let presence = &state.presence;
+            let reached = async {
+                while (presence.transport("both"), presence.transport("moved")) != (both, moved) {
+                    assert!(presence.is_online("both"), "NATS has it all along");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let reached = tokio::time::timeout(LIMIT, reached).await;
+            reached.unwrap_or_else(|_| panic!("not on {both:?} and {moved:?}"));
+            assert_eq!(presence.is_online("moved"), moved.is_some());
+        };
+        let (nats, bus_too) = (Some(Transport::Nats), Some(Transport::Bus));
+        tokio::time::sleep(LOOK * 4).await;
+        on_transports(nats, None).await;
+
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        hold("a").await;
+        bus.start().await;
+        until(&state, Some("10.44.0.21")).await;
+        let both = agent(&bus, &state, "both", &keys[0]).await;
+        let moved = agent(&bus, &state, "moved", &keys[1]).await;
+        for ending in ["restart", "network", "the role goes"] {
+            on_transports(bus_too, bus_too).await;
+            for (client, name) in [(&both, "both"), (&moved, "moved")] {
+                asked.store(0, Ordering::SeqCst);
+                let answered = async {
+                    loop {
+                        // The Hub's service opens a moment after the node was let in again.
+                        match client.call(&to_hub("count", name), "".into(), LIMIT).await {
+                            Ok(answer) => return answer,
+                            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                        }
+                    }
+                };
+                let answer = tokio::time::timeout(LIMIT, answered).await.unwrap();
+                assert_eq!(answer, format!("\"{name}\""));
+                assert_eq!(asked.load(Ordering::SeqCst), 1, "{ending}");
+            }
+            let foreign = to_hub("count", "both");
+            let foreign = moved.call(&foreign, "".into(), LIMIT).await;
+            assert_eq!(foreign.unwrap_err().code(), Some(code::FORBIDDEN));
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            let hub = state.bus_link.client().unwrap().client;
+            let report = hub.inspect().await.unwrap();
+            assert_eq!((report.services, report.subscriptions), (1, 1), "{ending}");
+
+            match ending {
+                "restart" => {
+                    bus.stop().await;
+                    on_transports(nats, None).await;
+                    bus.start().await;
+                }
+                "network" => {
+                    bus.reachable(false);
+                    on_transports(nats, None).await;
+                    assert!(moved.status().borrow().connected.is_some());
+                    bus.reachable(true);
+                }
+                _ => {
+                    db::delete_role("a", BUS_ROLE).await.unwrap();
+                    on_transports(nats, None).await;
+                }
+            }
+        }
+        let moved = db::get_node("moved").await.unwrap().unwrap();
+        assert!(moved.offline_since.is_some());
     }
 
     /// Nobody tells the bus of a change but the Hub itself: at once while it is there, and with the whole list when it comes

@@ -14,11 +14,14 @@ use axum::body::Bytes;
 use laravel::container::Inject;
 use orbit_ai_forwarder::{CredentialDecision, CredentialRequest};
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_hub_core::AppState;
+use orbit_hub_core::asks::{self, Failure};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
+use orbit_proto::ask;
 
 use crate::credentials::InstanceCredentials;
 
-/// The subscriptions for forwarding activation and for Instance credentials.
+/// The subscriptions for forwarding activation and for Instance credentials, and the same over the message bus.
 #[derive(Default)]
 pub(crate) struct ForwardingResponder {
     worker: tokio::sync::Mutex<Option<Worker>>,
@@ -37,6 +40,7 @@ impl ForwardingResponder {
         let enabled = host.extension_enabled(crate::SLUG).await? && configured(&*host).await?;
         let nats = host.nats()?;
         self.models_enabled.store(enabled, Ordering::Release);
+        self.answer_nodes().await?;
         self.credentials
             .get_or_try_init(|| {
                 start_credentials(host.clone(), &nats, Arc::clone(&self.models_enabled))
@@ -63,6 +67,36 @@ impl ForwardingResponder {
         )
         .await
         .map_err(|_| forwarding_unavailable())
+    }
+
+    /// Answers over the message bus from now on. A handler takes the place of the one before, so it stays one. It finds the
+    /// Hub anew each time: the Hub holds it, not the other way around.
+    async fn answer_nodes(&self) -> HostResult<()> {
+        let state = laravel::resolve::<AppState>()
+            .await
+            .map_err(|_| forwarding_unavailable())?;
+        let failed = |error: Refusal| Failure::Failed(error.code.to_owned());
+        let enabled = Arc::clone(&self.models_enabled);
+        state.asks.on(ask::MODEL_CREDENTIAL, move |node, payload| {
+            let scope = CredentialScope::now(&enabled);
+            async move {
+                let host = crate::host().await.map_err(failed)?;
+                Ok::<_, Failure>(credential_decision(&*host, &node, &payload, scope).await)
+            }
+        });
+        let enabled = Arc::clone(&self.models_enabled);
+        state.asks.on_bytes(ask::MODEL_FORWARDING, move |node, _| {
+            let enabled = enabled.load(Ordering::Acquire);
+            async move {
+                let host = crate::host().await.map_err(failed)?;
+                if enabled && hears_activation(&*host, &node).await.map_err(failed)? {
+                    return Ok::<_, Failure>(Bytes::new());
+                }
+                let why = "model forwarding is not active for the node";
+                Err(asks::Refusal::new(asks::DENIED, why).into())
+            }
+        });
+        Ok(())
     }
 }
 
@@ -119,12 +153,7 @@ async fn serve_credentials(
     };
     requests
         .serve_until(64, stop, |request| {
-            let scope = if models_enabled.load(Ordering::Acquire) {
-                CredentialScope::All
-            } else {
-                CredentialScope::LinuxOnly
-            };
-            answer_credential(host, request, scope)
+            answer_credential(host, request, CredentialScope::now(&models_enabled))
         })
         .await;
     if !stopped.load(Ordering::Acquire) {
@@ -177,6 +206,17 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
 pub(super) enum CredentialScope {
     LinuxOnly,
     All,
+}
+
+impl CredentialScope {
+    /// Whom the Hub gives credentials while it serves models, or does not.
+    fn now(models_enabled: &AtomicBool) -> Self {
+        if models_enabled.load(Ordering::Acquire) {
+            Self::All
+        } else {
+            Self::LinuxOnly
+        }
+    }
 }
 
 async fn answer_credential(
@@ -244,11 +284,7 @@ fn receives_credentials(node: &NodeFacts) -> bool {
 
 /// An answer is the whole message: the node forwards models while anybody answers it.
 async fn answer_activation(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
-    if host
-        .node(&request.node)
-        .await?
-        .is_none_or(|node| !forwards_models(&node))
-    {
+    if !hears_activation(host, &request.node).await? {
         return Ok(());
     }
     request
@@ -256,6 +292,12 @@ async fn answer_activation(host: &dyn Host, request: NodeRequest) -> HostResult<
         .bytes(Bytes::new())
         .await
         .map_err(|_| forwarding_unavailable())
+}
+
+/// Whether `node` is one that forwards models while the Hub serves them.
+async fn hears_activation(host: &dyn Host, node: &str) -> HostResult<bool> {
+    let facts = host.node(node).await?;
+    Ok(facts.is_some_and(|node| forwards_models(&node)))
 }
 
 /// App-dev nodes and macOS task runners forward the model requests of their Instances.

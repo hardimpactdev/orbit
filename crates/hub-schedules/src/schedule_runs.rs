@@ -1,4 +1,4 @@
-//! Records each ended Schedule run a node reports on `<prefix>.agent.<node>.schedule_runs` (Orbit's
+//! Records each ended Schedule run a node reports on `<prefix>.agent.<node>.schedule_runs`, or over the message bus (Orbit's
 //! `CompleteScheduleAction`, which took `POST /schedules/{id}/complete` from the old agent).
 //!
 //! Orbit's rules: only the Schedule's host node may report its runs, and a Schedule being removed takes none. A run is
@@ -9,9 +9,13 @@
 //! Operation ends it. Nor does a report without a start and what started it, from an agent or a service that does not
 //! record them yet.
 
+use axum::body::Bytes;
 use chrono::Utc;
+use orbit_hub_core::asks::Failure;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
-use orbit_proto::{ScheduleRun, ScheduleRunReply, ScheduleRunStatus, ScheduleRunTrigger, subject};
+use orbit_proto::{
+    ScheduleRun, ScheduleRunReply, ScheduleRunStatus, ScheduleRunTrigger, ask, subject,
+};
 
 use crate::{
     AppState,
@@ -50,6 +54,15 @@ async fn handle(request: NodeRequest) -> anyhow::Result<()> {
         .reply
         .json(&answer(&request.node, &request.payload).await)
         .await
+}
+
+/// Records the runs that come over the message bus from now on. As over NATS, only after Operation recovery.
+pub fn answer_nodes(state: &AppState) {
+    state
+        .asks
+        .on(ask::SCHEDULE_RUN, async |node: String, payload: Bytes| {
+            Ok::<_, Failure>(answer(&node, &payload).await)
+        });
 }
 
 /// The answer to one report: `ok` once the run is recorded, or when it can never be recorded (an unknown Schedule,
@@ -184,6 +197,42 @@ mod tests {
             exit_code: exit,
             timer_state: Some(orbit_proto::ScheduleTimerState::Enabled),
         }
+    }
+
+    /// The node tells a run until it has an answer, over whichever transport it is on by then.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_run_over_both_transports_is_recorded_once(app: laravel::Application) {
+        let state = crate::api::tests::state(&app).await;
+        answer_nodes(&state);
+        let schedule = schedule().await;
+        let host = idb::get(schedule.instance_id.unwrap()).await.unwrap();
+        let host = host.unwrap().effective_worker_node().to_owned();
+        crate::db::insert_node("other", "h2", &[], Utc::now())
+            .await
+            .unwrap();
+        for node in [host.as_str(), "other"] {
+            crate::db::set_nats_key(node, node).await.unwrap();
+        }
+        let ask = async |node: &str, payload: Vec<u8>| {
+            let answer = state.asks.test_ask(ask::SCHEDULE_RUN, node, payload);
+            let answer = answer.await.map_err(|refusal| refusal.code)?;
+            Ok::<_, String>(String::from_utf8(answer.to_vec()).unwrap())
+        };
+        let taken = Ok(r#"{"ok":true}"#.to_owned());
+        let last_run = async || {
+            let schedule = sdb::get(&schedule.id).await.unwrap().unwrap();
+            schedule.last_run.last_run_at.map(|at| at.timestamp())
+        };
+        let run = report(&schedule, 1_765_000_000, Some(0));
+        assert_eq!(ask("other", run.clone()).await, taken);
+        assert_eq!(last_run().await, None, "another node's Schedule");
+        assert_eq!(ask(&host, run.clone()).await, taken);
+        assert!(answer(&host, &run).await.ok);
+        assert_eq!(last_run().await, Some(1_765_000_000));
+        let malformed = ask(&host, b"synthetic-secret".to_vec()).await;
+        assert_eq!(malformed.unwrap(), r#"{"ok":false}"#);
+        let stranger = ask("stranger", run).await;
+        assert_eq!(stranger.unwrap_err(), orbit_hub_core::asks::UNKNOWN_NODE);
     }
 
     #[laravel::test(app = crate::app::testing)]

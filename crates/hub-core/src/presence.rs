@@ -1,17 +1,25 @@
 //! Node liveness and node state, driven by NATS connection events and the node state KV bucket
-//! ([`orbit_proto::kv::node_state_bucket`]).
+//! ([`orbit_proto::kv::node_state_bucket`]), and by the message bus beside them while the fleet moves there.
 //!
-//! A node is online while it has at least one live **main** agent connection on NATS, tracked from
+//! A node is online while either transport has it ([`Presence::transport`] says which one reaches it: the bus, if both do).
+//! So one that moves from NATS to the bus and is on both for a moment never counts as offline. Without a bus, or while it is
+//! down, NATS alone decides, as described next.
+//!
+//! On the bus ([`follow_bus`]) a node is there from the bus's word until the bus counts it out, for which the bus waits a
+//! moment itself, or until the Hub loses the bus, as nothing tells then who is on it. It is gone at once: what is left is NATS.
+//!
+//! On NATS a node is there while it has at least one live **main** agent connection, tracked from
 //! `$SYS.ACCOUNT.<account>.CONNECT` / `$SYS.ACCOUNT.<account>.DISCONNECT` advisories and seeded via
 //! `$SYS.REQ.SERVER.<server_id>.CONNZ` on startup and every Hub NATS reconnect, in whichever NATS
 //! account the node connects. When a node's last main connection closes, a one-shot
-//! [`DISCONNECT_GRACE`] deadline starts; the node goes offline only if no main connection arrives
+//! [`DISCONNECT_GRACE`] deadline starts; the node leaves NATS only if no main connection arrives
 //! first.
 //!
 //! Transitions between online and offline persist `nodes.offline_since` in SQLite (cleared while
 //! online), emit `node.updated`, and run the online-transition hooks. Agent facts (version,
 //! runtime version, binary digest, seal key, pinned Hub key, and install record) come from `NodeState.agent` in
-//! the node state KV bucket, ordered by `(boot_id, seq)` and admitted through [`db::admit_presence`].
+//! the node state KV bucket, or from the same report over the bus ([`ask::STATE`]), ordered by `(boot_id, seq)` and admitted
+//! through [`db::admit_presence`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,8 +32,11 @@ use async_nats::jetstream::{
 };
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
+use orbit_bus_client::client::{Event, Presence as OnBus, Status};
+use orbit_bus_client::{Client, Error};
+use orbit_bus_proto::Id;
 use orbit_proto::{
-    InstallOutcome, kv, nats as nats_proto, seal,
+    InstallOutcome, ask, kv, nats as nats_proto, seal,
     state::{AgentState, KnownRoles, NodeState},
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +51,14 @@ use crate::{
 /// Grace period after a node's last main NATS connection closes before marking it offline.
 /// Covers agent swaps and the hourly JWT expiry reconnect without flapping.
 pub const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
+
+/// How long before the Hub heard of a node's connection to the bus a report over that connection can have come: the two take
+/// different ways, and the Hub hears of a whole fleet at once after the bus restarted. A node reports again on each
+/// connection, so an older report that passes for one over the new connection is replaced at once.
+const BUS_REPORT_LEAD: chrono::TimeDelta = chrono::TimeDelta::seconds(10);
+
+/// How long the Hub waits before it asks the bus again who is there, when the bus refused to tell.
+const BUS_RETRY: Duration = Duration::from_secs(2);
 
 /// Page size for `$SYS.REQ.SERVER.<server_id>.CONNZ` snapshots.
 const CONNZ_PAGE_LIMIT: usize = 1024;
@@ -57,6 +76,32 @@ impl ConnId {
         Self {
             server_id: server_id.into(),
             cid,
+        }
+    }
+}
+
+/// A way between the Hub and a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Transport {
+    Nats,
+    /// The message bus.
+    Bus,
+}
+
+/// One live connection of a node's agent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Connection {
+    Nats(ConnId),
+    Bus(Id),
+}
+
+impl Connection {
+    /// Over what it is.
+    #[must_use]
+    pub const fn transport(&self) -> Transport {
+        match self {
+            Self::Nats(_) => Transport::Nats,
+            Self::Bus(_) => Transport::Bus,
         }
     }
 }
@@ -79,9 +124,9 @@ pub fn is_main_agent_connection(node: &str, client_name: &str) -> bool {
 pub enum Liveness {
     /// The node is registered without an agent.
     Agentless,
-    /// The node has a live main NATS connection (or is inside its [`DISCONNECT_GRACE`] window).
+    /// The node is on the message bus, or has a live main NATS connection (or is inside its [`DISCONNECT_GRACE`] window).
     Online,
-    /// The node checked in before but has no live main connection. `since` is when it went offline,
+    /// The node checked in before but is on neither transport. `since` is when it went offline,
     /// persisted in SQLite across Hub restarts.
     Offline { since: Option<DateTime<Utc>> },
     /// The node never checked in: it has no seal key, no version, and no recorded offline time.
@@ -136,40 +181,70 @@ struct NodePresence {
     /// Bumped on every connection-set change so a one-shot grace deadline only expires the
     /// disconnect it was armed for.
     conn_gen: u64,
-    /// True while `connections` is non-empty or a [`DISCONNECT_GRACE`] deadline is pending.
-    online: bool,
+    /// The last main NATS connection closed, and its [`DISCONNECT_GRACE`] deadline is pending.
+    leaving: bool,
+    /// The node's newest connection to the message bus, and when the Hub heard of it.
+    bus: Option<(Id, DateTime<Utc>)>,
     /// In-memory mirror of `nodes.offline_since` while offline.
     offline_since: Option<DateTime<Utc>>,
     /// Latest connect or `NodeState` put timestamp seen by this Hub.
     last_seen: Option<DateTime<Utc>>,
     /// Agent facts from the newest admitted `NodeState.agent`.
     agent: Option<AgentState>,
-    /// When the broker stored the report with `agent`.
+    /// When the broker stored the newest report over NATS with agent facts.
     reported_at: Option<DateTime<Utc>>,
+    /// When the Hub got the newest report over the bus with agent facts.
+    bus_reported_at: Option<DateTime<Utc>>,
+    /// The node's own time of the newest report over the bus.
+    bus_observed_at: Option<DateTime<Utc>>,
 }
 
 /// A node's main connections by ID, each with its start on the broker's clock.
 pub(crate) type Connections = HashMap<ConnId, DateTime<Utc>>;
 
 impl NodePresence {
-    /// Whether the agent reported that it sends model requests straight to the AI router, over its newest live connection.
-    /// An agent drops its router key with its connection, so a report the broker stored before that one started says
-    /// nothing about now. Both times are the broker's, whichever of the two the Hub hears of first.
+    /// Whether a transport has the node.
+    fn online(&self) -> bool {
+        self.bus.is_some() || !self.connections.is_empty() || self.leaving
+    }
+
+    /// Whether the agent reported that it sends model requests straight to the AI router, over its newest live connection
+    /// on either transport. An agent drops its router key with its connection, so a report from before that one started says
+    /// nothing about now. On NATS both times are the broker's, whichever of the two the Hub hears of first. On the bus both
+    /// are the Hub's ([`BUS_REPORT_LEAD`]).
     fn ai_router_direct_ready(&self) -> bool {
-        self.online
-            && self
-                .agent
-                .as_ref()
-                .is_some_and(|agent| agent.ai_router_direct_ready)
-            && self
-                .connections
-                .values()
-                .max()
-                .is_some_and(|start| self.reported_at.is_some_and(|at| at >= *start))
+        let over_nats = || {
+            let start = self.connections.values().max();
+            start.is_some_and(|start| self.reported_at.is_some_and(|at| at >= *start))
+        };
+        let over_bus = || {
+            let start = self.bus.map(|(_, heard)| heard - BUS_REPORT_LEAD);
+            start.is_some_and(|start| self.bus_reported_at.is_some_and(|at| at >= start))
+        };
+        self.agent
+            .as_ref()
+            .is_some_and(|agent| agent.ai_router_direct_ready)
+            && (over_nats() || over_bus())
+    }
+
+    /// The connection that reaches the node: the one to the bus, or else the newest over NATS.
+    fn connection(&self) -> Option<Connection> {
+        if let Some((id, _)) = self.bus {
+            return Some(Connection::Bus(id));
+        }
+        let newest = self
+            .connections
+            .iter()
+            .max_by_key(|(conn, start)| (**start, conn.cid));
+        newest.map(|(conn, _)| Connection::Nats(conn.clone()))
+    }
+
+    fn seen_at(&mut self, at: DateTime<Utc>) {
+        self.last_seen = Some(self.last_seen.map_or(at, |before| before.max(at)));
     }
 }
 
-/// The Hub's live view of node presence (from NATS connection events) and admitted agent facts
+/// The Hub's live view of node presence (from NATS connection events and the message bus) and admitted agent facts
 /// (from `NodeState.agent`). Every change bumps [`Presence::changes`].
 #[derive(Clone)]
 pub struct Presence {
@@ -212,11 +287,13 @@ impl Presence {
         let change = {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let entry = nodes.entry(node.to_owned()).or_default();
+            let was_online = entry.online();
             let added = entry.connections.insert(conn, at).is_none();
+            entry.leaving = false;
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
-            entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
+            entry.seen_at(at);
             entry.offline_since = None;
-            if !std::mem::replace(&mut entry.online, true) {
+            if !was_online {
                 ConnectionChange::CameOnline
             } else if added {
                 ConnectionChange::Added
@@ -228,32 +305,85 @@ impl Presence {
         change
     }
 
-    /// Removes a main NATS connection `conn` for `node`. When the last main connection closes while
-    /// the node is online, returns `Some(conn_gen)` so the caller arms a one-shot
-    /// [`DISCONNECT_GRACE`] deadline; the node stays online until that deadline expires.
+    /// Removes a main NATS connection `conn` for `node`. When the last main connection closes, returns
+    /// `Some(conn_gen)` so the caller arms a one-shot [`DISCONNECT_GRACE`] deadline; the node stays on NATS until that
+    /// deadline expires, also if it leaves the bus meanwhile.
     pub(crate) fn disconnect(&self, node: &str, conn: &ConnId) -> Option<u64> {
         let mut nodes = self.nodes.write().expect("presence lock poisoned");
         let entry = nodes.get_mut(node)?;
         entry.connections.remove(conn)?;
-        if !entry.connections.is_empty() || !entry.online {
+        if !entry.connections.is_empty() {
             return None;
         }
+        entry.leaving = true;
         entry.conn_gen = entry.conn_gen.wrapping_add(1);
         Some(entry.conn_gen)
     }
 
+    /// Records the connection `id` of `node` to the message bus, which the Hub heard of at `at`. The bus can repeat one.
+    fn join_bus(&self, node: &str, id: Id, at: DateTime<Utc>) -> ConnectionChange {
+        let change = {
+            let mut nodes = self.nodes.write().expect("presence lock poisoned");
+            let entry = nodes.entry(node.to_owned()).or_default();
+            if entry.bus.is_some_and(|(known, _)| known == id) {
+                return ConnectionChange::Duplicate;
+            }
+            let was_online = entry.online();
+            entry.bus = Some((id, at));
+            entry.seen_at(at);
+            entry.offline_since = None;
+            if was_online {
+                ConnectionChange::Added
+            } else {
+                ConnectionChange::CameOnline
+            }
+        };
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        change
+    }
+
+    /// `node` is not on the message bus any more, as of `at`. Answers whether it went offline: NATS does not have it either.
+    fn leave_bus(&self, node: &str, at: DateTime<Utc>) -> bool {
+        let went_offline = {
+            let mut nodes = self.nodes.write().expect("presence lock poisoned");
+            let Some(entry) = nodes.get_mut(node).filter(|entry| entry.bus.is_some()) else {
+                return false;
+            };
+            entry.bus = None;
+            entry.seen_at(at);
+            let offline = !entry.online();
+            if offline {
+                entry.offline_since = Some(at);
+            }
+            offline
+        };
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        went_offline
+    }
+
+    /// The nodes that are on the message bus.
+    fn on_bus(&self) -> Vec<String> {
+        let nodes = self.nodes.read().expect("presence lock poisoned");
+        let there = nodes.iter().filter(|(_, entry)| entry.bus.is_some());
+        there.map(|(node, _)| node.clone()).collect()
+    }
+
     /// Expires a pending disconnect grace deadline if `expected_gen` still matches and no main
-    /// connection reconnected in the meantime. Returns whether the node transitioned to offline.
+    /// connection reconnected in the meantime. Returns whether the node transitioned to offline: one that is on the
+    /// message bus did not.
     pub(crate) fn expire_grace(&self, node: &str, expected_gen: u64, at: DateTime<Utc>) -> bool {
         let went_offline = {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let Some(entry) = nodes.get_mut(node) else {
                 return false;
             };
-            if entry.conn_gen != expected_gen || !entry.connections.is_empty() || !entry.online {
+            if entry.conn_gen != expected_gen || !entry.connections.is_empty() || !entry.leaving {
                 return false;
             }
-            entry.online = false;
+            entry.leaving = false;
+            if entry.online() {
+                return false;
+            }
             entry.offline_since = Some(at);
             true
         };
@@ -281,7 +411,7 @@ impl Presence {
                     continue;
                 }
                 let entry = nodes.entry(node.clone()).or_default();
-                let was_ready = entry.ai_router_direct_ready();
+                let (was_online, was_ready) = (entry.online(), entry.ai_router_direct_ready());
                 changes.gained.extend(
                     conns
                         .keys()
@@ -289,21 +419,26 @@ impl Presence {
                         .map(|_| node.clone()),
                 );
                 entry.connections.clone_from(conns);
+                entry.leaving = false;
                 entry.conn_gen = entry.conn_gen.wrapping_add(1);
-                entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
+                entry.seen_at(at);
                 entry.offline_since = None;
-                if !std::mem::replace(&mut entry.online, true) {
+                if !was_online {
                     changes.came_online.push(node.clone());
                 } else if entry.ai_router_direct_ready() != was_ready {
                     changes.readiness.push(node.clone());
                 }
             }
             for (node, entry) in nodes.iter_mut() {
-                if entry.online && !snapshot.get(node).is_some_and(|conns| !conns.is_empty()) {
-                    if entry.ai_router_direct_ready() {
+                // One that is on the message bus alone has nothing to lose on NATS.
+                let on_nats = !entry.connections.is_empty() || entry.leaving;
+                if on_nats && !snapshot.get(node).is_some_and(|conns| !conns.is_empty()) {
+                    let was_ready = entry.ai_router_direct_ready();
+                    entry.connections.clear();
+                    if entry.ai_router_direct_ready() != was_ready {
                         changes.readiness.push(node.clone());
                     }
-                    entry.connections.clear();
+                    entry.leaving = true;
                     entry.conn_gen = entry.conn_gen.wrapping_add(1);
                     changes.need_grace.push((node.clone(), entry.conn_gen));
                 }
@@ -318,26 +453,47 @@ impl Presence {
         changes
     }
 
-    /// Stores admitted agent facts from a `NodeState.agent` put the broker stored at `at`. Returns whether an online
-    /// node's agent process restarted (`started_at` changed while staying online).
-    pub(crate) fn record_agent(&self, node: &str, agent: AgentState, at: DateTime<Utc>) -> bool {
+    /// Stores admitted agent facts from a `NodeState.agent` that the broker stored, or the bus brought, at `at`. Returns
+    /// whether an online node's agent process restarted (`started_at` changed while staying online).
+    pub(crate) fn record_agent(
+        &self,
+        node: &str,
+        agent: AgentState,
+        at: DateTime<Utc>,
+        via: Transport,
+    ) -> bool {
         let restarted = {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let entry = nodes.entry(node.to_owned()).or_default();
-            let restarted = entry.online
+            let restarted = entry.online()
                 && entry
                     .agent
                     .as_ref()
                     .is_some_and(|prev| prev.started_at != agent.started_at);
             entry.agent = Some(agent);
-            entry.reported_at = Some(at);
+            match via {
+                Transport::Nats => entry.reported_at = Some(at),
+                Transport::Bus => entry.bus_reported_at = Some(at),
+            }
             // The broker's clock can be ahead of the Hub's.
-            let seen = at.min(Utc::now());
-            entry.last_seen = Some(entry.last_seen.map_or(seen, |prev| prev.max(seen)));
+            entry.seen_at(at.min(Utc::now()));
             restarted
         };
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
         restarted
+    }
+
+    /// Notes that `node` made a report over the bus at `observed`, on its own clock.
+    fn reported_over_bus(&self, node: &str, observed: DateTime<Utc>) {
+        let mut nodes = self.nodes.write().expect("presence lock poisoned");
+        nodes.entry(node.to_owned()).or_default().bus_observed_at = Some(observed);
+    }
+
+    /// Whether `node` made a report over the bus after `observed`, on its own clock.
+    fn reported_later_over_bus(&self, node: &str, observed: DateTime<Utc>) -> bool {
+        self.seen(node)
+            .and_then(|seen| seen.bus_observed_at)
+            .is_some_and(|newest| observed < newest)
     }
 
     /// Replaces any pending grace timer handle for `node`, aborting the previous one.
@@ -412,7 +568,7 @@ impl Presence {
     /// The agent facts of a node that is currently online.
     #[must_use]
     pub fn online_agent(&self, node: &str) -> Option<AgentState> {
-        self.seen(node).filter(|s| s.online).and_then(|s| s.agent)
+        self.seen(node).filter(|s| s.online()).and_then(|s| s.agent)
     }
 
     /// Latest connect or `NodeState` put timestamp seen by this Hub.
@@ -444,7 +600,7 @@ impl Presence {
             return Liveness::Agentless;
         };
         match self.seen(node) {
-            Some(s) if s.online => Liveness::Online,
+            Some(s) if s.online() => Liveness::Online,
             Some(s) if s.offline_since.is_some() || persisted_offline_since.is_some() => {
                 Liveness::Offline {
                     since: s.offline_since.or(persisted_offline_since),
@@ -479,18 +635,22 @@ impl Presence {
     /// Whether the node is online now.
     #[must_use]
     pub fn is_online(&self, node: &str) -> bool {
-        self.seen(node).is_some_and(|s| s.online)
+        self.seen(node).is_some_and(|s| s.online())
     }
 
-    /// The newest main connection of the node's agent: another one after every reconnect, also within the disconnect grace.
+    /// The connection of the node's agent that reaches it: the one to the message bus while it is there, or else its newest
+    /// main connection over NATS. Another one after every reconnect, also within the disconnect grace; none within it.
     #[must_use]
-    pub fn connection(&self, node: &str) -> Option<ConnId> {
-        let seen = self.seen(node)?;
-        let newest = |(conn, start): &(ConnId, DateTime<Utc>)| (*start, conn.cid);
-        seen.connections
-            .into_iter()
-            .max_by_key(newest)
-            .map(|(conn, _)| conn)
+    pub fn connection(&self, node: &str) -> Option<Connection> {
+        self.seen(node)?.connection()
+    }
+
+    /// The transport that reaches the node: the message bus while the node is there, whatever NATS has, or else NATS while it
+    /// has a live connection of the node. None for a node that is offline, or within its disconnect grace.
+    #[must_use]
+    pub fn transport(&self, node: &str) -> Option<Transport> {
+        self.connection(node)
+            .map(|connection| connection.transport())
     }
 
     /// A receiver that changes on every connection change, agent update, expiry, or forget.
@@ -559,13 +719,13 @@ impl Presence {
             entry.reported_at = Some(at);
             entry.last_seen = Some(at);
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
+            entry.leaving = false;
             if recent {
                 entry.connections.insert(ConnId::new("test", 1), at);
-                entry.online = true;
                 entry.offline_since = None;
             } else {
                 entry.connections.clear();
-                entry.online = false;
+                entry.bus = None;
                 entry.offline_since = Some(at);
             }
         }
@@ -656,7 +816,7 @@ pub async fn test_node_state_put(
     {
         main_connected(state, &node, ConnId::new("test", 1), at).await;
     }
-    apply_node_state_bytes(state, &node, &payload, at, true).await
+    apply_node_state_bytes(state, &node, &payload, at, true, Transport::Nats).await
 }
 
 /// The stream config of the node state KV bucket: one value per key with no max age, so a quiet
@@ -1134,6 +1294,11 @@ pub(crate) async fn apply_advisory(
 /// A new connection can restore delivery during grace without changing liveness.
 async fn main_connected(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
     let change = state.presence.connect(node, conn, at);
+    connected(state, node, change).await
+}
+
+/// Does what a new connection of `node` asks for. Answers whether the node came online with it.
+async fn connected(state: &AppState, node: &str, change: ConnectionChange) -> bool {
     if change != ConnectionChange::Duplicate {
         state.catalog_ready.node(node);
         db::annotations::Resend::Node(node.to_owned())
@@ -1319,6 +1484,8 @@ pub async fn test_go_offline(state: &AppState, node: &str, at: DateTime<Utc>) {
             return;
         };
         entry.connections.clear();
+        entry.bus = None;
+        entry.leaving = true;
         entry.conn_gen = entry.conn_gen.wrapping_add(1);
         entry.conn_gen
     };
@@ -1385,45 +1552,73 @@ fn refresh_cluster_lan_peers(state: &AppState, node: &str) {
     });
 }
 
-/// Processes one raw `NodeState` KV put payload for `key` the broker stored at `stored`. Returns whether the put
-/// was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
+/// Processes one raw `NodeState` payload of the node `key`: a KV put the broker stored at `stored`, or a report the bus
+/// brought then. Returns whether it was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
+///
+/// The bucket keeps the last put of a node that moved to the bus, and the Hub reads it again whenever it comes back to NATS.
+/// That one is from another boot perhaps, which `(boot_id, seq)` takes for a newer one, but never newer than what the node
+/// said over the bus.
 async fn apply_node_state_bytes(
     state: &AppState,
     key: &str,
     value: &[u8],
     stored: DateTime<Utc>,
     queue_events: bool,
+    via: Transport,
 ) -> bool {
+    let taken = take_node_state(state, key, value, stored, queue_events, via).await;
+    taken.unwrap_or_else(|err| {
+        tracing::error!(%err, "read node for state");
+        false
+    })
+}
+
+/// [`apply_node_state_bytes`].
+///
+/// # Errors
+/// The node's record could not be read, and nothing of the report was taken.
+async fn take_node_state(
+    state: &AppState,
+    key: &str,
+    value: &[u8],
+    stored: DateTime<Utc>,
+    queue_events: bool,
+    via: Transport,
+) -> db::Result<bool> {
     let observed: NodeState = match serde_json::from_slice(value) {
         Ok(s) => s,
         Err(err) => {
-            tracing::warn!(node = %key, %err, "bad node state");
-            return false;
+            // Its text can quote the report.
+            tracing::warn!(node = %key, line = err.line(), column = err.column(), "bad node state");
+            return Ok(false);
         }
     };
     if observed.node != key {
         tracing::warn!(key = %key, node = %observed.node, "state node does not match its key");
-        return false;
+        return Ok(false);
     }
     let known_roles = serde_json::from_slice::<KnownRoles>(value).unwrap_or_default();
-    let node_record = match db::get_node(&observed.node).await {
-        Ok(Some(n)) if n.nats_key.is_some() => n,
-        Ok(_) => return false,
-        Err(err) => {
-            tracing::error!(%err, "read node for state");
-            return false;
-        }
+    let node_record = match db::get_node(&observed.node).await? {
+        Some(n) if n.nats_key.is_some() => n,
+        _ => return Ok(false),
     };
+    let (presence, observed_at) = (&state.presence, observed.observed_at);
+    if via == Transport::Nats && presence.reported_later_over_bus(&node_record.name, observed_at) {
+        return Ok(false);
+    }
     if !state
         .node_states
         .accept_order(&observed.node, observed.boot_id, observed.seq)
     {
-        return false;
+        return Ok(false);
+    }
+    if via == Transport::Bus {
+        presence.reported_over_bus(&node_record.name, observed_at);
     }
     // The same report over a new connection is news: it confirms what the last connection took along.
     let was_ready = state.presence.ai_router_direct_ready(&node_record.name);
     if let Some(agent) = observed.agent.clone() {
-        apply_agent_state(state, &node_record, agent, stored, queue_events).await;
+        apply_agent_state(state, &node_record, agent, stored, queue_events, via).await;
     }
     let readiness = state.presence.ai_router_direct_ready(&node_record.name) != was_ready;
     if !observed.instance_power.is_empty() || !observed.vm_observations.is_empty() {
@@ -1466,7 +1661,7 @@ async fn apply_node_state_bytes(
     if readiness && queue_events && !updated {
         node_updated(&node_record.name).await;
     }
-    true
+    Ok(true)
 }
 
 /// Admits `agent` facts from `NodeState.agent` for `node_record`, updating SQLite only on first
@@ -1477,6 +1672,7 @@ async fn apply_agent_state(
     agent: AgentState,
     at: DateTime<Utc>,
     queue_events: bool,
+    via: Transport,
 ) {
     if !seal::contributory(&agent.seal_key) {
         tracing::warn!(node = %node_record.name, "node state with an unusable seal key ignored");
@@ -1500,7 +1696,9 @@ async fn apply_agent_state(
         };
         seal
     };
-    let restarted = state.presence.record_agent(&node_record.name, agent, at);
+    let restarted = state
+        .presence
+        .record_agent(&node_record.name, agent, at, via);
     if restarted || seal == SealKeyRecord::Recorded {
         state.catalog_ready.node(&node_record.name);
     }
@@ -1543,7 +1741,8 @@ impl Follower {
             return;
         }
         let at = stored_at(&entry, Utc::now());
-        apply_node_state_bytes(&self.state, &entry.key, &entry.value, at, queue_events).await;
+        let (key, value) = (&entry.key, &entry.value);
+        apply_node_state_bytes(&self.state, key, value, at, queue_events, Transport::Nats).await;
     }
 
     /// Subscribes to NATS connection advisories FIRST, then takes a CONNZ snapshot and reconciles
@@ -1841,6 +2040,183 @@ async fn start_with(state: &AppState, grace: Duration, connz_page: usize) -> any
     Ok(())
 }
 
+/// Takes the nodes' states over the message bus from now on.
+pub fn answer_nodes(state: &AppState) {
+    let app = state.clone();
+    state.asks.on(ask::STATE, move |node: String, payload| {
+        let state = app.clone();
+        async move {
+            let report: NodeState = crate::asks::read(&payload)?;
+            if report.node != node {
+                let why = "the report is about another node";
+                return Err(orbit_bus_proto::Refusal::new(crate::asks::INVALID, why).into());
+            }
+            // An older report than the one the Hub has is no error of the node. One the Hub could not take comes again: unlike
+            // NATS, the bus keeps no copy.
+            take_node_state(&state, &node, &payload, Utc::now(), true, Transport::Bus).await?;
+            Ok::<_, crate::asks::Failure>(())
+        }
+    });
+}
+
+/// `node` connected to the message bus with `id`. Whether that is a node of the fleet, the records say.
+async fn joined_bus(state: &AppState, node: &str, id: Id) {
+    match db::get_node(node).await {
+        Ok(Some(record)) if record.nats_key.is_some() => {}
+        Ok(_) => return,
+        Err(error) => {
+            // Left out, it would be offline until it connects again.
+            tracing::warn!(%node, %error, "cannot look up a node on the message bus");
+        }
+    }
+    let was_ready = state.presence.ai_router_direct_ready(node);
+    let change = state.presence.join_bus(node, id, Utc::now());
+    let came_online = connected(state, node, change).await;
+    if !came_online && state.presence.ai_router_direct_ready(node) != was_ready {
+        node_updated(node).await;
+    }
+}
+
+/// `node` is not on the message bus any more. The bus waited for it already.
+async fn left_bus(state: &AppState, node: &str) {
+    let was_ready = state.presence.ai_router_direct_ready(node);
+    let at = Utc::now();
+    if state.presence.leave_bus(node, at) {
+        went_offline(node, at).await;
+    } else if state.presence.ai_router_direct_ready(node) != was_ready {
+        node_updated(node).await;
+    }
+}
+
+/// The Hub is not on the message bus any more, and nothing says who is.
+async fn lost_bus(state: &AppState) {
+    for node in state.presence.on_bus() {
+        left_bus(state, &node).await;
+    }
+}
+
+/// Takes everybody the bus has as the truth.
+async fn all_on_bus(state: &AppState, all: HashMap<String, Id>) {
+    for node in state.presence.on_bus() {
+        if !all.contains_key(&node) {
+            left_bus(state, &node).await;
+        }
+    }
+    for (node, id) in all {
+        joined_bus(state, &node, id).await;
+    }
+}
+
+/// What the bus tells of who is there, over one connection of the Hub after another.
+struct BusView {
+    /// The Hub's connection that the view is about.
+    over: Option<Id>,
+    /// Everybody who is there, while the bus still tells it.
+    all: Option<HashMap<String, Id>>,
+    /// The connection ended, and what still comes is from before.
+    stale: bool,
+}
+
+impl BusView {
+    /// A view that begins anew over the connection `over`. Without one that connection ended already.
+    fn new(over: Option<Id>) -> Self {
+        Self {
+            over,
+            all: Some(HashMap::new()),
+            stale: over.is_none(),
+        }
+    }
+
+    /// Whether the Hub's connection is another one than the view is about: everybody in it is gone.
+    fn lost(&mut self, now: Option<Id>) -> bool {
+        if self.stale || now == self.over {
+            return false;
+        }
+        self.stale = true;
+        true
+    }
+
+    async fn take(&mut self, state: &AppState, event: Event<OnBus>, now: Option<Id>) {
+        match event {
+            Event::Interrupted => *self = Self::new(now),
+            _ if self.stale => {}
+            Event::Item(OnBus {
+                node,
+                connection_id,
+            }) => match (&mut self.all, connection_id) {
+                (Some(all), Some(id)) => drop(all.insert(node, id)),
+                (Some(all), None) => drop(all.remove(&node)),
+                (None, Some(id)) => joined_bus(state, &node, id).await,
+                (None, None) => left_bus(state, &node).await,
+            },
+            Event::Current => {
+                if let Some(all) = self.all.take() {
+                    all_on_bus(state, all).await;
+                }
+            }
+        }
+    }
+}
+
+/// Follows who is on the message bus until the caller gives `bus` up with `stop`. Then nobody counts as being there any more.
+/// Only the bus's part of the view depends on it.
+///
+/// Wait for its end instead of dropping it: a node that came or went is recorded and told to everybody, or neither.
+pub async fn follow_bus(state: &AppState, bus: &Client, stop: impl Future<Output = ()>) {
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let ended = follow_feed(state, bus, stop.as_mut()).await;
+        lost_bus(state).await;
+        let Err(error) = ended else { return };
+        tracing::warn!(%error, "the message bus does not tell who is there; asking again");
+        tokio::select! {
+            () = &mut stop => return,
+            () = tokio::time::sleep(BUS_RETRY) => {}
+        }
+    }
+}
+
+/// Follows until `stop`.
+async fn follow_feed(
+    state: &AppState,
+    bus: &Client,
+    mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> Result<(), Error> {
+    let connection = |status: &Status| status.connected.as_ref().map(|c| c.connection_id);
+    let mut status = bus.status();
+    let mut feed = tokio::select! {
+        () = &mut stop => return Ok(()),
+        feed = bus.watch_presence() => feed?,
+    };
+    let mut view = BusView::new(connection(&status.borrow_and_update()));
+    loop {
+        tokio::select! {
+            // The Hub learns that it lost the bus before it learns anything over the next connection.
+            biased;
+            () = &mut stop => return Ok(()),
+            changed = status.changed() => {
+                changed.map_err(|_| Error::Lost("the client ended".into()))?;
+                if view.lost(connection(&status.borrow_and_update())) {
+                    lost_bus(state).await;
+                }
+            }
+            event = feed.next() => {
+                let now = connection(&status.borrow());
+                view.take(state, event?, now).await;
+            }
+        }
+    }
+}
+
+/// Tests: the bus says that `node` has the connection `id`, or none any more.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_bus(state: &AppState, node: &str, id: Option<u8>) {
+    match id {
+        Some(id) => joined_bus(state, node, Id([id; 16])).await,
+        None => left_bus(state, node).await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2061,6 +2437,266 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         assert!(!p.is_online("a"), "offline after 10 s grace");
+    }
+
+    const NATS: Option<Transport> = Some(Transport::Nats);
+    const BUS: Option<Transport> = Some(Transport::Bus);
+
+    #[test]
+    fn a_node_is_online_on_either_transport_and_the_bus_reaches_it_first() {
+        let (p, now) = (Presence::default(), Utc::now());
+        let nats = ConnId::new("S1", 1);
+        let [first, second] = [Id([1; 16]), Id([2; 16])];
+        assert_eq!((p.is_online("a"), p.transport("a")), (false, None));
+
+        // The bus alone.
+        assert_eq!(p.join_bus("a", first, now), ConnectionChange::CameOnline);
+        assert_eq!(p.join_bus("a", first, now), ConnectionChange::Duplicate);
+        assert_eq!((p.is_online("a"), p.transport("a")), (true, BUS));
+        // Both, in whichever order they came.
+        assert_eq!(
+            p.connect("a", nats.clone(), now),
+            ConnectionChange::Added,
+            "it was online"
+        );
+        assert_eq!(p.transport("a"), BUS);
+        assert_eq!(p.join_bus("a", second, now), ConnectionChange::Added);
+        assert_eq!(p.connection("a"), Some(Connection::Bus(second)));
+        // The bus goes: NATS has it still, at once.
+        assert!(!p.leave_bus("a", now));
+        assert_eq!((p.is_online("a"), p.transport("a")), (true, NATS));
+        assert_eq!(p.connection("a"), Some(Connection::Nats(nats.clone())));
+        assert!(!p.leave_bus("a", now), "it is not there any more");
+        // NATS alone, and then the bus takes over.
+        assert_eq!(p.join_bus("a", first, now), ConnectionChange::Added);
+        assert_eq!(p.transport("a"), BUS);
+        // NATS goes, and its grace ends: the node never was offline.
+        let generation = p.disconnect("a", &nats).unwrap();
+        assert!(!p.expire_grace("a", generation, now));
+        assert_eq!((p.is_online("a"), p.transport("a")), (true, BUS));
+        // The bus goes too: nobody has it, and it waits for nothing.
+        assert!(p.leave_bus("a", now));
+        assert_eq!((p.is_online("a"), p.transport("a")), (false, None));
+        let offline = Liveness::Offline { since: Some(now) };
+        assert_eq!(p.liveness("a", Some(true)), offline);
+    }
+
+    /// An agent's NATS connection starts anew each hour. The bus going at that moment does not take the node offline.
+    #[test]
+    fn a_node_that_leaves_the_bus_keeps_its_grace_on_nats() {
+        let (p, now) = (Presence::default(), Utc::now());
+        let conn = ConnId::new("S1", 1);
+        p.connect("a", conn.clone(), now);
+        p.join_bus("a", Id([1; 16]), now);
+        let generation = p.disconnect("a", &conn).unwrap();
+        assert!(!p.leave_bus("a", now));
+        assert_eq!((p.is_online("a"), p.transport("a")), (true, None));
+        assert!(p.expire_grace("a", generation, now));
+        assert!(!p.is_online("a"));
+    }
+
+    /// The Hub comes back to NATS and reads who is there: that says nothing about a node on the bus.
+    #[test]
+    fn a_nats_snapshot_leaves_the_bus_alone() {
+        let (p, now) = (Presence::default(), Utc::now());
+        p.join_bus("moved", Id([1; 16]), now);
+        p.join_bus("both", Id([2; 16]), now);
+        p.connect("both", ConnId::new("S1", 1), now);
+        let changes = p.reconcile_connz(HashMap::new(), now);
+        let [(node, generation)] = &changes.need_grace[..] else {
+            panic!("only one of them was on NATS");
+        };
+        assert_eq!(node, "both");
+        assert!(!p.expire_grace("both", *generation, now));
+        assert!(p.is_online("both") && p.is_online("moved"));
+        let live = Connections::from([(ConnId::new("S1", 2), now)]);
+        let live = HashMap::from([("moved".to_owned(), live)]);
+        assert!(p.reconcile_connz(live, now).came_online.is_empty());
+        assert_eq!(p.transport("moved"), BUS);
+    }
+
+    async fn fleet(state: &AppState, nodes: &[&str]) {
+        for node in nodes {
+            db::insert_node(node, node, &[], Utc::now()).await.unwrap();
+            let key = format!("key of {node}");
+            db::set_nats_key(node, &key).await.unwrap();
+        }
+        let _ = updates(state).await;
+    }
+
+    /// The `node.updated` events since the last call.
+    async fn updates(state: &AppState) -> usize {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        crate::realtime::drain(state, move |subject, _| {
+            let update = subject.ends_with(".events.node.updated");
+            seen.fetch_add(usize::from(update), std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(true)
+        })
+        .await;
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn offline_since(node: &str) -> Option<DateTime<Utc>> {
+        db::get_node(node).await.unwrap().unwrap().offline_since
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_moves_to_the_bus_and_back_without_counting_as_offline() {
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        fleet(&state, &["a"]).await;
+        let grace = Duration::from_millis(20);
+        let advisory = async |event: &str| {
+            let payload = json!({
+                "server": {"id": "S1"},
+                "client": {"id": 1, "user": "key of a", "name": "orbit-agent a"}
+            });
+            let payload = serde_json::to_vec(&payload).unwrap();
+            apply_advisory(
+                &state,
+                &format!("$SYS.ACCOUNT.NODE_a.{event}"),
+                &payload,
+                grace,
+            )
+            .await;
+        };
+        advisory("CONNECT").await;
+        assert_eq!(updates(&state).await, 1, "it came online");
+        test_bus(&state, "a", Some(1)).await;
+        advisory("DISCONNECT").await;
+        tokio::time::sleep(grace * 5).await;
+        assert_eq!(state.presence.transport("a"), BUS);
+        advisory("CONNECT").await;
+        test_bus(&state, "a", None).await;
+        assert_eq!(state.presence.transport("a"), NATS);
+        assert_eq!(updates(&state).await, 0, "nobody heard of any change");
+        assert_eq!(offline_since("a").await, None);
+
+        test_bus(&state, "a", Some(2)).await;
+        advisory("DISCONNECT").await;
+        tokio::time::sleep(grace * 5).await;
+        test_bus(&state, "a", None).await;
+        assert!(!state.presence.is_online("a"));
+        assert!(offline_since("a").await.is_some());
+        assert_eq!(updates(&state).await, 1);
+        test_bus(&state, "a", Some(3)).await;
+        assert_eq!(offline_since("a").await, None);
+        assert_eq!(updates(&state).await, 1);
+        // One that the records do not name, or without a key, is nobody.
+        db::insert_node("keyless", "k", &[], Utc::now())
+            .await
+            .unwrap();
+        for nobody in ["keyless", "stranger"] {
+            test_bus(&state, nobody, Some(4)).await;
+            assert!(!state.presence.is_online(nobody));
+        }
+    }
+
+    /// The Hub loses the bus: nobody is there from then on, whatever still comes over the former connection. The next one
+    /// tells everything anew.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn what_the_bus_said_ends_with_the_hubs_connection() {
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        fleet(&state, &["a", "b", "c"]).await;
+        main_connected(&state, "b", ConnId::new("S1", 1), Utc::now()).await;
+        let [first, second] = [Some(Id([1; 16])), Some(Id([2; 16]))];
+        let item = |node: &str, id: Option<u8>| {
+            Event::Item(OnBus {
+                node: node.into(),
+                connection_id: id.map(|id| Id([id; 16])),
+            })
+        };
+        let online = || ["a", "b", "c"].map(|node| state.presence.transport(node));
+        let mut view = BusView::new(first);
+        for event in [item("a", Some(1)), item("b", Some(1)), item("c", Some(1))] {
+            view.take(&state, event, first).await;
+        }
+        view.take(&state, item("c", None), first).await;
+        assert_eq!(online(), [None, NATS, None], "it is not all yet");
+        view.take(&state, Event::Current, first).await;
+        assert_eq!(online(), [BUS, BUS, None]);
+        view.take(&state, item("c", Some(1)), first).await;
+        assert_eq!(online(), [BUS, BUS, BUS]);
+        assert!(!view.lost(first));
+
+        assert!(view.lost(None));
+        lost_bus(&state).await;
+        assert_eq!(online(), [None, NATS, None]);
+        assert!(offline_since("a").await.is_some());
+        assert_eq!(offline_since("b").await, None);
+        // Both of these were on their way.
+        view.take(&state, item("a", Some(1)), None).await;
+        view.take(&state, Event::Current, None).await;
+        assert_eq!(online(), [None, NATS, None]);
+        assert!(!view.lost(second), "it knows that already");
+
+        view.take(&state, Event::Interrupted, second).await;
+        view.take(&state, item("a", Some(2)), second).await;
+        view.take(&state, Event::Current, second).await;
+        assert_eq!(online(), [BUS, NATS, None]);
+        assert!(!view.lost(second));
+        // The connection of this news is over by now, so another one follows.
+        view.take(&state, Event::Interrupted, None).await;
+        view.take(&state, item("c", Some(2)), None).await;
+        view.take(&state, Event::Current, None).await;
+        assert_eq!(state.presence.transport("c"), None);
+    }
+
+    /// A report over the bus counts as one over NATS. The bucket keeps the last put from before the node moved, which the Hub
+    /// reads again each time it comes back to NATS.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_reports_over_the_bus_and_its_former_put_never_comes_back() {
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        fleet(&state, &["a", "b"]).await;
+        answer_nodes(&state);
+        let seal_key = seal::SealKey::generate().public();
+        let report = |version: &str, seconds: i64, ready: bool| {
+            let mut agent = test_agent_state(seal_key.clone());
+            agent.version = version.into();
+            agent.ai_router_direct_ready = ready;
+            let mut report = minimal_state("a", Some(uuid::Uuid::new_v4()), 1, Some(agent));
+            report.observed_at = Utc::now() + chrono::TimeDelta::seconds(seconds);
+            report
+        };
+        let put = async |report: &NodeState| {
+            let payload = serde_json::to_vec(report).unwrap();
+            let (at, via) = (Utc::now(), Transport::Nats);
+            apply_node_state_bytes(&state, "a", &payload, at, true, via).await
+        };
+        let tell = async |node: &str, payload: Vec<u8>| {
+            let answer = state.asks.test_ask(ask::STATE, node, payload).await;
+            answer.map(drop).map_err(|refusal| refusal.code)
+        };
+        let version = || state.presence.last_agent("a").unwrap().version;
+
+        let former = report("former", -60, true);
+        assert!(put(&former).await);
+        test_bus(&state, "a", Some(1)).await;
+        assert!(
+            !state.presence.ai_router_direct_ready("a"),
+            "not over the bus"
+        );
+        let over_bus = report("over bus", 0, true);
+        let payload = serde_json::to_vec(&over_bus).unwrap();
+        assert_eq!(tell("a", payload.clone()).await, Ok(()));
+        assert_eq!(version(), "over bus");
+        assert!(state.presence.ai_router_direct_ready("a"));
+        // Again, and the one of before.
+        let _ = updates(&state).await;
+        assert_eq!(tell("a", payload.clone()).await, Ok(()));
+        assert_eq!(updates(&state).await, 0);
+        assert!(!put(&former).await);
+        assert_eq!(version(), "over bus");
+        // An agent that went back to NATS is heard.
+        assert!(put(&report("back", 60, false)).await);
+        assert_eq!(version(), "back");
+
+        let invalid = Err(crate::asks::INVALID.to_owned());
+        assert_eq!(tell("b", payload).await, invalid, "it is about a");
+        assert_eq!(tell("a", b"synthetic-secret".to_vec()).await, invalid);
+        let unknown = Err(crate::asks::UNKNOWN_NODE.to_owned());
+        assert_eq!(tell("stranger", b"{}".to_vec()).await, unknown);
+        assert_eq!(version(), "back");
     }
 
     #[test]
@@ -2505,7 +3141,7 @@ mod tests {
         old["seq"] = json!(2);
         old["capabilities"] = json!([orbit_proto::PRESENT_NAMES_CAPABILITY]);
         let old = serde_json::to_vec(&old).unwrap();
-        assert!(apply_node_state_bytes(&state, "n1", &old, now, true).await);
+        assert!(apply_node_state_bytes(&state, "n1", &old, now, true, Transport::Nats).await);
         assert_eq!(seen(&state), (false, None));
 
         // The updated agent can, and has yet to. Then an order pins the key while the agent runs on.
@@ -3156,7 +3792,7 @@ mod tests {
         /// Whether Hub tracks exactly one connection of `node`, on the broker `server_id`.
         fn tracked_on(p: &Presence, node: &str, server_id: &str) -> bool {
             p.nodes.read().unwrap().get(node).is_some_and(|seen| {
-                seen.online
+                seen.online()
                     && seen.connections.len() == 1
                     && seen.connections.keys().all(|c| c.server_id == server_id)
             })

@@ -1,4 +1,8 @@
 //! The Hub owns the Conn relay inventory. Extensions opt in by Instance ID.
+//!
+//! A node reports what happens in its chats as observations, over JetStream or the message bus. Either way the extensions of
+//! the Hub get them, one at a time for each node and Instance. One that a node tells over both reaches them once
+//! ([`Chats`]).
 
 pub mod catalog;
 
@@ -12,7 +16,7 @@ use async_nats::jetstream::Message;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
-    conn,
+    ask, conn,
     jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
     rpc::{
         self, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
@@ -21,7 +25,9 @@ use orbit_proto::{
     stream,
 };
 
+use crate::asks::{self, Failure, Report};
 use crate::node_requests::NodeRequests;
+use crate::presence::Transport;
 use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
@@ -54,6 +60,132 @@ pub async fn serve(mut requests: NodeRequests) {
             request.reply.json(&inventory).await
         })
         .await;
+}
+
+/// Answers the nodes over the message bus from now on which Instances' chats they follow.
+pub fn answer_inventory(state: &AppState) {
+    state.asks.on(ask::CONN_INVENTORY, async |node: String, _| {
+        Ok::<_, Failure>(inventory(&node).await?)
+    });
+}
+
+/// Takes the nodes' observations over the message bus from now on. As over NATS, only once the extensions reconciled their
+/// interrupted Operations.
+///
+/// The answer comes after every extension took the observation, or refused it [`HOOK_DELIVERIES`] times. Until then the node
+/// tells it again.
+pub fn answer_chats(state: &AppState) {
+    let app = state.clone();
+    state.asks.on(ask::CHAT, move |node: String, payload| {
+        let state = app.clone();
+        async move {
+            let observation: conn::Observation = asks::read(&payload)?;
+            let deliver = deliver(&node, &observation);
+            if state.chats.over_bus(&node, &observation, deliver).await? {
+                Ok(())
+            } else {
+                Err(Failure::Failed(
+                    "an extension refused the observation".into(),
+                ))
+            }
+        }
+    });
+}
+
+/// The observations of late, whichever way they came.
+///
+/// What JetStream delivers again for its own reasons goes to the extensions as it always did. Only what already came over the
+/// other transport is left out, and what a node repeats over the bus because an answer was lost.
+#[derive(Default)]
+pub struct Chats {
+    copies: asks::Copies,
+    /// How often each refused observation came over the bus. A handful at any time.
+    refused: std::sync::Mutex<VecDeque<(Report, i64)>>,
+    /// One observation of a [`LaneKey`] at a time.
+    lanes: std::sync::Mutex<HashMap<LaneKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+/// How many refused observations the Hub counts at once.
+const REFUSED: usize = 256;
+
+impl Chats {
+    async fn lane(&self, key: LaneKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let lane = {
+            let mut lanes = self.lanes.lock().expect("conn lanes lock poisoned");
+            lanes.retain(|_, lane| lane.strong_count() > 0);
+            let known = lanes.get(&key).and_then(std::sync::Weak::upgrade);
+            known.unwrap_or_else(|| {
+                let lane = std::sync::Arc::default();
+                lanes.insert(key, std::sync::Arc::downgrade(&lane));
+                lane
+            })
+        };
+        lane.lock_owned().await
+    }
+
+    /// Has `deliver` give the observation to the extensions, unless it came over the bus before. Answers whether they took
+    /// it, then or now.
+    async fn over_nats(
+        &self,
+        node: &str,
+        observation: &conn::Observation,
+        deliver: impl Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
+        let report = Report::of(node, observation);
+        let _lane = self.lane((node.to_owned(), observation.instance_id)).await;
+        if self.copies.came_over_other(&report, Transport::Nats) {
+            return Ok(true);
+        }
+        let taken = deliver.await?;
+        if taken {
+            self.copies.take(report, Transport::Nats);
+        }
+        Ok(taken)
+    }
+
+    /// [`Self::over_nats`] for one that comes over the bus, unless it came before over either. One that was refused too often
+    /// is dropped, as JetStream's are ([`settle`]).
+    async fn over_bus(
+        &self,
+        node: &str,
+        observation: &conn::Observation,
+        deliver: impl Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
+        let report = Report::of(node, observation);
+        let _lane = self.lane((node.to_owned(), observation.instance_id)).await;
+        if self.copies.came_over_other(&report, Transport::Bus)
+            || self.copies.came_over(&report, Transport::Bus)
+        {
+            return Ok(true);
+        }
+        let taken = deliver.await.unwrap_or_else(|error| {
+            let (instance, event) = (observation.instance_id, &observation.event_id);
+            tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
+            false
+        });
+        let deliveries = self.count(report, taken);
+        if settle(taken, deliveries) == Settle::Redeliver {
+            return Ok(false);
+        }
+        self.copies.take(report, Transport::Bus);
+        Ok(true)
+    }
+
+    /// How often `report` came by now, if it was not `taken`. One that was needs no count any more.
+    fn count(&self, report: Report, taken: bool) -> i64 {
+        let mut refused = self.refused.lock().expect("conn refusals lock poisoned");
+        let known = refused.iter().position(|(other, _)| *other == report);
+        let before = known
+            .and_then(|at| refused.remove(at))
+            .map_or(0, |(_, before)| before);
+        if !taken && before + 1 < HOOK_DELIVERIES {
+            if refused.len() == REFUSED {
+                refused.pop_front();
+            }
+            refused.push_back((report, before + 1));
+        }
+        before + 1
+    }
 }
 
 async fn inventory(node: &str) -> db::Result<conn::Inventory> {
@@ -473,7 +605,7 @@ async fn open_observations(
 ///
 /// Returns why the consumer could not open or ended.
 pub async fn observations(state: &AppState) -> anyhow::Result<()> {
-    serve_observations(start_observations(state).await?).await
+    serve_observations(state.clone(), start_observations(state).await?).await
 }
 
 /// Relays the observations [`start_observations`] opened until the pull stream ends fatally.
@@ -483,9 +615,16 @@ pub async fn observations(state: &AppState) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// Always returns why the pull stream ended.
-pub async fn serve_observations(observations: ObservationMessages) -> anyhow::Result<()> {
-    relay_observations(observations, |node, observation| async move {
-        deliver(&node, &observation).await
+pub async fn serve_observations(
+    state: AppState,
+    observations: ObservationMessages,
+) -> anyhow::Result<()> {
+    relay_observations(observations, |node, observation| {
+        let chats = std::sync::Arc::clone(&state.chats);
+        async move {
+            let deliver = deliver(&node, &observation);
+            chats.over_nats(&node, &observation, deliver).await
+        }
     })
     .await
 }
@@ -1266,6 +1405,111 @@ mod tests {
         assert_eq!(settle(false, HOOK_DELIVERIES - 1), Settle::Redeliver);
         assert_eq!(settle(false, HOOK_DELIVERIES), Settle::Acknowledge);
         assert_eq!(settle(true, 1), Settle::Acknowledge);
+    }
+
+    /// What a node tells over both transports, or again over the bus, reaches the extensions once. JetStream alone goes on as
+    /// before: what a node says there twice, they hear twice.
+    #[tokio::test]
+    async fn an_observation_reaches_the_extensions_once_over_both_transports() {
+        let chats = Arc::new(Chats::default());
+        let calls = AtomicUsize::new(0);
+        let deliver = |taken: bool| {
+            let calls = &calls;
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                anyhow::Ok(taken)
+            }
+        };
+        let told = || calls.swap(0, Ordering::SeqCst);
+        let [first, second, third] = ["a", "b", "c"].map(|event| observation(7, event));
+
+        assert!(chats.over_nats("n1", &first, deliver(true)).await.unwrap());
+        assert!(chats.over_bus("n1", &first, deliver(true)).await.unwrap());
+        assert_eq!(told(), 1);
+        assert!(chats.over_nats("n1", &first, deliver(true)).await.unwrap());
+        assert_eq!(told(), 1, "JetStream says it again");
+
+        assert!(chats.over_bus("n1", &second, deliver(true)).await.unwrap());
+        assert!(chats.over_bus("n1", &second, deliver(true)).await.unwrap());
+        assert!(chats.over_nats("n1", &second, deliver(true)).await.unwrap());
+        assert_eq!(told(), 1);
+        // Another node that names the Instance stands in for nobody.
+        assert!(chats.over_bus("n2", &second, deliver(true)).await.unwrap());
+        assert_eq!(told(), 1);
+
+        // Both at the same moment.
+        let (nats, bus) = tokio::join!(
+            chats.over_nats("n1", &third, deliver(true)),
+            chats.over_bus("n1", &third, deliver(true)),
+        );
+        assert!(nats.unwrap() && bus.unwrap());
+        assert_eq!(told(), 1);
+    }
+
+    /// As with JetStream, a node tells a refused one again, and the last refusal drops it.
+    #[tokio::test]
+    async fn an_observation_that_is_refused_over_the_bus_is_dropped_in_the_end() {
+        let chats = Chats::default();
+        let [refused, taken] = ["a", "b"].map(|event| observation(7, event));
+        let calls = AtomicUsize::new(0);
+        let deliver = |answer: anyhow::Result<bool>| {
+            let calls = &calls;
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                answer
+            }
+        };
+        for attempt in 1..=HOOK_DELIVERIES {
+            let answer = if attempt == 1 {
+                Err(anyhow::anyhow!("the database is locked"))
+            } else {
+                Ok(false)
+            };
+            let over = chats.over_bus("n1", &refused, deliver(answer)).await;
+            assert_eq!(over.unwrap(), attempt == HOOK_DELIVERIES, "{attempt}");
+        }
+        assert!(
+            chats
+                .over_bus("n1", &refused, deliver(Ok(false)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 5, "it is over");
+
+        for (answer, over) in [(false, false), (true, true), (true, true)] {
+            let got = chats.over_bus("n1", &taken, deliver(Ok(answer))).await;
+            assert_eq!(got.unwrap(), over);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(chats.refused.lock().unwrap().is_empty());
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_bus_takes_an_observation_only_from_the_node_it_comes_from(
+        app: laravel::Application,
+    ) {
+        use crate::asks::{INVALID, UNKNOWN_NODE};
+        let state = (*crate::testing::state(&app).await).clone();
+        answer_chats(&state);
+        answer_inventory(&state);
+        let id = crate::testing::instance("shop").await.unsigned_abs();
+        db::set_nats_key("n1", "key").await.unwrap();
+        let ask = async |what: &str, node: &str, payload: Vec<u8>| {
+            let answer = state.asks.test_ask(what, node, payload).await;
+            answer.map_err(|refusal| {
+                assert!(!refusal.message.contains("synthetic-secret"), "{refusal}");
+                refusal.code
+            })
+        };
+        let chat = serde_json::to_vec(&observation(id, "a")).unwrap();
+        assert_eq!(ask(ask::CHAT, "n1", chat.clone()).await.unwrap(), "null");
+        let stranger = ask(ask::CHAT, "stranger", chat).await;
+        assert_eq!(stranger.unwrap_err(), UNKNOWN_NODE);
+        let malformed = ask(ask::CHAT, "n1", b"synthetic-secret".to_vec()).await;
+        assert_eq!(malformed.unwrap_err(), INVALID);
+        let follows = ask(ask::CONN_INVENTORY, "n1", Vec::new()).await.unwrap();
+        assert_eq!(follows, r#"{"instances":[]}"#);
     }
 
     async fn eventually(reached: impl AsyncFn() -> bool) {

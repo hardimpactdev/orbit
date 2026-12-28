@@ -81,6 +81,15 @@ pub async fn nodes() -> Result<BTreeMap<String, Generation>> {
         .collect()
 }
 
+/// Whether `generation` is the one of the key that the records have for `node` now.
+pub async fn holds(node: &str, generation: &Generation) -> Result<bool> {
+    let key = sql("SELECT nats_key FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
+        .bind(node)
+        .scalar::<String>()
+        .await?;
+    Ok(key.is_some_and(|key| node_generation(&key) == *generation))
+}
+
 /// The nodes whose person's app may hear the Hub's notices: the serving host and those with a grant to it.
 pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
     // A node that is being removed keeps its agent until the end, and its person's app nothing.

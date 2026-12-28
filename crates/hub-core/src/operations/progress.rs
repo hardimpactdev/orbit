@@ -1,17 +1,22 @@
 //! The phase progress of running Operations. Agents report each phase of a whole action on
-//! `<prefix>.agent.<node>.progress`; the Hub keeps the latest state of each phase per Operation, in the order the
+//! `<prefix>.agent.<node>.progress`, or over the message bus ([`ask::PROGRESS`]); the Hub keeps the latest state of each phase per Operation, in the order the
 //! phases started, and `GET /operations/{id}` shows it. Reports are plain NATS: a lost one changes nothing, as the receipt
 //! names every phase again.
+//!
+//! A report that comes a second time changes nothing and tells no client: one that says what the Hub holds already, and one
+//! that came over the other transport before, which may be older than what the Hub holds.
 
 use chrono::Utc;
 use futures::StreamExt;
 use orbit_hub_shared_operations::ProgressPhase;
-use orbit_proto::{Progress, subject};
+use orbit_proto::{Progress, ask, subject};
 use uuid::Uuid;
 
 use crate::{
     AppState,
+    asks::{self, Failure, Report},
     db::{self, Result, sql, ts},
+    presence::Transport,
 };
 
 /// Records reports until the subscription ends.
@@ -29,15 +34,39 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
             tracing::warn!(subject = %msg.subject, "bad progress report");
             continue;
         };
-        if let Err(err) = record(node, &p).await {
+        if let Err(err) = record_once(&state, node, &p, Transport::Nats).await {
             tracing::error!(%err, order = %p.order, "store progress");
         }
     }
     anyhow::bail!("progress subscription ended")
 }
 
-/// Stores one report of a running Operation on `node`. Answers whether it was taken: a report for another node's
-/// Operation, or one that ended, is ignored.
+/// Takes the nodes' reports over the message bus from now on.
+pub fn answer_nodes(state: &AppState) {
+    let app = state.clone();
+    state.asks.on(ask::PROGRESS, move |node: String, payload| {
+        let state = app.clone();
+        async move {
+            let report: Progress = asks::read(&payload)?;
+            record_once(&state, &node, &report, Transport::Bus).await?;
+            Ok::<_, Failure>(())
+        }
+    });
+}
+
+/// [`record`], unless the report came over the other transport before.
+async fn record_once(state: &AppState, node: &str, p: &Progress, via: Transport) -> Result<bool> {
+    let report = Report::of(node, p);
+    if state.progress_copies.came_over_other(&report, via) {
+        return Ok(false);
+    }
+    let taken = record(node, p).await?;
+    state.progress_copies.take(report, via);
+    Ok(taken)
+}
+
+/// Stores one report of a running Operation on `node`. Answers whether it changed anything: a report for another node's
+/// Operation, or one that ended, is ignored, and so is one that says what is stored.
 pub async fn record(node: &str, p: &Progress) -> Result<bool> {
     let Some(id) = p
         .order
@@ -57,7 +86,8 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
          SELECT ?1, (SELECT COUNT(*) FROM operation_progress WHERE operation_id = ?1), ?2, ?3, ?4, ?5
          WHERE EXISTS (SELECT 1 FROM operations WHERE id = ?1 AND node = ?6 AND status = 'running')
          ON CONFLICT (operation_id, phase) DO UPDATE SET state = excluded.state, seconds = excluded.seconds,
-             updated_at = excluded.updated_at")?
+             updated_at = excluded.updated_at
+         WHERE state IS NOT excluded.state OR seconds IS NOT excluded.seconds")?
         .bind(id.to_string())
         .bind(&p.phase)
         .bind(&p.state)
@@ -150,6 +180,66 @@ mod tests {
                 {"phase": "checkout", "state": "running", "seconds": 1.5},
             ])
         );
+    }
+
+    /// A node on both transports tells each phase twice, in any order between the two. The Hub keeps the newest, and clients
+    /// hear of each change once.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_report_that_comes_over_both_transports_counts_once(app: laravel::Application) {
+        use crate::asks::{INVALID, UNKNOWN_NODE};
+        use Transport::{Bus, Nats};
+        let state = (*crate::testing::state(&app).await).clone();
+        for node in ["n1", "n2"] {
+            db::insert_node(node, node, &[], Utc::now()).await.unwrap();
+            db::set_nats_key(node, node).await.unwrap();
+        }
+        let op = operations::record("n1", "instance.create", json!({}))
+            .await
+            .unwrap();
+        let order = format!("{}.0", op.id);
+        answer_nodes(&state);
+        let tell = async |node: &str, p: &Progress, via: Transport| match via {
+            Nats => drop(record_once(&state, node, p, Nats).await.unwrap()),
+            Bus => {
+                let payload = serde_json::to_vec(p).unwrap();
+                let answer = state.asks.test_ask(ask::PROGRESS, node, payload).await;
+                assert_eq!(answer.unwrap(), "null");
+            }
+        };
+        let shown = async || {
+            let phases = list(op.id).await.unwrap();
+            let phases = phases.into_iter().map(|p| json!(p));
+            let phases = phases.map(|p| format!("{} {}", p["phase"], p["state"]).replace('"', ""));
+            phases.collect::<Vec<_>>()
+        };
+        let events = async || crate::realtime::drain(&state, |_, _| std::future::ready(true)).await;
+        events().await;
+        for (first, second, phase) in [(Nats, Bus, "container"), (Bus, Nats, "database")] {
+            let [running, done] = ["running", "done"].map(|state| report(&order, phase, state));
+            let finished = format!("{phase} done");
+            tell("n1", &running, first).await;
+            tell("n1", &done, first).await;
+            // The one that is behind says nothing new, and does not start the phase again.
+            tell("n1", &running, second).await;
+            assert_eq!(shown().await.last(), Some(&finished));
+            tell("n1", &done, second).await;
+            // Its answer was lost.
+            tell("n1", &done, Bus).await;
+            assert_eq!(shown().await.last(), Some(&finished));
+            assert_eq!(events().await, 2, "one for each change");
+        }
+        let next = report(&order, "checkout", "running");
+        tell("n2", &next, Bus).await;
+        assert_eq!(shown().await.len(), 2, "it is another node's");
+        tell("n1", &next, Bus).await;
+        assert_eq!(shown().await.last().unwrap(), "checkout running");
+
+        for (node, code) in [("n1", INVALID), ("stranger", UNKNOWN_NODE)] {
+            let refused = state.asks.test_ask(ask::PROGRESS, node, "synthetic-secret");
+            let refused = refused.await.unwrap_err();
+            assert_eq!(refused.code, code);
+            assert!(!refused.message.contains("synthetic-secret"));
+        }
     }
 
     /// A finished Operation keeps no `running` phase, even one whose end the agent never reported: it takes `done` when

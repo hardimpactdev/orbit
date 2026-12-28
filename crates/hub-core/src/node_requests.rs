@@ -1,4 +1,4 @@
-//! Core NATS requests from nodes. The subscription pattern identifies the caller and
+//! Core NATS requests from nodes. What they ask here they can ask over the message bus too ([`crate::asks`]). The subscription pattern identifies the caller and
 //! the only reply capability given to the handler is bound to that caller's inbox, or to
 //! the service reply `nats-server` made for a caller in another account.
 
@@ -7,7 +7,7 @@ use std::future::{Future, ready};
 use async_nats::{Client, HeaderMap, Message, Subject, Subscriber};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
-use orbit_proto::{instance_inventory, subject};
+use orbit_proto::{ask, instance_inventory, subject};
 
 /// A request admitted on the authenticated node\'s subject.
 pub struct NodeRequest {
@@ -88,13 +88,23 @@ pub struct NodeRequests<S = Subscriber> {
 }
 
 impl NodeRequests {
+    /// Subscribes to `pattern`, `<prefix>.agent.*.<endpoint>`.
+    ///
+    /// # Errors
+    /// The pattern is another one, NATS refused it, or nothing answers the endpoint's requests over the message bus
+    /// ([`ask::NODE_ENDPOINTS`]): a node must find there what it finds here.
     pub async fn subscribe(client: &Client, pattern: String) -> anyhow::Result<Self> {
+        let endpoint = pattern
+            .split_once(".agent.*.")
+            .filter(|(prefix, _)| orbit_proto::is_subject_token(prefix))
+            .map(|(_, endpoint)| endpoint)
+            .filter(|endpoint| orbit_proto::is_subject_token(endpoint));
+        let Some(endpoint) = endpoint else {
+            anyhow::bail!("expected a <prefix>.agent.*.<endpoint> subscription");
+        };
         anyhow::ensure!(
-            pattern
-                .split_once(".agent.*.")
-                .is_some_and(|(prefix, endpoint)| orbit_proto::is_subject_token(prefix)
-                    && orbit_proto::is_subject_token(endpoint)),
-            "expected a <prefix>.agent.*.<endpoint> subscription"
+            ask::for_endpoint(endpoint).is_some(),
+            "nothing on the message bus stands for the node endpoint {endpoint}"
         );
         let messages = client.subscribe(pattern.clone()).await?;
         Ok(Self {
@@ -196,10 +206,26 @@ pub async fn register_instance_inventory(
 async fn inventory_reply(request: &NodeRequest) -> anyhow::Result<instance_inventory::Reply> {
     let query: instance_inventory::Request = serde_json::from_slice(&request.payload)
         .map_err(|_| anyhow::anyhow!("malformed Instance inventory request"))?;
-    let ids = crate::db::instances::inventory_ids(&request.node)
+    complete_inventory(&request.node, query)
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    Ok(query.complete(&request.node, ids))
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+async fn complete_inventory(
+    node: &str,
+    query: instance_inventory::Request,
+) -> crate::db::Result<instance_inventory::Reply> {
+    let ids = crate::db::instances::inventory_ids(node).await?;
+    Ok(query.complete(node, ids))
+}
+
+/// Answers the full inventory over the message bus from now on.
+pub fn answer_instance_inventory(state: &crate::AppState) {
+    let answer = async |node: String, payload: Bytes| {
+        let query = crate::asks::read(&payload)?;
+        Ok::<_, crate::asks::Failure>(complete_inventory(&node, query).await?)
+    };
+    state.asks.on(ask::INSTANCES, answer);
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -340,6 +366,44 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
+    async fn instance_inventory_over_the_bus_is_the_nodes_own(app: laravel::Application) {
+        let state = crate::testing::state(&app).await;
+        answer_instance_inventory(&state);
+        crate::managed::answer_nodes(&state);
+        let own = crate::testing::instance("own").await.unsigned_abs();
+        crate::db::insert_node("other", "host2", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        for node in ["n1", "other"] {
+            crate::db::set_nats_key(node, node).await.unwrap();
+        }
+        let query = instance_inventory::Request::fresh();
+        let payload = serde_json::to_vec(&query).unwrap();
+        for (node, expected) in [("n1", vec![own]), ("other", vec![])] {
+            let asked = state.asks.test_ask(ask::INSTANCES, node, payload.clone());
+            let ids = query.validate(node, &asked.await.unwrap()).unwrap();
+            assert_eq!(ids, expected.into_iter().collect());
+            let managed = state.asks.test_ask(ask::MANAGED, node, "").await.unwrap();
+            assert_eq!(managed, r#"{"tools":[],"processes":[]}"#);
+        }
+        for (what, node, payload, code) in [
+            (
+                ask::INSTANCES,
+                "n1",
+                "synthetic-secret",
+                crate::asks::INVALID,
+            ),
+            (ask::INSTANCES, "nobody", "{}", crate::asks::UNKNOWN_NODE),
+            (ask::MANAGED, "nobody", "", crate::asks::UNKNOWN_NODE),
+        ] {
+            let refused = state.asks.test_ask(what, node, payload).await;
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.code, code, "{what}");
+            assert!(!refused.message.contains("synthetic-secret"));
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
     async fn instance_inventory_never_answers_a_failed_read(app: laravel::Application) {
         let state = crate::testing::state(&app).await;
         let mut requests = NodeRequests::fixture(
@@ -415,7 +479,13 @@ mod tests {
     #[tokio::test]
     async fn subscriptions_require_the_wildcard_to_identify_the_node() {
         let state = crate::AppState::offline().await;
-        for pattern in ["*.agent.node.power", "orbit.agent.*.*", "orbit.agent.*.>"] {
+        for pattern in [
+            "*.agent.node.power",
+            "orbit.agent.*.*",
+            "orbit.agent.*.>",
+            // Nothing stands for it on the message bus.
+            "orbit.agent.*.orders",
+        ] {
             assert!(
                 NodeRequests::subscribe(&state.nats, pattern.to_owned())
                     .await

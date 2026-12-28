@@ -45,4 +45,15 @@ sequenceDiagram
     Note over N: Check the signature with the pinned Hub key
     %%> - the request goes over plain HTTP, so nothing in the answer counts before that, and an answer the Hub did not sign for this request is thrown away
     N->>B: Connect with the certificate
+    B-->>G: The node is there
+    %%> What happens:
+    %%> - the node counts as online while the bus or NATS has it. While both do, the bus is the way to it
+    %%> - when it leaves the bus, or the Hub loses the bus, NATS alone decides at once. A node that NATS does not have either is offline then
+    N->>B: Reports and requests<br/>hub.{what}.{node}
+    B->>G: The same, with the node's name and the generation of its key
+    %%> Requirements:
+    %%> - a request counts only from the node it names, with the key the records have now (`hub.node_unknown`)
+    %%> - the Hub answers with the bytes it answers over NATS. Where it leaves a NATS request without an answer, it refuses with a code
+    %%> - what the Hub does not answer yet is refused as `hub.not_ready`, and the node asks again
+    %%> - a phase report or Conn observation that a node sends over both transports counts once
   end

@@ -6,10 +6,17 @@ use std::{
 };
 
 use async_nats::jetstream::{self, kv};
-use orbit_proto::egress::{self, Instance, Manifest, Request, Snapshot};
+use axum::body::Bytes;
+use orbit_proto::{
+    ask,
+    egress::{self, Instance, Manifest, Request, Snapshot},
+};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AppState, db,
+    AppState,
+    asks::{Asks, Failure},
+    db,
     node_requests::{NodeRequest, NodeRequests},
 };
 
@@ -92,9 +99,58 @@ async fn inventory() -> db::Result<BTreeMap<String, Policy>> {
     Ok(nodes)
 }
 
+/// How many requests over the message bus wait for the publisher. A node whose request finds no room waits for it.
+const WAITING: usize = 64;
+
+/// A node's request over the message bus, on its way to the one writer.
+struct BusRequest {
+    node: String,
+    payload: Bytes,
+    reply: oneshot::Sender<anyhow::Result<Bytes>>,
+}
+
+/// The way to the publisher for what comes over the message bus.
+#[derive(Clone)]
+pub struct BusRequests(mpsc::Sender<BusRequest>);
+
+impl BusRequests {
+    /// The way in and its end.
+    fn channel() -> (Self, mpsc::Receiver<BusRequest>) {
+        let (way, end) = mpsc::channel(WAITING);
+        (Self(way), end)
+    }
+
+    /// Answers the nodes over the message bus from now on, by the publisher: both transports hand out the same revisions.
+    pub fn answer_nodes(self, asks: &Asks) {
+        asks.on_bytes(ask::EGRESS, move |node, payload| {
+            let publisher = self.0.clone();
+            async move {
+                let gone = || Failure::Failed("the egress publisher ended".into());
+                let (reply, answer) = oneshot::channel();
+                let request = BusRequest {
+                    node,
+                    payload,
+                    reply,
+                };
+                publisher.send(request).await.map_err(|_| gone())?;
+                Ok::<_, Failure>(answer.await.map_err(|_| gone())??)
+            }
+        });
+    }
+
+    /// Tests: one whose publisher is gone.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub fn closed() -> Self {
+        Self::channel().0
+    }
+}
+
 /// Node-scoped bootstrap requests and the durable last revision for each node.
 pub struct Publisher {
     requests: NodeRequests,
+    bus_requests: mpsc::Receiver<BusRequest>,
+    bus: BusRequests,
     store: kv::Store,
     max_payload: usize,
     previous: BTreeMap<String, Policy>,
@@ -113,8 +169,11 @@ pub async fn start(state: &AppState) -> anyhow::Result<Publisher> {
             ..Default::default()
         })
         .await?;
+    let (bus, bus_requests) = BusRequests::channel();
     Ok(Publisher {
         requests,
+        bus_requests,
+        bus,
         store,
         max_payload: state.nats.max_payload().saturating_sub(1024),
         previous: BTreeMap::new(),
@@ -135,6 +194,12 @@ fn next_revision(stored: Option<&[u8]>) -> anyhow::Result<u64> {
 }
 
 impl Publisher {
+    /// The way in for requests over the message bus.
+    #[must_use]
+    pub fn bus_requests(&self) -> BusRequests {
+        self.bus.clone()
+    }
+
     async fn publish(&mut self, origin: Option<SocketAddr>) -> anyhow::Result<()> {
         let current = inventory()
             .await
@@ -193,11 +258,20 @@ impl Publisher {
     }
 
     async fn answer(&mut self, state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
-        let node = &request.node;
-        let action = if request.payload.is_empty() {
+        let reply = self.reply(state, &request.node, &request.payload).await?;
+        request.reply.bytes(reply).await
+    }
+
+    async fn reply(
+        &mut self,
+        state: &AppState,
+        node: &str,
+        payload: &[u8],
+    ) -> anyhow::Result<Bytes> {
+        let action = if payload.is_empty() {
             None
         } else {
-            Some(serde_json::from_slice::<Request>(&request.payload)?)
+            Some(crate::asks::read::<Request>(payload)?)
         };
         // An import can beat the post-commit notification. Reconcile under the same
         // single writer before letting the destination start the guest.
@@ -220,7 +294,7 @@ impl Publisher {
             },
             _ => head,
         };
-        request.reply.bytes(reply).await
+        Ok(reply)
     }
 
     /// Reconcile on startup, committed changes and broker reconnects. Retry only failed writes.
@@ -252,6 +326,12 @@ impl Publisher {
                         if let Err(error) = self.answer(&state, request).await {
                             tracing::warn!(%error, "answer egress snapshot request");
                         }
+                    }
+                    // It never ends: the publisher holds a way in itself.
+                    Some(request) = self.bus_requests.recv() => {
+                        let BusRequest { node, payload, reply } = request;
+                        // A node that is gone meanwhile needs no answer.
+                        let _ = reply.send(self.reply(&state, &node, &payload).await);
                     }
                 }
             }
@@ -288,6 +368,18 @@ mod tests {
             ["global.org", "*.shop.org"]
         );
         assert_eq!(node.instances[&other.cast_unsigned()].allow, ["global.org"]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn egress_over_the_bus_waits_for_nobody_who_is_gone(app: Application) {
+        let state = app.resolve::<AppState>().await;
+        instance("shop").await;
+        db::set_nats_key("n1", "key").await.unwrap();
+        BusRequests::closed().answer_nodes(&state.asks);
+        let refused = state.asks.test_ask(ask::EGRESS, "n1", "").await;
+        assert_eq!(refused.unwrap_err().code, crate::asks::FAILED);
+        let refused = state.asks.test_ask(ask::EGRESS, "stranger", "").await;
+        assert_eq!(refused.unwrap_err().code, crate::asks::UNKNOWN_NODE);
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -512,6 +604,8 @@ mod tests {
             first.publish(state.node_http_address).await.unwrap();
             drop(first);
             let publisher = start(&state).await.unwrap();
+            db::set_nats_key("n1", "key").await.unwrap();
+            publisher.bus_requests().answer_nodes(&state.asks);
             let check = async {
                 let mut next = async || {
                     let msg = updates.next().await.unwrap();
@@ -529,6 +623,22 @@ mod tests {
                     serde_json::from_slice::<Snapshot>(&reply.payload).unwrap(),
                     after
                 );
+                // Over the message bus: the same revision from the same writer, also for the request before an import.
+                let ask = async |payload: Vec<u8>| {
+                    let answer = state.asks.test_ask(ask::EGRESS, "n1", payload).await;
+                    answer.map_err(|refusal| refusal.code)
+                };
+                assert_eq!(ask(Vec::new()).await.unwrap(), reply.payload);
+                let import = serde_json::to_vec(&Request::Import).unwrap();
+                assert_eq!(ask(import).await.unwrap(), reply.payload);
+                let part = Request::Part {
+                    revision: after.revision,
+                    index: 0,
+                };
+                let part = ask(serde_json::to_vec(&part).unwrap()).await.unwrap();
+                assert!(part.is_empty(), "it is in one piece");
+                let malformed = ask(b"synthetic-secret".to_vec()).await;
+                assert_eq!(malformed, Err(crate::asks::INVALID.to_owned()));
                 replace(Scope::Hub, &["example.org".into()]).await.unwrap();
                 let changed = next().await;
                 assert!(changed.revision > after.revision);

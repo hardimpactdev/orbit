@@ -44,7 +44,7 @@ use crate::locks::{Claim, Key, ResourceKind};
 use crate::operations::{
     self, JobError, JobResult, OrderReceiptOutcome, call, cancel, db_err, require_online,
 };
-use crate::presence::ConnId;
+use crate::presence::Connection;
 
 /// The node holds a snapshot this Hub never sent it, or rules it has no record of.
 pub const REVISION_CONFLICT: &str = "firewall.revision_conflict";
@@ -62,7 +62,7 @@ pub struct Attempts {
     settled: Arc<watch::Sender<u64>>,
 }
 
-type Attempt = (Option<ConnId>, u64);
+type Attempt = (Option<Connection>, u64);
 
 impl Default for Attempts {
     fn default() -> Self {

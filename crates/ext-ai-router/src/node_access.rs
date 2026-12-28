@@ -18,7 +18,10 @@ use orbit_ai_forwarder::{
     access_changed, access_subject, access_updates,
 };
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_hub_core::AppState;
+use orbit_hub_core::asks::Failure;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
+use orbit_proto::ask;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
@@ -136,6 +139,7 @@ impl NodeAccess {
         this.responder
             .get_or_try_init(|| async {
                 let nats = host.nats()?;
+                answer_nodes().await?;
                 serve(this.clone(), host.clone(), &nats).await
             })
             .await
@@ -378,6 +382,33 @@ async fn serve(
     .map_err(|_| unavailable())
 }
 
+/// Answers over the message bus from now on. A node there gets its state from the same sequence. The handler finds the Hub
+/// anew each time: the Hub holds it, not the other way around.
+async fn answer_nodes() -> HostResult<()> {
+    let state = laravel::resolve::<AppState>()
+        .await
+        .map_err(|_| unavailable())?;
+    state.asks.on(ask::MODEL_ACCESS, async |node: String, _| {
+        let answered = async {
+            let (access, host) = (crate::node_access().await?, crate::host().await?);
+            let state = access.state(&*host, &node, async |state| Ok(state)).await?;
+            Ok::<_, Refusal>((access, host, state))
+        };
+        let (access, host, state) = answered
+            .await
+            .map_err(|error| Failure::Failed(error.code.to_owned()))?;
+        if state.router_pending {
+            laravel::task::spawn(async move {
+                if let Err(error) = settle_key(&access, &*host, &node).await {
+                    tracing::warn!(%node, code = error.code, "the node's AI router key is not ready");
+                }
+            });
+        }
+        Ok::<_, Failure>(state)
+    });
+    Ok(())
+}
+
 async fn answer(access: &NodeAccess, host: &dyn Host, request: NodeRequest) -> HostResult<()> {
     let NodeRequest { node, reply, .. } = request;
     let pending = access
@@ -386,12 +417,17 @@ async fn answer(access: &NodeAccess, host: &dyn Host, request: NodeRequest) -> H
             Ok(state.router_pending)
         })
         .await?;
-    // The router can take seconds to answer, or be away. The node has everything else by now, and asks again.
     if pending {
-        let settled = router_keys::ensure(host, &node).await?;
-        access.deliver(host, settled).await?;
+        settle_key(access, host, &node).await?;
     }
     Ok(())
+}
+
+/// Gets `node` the router key that its state said is pending. The router can take seconds to answer, or be away. The node has
+/// everything else by now, and asks again.
+async fn settle_key(access: &NodeAccess, host: &dyn Host, node: &str) -> HostResult<()> {
+    let settled = router_keys::ensure(host, node).await?;
+    access.deliver(host, settled).await
 }
 
 /// The complete state of `node`, as one that asks now receives it.

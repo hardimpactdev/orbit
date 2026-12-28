@@ -1,6 +1,7 @@
 use crate::{
-    access, api, app, bootstrap, bulk, bus, bus_access, bus_link, converge, db, firewall, locks,
-    logs, nats_auth, nats_config, operations, presence, realtime, release_alerts, scaleset_macos,
+    access, api, app, asks, bootstrap, bulk, bus, bus_access, bus_link, converge, db, firewall,
+    locks, logs, nats_auth, nats_config, operations, presence, realtime, release_alerts,
+    scaleset_macos,
 };
 use anyhow::Context;
 use std::sync::Arc;
@@ -448,6 +449,12 @@ pub struct AppState {
     pub bus_link: Arc<bus_link::Link>,
     /// Who may use the message bus, and what of it the bus holds.
     pub bus_access: Arc<bus_access::Access>,
+    /// What the Hub answers the nodes over the message bus.
+    pub asks: asks::Asks,
+    /// The phase reports of late, to know one that comes over both transports.
+    pub progress_copies: Arc<asks::Copies>,
+    /// The Conn observations of late, likewise.
+    pub chats: Arc<crate::conn_relay::Chats>,
     /// The NATS broker this Hub resolved at startup; agents are told its agent URL.
     pub broker: Arc<EffectiveBroker>,
     /// The NATS subject prefix shared with every agent.
@@ -484,7 +491,7 @@ pub struct AppState {
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Hub's NATS user and the auth callout's issuer.
     pub nats_keys: Arc<nats_auth::Keys>,
-    /// Each node's live presence (from NATS connection advisories) and admitted agent facts (from `NodeState.agent`).
+    /// Each node's live presence (from NATS connection advisories and the message bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
     /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
@@ -604,6 +611,9 @@ impl AppState {
             bus_access: Arc::new(bus_access::Access::new(
                 config.serving.as_ref().map(|serving| serving.node.clone()),
             )),
+            asks: asks::Asks::default(),
+            progress_copies: Arc::default(),
+            chats: Arc::default(),
             nats,
             broker: Arc::new(config.broker.clone()),
             subject_prefix: config.subject_prefix.as_str().into(),
@@ -679,6 +689,9 @@ impl AppState {
             bus_access: Arc::new(bus_access::Access::new(Some(
                 crate::testing::SERVING_NODE.into(),
             ))),
+            asks: asks::Asks::default(),
+            progress_copies: Arc::default(),
+            chats: Arc::default(),
             nats,
             broker: Arc::new(EffectiveBroker::from_env_values(None, None)),
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
