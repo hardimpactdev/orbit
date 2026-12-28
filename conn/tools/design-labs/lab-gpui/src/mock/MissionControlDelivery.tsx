@@ -4,7 +4,7 @@ import { Icon } from "./Icon";
 import { StateIcon, toneOf, type StateName } from "./StateIcon";
 import { isOver, reviewState } from "./missionControlStatus";
 import { STAGES, type Revision, type TaskRecord } from "./missionControlTasks";
-import { checksSummary, formatAge, type PullRequestRecord } from "./pullRequestFixture";
+import { checksSummary, formatAge, ordinal, type PullRequestRecord } from "./pullRequestFixture";
 import "./MissionControlDelivery.css";
 
 export type StageName = (typeof STAGES)[number];
@@ -123,6 +123,8 @@ function stagesOf(revision: Revision, record: TaskRecord, pr: PullRequestRecord 
         ? [{ name, state, look: "draft", word: "Draft", tip: `${number}draft · ${published}` }]
         : [{ name, state, look: "open", word: "Open", tip: `${number}open · ${published}` }];
     }
+    if (name === "Queue" && !over && pr?.queue)
+      return [{ name, state: "active", look: "queued", word: `${ordinal(pr.queue)} in line`, tip: `${ordinal(pr.queue)} in the merge queue` }];
     const done = { Queue: "Passed the merge queue", Merge: "Merged", Deploy: "Deployed", Verify: "Verified" };
     return [
       {
@@ -152,7 +154,11 @@ function StageLine({
   const line = useRef<HTMLOListElement>(null);
   // With nothing under way or failed, the line names the last stage it reached.
   const reached = stages.some(speaks) ? undefined : stages.findLast((stage) => stage.state === "passed");
-  const loudest = stages.find((stage) => stage.state === "failed" || stage.state === "blocked") ?? stages.find(speaks);
+  // What went wrong, else what is under way; that the pull request is open says the least.
+  const loudest =
+    stages.find((stage) => stage.state === "failed" || stage.state === "blocked") ??
+    stages.find((stage) => speaks(stage) && stage.name !== "PR") ??
+    stages.find(speaks);
   // Takes the first step whose line fits: every label, no quiet labels, short words, only the loudest word
   useLayoutEffect(() => {
     const element = line.current;

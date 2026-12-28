@@ -111,6 +111,7 @@ export const TASK_STATES = {
   failed: 468,
   "to do": 474,
   blocked: 478,
+  queued: 494,
 } as const;
 /** The five states of a task's review, by the task that shows each. */
 export const REVIEW_STATES = {

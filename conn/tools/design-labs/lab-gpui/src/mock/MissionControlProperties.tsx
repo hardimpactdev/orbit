@@ -29,15 +29,16 @@ export function PropertyIcon({ name, original }: { name: string; original?: stri
   );
 }
 
-const stateLabels: Record<PullRequestState, string> = {
+const stateLabels: Record<PullRequestState | "queued", string> = {
   open: "Open",
   draft: "Draft",
+  queued: "In merge queue",
   merged: "Merged",
   closed: "Closed",
 };
 
 /** A pull request's state: near-black text on the solid state colour. */
-export function StatePill({ state }: { state: PullRequestState }) {
+export function StatePill({ state }: { state: PullRequestState | "queued" }) {
   return (
     <span className="mc-state-pill" data-state={state}>
       {stateLabels[state]}
@@ -76,14 +77,17 @@ export function Property({
 export function PropertyLink({
   onClick,
   tip,
+  action = false,
   children,
 }: {
   onClick: () => void;
   tip?: string | undefined;
+  /** It does something with the value instead of leading somewhere. */
+  action?: boolean;
   children: ReactNode;
 }) {
   return (
-    <button type="button" className="mc-property-link" data-tip={tip} onClick={onClick}>
+    <button type="button" className="mc-property-link" data-action={action || undefined} data-tip={tip} onClick={onClick}>
       {children}
     </button>
   );

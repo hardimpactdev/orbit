@@ -1,5 +1,6 @@
 // Mission Control's redesigned task page. The shipped one is `MissionControlTask.tsx`.
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
+import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { Menu, type MenuEntry } from "./Menu";
 import { Delivery, type StageName } from "./MissionControlDelivery";
@@ -11,7 +12,7 @@ import { Nothing, Row, Rows } from "./MissionControlRows";
 import { isRunning, plainStatus } from "./missionControlStatus";
 import { DetailTabs } from "./MissionControlTabs";
 import { taskRecord, type AgentRecord, type TaskRecord } from "./missionControlTasks";
-import { findPullRequest, formatAge } from "./pullRequestFixture";
+import { findPullRequest, formatAge, ordinal } from "./pullRequestFixture";
 import { StateIcon, type StateName } from "./StateIcon";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
 import {
@@ -50,13 +51,28 @@ const prompts: Readonly<Record<string, Prompt>> = {
     done: "Task cancelled.",
   },
 };
+const answer: Prompt = {
+  text: "Your answer",
+  field: true,
+  confirm: "Answer",
+  done: "Answer sent. The implementer continues.",
+};
 const sent: Readonly<Record<string, string>> = {
   Start: "Start sent. The task begins when an instance is free.",
   Retry: "Retry sent. The task starts again from its last commit.",
   "Move to To do": "Moved to To do.",
 };
 
-function TaskMenu({
+/** The one thing the task needs from a person now, if anything: nothing while it simply runs. */
+function mainAction(task: BoardTask, record: TaskRecord): { label: string; hold?: string | undefined } | undefined {
+  if (task.attention) return { label: "Answer" };
+  if (record.actions.includes("Retry")) return { label: "Retry" };
+  if (!record.actions.includes("Start") || isRunning(task)) return undefined;
+  const first = record.waitsFor === undefined ? undefined : findTask(record.waitsFor);
+  return { label: "Start", hold: first && `Waits for ${taskKey(first)}` };
+}
+
+function TaskActions({
   task,
   record,
   prompt,
@@ -65,16 +81,17 @@ function TaskMenu({
   record: TaskRecord;
   prompt: ReturnType<typeof usePrompt>;
 }) {
+  const main = mainAction(task, record);
   const act = (action: string) => {
-    const question = prompts[action];
+    const question = action === "Answer" ? answer : prompts[action];
     if (question) prompt.ask(question);
     else prompt.tell(sent[action] ?? action);
   };
   const copy = (text: string, what: string) => async () =>
     prompt.tell((await copyFeedText(text)) ? `${what} copied.` : "The browser did not allow copying.");
-  // A running task cannot be started; Cancel stands apart from what moves the task on.
+  // What the button beside the menu does is not in the menu, and a running task cannot be started.
   const offered = record.actions.filter(
-    (action) => action !== "Cancel task" && !(action === "Start" && isRunning(task)),
+    (action) => action !== "Cancel task" && action !== main?.label && !(action === "Start" && isRunning(task)),
   );
   const entries: MenuEntry[] = [
     ...offered.map((action) => ({ label: prompts[action]?.field ? `${action}…` : action, run: () => act(action) })),
@@ -85,7 +102,23 @@ function TaskMenu({
       ? (["separator", { label: "Cancel task", danger: true, run: () => act("Cancel task") }] as const)
       : []),
   ];
-  return <Menu label="Task actions" entries={entries} />;
+  return (
+    <>
+      {main && (
+        <Button
+          variant="primary"
+          aria-disabled={main.hold !== undefined}
+          {...(main.hold ? { "aria-label": `${main.label}. ${main.hold}`, "data-tip": main.hold } : {})}
+          onClick={() => {
+            if (!main.hold) act(main.label);
+          }}
+        >
+          {main.label}
+        </Button>
+      )}
+      <Menu label="Task actions" entries={entries} />
+    </>
+  );
 }
 
 function Properties({
@@ -145,9 +178,13 @@ function Properties({
       {pr && (
         <Property icon="pull-request" label="Pull request">
           <PropertyLink onClick={() => onPr(pr.id)}>
-            <StateIcon state={pr.state} />
+            <StateIcon state={pr.queue ? "queued" : pr.state} />
             <span>#{pr.number}</span>
-            <span className="mc-quiet">{{ open: "Open", merged: "Merged", closed: "Closed" }[pr.state]}</span>
+            <span className="mc-cut mc-quiet">
+              {pr.queue
+                ? `In merge queue · ${ordinal(pr.queue)}`
+                : { open: "Open", merged: "Merged", closed: "Closed" }[pr.state]}
+            </span>
           </PropertyLink>
         </Property>
       )}
@@ -284,7 +321,7 @@ export function MissionControlTaskPage({
     <DetailPage
       {...place}
       title={<h2>{task.title}</h2>}
-      actions={<TaskMenu task={task} record={record} prompt={prompt} />}
+      actions={<TaskActions task={task} record={record} prompt={prompt} />}
       notices={
         <>
           {record.problem && (

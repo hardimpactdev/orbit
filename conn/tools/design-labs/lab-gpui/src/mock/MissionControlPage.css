@@ -24,11 +24,6 @@
   z-index: 3;
   background: var(--bg);
 }
-.mc-detail-live {
-  margin-inline-start: auto;
-  color: var(--muted);
-  font-size: 13px;
-}
 
 /* The title wraps beside its actions, which are centred on its first line and end on the inset. */
 .mc-detail-head {
@@ -37,11 +32,13 @@
 }
 .mc-detail-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 16px;
 }
+/* The title keeps 140px beside its actions; when that is too much they go under it. */
 .panel .mc-detail-title h2 {
-  flex: 1;
+  flex: 1 1 140px;
   min-width: 0;
   margin: 0;
   padding: 0;
@@ -57,6 +54,7 @@
   flex: none;
   gap: 8px;
   margin-block: -4px;
+  margin-inline-start: auto;
 }
 
 .panel .mc-detail-notice {

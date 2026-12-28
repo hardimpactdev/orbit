@@ -18,6 +18,8 @@ import { prProjectMark } from "./pullRequestBadge";
 import { IconButton } from "./Button";
 import { SearchField } from "./Field";
 import { Menu } from "./Menu";
+import { ConnectionStatus } from "./MissionControlConnection";
+import { ordinal } from "./pullRequestFixture";
 import { StateBadge, StateIcon, type StateName } from "./StateIcon";
 import {
   BOARD_LANES,
@@ -367,7 +369,8 @@ function CardMeta({
   }
   if (pr) {
     const label =
-      `Pull request #${pr.number} · ${pr.state}` + (pr.state === "open" && checks ? `, ${checks}` : "");
+      `Pull request #${pr.number} · ` +
+      (pr.queue ? `${ordinal(pr.queue)} in the merge queue` : pr.state + (pr.state === "open" && checks ? `, ${checks}` : ""));
     parts.push({
       key: "pr",
       value: (
@@ -381,7 +384,7 @@ function CardMeta({
             onPr(pr.id);
           }}
         >
-          <StateIcon state={pr.state} small />
+          <StateIcon state={pr.queue ? "queued" : pr.state} small />
           {pr.number}
         </button>
       ),
@@ -498,6 +501,7 @@ function TaskBoard({
       <ErrorCallout root={boardRef} />
       <header>
         <SearchField label="Search tasks" value={filter} onChange={setFilter} />
+        <ConnectionStatus />
         <Menu
           label="Board settings"
           entries={[

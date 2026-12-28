@@ -51,6 +51,11 @@
   position: absolute;
   inset: 2px auto auto -2px;
 }
+/* A box that can be turned has 24px to click, around the same shape. */
+.mc-prose .task-list-item > .lab-inline-button {
+  position: absolute;
+  inset: -2px auto auto -6px;
+}
 .panel .mc-prose blockquote {
   padding-inline-start: 12px;
   border-inline-start: 2px solid var(--line);

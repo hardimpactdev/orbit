@@ -123,12 +123,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mc-bar-live {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--status-success);
-}
 .mc-bar-menu:popover-open {
   position-anchor: --mc-bar-sections;
   inset: calc(anchor(bottom) + 4px) auto auto anchor(left);

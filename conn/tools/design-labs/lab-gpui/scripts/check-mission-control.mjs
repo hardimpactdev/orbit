@@ -58,7 +58,7 @@ function audit(view) {
     probe.style.background = value;
     return getComputedStyle(probe).backgroundColor;
   };
-  const clear = (value) => value === "transparent" || /[,/] ?0\)$/.test(value);
+  const clear = (value) => value === "transparent" || /^rgba\(.*, 0\)$|\/ 0\)$/.test(value);
   const control = colour("var(--raised)");
   const fills = {
     [control]: "control",
@@ -106,7 +106,7 @@ function audit(view) {
     const filled = !clear(style.backgroundColor) && (bordered || element.ariaExpanded !== "true");
     const words = element.innerText?.trim();
     const icons = [...element.querySelectorAll("svg")].filter(visible);
-    const inMenu = element.closest("[popover]");
+    const inMenu = element.closest("[popover]:not([role=dialog])");
     if (element.matches("input[type=checkbox], input[type=radio], select")) {
       if (style.appearance !== "none") fail("control", `native ${element.type}`, element);
       continue;
@@ -170,6 +170,10 @@ function audit(view) {
       continue;
     }
     // A stage of the delivery line drops its word when the line is narrow, never its icon.
+    if (element.matches("[role=checkbox]")) {
+      if (size !== "24×24" || !isPill(style, box)) fail("control", `checkbox ${size}`, element);
+      continue;
+    }
     if (!words && !element.closest("[aria-label=Delivery]")) {
       const icon = icons[0]?.getBoundingClientRect().width;
       if (size !== "24×24" || !isPill(style, box) || icon !== 14 || (element.ariaExpanded !== "true" && getComputedStyle(icons[0]).color !== muted))
@@ -180,6 +184,59 @@ function audit(view) {
     const high = element.closest("nav[aria-label=Breadcrumb]") ? 28 : 24;
     if (box.height > high && !element.closest("[data-prose]")) fail("control", `text button without a border or a fill, ${round(box.height)}px high`, element);
   }
+
+  // Being live is normal, so nothing says it. Not being live shows once.
+  for (const element of root.querySelectorAll("*"))
+    if ((/^live( updates)?$/i.test(element.ariaLabel ?? "") || (!element.children.length && /^live$/i.test(element.textContent.trim()))) && visible(element))
+      fail("live", "says that it is live", element);
+  const states = [...root.querySelectorAll("[role=status] > button")].filter(visible).map((button) => button.innerText.trim());
+  const expected = { reconnecting: "Reconnecting", offline: "Offline · 2m old" }[view.connection] ?? "";
+  if (states.join() !== expected) fail("live", `connection says "${states.join()}", not "${expected}"`, page);
+
+  // The words of a state on its solid colour can be read.
+  const canvas = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
+  const light = (value) => {
+    canvas.fillStyle = value;
+    canvas.fillRect(0, 0, 1, 1);
+    const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  for (const element of root.querySelectorAll("dd span")) {
+    const { backgroundColor, color } = getComputedStyle(element);
+    if (clear(backgroundColor) || backgroundColor === control || !visible(element)) continue;
+    const [a, b] = [light(backgroundColor), light(color)].sort((x, y) => y - x);
+    if ((a + 0.05) / (b + 0.05) < 4.5) fail("contrast", `${round((a + 0.05) / (b + 0.05))}:1`, element);
+  }
+
+  // Beside the title: Open in browser, the one thing to do now, "⋯". Nothing else, in that order.
+  const heading = page.querySelector("h2");
+  if (view.main !== undefined && heading) {
+    const beside = [...heading.parentElement.querySelectorAll("button")].filter((button) => visible(button) && !button.closest("[popover]"));
+    const names = beside.map((button) => button.ariaLabel ?? button.innerText.trim());
+    const wide = page.clientWidth >= 560;
+    if (view.page === "pull-requests") {
+      const [open] = beside;
+      if (names[0] !== "Open in browser" || !!open.innerText.trim() !== wide || (!wide && !open.dataset.tip))
+        fail("actions", `first action is "${names[0]}"${wide ? " without its word" : ""}`, heading);
+      names.shift();
+      beside.shift();
+    }
+    const [main] = beside;
+    if (view.main) {
+      if (!names[0]?.startsWith(view.main)) fail("actions", `main action is "${names[0]}", not "${view.main}"`, heading);
+      else {
+        const off = main.ariaDisabled === "true";
+        const fill = fills[getComputedStyle(main).backgroundColor];
+        if (fill !== (off ? "control" : "accent")) fail("actions", `main action has ${fill ?? "another"} fill`, main);
+        if (off && !main.dataset.tip) fail("actions", "main action is off and does not say why", main);
+      }
+      names.shift();
+    }
+    if (names.length > 1 || (names[0] && !names[0].endsWith(" actions"))) fail("actions", `also beside the title: ${names.join(", ")}`, heading);
+  }
+  for (const item of root.querySelectorAll("[role=menu][aria-label='Pull request actions']:popover-open button"))
+    if (!/^(Remove from queue|Convert to draft|Turn (on|off) auto-merge|Request reviewers|Add labels|Close pull request|Revert…|Delete branch)$/.test(item.innerText.trim()))
+      fail("actions", `"${item.innerText.trim()}" is in the menu`, item);
 
   // Focus: one line, on the control that shows its shape.
   const focused = document.activeElement;
@@ -194,7 +251,7 @@ function audit(view) {
     if (radii(style, box).some((r) => r !== 12) || style.borderTopWidth !== "1px" || !menu.matches("[popover]"))
       fail("menu", `menu with a ${round(radii(style, box)[0])}px radius${menu.matches("[popover]") ? "" : ", not a popover"}`, menu);
   }
-  const openers = shown.filter((element) => element.matches("[aria-haspopup=menu], [popovertarget]") && !element.closest("[popover]"));
+  const openers = shown.filter((element) => element.matches("[aria-haspopup=menu], [popovertarget]:not([aria-haspopup=dialog])") && !element.closest("[popover]"));
   for (const first of openers)
     for (const second of openers) {
       const a = first.getBoundingClientRect();
@@ -215,7 +272,7 @@ function audit(view) {
 
   // Icons. The drawn shape is the bounds of the path itself, put through the matrix that draws it.
   const STATE = new Set(
-    "check-circle error-circle circle-dashed-dot clock circle help remove theme-dark pull-request pull-request-draft pull-request-closed merge check".split(" "),
+    "check-circle error-circle circle-dashed-dot clock circle help remove theme-dark pull-request pull-request-draft pull-request-closed merge merge-queue check".split(" "),
   );
   const paths = (window.__shapes ??= new Map());
   const shapeOf = (svg, glyph) => {
@@ -353,6 +410,13 @@ function audit(view) {
       if (!end || !visible(end)) continue;
       const off = end.getBoundingClientRect().right - right;
       if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from the page's inset`, end);
+    }
+    // Words that do not fit end in an ellipsis on the inset, they do not run past it.
+    for (const element of page.querySelectorAll("dd span, .mc-row span, [aria-label=Delivery] li")) {
+      if (element.getBoundingClientRect().right <= right + 0.5 || element.closest("[popover]") || !visible(element)) continue;
+      let cut = element.parentElement;
+      while (cut !== page && (getComputedStyle(cut).overflowX === "visible" || cut.getBoundingClientRect().right > right + 0.5)) cut = cut.parentElement;
+      if (cut === page) fail("right edge", "words run past the page's inset", element);
     }
     // A row with one line of text is 44px high, whatever it lists.
     for (const item of content.querySelectorAll("li, nav > button")) {
@@ -520,7 +584,7 @@ async function openPage() {
     };
     window.press = async (label) => {
       const button = [...document.querySelectorAll(".mc-page button, .mc-bar button")].filter((b) => b.checkVisibility())
-        .find((b) => b.ariaLabel === label || b.innerText.trim() === label);
+        .find((b) => b.ariaLabel === label || b.ariaLabel?.startsWith(label + ",") || b.innerText.trim() === label);
       if (button) { button.click(); await settle(); }
       return !!button;
     }; 0`);
@@ -546,6 +610,7 @@ async function openPage() {
 const results = [];
 const excused = {};
 const explored = {};
+const stuck = [];
 const look = async (page, view) => {
   const result = JSON.parse(await page.evaluate(`run(${JSON.stringify(view)}, ${JSON.stringify(EXCEPTIONS)})`));
   for (const [index, count] of Object.entries(result.excused)) excused[index] = (excused[index] ?? 0) + count;
@@ -582,7 +647,7 @@ async function visitList(page, { view, name, states, menus, searches }) {
 }
 
 /** An item with every tab, wide and narrow; then every menu, and every entry of its "⋯" menu. */
-async function visitItem(page, { view, item, tabs }) {
+async function visitItem(page, { view, item, tabs, main }) {
   const at = (rest, theme = "") => `go(${JSON.stringify(query(view, `&item=${encodeURIComponent(item)}${rest}${theme}`))})`;
   const name = view === "tasks" ? `task ${item}` : item;
   for (const [width, theme] of [[1200, ""], [500, "&theme=light"], [360, ""]]) {
@@ -590,7 +655,7 @@ async function visitItem(page, { view, item, tabs }) {
     for (const tab of tabs) {
       await page.evaluate(at(`&section=${tab}`, theme));
       await page.evaluate(`document.querySelectorAll(".mc-page details").forEach((details) => (details.open = true)); settle()`);
-      await look(page, { kind: "detail", page: view, item, tab, name: `${name}, ${tab}`, width });
+      await look(page, { kind: "detail", page: view, item, tab, main, name: `${name}, ${tab}`, width });
     }
   }
   await page.size(1200);
@@ -610,12 +675,11 @@ async function visitItem(page, { view, item, tabs }) {
   const actions = view === "tasks" ? "Task actions" : "Pull request actions";
   const entry = `[...document.querySelectorAll(".mc-page :popover-open button")]`;
   await page.evaluate(at(""));
-  if (!(await page.evaluate(`press("${actions}")`))) return;
-  await look(page, { kind: "detail", name: `${name}, "⋯" open`, width: 1200 });
+  if (await page.evaluate(`press("${actions}")`)) await look(page, { kind: "detail", name: `${name}, "⋯" open`, width: 1200 });
   const entries = await page.evaluate(`${entry}.map((button) => button.querySelector("span")?.innerText ?? button.innerText)`);
   const steps = [
     ...entries.map((label) => [label, `press("${actions}").then(() => ${entry}.find((b) => (b.querySelector("span")?.innerText ?? b.innerText) === ${JSON.stringify(label)}).click()).then(settle)`]),
-    ["Merge", `press("Merge")`],
+    ...(main ? [[main, `press(${JSON.stringify(main)})`]] : []),
   ];
   for (const [label, step] of steps) {
     // The same entry opens the same prompt on every item: two of each are enough.
@@ -639,7 +703,183 @@ async function visitItem(page, { view, item, tabs }) {
       await settle();
       return true;
     })()`);
+    // A prompt's own menu stays inside of it.
     if (confirmed) await look(page, { kind: "detail", name: `${name}, ${label}, confirmed`, width: 1200 });
+  }
+}
+
+/** Not live, on every page, wide and narrow. */
+async function visitConnections(page) {
+  for (const width of [1200, 500])
+    for (const connection of ["live", "reconnecting", "offline"])
+      for (const [name, rest] of [["board", "&view=tasks"], ["overview", "&view=pull-requests"], ["task", "&view=tasks&item=503"], ["pull request", "&view=pull-requests&item=4879"]]) {
+        await page.size(width);
+        await page.evaluate(`go("panel=mission-control${rest}&state.mission-control.connection=${connection}")`);
+        const view = { kind: rest.includes("item") ? "detail" : "list", connection, width };
+        await look(page, { ...view, name: `${name}, ${connection}` });
+        if (connection !== "live" && (await page.evaluate(`press("${connection === "offline" ? "Offline · 2m old" : "Reconnecting"}")`)))
+          await look(page, { ...view, name: `${name}, ${connection}, details open` });
+      }
+}
+
+/** Compares what a page says or does with what it should. */
+function expectations(rule) {
+  const problems = [];
+  const view = { name: rule, width: 1200, problems, made: 0, counts: { state: 0, label: 0, running: 0 }, table: {}, facts: {} };
+  results.push(view);
+  return (what, is, should) => {
+    view.made++;
+    if (JSON.stringify(is) !== JSON.stringify(should)) problems.push({ rule, what: `${what}: ${JSON.stringify(is)}, not ${JSON.stringify(should)}`, where: "" });
+  };
+}
+
+/** A queued pull request says so, with its own icon, wherever it shows. */
+async function visitQueue(page) {
+  await page.size(1200);
+  const expect = expectations("queue");
+  const open = (rest) => page.evaluate(`go("panel=mission-control${rest}")`);
+  // What stands around the queue's icon: `where` is the part of the page that holds it.
+  const around = (where, words = where) => page.evaluate(`(() => {
+    const part = [...document.querySelectorAll(${JSON.stringify(where)})].find((part) => part.checkVisibility() && part.querySelector("[data-glyph=merge-queue]"));
+    return part ? (part.closest(${JSON.stringify(words)}) ?? part).innerText.replace(/\\s+/g, " ").trim() : "no icon";
+  })()`);
+  const has = (text, ...words) => words.filter((word) => !text.includes(word));
+  await open("&view=pull-requests&section=queued");
+  expect("the overview lists both", await page.evaluate(`document.querySelectorAll(".mc-page li").length`), 2);
+  expect("an overview row has the icon and its place", has(await around(".mc-page li"), "In merge queue · 2nd"), []);
+  await open("&view=pull-requests");
+  await page.evaluate(`press("Open")`);
+  expect("the Open menu counts them", await page.evaluate(`[...document.querySelectorAll(":popover-open button")].map((b) => b.innerText.replace(/\\s+/g, " ").trim()).filter((t) => /queue|All/.test(t))`), ["All open 20", "In merge queue 2"]);
+  await open("&view=pull-requests&item=4887");
+  const status = `[...document.querySelectorAll("dl > div")].find((row) => row.innerText.startsWith("Status")).querySelector("dd").innerText.replace(/\\s+/g, " ").trim()`;
+  expect("the pull request's status", await page.evaluate(status), "In merge queue 2nd in line");
+  await page.evaluate(`press("Pull request actions")`);
+  expect("its menu", await page.evaluate(`[...document.querySelectorAll(":popover-open button")].map((b) => b.innerText.trim())`), ["Remove from queue", "Close pull request"]);
+  await open("&view=tasks&item=494");
+  expect("the task's pull request", await page.evaluate(`[...document.querySelectorAll("dl > div")].filter((row) => row.querySelector("dd [data-glyph=merge-queue]")).map((row) => row.innerText.replace(/\\s+/g, " ").trim())`), ["Status In merge queue", "Pull request #4887 In merge queue · 2nd"]);
+  expect("the delivery line's Queue stage", await around("[aria-label=Delivery] li"), "Queue 2nd in line");
+  await open("&view=tasks");
+  expect("the board card", has(await around(".board-card"), "ORB-297", "4887"), []);
+}
+
+/** The title and the description, edited with a real mouse and real keys. */
+async function visitEditing(page) {
+  await page.size(1200);
+  const view = (name) => ({ kind: "detail", name: `editing: ${name}`, width: 1200 });
+  const expect = expectations("editing");
+  const open = (item, state = "") => page.evaluate(`go("panel=mission-control&view=pull-requests&item=${item}${state}")`);
+  const settle = () => page.evaluate("settle()");
+  const wait = (time) => new Promise((done) => setTimeout(done, time));
+  const click = async (expression, dx = 0.5) => {
+    const [x, y] = await page.evaluate(`(() => { const r = (${expression}).getBoundingClientRect(); return [r.x + r.width * ${dx}, r.y + Math.min(r.height / 2, 12)]; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await page.call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    await settle();
+  };
+  const key = async (name, modifiers = 0) => {
+    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Tab: 9 }[name];
+    for (const type of ["keyDown", "keyUp"]) await page.call("Input.dispatchKeyEvent", { type, key: name, code: name, windowsVirtualKeyCode, modifiers });
+    await settle();
+  };
+  const type = async (text) => {
+    await page.call("Input.insertText", { text });
+    await settle();
+  };
+  const title = `document.querySelector("h2 [role=textbox]")`;
+  const words = `document.querySelector("h2").innerText`;
+  // Where everything stands: the title's letters, what is under it, and how they are drawn.
+  const places = `(() => {
+    const range = document.createRange();
+    range.selectNodeContents(document.querySelector("h2"));
+    const letters = range.getBoundingClientRect();
+    const style = getComputedStyle(${title});
+    return [letters.x, letters.y, document.querySelector("dl").getBoundingClientRect().y, style.fontSize, style.lineHeight, style.fontWeight];
+  })()`;
+  const area = `document.querySelector(".mc-page textarea")`;
+  const prose = `document.querySelector("[data-prose]")`;
+
+  await open(4867);
+  const before = await page.evaluate(places);
+  const old = await page.evaluate(words);
+  await click(title);
+  expect("a click on the title edits it", await page.evaluate(`document.activeElement === ${title}`), true);
+  expect("the title keeps its place and its letters while it is edited", await page.evaluate(places), before);
+  await look(page, view("title"));
+  await type("X");
+  await key("Escape");
+  expect("Escape brings the title back", await page.evaluate(words), old);
+  expect("Escape leaves the title", await page.evaluate(`document.activeElement === document.body`), true);
+  await click(title);
+  await page.evaluate(`getSelection().selectAllChildren(${title})`);
+  await type("Second title");
+  await key("Enter");
+  expect("Enter saves the title", await page.evaluate(words), "Second title");
+  await click(title);
+  await page.evaluate(`getSelection().selectAllChildren(${title})`);
+  await type("Third title");
+  await click(`document.querySelector("dl")`, 0.9);
+  expect("a click outside saves the title", await page.evaluate(words), "Third title");
+
+  const source = await page.evaluate(`import([...document.scripts].map((s) => s.src).find((src) => src.includes("main.tsx")).replace(/main\\.tsx.*/, "pullRequestFixture.ts")).then((m) => m.findPullRequest("4867").body)`);
+  await click(`${prose}.querySelector("[role=checkbox]:not([aria-checked=true])")`);
+  expect("a checkbox does not start editing", await page.evaluate(`!!${area}`), false);
+  expect("a checkbox turns", await page.evaluate(`${prose}.querySelectorAll("[role=checkbox][aria-checked=true]").length`), 3);
+  await page.evaluate(`${prose}.querySelector("a").addEventListener("click", (event) => { event.preventDefault(); window.followed = true; })`);
+  await click(`${prose}.querySelector("a")`);
+  expect("a link is followed and does not start editing", await page.evaluate(`[window.followed, !!${area}]`), [true, false]);
+  await page.evaluate(`getSelection().selectAllChildren(${prose}.querySelector("p"))`);
+  await page.evaluate(`${prose}.click()`);
+  expect("a selection does not start editing", await page.evaluate(`!!${area}`), false);
+  await page.evaluate(`getSelection().removeAllRanges()`);
+  const first = await page.evaluate(`(() => { const r = ${prose}.getBoundingClientRect(); return [r.x, r.y]; })()`);
+  await click(`${prose}.querySelector("p")`, 0.2);
+  expect("a click on the description edits its source", await page.evaluate(`${area}?.value`), source.replace("[ ]", "[x]"));
+  expect("the description keeps its place", await page.evaluate(`(() => { const r = ${area}.getBoundingClientRect(), s = getComputedStyle(${area}); return [r.x + parseFloat(s.paddingLeft) + 1, r.y + parseFloat(s.paddingTop) + 1]; })()`), first);
+  await look(page, view("description"));
+  await page.evaluate(`${area}.select()`);
+  await type("A new text.");
+  await click(`document.querySelector("dl")`, 0.9);
+  expect("a click outside keeps the draft", await page.evaluate(`${area}?.value`), "A new text.");
+  await page.evaluate(`press("Checks").then(() => press("Description"))`);
+  expect("another tab keeps the draft", await page.evaluate(`${area}?.value`), "A new text.");
+  await page.evaluate(`${area}.focus()`);
+  await key("Escape");
+  expect("Escape leaves the description as it was", await page.evaluate(`[!!${area}, ${prose}.innerText.startsWith("Receipts report")]`), [false, true]);
+  await page.evaluate(`document.querySelector("[role=group][tabindex]").focus()`);
+  await key("Enter");
+  await page.evaluate(`${area}.select()`);
+  await type("Saved by key.");
+  await key("Enter", 4);
+  expect("⌘Enter saves the description", await page.evaluate(`[!!${area}, ${prose}.innerText.trim()]`), [false, "Saved by key."]);
+
+  await open(4867, "&state.mission-control.saving=slow");
+  await click(title);
+  await page.evaluate(`getSelection().selectAllChildren(${title})`);
+  await type("Slow title");
+  await key("Enter");
+  expect("the new title shows while it is saved", await page.evaluate(words), "Slow title");
+  await open(4867, "&state.mission-control.saving=fails");
+  await click(title);
+  await page.evaluate(`getSelection().selectAllChildren(${title})`);
+  await type("Lost title");
+  await key("Enter");
+  await wait(250);
+  expect("a title that could not be saved stays, with an error", await page.evaluate(`[${words}, document.querySelector(".mc-page").innerText.includes("Not saved.")]`), ["Lost title", true]);
+  await look(page, view("title not saved"));
+  await click(`${prose}.querySelector("p")`, 0.2);
+  await page.evaluate(`${area}.select()`);
+  await type("Lost text.");
+  await page.evaluate(`press("Save")`);
+  await wait(250);
+  expect("a description that could not be saved is a draft again", await page.evaluate(`${area}?.value`), "Lost text.");
+  await look(page, view("description not saved"));
+
+  await open(233);
+  expect("an empty description asks for one", await page.evaluate(`document.querySelector("[role=group][tabindex]").innerText.trim()`), "Add a description");
+  for (const width of [1200, 360]) {
+    await page.size(width);
+    await open(4879, "&state.mission-control.access=read only");
+    expect("without permission nothing can be edited", await page.evaluate(`document.querySelectorAll(".mc-page [contenteditable], .mc-page [role=group][tabindex], .mc-page [aria-label='Edit labels'], .mc-page [aria-label='Pull request actions']").length`), 0);
+    await look(page, { ...view("read only"), page: "pull-requests", main: "Merge", width });
   }
 }
 
@@ -649,9 +889,17 @@ try {
   const source = await first.evaluate(`(async () => {
     const at = [...document.scripts].map((script) => script.src).find((src) => src.includes("main.tsx")).replace(/main\\.tsx.*/, "");
     const [tasks, prs] = await Promise.all(["tasksFixture", "pullRequestFixture"].map((name) => import(at + name + ".ts")));
-    return { tasks: tasks.BOARD_TASKS.map((task) => String(task.id)), prs: prs.PULL_REQUESTS.map(prs.pullRequestId) };
+    // What each item needs from a person now, said here once more and not read from the page.
+    const task = (t) => (t.attention ? "Answer" : t.failed_at ? "Retry" : t.lane === "To do" || t.error ? "Start" : "");
+    const pr = (p) =>
+      p.state === "merged" || p.queue ? "" : p.state === "closed" ? "Reopen" : p.state === "draft" ? "Ready for review" : p.workflowsWait ? "Approve workflows" : "Merge";
+    return { tasks: tasks.BOARD_TASKS.map((t) => [String(t.id), task(t)]), prs: prs.PULL_REQUESTS.map((p) => [prs.pullRequestId(p), pr(p)]) };
   })()`);
+  // The long visits first, so that none of them is left alone at the end.
   const all = {
+    connections: visitConnections,
+    editing: visitEditing,
+    queue: visitQueue,
     board: (page) =>
       visitList(page, {
         view: "tasks",
@@ -664,8 +912,8 @@ try {
       visitList(page, {
         view: "pull-requests",
         name: "overview",
-        states: ["", "&section=closed", "&section=checks-failed", "&section=draft", ...["none", "signed out", "no CLI", "no server"].map((state) => `&state.pull-requests.data=${state}`)],
-        menus: ["Open, 18", "Filter by project", "Filter by author", "Sections"],
+        states: ["", "&section=closed", "&section=checks-failed", "&section=draft", "&section=queued", ...["none", "signed out", "no CLI", "no server"].map((state) => `&state.pull-requests.data=${state}`)],
+        menus: ["Open", "Filter by project", "Filter by author", "Sections"],
         searches: ["bump", "nothing like it"],
       }),
     others: async (page) => {
@@ -692,17 +940,18 @@ try {
       await page.call("Emulation.setEmulatedMedia", { features: [] });
     },
     ...Object.fromEntries(
-      source.tasks.map((item) => [`task ${item}`, (page) => visitItem(page, { view: "tasks", item, tabs: ["brief", "objectives", "agents", "evidence"] })]),
+      source.tasks.map(([item, main]) => [`task ${item}`, (page) => visitItem(page, { view: "tasks", item, main, tabs: ["brief", "objectives", "agents", "evidence"] })]),
     ),
     ...Object.fromEntries(
-      source.prs.map((item) => [item, (page) => visitItem(page, { view: "pull-requests", item, tabs: ["description", "checks", "timeline", "code"] })]),
+      source.prs.map(([item, main]) => [item, (page) => visitItem(page, { view: "pull-requests", item, main, tabs: ["description", "checks", "timeline", "code"] })]),
     ),
   };
   const jobs = Object.entries(all)
     .filter(([name]) => !only.length || only.some((word) => name.includes(word)))
-    .map(([, job]) => job);
   const work = async (page) => {
-    for (let job = jobs.shift(); job; job = jobs.shift()) await job(page);
+    for (let job = jobs.shift(); job; job = jobs.shift())
+      // A visit that cannot go on is a problem of the page, and the others still run.
+      await job[1](page).catch((error) => stuck.push({ rule: "stuck", what: error.message.split("\n")[0], where: job[0], view: job[0] }));
   };
   await Promise.all([work(first), ...Array.from({ length: Math.min(4, jobs.length - 1) }, async () => work(await openPage()))]);
 } catch (error) {
@@ -737,11 +986,12 @@ for (const view of tabbed) {
   const label = view.tab === "checks" ? "Checks" : "Timeline";
   if (said !== undefined && count(label) !== (said === "0" ? "" : (said ?? ""))) complain("tabs", `counter "${count(label)}", the tab says "${summary}"`, label, view);
 }
+problems.push(...stuck);
 for (const crash of new Set(crashes)) problems.push({ rule: "crash", what: crash.split("\n")[0], where: "", view: "" });
 
 const total = (key) => results.reduce((sum, view) => sum + view.counts[key], 0);
 console.log(
-  `${results.length} views in ${Math.round((Date.now() - started) / 1000)}s: ${total("state")} state icons (${total("running")} running), ${total("label")} property icons.`,
+  `${results.length} views in ${Math.round((Date.now() - started) / 1000)}s: ${total("state")} state icons (${total("running")} running), ${total("label")} property icons, ${results.reduce((sum, view) => sum + (view.made ?? 0), 0)} expectations.`,
 );
 const table = {};
 for (const view of results) for (const [glyph, side] of Object.entries(view.table)) (table[`${glyph}${view.kind === "list" ? " (badge)" : ""}`] ??= new Set()).add(side);

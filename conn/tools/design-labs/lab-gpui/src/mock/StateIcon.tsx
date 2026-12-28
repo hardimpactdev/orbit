@@ -18,6 +18,8 @@ const STATES = {
   skipped: { icon: "remove", tone: "quiet" },
   open: { icon: "pull-request", tone: "good" },
   draft: { icon: "pull-request-draft", tone: "quiet" },
+  /** Open, and it waits in line for its merge. */
+  queued: { icon: "merge-queue", tone: "warning" },
   merged: { icon: "merge", tone: "merged" },
   closed: { icon: "pull-request-closed", tone: "bad" },
 } as const satisfies Record<string, { icon: string; tone: string }>;

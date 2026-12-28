@@ -31,6 +31,9 @@
 .panel dd .mc-state-pill[data-state="draft"] {
   --fill: light-dark(color-mix(in oklab, var(--muted) 70%, white), var(--muted));
 }
+.panel dd .mc-state-pill[data-state="queued"] {
+  --fill: #ffb900;
+}
 /* The merged colour's dark value reads on both themes; its light value is too dark for this text. */
 .panel dd .mc-state-pill[data-state="merged"] {
   --fill: #bb97e9;
@@ -111,6 +114,11 @@
   margin-inline: -8px;
   padding: 0 8px;
   border-radius: 999px;
+}
+.mc-property-link[data-action] {
+  flex: none;
+  font-size: 13px;
+  font-weight: 500;
 }
 .mc-property-link:hover {
   background: var(--hover);

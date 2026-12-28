@@ -1,20 +1,25 @@
-/* The title's field stands where the title did, 32px high on its 24px line. */
-.mc-title-form {
-  display: flex;
-  flex: 1;
-  gap: 8px;
-  min-width: 0;
-  margin-block: -4px;
+/* Two looks of one action; the page's width says which. */
+.mc-if-wide,
+.mc-if-narrow {
+  display: contents;
 }
-.mc-title-form > .mc-form-actions {
-  flex-wrap: nowrap;
+@container mc-page (max-width: 559.98px) {
+  .mc-if-wide {
+    display: none;
+  }
 }
-.mc-body-form {
-  display: grid;
-  gap: 12px;
+@container mc-page (min-width: 560px) {
+  .mc-if-narrow {
+    display: none;
+  }
+}
+/* Almost every branch goes to main: that goes first when the row is short. */
+@container mc-page (max-width: 479.98px) {
+  .mc-target {
+    display: none;
+  }
 }
 .panel .mc-detail-plain > p {
   margin: 0;
   padding: 0;
-  color: var(--muted);
 }

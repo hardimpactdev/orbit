@@ -60,12 +60,12 @@
   --button-fill: light-dark(#c10007, #a4161a);
   --button-ink: #fff;
 }
-.lab-button[data-variant]:enabled {
+.lab-button[data-variant]:enabled:not([aria-disabled="true"]) {
   border-color: transparent;
   background: var(--button-fill);
   color: var(--button-ink);
 }
-.lab-button[data-variant]:enabled > .icon {
+.lab-button[data-variant]:enabled:not([aria-disabled="true"]) > .icon {
   color: inherit;
 }
 
@@ -73,7 +73,7 @@
 :is(.lab-button, .lab-icon-button):enabled:not([aria-disabled="true"]):is(:hover, [aria-expanded="true"]) {
   background-image: linear-gradient(var(--hover), var(--hover));
 }
-.lab-button[data-variant]:enabled:hover {
+.lab-button[data-variant]:enabled:not([aria-disabled="true"]):hover {
   background-image: linear-gradient(rgb(255 255 255 / 0.1), rgb(255 255 255 / 0.1));
 }
 .lab-inline-button:is(:hover, [aria-expanded="true"]) {

@@ -1,6 +1,8 @@
-// The lab's fields: one line in a pill like a button's, or more lines in a box.
-import type { InputHTMLAttributes, TextareaHTMLAttributes } from "react";
+// The lab's fields: a search in a pill like a button's, written text in a box, and a checkbox.
+import type { TextareaHTMLAttributes } from "react";
 import { Icon } from "./Icon";
+import { StateIcon } from "./StateIcon";
+import "./Button.css";
 import "./Field.css";
 
 /** Filters what stands under it. Escape empties it. */
@@ -33,11 +35,19 @@ export function SearchField({
   );
 }
 
-export function TextField({ label, ...props }: InputHTMLAttributes<HTMLInputElement> & { label: string }) {
+/** On or off, drawn as the state it is, as the Objectives tab draws it. */
+export function Checkbox({ checked, onChange, label }: { checked: boolean; onChange: (box: HTMLElement) => void; label: string }) {
   return (
-    <label className="lab-field">
-      <input aria-label={label} {...props} />
-    </label>
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={label}
+      className="lab-inline-button"
+      onClick={(event) => onChange(event.currentTarget)}
+    >
+      <StateIcon state={checked ? "passed" : "waiting"} />
+    </button>
   );
 }
 

@@ -44,6 +44,7 @@ const boardRequests = PULL_REQUESTS.map((pr) => {
     removed: pr.removed,
     branch: pr.branch,
     body: pr.body,
+    queue: pr.queue,
   };
   // The shared records' type is their literal values; these have the same shape with their own.
 }) as unknown as readonly SharedRequest[];

@@ -1,13 +1,14 @@
 // Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`.
 import { useState } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
-import { Button, InlineIconButton } from "./Button";
-import { TextArea, TextField } from "./Field";
+import { Button, IconButton, InlineIconButton } from "./Button";
 import { shortName } from "./generatedName";
 import { Menu, type MenuEntry } from "./Menu";
 import { CheckList } from "./MissionControlChecks";
 import { Code } from "./MissionControlCode";
-import { DetailPage, FormActions, MissingPage, usePrompt } from "./MissionControlPage";
+import { useLabChoice } from "./labState";
+import { EditableProse, EditableTitle, titleProblem, useSavedText } from "./MissionControlEditable";
+import { DetailPage, MissingPage, usePrompt } from "./MissionControlPage";
 import {
   FittingPills,
   LineDiff,
@@ -27,6 +28,8 @@ import {
   commentCount,
   findPullRequest,
   formatAge,
+  lookOf,
+  ordinal,
   PULL_REQUESTS,
   pullRequestId,
   usualMerge,
@@ -49,7 +52,6 @@ const methods = {
 /** Why it cannot be merged now, in the order a person would solve it. */
 function mergeHold(pr: PullRequestRecord): string | undefined {
   const checks = checksSummary(pr);
-  if (pr.state === "draft") return "Still a draft";
   if (pr.conflicts) return "Conflicts with main";
   if (checks?.failed) return checks.failed === 1 ? "A check failed" : `${checks.failed} checks failed`;
   if (pr.review === "changes-requested") return "Changes are requested";
@@ -62,28 +64,31 @@ function mergeHold(pr: PullRequestRecord): string | undefined {
   return undefined;
 }
 
-/** Asks how to merge before it does; the project's usual way is chosen. */
-function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType<typeof usePrompt> }) {
-  const hold = mergeHold(pr);
-  return (
-    <Button
-      icon="merge"
-      // Stays focusable, so the reason can be read with the keyboard too.
-      aria-disabled={hold !== undefined}
-      {...(hold ? { "aria-label": `Merge. ${hold}`, "data-tip": hold } : {})}
-      onClick={() => {
-        if (hold) return;
-        prompt.ask({
-          text: `Merge #${pr.number} into main?`,
-          confirm: "Merge",
-          choice: { label: "Merge method", options: methods, usual: usualMerge(pr) },
-          done: (method) => `Merged into main (${methods[method as MergeMethod].toLowerCase()}).`,
-        });
-      }}
-    >
-      Merge
-    </Button>
-  );
+interface MainAction {
+  readonly label: string;
+  /** Why it cannot be done now. */
+  readonly hold?: string | undefined;
+  readonly run: () => void;
+}
+/** The one thing to do with a pull request in the state it is in, if there is one. */
+function mainAction(pr: PullRequestRecord, prompt: ReturnType<typeof usePrompt>): MainAction | undefined {
+  if (pr.state === "merged" || pr.queue) return undefined;
+  if (pr.state === "closed") return { label: "Reopen", run: () => prompt.tell("Reopened.") };
+  if (pr.state === "draft") return { label: "Ready for review", run: () => prompt.tell("Marked ready for review.") };
+  if (pr.workflowsWait)
+    return { label: "Approve workflows", run: () => prompt.tell("Approved. The workflows are starting.") };
+  return {
+    label: "Merge",
+    hold: mergeHold(pr),
+    // Asks how before it does; the project's usual way is chosen.
+    run: () =>
+      prompt.ask({
+        text: `Merge #${pr.number} into main?`,
+        confirm: "Merge",
+        choice: { label: "Merge method", options: methods, usual: usualMerge(pr) },
+        done: (method) => `Merged into main (${methods[method as MergeMethod].toLowerCase()}).`,
+      }),
+  };
 }
 
 const reviews = {
@@ -149,10 +154,11 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
   const [sent, setSent] = useState<readonly PullRequestComment[]>([]);
   const pr = sent.length ? { ...record, comments: [...(record.comments ?? []), ...sent] } : record;
   const prompt = usePrompt();
-  const [title, setTitle] = useState(pr.title);
-  const [body, setBody] = useState(pr.body);
-  const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  const canEdit = useLabChoice("Mission Control", "access", "Pull request access", ["edit", "read only"]) === "edit";
+  const title = useSavedText(pr.title);
+  const body = useSavedText(pr.body);
   const [bodyDraft, setBodyDraft] = useState<string | null>(null);
+  const [behind, setBehind] = useState(pr.behindBy ?? 0);
   const [labels, setLabels] = useState<readonly string[]>(() => pr.labels.map((label) => label.name));
   const [reviewers, setReviewers] = useState(pr.reviewers);
   // A row that has no value yet, opened from the menu to give it one.
@@ -164,121 +170,91 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
   const task = BOARD_TASKS.find((entry) => entry.pr === pr.number && taskPullRequest(entry)?.id === pullRequestId(pr));
   const taskStatus = task && plainStatus(task, taskRecord(task.id)!.record, BOARD_NOW);
 
-  const change: MenuEntry[] = isOpen
-    ? [
-        pr.state === "draft"
-          ? { label: "Mark ready for review", run: () => prompt.tell("Marked ready for review.") }
-          : { label: "Convert to draft", run: () => prompt.tell("Converted to a draft.") },
-        ...(pr.behindBy
-          ? [
-              {
-                label: "Update branch",
-                hint: `${pr.behindBy} behind main`,
-                run: () => prompt.tell("The branch is being updated from main."),
-              },
-              { label: "Rebase branch", run: () => prompt.tell("The branch is being rebased on main.") },
-            ]
-          : []),
-        pr.autoMerge
-          ? { label: "Turn off auto-merge", run: () => prompt.tell("Auto-merge is off.") }
-          : { label: "Turn on auto-merge", run: () => prompt.tell("Auto-merge is on.") },
-      ]
-    : pr.state === "closed"
-      ? [{ label: "Reopen pull request", run: () => prompt.tell("Reopened.") }]
-      : [
-          {
-            label: "Revert…",
-            run: () =>
-              prompt.ask({
-                text: `Open a pull request that reverts #${pr.number}?`,
-                confirm: "Revert",
-                done: "A pull request that reverts this one is being opened.",
-              }),
-          },
-        ];
-  const entries: MenuEntry[] = [
-    { label: "Refresh", run: () => prompt.tell("Refreshed.") },
-    { label: "Open in browser" },
-    "separator",
-    { label: "Edit title", run: () => setTitleDraft(title) },
-    {
-      label: "Edit description",
-      run: () => {
-        setBodyDraft(body);
-        onSection("description");
-      },
-    },
-    ...(reviewers.length || pr.review ? [] : [{ label: "Request reviewers", run: () => setAdding("reviewers") }]),
-    ...(labels.length ? [] : [{ label: "Add labels", run: () => setAdding("labels") }]),
-    "separator",
-    ...change,
-    "separator",
-    isOpen
-      ? {
-          label: "Close pull request",
-          danger: true,
-          run: () =>
-            prompt.ask({
-              text: `Close #${pr.number} without merging it?`,
-              confirm: "Close pull request",
-              destructive: true,
-              done: "Closed.",
-            }),
-        }
-      : {
-          label: "Delete branch",
-          danger: true,
-          run: () =>
-            prompt.ask({
-              text: `Delete the branch of #${pr.number}?`,
-              confirm: "Delete branch",
-              destructive: true,
-              done: "Branch deleted.",
-            }),
-        },
+  const main = mainAction(pr, prompt);
+  const hold = canEdit ? main?.hold : "You can only read this repository";
+  const say = (label: string, done: string): MenuEntry => ({ label, run: () => prompt.tell(done) });
+  /** Asks first: it cannot simply be undone. */
+  const risky = (label: string, text: string, done: string): MenuEntry => ({
+    label,
+    danger: true,
+    run: () => prompt.ask({ text, confirm: label, destructive: true, done }),
+  });
+  // Nothing here that the page shows already, and nothing that cannot be done now.
+  const groups: MenuEntry[][] = [
+    [
+      ...(pr.queue ? [say("Remove from queue", "Removed from the merge queue.")] : []),
+      ...(pr.state === "open" && !pr.queue
+        ? [
+            say("Convert to draft", "Converted to a draft."),
+            pr.autoMerge ? say("Turn off auto-merge", "Auto-merge is off.") : say("Turn on auto-merge", "Auto-merge is on."),
+          ]
+        : []),
+      ...(pr.state === "merged"
+        ? [
+            {
+              label: "Revert…",
+              run: () =>
+                prompt.ask({
+                  text: `Open a pull request that reverts #${pr.number}?`,
+                  confirm: "Revert",
+                  done: "A pull request that reverts this one is being opened.",
+                }),
+            },
+          ]
+        : []),
+      ...(isOpen && !review && !reviewers.length ? [{ label: "Request reviewers", run: () => setAdding("reviewers") }] : []),
+      ...(pr.state !== "merged" && !labels.length ? [{ label: "Add labels", run: () => setAdding("labels") }] : []),
+    ],
+    [
+      ...(isOpen ? [risky("Close pull request", `Close #${pr.number} without merging it?`, "Closed.")] : []),
+      ...(pr.state === "merged" ? [risky("Delete branch", `Delete the branch of #${pr.number}?`, "Branch deleted.")] : []),
+    ],
   ];
+  const entries = groups.filter((group) => group.length).flatMap((group, i): MenuEntry[] => (i ? ["separator", ...group] : group));
+  const openInBrowser = () => window.open(`https://example.com/${pr.repo}/pull/${pr.number}`, "_blank", "noopener");
 
   return (
     <DetailPage
       {...placeOf(props)}
-      title={
-        titleDraft === null ? (
-          <h2>{title}</h2>
-        ) : (
-          <form
-            className="mc-title-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (titleDraft.trim()) setTitle(titleDraft.trim());
-              setTitleDraft(null);
-            }}
-          >
-            <TextField
-              label="Title"
-              value={titleDraft}
-              autoFocus
-              onChange={(event) => setTitleDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") setTitleDraft(null);
-              }}
-            />
-            <FormActions confirm="Save" disabled={!titleDraft.trim()} onCancel={() => setTitleDraft(null)} />
-          </form>
-        )
-      }
+      title={canEdit ? <EditableTitle text={title} /> : <h2>{title.value}</h2>}
       actions={
-        titleDraft === null && (
-          <>
-            {isOpen && <MergeButton pr={pr} prompt={prompt} />}
-            <Menu label="Pull request actions" entries={entries} />
-          </>
-        )
+        <>
+          {/* The same action twice: with its word where the page has room, else as an icon. */}
+          <span className="mc-if-wide">
+            <Button icon="external-link" onClick={openInBrowser}>
+              Open in browser
+            </Button>
+          </span>
+          <span className="mc-if-narrow">
+            <IconButton icon="external-link" label="Open in browser" onClick={openInBrowser} />
+          </span>
+          {main && (
+            <Button
+              variant="primary"
+              // Stays focusable, so the reason can be read with the keyboard too.
+              aria-disabled={hold !== undefined}
+              {...(hold ? { "aria-label": `${main.label}. ${hold}`, "data-tip": hold } : {})}
+              onClick={() => {
+                if (!hold) main.run();
+              }}
+            >
+              {main.label}
+            </Button>
+          )}
+          {canEdit && entries.length > 0 && <Menu label="Pull request actions" entries={entries} />}
+        </>
       }
-      notices={prompt.view}
+      notices={
+        <>
+          {titleProblem(title)}
+          {prompt.view}
+        </>
+      }
       properties={
         <PropertyList>
           <Property icon="pull-request" label="Status">
-            <StatePill state={pr.state} />
+            <StatePill state={lookOf(pr)} />
+            {pr.queue && <span className="mc-quiet">{ordinal(pr.queue)} in line</span>}
             {isOpen && pr.conflicts && <span className="mc-warn">Conflicts with main</span>}
             {isOpen && pr.autoMerge && <span className="mc-quiet">Auto-merge on</span>}
           </Property>
@@ -288,6 +264,12 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
                 {taskStatus.state && <StateIcon state={taskStatus.state} />}
                 <span>{taskKey(task)}</span>
               </PropertyLink>
+            </Property>
+          )}
+          {pr.workflowsWait && (
+            <Property icon="check-circle" label="Checks">
+              <StateIcon state="paused" />
+              <span className="mc-cut">Workflows wait for approval</span>
             </Property>
           )}
           {checks && (
@@ -319,15 +301,17 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
                   {reviewers.join(", ")}
                 </span>
               )}
-              <Menu
-                label="Request reviewers"
-                align="start"
-                open={adding === "reviewers"}
-                onClose={() => setAdding(null)}
-                entries={picks(allReviewers, reviewers, setReviewers)}
-              >
-                {(opener) => <InlineIconButton icon="edit" label="Request reviewers" {...opener} />}
-              </Menu>
+              {canEdit && isOpen && (
+                <Menu
+                  label="Request reviewers"
+                  align="start"
+                  open={adding === "reviewers"}
+                  onClose={() => setAdding(null)}
+                  entries={picks(allReviewers, reviewers, setReviewers)}
+                >
+                  {(opener) => <InlineIconButton icon="edit" label="Request reviewers" {...opener} />}
+                </Menu>
+              )}
             </Property>
           )}
           <Property icon="file-diff" label="Changes">
@@ -344,8 +328,20 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
             <span className="mc-cut" data-tip={pr.branch}>
               {shortName(pr.branch)}
             </span>
-            <span className="mc-quiet">→ main</span>
             <CopyBranch name={pr.branch} />
+            <span className="mc-quiet mc-target">→ main</span>
+            {behind > 0 && <span className="mc-quiet">· {behind} behind</span>}
+            {behind > 0 && canEdit && (
+              <PropertyLink
+                action
+                onClick={() => {
+                  setBehind(0);
+                  prompt.tell("The branch is being updated from main.");
+                }}
+              >
+                Update
+              </PropertyLink>
+            )}
           </Property>
           <Property icon="agent" label="Author">
             <span className="mc-cut">{pr.author}</span>
@@ -357,15 +353,17 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
           {(labels.length > 0 || adding === "labels") && (
             <Property icon="tag" original="layers" label="Labels">
               {labels.length > 0 && <FittingPills names={labels} />}
-              <Menu
-                label="Edit labels"
-                align="start"
-                open={adding === "labels"}
-                onClose={() => setAdding(null)}
-                entries={picks(allLabels, labels, setLabels)}
-              >
-                {(opener) => <InlineIconButton icon="edit" label="Edit labels" {...opener} />}
-              </Menu>
+              {canEdit && (
+                <Menu
+                  label="Edit labels"
+                  align="start"
+                  open={adding === "labels"}
+                  onClose={() => setAdding(null)}
+                  entries={picks(allLabels, labels, setLabels)}
+                >
+                  {(opener) => <InlineIconButton icon="edit" label="Edit labels" {...opener} />}
+                </Menu>
+              )}
             </Property>
           )}
         </PropertyList>
@@ -386,30 +384,20 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
     >
       {active === "description" && (
         <div className="mc-detail-plain">
-          {bodyDraft !== null ? (
-            <form
-              className="mc-body-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                setBody(bodyDraft);
-                setBodyDraft(null);
-              }}
-            >
-              <TextArea
-                label="Description"
-                rows={12}
-                value={bodyDraft}
-                autoFocus
-                onChange={(event) => setBodyDraft(event.target.value)}
-              />
-              <FormActions confirm="Save" onCancel={() => setBodyDraft(null)} />
-            </form>
+          {canEdit ? (
+            <EditableProse
+              label="Description"
+              text={body}
+              draft={bodyDraft}
+              onDraft={setBodyDraft}
+              empty="Add a description"
+            />
+          ) : body.value.trim() ? (
+            <Prose source={body.value} />
           ) : (
-            <>
-              {body.trim() ? <Prose source={body} /> : <p className="mc-quiet">No description.</p>}
-              <Reactions />
-            </>
+            <p className="mc-quiet">No description.</p>
           )}
+          {bodyDraft === null && <Reactions />}
         </div>
       )}
       {active === "checks" && <CheckList pr={pr} />}

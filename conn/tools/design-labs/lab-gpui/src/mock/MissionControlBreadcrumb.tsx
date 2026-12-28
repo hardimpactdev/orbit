@@ -1,6 +1,6 @@
 // Where a detail page is: its list, then the open item. On its own bar on top of the page, or in
 // Mission Control's section bar when the panel is narrow.
-import type { ReactNode } from "react";
+import { ConnectionStatus } from "./MissionControlConnection";
 import "./MissionControlBreadcrumb.css";
 
 export interface Trail {
@@ -42,11 +42,11 @@ export function BreadcrumbTrail({ list, current, onBack }: Trail) {
 }
 
 /** The page's own bar, from 720px of panel width. */
-export function MissionControlBreadcrumb({ children, ...trail }: Trail & { children?: ReactNode }) {
+export function MissionControlBreadcrumb(trail: Trail) {
   return (
     <div className="mc-crumbs">
       <BreadcrumbTrail {...trail} />
-      {children}
+      <ConnectionStatus />
     </div>
   );
 }

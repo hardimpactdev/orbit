@@ -66,6 +66,10 @@ export interface PullRequestRecord {
   readonly reviewers: readonly string[];
   readonly body: string;
   readonly behindBy?: number;
+  /** Its place in the merge queue, from 1. It is still open. */
+  readonly queue?: number;
+  /** Its workflows run only once someone approves them, as for a new contributor. */
+  readonly workflowsWait?: boolean;
   readonly autoMerge?: boolean;
   readonly comments?: readonly PullRequestComment[];
   readonly threads?: readonly PullRequestThread[];
@@ -302,7 +306,7 @@ export const PULL_REQUESTS: readonly PullRequestRecord[] = (
       labels: [label("hub")],
       reviewers: ["orbit-reviewer"],
       behindBy: 3,
-      body: "Receipts report evidence per objective, and old receipts still parse.\n\n- [x] The schema carries evidence per objective\n- [x] Old receipts still parse\n- [ ] The old receipt writer is removed",
+      body: "Receipts report evidence per objective, and old receipts still parse. See [the format](https://example.com/objective-evidence).\n\n- [x] The schema carries evidence per objective\n- [x] Old receipts still parse\n- [ ] The old receipt writer is removed",
       commits: [
         { sha: "0a9d3c77f1", title: "feat(receipts): evidence per objective", minutesAgo: 26 * HOUR },
         { sha: "b45e80c6d9", title: "feat(store): migrate stored receipts", minutesAgo: 9 * HOUR },
@@ -575,6 +579,7 @@ export const PULL_REQUESTS: readonly PullRequestRecord[] = (
       created: 5 * DAY,
       added: 187,
       removed: 42,
+      workflowsWait: true,
       labels: [],
       reviewers: [],
       body: "",
@@ -658,6 +663,56 @@ export const PULL_REQUESTS: readonly PullRequestRecord[] = (
       labels: [label("instances", color.desktop)],
       reviewers: ["dev-one"],
       body: "Groups instances under their node, with the node’s free disk in the heading.",
+    },
+    // In the merge queue, first and second in line.
+    {
+      project: "Orbit",
+      repo: "example-org/orbit",
+      number: 4885,
+      title: "Keep the node list’s order while it refreshes",
+      author: "dev-one",
+      branch: "fix/node-order",
+      state: "open",
+      updated: 9,
+      created: 26 * HOUR,
+      added: 38,
+      removed: 12,
+      checks: runs({ passed: 9 }),
+      review: "approved",
+      queue: 1,
+      labels: [label("hub")],
+      reviewers: ["dev-two"],
+      body: "Nodes keep their place while their state refreshes.",
+    },
+    {
+      project: "Orbit",
+      repo: "example-org/orbit",
+      number: 4887,
+      title: "Name the node in every failed deploy",
+      author: "orbit-agent",
+      branch: generatedName(494),
+      state: "open",
+      updated: 6,
+      created: 5 * HOUR,
+      added: 73,
+      removed: 20,
+      checks: runs({ passed: 10 }),
+      review: "approved",
+      queue: 2,
+      labels: [label("deploy", color.deploy)],
+      reviewers: ["orbit-reviewer"],
+      body: "A failed deploy says which node it failed on.",
+      comments: [
+        {
+          id: "c1",
+          author: "orbit-reviewer",
+          review: "approved",
+          minutesAgo: 32,
+          body: "Every failure names its node.",
+        },
+      ],
+      commits: [{ sha: "6b2d90e4fa", title: "feat(deploy): name the node that failed", minutesAgo: 4 * HOUR }],
+      files: [{ path: "crates/ext-tasks/src/deploy/failure.rs", change: "Modified", added: 73, removed: 20 }],
     },
     // The Closed view.
     {
@@ -799,6 +854,13 @@ export function formatAge(minutes: number) {
   if (minutes < 30 * DAY) return `${Math.floor(minutes / DAY)}d ago`;
   return `${Math.floor(minutes / (30 * DAY))}mo ago`;
 }
+
+/** How a pull request looks: its state, or that it waits in the merge queue. */
+export const lookOf = (pr: Pick<PullRequestRecord, "state" | "queue">): PullRequestState | "queued" =>
+  pr.queue ? "queued" : pr.state;
+/** `1st`, `2nd`, `3rd`, `4th`. */
+export const ordinal = (n: number) =>
+  n + (n % 100 > 10 && n % 100 < 14 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th"));
 
 /** Everything people wrote: on the pull request and in its review threads. */
 export const commentCount = (pr: Pick<PullRequestRecord, "comments" | "threads">) =>

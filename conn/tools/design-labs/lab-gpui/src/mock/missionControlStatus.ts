@@ -58,7 +58,10 @@ export function plainStatus(task: BoardTask, record: TaskRecord, now: string): P
     }
     case "In progress": {
       if (task.waitingOn === "checks") return { text: "Waiting for checks", state: "paused" };
-      if (task.waitingOn === "merge") return { text: "Waiting to merge", state: "paused" };
+      if (task.waitingOn === "merge")
+        return taskPullRequest(task)?.queue
+          ? { text: "In merge queue", state: "queued" }
+          : { text: "Waiting to merge", state: "paused" };
       if (record.doing) return { text: `Working · ${record.doing}`, state: "running" };
       const revision = record.revisions.at(-1);
       const linked = taskPullRequest(task);

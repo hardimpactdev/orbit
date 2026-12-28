@@ -1,7 +1,8 @@
 // The Mission Control panel (`?panel=mission-control`), Conn's `orbit` add-on: the section navigation
 // around the Tasks and Pull requests pages.
 import type { ReactNode } from "react";
-import { useLabChoice, useLabRoute } from "./labState";
+import { useLabChoice, useLabRoute, writeChoice, type LabChoice } from "./labState";
+import { ConnectionContext, CONNECTIONS, type Connection } from "./MissionControlConnection";
 import { MissionControlBar, MissionControlSidebar, openSection } from "./MissionControlNav";
 import { MissionControlPullRequest, PULL_REQUEST_STATES } from "./MissionControlPullRequest";
 import { MissionControlPullRequestPage, pullRequestCrumb } from "./MissionControlPullRequestPage";
@@ -19,6 +20,15 @@ export interface MissionControlRoute {
   readonly section?: string;
   readonly file?: string;
 }
+
+const connection: LabChoice = {
+  kind: "choice",
+  section: "Mission Control",
+  key: "connection",
+  label: "Connection",
+  options: CONNECTIONS,
+  fallback: "live",
+};
 
 /** The state shown by the open item, or an empty string. */
 const stateOf = (states: Record<string, string | number>, item: string) =>
@@ -79,7 +89,9 @@ export function MissionControlPanel({
     "balanced",
     redesigned,
   ) as PropertyIcons;
+  const now = useLabChoice(connection.section, connection.key, connection.label, CONNECTIONS) as Connection;
   return (
+    <ConnectionContext value={{ now, retry: () => writeChoice(connection, "live") }}>
     <PropertyIconsContext value={propertyIcons}>
       <div className="mc" data-property-icons={propertyIcons}>
         <div className="mc-layout">
@@ -150,5 +162,6 @@ export function MissionControlPanel({
         </div>
       </div>
     </PropertyIconsContext>
+    </ConnectionContext>
   );
 }

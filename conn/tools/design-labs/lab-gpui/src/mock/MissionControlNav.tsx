@@ -5,6 +5,7 @@ import { IconButton } from "./Button";
 import { Icon } from "./Icon";
 import "./Menu.css";
 import { BreadcrumbTrail, type Trail } from "./MissionControlBreadcrumb";
+import { ConnectionStatus } from "./MissionControlConnection";
 import { PULL_REQUESTS } from "./pullRequestFixture";
 import { BOARD_TASKS } from "./tasksFixture";
 import "./MissionControlNav.css";
@@ -152,9 +153,7 @@ export function MissionControlBar({ current, onOpen, trail }: Props & { trail?: 
       ) : (
         <span className="mc-bar-title">{sections.find((entry) => entry.id === current)?.label}</span>
       )}
-      <IconButton label="Live updates" data-tip="Live">
-        <i className="mc-bar-live" />
-      </IconButton>
+      <ConnectionStatus />
     </header>
   );
 }

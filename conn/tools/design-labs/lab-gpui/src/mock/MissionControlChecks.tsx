@@ -21,7 +21,12 @@ export function CheckList({ pr }: { pr: PullRequestRecord }) {
   const [filter, setFilter] = useState<(typeof filters)[number]>("All");
   const summary = checksSummary(pr);
   const checks = pr.checks ?? [];
-  if (!summary) return <Nothing>No checks have reported yet.</Nothing>;
+  if (!summary)
+    return (
+      <Nothing>
+        {pr.workflowsWait ? "The workflows run once someone approves them." : "No checks have reported yet."}
+      </Nothing>
+    );
   const having = (status: (typeof filters)[number]) =>
     status === "All" ? checks : checks.filter((check) => check.status === status);
   const shown = having(filter);

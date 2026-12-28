@@ -7,6 +7,7 @@ import { useLabChoice } from "./labState";
 import { Button } from "./Button";
 import { SearchField } from "./Field";
 import { Menu } from "./Menu";
+import { ConnectionStatus } from "./MissionControlConnection";
 import { prProjectMark } from "./pullRequestBadge";
 import { StateBadge } from "./StateIcon";
 import {
@@ -15,6 +16,8 @@ import {
   PULL_REQUESTS,
   pullRequestId,
   type PullRequestRecord,
+  lookOf,
+  ordinal,
 } from "./pullRequestFixture";
 import { formatCount } from "./tasksFixture";
 import "./PullRequestsPanel.css";
@@ -29,10 +32,11 @@ const openViews: readonly { id: string; label: string; pill: string; matches: (p
   { id: "in-progress", label: "In progress", pill: "In progress", matches: checksAre("running") },
   { id: "checks-passed", label: "Checks passed", pill: "Checks passed", matches: checksAre("passed") },
   { id: "checks-failed", label: "Checks failed", pill: "Checks failed", matches: checksAre("failed") },
+  { id: "queued", label: "In merge queue", pill: "In merge queue", matches: (pr) => pr.queue !== undefined },
   { id: "draft", label: "Draft", pill: "Draft", matches: (pr) => pr.state === "draft" },
 ];
 
-const stateLabels = { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed" } as const;
+const stateLabels = { open: "Open", draft: "Draft", queued: "In merge queue", merged: "Merged", closed: "Closed" } as const;
 
 const reviews = {
   approved: { label: "Approved", tone: "success" },
@@ -138,6 +142,7 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
     });
   if (pr.conflicts && isOpen(pr)) facts.push({ key: "conflicts", node: <span data-tone="warning">Conflicts</span> });
   if (!isOpen(pr)) facts.push({ key: "end", node: <span>{stateLabels[pr.state]}</span> });
+  else if (pr.queue) facts.push({ key: "queue", node: <span>In merge queue · {ordinal(pr.queue)}</span> });
   else if (pr.review)
     facts.push({
       key: "review",
@@ -155,7 +160,7 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
           <span className="mark pr-list-mark-monogram" data-tone={mark.tone ?? knownTones[pr.project]} aria-hidden="true">
             {[...pr.project][0]!.toUpperCase()}
           </span>
-          <StateBadge state={pr.state} label={stateLabels[pr.state]} />
+          <StateBadge state={lookOf(pr)} label={stateLabels[lookOf(pr)]} />
         </span>
         <span className="pr-list-title">{pr.title}</span>
         <span className="pr-list-age">{formatAge(pr.updated)}</span>
@@ -288,9 +293,8 @@ export function PullRequestsPanel({
         <div className="pr-list-filters">
           <Filter kind="project" icon="folder-git" value={project} onChange={setProject} />
           <Filter kind="author" icon="user" value={author} onChange={setAuthor} />
-          {used >= 2 && (
-            <Button onClick={clear}>Clear</Button>
-          )}
+          {used >= 2 && <Button onClick={clear}>Clear</Button>}
+          <ConnectionStatus />
         </div>
       </div>
       {rows.length ? (

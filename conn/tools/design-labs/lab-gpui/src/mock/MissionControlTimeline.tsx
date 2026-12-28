@@ -6,7 +6,7 @@ import { Glyph } from "./Glyph";
 import { Menu } from "./Menu";
 import { Nothing, Row, Rows, TabToolbar } from "./MissionControlRows";
 import { Age, Said, ThreadRow } from "./MissionControlThreads";
-import { checksSummary, commentCount, type PullRequestComment, type PullRequestRecord } from "./pullRequestFixture";
+import { checksSummary, commentCount, ordinal, type PullRequestComment, type PullRequestRecord } from "./pullRequestFixture";
 import { StateIcon, type StateName } from "./StateIcon";
 import "./MissionControlTimeline.css";
 
@@ -16,6 +16,7 @@ const verdicts: Readonly<Record<string, StateName>> = { approved: "passed", "cha
 
 /** Where the pull request stands now. */
 function standing(pr: PullRequestRecord): { state: StateName; words: string } {
+  if (pr.queue) return { state: "queued", words: `In merge queue · ${ordinal(pr.queue)} in line` };
   if (pr.state !== "open") return { state: pr.state, words: { draft: "Draft", merged: "Merged", closed: "Closed" }[pr.state] };
   const checks = checksSummary(pr);
   return checks ? { state: checks.result, words: `Checks ${checks.result}` } : { state: "open", words: "Open" };

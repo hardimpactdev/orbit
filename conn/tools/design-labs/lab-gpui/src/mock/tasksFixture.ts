@@ -109,14 +109,15 @@ export function taskPullRequest(task: BoardTask) {
   if (task.pr === null) return undefined;
   const record = requests.find((pr) => pr.number === task.pr);
   // A pull request the preview has no record of opens the panel's "unavailable" page.
-  if (!record) return { id: String(task.pr), number: task.pr, state: "open" as const, checks: "" };
+  if (!record) return { id: String(task.pr), number: task.pr, state: "open" as const, checks: "", queue: undefined };
   const state =
     record.state === "Merged"
       ? ("merged" as const)
       : record.state === "Closed"
         ? ("closed" as const)
         : ("open" as const);
-  return { id: `${record.repo}#${record.number}`, number: record.number, state, checks: record.checks };
+  const queue = (record as { queue?: number }).queue;
+  return { id: `${record.repo}#${record.number}`, number: record.number, state, checks: record.checks, queue };
 }
 
 /** Lines added and deleted: the linked pull request's record, else the task's own count. */
@@ -476,6 +477,31 @@ export const BOARD_TASKS: readonly BoardTask[] = [
       ["back-to-list", "Back returns from a location to the inventory list", true, { area: "navigation" }],
     ),
     agents: [implementer("Done")],
+  },
+  // Its pull request is second in the merge queue.
+  {
+    id: 494,
+    created_at: "2026-12-23T18:10:00Z",
+    todo_at: "2026-12-23T18:20:00Z",
+    started_at: "2026-12-24T04:05:00Z",
+    project: "Orbit",
+    number: 297,
+    title: "Name the node in every failed deploy",
+    lane: "In progress",
+    status: "In progress",
+    node: "node-2",
+    pr: 4887,
+    agent_minutes: 27,
+    tokens: 610_000,
+    workspace: generatedName(494),
+    branch: generatedName(494),
+    brief: "A failed deploy only says that it failed. Name the node, so a person knows where to look.",
+    objectives: objectives(
+      ["name", "A failed deploy names its node", true, { area: "deploy" }],
+      ["log", "The task’s evidence names it too", true, { area: "deploy" }],
+    ),
+    agents: [implementer("Done"), reviewer("Done")],
+    waitingOn: "merge",
   },
   // A small change that merged without a review.
   {

@@ -33,11 +33,7 @@ export function DetailPage({
 }) {
   return (
     <article className="mc-detail" aria-label={place.current}>
-      <MissionControlBreadcrumb {...place}>
-        <span className="mc-detail-live" role="status">
-          Live
-        </span>
-      </MissionControlBreadcrumb>
+      <MissionControlBreadcrumb {...place} />
       <div className="mc-detail-head">
         <div className="mc-detail-title">
           {title}

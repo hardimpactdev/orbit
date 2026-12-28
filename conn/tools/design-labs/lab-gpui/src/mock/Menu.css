@@ -37,7 +37,7 @@
 .lab-menu > .lab-field + .lab-menu-items {
   margin-top: 4px;
 }
-.lab-menu button {
+.lab-menu button:not(.lab-button) {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -48,21 +48,21 @@
   text-align: left;
   white-space: nowrap;
 }
-.lab-menu button:is(:hover, :focus-visible) {
+.lab-menu button:not(.lab-button):is(:hover, :focus-visible) {
   background: var(--hover);
   outline: 0;
 }
-.lab-menu button:disabled {
+.lab-menu button:not(.lab-button):disabled {
   color: var(--muted);
   cursor: default;
 }
-.lab-menu button > span:not(.icon) {
+.lab-menu button:not(.lab-button) > span:not(.icon) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.lab-menu button > .icon {
+.lab-menu button:not(.lab-button) > .icon {
   width: 14px;
   height: 14px;
 }
