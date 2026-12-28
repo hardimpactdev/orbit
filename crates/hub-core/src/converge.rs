@@ -1120,6 +1120,9 @@ pub struct Desired {
     pub provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
+    /// The Hub's public key the node should have pinned ([`db::hub_key`]), when planning a converge. `None` compares
+    /// nothing, and neither does an agent that pins none ([`orbit_proto::HUB_KEY_PIN_CAPABILITY`]).
+    pub hub_key: Option<String>,
     /// Hub transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
     /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
@@ -1139,6 +1142,7 @@ impl Default for Desired {
             host_conn_server: None,
             provider_clis: None,
             fleet_root_ca: None,
+            hub_key: None,
             transport_ports: None,
             agent_roles: KnownRoles::default(),
         }
@@ -1182,6 +1186,18 @@ impl Desired {
     pub fn provider_clis_outdated(&self, s: &NodeState) -> bool {
         match (&self.provider_clis, &s.provider_clis) {
             (Some(set), Some(report)) => report.approved.as_deref() != Some(set.digest().as_str()),
+            _ => false,
+        }
+    }
+
+    /// Whether an agent that pins the Hub's key reports none yet, or another: that order fails, so the mismatch shows.
+    fn hub_key_unpinned(&self, agent: Option<&AgentState>) -> bool {
+        match (&self.hub_key, agent) {
+            (Some(key), Some(agent)) => {
+                self.agent_roles
+                    .supports(orbit_proto::HUB_KEY_PIN_CAPABILITY)
+                    && agent.hub_public_key.as_ref() != Some(key)
+            }
             _ => false,
         }
     }
@@ -1413,6 +1429,7 @@ pub fn desired(
         host_conn_server: None,
         provider_clis: provider_clis.cloned(),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
+        hub_key: None,
         transport_ports: None,
         agent_roles: KnownRoles::default(),
     }
@@ -1679,6 +1696,9 @@ pub struct Plan {
     /// The public Fleet Root CA PEM to install in the host trust store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_root_ca: Option<String>,
+    /// Whether the node has yet to pin the Hub's public key, which every `node.converge` order carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hub_key: bool,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
     /// Owned Tools already at an accepted version, to settle from the observation.
@@ -1723,6 +1743,7 @@ impl Plan {
             || self.firewall
             || self.unattended_apt
             || self.fleet_root_ca.is_some()
+            || self.hub_key
     }
 }
 
@@ -1739,6 +1760,7 @@ pub fn plan(
         .filter(|(expected, actual)| full || expected != actual)
         .and(desired.fleet_root_ca.as_ref())
         .cloned();
+    let hub_key = desired.hub_key_unpinned(agent);
     let reported = observed;
     let observed = observed.filter(|_| !full);
     let agent = agent.filter(|_| !full);
@@ -1768,6 +1790,7 @@ pub fn plan(
         }),
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         fleet_root_ca,
+        hub_key,
         firewall,
         ..Plan::default()
     };
@@ -2251,6 +2274,33 @@ mod tests {
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
         assert!(work.roles.is_empty());
+    }
+
+    #[test]
+    fn an_unpinned_hub_key_plans_work_only_for_an_agent_that_pins_it() {
+        let (key, other) = ("A".repeat(43), "B".repeat(43));
+        let mut desired = Desired {
+            hub_key: Some(key.clone()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let mut agent = crate::presence::test_agent_state("seal".into());
+        // An agent from before the pin gets no order for it, however often the node converges.
+        assert!(plan(&desired, Some(&state), Some(&agent), false).is_empty());
+
+        desired.agent_roles.capabilities = vec![orbit_proto::HUB_KEY_PIN_CAPABILITY.into()];
+        for (pinned, due) in [(None, true), (Some(other), true), (Some(key), false)] {
+            agent.hub_public_key = pinned;
+            let work = plan(&desired, Some(&state), Some(&agent), false);
+            assert_eq!(
+                (work.hub_key, work.has_node_work(), work.is_empty()),
+                (due, due, !due)
+            );
+            assert!(work.roles.is_empty() && work.tools.is_empty());
+        }
+        // Nothing is known of an agent that is not online.
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
     }
 
     #[test]

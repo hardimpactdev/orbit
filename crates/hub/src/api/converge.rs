@@ -1286,7 +1286,8 @@ mod tests {
             assert_eq!(order.kind, orbit_proto::action::NODE_CONVERGE);
             let mut expected = json!({
                 "roles": [], "full": false, "settings": settings,
-                "transport_ports": state.firewall_ports.transport()
+                "transport_ports": state.firewall_ports.transport(),
+                "hub_public_key": db::hub_key::public_key().await.unwrap(),
             });
             if enabled {
                 expected["host_identity"] = json!({
@@ -2288,6 +2289,51 @@ mod tests {
         reports_applied(&state, "mini").await;
         super::converge_pending_mac(&state, "mini").await.unwrap();
         settled_orders(&state, "mini", 2).await;
+    }
+
+    /// A node from before the pin gets it at its next converge, also when nothing else differs.
+    #[laravel::test(app = with_converge_agent)]
+    async fn an_in_sync_node_that_has_yet_to_pin_the_hub_key_gets_a_converge_order(
+        app: Application,
+    ) {
+        use orbit_proto::state::KnownRoles;
+
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("prod1", &[]).await;
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        let key = db::hub_key::public_key().await.unwrap();
+        let mut beat = crate::presence::test_beat("prod1");
+        state.presence.test_put(beat.clone(), Utc::now());
+        report(&state, "prod1", &[]).await;
+        let converge = async || {
+            let (status, body) = post(&state, "/api/v1/nodes/prod1/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            agent.runs()
+        };
+
+        assert!(converge().await.is_empty(), "the agent cannot pin a key");
+
+        state.node_states.record_known_roles(
+            "prod1",
+            KnownRoles {
+                capabilities: vec![orbit_proto::HUB_KEY_PIN_CAPABILITY.into()],
+                ..KnownRoles::default()
+            },
+        );
+        let runs = converge().await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].kind, orbit_proto::action::NODE_CONVERGE);
+        assert_eq!(runs[0].params["roles"], json!([]));
+        assert_eq!(runs[0].params["hub_public_key"], key);
+
+        beat.hub_public_key = Some(key);
+        state.presence.test_put(beat, Utc::now());
+        assert_eq!(converge().await.len(), 1, "the node pinned the key");
     }
 
     #[laravel::test(app = with_converge_agent)]

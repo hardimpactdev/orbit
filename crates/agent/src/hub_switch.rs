@@ -166,14 +166,26 @@ pub trait Endpoints {
 /// The variable of the bootstrap file that names the broker.
 pub const NATS_URL_VAR: &str = "ORBIT_NATS_URL";
 
-/// Writes `url` as `ORBIT_NATS_URL` into the `KEY=VALUE` bootstrap file at `path`, keeping every other line and the
-/// file's mode. The file is replaced whole and synced with its folder before this returns.
+/// Writes `url` as `ORBIT_NATS_URL` into the bootstrap file at `path` ([`persist_bootstrap_var`]).
 ///
 /// # Errors
 ///
 /// The file could not be read or published.
 pub fn persist_bootstrap_nats_url(path: &Path, url: &str) -> anyhow::Result<()> {
+    persist_bootstrap_var(path, NATS_URL_VAR, url)
+}
+
+/// Sets variable `name` in the `KEY=VALUE` bootstrap file at `path`, keeping every other line and the file's mode. The
+/// file is replaced whole and synced with its folder before this returns.
+///
+/// # Errors
+///
+/// The file could not be read or published.
+pub fn persist_bootstrap_var(path: &Path, name: &str, value: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
+    // A hub switch and an order that pins the Hub's key may write at once: neither may lose the other's line.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let (text, mode) = match std::fs::read_to_string(path) {
         Ok(text) => {
             let mode = std::fs::metadata(path)
@@ -186,15 +198,15 @@ pub fn persist_bootstrap_nats_url(path: &Path, url: &str) -> anyhow::Result<()> 
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
         Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
     };
-    let line = format!("{NATS_URL_VAR}={url}");
+    let line = format!("{name}={value}");
     let mut out = String::new();
     let mut written = false;
     for existing in text.lines() {
-        let names_url = existing
+        let names_it = existing
             .trim_start()
-            .strip_prefix(NATS_URL_VAR)
+            .strip_prefix(name)
             .is_some_and(|rest| rest.trim_start().starts_with('='));
-        if !names_url {
+        if !names_it {
             out.push_str(existing);
             out.push('\n');
         } else if !written {

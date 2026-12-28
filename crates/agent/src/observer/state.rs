@@ -1577,6 +1577,7 @@ mod tests {
             install: None,
             seal_key: "seal-pub".into(),
             ai_router_direct_ready: false,
+            hub_public_key: None,
         });
         let baseline = content(&state);
 
@@ -1602,6 +1603,11 @@ mod tests {
             at: at("2026-12-20T00:05:00Z"),
         });
         assert_ne!(content(&state), baseline);
+
+        // So does the Hub key an order pinned: the Hub hears of it at once.
+        let unpinned = content(&state);
+        state.agent.as_mut().unwrap().hub_public_key = Some("A".repeat(43));
+        assert_ne!(content(&state), unpinned);
     }
 
     #[test]

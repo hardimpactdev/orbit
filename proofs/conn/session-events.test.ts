@@ -39,6 +39,13 @@ test(
         const patch = (section: string, version: number, value: object) => ({ sections: { [section]: { version, value } } });
         const hidden = { schema: 1, threads: [] };
         expect(ok("PATCH", at, patch("sidebarHiddenThreads", 0, hidden)).data.sections.sidebarHiddenThreads.version).toBe(1);
+        const tabs = (url: string) => ({
+          schema: 1,
+          threads: [{ environmentId: "proof", threadId: "t1", tabs: [{ id: "page", kind: "browser", destination: { type: "url", url } }], selected: "page" }],
+        });
+        const page = tabs("https://app.example.test/?tab=open");
+        expect(ok("PATCH", at, patch("threadTabs", 0, page)).data.settings.threadTabs).toEqual(page);
+        const secret = patch("threadTabs", 1, tabs("https://app.example.test/?token=synthetic-marker"));
         project("proof-panels", { type: "generic" });
         const panels = (url: string) => ({ schema: 2, items: [{ id: "tasks", driver: "orbit", name: "Tasks", orbitProject: "proof-panels", dev: { node: "gateway", path: "/srv/workspace/tasks", url } }] });
         const local = panels("http://localhost:5173/"), secure = panels("https://tasks-status-icons.orbit.example/__orbit/vite/");
@@ -48,12 +55,14 @@ test(
           [
             [409, "conn.settings_version_conflict", "PATCH", at, patch("sidebarHiddenThreads", 0, hidden)],
             [422, "validation.failed", "PATCH", at, remote],
+            [422, "validation.failed", "PATCH", at, secret],
             [404, "not_found", "GET", profiles + "/no-such-profile/settings"],
             [422, "validation.failed", "POST", profiles, { name: "" }],
           ],
           () => ok("GET", at).data,
         );
         expect(Object.keys(JSON.parse(request(w, at, "PATCH", remote).text).error.details)).toEqual(["sections.panels.value.items.0.dev.url"]);
+        expect(request(w, at, "PATCH", secret).text).not.toContain("synthetic-marker");
         expect(ok("PATCH", at, patch("panels", 1, secure)).data.sections.panels.version).toBe(2);
         expect(ok("GET", at).data.settings.panels).toEqual(secure);
       });

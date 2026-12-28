@@ -41,6 +41,7 @@ pub fn tool_manager_list(ctx: &Context, params: &Value) -> Result<Value, String>
 }
 
 use crate::executor::roles;
+use orbit_agent::lane::HubKey;
 use orbit_agent_tools::agent_install::{self, Health, runtime};
 
 /// What every heartbeat and node state report carries about the agent itself; read once at start.
@@ -55,6 +56,8 @@ pub struct Facts {
     /// The public half of the node's seal key.
     seal_key: String,
     direct: DirectReady,
+    /// The Hub's public key this node pinned. An order may pin it while the agent runs, so every report reads it anew.
+    hub_key: HubKey,
 }
 
 impl Facts {
@@ -64,6 +67,7 @@ impl Facts {
         settings: &roles::Settings,
         seal_key: String,
         direct: DirectReady,
+        hub_key: HubKey,
     ) -> Self {
         let exe = Path::new(&settings.agent.path);
         let root = PathBuf::from(settings.agent_folder());
@@ -75,6 +79,7 @@ impl Facts {
             sha256: runtime::sha256_file(exe).ok(),
             seal_key,
             direct,
+            hub_key,
         }
     }
 
@@ -92,6 +97,7 @@ impl Facts {
             install,
             seal_key: self.seal_key.clone(),
             ai_router_direct_ready: settled && self.direct.get(),
+            hub_public_key: self.hub_key.text(),
         }
     }
 
@@ -122,6 +128,7 @@ impl Facts {
             install: agent.install,
             seal_key: agent.seal_key,
             ai_router_direct_ready: agent.ai_router_direct_ready,
+            hub_public_key: agent.hub_public_key,
         }
     }
 }
@@ -210,6 +217,7 @@ mod tests {
             sha256: Some("b".repeat(64)),
             seal_key: "seal-pub".into(),
             direct: DirectReady::new(std::sync::Arc::default()),
+            hub_key: HubKey::default(),
         };
         (facts, record)
     }
@@ -278,6 +286,13 @@ mod tests {
         assert_eq!(state.install, Some(record));
         assert_eq!(state.seal_key, hb.seal_key);
         assert!(!state.ai_router_direct_ready && !hb.ai_router_direct_ready);
+        assert_eq!((state.hub_public_key, hb.hub_public_key), (None, None));
+
+        // A key an order pins while the agent runs is in the next report of both.
+        let key = "A".repeat(43);
+        facts.hub_key.pin(&key, |_| Ok(())).unwrap();
+        assert_eq!(facts.agent_state().hub_public_key.as_ref(), Some(&key));
+        assert_eq!(facts.heartbeat().hub_public_key, Some(key));
     }
 
     #[test]

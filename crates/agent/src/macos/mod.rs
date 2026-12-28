@@ -197,6 +197,7 @@ impl AgentFacts {
             install,
             seal_key: seal_key.to_owned(),
             ai_router_direct_ready: settled && ai_forwarder::direct_ready(),
+            hub_public_key: None,
         }
     }
 
@@ -218,6 +219,7 @@ impl AgentFacts {
             install: agent.install,
             seal_key: agent.seal_key,
             ai_router_direct_ready: agent.ai_router_direct_ready,
+            hub_public_key: agent.hub_public_key,
         }
     }
 }

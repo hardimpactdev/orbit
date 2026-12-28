@@ -15,6 +15,8 @@ testkit = []
 # The Hub's typed operations and models (`gen` stays off: no generator crates).
 conn-hub-api.workspace = true
 conn-contract.workspace = true
+# The merge of shared thread tabs (`profile/thread_tabs.rs`).
+conn-state.workspace = true
 orbit-github-pr.workspace = true
 futures.workspace = true
 indexmap = { version = "2", features = ["serde"] }

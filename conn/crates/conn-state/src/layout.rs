@@ -25,6 +25,8 @@ pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
 /// Catalog id of the Mission Control add-on (the Orbit panel registry's `"orbit"` panel). It
 /// holds the Tasks board, task pages and insights and keeps their `K` shortcut.
 pub const MISSION_CONTROL_ADDON_ID: &str = "orbit";
+/// Catalog id of the bundled Pull request add-on, whose surface is [`RightPanelTab::PullRequests`].
+pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
 /// Id of the retired Tasks add-on. Saved `"tasks"` and `"addon:tasks-addon"` tabs decode to it
 /// so older layouts still load; the desktop drops such tabs when it restores them.
 pub const RETIRED_TASKS_ADDON_ID: &str = "tasks-addon";

@@ -20,6 +20,7 @@ pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
 pub mod apt_repository;
+pub mod bulk;
 pub mod cluster;
 pub mod conn;
 pub mod create_failure;
@@ -226,9 +227,19 @@ pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 /// the present ones.
 pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 
+/// The agent pins the Hub's public key an order carries ([`bulk::HUB_KEY_PARAM`]) and reports the pinned one
+/// ([`state::AgentState::hub_public_key`]). It tells an agent that has pinned none yet from one that cannot.
+pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, PRESENT_NAMES_CAPABILITY];
+pub const CAPABILITIES: &[&str] = &[
+    DNS_CONVERGE_CAPABILITY,
+    PRESENT_NAMES_CAPABILITY,
+    // The macOS agent pins no key yet, so it does not say it does.
+    #[cfg(not(target_os = "macos"))]
+    HUB_KEY_PIN_CAPABILITY,
+];
 
 /// The role of the Hub's own node.
 pub const HUB_ROLE: &str = "hub";
@@ -1477,6 +1488,10 @@ pub struct Heartbeat {
     /// a router to use it with. False from an agent that does not report it, which uses the Hub's relay.
     #[serde(default)]
     pub ai_router_direct_ready: bool,
+    /// The Hub's ed25519 public key the agent pinned ([`bulk::HUB_KEY_VAR`]), unpadded base64url. `None` when it has
+    /// pinned none yet, or is from before it could ([`HUB_KEY_PIN_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_public_key: Option<String>,
 }
 
 /// How the last swap of the agent Tool went. The swap writes it; every heartbeat carries it.
@@ -1941,6 +1956,7 @@ mod tests {
             }),
             seal_key: seal::SealKey::generate().public(),
             ai_router_direct_ready: true,
+            hub_public_key: Some("A".repeat(43)),
         };
         let back: Heartbeat = serde_json::from_slice(&serde_json::to_vec(&hb).unwrap()).unwrap();
         assert_eq!(hb, back);
@@ -1965,6 +1981,7 @@ mod tests {
             !hb.ai_router_direct_ready,
             "an earlier agent uses the relay"
         );
+        assert_eq!(hb.hub_public_key, None);
     }
 
     #[test]
