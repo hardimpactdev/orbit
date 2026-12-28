@@ -217,8 +217,8 @@ async fn read_through(stream: &mut TcpStream, end: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-/// The standalone door of a Mac that just started, beside a Hub at `437e9493`: its recorded documents name no origin and
-/// tag the clone as guarded, so the Hub's address comes from the internet policy the agent keeps in the same directory.
+/// The standalone door of a Mac that just started, beside a Hub at `60f6ad36`. Until that Hub names its origin, its address
+/// comes from the internet policy the agent keeps in the same directory.
 #[tokio::test]
 async fn proxy_job_cold_start_beside_the_previous_hub_keeps_direct_models_and_annotations() {
     let (router, hub, next) = (
@@ -235,7 +235,10 @@ async fn proxy_job_cold_start_beside_the_previous_hub_keeps_direct_models_and_an
     fs::write(dir.join("egress.json"), policy.to_string()).unwrap();
 
     let access = Arc::<Access>::default();
-    assert!(access.replace(testing::previous_state(router.address), &testing::open));
+    assert!(access.replace(
+        testing::previous_state(router.address, None),
+        &testing::open
+    ));
     let checks = Checks {
         credentials: Hub,
         upstreams: Arc::clone(&access),
@@ -254,13 +257,11 @@ async fn proxy_job_cold_start_beside_the_previous_hub_keeps_direct_models_and_an
 
     testing::model(address, 'A', &router).await;
     testing::annotation(address, 'A', &hub, PROOF_VALUE).await;
-    // The job of the previous release runs beside this agent until its replacement is ready. It knows no origin of its own.
-    let state = testing::ask(&dir.join(CHECKS), serde_json::json!("State")).await;
-    assert_eq!(state[0], true);
-    assert_eq!(state[1]["origin"], hub.address.to_string());
-    let mut upgraded = testing::previous_state(router.address);
-    upgraded.origin = Some(next.address);
-    access.replace(upgraded, &testing::open);
+    // The job of the previous release runs beside this agent until its replacement is ready.
+    let previous = testing::PreviousDoor(dir.join(CHECKS));
+    assert_eq!(previous.state().await, (true, Some(hub.address)));
+    let named = testing::previous_state(router.address, Some(next.address));
+    access.replace(named, &testing::open);
     testing::annotation(address, 'A', &next, PROOF_VALUE).await;
     assert!(access.apply(testing::previous_issued(), &testing::open));
     testing::model(address, 'B', &router).await;

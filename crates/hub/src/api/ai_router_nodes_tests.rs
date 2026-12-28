@@ -12,8 +12,8 @@
 //!   state;
 //! - a destroy ends the Instance's access on its node as soon as it is accepted, also beside a Hub at `437e9493`, which only
 //!   says that an Instance changed;
-//! - an agent at `437e9493` still gets every message it cannot do without: no credential is guarded, its guard snapshot is
-//!   empty and its guard check answers `Allow`.
+//! - an agent at `60f6ad36` still gets every message it cannot do without, a node of this release reads what a Hub at
+//!   `60f6ad36` sends, and nobody answers a guard request.
 //!
 //! The live tests need a `nats-server`: run them with `ORBIT_TEST_NATS_SERVER` set and `--ignored`.
 
@@ -736,11 +736,7 @@ async fn a_nodes_state_follows_its_instances_credentials(app: Application) {
         panic!("{decision:?}");
     };
     let listed = state().await;
-    let held = &listed.credentials[&task];
-    assert_eq!(
-        (held.digest.clone(), held.guarded),
-        (credential.digest(), false)
-    );
+    assert_eq!(listed.credentials[&task].digest, credential.digest());
     assert_eq!(listed.unissued, [(legacy, false)].into());
     assert!(
         !serde_json::to_string(&listed)
@@ -2096,53 +2092,80 @@ async fn live_nats_only_a_change_for_every_node_has_them_all_ask_again() {
         .await;
 }
 
-/// What an agent at `437e9493` decodes, field by field: it has no default for `guarded`.
+/// What an agent at `60f6ad36` decodes, field by field. It has a default for the guard of a held credential and none for
+/// that of an answer to its own request.
 mod previous_agent {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        net::SocketAddr,
+    };
 
     #[derive(serde::Deserialize)]
-    pub(super) struct HeldCredential {
+    pub(super) struct Held {
         pub(super) digest: String,
-        pub(super) guarded: bool,
     }
 
     #[derive(serde::Deserialize)]
     pub(super) struct AccessState {
-        pub(super) router: Option<serde_json::Value>,
+        pub(super) version: orbit_ai_forwarder::AccessVersion,
+        #[serde(default)]
+        pub(super) origin: Option<SocketAddr>,
+        pub(super) router: Option<orbit_ai_forwarder::SealedRouter>,
         pub(super) router_pending: bool,
-        pub(super) credentials: BTreeMap<i64, HeldCredential>,
-        pub(super) instances: Vec<i64>,
+        pub(super) credentials: BTreeMap<i64, Held>,
+        #[serde(default)]
+        pub(super) unissued: BTreeMap<i64, bool>,
+        pub(super) instances: BTreeSet<i64>,
     }
 
     #[derive(serde::Deserialize)]
     pub(super) struct AccessUpdate {
+        pub(super) version: orbit_ai_forwarder::AccessVersion,
         pub(super) change: AccessChange,
     }
 
     #[derive(serde::Deserialize)]
     #[serde(tag = "change", rename_all = "snake_case")]
     pub(super) enum AccessChange {
+        Router {},
+        Issued { instance_id: i64, credential: Held },
+        Revoked { instance_id: i64 },
+        Resync,
+    }
+
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    #[serde(tag = "decision", rename_all = "snake_case")]
+    pub(super) enum CredentialDecision {
         Issued {
             instance_id: i64,
-            credential: HeldCredential,
+            credential: String,
+            guarded: bool,
         },
-        Router {},
-        Tagged {},
-        Revoked {},
-        Resync,
+        Verified {
+            instance_id: i64,
+            guarded: bool,
+        },
+        Unissued {
+            instance_id: i64,
+            guarded: bool,
+        },
+        Revoked,
+        Unknown,
+        InstanceDenied,
+        Unavailable,
     }
 }
 
-/// An agent at `437e9493` beside this Hub, for a restricted task Instance that an earlier Hub guarded with a list no model
-/// is on. It asks for its state, a guard snapshot and a guard decision before each model request, and none may stop it.
+/// An agent at `60f6ad36` beside this Hub, for a restricted task Instance that an earlier Hub guarded. It learns that the
+/// node forwards models, and reads each answer, update and state. Nobody answers a guard request, and the Hub leaves the
+/// earlier Hub's guard record alone.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_an_agent_of_the_previous_release_keeps_its_models() {
-    use futures::StreamExt as _;
+async fn live_nats_an_agent_of_the_previous_release_keeps_its_models_without_any_guard() {
     use orbit_ai_forwarder::{
-        GuardStore, Snapshot, TaskGuard, TaskGuardClient, TaskGuardDecision, access_subject,
-        activation_subject, snapshot_subject,
+        CredentialRequest, access_subject, activation_subject, credential_subject,
     };
+    use previous_agent::{AccessChange as Change, CredentialDecision as Decision};
 
     let nats_key = KeyPair::new_user();
     let live = Live::start(&[("first", &nats_key)]).await;
@@ -2163,15 +2186,11 @@ async fn live_nats_an_agent_of_the_previous_release_keeps_its_models() {
     app.scope(async || {
         node("first", "10.44.0.41").await;
         credentials("first", &nats_key).await;
-        let task =
-            orbit_hub_test_support::instance_on("first", "task", "laravel-app", "active").await;
-        db::instances::restrict_guest(task).await.unwrap();
-        let guard = TaskGuard {
-            allowed_models: Default::default(),
-            max_requests: Some(0),
+        let instance = async |name: &str| {
+            orbit_hub_test_support::instance_on("first", name, "laravel-app", "active").await
         };
-        let store = GuardStore::open(live.hub.clone(), PREFIX).await.unwrap();
-        store.write_task(task, guard).await.unwrap();
+        let (task, fresh) = (instance("task").await, instance("fresh").await);
+        db::instances::restrict_guest(task).await.unwrap();
         db::sql("INSERT INTO ai_router_guarded_instances (instance_id) VALUES (?1)")
             .unwrap()
             .bind(task)
@@ -2190,82 +2209,113 @@ async fn live_nats_an_agent_of_the_previous_release_keeps_its_models() {
             .request("$JS.API.INFO", Default::default())
             .await
             .unwrap();
-        let ask = async |subject: String| {
-            let reply = tokio::time::timeout(LIMIT, agent.request(subject, Default::default()));
+        let ask = async |subject: String, payload: Vec<u8>| {
+            let reply = tokio::time::timeout(LIMIT, agent.request(subject, payload.into()));
             reply.await.unwrap().unwrap().payload
         };
-        ask(activation_subject(PREFIX, "first")).await;
-
-        // The credential reaches it as an update first.
-        let client = CredentialClient::new(agent.clone(), PREFIX, "first");
-        let CredentialDecision::Issued {
-            credential,
-            guarded: false,
-            ..
-        } = client.fetch(task).await
-        else {
-            panic!("no unguarded credential");
+        let decide = async |request: CredentialRequest| {
+            let request = serde_json::to_vec(&request).unwrap();
+            let answer = ask(credential_subject(PREFIX, "first"), request).await;
+            serde_json::from_slice::<Decision>(&answer).unwrap()
         };
-        let issued = loop {
+        let mut change = async || {
             let message = tokio::time::timeout(LIMIT, updates.next()).await;
             let payload = message.unwrap().unwrap().payload;
-            let update: previous_agent::AccessUpdate = serde_json::from_slice(&payload).unwrap();
-            if let previous_agent::AccessChange::Issued {
-                instance_id,
-                credential,
-            } = update.change
-            {
-                assert_eq!(instance_id, task);
-                break credential;
+            serde_json::from_slice::<previous_agent::AccessUpdate>(&payload).unwrap()
+        };
+        // Any answer says that the node forwards models.
+        let active = ask(activation_subject(PREFIX, "first"), Vec::new()).await;
+        assert!(active.is_empty());
+
+        // The credential reaches it as an update first.
+        let unknown = InstanceCredential::new(format!("instance-{fresh}.{}", "A".repeat(43)));
+        let unissued = Decision::Unissued {
+            instance_id: fresh,
+            guarded: false,
+        };
+        let verify = CredentialRequest::Verify {
+            credential: unknown,
+        };
+        assert_eq!(decide(verify).await, unissued);
+        let decision = decide(CredentialRequest::Fetch { instance_id: task }).await;
+        let Decision::Issued {
+            instance_id,
+            credential,
+            guarded: false,
+        } = decision
+        else {
+            panic!("{decision:?}");
+        };
+        assert_eq!(instance_id, task);
+        let credential = InstanceCredential::new(credential);
+        let update = loop {
+            let update = change().await;
+            if !matches!(update.change, Change::Router {} | Change::Resync) {
+                break update;
             }
         };
-        assert_eq!(
-            (issued.digest, issued.guarded),
-            (credential.digest(), false)
+        assert!(
+            matches!(update.change, Change::Issued { instance_id, credential: held }
+            if instance_id == task && held.digest == credential.digest())
         );
 
         // Then in its complete state, also when the record still carries the old tag.
         sql("UPDATE ai_router_instance_credentials SET guarded = 1").await;
-        let payload = ask(access_subject(PREFIX, "first")).await;
+        let verify = || CredentialRequest::Verify {
+            credential: credential.clone(),
+        };
+        let verified = Decision::Verified {
+            instance_id: task,
+            guarded: false,
+        };
+        assert_eq!(decide(verify()).await, verified);
+        let payload = ask(access_subject(PREFIX, "first"), Vec::new()).await;
         let state: previous_agent::AccessState = serde_json::from_slice(&payload).unwrap();
-        assert!(state.router.is_some() || state.router_pending);
-        assert_eq!(state.instances, [task]);
-        let held = &state.credentials[&task];
-        assert_eq!((&held.digest, held.guarded), (&credential.digest(), false));
-        // This release's agent reads the Hub's address there too.
-        let state: AccessState = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(state.version.hub, update.version.hub);
+        assert!(state.version.revision > update.version.revision);
         assert_eq!(state.origin, Some(origin));
+        assert!(state.router.is_some_and(|router| router.url == url) || state.router_pending);
+        assert_eq!(state.instances, [task, fresh].into());
+        assert_eq!(state.credentials.len(), 1);
+        assert_eq!(state.credentials[&task].digest, credential.digest());
+        assert!(state.unissued.is_empty(), "only a Mac has placeholders");
 
-        let snapshot: Snapshot =
-            serde_json::from_slice(&ask(snapshot_subject(PREFIX, "first")).await).unwrap();
-        assert_eq!(snapshot.origin, Some(origin));
-        assert!(snapshot.hub_credentials);
-        assert!(snapshot.guards.models.is_empty() && snapshot.guards.guarded.is_empty());
-
-        let guards = TaskGuardClient::new(agent.clone(), PREFIX, "first");
-        let container = format!("instance-{task}");
-        for model in [Some("any-model"), None] {
-            let decision = guards.check(&container, model).await;
-            assert_eq!(decision, TaskGuardDecision::Allow, "{model:?}");
+        // The Hub serves no guard, and keeps none at the broker.
+        for guard in ["guards", "task_guard"] {
+            let subject = format!("{PREFIX}.agent.first.ai_router_{guard}");
+            let error = live.hub.request(subject, Default::default()).await;
+            let kind = error.unwrap_err().kind();
+            assert_eq!(kind, async_nats::RequestErrorKind::NoResponders, "{guard}");
         }
-        // A destroy still ends it, and takes the old guard along.
-        db::instances::set_status(task, "destroying", Utc::now())
+        let mut streams = async_nats::jetstream::new(live.hub.clone()).stream_names();
+        while let Some(stream) = streams.next().await {
+            let stream = stream.unwrap();
+            assert!(!stream.contains("guard"), "{stream}");
+        }
+
+        // A destroy still ends the access, and leaves the earlier Hub's record alone.
+        teardown(task).await;
+        let revoked = loop {
+            if let Change::Revoked { instance_id } = change().await.change {
+                break instance_id;
+            }
+        };
+        assert_eq!(revoked, task);
+        assert_eq!(decide(verify()).await, Decision::Revoked);
+        let fetch = CredentialRequest::Fetch { instance_id: task };
+        assert_eq!(decide(fetch).await, Decision::Revoked);
+        let marked = db::sql("SELECT count(*) FROM ai_router_guarded_instances")
+            .unwrap()
+            .scalar::<i64>()
             .await
             .unwrap();
-        let decision = guards.check(&container, Some("any-model")).await;
-        assert_eq!(decision, TaskGuardDecision::InstanceDenied);
-        teardown(task).await;
-        assert!(store.read_task(task).await.unwrap().is_none());
-        assert_eq!(
-            client.check(&credential).await,
-            CredentialDecision::InstanceDenied
-        );
+        assert_eq!(marked, Some(1));
     })
     .await;
 }
 
-/// A Hub at `437e9493`, played back from what it sent, answers a node of this release once and goes away while the broker
-/// stays up. The node keeps sending models straight to the router, however often it asks in vain. What the Hub says when it
+/// A Hub at `60f6ad36`, played back from what it sent, answers a node of this release once, replaces a credential and goes
+/// away while the broker stays up. The node keeps sending models straight to the router, however often it asks in vain. What the Hub says when it
 /// is back counts at once.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
@@ -2288,11 +2338,20 @@ async fn live_nats_a_node_keeps_its_way_to_the_router_while_the_hub_is_away() {
         hub.publish(reply, state.into()).await.unwrap();
     };
     let recorded =
-        include_str!("../../../ai-forwarder/testdata/437e9493/access-state.json").to_owned();
+        include_str!("../../../ai-forwarder/testdata/60f6ad36/access-state.json").to_owned();
     answer(&mut requests, recorded.clone()).await;
-    let key = InstanceCredential::new(format!("instance-7.{}", "A".repeat(43)));
-    until("the recorded state", || node.admits(&key)).await;
-    assert_eq!(node.access.origin(), None);
+    let [first, key] =
+        ["A", "B"].map(|c| InstanceCredential::new(format!("instance-7.{}", c.repeat(43))));
+    until("the recorded state", || node.admits(&first)).await;
+    let origin = Some("10.44.0.1:8080".parse().unwrap());
+    assert_eq!(node.access.origin(), origin);
+    let issued = include_str!("../../../ai-forwarder/testdata/60f6ad36/access-issued.json");
+    hub.publish(access_updates(PREFIX, "first"), issued.into())
+        .await
+        .unwrap();
+    until("the recorded update", || node.admits(&key)).await;
+    let unknown = Upstream::Refused(CredentialDecision::Unknown);
+    assert_eq!(node.upstream(&first), unknown);
 
     requests.unsubscribe().await.unwrap();
     hub.publish(access_changed(PREFIX), "".into())

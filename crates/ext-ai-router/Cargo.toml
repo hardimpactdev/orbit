@@ -11,7 +11,7 @@ test-fixtures = ["orbit-hub-core/test-fixtures"]
 
 [dependencies]
 orbit-hub-core = { path = "../hub-core" }
-orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
+orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }

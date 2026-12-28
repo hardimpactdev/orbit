@@ -3,6 +3,7 @@
     "hub": "00000000-0000-0000-0000-000000000001",
     "revision": 1
   },
+  "origin": "10.44.0.1:8080",
   "router": {
     "url": "https://router.test",
     "sealed_key": "sealed:node-secret"
@@ -11,7 +12,7 @@
   "credentials": {
     "7": {
       "digest": "OSSRLTiwC6EUAJAsI0bVG_V8QZcKcl81OZseElc3iNc",
-      "guarded": true
+      "guarded": false
     }
   },
   "instances": [

@@ -21,7 +21,7 @@ orbit-github-api = { path = "../github-api" }
 orbit-hub-tools = { path = "../hub-tools" }
 orbit-hub-nodes = { path = "../hub-nodes" }
 orbit-hub-instances = { path = "../hub-instances" }
-orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
+orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-proto = { path = "../proto", features = ["macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-broker-inspect = { path = "../broker-inspect" }

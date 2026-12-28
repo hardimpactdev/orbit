@@ -9,21 +9,17 @@
 //! The Instance's node checks model requests against its own copy of the active credentials' digests. Every change here
 //! updates that copy at once ([`crate::node_access`]).
 //!
-//! No credential is guarded any more. Agents of the previous release still need the word in every message, so it is always
-//! [`UNGUARDED`]. This Hub reads the `guarded` column nowhere. A Hub of the previous release does, so this one leaves it as
-//! that Hub expects it when it stops ([`InstanceCredentials::hand_back`]).
+//! No credential is guarded any more. Agents of the previous release still need the word in every answer to them, so it is
+//! always [`UNGUARDED`]. The Hub reads the `guarded` column and the `ai_router_guarded_instances` table nowhere.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::crypt::Encrypted;
 use orbit_ai_forwarder::{AccessState, CredentialDecision, HeldCredential, InstanceCredential};
 use orbit_extension::{Host, HostResult, InstanceFacts, NodeFacts, Refusal};
 
-use crate::{
-    node_access::{self, Issue},
-    task_guard::{lock_key, writable_instance},
-};
+use crate::node_access::{self, Issue};
 
-/// What every message says about an Instance's guard.
+/// What every answer says about an Instance's guard.
 const UNGUARDED: bool = false;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -90,11 +86,7 @@ impl InstanceCredentials {
                 continue;
             }
             if let Some(digest) = digest {
-                let credential = HeldCredential {
-                    digest,
-                    guarded: UNGUARDED,
-                };
-                state.credentials.insert(id, credential);
+                state.credentials.insert(id, HeldCredential { digest });
             } else if node.platform == "macos" && never_issued {
                 state.unissued.insert(id, UNGUARDED);
             }
@@ -151,26 +143,6 @@ impl InstanceCredentials {
     pub async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
         let _lock = host.lock(crate::SLUG, &lock_key(id)).await?;
         revoke(host, id).await
-    }
-
-    /// Leaves the records as a Hub of the previous release checks them before each task turn: an Instance is guarded exactly
-    /// when it is restricted or has a task guard. This Hub stops before any other starts, so every way back to that Hub
-    /// passes through here: a rollback, a deploy of an older release and a switch back.
-    ///
-    /// # Errors
-    ///
-    /// Refuses when the records cannot be written.
-    pub(crate) async fn hand_back(host: &dyn Host) -> HostResult<()> {
-        const GUARDED: &str = "(EXISTS (SELECT 1 FROM instance_restricted_guests g WHERE g.instance_id = c.instance_id)
-             OR EXISTS (SELECT 1 FROM ai_router_guarded_instances g WHERE g.instance_id = c.instance_id))";
-        host.database()?
-            .query(laravel::db::AssertSqlSafe(format!(
-                "UPDATE ai_router_instance_credentials AS c SET guarded = {GUARDED} WHERE guarded <> {GUARDED}"
-            )))
-            .statement()
-            .await
-            .map_err(|_| unavailable())?;
-        Ok(())
     }
 
     /// Issues the Instance a new random credential, ending a revocation and replacing any earlier credential.
@@ -364,6 +336,33 @@ async fn read(host: &dyn Host, id: i64) -> HostResult<Option<Record>> {
     }))
 }
 
+/// Ends the credential of an Instance that is being destroyed.
+pub(crate) async fn teardown(id: i64) -> HostResult<()> {
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(|_| unavailable())?;
+    InstanceCredentials::revoke(&*host, id).await
+}
+
+/// The lock every change to an Instance's credential holds.
+pub(crate) fn lock_key(id: i64) -> String {
+    format!("instance-credential:{id}")
+}
+
+async fn writable_instance(host: &dyn Host, id: i64) -> HostResult<InstanceFacts> {
+    let instance = host
+        .instance(id)
+        .await?
+        .ok_or_else(|| Refusal::new(404, "resource.not_found", "The Instance was not found."))?;
+    if instance.production || !matches!(instance.status.as_str(), "creating" | "active") {
+        return Err(Refusal::conflict(
+            "ai_router.instance_unavailable",
+            "A credential requires an active or creating development Instance.",
+        ));
+    }
+    Ok(instance)
+}
+
 /// A development Instance served by `node`. Production Instances never reach models through a forwarder.
 fn serves(instance: &InstanceFacts, node: &str) -> bool {
     !instance.production && instance.node == node && instance.status != "destroying"
@@ -373,7 +372,6 @@ fn serves(instance: &InstanceFacts, node: &str) -> bool {
 fn held(credential: &InstanceCredential) -> HeldCredential {
     HeldCredential {
         digest: credential.digest(),
-        guarded: UNGUARDED,
     }
 }
 
@@ -411,7 +409,7 @@ async fn issue(host: &dyn Host, instance: &InstanceFacts) -> HostResult<Instance
 }
 
 /// Records the revocation and tells the Instance's node. Called with the Instance's lock held.
-pub(crate) async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
+async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
     host.database()?
         .query(laravel::db::AssertSqlSafe(format!(
             "INSERT INTO ai_router_instance_credentials (instance_id, revoked_at, updated_at)

@@ -1,17 +1,11 @@
-//! Bridge-side model, annotation and device forwarding, a node's own access to the AI router, and the guard messages the
-//! Hub still answers for agents of the previous release.
+//! Bridge-side model, annotation and device forwarding, and a node's own access to the AI router.
 
 mod access;
 mod credential;
 mod devices;
 mod files;
 mod http;
-#[cfg(feature = "guard-store")]
-mod store;
-mod task_guard;
 mod watch;
-
-use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac as _};
@@ -19,7 +13,6 @@ use hyper::{
     HeaderMap, Method, Uri,
     header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue},
 };
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 pub use access::{
@@ -39,11 +32,6 @@ pub use files::{
     is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
 };
 pub use http::{BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment};
-#[cfg(feature = "guard-store")]
-pub use store::GuardStore;
-pub use task_guard::{
-    TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest, task_guard_subject,
-};
 pub use watch::{
     Connection, PermissionRefresh, connection_options, follow_access, track_connection,
 };
@@ -52,21 +40,6 @@ pub use watch::{
 pub const PORT: u16 = 8319;
 /// Authentication header set only by the node forwarder.
 pub const NODE_PROOF: &str = "x-orbit-model-forwarder";
-
-/// The Hub-owned guards bucket.
-pub fn bucket(prefix: &str) -> String {
-    format!("{prefix}_ai_router_guards")
-}
-
-/// The live KV subject for a node or wildcard.
-pub fn guard_subject(prefix: &str, node: &str) -> String {
-    format!("$KV.{}.{node}", bucket(prefix))
-}
-
-/// The Core NATS subject for a node's initial guard snapshot.
-pub fn snapshot_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.ai_router_guards")
-}
 
 /// The Core NATS subject that reports whether model forwarding is active.
 pub fn activation_subject(prefix: &str, node: &str) -> String {
@@ -92,33 +65,6 @@ pub fn access_updates(prefix: &str, node: &str) -> String {
 /// changed.
 pub fn access_changed(prefix: &str) -> String {
     format!("{prefix}.model_access.changed")
-}
-
-/// A full replacement of the policies for one node, with a monotonically increasing revision.
-/// Keys are container identities. An absent policy allows all models, and an empty set denies all.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Guards {
-    /// Revision assigned by the Hub when it stores the replacement.
-    pub revision: u64,
-    /// Exact model IDs each restricted development Instance or task container can use.
-    pub models: BTreeMap<String, BTreeSet<String>>,
-    /// Containers the Hub tagged as guarded: each must pass its task guard, and never sees an unfiltered model list.
-    /// An untagged container without a policy is an unrestricted development or feature Instance and keeps every
-    /// model. A replacement carries the whole set, so a removed tag leaves with the next revision.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub guarded: BTreeSet<String>,
-}
-
-/// The bootstrap reply for an agent of the previous release. The origin and policy contain no upstream credential.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// The Hub serves Instance credential requests for this node.
-    #[serde(default)]
-    pub hub_credentials: bool,
-    /// The Hub's private HTTP origin. None until the Hub has a serving address.
-    pub origin: Option<std::net::SocketAddr>,
-    /// Current policy for the requesting node.
-    pub guards: Guards,
 }
 
 fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
