@@ -61,7 +61,7 @@ fn checks(listener: UnixListener, hub: SocketAddr) -> tokio::task::JoinHandle<an
     let checks = Checks {
         credentials: Hub,
         upstreams: Node(hub),
-        origin: move || Some(hub),
+        origin: move || std::future::ready(Some(hub)),
         active: || std::future::ready(true),
     };
     tokio::spawn(checks.serve(listener))
@@ -239,10 +239,7 @@ async fn proxy_job_cold_start_beside_the_previous_hub_keeps_direct_models_and_an
     let checks = Checks {
         credentials: Hub,
         upstreams: Arc::clone(&access),
-        origin: {
-            let access = Arc::clone(&access);
-            move || access.origin()
-        },
+        origin: crate::proxy_checks::origin(Arc::clone(&access), dir.clone()),
         active: || std::future::ready(true),
     };
     tokio::spawn(checks.serve(listener));
@@ -257,12 +254,40 @@ async fn proxy_job_cold_start_beside_the_previous_hub_keeps_direct_models_and_an
 
     testing::model(address, 'A', &router).await;
     testing::annotation(address, 'A', &hub, PROOF_VALUE).await;
+    // The job of the previous release runs beside this agent until its replacement is ready. It knows no origin of its own.
+    let state = testing::ask(&dir.join(CHECKS), serde_json::json!("State")).await;
+    assert_eq!(state[0], true);
+    assert_eq!(state[1]["origin"], hub.address.to_string());
     let mut upgraded = testing::previous_state(router.address);
     upgraded.origin = Some(next.address);
     access.replace(upgraded, &testing::open);
     testing::annotation(address, 'A', &next, PROOF_VALUE).await;
     assert!(access.apply(testing::previous_issued(), &testing::open));
     testing::model(address, 'B', &router).await;
+}
+
+/// A rollback puts the previous agent back first, so this release's job runs beside it for a while.
+#[tokio::test]
+async fn proxy_job_serves_beside_an_agent_of_the_previous_release() {
+    let (router, hub) = (testing::Site::start().await, testing::Site::start().await);
+    let state = tempfile::tempdir().unwrap();
+    let clones = Clones::new();
+    clones.register(7, Some(GUEST));
+    let listener = prepare(state.path(), &clones, PROOF_VALUE).unwrap();
+    let url = format!("http://{}/router", router.address);
+    testing::previous_agent(listener, &url, "node-secret", Some(hub.address));
+    let dir = state.path().join("proxy");
+    let owners = dir.clone();
+    let door = services(&dir).unwrap().with_peer_identity(move |_| {
+        let owners = owners.clone();
+        Box::pin(async move { owner(&owners, GUEST).await })
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(door.serve(listener, |_| true));
+
+    testing::model(address, 'A', &router).await;
+    testing::annotation(address, 'A', &hub, PROOF_VALUE).await;
 }
 
 #[tokio::test]

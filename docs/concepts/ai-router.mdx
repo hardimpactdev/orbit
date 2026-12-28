@@ -116,7 +116,7 @@ The node calls the router itself, so it must be able to resolve and reach `clipr
 Each node that forwards models also holds the digests of its Instances' active credentials in memory. The Hub sends each new, replaced or revoked credential to the node at once, and the complete list each time the node connects. No model request needs the Hub, so agents keep working and streams continue while it restarts.
 
 - The node refuses a revoked credential itself.
-- A destroyed Instance is refused as soon as its node starts the destroy. If the destroy fails, the Instance stays refused until the node's agent restarts.
+- An Instance is refused as soon as its destroy is accepted, before the Hub withdraws its Routes. Responses that are already streaming continue. If the destroy fails before the node started it, the Instance gets its access back. If it fails later, the Instance stays refused until the node's agent restarts.
 - A node that loses its connection to the message broker drops the list and its router key, because it can no longer hear of a revocation. New model requests get `503 model_credentials_unavailable` until it reconnects. Responses that are already streaming continue.
 
 ### Forwarder refusals

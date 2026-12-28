@@ -21,6 +21,8 @@ use orbit_ai_forwarder::{CredentialDecision, CredentialRequest, Guards, Snapshot
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
 
+use crate::credentials::InstanceCredentials;
+
 /// Subscriptions for forwarding activation, and for the guard snapshots and checks of agents of the previous release.
 #[derive(Default)]
 pub(crate) struct GuardResponder {
@@ -88,7 +90,7 @@ async fn start_credentials(
 ) -> HostResult<()> {
     use laravel::context::Context;
     use laravel_core::context::Internals as _;
-    let mut credentials = NodeRequests::subscribe(
+    let credentials = NodeRequests::subscribe(
         nats,
         orbit_ai_forwarder::credential_subject(host.subject_prefix(), "*"),
     )
@@ -99,22 +101,48 @@ async fn start_credentials(
     // while the broker is offline, even with no model configuration.
     let shutting_down = Context::current().ok_or_else(guard_unavailable)?.shutdown();
     laravel::task::background(async move {
-        tokio::select! {
-            biased;
-            () = shutting_down => (),
-            () = credentials.serve(64, |request| {
-                let scope = if models_enabled.load(Ordering::Acquire) {
-                    CredentialScope::All
-                } else {
-                    CredentialScope::LinuxOnly
-                };
-                answer_credential(&*host, request, scope)
-            }) =>
-                orbit_hub_core::ready::fail("AI Router credential subscription", "the subscription ended"),
-        }
+        serve_credentials(&*host, credentials, models_enabled, shutting_down).await;
         Ok(())
-    }).map_err(|_| guard_unavailable())?;
+    })
+    .map_err(|_| guard_unavailable())?;
     Ok(())
+}
+
+/// Answers the nodes until the Hub stops. The last answer is recorded before the records are handed back
+/// ([`InstanceCredentials::hand_back`]), and none follows.
+pub(crate) async fn serve_credentials(
+    host: &dyn Host,
+    mut requests: NodeRequests,
+    models_enabled: Arc<AtomicBool>,
+    stop: impl Future<Output = ()>,
+) {
+    let stopped = AtomicBool::new(false);
+    let stop = async {
+        stop.await;
+        stopped.store(true, Ordering::Release);
+    };
+    requests
+        .serve_until(64, stop, |request| {
+            let scope = if models_enabled.load(Ordering::Acquire) {
+                CredentialScope::All
+            } else {
+                CredentialScope::LinuxOnly
+            };
+            answer_credential(host, request, scope)
+        })
+        .await;
+    if !stopped.load(Ordering::Acquire) {
+        orbit_hub_core::ready::fail(
+            "AI Router credential subscription",
+            "the subscription ended",
+        );
+    }
+    if let Err(error) = InstanceCredentials::hand_back(host).await {
+        tracing::error!(
+            code = error.code,
+            "a Hub of the previous release will refuse the turns of tasks this one started"
+        );
+    }
 }
 
 async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> HostResult<Worker> {
@@ -229,8 +257,6 @@ pub(super) async fn credential_decision(
     payload: &[u8],
     scope: CredentialScope,
 ) -> CredentialDecision {
-    use crate::credentials::InstanceCredentials;
-
     let result = match host.node(node).await {
         Ok(Some(facts))
             if facts.platform == "macos" && matches!(scope, CredentialScope::LinuxOnly) =>

@@ -678,19 +678,22 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
         )
     };
     let read = Arc::clone(&settings.address);
-    let checks = crate::proxy_checks::Checks {
-        credentials: credentials(),
-        upstreams: upstreams(),
-        origin: || ACCESS.origin(),
-        active: move || {
-            let address = Arc::clone(&read);
-            async move { clones.resolve_missing(move |id| address(id)).await }
-        },
+    let checks = |listener, policies| {
+        let checks = crate::proxy_checks::Checks {
+            credentials: credentials(),
+            upstreams: upstreams(),
+            origin: crate::proxy_checks::origin(Arc::clone(&ACCESS), policies),
+            active: move || {
+                let address = Arc::clone(&read);
+                async move { clones.resolve_missing(move |id| address(id)).await }
+            },
+        };
+        checks.serve(listener)
     };
     tokio::select! {
         result = access => result.context("the model access follower ended"),
         () = ready => anyhow::bail!("the model access state ended"),
-        result = super::proxy_job::manage(&settings.state, clones, &proof, |listener| checks.serve(listener), policy, fallback) => result,
+        result = super::proxy_job::manage(&settings.state, clones, &proof, checks, policy, fallback) => result,
     }
 }
 

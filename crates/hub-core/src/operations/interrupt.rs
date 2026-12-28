@@ -130,6 +130,7 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                     }
                 }
                 db::instances::set_status(id, db::instances::status::FAILED, now).await?;
+                crate::extensions::instance_removal_changed(id).await;
             }
         }
         kinds::INSTANCE_TRANSFER => {

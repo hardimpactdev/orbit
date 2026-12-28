@@ -564,6 +564,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Runs once an Instance's destroy is committed, before any step of it, and once a failed destroy left the Instance's
+    /// record. The record tells which. Runs outside the SQLite transaction, even while disabled.
+    fn instance_removal_changed(&self, _instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Cleans up extension-owned data after an Instance's container is removed and before its record is deleted.
     /// Runs outside the SQLite transaction, even while disabled. Cleanup must be safe to repeat.
     fn teardown_instance(&self, _instance_id: i64) -> BoxFuture<'_, HostResult<()>> {

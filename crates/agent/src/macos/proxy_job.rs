@@ -530,7 +530,7 @@ pub(super) async fn manage<F, P>(
     state: &Path,
     clones: &Clones,
     proof: &str,
-    checks: impl FnOnce(UnixListener) -> F,
+    checks: impl FnOnce(UnixListener, PathBuf) -> F,
     policy: impl FnOnce(PathBuf) -> P,
     fallback: impl Fn(&Path) -> anyhow::Result<Forwarder>,
 ) -> anyhow::Result<()>
@@ -553,7 +553,7 @@ where
             let job = Arc::new(job);
             let result = match storage.checks(proof) {
                 Ok(listener) => tokio::select! {
-                    result = checks(listener) => result,
+                    result = checks(listener, dir.to_owned()) => result,
                     result = supervise(job.clone(), clones, dir, &mut serving, &fallback) => result,
                 },
                 Err(error) => Err(error),

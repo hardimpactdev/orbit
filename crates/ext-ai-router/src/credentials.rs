@@ -10,7 +10,8 @@
 //! updates that copy at once ([`crate::node_access`]).
 //!
 //! No credential is guarded any more. Agents of the previous release still need the word in every message, so it is always
-//! [`UNGUARDED`]. The `guarded` column keeps what an earlier Hub wrote, and nothing reads it.
+//! [`UNGUARDED`]. This Hub reads the `guarded` column nowhere. A Hub of the previous release does, so this one leaves it as
+//! that Hub expects it when it stops ([`InstanceCredentials::hand_back`]).
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::crypt::Encrypted;
@@ -150,6 +151,26 @@ impl InstanceCredentials {
     pub async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
         let _lock = host.lock(crate::SLUG, &lock_key(id)).await?;
         revoke(host, id).await
+    }
+
+    /// Leaves the records as a Hub of the previous release checks them before each task turn: an Instance is guarded exactly
+    /// when it is restricted or has a task guard. This Hub stops before any other starts, so every way back to that Hub
+    /// passes through here: a rollback, a deploy of an older release and a switch back.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the records cannot be written.
+    pub(crate) async fn hand_back(host: &dyn Host) -> HostResult<()> {
+        const GUARDED: &str = "(EXISTS (SELECT 1 FROM instance_restricted_guests g WHERE g.instance_id = c.instance_id)
+             OR EXISTS (SELECT 1 FROM ai_router_guarded_instances g WHERE g.instance_id = c.instance_id))";
+        host.database()?
+            .query(laravel::db::AssertSqlSafe(format!(
+                "UPDATE ai_router_instance_credentials AS c SET guarded = {GUARDED} WHERE guarded <> {GUARDED}"
+            )))
+            .statement()
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(())
     }
 
     /// Issues the Instance a new random credential, ending a revocation and replacing any earlier credential.

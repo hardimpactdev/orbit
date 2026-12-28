@@ -110,6 +110,10 @@ impl Extension for AiRouter {
         route.http_only("ai-router:collector:snapshot");
     }
 
+    fn instance_removal_changed(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move { node_access::removal_changed(&*host().await?, instance_id).await })
+    }
+
     fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(task_guard::teardown(instance_id))
     }
@@ -165,6 +169,14 @@ impl Extension for AiRouter {
                 ))
             },
             reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
+            serve: |host, requests, stop| {
+                Box::pin(forwarding::serve_credentials(
+                    host,
+                    requests,
+                    std::sync::Arc::default(),
+                    stop,
+                ))
+            },
         });
     }
 

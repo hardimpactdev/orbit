@@ -35,7 +35,7 @@ use tokio::{
 use crate::{
     Config, credentials,
     executor::roles::{self, ai_forwarder::Activation},
-    proxy_checks::{Agent, Checks},
+    proxy_checks::{self, Agent, Checks},
 };
 
 fn socket_path(directory: &Path) -> PathBuf {
@@ -98,10 +98,10 @@ pub(crate) async fn run(
     let checks = Checks {
         credentials: CredentialClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
         upstreams: Arc::clone(&ctx.model_access),
-        origin: {
-            let access = Arc::clone(&ctx.model_access);
-            move || access.origin()
-        },
+        origin: proxy_checks::origin(
+            Arc::clone(&ctx.model_access),
+            crate::egress_policy::directory(&user),
+        ),
         active: move || std::future::ready(roles::ai_forwarder::enabled(&settings)),
     };
     let open = |sealed: &str| credentials::open_text(&seal, sealed);
@@ -398,10 +398,7 @@ mod tests {
         let checks = Checks {
             credentials: Hub,
             upstreams: Arc::clone(&access),
-            origin: {
-                let access = Arc::clone(&access);
-                move || access.origin()
-            },
+            origin: proxy_checks::origin(Arc::clone(&access), root.path().to_owned()),
             active: || std::future::ready(true),
         };
         tokio::spawn(checks.serve(UnixListener::bind(socket_path(&owners)).unwrap()));
@@ -425,5 +422,136 @@ mod tests {
         upgraded.origin = Some(next.address);
         access.replace(upgraded, &testing::open);
         annotation(door, 'A', &next, "signed").await;
+    }
+
+    /// The order of an agent update, with the `437e9493` proxy itself: the agent is replaced first and has to stay healthy
+    /// beside the proxy it found, and only then the proxy is replaced too. `ORBIT_TEST_PREVIOUS_AGENT` names an
+    /// `orbit-agent` built from that commit.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_PREVIOUS_AGENT"]
+    async fn the_previous_releases_proxy_serves_beside_this_agent_until_it_is_replaced() {
+        use std::os::fd::{AsRawFd as _, OwnedFd};
+
+        use crate::proxy_checks::testing::{self, Site, annotation, devices, model};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let binary = std::env::var_os("ORBIT_TEST_PREVIOUS_AGENT").unwrap();
+        let (router, hub) = (Site::start().await, Site::start().await);
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // No other proxy keeps its internet policy under this name, so the previous one finds none.
+        let owners = root.path().join("orbit-test-previous-proxy");
+        std::fs::create_dir(&owners).unwrap();
+        for (name, body) in [
+            ("owners.revision", "1"),
+            ("owners.json", r#"{"revision":1,"owners":{"127.0.0.1":7}}"#),
+            ("node.proof", "signed"),
+        ] {
+            std::fs::write(owners.join(name), body).unwrap();
+        }
+        let marker = std::fs::File::open(owners.join("owners.revision")).unwrap();
+        marker.try_lock().unwrap();
+        let policy = serde_json::json!({"revision":1,"origin":hub.address,"instances":{}});
+        std::fs::write(root.path().join("egress.json"), policy.to_string()).unwrap();
+
+        // The previous agent and its proxy, on listeners the next proxy takes over.
+        let previous = testing::previous_agent(
+            UnixListener::bind(socket_path(&owners)).unwrap(),
+            &format!("http://{}/router", slow.local_addr().unwrap()),
+            "node-secret",
+            Some(hub.address),
+        );
+        // The door's own address may only probe readiness, so the guest has another one.
+        let sockets = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.2:0").unwrap());
+        let [internet, door] = sockets
+            .each_ref()
+            .map(|socket| socket.local_addr().unwrap());
+        // `dup` leaves out CLOEXEC, so the child inherits these.
+        let inherited: [OwnedFd; 2] = sockets
+            .each_ref()
+            .map(|socket| rustix::io::dup(socket).unwrap());
+        let mut proxy = tokio::process::Command::new(binary)
+            .args([
+                "proxy",
+                "--listen",
+                &internet.to_string(),
+                "--cidr",
+                "127.0.0.0/8",
+            ])
+            .env(
+                "ORBIT_PROXY_FDS",
+                format!("{},{}", inherited[0].as_raw_fd(), inherited[1].as_raw_fd()),
+            )
+            .env("ORBIT_PROXY_SERVICES", door.to_string())
+            .env("ORBIT_PROXY_OWNER_DIR", &owners)
+            .env_remove("UPSTREAM_PROXY")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        drop(inherited);
+        annotation(door, 'A', &hub, "signed").await;
+
+        // An answer that outlives both replacements.
+        let mut guest = tokio::net::TcpStream::connect(door).await.unwrap();
+        let body = r#"{"model":"any-model"}"#;
+        let request = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            testing::key('A'),
+            body.len()
+        );
+        guest.write_all(request.as_bytes()).await.unwrap();
+        let (mut answering, _) = slow.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(body.as_bytes()) {
+            request.push(answering.read_u8().await.unwrap());
+        }
+        answering
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst")
+            .await
+            .unwrap();
+
+        // This agent replaces the socket, as `run` does.
+        let access = Arc::new(orbit_ai_forwarder::Access::default());
+        assert!(access.replace(testing::previous_state(router.address), &testing::open));
+        let checks = Checks {
+            credentials: Hub,
+            upstreams: Arc::clone(&access),
+            origin: proxy_checks::origin(Arc::clone(&access), root.path().to_owned()),
+            active: || std::future::ready(true),
+        };
+        let staged = root.path().join("checks");
+        let listener = UnixListener::bind(&staged).unwrap();
+        std::fs::rename(staged, socket_path(&owners)).unwrap();
+        previous.abort();
+        tokio::spawn(checks.serve(listener));
+        // The health window: the previous proxy still answers every new request.
+        model(door, 'A', &router).await;
+        annotation(door, 'A', &hub, "signed").await;
+        devices(door, 'A', &hub, "signed").await;
+        assert!(proxy.try_wait().unwrap().is_none());
+
+        // The next proxy takes the listeners, and the previous one only finishes what it has.
+        let mut config = orbit_proxy::Config::new(internet, "127.0.0.0/8".parse().unwrap());
+        config.owner_dir = owners;
+        config.policy_dir = root.path().to_owned();
+        let [_, socket] = sockets;
+        socket.set_nonblocking(true).unwrap();
+        let next = TcpListener::from_std(socket).unwrap();
+        tokio::spawn(services(&config).unwrap().serve(next, |_| true));
+        let pid = rustix::process::Pid::from_raw(proxy.id().unwrap() as i32).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::USR1).unwrap();
+        model(door, 'A', &router).await;
+        annotation(door, 'A', &hub, "signed").await;
+        assert!(proxy.try_wait().unwrap().is_none(), "it still has a stream");
+        answering.write_all(b"last").await.unwrap();
+        drop(answering);
+        let mut answer = String::new();
+        guest.read_to_string(&mut answer).await.unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 200") && answer.ends_with("firstlast"),
+            "{answer}"
+        );
+        let done = tokio::time::timeout(std::time::Duration::from_secs(10), proxy.wait()).await;
+        assert!(done.expect("the previous proxy ends").unwrap().success());
     }
 }

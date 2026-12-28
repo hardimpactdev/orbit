@@ -9,8 +9,8 @@ use std::{
 };
 
 use orbit_ai_forwarder::{
-    BridgeState, CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Router,
-    RouterKey, Upstream, Upstreams,
+    Access, BridgeState, CredentialDecision, CredentialVerifier, Guards, InstanceCredential,
+    Pending, Router, RouterKey, TaskGuardDecision, Upstream, Upstreams,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -19,21 +19,41 @@ use tokio::{
 };
 
 // The proxy cannot fetch or issue credentials, sign proofs, or send arbitrary
-// NATS requests. Only these three operations cross the local socket.
+// NATS requests. Only these operations cross the local socket.
+//
+// An update restarts the agent first and replaces the door only once the agent stayed healthy. A rollback has them the
+// other way around. So the doors and agents of this release and of `437e9493` read each other's answers.
 #[derive(Serialize, Deserialize)]
 enum Request {
     Verify(InstanceCredential),
-    /// Whether the node forwards models, and the Hub's origin as the agent heard it.
+    /// Whether the node forwards models, and the Hub's origin.
     State,
     /// Where a model request that presents this credential goes.
     Upstream(InstanceCredential),
+    /// A `437e9493` door asks this before each model request. The agent allows it itself: nothing is guarded any more.
+    Guard {},
+}
+
+/// The Hub's origin on the socket. A `437e9493` door reads the node's guard snapshot in its place, so it finds one without
+/// a rule beside it.
+#[derive(Serialize, Deserialize)]
+struct HubOrigin {
+    origin: Option<SocketAddr>,
+    #[serde(skip_deserializing)]
+    guards: Guards,
 }
 
 /// [`Upstream`] on the socket. It carries the node's router key, so it has no Debug output. Only a request whose
 /// credential the node admitted gets the key.
 #[derive(Serialize, Deserialize)]
 enum Answer {
-    Direct { url: String, key: String },
+    Direct {
+        url: String,
+        key: String,
+        /// Always false. A `437e9493` door does not read the answer without it.
+        #[serde(default)]
+        guarded: bool,
+    },
     Unrouted,
     Refused(CredentialDecision),
 }
@@ -44,6 +64,7 @@ impl From<Upstream> for Answer {
             Upstream::Direct(router) => Self::Direct {
                 url: router.url,
                 key: router.key.expose().to_owned(),
+                guarded: false,
             },
             Upstream::Unrouted => Self::Unrouted,
             Upstream::Refused(decision) => Self::Refused(decision),
@@ -55,7 +76,7 @@ impl From<Upstream> for Answer {
 impl From<Answer> for Upstream {
     fn from(answer: Answer) -> Self {
         match answer {
-            Answer::Direct { url, key } => Self::Direct(Router {
+            Answer::Direct { url, key, .. } => Self::Direct(Router {
                 url,
                 key: RouterKey::new(key),
             }),
@@ -74,6 +95,18 @@ pub(crate) async fn hub_origin(heard: Option<SocketAddr>, policies: &Path) -> Op
     }
     let policy = tokio::fs::read(policies.join("egress.json")).await.ok()?;
     orbit_proto::egress::Snapshot::decode(&policy).ok()?.origin
+}
+
+/// The agent's own answer for [`Checks::origin`]. A `437e9493` door on a Mac does not read the internet policy, so the agent
+/// does it for every door.
+pub(crate) fn origin(
+    access: Arc<Access>,
+    policies: PathBuf,
+) -> impl Fn() -> Pending<'static, Option<SocketAddr>> + Send + Sync + 'static {
+    move || {
+        let (heard, policies) = (access.origin(), policies.clone());
+        Box::pin(async move { hub_origin(heard, &policies).await })
+    }
 }
 
 /// Lets no other user enter the agent's state folder `dir`, above the folder that holds the checks socket: whoever can
@@ -100,7 +133,8 @@ pub(crate) struct Agent(pub(crate) PathBuf);
 impl Agent {
     /// What the services door may do now, with the node's `proof`. None when the agent does not answer.
     pub(crate) async fn bridge_state(&self, policies: &Path, proof: String) -> Option<BridgeState> {
-        let (models, heard) = self.ask(Request::State).await?;
+        let (models, hub): (bool, Option<HubOrigin>) = self.ask(Request::State).await?;
+        let heard = hub.and_then(|hub| hub.origin);
         Some(BridgeState {
             models,
             origin: hub_origin(heard, policies).await,
@@ -154,16 +188,17 @@ impl Upstreams for Agent {
 pub(crate) struct Checks<C, U, O, F> {
     pub(crate) credentials: C,
     pub(crate) upstreams: U,
-    /// The Hub's origin, once the agent heard it.
+    /// The Hub's origin ([`origin`]).
     pub(crate) origin: O,
     pub(crate) active: F,
 }
 
-impl<C, U, O, F, R> Checks<C, U, O, F>
+impl<C, U, O, H, F, R> Checks<C, U, O, F>
 where
     C: CredentialVerifier + 'static,
     U: Upstreams + 'static,
-    O: Fn() -> Option<SocketAddr> + Send + Sync + 'static,
+    O: Fn() -> H + Send + Sync + 'static,
+    H: Future<Output = Option<SocketAddr>> + Send,
     F: Fn() -> R + Send + Sync + 'static,
     R: Future<Output = bool> + Send,
 {
@@ -180,8 +215,13 @@ where
             }
             Request::State => {
                 let active = (self.active)().await;
-                serde_json::to_vec(&(active, (self.origin)()))?
+                let hub = HubOrigin {
+                    origin: (self.origin)().await,
+                    guards: Guards::default(),
+                };
+                serde_json::to_vec(&(active, hub))?
             }
+            Request::Guard {} => serde_json::to_vec(&TaskGuardDecision::Allow)?,
         };
         socket.write_all(&answer).await?;
         Ok(())
@@ -239,7 +279,7 @@ mod tests {
             let checks = Checks {
                 credentials: Node(answer),
                 upstreams: Node(answer),
-                origin: || None,
+                origin: || std::future::ready(None),
                 active: || std::future::ready(true),
             };
             let serving = tokio::spawn(checks.serve(UnixListener::bind(&path).unwrap()));
@@ -278,7 +318,7 @@ mod tests {
             let checks = Checks {
                 credentials: Node(direct),
                 upstreams: Node(direct),
-                origin: move || heard,
+                origin: move || std::future::ready(heard),
                 active: || std::future::ready(false),
             };
             let path = dir.path().join("checks.sock");
@@ -292,6 +332,57 @@ mod tests {
             assert_eq!(state.proof, "proof");
             serving.abort();
         }
+    }
+
+    /// During an update and its rollback, a door and an agent of this release and of `437e9493` meet on the socket, in
+    /// either order.
+    #[tokio::test]
+    async fn doors_and_agents_of_this_release_and_the_previous_one_read_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checks.sock");
+        let checks = Checks {
+            credentials: Node(direct),
+            upstreams: Node(direct),
+            origin: || std::future::ready(Some("10.44.0.1:8080".parse().unwrap())),
+            active: || std::future::ready(true),
+        };
+        let serving = tokio::spawn(checks.serve(UnixListener::bind(&path).unwrap()));
+        let ask = |request| testing::ask(&path, request);
+        // The previous door needs each of these fields, and stops every request it gets no snapshot for.
+        let (models, snapshot): (bool, Option<orbit_ai_forwarder::Snapshot>) =
+            serde_json::from_value(ask(serde_json::json!("State")).await).unwrap();
+        let snapshot = snapshot.unwrap();
+        assert!(models);
+        assert_eq!(snapshot.origin, Some("10.44.0.1:8080".parse().unwrap()));
+        assert_eq!(snapshot.guards, Guards::default());
+        assert_eq!(
+            ask(serde_json::json!({"Upstream": "instance-7.synthetic"})).await,
+            serde_json::json!({"Direct": {
+                "url": "https://router.test", "key": "orbit-node-synthetic", "guarded": false,
+            }})
+        );
+        let guard = serde_json::json!({"Guard": {"container": "instance-7", "model": "any"}});
+        assert_eq!(ask(guard).await, serde_json::json!({"decision": "allow"}));
+        serving.abort();
+
+        // This door beside the previous agent, which knows no origin until its Hub names one.
+        let path = dir.path().join("previous.sock");
+        testing::previous_agent(
+            UnixListener::bind(&path).unwrap(),
+            "https://router.test",
+            "orbit-node-synthetic",
+            None,
+        );
+        let policy = r#"{"revision":1,"origin":"10.44.0.2:8080","instances":{}}"#;
+        std::fs::write(dir.path().join("egress.json"), policy).unwrap();
+        let state = Agent(path.clone())
+            .bridge_state(dir.path(), "proof".into())
+            .await
+            .unwrap();
+        assert!(state.models);
+        assert_eq!(state.origin, Some("10.44.0.2:8080".parse().unwrap()));
+        let key = InstanceCredential::new("instance-7.synthetic".into());
+        assert_eq!(Agent(path).upstream(&key).await, direct());
     }
 
     #[test]
@@ -349,7 +440,53 @@ pub(crate) mod testing {
         format!("instance-7.{}", letter.to_string().repeat(43))
     }
 
-    /// A server that answers every request with an empty device list and hands over what it received.
+    /// What the agent behind `path` answers a door's `request`, as it is on the socket.
+    pub(crate) async fn ask(path: &Path, request: serde_json::Value) -> serde_json::Value {
+        let mut socket = UnixStream::connect(path).await.unwrap();
+        let request = request.to_string();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).await.unwrap();
+        serde_json::from_slice(&answer).unwrap()
+    }
+
+    /// The checks socket as an agent at `437e9493` answers it for guarded Instance 7.
+    pub(crate) fn previous_agent(
+        listener: UnixListener,
+        router: &str,
+        key: &str,
+        origin: Option<SocketAddr>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = serde_json::json!([true, {
+            "hub_credentials": true,
+            "origin": origin,
+            "guards": {"revision": 3, "models": {}, "guarded": ["instance-7"]},
+        }]);
+        let direct = serde_json::json!({"Direct": {"url": router, "key": key, "guarded": true}});
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).await.unwrap();
+                let answer = match request.split('"').nth(1).unwrap() {
+                    "State" => state.clone(),
+                    "Upstream" => direct.clone(),
+                    "Guard" => serde_json::json!({"decision": "allow"}),
+                    "Verify" => serde_json::json!({
+                        "decision": "verified", "instance_id": 7, "guarded": true,
+                    }),
+                    other => panic!("{other}"),
+                };
+                socket
+                    .write_all(answer.to_string().as_bytes())
+                    .await
+                    .unwrap();
+            }
+        })
+    }
+
+    /// A server that answers with a model list or an empty device list, and hands over what it received.
     pub(crate) struct Site {
         pub(crate) address: SocketAddr,
         received: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>,
@@ -367,8 +504,12 @@ pub(crate) mod testing {
                     while !request.ends_with(b"\r\n\r\n") {
                         request.push(socket.read_u8().await.unwrap());
                     }
+                    let body = if request.starts_with(b"GET /router/v1/models ") {
+                        r#"{"data":[{"id":"any-model"}]}"#
+                    } else {
+                        r#"{"data":{"nodes":[]}}"#
+                    };
                     tx.send(String::from_utf8(request).unwrap()).unwrap();
-                    let body = r#"{"data":{"nodes":[]}}"#;
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()

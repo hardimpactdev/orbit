@@ -25,15 +25,16 @@ use axum::{
     extract::State,
     http::{HeaderMap, Method, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
+use futures::StreamExt as _;
 use laravel::{Application, crypt::Encrypted, model::FillValue};
 use nkeys::KeyPair;
 use orbit_ai_forwarder::{
-    Access, AccessChange, AccessState, AccessUpdate, CredentialClient, CredentialDecision,
-    InstanceCredential, Upstream, access_changed, access_updates, connection_options,
-    follow_access,
+    Access, AccessChange, AccessState, AccessUpdate, BridgeState, CredentialClient,
+    CredentialDecision, Forwarder, InstanceCredential, Upstream, access_changed, access_updates,
+    connection_options, follow_access,
 };
 use orbit_extension::Host;
 use orbit_hub_core::testing::{CredentialFixture, NodeAccessFixture};
@@ -65,6 +66,8 @@ struct Cliproxy {
     appears: Mutex<Option<String>>,
     /// Holds the next write: tells the test that it arrived, then waits for the test to let it go on.
     gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// The end of the answer each model request waits for.
+    answers: Mutex<Vec<oneshot::Sender<&'static str>>>,
 }
 
 type Shared = State<Arc<Cliproxy>>;
@@ -82,6 +85,7 @@ impl Cliproxy {
             )
             .route("/v8/management/config", get(Self::config))
             .route("/v1/models", get(Self::models))
+            .route("/v1/responses", post(Self::respond))
             .with_state(Arc::clone(&router));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -188,6 +192,17 @@ impl Cliproxy {
         } else {
             StatusCode::UNAUTHORIZED.into_response()
         }
+    }
+
+    /// Starts an answer at once and ends it when the test says so.
+    async fn respond(State(router): Shared, headers: HeaderMap) -> axum::response::Response {
+        assert!(router.admits(&headers));
+        let (end, ended) = oneshot::channel();
+        router.answers.lock().unwrap().push(end);
+        let start = futures::stream::once(std::future::ready(Ok::<_, oneshot::error::RecvError>(
+            "first ",
+        )));
+        axum::body::Body::from_stream(start.chain(futures::stream::once(ended))).into_response()
     }
 
     /// Whether a model request with `key` works.
@@ -763,12 +778,20 @@ const PREFIX: &str = "alt";
 
 impl Following {
     async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// [`Self::start`] after `change` adjusts the Hub's settings.
+    async fn start_with(
+        change: impl Fn(&mut crate::AppState) + Clone + Send + Sync + 'static,
+    ) -> Self {
         let nats_key = KeyPair::new_user();
         let live = Live::start(&[("first", &nats_key)]).await;
         let nats = live.hub.clone();
         let app = crate::app::testing_builder(move |state| {
             state.nats = nats.clone();
             state.subject_prefix = PREFIX.into();
+            change(state);
         })
         .create();
         let (options, connection) = connection_options(
@@ -795,9 +818,18 @@ impl Following {
     }
 
     fn follow(&self, seal: SealKey, connection: orbit_ai_forwarder::Connection) {
+        self.follow_with(connection, move |sealed| {
+            String::from_utf8(seal.open_sealed(sealed).ok()?).ok()
+        });
+    }
+
+    fn follow_with(
+        &self,
+        connection: orbit_ai_forwarder::Connection,
+        open: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) {
         let (client, access) = (self.client.clone(), Arc::clone(&self.access));
         tokio::spawn(async move {
-            let open = move |sealed: &str| String::from_utf8(seal.open_sealed(sealed).ok()?).ok();
             follow_access(&client, PREFIX, "first", connection, &access, &open).await
         });
     }
@@ -941,6 +973,161 @@ async fn live_nats_a_node_follows_its_router_key_and_its_instances_credentials()
             tick().await;
             until("the key is gone from the node", || !node.ready()).await;
             assert_eq!(next_router.keys(), [OPERATOR]);
+        })
+        .await;
+}
+
+/// A destroy ends the Instance's model access on its node before it waits for anything, while a node withdraws its Route.
+/// Its sibling and the answer it already receives go on. A destroy that failed gives the access back.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_destroy_ends_model_access_before_its_routes_are_withdrawn() {
+    use orbit_proto::action::ROUTE_CADDY_CONVERGE;
+
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let agent = {
+        let refuse = Arc::clone(&refuse);
+        crate::bus::fake::Agent::new(move |kind, params| {
+            if kind == ROUTE_CADDY_CONVERGE && refuse.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("the web server is away".into());
+            }
+            orbit_hub_test_support::routes::answer(kind, params)
+        })
+    };
+    let node = Following::start_with({
+        let agent = Arc::clone(&agent);
+        move |state| {
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                    .with_agent(Arc::clone(&agent)),
+            );
+        }
+    })
+    .await;
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    node.app
+        .scope(async || {
+            orbit_hub_test_support::online_node(&agent, "first", &["app-dev"]).await;
+            db::set_nats_key("first", &node.nats_key.public_key())
+                .await
+                .unwrap();
+            // New NATS credentials end the seal key of the earlier ones.
+            db::record_seal_key("first", &agent.seal_key("first"))
+                .await
+                .unwrap();
+            let seal = Arc::clone(&agent);
+            node.follow_with(node.connection.clone(), move |sealed| {
+                String::from_utf8(seal.open_sealed("first", sealed)?).ok()
+            });
+            let instance = async |name: &str| {
+                orbit_hub_test_support::instance_on("first", name, "laravel-app", "active").await
+            };
+            let (task, sibling) = (instance("task").await, instance("sibling").await);
+            let route = db::routes::NewRoute {
+                domain: "task.orbit".into(),
+                publication: "private".into(),
+                node: "first".into(),
+                instance_id: Some(task),
+                web_root: None,
+                upstream: None,
+            };
+            let route = db::routes::insert(&route, Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+            db::routes::set_status(route, "active", Utc::now())
+                .await
+                .unwrap();
+            setup(&url).await;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            until("the node's router key", || node.ready()).await;
+            let (key, other) = (node.fetch(task).await, node.fetch(sibling).await);
+            until("the credentials", || {
+                node.admits(&key) && node.admits(&other)
+            })
+            .await;
+
+            // The door's own forwarder, on the node's copy.
+            let verifier = CredentialClient::new(node.client.clone(), PREFIX, "first");
+            let door = Forwarder::new(verifier, Arc::clone(&node.access), || {
+                Box::pin(std::future::ready(Some(BridgeState {
+                    models: true,
+                    origin: None,
+                    proof: "proof".into(),
+                })))
+            })
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+            tokio::spawn(door.serve(listener, |_| true));
+            let guest = orbit_http::hardened_client(LIMIT, LIMIT).build().unwrap();
+            let ask = async |key: &InstanceCredential| {
+                let request = guest
+                    .post(&at)
+                    .bearer_auth(key.expose())
+                    .body(r#"{"model":"any-model"}"#);
+                request.send().await.unwrap()
+            };
+            let mut running = ask(&key).await;
+            assert_eq!(running.status(), StatusCode::OK);
+            assert_eq!(running.chunk().await.unwrap().unwrap(), "first ");
+            let reached = || router.answers.lock().unwrap().len();
+            assert_eq!(reached(), 1);
+
+            let destroy = async || {
+                let uri = format!("/api/v1/instances/{task}");
+                let (status, body) =
+                    call(&state(&node.app).await, Method::DELETE, &uri, None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                body["data"]["id"].as_str().unwrap().parse().unwrap()
+            };
+            let host = node.app.resolve::<dyn Host>().await;
+            agent.hold_kind(ROUTE_CADDY_CONVERGE);
+            let failing = destroy().await;
+            agent.wait_for_held_receipt().await;
+            // The withdrawal is under way and goes nowhere, and the node has not heard of the destroy itself.
+            let revoked = Upstream::Refused(CredentialDecision::Revoked);
+            assert_eq!(node.upstream(&key), revoked);
+            let status = async || db::instances::get(task).await.unwrap().unwrap().status;
+            assert_eq!(status().await, "destroying");
+            assert!(
+                agent
+                    .runs()
+                    .iter()
+                    .all(|run| run.kind != "instance.destroy")
+            );
+            assert_eq!(ask(&key).await.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(reached(), 1, "the refused request never reached the router");
+            // Asking again does not bring it back.
+            let client = CredentialClient::new(node.client.clone(), PREFIX, "first");
+            let again = client.fetch(task).await;
+            assert_eq!(again, CredentialDecision::InstanceDenied);
+            assert_eq!(node.upstream(&key), revoked);
+            assert_eq!(ask(&other).await.status(), StatusCode::OK);
+            assert_eq!(reached(), 2);
+            let end = router.answers.lock().unwrap().remove(0);
+            end.send("last").unwrap();
+            assert_eq!(running.text().await.unwrap(), "last");
+
+            agent.hold(false);
+            state(&node.app).await.bus.release_held();
+            let done = host.wait_operation(failing, LIMIT).await.unwrap();
+            assert_eq!(done.status, orbit_extension::OperationStatus::Failed);
+            assert_eq!(status().await, "failed");
+            until("a failed destroy gives the access back", || {
+                node.admits(&key)
+            })
+            .await;
+
+            // The retry ends it for good.
+            refuse.store(false, std::sync::atomic::Ordering::Release);
+            let done = host.wait_operation(destroy().await, LIMIT).await.unwrap();
+            assert_eq!(
+                done.status,
+                orbit_extension::OperationStatus::Succeeded,
+                "{done:?}"
+            );
+            assert!(!node.admits(&key) && node.admits(&other));
         })
         .await;
 }
