@@ -904,21 +904,38 @@ fn local_migration(receiver_status: u16) {
             .expect("upgrade");
             sockets.insert(key, socket);
         }
+        let mut relay = |from: &str, to: &str, frame: &Message, expected: &Message| {
+            sockets
+                .get_mut(&format!("secret={from}"))
+                .expect("sender")
+                .send(frame.clone())
+                .expect("send");
+            let received = sockets
+                .get_mut(&format!("secret={to}"))
+                .expect("receiver")
+                .read()
+                .expect("frame");
+            assert_eq!(&received, expected);
+        };
+        // The receiver learns of the kept snapshot from the two headers. Everything after them passes unchanged, also
+        // when it looks like one.
+        let header = |names: &[&str]| {
+            let list: Vec<_> = names.iter().map(|n| json!({"name":n,"guid":"1"})).collect();
+            Message::binary(json!({"snapshot_datasets":list}).to_string().into_bytes())
+        };
+        let (index, plain) = (Message::binary(b"{}".to_vec()), header(&["new"]));
+        relay("source-fs", "target-fs", &index, &index);
+        relay("source-fs", "target-fs", &plain, &header(&["old", "new"]));
+        relay("source-fs", "target-fs", &plain, &plain);
+        relay("target-fs", "source-fs", &plain, &plain);
+        let offer = Message::binary(vec![8, 2]);
+        let mut named = vec![8, 2, 0x22, 3];
+        named.extend(b"old\x2a\x0d\x0a\x03old\x20\0\x30\0\x38\0\x40\x05");
+        relay("source-ctl", "target-ctl", &offer, &Message::binary(named));
+        relay("source-ctl", "target-ctl", &offer, &offer);
         for (from, to) in [("source-fs", "target-fs"), ("target-ctl", "source-ctl")] {
             for frame in [Message::binary(vec![0, 255, 42]), Message::text("")] {
-                sockets
-                    .get_mut(&format!("secret={from}"))
-                    .expect("sender")
-                    .send(frame.clone())
-                    .expect("send");
-                assert_eq!(
-                    sockets
-                        .get_mut(&format!("secret={to}"))
-                        .expect("receiver")
-                        .read()
-                        .expect("frame"),
-                    frame
-                );
+                relay(from, to, &frame, &frame);
             }
         }
         drop(sockets);
@@ -952,6 +969,11 @@ fn local_migration(receiver_status: u16) {
         "pool",
         "live",
         &body,
+        &[crate::KeptSnapshot {
+            name: "old".into(),
+            guid: "1".into(),
+            created_at: 5,
+        }],
         Instant::now() + Duration::from_secs(20),
     );
     daemon.join().expect("fake migration");

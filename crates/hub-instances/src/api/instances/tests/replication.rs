@@ -2698,7 +2698,7 @@ async fn replica_destination_with_an_older_agent_gets_the_snapshot_alone_from_a_
         .collect();
     assert_eq!(pulls, ["pull", "pull"]);
     let shared = db::sql(
-        "SELECT count(*) FROM instance_replica_resources WHERE generation GLOB 'inner-source-stage:*'",
+        "SELECT count(*) FROM instance_replica_resources WHERE json_extract(plan,'$.shared_source_stage') IS NOT NULL",
     )
     .unwrap()
     .scalar::<i64>()

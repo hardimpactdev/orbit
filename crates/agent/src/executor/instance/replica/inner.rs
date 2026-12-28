@@ -1,18 +1,17 @@
 //! Unmounted refresh volumes: one per default on its source, one per pair on a destination. Only a restored
 //! source can be offered, and only an explicit destination snapshot can become a generation.
 use super::{
-    ActionError, MARK, Part, Plan, Store, Ticket, deadline, digest, incus_error, invalid,
-    lease::Lease, nested_fleet, replica, size_bytes, stale, zfs_volume_lock,
+    ActionError, MARK, Part, Plan, Store, Ticket, ZfsSnapshot, deadline, digest, incus_error,
+    invalid, lease::Lease, nested_fleet, replica, size_bytes, stale, zfs_volume_lock,
 };
 use chrono::{DateTime, FixedOffset};
+use orbit_incus::KeptSnapshot;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, time::Instant};
 
 const OWNER: &str = "user.orbit.replica_stage";
 const INCOMPLETE: &str = "user.orbit.replica_incomplete";
-/// The identity of the default's snapshot a complete source stage was made from. A retake has another one.
-const SEED: &str = "user.orbit.replica_seed";
 
 pub(super) enum Side {
     /// The one stage all destinations of a default receive from.
@@ -43,10 +42,7 @@ impl<'a> Stage<'a> {
         let fleet = plan.nested.as_ref().ok_or_else(invalid)?;
         let id = plan.instance_id;
         let (name, owner) = match side {
-            Side::Source => (
-                format!("inner-stage-src-{id}"),
-                json!(["source", id, plan.source]),
-            ),
+            Side::Source => (source_stage(id), json!(["source", id, plan.source])),
             Side::LegacySource => {
                 let hash = format!("{:x}", Sha256::digest(&plan.destination));
                 (
@@ -199,14 +195,15 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
-    fn prepare(&self) -> Result<Preparation, ActionError> {
+    /// Marks the stage incomplete. A snapshot with the requested name goes, unless it is known to be the offered one.
+    fn prepare(&self, held: bool) -> Result<Preparation, ActionError> {
         let start = Instant::now();
-        let result = self.prepare_owned();
+        let result = self.prepare_owned(held);
         tracing::info!(stage = %self.name, stage_prepare_ms = start.elapsed().as_millis(), "prepare inner stage");
         result
     }
 
-    fn prepare_owned(&self) -> Result<Preparation, ActionError> {
+    fn prepare_owned(&self, held: bool) -> Result<Preparation, ActionError> {
         let Some((mut meta, tag)) = self.owned()? else {
             return Ok(Preparation::Cold);
         };
@@ -219,10 +216,9 @@ impl<'a> Stage<'a> {
         if meta["config"][INCOMPLETE] != "true" {
             let config = meta["config"].as_object_mut().ok_or_else(invalid)?;
             config.insert(INCOMPLETE.into(), json!("true"));
-            config.remove(SEED);
             self.update(&self.name, &meta, &tag)?;
         }
-        if let Err(error) = self.prune_retake() {
+        if !held && let Err(error) = self.prune_retake() {
             if !incomplete {
                 return Err(error);
             }
@@ -256,17 +252,31 @@ impl<'a> Stage<'a> {
                 "refresh":refresh,"refresh_exclude_older":refresh}})
     }
 
-    /// Whether the complete stage can be offered: the requested seed is its newest.
+    /// Whether the complete source stage can be offered: the requested seed is its newest and is the very snapshot the
+    /// default has now.
     pub(super) fn ready(&self) -> Result<(), ActionError> {
         let (meta, _) = self.owned()?.ok_or_else(invalid)?;
         if meta["config"].get(INCOMPLETE).is_some() || !self.compatible(&meta) {
             return Err(invalid());
         }
-        self.newest()?.map(drop).ok_or_else(stale)
+        let live = self
+            .store
+            .guids(&nested_fleet::volume(self.plan.instance_id))?;
+        let live = live.get(&self.plan.snapshot).ok_or_else(stale)?;
+        if self.newest()?.is_none() || self.guid()?.as_ref() != Some(live) {
+            return Err(stale());
+        }
+        Ok(())
     }
 
-    /// Clears the marker of a checked stage. A source also records the `identity` of its seed.
-    fn finish(&self, identity: Option<&str>) -> Result<(), ActionError> {
+    /// The ZFS GUID of the requested seed on this stage. A stream keeps the GUID, and a retake has another one even when
+    /// Incus reports the same metadata.
+    fn guid(&self) -> Result<Option<String>, ActionError> {
+        Ok(self.store.guids(&self.name)?.remove(&self.plan.snapshot))
+    }
+
+    /// Clears the marker of a checked stage.
+    fn finish(&self) -> Result<(), ActionError> {
         let (mut meta, tag) = self.owned()?.ok_or_else(invalid)?;
         if !self.compatible(&meta)
             || self
@@ -277,11 +287,10 @@ impl<'a> Stage<'a> {
         {
             return Err(invalid());
         }
-        let config = meta["config"].as_object_mut().ok_or_else(invalid)?;
-        config.remove(INCOMPLETE);
-        if let Some(identity) = identity {
-            config.insert(SEED.into(), json!(identity));
-        }
+        meta["config"]
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .remove(INCOMPLETE);
         self.update(&self.name, &meta, &tag)
     }
 
@@ -311,16 +320,20 @@ impl<'a> Stage<'a> {
 
     /// Keeps the requested seed, every ancestor a destination last verified and the newest earlier seed, which a
     /// destination can hold from a transfer that was never published. Then restores the stage to the requested seed.
-    fn sanitize(&self, identity: &str, ancestors: &[String]) -> Result<(), ActionError> {
+    fn sanitize(&self, guid: &str, ancestors: &[String]) -> Result<(), ActionError> {
         self.owned()?.ok_or_else(invalid)?;
         let seed = &self.plan.snapshot;
         let earlier = self.earlier()?;
+        // The default was retaken during the copy. The stage stays incomplete.
+        if self.guid()?.as_deref() != Some(guid) {
+            return Err(stale());
+        }
         let gone = ancestors
             .iter()
             .filter(|name| *name != seed && !earlier.contains(name))
             .count();
         if gone > 0 {
-            tracing::info!(stage = %self.name, gone, "ancestors left the default, their destinations receive a full copy");
+            tracing::info!(stage = %self.name, gone, "ancestors are neither on the default nor on the stage, their destinations receive a full copy");
         }
         let last = earlier.last();
         let keep: Vec<_> = earlier
@@ -341,39 +354,69 @@ impl<'a> Stage<'a> {
             )
         })
         .map_err(incus_error)?;
-        self.finish(Some(identity))
+        self.finish()
     }
 
-    /// Whether the complete stage was made from exactly the default's snapshot `live`, whose identity is `identity`.
-    /// Refuses to take the stage back to an older seed while the default still has the newer one.
-    fn current(&self, volume: &str, live: &Value, identity: &str) -> Result<bool, ActionError> {
+    /// Whether the complete stage's newest seed is the default's snapshot with this `guid`, taken at `time`. Refuses to
+    /// take the stage back to an older seed while the default still has the newer one.
+    fn current(
+        &self,
+        live: &BTreeMap<String, String>,
+        guid: &str,
+        time: DateTime<FixedOffset>,
+    ) -> Result<bool, ActionError> {
         let Some((meta, _)) = self.owned()? else {
             return Ok(false);
         };
         if meta["config"].get(INCOMPLETE).is_some() || !self.compatible(&meta) {
             return Ok(false);
         }
-        let time = created(live)?;
-        let seeds = self.seeds()?;
-        let newer = |(at, _): &&(DateTime<FixedOffset>, String)| at.timestamp() > time.timestamp();
-        for (at, name) in seeds.iter().filter(newer) {
-            let newer = self
-                .store
-                .local
-                .query_optional::<Value>(&self.store.path(Part::Inner, volume, name), deadline(30))
-                .map_err(incus_error)?;
-            if newer.is_some_and(|meta| created(&meta).is_ok_and(|live| same_time(live, *at))) {
-                return Err(stale());
-            }
+        let held = self.store.guids(&self.name)?;
+        let newer = |(at, name): &(DateTime<FixedOffset>, String)| {
+            *at > time && live.contains_key(name) && live.get(name) == held.get(name)
+        };
+        if self.seeds()?.iter().any(newer) {
+            return Err(stale());
         }
         Ok(
-            meta["config"][SEED] == identity
-                && self.newest()?.is_some_and(|at| same_time(at, time)),
+            held.get(&self.plan.snapshot).map(String::as_str) == Some(guid)
+                && self.newest()?.is_some(),
         )
     }
 
-    /// Brings the shared stage to the seed with identity `expected`, unless it is there already. The lease keeps
-    /// every other generation off the stage.
+    /// The ancestors the default no longer has. A refresh would remove them from the stage, and a destination that is
+    /// away for more than the default's retained seeds needs one to continue from. Without a newer seed in common the
+    /// stage is rebuilt and they are lost.
+    fn kept(
+        &self,
+        live: &BTreeMap<String, String>,
+        ancestors: &[String],
+    ) -> Result<Vec<KeptSnapshot>, ActionError> {
+        if self.owned()?.is_none() {
+            return Ok(Vec::new());
+        }
+        let held = self.store.guids(&self.name)?;
+        let seeds = self.seeds()?;
+        let common = seeds.iter().rposition(|(_, name)| {
+            *name != self.plan.snapshot
+                && held.contains_key(name)
+                && held.get(name) == live.get(name)
+        });
+        Ok(seeds[..common.unwrap_or_default()]
+            .iter()
+            .filter(|(_, name)| ancestors.contains(name) && !live.contains_key(name))
+            .filter_map(|(time, name)| {
+                Some(KeptSnapshot {
+                    name: name.clone(),
+                    guid: held.get(name)?.clone(),
+                    created_at: time.timestamp_nanos_opt()?,
+                })
+            })
+            .collect())
+    }
+
+    /// Brings the shared stage to the default's seed with identity `expected`, unless it is there already. The lease
+    /// keeps every other generation off the stage.
     pub(super) fn source(
         &self,
         _lease: &Lease,
@@ -381,12 +424,13 @@ impl<'a> Stage<'a> {
         ancestors: &[String],
     ) -> Result<bool, ActionError> {
         let until = deadline(7000);
-        self.source_with(expected, ancestors, |live, body| {
+        self.source_with(expected, ancestors, |live, body, kept| {
             self.store.local.migrate_volume(
                 &self.store.project,
                 &self.store.pool,
                 live,
                 body,
+                kept,
                 until,
             )
         })
@@ -396,7 +440,7 @@ impl<'a> Stage<'a> {
         &self,
         expected: &str,
         ancestors: &[String],
-        mut migrate: impl FnMut(&str, &Value) -> Result<(), orbit_incus::Failure>,
+        mut migrate: impl FnMut(&str, &Value, &[KeptSnapshot]) -> Result<(), orbit_incus::Failure>,
     ) -> Result<bool, ActionError> {
         if self.store.driver()? != "zfs" {
             return Ok(false);
@@ -421,30 +465,48 @@ impl<'a> Stage<'a> {
             }
             return Ok(false);
         }
+        let guids = self.store.guids(&live)?;
+        let guid = guids.get(&self.plan.snapshot).ok_or_else(stale)?;
         let snapshot = self.store.read(Part::Inner, &live, &self.plan.snapshot)?;
-        if digest(&snapshot, &self.plan.snapshot)? != expected {
-            return Err(invalid());
+        if source_identity(&digest(&snapshot, &self.plan.snapshot)?, guid) != expected {
+            return Err(stale());
         }
-        if self.current(&live, &snapshot, expected)? {
+        if self.current(&guids, guid, created(&snapshot)?)? {
             tracing::info!(stage = %self.name, "inner stage already holds the seed");
             return Ok(true);
         }
+        let kept = self.kept(&guids, ancestors).or_else(|error| {
+            // An interrupted refresh can leave a stage that only a rebuild repairs.
+            let incomplete = self
+                .owned()?
+                .is_some_and(|(meta, _)| meta["config"].get(INCOMPLETE).is_some());
+            if incomplete {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            }
+        })?;
         // Only ZFS reaches here. The host-wide lock also serializes freezes of the same live volume.
-        self.copy_local(expected, ancestors, |body| migrate(&live, body))?;
+        self.copy_local(guid, ancestors, &kept, |body, kept| {
+            migrate(&live, body, kept)
+        })?;
         Ok(true)
     }
 
     pub(super) fn copy_local(
         &self,
-        identity: &str,
+        guid: &str,
         ancestors: &[String],
-        mut migrate: impl FnMut(&Value) -> Result<(), orbit_incus::Failure>,
+        kept: &[KeptSnapshot],
+        mut migrate: impl FnMut(&Value, &[KeptSnapshot]) -> Result<(), orbit_incus::Failure>,
     ) -> Result<(), ActionError> {
-        let preparation = self.prepare()?;
+        let preparation = self.prepare(false)?;
         let mut attempt = |refresh| {
             let body = self.receiver(refresh);
             let start = Instant::now();
-            let result = zfs_volume_lock("zfs", &self.store.pool, "migrate", || migrate(&body));
+            let kept = if refresh { kept } else { &[] };
+            let result =
+                zfs_volume_lock("zfs", &self.store.pool, "migrate", || migrate(&body, kept));
             tracing::info!(stage = %self.name, refresh, stage_migrate_ms = start.elapsed().as_millis(), "migrate inner stage");
             result
         };
@@ -461,7 +523,7 @@ impl<'a> Stage<'a> {
             Err(e) => return Err(incus_error(e).into()),
         };
         let start = Instant::now();
-        let result = self.sanitize(identity, ancestors);
+        let result = self.sanitize(guid, ancestors);
         tracing::info!(stage = %self.name, stage_sanitize_ms = start.elapsed().as_millis(), incomplete_recovered = recovered && result.is_ok(), "sanitize inner stage");
         result
     }
@@ -470,7 +532,7 @@ impl<'a> Stage<'a> {
         if self.store.driver()? != "zfs" {
             return Err(invalid());
         }
-        self.receive(base, |path, body| {
+        self.receive(base, ticket.inner_seeds.as_ref(), |path, body| {
             self.store.receive(ticket, path, body, deadline(7000))
         })
     }
@@ -478,9 +540,24 @@ impl<'a> Stage<'a> {
     pub(super) fn receive(
         &self,
         base: Option<&str>,
+        offered: Option<&BTreeMap<String, String>>,
         receive: impl FnOnce(&str, &Value) -> Result<(), ActionError>,
     ) -> Result<(), ActionError> {
-        let body = self.receiver(self.prepare()? != Preparation::Cold);
+        // Decide before the one-use offer is spent. Incus would fail in the middle of the refresh.
+        let mut held = false;
+        if let Some(offered) = offered
+            && self.owned()?.is_some()
+        {
+            let history = self.store.history(&self.name)?;
+            if continues(&history, offered) {
+                let seed = offered.get(&self.plan.snapshot);
+                held = seed.is_some() && self.guid()?.as_ref() == seed;
+            } else {
+                tracing::warn!(stage = %self.name, "the stage cannot go back to a seed the source has, receiving a full copy");
+                self.remove()?;
+            }
+        }
+        let body = self.receiver(self.prepare(held)? != Preparation::Cold);
         let path = format!(
             "/1.0/storage-pools/{}/volumes/custom?project={}",
             self.store.pool, self.store.project
@@ -489,7 +566,7 @@ impl<'a> Stage<'a> {
         let result = receive(&path, &body);
         tracing::info!(stage = %self.name, stage_receive_ms = start.elapsed().as_millis(), "receive inner stage");
         result?;
-        self.finish(None)?;
+        self.finish()?;
         let start = Instant::now();
         let result = self.materialize(&path);
         tracing::info!(stage = %self.name, stage_materialize_ms = start.elapsed().as_millis(), "materialize inner stage");
@@ -548,9 +625,27 @@ impl<'a> Stage<'a> {
     }
 }
 
-/// A migration carries snapshot times by the second only. The recorded identity tells retakes within one apart.
-fn same_time(a: DateTime<FixedOffset>, b: DateTime<FixedOffset>) -> bool {
-    a.timestamp() == b.timestamp()
+/// Whether a refresh from a stage with the seeds `offered` can continue this `history`. Incus rolls the volume back to
+/// the newest snapshot both have. ZFS refuses that when a later one stays, and one that a generation was cloned from
+/// does, such as the seed a retake replaces.
+fn continues(history: &[ZfsSnapshot], offered: &BTreeMap<String, String>) -> bool {
+    let common = history
+        .iter()
+        .rposition(|s| s.seed.is_some() && offered.values().any(|guid| *guid == s.guid));
+    common.is_some_and(|at| {
+        history[at + 1..]
+            .iter()
+            .all(|s| s.seed.is_some() && !s.pinned)
+    })
+}
+
+pub(super) fn source_stage(id: u64) -> String {
+    format!("inner-stage-src-{id}")
+}
+
+/// What identifies the default's inner seed: what Incus records about the snapshot and its ZFS GUID.
+pub(super) fn source_identity(digest: &str, guid: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{digest}:{guid}")))
 }
 
 fn created(meta: &Value) -> Result<DateTime<FixedOffset>, ActionError> {
@@ -560,7 +655,7 @@ fn created(meta: &Value) -> Result<DateTime<FixedOffset>, ActionError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{plan, put_receive, source_pair, stage_store};
+    use super::super::tests::{day, plan, put_receive, source_pair, stage_store};
     use super::*;
     use std::sync::{
         Barrier,
@@ -581,7 +676,7 @@ mod tests {
             &[(previous, 1), (&p.snapshot, 2)],
         );
         stage
-            .copy_local("identity", &[], |body| {
+            .copy_local(&day(3), &[], &[], |body, _| {
                 assert_eq!(body["source"]["refresh"], true);
                 assert_eq!(body["config"][INCOMPLETE], "true");
                 assert_eq!(fake.doc(&path).unwrap()["config"][INCOMPLETE], "true");
@@ -598,7 +693,11 @@ mod tests {
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[0].body, json!({"restore": p.snapshot}));
         assert!(writes[1].body["config"].get(INCOMPLETE).is_none());
-        assert!(stage.ready().is_ok());
+        assert!(
+            fake.doc(&stage.path(&stage.name)).unwrap()["config"]
+                .get(INCOMPLETE)
+                .is_none()
+        );
     }
 
     #[test]
@@ -612,7 +711,7 @@ mod tests {
             put_receive(&fake, &stage.receiver(false), &[]);
             let mut attempts = Vec::new();
             stage
-                .copy_local("identity", &[], |body| {
+                .copy_local(&day(2), &[], &[], |body, _| {
                     let refresh = body["source"]["refresh"].as_bool().unwrap();
                     attempts.push(refresh);
                     assert_eq!(fake.doc(&path).is_some(), refresh);
@@ -627,7 +726,11 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(attempts, [true, false]);
-            assert!(stage.ready().is_ok());
+            assert!(
+                fake.doc(&stage.path(&stage.name)).unwrap()["config"]
+                    .get(INCOMPLETE)
+                    .is_none()
+            );
         }
     }
 
@@ -641,7 +744,7 @@ mod tests {
         let list = stage.path(&format!("{}/snapshots", stage.name));
         fake.insert(&list, json!(["invalid-snapshot-url"]));
         stage
-            .copy_local("identity", &[], |body| {
+            .copy_local(&day(1), &[], &[], |body, _| {
                 assert_eq!(body["source"]["refresh"], false);
                 assert!(fake.doc(&stage.path(&stage.name)).is_none());
                 // The fake keeps the malformed listing separately from the deleted volume.
@@ -664,7 +767,7 @@ mod tests {
         bad["config"]["size"] = json!("1MiB");
         put_receive(&fake, &bad, &[]);
         source
-            .copy_local("identity", &[], |body| {
+            .copy_local(&day(1), &[], &[], |body, _| {
                 assert_eq!(body["source"]["refresh"], false);
                 assert!(fake.doc(&source.path(&source.name)).is_none());
                 put_receive(&fake, body, &[(&p.snapshot, 1)]);
@@ -675,7 +778,7 @@ mod tests {
         let destination = Stage::new(&store, &p, Side::Destination).unwrap();
         put_receive(&fake, &destination.receiver(false), &[]);
         destination
-            .receive(None, |_, body| {
+            .receive(None, None, |_, body| {
                 assert_eq!(body["source"]["refresh"], false);
                 assert!(fake.doc(&destination.path(&destination.name)).is_none());
                 put_receive(&fake, body, &[(&p.snapshot, 1)]);
@@ -729,11 +832,15 @@ mod tests {
         let identity = store.source(&p).unwrap();
         let refreshes = || {
             stage
-                .source_with(identity.inner.as_deref().unwrap(), &[], |volume, body| {
-                    assert_eq!(volume, "inner-1");
-                    put_receive(&fake, body, &[(&p.snapshot, 1)]);
-                    Ok(())
-                })
+                .source_with(
+                    identity.inner.as_deref().unwrap(),
+                    &[],
+                    |volume, body, _| {
+                        assert_eq!(volume, "inner-1");
+                        put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                        Ok(())
+                    },
+                )
                 .unwrap()
         };
         assert!(!stage.compatible(&fake.doc(&live).unwrap()));
@@ -758,18 +865,23 @@ mod tests {
         let (refreshed, log) = logged(refreshes);
         assert!(refreshed, "the grown volume is a ZFS refresh source");
         assert!(!log.contains("WARN"), "{log}");
-        assert!(stage.ready().is_ok());
+        assert!(
+            fake.doc(&stage.path(&stage.name)).unwrap()["config"]
+                .get(INCOMPLETE)
+                .is_none()
+        );
     }
 
     #[test]
     fn overlapping_destinations_share_one_migration_and_other_defaults_wait_for_the_zfs_lock() {
         let fake = orbit_incus::fake::Fake::new();
         let p = plan();
-        let (store, identity) = source_pair(&fake, &p);
+        let (store, _) = source_pair(&fake, &p);
         fake.insert(
             "/1.0/storage-pools/pool",
             json!({"name":"pool","driver":"zfs","config":{}}),
         );
+        let identity = store.source(&p).unwrap();
         let stage = Stage::new(&store, &p, Side::Source).unwrap();
         fake.insert(&stage.path("inner-1"), stage.receiver(false));
         fake.insert(&stage.path("inner-2"), stage.receiver(false));
@@ -788,7 +900,7 @@ mod tests {
             let _lease = Lease::take(&store, &plan, super::super::lease::WAIT).unwrap();
             assert!(
                 stage
-                    .source_with(identity.inner.as_deref().unwrap(), &[], |live, body| {
+                    .source_with(identity.inner.as_deref().unwrap(), &[], |live, body, _| {
                         assert!(!active.swap(true, Ordering::SeqCst));
                         assert_eq!(live, nested_fleet::volume(id));
                         put_receive(&fake, body, &[(&p.snapshot, 1)]);

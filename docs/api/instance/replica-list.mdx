@@ -21,7 +21,7 @@ Each row reports the source, destination, Cluster, opt-in and latest [Operation]
 | `failed` | Inspect `error_code` and `error`. Orbit [retries by itself](/api/instance/replica-set#refresh-and-recovery) at the next Hub start, deployment or node signal; correct the cause and retry to run it at once. |
 | `disabled` | New copies and automatic refreshes are off. |
 
-For `instance.replica_lan`, check the direct routes and available [source LAN ports](/api/instance/replica-set). For `instance.replica_capacity`, check free pool space and the nested memory limit. For `instance.replica_size`, [raise the Project's `inner_size`](/api/instance/replica-set#refresh-and-recovery). For `instance.default_seed_unpaired`, verify the default's paired seed before retrying.
+For `instance.replica_lan`, check the direct routes and available [source LAN ports](/api/instance/replica-set). For `instance.replica_capacity`, check free pool space and the nested memory limit. For `instance.replica_size`, [raise the Project's `inner_size`](/api/instance/replica-set#refresh-and-recovery). For `instance.replica_busy`, an earlier transfer still uses the source's volume: retry later. For `instance.replica_zfs`, check that `zfs get guid` works on the source. For `instance.default_seed_unpaired`, verify the default's paired seed before retrying.
 
 ## Flow
 

@@ -1,7 +1,9 @@
 //! One generation at a time uses a default's shared inner source stage: from its staging, over the offer, until
 //! Incus ends the migration. Linux refuses a second freeze of the same volume, and Incus waits only 10 seconds for
-//! the exclusive lock a refresh needs. A lease can outlive the order that took it. An agent restart drops it
-//! together with the relay that carried the transfer.
+//! the exclusive lock a refresh needs. A lease can outlive the order that took it.
+//!
+//! This table lives in memory. What Incus still runs on the stage does not: taking a lease asks Incus and stops what
+//! an earlier agent process left behind, so a restart never frees a stage that is still read.
 //!
 //! Lock order: take a lease before an Instance hold and before the host-wide ZFS volume lock.
 use super::{ActionError, Plan, Store};
@@ -48,7 +50,7 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    /// Waits up to `wait` until no other generation and no migration uses the stage of `plan`'s source.
+    /// Waits up to `wait` until no other generation and no Incus operation uses the stage of `plan`'s source.
     pub(super) fn take(store: &Store, plan: &Plan, wait: Duration) -> Result<Self, ActionError> {
         let key = (store.socket.clone(), plan.instance_id);
         let until = Instant::now() + wait;
@@ -73,11 +75,14 @@ impl Lease {
                 sending: None,
             },
         );
-        Ok(Self {
+        drop(leases);
+        let lease = Self {
             key,
             generation: plan.generation,
             kept: false,
-        })
+        };
+        store.quiet_stage(plan, until)?;
+        Ok(lease)
     }
 
     /// Holds the stage for the generation's next order.
@@ -125,10 +130,22 @@ pub(super) fn end(store: &Store, plan: &Plan) {
     free(&(store.socket.clone(), plan.instance_id), plan.generation);
 }
 
-/// The migration with which `plan`'s generation holds the stage.
-pub(super) fn sending(store: &Store, plan: &Plan) -> Option<String> {
-    held()
-        .get(&(store.socket.clone(), plan.instance_id))
-        .filter(|h| h.generation == plan.generation)
-        .and_then(|h| h.sending.clone())
+/// Who holds the stage, as `plan`'s generation sees it.
+pub(super) enum Holder {
+    Other,
+    /// This generation, with the migration that reads the stage.
+    Sending(String),
+    /// Nobody, or this generation without a migration.
+    Idle,
+}
+
+pub(super) fn holder(store: &Store, plan: &Plan) -> Holder {
+    match held().get(&(store.socket.clone(), plan.instance_id)) {
+        Some(h) if h.generation != plan.generation => Holder::Other,
+        Some(Held {
+            sending: Some(operation),
+            ..
+        }) => Holder::Sending(operation.clone()),
+        _ => Holder::Idle,
+    }
 }

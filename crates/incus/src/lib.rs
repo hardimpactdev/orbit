@@ -48,6 +48,7 @@ mod files;
 mod image;
 mod instance;
 mod instance_profiles;
+mod kept;
 mod local;
 mod network;
 mod pool;
@@ -103,6 +104,7 @@ pub use instance::{
 };
 pub use instance_profiles::instance_profiles_ensure;
 pub use instance_profiles::Input as ProfilesRequest;
+pub use kept::KeptSnapshot;
 pub use local::{ExecFailure, Local, LocalCommand, OutputCancel};
 pub use network::network_ensure;
 pub use network::Input as NetworkRequest;
