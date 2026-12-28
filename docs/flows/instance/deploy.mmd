@@ -97,8 +97,9 @@ sequenceDiagram
       end
       Note over A: Retake the seed<br/>next-{commit} · rename · prune older seeds
       %%> What it does:
-      %%> - stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, deletes any old `seed-{commit}`, renames `next-{commit}` to `seed-{commit}`, starts units again, and keeps the current seed and up to four previous pairs for a nested default or one previous seed for an ordinary default, newest first by creation time
-      %%> - a failed take deletes only `next-{commit}`, keeping the previous seed for copies
+      %%> - stops active units, for a nested default trims the workspace's `target` (below), writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, deletes any old `seed-{commit}`, renames `next-{commit}` to `seed-{commit}`, starts units again, and keeps the current seed and up to four previous pairs for a nested default or one previous seed for an ordinary default, newest first by creation time
+      %%> - a failed take, also one whose trim fails, deletes only `next-{commit}`, keeping the previous seed for copies, and starts the units again
+      %%> - with `nested`: every take first deletes the compilation intermediates in `/srv/workspace/target`, which no later deploy of published binaries would refresh or remove; `target/release/orbit-hub` (with its hard link under the Hub's former name) and `target/release/orbit-agent` stay for the next deploy's `runtime`, and so do Cargo's lock files (`.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) with their folders; it first takes every one of those locks and `dev/cargo.sh`'s checkout lock, in whatever folder a running build's `MIG_SLOT_DIR` puts it, without waiting, and when a build holds one it deletes nothing and the seed is taken untrimmed; a symlinked `target` or `target/release` is never followed and fails the take; the result's `fleet.target_trim` says `trimmed` with `freed_bytes`, or `skipped` with the lock `held`; an ordinary default and a copy are never trimmed
       %%> - with `nested`: the inner guests stop with the units and start again with them, every one tried even when one fails; `next-{commit}` is taken on the inner volume first, then the container; the rename moves the volume first; a seed counts only when both halves hold it, so a half-taken pair is retaken on the next run and copies never start from it
       %%> - retaking the seed of the same commit moves the current `seed-{commit}` aside to `prev-{commit}` until the new one holds the name; a failed rename puts it back and a cut-off run gets it back on its next run, so the current pair is never lost
       opt Not built yet (Orbit default deploy steps)
@@ -111,7 +112,7 @@ sequenceDiagram
     alt deploy succeeds
       G->>D: Save seed and apply Process plan<br/>seed_snapshot · seed_commit · checkpoint deploy.committed
       %%> Result:
-      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); a nested default's result also carries the agent's `fleet` answer with its `timings`
+      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); a nested default's result also carries the agent's `fleet` answer with its `timings` and, when it took a seed, `target_trim`
       %%> - `phases` by name, each `{state: done|skipped|failed, seconds, ms}`: the agent's (one from an older agent or checkpoint gets `ms` from its `seconds`), and the Hub's `wake` and `sleep` around them when they ran. `seconds` is all the work, also after a Hub restart: each checkpoint keeps the time up to it, and `seconds` is never less than the phases together
       opt Authoritative development default without never_sleep
         G->>N: Publish automatic instance.sleep order<br/>&lt;op&gt;.instance.sleep.deploy-sleep · automatic · respect_recent_activity

@@ -38,6 +38,9 @@
 //! The binaries go into the workspace's `target/release`, which the fan-out tooling's `orbit-runtime-refresh` publishes.
 //! The fleet phase then reads the identity again: `VERSION` must name the commit, `current` and the Hub's agent must
 //! hold the binaries that were published, and both units must run them.
+//!
+//! Before a nested default's seed is taken, [`trim`] deletes everything else under `target`: a main deploy installs
+//! published binaries, so nothing would ever refresh or remove what a build left there. The binaries stay for 2, 3 and 5.
 
 use orbit_proto::ActionError;
 use orbit_proto::nested_fleet::budget;
@@ -45,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::published::{self, ARCH, BRANCH, Binary, BinaryNames, Releases};
-use super::{Budget, Inside, RUNTIME_REFRESH, tool, unhealthy};
+use super::{Budget, Inside, RUNTIME_REFRESH, incus, tool, unhealthy};
 
 /// The workspace the fleet's runtime is built from, and where `orbit-runtime-refresh` reads the binaries.
 const WORKSPACE: &str = "/srv/workspace";
@@ -1031,6 +1034,197 @@ fn share_name(sh: &mut impl Inside, binary: BinaryNames, name: &str) -> Result<(
     .map(drop)
 }
 
+/// Where `dev/cargo.sh` keeps its per-checkout lock unless `MIG_SLOT_DIR` names another folder
+/// (`dev/fanout/fanout-slots.sh`). Holding the lock here also keeps a build that starts later waiting for the trim.
+const CARGO_SLOTS: [&str; 2] = [
+    "/var/lib/orbit-migration/cargo-slots",
+    "/home/agent/.cache/mig-cargo-slots",
+];
+
+/// How long a trim may take, in seconds.
+const TRIM_SECONDS: u64 = 300;
+
+/// `target/release`, the binaries to keep there, `--`, then [`CARGO_SLOTS`].
+///
+/// Cargo takes `flock` locks in each profile's folder: `.cargo-lock`, and since it split them also the build and artifact
+/// locks. The script takes every one it finds, at any depth, before it deletes anything, and holds them to its end. A
+/// lock file is never unlinked, held or not: a build that waits for it would otherwise go on with a lock nobody shares.
+///
+/// A build through `dev/cargo.sh` also holds the checkout's lock, which alone shows a build into another target folder.
+/// Its folder is the build's own setting, so the script looks at what the container's processes have open, all of which
+/// root can read, and takes every open lock of this checkout, wherever it lies.
+///
+/// It works on folder descriptors opened without following links, so no link in the agent's workspace leads it out.
+/// Errors name no path from the tree.
+pub(super) const TRIM: &str = r#"
+import fcntl, hashlib, json, os, stat, sys
+
+LOCKS = {".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"}
+FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE = os.O_RDONLY | os.O_NONBLOCK
+
+split = sys.argv.index("--")
+target, release = os.path.split(sys.argv[1])
+keep, slots = set(sys.argv[2:split]), sys.argv[split + 1:]
+# As dev/cargo.sh names it.
+checkout = f"workspace-{hashlib.sha256(os.fsencode(os.path.dirname(target))).hexdigest()}.lock"
+held = []
+
+
+def answer(**out):
+    print(json.dumps(out))
+    sys.exit()
+
+
+def lock(name, label, flags=FILE, **at):
+    held.append(os.open(name, flags, **at))
+    try:
+        fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        answer(state="skipped", held=label)
+
+
+def wrapper_locks():
+    for path in slots:
+        yield os.path.join(path, checkout)
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                path = f"/proc/{pid}/fd/{fd}"
+                if os.path.basename(os.readlink(path)).removesuffix(" (deleted)") == checkout:
+                    yield path
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # The process ended, or it is another user's and this is not root.
+            pass
+
+
+def is_held(path):
+    return any(os.path.samestat(os.stat(path), os.fstat(fd)) for fd in held)
+
+
+def folder(name, label, **at):
+    try:
+        mode = os.stat(name, follow_symlinks=False, **at).st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(mode):
+        sys.exit(f"{label} is {'a symlink' if stat.S_ISLNK(mode) else 'not a folder'}")
+    return os.open(name, FOLDER, **at)
+
+
+def unreadable(error):
+    # A running build moves files while its folders are read; its lock is still found.
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def clear(fd, path):
+    # Deletes what is in the folder; answers the bytes freed and whether anything stays.
+    freed, stays = 0, False
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            inner = os.open(name, FOLDER, dir_fd=fd)
+            try:
+                below, kept = clear(inner, path + (name,))
+            finally:
+                os.close(inner)
+            freed += below
+            if kept:
+                stays = True
+            else:
+                os.rmdir(name, dir_fd=fd)
+        elif name in LOCKS or (path == (release,) and name in keep):
+            stays = True
+        else:
+            os.unlink(name, dir_fd=fd)
+            if info.st_nlink == 1:
+                freed += info.st_blocks * 512
+    return freed, stays
+
+
+try:
+    root = folder(target, "target")
+    if root is None:
+        answer(state="trimmed", freed_bytes=0)
+    folder(release, "target/release", dir_fd=root)
+    for path, _, files, fd in os.fwalk(".", onerror=unreadable, dir_fd=root):
+        for name in LOCKS.intersection(files):
+            label = os.path.normpath(os.path.join(path, name))
+            lock(name, label, FILE | os.O_NOFOLLOW, dir_fd=fd)
+    for path in wrapper_locks():
+        try:
+            # This process's own, or one a build waits for since this process took it.
+            if not is_held(path):
+                lock(path, "dev/cargo.sh")
+        except FileNotFoundError:
+            pass
+    answer(state="trimmed", freed_bytes=clear(root, ())[0])
+except OSError as error:
+    sys.exit(f"{type(error).__name__}: {error.strerror}")
+"#;
+
+/// What [`TRIM`] did.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Trimmed {
+    Trimmed {
+        freed_bytes: u64,
+    },
+    /// A build holds this lock, so nothing was deleted.
+    Skipped {
+        held: String,
+    },
+}
+
+/// Deletes the workspace's compilation intermediates, all of `target` but the runtime binaries in `target/release` and
+/// Cargo's lock files. Only for a nested default about to take its seed, with its units stopped. While a build holds a
+/// lock nothing is deleted and the answer says so.
+///
+/// # Errors
+///
+/// When `target` or `target/release` is a symlink or no folder, or a file cannot be locked or deleted.
+pub fn trim(sh: &mut impl Inside) -> Result<Value, ActionError> {
+    let mut argv = vec!["python3", "-I", "-c", TRIM, RELEASE];
+    for binary in Binary::ALL.map(Binary::names) {
+        argv.push(binary.executable);
+        argv.extend(binary.former);
+    }
+    argv.push("--");
+    argv.extend(CARGO_SLOTS);
+    let failed = |e: String| ActionError::from(format!("trimming the workspace's target: {e}"));
+    let out = sh.outer(TRIM_SECONDS, &argv).map_err(failed)?;
+    let mut trimmed: Trimmed = serde_json::from_str(&out)
+        .map_err(|_| failed("the trim gave no readable answer".into()))?;
+    if let Trimmed::Skipped { held } = &mut trimmed {
+        // The folder names on the way to the lock are the workspace's own.
+        *held = incus::tail(held, 1);
+        tracing::warn!(%held, "a build is running; the seed keeps the workspace's compilation intermediates");
+    }
+    Ok(json!(trimmed))
+}
+
+/// Runs [`trim`]'s command on this machine with `root` in place of the container's `/`.
+#[cfg(test)]
+pub(super) fn run_trim(root: &std::path::Path, argv: &[&str]) -> Result<String, String> {
+    let argv: Vec<String> = argv
+        .iter()
+        .map(|a| match a.strip_prefix('/') {
+            Some(path) => root.join(path).display().to_string(),
+            None => (*a).to_owned(),
+        })
+        .collect();
+    let done = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .unwrap();
+    if done.status.success() {
+        Ok(String::from_utf8(done.stdout).unwrap())
+    } else {
+        Err(incus::tail(&String::from_utf8_lossy(&done.stderr), 5))
+    }
+}
+
 /// Run the isolated launcher with two synthetic Git blobs and no sibling modules.
 #[cfg(test)]
 pub(super) fn run_planner(base: &str, source: &str, target: &str) -> Result<String, String> {
@@ -1065,6 +1259,329 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// A container's files under a scratch folder; its commands run there for real.
+    #[cfg(target_os = "linux")]
+    struct Disk(tempfile::TempDir);
+
+    #[cfg(target_os = "linux")]
+    impl Inside for Disk {
+        fn guests(&mut self, _: &[&str]) -> Result<Vec<Option<String>>, String> {
+            unreachable!()
+        }
+        fn set_running(&mut self, _: &str, _: bool) -> Result<(), String> {
+            unreachable!()
+        }
+        fn in_guest(&mut self, _: &str, _: u64, _: &[&str]) -> Result<String, String> {
+            unreachable!()
+        }
+        fn push(&mut self, _: &std::path::Path, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn push_tool(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn pause(&mut self, _: Duration) {
+            unreachable!()
+        }
+        fn outer(&mut self, _: u64, argv: &[&str]) -> Result<String, String> {
+            run_trim(self.0.path(), argv)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Disk {
+        /// A workspace whose target holds `files`, each with its own path as content.
+        fn with(files: &[&str]) -> Self {
+            let disk = Self(tempfile::tempdir().unwrap());
+            std::fs::create_dir_all(disk.at("")).unwrap();
+            for file in files {
+                disk.write(&disk.at(file), file);
+            }
+            disk
+        }
+
+        fn at(&self, path: &str) -> std::path::PathBuf {
+            self.0.path().join("srv/workspace/target").join(path)
+        }
+
+        fn write(&self, path: &std::path::Path, content: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+
+        /// Every path under the target with its inode, links not followed.
+        fn tree(&self) -> std::collections::BTreeMap<String, u64> {
+            fn walk(
+                root: &std::path::Path,
+                at: &std::path::Path,
+                out: &mut std::collections::BTreeMap<String, u64>,
+            ) {
+                use std::os::unix::fs::DirEntryExt;
+                for entry in std::fs::read_dir(at).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    let name = path.strip_prefix(root).unwrap().display().to_string();
+                    out.insert(name, entry.ino());
+                    if entry.file_type().unwrap().is_dir() {
+                        walk(root, &path, out);
+                    }
+                }
+            }
+            let mut out = Default::default();
+            walk(&self.at(""), &self.at(""), &mut out);
+            out
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trim_keeps_only_the_runtime_binaries_and_cargos_locks() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let hub = Binary::Hub.names();
+        let former = format!("release/{}", hub.former.unwrap());
+        let mut disk = Disk::with(&[
+            "CACHEDIR.TAG",
+            ".rustc_info.json",
+            "release/.cargo-lock",
+            "release/.cargo-build-lock",
+            "release/.cargo-artifact-lock",
+            "release/orbit-hub",
+            "release/orbit-hub.d",
+            "release/.orbit-hub.published",
+            "release/liborbit_agent.rlib",
+            "release/build/serde/0a/out/libserde.rlib",
+            "release/build/orbit-agent/0b/out/orbit-agent",
+            "release/examples/orbit-hub",
+            "debug/.cargo-lock",
+            "debug/deps/orbit-agent",
+            "tests/trybuild/debug/.cargo-lock",
+            "tests/trybuild/debug/deps/case",
+            "doc/index.html",
+        ]);
+        std::fs::hard_link(disk.at("release/orbit-hub"), disk.at(&former)).unwrap();
+        // Cargo's own output is a hard link of the binary it puts in the profile's folder.
+        std::fs::hard_link(
+            disk.at("release/build/orbit-agent/0b/out/orbit-agent"),
+            disk.at("release/orbit-agent"),
+        )
+        .unwrap();
+        let outside = [
+            "srv/orbit-runtime/id/bin/orbit-hub",
+            "srv/orbit-agent/id/bin/orbit-agent",
+            "home/agent/.cargo/registry/crate",
+            "home/agent/.rustup/toolchains/rustc",
+        ]
+        .map(|path| disk.0.path().join(path));
+        for path in &outside {
+            disk.write(path, "stays");
+        }
+        symlink(
+            disk.0.path().join("srv/orbit-runtime"),
+            disk.at("release/build/link"),
+        )
+        .unwrap();
+        let before = disk.tree();
+        let digests = release_digests(&mut disk).unwrap();
+
+        let out = trim(&mut disk).unwrap();
+        assert_eq!(out["state"], "trimmed");
+        assert!(out["freed_bytes"].is_u64(), "{out}");
+        let after = disk.tree();
+        assert_eq!(after.keys().map(String::as_str).collect::<Vec<_>>(), {
+            let mut kept = vec![
+                "debug",
+                "debug/.cargo-lock",
+                "release",
+                "release/.cargo-artifact-lock",
+                "release/.cargo-build-lock",
+                "release/.cargo-lock",
+                "release/orbit-agent",
+                &former,
+                "release/orbit-hub",
+                "tests",
+                "tests/trybuild",
+                "tests/trybuild/debug",
+                "tests/trybuild/debug/.cargo-lock",
+            ];
+            kept.sort_unstable();
+            kept
+        });
+        assert!(after.iter().all(|(path, inode)| before[path] == *inode));
+        assert_eq!(after["release/orbit-hub"], after[&former]);
+        let links = std::fs::metadata(disk.at("release/orbit-hub")).unwrap();
+        assert_eq!(links.nlink(), 2);
+        assert_eq!(release_digests(&mut disk), Some(digests));
+        for path in &outside {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "stays");
+        }
+
+        let again = json!({"state": "trimmed", "freed_bytes": 0});
+        assert_eq!(trim(&mut disk).unwrap(), again);
+        assert_eq!(disk.tree(), after);
+        let mut unbuilt = Disk(tempfile::tempdir().unwrap());
+        assert_eq!(trim(&mut unbuilt).unwrap(), again);
+    }
+
+    /// The trim runs in its own process while this one holds a lock, as a build does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trim_deletes_nothing_while_a_build_holds_any_lock() {
+        // A synthetic credential as a folder's name reaches no answer.
+        let secret = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let named = format!("{secret}/.cargo-lock");
+        let files = [
+            "release/.cargo-lock",
+            "release/orbit-hub",
+            "release/build/serde/libserde.rlib",
+            "debug/.cargo-lock",
+            "debug/.cargo-build-lock",
+            "debug/.cargo-artifact-lock",
+            "fast-profile/.cargo-lock",
+            "x86_64-unknown-linux-gnu/release/.cargo-lock",
+            &named,
+        ];
+        let locks: Vec<&str> = files
+            .iter()
+            .copied()
+            .filter(|f| f.ends_with("-lock"))
+            .collect();
+        let mut disk = Disk::with(&files);
+        let before = disk.tree();
+        for path in locks {
+            let lock = std::fs::File::open(disk.at(path)).unwrap();
+            lock.lock().unwrap();
+            let out = trim(&mut disk).unwrap();
+            assert_eq!(out["state"], "skipped", "{path}: {out}");
+            assert!(!out.to_string().contains(&secret), "{out}");
+            if path != named {
+                assert_eq!(out["held"], path);
+            }
+            assert_eq!(disk.tree(), before, "{path}");
+            lock.unlock().unwrap();
+        }
+        assert_eq!(trim(&mut disk).unwrap()["state"], "trimmed");
+        let after = disk.tree();
+        assert!(!after.contains_key("release/build"));
+        for (path, inode) in before.iter().filter(|(path, _)| path.ends_with("-lock")) {
+            assert_eq!(after.get(path), Some(inode), "{path}");
+        }
+    }
+
+    /// The real `dev/cargo.sh` runs a build that takes no lock in the target, with its slots in each default folder and
+    /// in one only its own environment names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trim_deletes_nothing_while_the_wrapper_holds_the_checkout_lock_anywhere() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::process::{Command, Stdio};
+
+        for slots in CARGO_SLOTS.into_iter().chain(["/opt/configured/slots"]) {
+            let mut disk = Disk::with(&[
+                "release/.cargo-lock",
+                "release/orbit-hub",
+                "release/build/serde/libserde.rlib",
+                "debug/.cargo-build-lock",
+            ]);
+            let root = disk.0.path().to_owned();
+            // The stand-in cargo builds until its input closes. Without getent the caller's own cargo stays off PATH.
+            for (name, script) in [
+                ("getent", "exit 2"),
+                ("cargo", "echo building; read -r _ || true"),
+            ] {
+                let path = root.join("bin").join(name);
+                disk.write(&path, &format!("#!/bin/sh\n{script}\n"));
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let slots = root.join(&slots[1..]);
+            let path = std::env::var("PATH").unwrap();
+            let mut build = Command::new("bash")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/cargo.sh"))
+                .arg("build")
+                .current_dir(root.join("srv/workspace"))
+                .env("PATH", format!("{}:{path}", root.join("bin").display()))
+                .env("HOME", root.join("home/agent"))
+                .env("MIG_REAL_HOME", root.join("home/agent"))
+                .env("MIG_SLOT_DIR", &slots)
+                .env("MIG_CARGO_WORKSPACE_ROOT", root.join("srv/workspace"))
+                .env("MIG_CARGO_MIN_DISK_GB", "0")
+                .env("RUSTC_WRAPPER", "none")
+                .env_remove("CARGO_TARGET_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(build.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "building\n");
+            let locks = || -> Vec<(std::path::PathBuf, u64)> {
+                std::fs::read_dir(&slots)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.extension().is_some_and(|e| e == "lock"))
+                    .map(|path| (path.clone(), std::fs::metadata(&path).unwrap().ino()))
+                    .collect()
+            };
+            let (before, lock) = (disk.tree(), locks());
+            assert_eq!(lock.len(), 1, "{lock:?}");
+
+            let skipped = json!({"state": "skipped", "held": "dev/cargo.sh"});
+            assert_eq!(trim(&mut disk).unwrap(), skipped, "{}", slots.display());
+            assert_eq!(disk.tree(), before);
+            assert_eq!(locks(), lock);
+
+            drop(build.stdin.take());
+            assert!(build.wait().unwrap().success());
+            assert_eq!(trim(&mut disk).unwrap()["state"], "trimmed");
+            let after = disk.tree();
+            assert!(!after.contains_key("release/build"));
+            for path in ["release/.cargo-lock", "debug/.cargo-build-lock"] {
+                assert_eq!(after.get(path), before.get(path), "{path}");
+            }
+            assert_eq!(locks(), lock);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trim_refuses_links_without_following_them_and_names_no_path() {
+        use std::os::unix::fs::symlink;
+
+        for (link, label) in [("", "target"), ("release", "target/release")] {
+            let mut disk = Disk::with(&["debug/deps/a"]);
+            let elsewhere = disk.0.path().join("elsewhere");
+            disk.write(&elsewhere.join("build/a"), "stays");
+            let path = disk.0.path().join("srv/workspace/target");
+            let path = if link.is_empty() {
+                std::fs::remove_dir_all(&path).unwrap();
+                path
+            } else {
+                path.join(link)
+            };
+            symlink(&elsewhere, &path).unwrap();
+            let err = trim(&mut disk).unwrap_err();
+            assert!(
+                err.message().ends_with(&format!(": {label} is a symlink")),
+                "{err}"
+            );
+            assert!(elsewhere.join("build/a").exists());
+            assert!(path.is_symlink());
+            assert_eq!(disk.at("debug/deps/a").exists(), !link.is_empty());
+        }
+
+        let secret = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let mut disk = Disk::with(&["release/build/a", &format!("{secret}/a")]);
+        symlink("a", disk.at(&format!("{secret}/.cargo-lock"))).unwrap();
+        let before = disk.tree();
+        let err = trim(&mut disk).unwrap_err();
+        assert!(err.message().contains("symbolic links"), "{err}");
+        assert!(!err.message().contains(&secret), "{err}");
+        assert_eq!(disk.tree(), before);
+    }
 
     #[test]
     fn guest_identity_accepts_one_layout_and_never_combines_probes() {

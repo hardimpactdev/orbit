@@ -62,7 +62,7 @@ use orbit_proto::phases::millis;
 use serde_json::{Value, json};
 
 pub use published::{BRANCH, GitHub, Releases, github_repository};
-pub use runtime::Origin;
+pub use runtime::{Origin, trim};
 
 use super::incus;
 
@@ -2086,6 +2086,25 @@ systemctl() {{
                     self.pending = format!("{value}\n");
                     Ok(String::new())
                 }
+                // The real trim of a target that holds the current binaries and what built them.
+                ["python3", "-I", "-c", runtime::TRIM, ..] => {
+                    let (hub, agent) = self.target.take().ok_or("no binaries")?;
+                    let root = tempfile::tempdir().unwrap();
+                    let release = root.path().join("srv/workspace/target/release");
+                    std::fs::create_dir_all(release.join("build")).unwrap();
+                    for (file, content) in [
+                        ("orbit-hub", &hub),
+                        ("orbit-agent", &agent),
+                        ("build/a", &hub),
+                    ] {
+                        std::fs::write(release.join(file), content).unwrap();
+                    }
+                    let out = runtime::run_trim(root.path(), argv)?;
+                    assert!(!release.join("build").exists());
+                    let read = |name| std::fs::read_to_string(release.join(name)).ok();
+                    self.target = read("orbit-hub").zip(read("orbit-agent"));
+                    Ok(out)
+                }
                 other => Err(format!("unexpected {other:?}")),
             }
         }
@@ -3261,6 +3280,33 @@ systemctl() {{
                 .contains("changed since")
         );
         assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, "mv -f -T"));
+    }
+
+    /// The deploy after a trimmed seed changes only the Hub: the agent's binary is still there and is used again.
+    #[test]
+    fn a_hub_only_deploy_after_a_trim_reuses_the_agent_binary() {
+        let mut sh = recorded().settled();
+        assert_eq!(trim(&mut sh).unwrap()["state"], "trimmed");
+        sh.plans.insert(C1.into(), vec!["orbit-hub"]);
+        let mut builds = Builds {
+            pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
+            ..Builds::default()
+        };
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(builds.fetched, [Binary::Hub.asset(C2)]);
+        assert_eq!(
+            out["runtime"]["agent"],
+            json!({"from": "build", "commit": C1})
+        );
+        assert!(sh.built.is_empty());
+        assert_eq!(proved(&sh).agent_sha256, NEW);
     }
 
     /// A pair that does not verify (the agent's download, the Hub's check in the container) is never installed, and
