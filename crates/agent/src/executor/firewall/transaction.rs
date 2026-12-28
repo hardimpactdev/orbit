@@ -12,7 +12,7 @@
 //! the change takes away has lost its access when it counts as applied.
 //!
 //! What the change did in `ufw` is on a ledger ([`ClusterLanChange`]). No command starts, and no answer is waited for,
-//! unless all of that can still be taken back in time at the pace `ufw` had so far. The kernel's table never waits for a
+//! unless all of that can still be taken back in time at the pace `ufw` showed for it. The kernel's table never waits for a
 //! `ufw` that does not end.
 //!
 //! Two kinds of change need no confirmation: temporary grants and database listeners, which are kept in files of their
@@ -300,7 +300,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         self.keep(confirmed)
     }
 
-    /// The same after a `change` of this process: `ufw` takes back what is on its ledger by `until`, and nothing else.
+    /// The same after a `change` of this process, whose ledger names what `ufw` has to do for it by `until`.
     fn take_back(
         &self,
         confirmed: &Stored,
@@ -411,7 +411,11 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             ))
         };
         let back = until + GIVE_BACK;
-        let change = Arc::new(Mutex::new(ClusterLanChange::new(back)));
+        let held = match confirmed.mode {
+            Some(PolicyMode::Coexist) => confirmed.cluster_lan.clone(),
+            _ => Vec::new(),
+        };
+        let change = Arc::new(Mutex::new(ClusterLanChange::new(held, back)));
         let loaded = in_time(self.load_table(next, ClusterLanStep::Add, Some(until), &change));
         let kept = loaded.and_then(|loaded| {
             // The Hub gets no time that `ufw` needs to take back what it added.

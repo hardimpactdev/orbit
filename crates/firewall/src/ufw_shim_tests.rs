@@ -274,7 +274,10 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         ..wg
     };
     let text = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
-    let change = Mutex::default();
+    let change = Mutex::new(ClusterLanChange {
+        confirmed: vec![caddy, wg],
+        ..ClusterLanChange::default()
+    });
     let step = |allows: &[ClusterLanAllow], step| {
         fs::remove_file(dir.join("calls")).unwrap();
         sync_cluster_lan_with(&ufw, "orbit", allows, step, None, &change).unwrap()
@@ -585,12 +588,15 @@ fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
     assert_eq!(former.len(), foreign.len() + 2);
 
     // Taken back after a deletion that got only half way, and with rules on the ledger whose command changed nothing.
-    let change = Mutex::default();
+    let change = Mutex::new(ClusterLanChange {
+        confirmed: router(20).to_vec(),
+        ..ClusterLanChange::default()
+    });
     let added = sync(&router(21), ClusterLanStep::Add, &change);
     assert_eq!(added.stale, router(20));
     assert_eq!(rules().len(), foreign.len() + 4);
     sync(&added.stale[..1], ClusterLanStep::Delete, &change);
-    change.lock().unwrap().deleted.push(added.stale[1]);
+    change.lock().unwrap().missing.push(added.stale[1]);
     change.lock().unwrap().added.push(router(22)[0]);
     sync(&[], ClusterLanStep::Undo, &change);
     assert_eq!(rules(), former);
@@ -620,32 +626,32 @@ fn a_change_keeps_the_time_that_taking_it_back_needs() {
     };
     for (added, deleted, allow, delete, any, needs) in [
         (0, 0, None, None, 9, 0),
-        // Both are measured.
-        (16, 2, Some(9), Some(2), 9, 16 * 2 + 2 * 9),
+        // Both are measured, and get a quarter more.
+        (16, 2, Some(9), Some(2), 9, (16 * 200 + 2 * 900) * 5 / 4),
         // One is: the other is at least as slow as any command, and twice as slow as this one.
-        (0, 10, None, Some(5), 5, 10 * 10),
-        (0, 16, None, Some(2), 9, 16 * 9),
-        (9, 0, Some(9), None, 9, 9 * 18),
-        (1, 0, None, None, 3, 6),
+        (0, 10, None, Some(5), 5, 10 * 1000),
+        (0, 16, None, Some(2), 9, 16 * 900),
+        (9, 0, Some(9), None, 9, 9 * 1800),
+        (1, 0, None, None, 3, 600),
     ] {
         let change = ClusterLanChange {
             added: rules(added),
-            deleted: rules(deleted),
+            missing: rules(deleted),
             allow: allow.map(tenths),
             delete: delete.map(tenths),
             any: tenths(any),
-            ..ClusterLanChange::new(back)
+            ..ClusterLanChange::new(Vec::new(), back)
         };
         assert_eq!(
             change.undo_by(),
-            back.checked_sub(tenths(needs)),
+            back.checked_sub(Duration::from_millis(needs)),
             "{change:?}"
         );
     }
     // It starts nothing that it could not take back.
     let change = Mutex::new(ClusterLanChange {
         any: tenths(9),
-        ..ClusterLanChange::new(start + tenths(20))
+        ..ClusterLanChange::new(rules(2), start + tenths(20))
     });
     let refused = sync_cluster_lan_with(
         "/none",
@@ -657,5 +663,51 @@ fn a_change_keeps_the_time_that_taking_it_back_needs() {
     )
     .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(change.lock().unwrap().deleted, Vec::new());
+    assert_eq!(change.lock().unwrap().missing, Vec::new());
+}
+
+/// A change that never saw the way back runs it once. A confirmed rule that was missing before is there afterwards, also
+/// when the change asked for it too.
+#[test]
+fn a_change_measures_the_way_back_and_goes_back_to_the_confirmed_rules() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    let dir = temp_dir("way-back");
+    let ufw = fake_ufw(&dir);
+    let peer = |last| ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, last),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+    let rules = || -> BTreeSet<String> {
+        let text = fs::read_to_string(dir.join("rules")).unwrap();
+        text.lines().map(str::to_owned).collect()
+    };
+    let deletions = || -> Vec<bool> {
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        fs::remove_file(dir.join("calls")).unwrap();
+        let edits = calls.lines().filter(|line| line.contains("comment"));
+        edits.map(|line| line.contains("delete")).collect()
+    };
+    let confirmed: Vec<_> = (1..=4).map(peer).collect();
+    let sync = |allows: &[ClusterLanAllow], step, change: &Mutex<ClusterLanChange>| {
+        sync_cluster_lan_with(&ufw, "orbit", allows, step, None, change).unwrap()
+    };
+    fs::write(dir.join("rules"), "ufw allow 22/tcp comment 'host-ssh'\n").unwrap();
+    sync(&confirmed, ClusterLanStep::Replace, &Mutex::default());
+    let before = rules();
+    // Someone deleted two of them. The change asks for one of these, and for three new ones.
+    sync(&confirmed[..2], ClusterLanStep::Replace, &Mutex::default());
+    deletions();
+    let back = Instant::now() + Duration::from_secs(60);
+    let change = Mutex::new(ClusterLanChange::new(confirmed.clone(), back));
+    let next = [peer(3), peer(11), peer(12), peer(13)];
+    let stale = sync(&next, ClusterLanStep::Add, &change).stale;
+    assert_eq!(stale, confirmed[..2]);
+    assert_eq!(deletions(), [false, false, true, false, false, false]);
+    sync(&stale, ClusterLanStep::Delete, &change);
+    assert_eq!(deletions(), [true, true], "both are measured");
+    assert_eq!(rules().len(), 1 + next.len());
+    sync(&[], ClusterLanStep::Undo, &change);
+    assert_eq!(rules(), before);
+    fs::remove_dir_all(dir).unwrap();
 }

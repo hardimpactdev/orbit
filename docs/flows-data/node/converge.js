@@ -272,7 +272,7 @@
       "        else no answer",
       "          Note over N: Load the confirmed table again<br/>firewall.unconfirmed",
       "          %%> Failure:",
-      "          %%> - the converge fails, and the node keeps the confirmed policy, also after a reboot; on a shared host exactly the rules that this change added to `ufw` or deleted there are undone, after the kernel's table is back and within 30 seconds after the start",
+      "          %%> - the converge fails, and the node keeps the confirmed policy, also after a reboot; on a shared host `ufw` also has exactly the confirmed Cluster LAN rules again, after the kernel's table is back and within 30 seconds after the start",
       "          %%> - the node reports the drift `firewall.unconfirmed` while its own roles or ports still ask for another table. It does not try them again by itself; the next converge an operator starts does",
       "        end",
       "      end",

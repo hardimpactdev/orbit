@@ -24,6 +24,8 @@ const UFW: &str = "ufw";
 const UFW_LIMIT: Duration = Duration::from_secs(60);
 /// The bound of one `ufw` call of a change that can still be taken back: one that takes longer hangs.
 const CHANGE_LIMIT: Duration = Duration::from_secs(4);
+/// How many rules a change adds or deletes before it knows how long the way back takes for one.
+const GUESSED: usize = 2;
 /// The most output kept from one `ufw` call; `show added` lists a host's rules.
 const UFW_OUTPUT: usize = 1024 * 1024;
 
@@ -133,23 +135,27 @@ pub enum ClusterLanStep {
     Add,
     /// Deletes them. They are Orbit's own, as [`Self::Add`] named them: it reads nothing.
     Delete,
-    /// Takes back what the change did so far, and nothing else: adds again what it deleted, then deletes what it added. It
-    /// is given no rules and reads nothing.
+    /// Goes back to the confirmed rules: adds those that are missing, then deletes what the change added. It is given no
+    /// rules and reads nothing.
     Undo,
 }
 
 /// What [`ClusterLanStep::Add`] and [`ClusterLanStep::Delete`] did in `ufw`, and how long its commands took. They start
-/// none that [`ClusterLanStep::Undo`] could not take back in time with all others.
+/// none that [`ClusterLanStep::Undo`] could not take back in time with all others. How long that takes is measured: a step
+/// with more than [`GUESSED`] rules takes one back and makes it again before it goes on.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ClusterLanChange {
     /// When everything has to be taken back, if it comes to that. Without it no time is kept for it.
     back: Option<Instant>,
-    /// The rules it added, and those it deleted. One is in here before its command starts: a command that is cut off may
-    /// have done its work.
+    /// Orbit's rules that `ufw` holds again afterwards.
+    pub confirmed: Vec<ClusterLanAllow>,
+    /// The rules that are to be deleted for that. One is in here before the command that adds it starts: a command that is
+    /// cut off may have done its work.
     pub added: Vec<ClusterLanAllow>,
-    /// See [`Self::added`].
-    pub deleted: Vec<ClusterLanAllow>,
+    /// The confirmed rules that are to be added for that: those the change deleted, by the same rule, and those that were
+    /// missing before.
+    pub missing: Vec<ClusterLanAllow>,
     /// The longest time an `allow`, a `delete` and any command took.
     allow: Option<Duration>,
     delete: Option<Duration>,
@@ -157,11 +163,12 @@ pub struct ClusterLanChange {
 }
 
 impl ClusterLanChange {
-    /// A change that is taken back by `back`, or never was.
+    /// A change of the `confirmed` rules that is taken back by `back`, or never was.
     #[must_use]
-    pub fn new(back: Instant) -> Self {
+    pub fn new(confirmed: Vec<ClusterLanAllow>, back: Instant) -> Self {
         Self {
             back: Some(back),
+            confirmed,
             ..Self::default()
         }
     }
@@ -173,16 +180,25 @@ impl ClusterLanChange {
         Some(back.checked_sub(self.undo()).unwrap_or_else(Instant::now))
     }
 
-    /// How long taking everything back takes at the pace so far. A verb that did not run yet counts as twice as slow as
-    /// the other one, and never as faster than any command was.
+    fn pace(&self, verb: Verb) -> Option<Duration> {
+        match verb {
+            Verb::Allow => self.allow,
+            Verb::Delete => self.delete,
+        }
+    }
+
+    /// How long taking everything back takes at the pace so far, and a quarter more for a `ufw` that slows down. A verb
+    /// that did not run yet counts as twice as slow as the other one instead, and never as faster than any command was.
     fn undo(&self) -> Duration {
-        let unknown = |other: Option<Duration>| self.any.max(2 * other.unwrap_or(self.any));
-        let allow = self.allow.unwrap_or_else(|| unknown(self.delete));
-        let delete = self.delete.unwrap_or_else(|| unknown(self.allow));
+        let pace = |verb: Verb| match (self.pace(verb), self.pace(verb.back())) {
+            (Some(known), _) => known + known / 4,
+            (None, other) => self.any.max(2 * other.unwrap_or(self.any)),
+        };
+        let (allow, delete) = (pace(Verb::Allow), pace(Verb::Delete));
         let times = |pace: Duration, rules: &[ClusterLanAllow]| {
             pace.saturating_mul(u32::try_from(rules.len()).unwrap_or(u32::MAX))
         };
-        times(allow, &self.deleted).saturating_add(times(delete, &self.added))
+        times(allow, &self.missing).saturating_add(times(delete, &self.added))
     }
 }
 
@@ -387,9 +403,7 @@ pub fn sync_cluster_lan_with(
     };
     match step {
         ClusterLanStep::Delete => {
-            for rule in &desired {
-                ufw.edit(Verb::Delete, *rule)?;
-            }
+            ufw.edit_all(Verb::Delete, desired.iter().copied())?;
             return Ok(done(!desired.is_empty()));
         }
         ClusterLanStep::Undo => return ufw.undo().map(done),
@@ -415,6 +429,7 @@ pub fn sync_cluster_lan_with(
         }
     }
     let mut out = ClusterLanSync::default();
+    let mut missing = Vec::new();
     for rule in desired.difference(&owned) {
         let matching: Vec<UnownedRule> = unowned
             .iter()
@@ -439,18 +454,26 @@ pub fn sync_cluster_lan_with(
         {
             continue;
         }
-        ufw.edit(Verb::Allow, *rule)?;
-        out.changed = true;
+        missing.push(*rule);
     }
+    if step == ClusterLanStep::Add {
+        let mut change = ufw.change();
+        let lost = change.confirmed.iter().copied().filter(|rule| {
+            !owned.contains(rule) && !unowned.iter().any(|existing| existing.matches(*rule))
+        });
+        let lost: Vec<_> = lost.collect();
+        change.missing.extend(lost);
+    }
+    ufw.edit_all(Verb::Allow, missing.iter().copied())?;
+    out.changed = !missing.is_empty();
     let stale = owned.difference(&desired).copied();
     if step == ClusterLanStep::Add {
         out.stale = stale.collect();
         return Ok(out);
     }
-    for rule in stale {
-        ufw.edit(Verb::Delete, rule)?;
-        out.changed = true;
-    }
+    let stale: Vec<_> = stale.collect();
+    ufw.edit_all(Verb::Delete, stale.iter().copied())?;
+    out.changed |= !stale.is_empty();
     Ok(out)
 }
 
@@ -458,6 +481,15 @@ pub fn sync_cluster_lan_with(
 enum Verb {
     Allow,
     Delete,
+}
+
+impl Verb {
+    fn back(self) -> Self {
+        match self {
+            Self::Allow => Self::Delete,
+            Self::Delete => Self::Allow,
+        }
+    }
 }
 
 /// `ufw` during one step of a change.
@@ -505,10 +537,29 @@ impl Ufw<'_> {
         done
     }
 
-    /// Adds or deletes Orbit's own `rule`.
+    /// Adds or deletes Orbit's own `rules`.
+    fn edit_all(
+        &self,
+        verb: Verb,
+        rules: impl ExactSizeIterator<Item = ClusterLanAllow>,
+    ) -> io::Result<()> {
+        let measures = self.can_be_undone() && rules.len() > GUESSED;
+        for (at, rule) in rules.enumerate() {
+            if self.can_be_undone() {
+                self.record(verb, rule)?;
+            }
+            self.edit(verb, rule)?;
+            if measures && at + 1 == GUESSED && self.change().pace(verb.back()).is_none() {
+                self.edit(verb.back(), rule)?;
+                self.edit(verb, rule)?;
+            }
+        }
+        Ok(())
+    }
+
     fn edit(&self, verb: Verb, rule: ClusterLanAllow) -> io::Result<()> {
         let limit = if self.can_be_undone() {
-            self.reserve(verb, rule)?
+            self.spare(verb)?
         } else {
             UFW_LIMIT
         };
@@ -544,29 +595,31 @@ impl Ufw<'_> {
         Ok(())
     }
 
-    /// Puts `rule` on record before its command starts, and answers how long that may take so that everything can still be
-    /// taken back in time. It is not started when `ufw` needs longer.
-    fn reserve(&self, verb: Verb, rule: ClusterLanAllow) -> io::Result<Duration> {
+    /// Puts on record what taking `verb` back for `rule` needs, unless there is no time to do that afterwards.
+    fn record(&self, verb: Verb, rule: ClusterLanAllow) -> io::Result<()> {
         let mut change = self.change();
-        let pace = match verb {
-            Verb::Allow => {
-                change.added.push(rule);
-                change.allow
-            }
-            Verb::Delete => {
-                change.deleted.push(rule);
-                change.delete
-            }
-        };
+        let before = change.clone();
+        match (verb, change.confirmed.contains(&rule)) {
+            (Verb::Allow, false) => change.added.push(rule),
+            (Verb::Delete, true) => change.missing.push(rule),
+            // A confirmed rule that was missing is on record already, and any other one that goes needs no way back.
+            (Verb::Allow, true) | (Verb::Delete, false) => {}
+        }
+        drop(change);
+        self.spare(verb).map(drop).inspect_err(|_| {
+            *self.change() = before;
+        })
+    }
+
+    /// How long a command for `verb` may take so that everything on record can still be taken back in time. An error when
+    /// `ufw` needs longer.
+    fn spare(&self, verb: Verb) -> io::Result<Duration> {
+        let change = self.change();
         let Some(by) = change.undo_by() else {
             return Ok(CHANGE_LIMIT);
         };
         let left = by.saturating_duration_since(Instant::now());
-        if left.is_zero() || left < pace.unwrap_or(change.any) {
-            match verb {
-                Verb::Allow => change.added.pop(),
-                Verb::Delete => change.deleted.pop(),
-            };
+        if left.is_zero() || left < change.pace(verb).unwrap_or(change.any) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "ufw is too slow: more changes could not be taken back in time",
@@ -577,11 +630,11 @@ impl Ufw<'_> {
 
     /// Takes the change back, as far as `ufw` lets it. Answers whether there was anything to take back, or the first error.
     fn undo(&self) -> io::Result<bool> {
-        let (deleted, added) = {
+        let (missing, added) = {
             let change = self.change();
-            (change.deleted.clone(), change.added.clone())
+            (change.missing.clone(), change.added.clone())
         };
-        let edits = deleted.iter().map(|rule| (Verb::Allow, *rule));
+        let edits = missing.iter().map(|rule| (Verb::Allow, *rule));
         let edits = edits.chain(added.iter().map(|rule| (Verb::Delete, *rule)));
         let done: Vec<_> = edits.map(|(verb, rule)| self.edit(verb, rule)).collect();
         let any = !done.is_empty();

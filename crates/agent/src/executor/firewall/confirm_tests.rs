@@ -217,12 +217,12 @@ fn in_memory(
             held.extend(&change.added);
         }
         ClusterLanStep::Delete => {
-            change.deleted.extend(asked);
+            change.missing.extend(asked);
             *held = other;
         }
         _ => {
             held.retain(|rule| !change.added.contains(rule));
-            held.extend(&change.deleted);
+            held.extend(&change.missing);
         }
     }
     sync.changed = *held != before;
@@ -1326,8 +1326,9 @@ fn a_ufw_at_any_pace_has_the_confirmed_rules_back_in_time() {
     drop(ended);
     let ends: Vec<_> = ends.iter().collect();
     println!("{ends:?}");
-    for applied in [true, false] {
-        assert!(ends.iter().any(|end| end.2 == applied), "{ends:?}");
+    for (when, pace, applied, _) in ends {
+        let fits = pace.parse::<f64>().unwrap() < 2.6;
+        assert_eq!(applied, fits, "{when} {pace}");
     }
 }
 
@@ -1340,8 +1341,8 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
         name: &'static str,
         /// The peers before and after.
         peers: (u8, u8),
-        /// The seconds of `status`, `show` and `allow`, and those of a deletion.
-        costs: (&'static str, &'static str),
+        /// The seconds of `status` and `show`, of an `allow` and of a deletion.
+        costs: [&'static str; 3],
         answers: bool,
         applied: bool,
     }
@@ -1349,21 +1350,21 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
         Case {
             name: "ten-leave",
             peers: (10, 0),
-            costs: ("0.5", "0.5"),
+            costs: ["0.5", "0.5", "0.5"],
             answers: true,
             applied: true,
         },
         Case {
             name: "ten-replaced",
             peers: (10, 10),
-            costs: ("0.5", "0.5"),
+            costs: ["0.5", "0.5", "0.5"],
             answers: true,
             applied: true,
         },
         Case {
             name: "sixteen-leave",
             peers: (16, 0),
-            costs: ("0.9", "0.26"),
+            costs: ["0.9", "0.9", "0.26"],
             answers: true,
             applied: true,
         },
@@ -1371,7 +1372,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
         Case {
             name: "sixteen-replaced",
             peers: (16, 16),
-            costs: ("0.9", "0.26"),
+            costs: ["0.9", "0.9", "0.26"],
             answers: true,
             applied: false,
         },
@@ -1379,7 +1380,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
         Case {
             name: "sixteen-become-eight",
             peers: (16, 8),
-            costs: ("0.9", "0.26"),
+            costs: ["0.9", "0.9", "0.26"],
             answers: true,
             applied: false,
         },
@@ -1387,8 +1388,23 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
         Case {
             name: "no-answer",
             peers: (10, 10),
-            costs: ("0.5", "0.9"),
+            costs: ["0.5", "0.5", "0.9"],
             answers: false,
+            applied: false,
+        },
+        // Nothing before the first deletion, or the first `allow`, tells how slow the way back is.
+        Case {
+            name: "slow-deletions",
+            peers: (16, 16),
+            costs: ["0.1", "0.26", "0.9"],
+            answers: false,
+            applied: false,
+        },
+        Case {
+            name: "slow-allows",
+            peers: (16, 0),
+            costs: ["0.1", "2", "0.1"],
+            answers: true,
             applied: false,
         },
     ];
@@ -1419,10 +1435,10 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
                 let (table, rules) = (kernel.ruleset(), ufw.rules());
                 assert_eq!(rules.len(), 1 + usize::from(case.peers.0));
                 for (command, cost) in [
-                    ("status", case.costs.0),
-                    ("show", case.costs.0),
-                    ("allow", case.costs.0),
-                    ("--force", case.costs.1),
+                    ("status", case.costs[0]),
+                    ("show", case.costs[0]),
+                    ("allow", case.costs[1]),
+                    ("--force", case.costs[2]),
                 ] {
                     fs::write(ufw.path(&format!("cost-{command}")), cost).unwrap();
                 }
