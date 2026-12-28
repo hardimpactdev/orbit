@@ -1,4 +1,4 @@
-//! Orbit's published main builds: the commit-keyed `orbit-hub` (or `orbit-gateway`) and `orbit-agent` assets and
+//! Orbit's published main builds: the commit-keyed `orbit-hub` and `orbit-agent` assets and
 //! their `.sha256` checksums on the repository's `builds-main` release, as CI's `tools/ci-plan/github.py publish` uploads them. Main's
 //! CI publishes a binary only for a push that changed its release inputs, so a commit holds either binary, both or
 //! neither.
@@ -44,8 +44,8 @@ pub(super) struct BinaryNames {
     pub release_token: &'static str,
     pub executable: &'static str,
     pub asset_stem: &'static str,
-    /// The one name an older planner, publication or checkout uses for the same binary, in place of `release_token`,
-    /// `asset_stem` and `executable`.
+    /// The one name an older planner or checkout uses for the same binary, in place of `release_token` and `executable`.
+    /// No published asset is looked up under it.
     pub former: Option<&'static str>,
 }
 
@@ -90,24 +90,13 @@ impl BinaryNames {
         token == self.release_token || Some(token) == self.former
     }
 
+    /// The one name its asset for `commit` has on [`TAG`].
     pub(super) fn asset(self, commit: &str) -> String {
-        self.asset_as(self.asset_stem, commit)
-    }
-
-    /// Every name its asset for `commit` may have on [`TAG`], preferred first.
-    fn published_names(self, commit: &str) -> impl Iterator<Item = String> {
-        [self.asset_stem]
-            .into_iter()
-            .chain(self.former)
-            .map(move |stem| self.asset_as(stem, commit))
-    }
-
-    fn asset_as(self, stem: &str, commit: &str) -> String {
         let suffix = match self.role {
             Binary::Hub => "",
             Binary::Agent => ".tar.gz",
         };
-        format!("{stem}-{commit}-linux-{ARCH}{suffix}")
+        format!("{}-{commit}-linux-{ARCH}{suffix}", self.asset_stem)
     }
 }
 
@@ -379,17 +368,13 @@ impl Releases for GitHub {
     }
 }
 
-/// The first complete pair of `binary` at `commit`. A pair never takes its asset from one name and its checksum from
-/// another.
+/// The complete pair of `binary` at `commit`.
 fn published_pair(
     assets: &HashMap<String, Asset>,
     binary: Binary,
     commit: &str,
 ) -> Option<(Asset, Asset)> {
-    binary
-        .names()
-        .published_names(commit)
-        .find_map(|name| complete_pair(assets, &name))
+    complete_pair(assets, &binary.asset(commit))
 }
 
 /// The asset `name` and its checksum when both are uploaded and within their bounds.
@@ -572,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_pair_counts_under_either_name_but_never_across_names() {
+    fn a_hub_pair_counts_only_whole_and_under_its_own_name() {
         let c = "a".repeat(40);
         let [hub, former] = ["orbit-hub", "orbit-gateway"].map(|n| format!("{n}-{c}-linux-x86_64"));
         let [hub_sum, former_sum] = [&hub, &former].map(|n| format!("{n}.sha256"));
@@ -580,13 +565,13 @@ mod tests {
             let assets = names.iter().map(|name| asset(name, 10)).collect();
             published_pair(&assets, Binary::Hub, &c).map(|(file, sum)| (file.name, sum.name))
         };
-        let hub_pair = Some((hub.clone(), hub_sum.clone()));
-        let former_pair = Some((former.clone(), former_sum.clone()));
-        assert_eq!(found(&[&hub, &hub_sum]), hub_pair);
-        assert_eq!(found(&[&former, &former_sum]), former_pair);
-        assert_eq!(found(&[&former, &former_sum, &hub, &hub_sum]), hub_pair);
-        assert_eq!(found(&[&former, &former_sum, &hub]), former_pair);
-        assert_eq!(found(&[&hub, &former_sum]), None);
+        let pair = Some((hub.clone(), hub_sum.clone()));
+        assert_eq!(found(&[&hub, &hub_sum]), pair);
+        assert_eq!(found(&[&hub, &hub_sum, &former, &former_sum]), pair);
+        // A complete former pair stands in for no missing part of the Hub's own.
+        assert_eq!(found(&[&former, &former_sum]), None);
+        assert_eq!(found(&[&former, &former_sum, &hub]), None);
+        assert_eq!(found(&[&former, &former_sum, &hub_sum]), None);
     }
 
     #[test]

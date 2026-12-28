@@ -648,8 +648,71 @@ fn private_test_db_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, db_path)
 }
 
+/// The products an earlier Hub recorded under another id.
+const FORMER_IDS: [(SigningProduct, &str); 3] = [
+    (SigningProduct::ConnServer, "agent-station"),
+    (SigningProduct::DarwinAgent, "darwin-technician"),
+    (SigningProduct::ConnMac, "commander"),
+];
+
+/// The id `product`'s replay keys start with, from a Hub before or after the products' present ids.
+fn recorded_id(product: SigningProduct, upgraded: bool) -> &'static str {
+    let former = FORMER_IDS.iter().find(|(p, _)| *p == product).unwrap().1;
+    if upgraded { former } else { product.id() }
+}
+
+/// Has the next signings of `commit` spend the replay keys an earlier Hub would.
+async fn sign_as_the_earlier_hub(commit: &str) {
+    for (product, former) in FORMER_IDS {
+        db::sql("INSERT INTO macos_signing_replay_names VALUES (?1, ?2, ?3)")
+            .unwrap()
+            .bind(product.id())
+            .bind(commit)
+            .bind(former)
+            .statement()
+            .await
+            .unwrap();
+    }
+}
+
+/// Leaves the database as the earlier Hub had it, then upgrades it.
+async fn upgrade_from_the_earlier_hub() {
+    for (product, former) in FORMER_IDS {
+        db::sql(
+            "UPDATE activities
+             SET properties = json_set(properties, '$.product', ?2),
+                 target_id = replace(target_id, ?1 || ':', ?2 || ':')
+             WHERE command = ?3 AND json_extract(properties, '$.product') = ?1",
+        )
+        .unwrap()
+        .bind(product.id())
+        .bind(former)
+        .bind(AUDIT_COMMAND)
+        .update()
+        .await
+        .unwrap();
+    }
+    for undo in [
+        "DROP TABLE macos_signing_replay_names",
+        "DELETE FROM migrations WHERE migration = '2026_12_28_100000_signing_product_names'",
+    ] {
+        db::sql(undo).unwrap().statement().await.unwrap();
+    }
+    crate::app::migrate().await.unwrap();
+}
+
 #[tokio::test]
 async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_bytes() {
+    Box::pin(end_to_end_conn_server_and_agent(false)).await;
+}
+
+/// What an earlier Hub signed is replayed for another CI attempt, and changed input refused, by the Hub that upgrades it.
+#[tokio::test]
+async fn an_upgraded_hub_replays_earlier_signings_and_refuses_changed_bytes() {
+    Box::pin(end_to_end_conn_server_and_agent(true)).await;
+}
+
+async fn end_to_end_conn_server_and_agent(upgraded: bool) {
     let (_dir, db_path) = private_test_db_dir();
     let app_key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let mini_calls = Arc::new(AtomicUsize::new(0));
@@ -687,6 +750,9 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             record_serving().await;
             let app_state = state(&app1).await;
             register_mini_baseline(&app_state).await;
+            if upgraded {
+                sign_as_the_earlier_hub(COMMIT_1).await;
+            }
 
             let inspection = SigningInspection::new(
                 COMMIT_1.into(),
@@ -735,10 +801,16 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
 
             // Exact replay key is strictly `(product, source_commit)` (run/attempt/artifact ID outside key).
             let hub = hub_caller(&app_state).await.expect("hub caller");
-            let st_key = idempotency_key(SigningProduct::ConnServer, COMMIT_1);
-            let dt_key = idempotency_key(SigningProduct::DarwinAgent, COMMIT_1);
-            assert_eq!(st_key, format!("auto:conn-server:{COMMIT_1}"));
-            assert_eq!(dt_key, format!("auto:darwin-agent:{COMMIT_1}"));
+            assert_eq!(
+                idempotency_key(SigningProduct::ConnServer, COMMIT_1),
+                format!("auto:conn-server:{COMMIT_1}")
+            );
+            assert_eq!(
+                idempotency_key(SigningProduct::DarwinAgent, COMMIT_1),
+                format!("auto:darwin-agent:{COMMIT_1}")
+            );
+            let [st_key, dt_key] = [SigningProduct::ConnServer, SigningProduct::DarwinAgent]
+                .map(|product| format!("auto:{}:{COMMIT_1}", recorded_id(product, upgraded)));
 
             let st_rec = idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &st_key)
                 .await
@@ -824,6 +896,10 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             .expect("steady-state reconcile");
             assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
 
+            if upgraded {
+                upgrade_from_the_earlier_hub().await;
+            }
+
             // Rebuilt identical unsigned bytes in a NEW CI run/attempt/artifact ID replays verified
             // retained output without touching mini!
             let conn_server_zip_rebuilt =
@@ -836,11 +912,23 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
                 9101,
                 &conn_server_zip_rebuilt,
             );
+            let tech_cand_rebuilt = verified_candidate(
+                SigningProduct::DarwinAgent,
+                COMMIT_1,
+                1002,
+                2,
+                9102,
+                &tech_zip_1,
+            );
             let rebuilt_inspection =
                 SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
                     .with_discovery(
                         SigningProduct::ConnServer.id(),
                         ProductDiscovery::Candidate(conn_server_cand_rebuilt),
+                    )
+                    .with_discovery(
+                        SigningProduct::DarwinAgent.id(),
+                        ProductDiscovery::Candidate(tech_cand_rebuilt),
                     );
             reconcile(
                 &app_state,
@@ -849,8 +937,12 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
                 &rebuilt_inspection,
                 fast_timeouts(),
                 || async { Ok(true) },
-                |_, dir| {
-                    let bytes = conn_server_zip_rebuilt.clone();
+                |cand, dir| {
+                    let bytes = if cand.product == Some(SigningProduct::DarwinAgent) {
+                        tech_zip_1.clone()
+                    } else {
+                        conn_server_zip_rebuilt.clone()
+                    };
                     let dir = dir.to_path_buf();
                     async move { Ok(write_downloaded_zip(&dir, &bytes)) }
                 },
@@ -871,15 +963,23 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             )
             .await
             .unwrap();
-            assert!(
-                rows.iter().any(|r| {
-                    r.properties["outcome"] == "replayed"
-                        && r.properties["run_id"] == 1002
-                        && r.properties["run_attempt"] == 2
-                        && r.properties["artifact_id"] == 9101
-                }),
-                "rebuilt same-bytes replay must record new CI evidence"
-            );
+            for (artifact_id, key) in [(9101, &st_key), (9102, &dt_key)] {
+                assert!(
+                    rows.iter().any(|r| {
+                        r.properties["outcome"] == "replayed"
+                            && r.properties["run_id"] == 1002
+                            && r.properties["run_attempt"] == 2
+                            && r.properties["artifact_id"] == artifact_id
+                            && r.properties["idempotency_key"] == *key
+                    }),
+                    "rebuilt same-bytes replay must record new CI evidence: {rows:?}"
+                );
+            }
+            let retained = lookup_retained_darwin_agent(&app_state, &hub, COMMIT_1, &retained_root)
+                .await
+                .unwrap()
+                .expect("the one retained Orbit Agent.app");
+            assert_eq!(retained.operation_id(), dt_rec.operation_id);
 
             // Simulate lost reply before audit row was written, then restart Hub below.
             db::sql("DELETE FROM activities WHERE command = ?1")
@@ -968,11 +1068,27 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             9201,
             &conn_server_zip_changed,
         );
+        let tech_zip_changed = make_agent_outer_zip(
+            COMMIT_1,
+            &make_agent_unsigned_zip(COMMIT_1, b"another-unsigned-orbit-agent-macho"),
+        );
+        let tech_cand_changed = verified_candidate(
+            SigningProduct::DarwinAgent,
+            COMMIT_1,
+            1003,
+            1,
+            9202,
+            &tech_zip_changed,
+        );
         let conflict_inspection =
             SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
                 .with_discovery(
                     SigningProduct::ConnServer.id(),
                     ProductDiscovery::Candidate(conn_server_cand_changed),
+                )
+                .with_discovery(
+                    SigningProduct::DarwinAgent.id(),
+                    ProductDiscovery::Candidate(tech_cand_changed),
                 );
         reconcile(
             &app_state,
@@ -981,8 +1097,12 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             &conflict_inspection,
             fast_timeouts(),
             || async { Ok(true) },
-            |_, dir| {
-                let bytes = conn_server_zip_changed.clone();
+            |cand, dir| {
+                let bytes = if cand.product == Some(SigningProduct::DarwinAgent) {
+                    tech_zip_changed.clone()
+                } else {
+                    conn_server_zip_changed.clone()
+                };
                 let dir = dir.to_path_buf();
                 async move { Ok(write_downloaded_zip(&dir, &bytes)) }
             },
@@ -1009,15 +1129,17 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
         )
         .await
         .unwrap();
-        assert!(
-            rows.iter().any(|r| {
-                r.properties["outcome"] == "conflict"
-                    && r.error_code.as_deref() == Some("operation.idempotency_conflict")
-                    && r.properties["run_id"] == 1003
-                    && r.properties["artifact_id"] == 9201
-            }),
-            "changed bytes conflict must record truthful conflict activity: {rows:?}"
-        );
+        for artifact_id in [9201, 9202] {
+            assert!(
+                rows.iter().any(|r| {
+                    r.properties["outcome"] == "conflict"
+                        && r.error_code.as_deref() == Some("operation.idempotency_conflict")
+                        && r.properties["run_id"] == 1003
+                        && r.properties["artifact_id"] == artifact_id
+                }),
+                "changed bytes conflict must record truthful conflict activity: {rows:?}"
+            );
+        }
         // Both original settled Operations remain Succeeded.
         assert_eq!(
             db::get_operation(conn_server_op_id)
@@ -1762,10 +1884,16 @@ async fn recovers_from_offline_login_and_locked_keychain_without_double_signing_
 ) {
     // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
     // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
-    Box::pin(offline_login_and_locked_keychain_cases(app)).await;
+    Box::pin(offline_login_and_locked_keychain_cases(app, false)).await;
 }
 
-async fn offline_login_and_locked_keychain_cases(app: Application) {
+/// The recovery slots an earlier Hub spent still count, and the next one goes on from them.
+#[laravel::test(app = crate::app::testing)]
+async fn an_upgraded_hub_goes_on_from_the_recovery_slots_already_spent(app: Application) {
+    Box::pin(offline_login_and_locked_keychain_cases(app, true)).await;
+}
+
+async fn offline_login_and_locked_keychain_cases(app: Application, upgraded: bool) {
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
@@ -1859,6 +1987,10 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         cap: Duration::from_secs(60),
     };
 
+    if upgraded {
+        sign_as_the_earlier_hub(COMMIT_1).await;
+    }
+
     // 1. Primary attempt hits `session_unavailable` -> returns `RetryAfter` + truthful `recoverable` activity.
     let outcome = reconcile_with_policy(
         &app_state,
@@ -1931,6 +2063,10 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         .update()
         .await
         .unwrap();
+
+    if upgraded {
+        upgrade_from_the_earlier_hub().await;
+    }
 
     // 4. Changed unsigned bytes for the SAME `(ConnServer, COMMIT_1)` during recovery MUST fail
     //    closed with `operation.idempotency_conflict` and NEVER spend `:r2`!
@@ -2057,11 +2193,17 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         && r.error_code.as_deref() == Some(error_code::IDENTITY_UNAVAILABLE)));
     assert!(rows.iter().any(|r| r.properties["outcome"] == "conflict"
         && r.error_code.as_deref() == Some("operation.idempotency_conflict")));
-    assert!(rows.iter().any(|r| r.properties["outcome"] == "signed"
-        && r.properties["idempotency_key"] == format!("auto:conn-server:{COMMIT_1}:r2")));
+    let r2 = format!(
+        "auto:{}:{COMMIT_1}:r2",
+        recorded_id(SigningProduct::ConnServer, upgraded)
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.properties["outcome"] == "signed" && r.properties["idempotency_key"] == r2)
+    );
     assert!(rows.iter().any(|r| r.properties["outcome"] == "replayed"
         && r.properties["run_id"] == 4003
-        && r.properties["idempotency_key"] == format!("auto:conn-server:{COMMIT_1}:r2")));
+        && r.properties["idempotency_key"] == r2));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -6747,82 +6889,132 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
     .await;
 }
 
-/// A Hub upgraded from the products' former names keeps every settled run, and the replay keys its retained outputs are
-/// bound to.
+/// The upgrade renames what Orbit's own products settled, and nothing of a pipeline of another repository that has a
+/// product's former id as its own.
 #[laravel::test(app = crate::app::testing)]
-async fn the_upgrade_keeps_what_each_product_settled_under_its_former_name(app: Application) {
+async fn the_upgrade_renames_only_the_products_own_history(app: Application) {
     let app_state = state(&app).await;
-    let zip = b"PK";
-    let products = [
-        (SigningProduct::ConnServer, "agent-station"),
-        (SigningProduct::DarwinAgent, "darwin-technician"),
-        (SigningProduct::ConnMac, "commander"),
-    ];
-    let record = async |product: &str, command: &str, candidate: &VerifiedCiSigningInput| {
-        activities::insert(&activities::NewActivity {
-            request_id: Uuid::new_v4().to_string(),
-            command: command.into(),
-            method: "SYSTEM".into(),
-            path: AUDIT_PATH.into(),
-            status: "failed",
-            http_status: Some(409),
-            error_code: Some("operation.idempotency_conflict".into()),
-            message: None,
-            caller_node: None,
-            caller_ip: None,
-            target_node: None,
-            target_type: Some("macos_signing".into()),
-            target_id: Some(format!("{product}:{COMMIT_1}")),
-            operation_id: None,
-            duration_ms: 0,
-            properties: json!({
-                "product": product,
-                "outcome": "conflict",
-                "source_commit": COMMIT_1,
-                "idempotency_key": format!("auto:{product}:{COMMIT_1}"),
-                "run_id": candidate.run_id,
-                "run_attempt": candidate.run_attempt,
-                "artifact_id": candidate.artifact_id,
-                "artifact_digest_sha256": candidate.artifact_digest_sha256,
-            }),
-            created_at: Utc::now(),
+    let own: Vec<_> = (7001..)
+        .zip(FORMER_IDS)
+        .map(|(run, (product, _))| verified_candidate(product, COMMIT_1, run, 2, run + 9, b"PK"))
+        .collect();
+    let colliding: Vec<_> = (8001..)
+        .zip(FORMER_IDS)
+        .map(|(run, (product, former))| VerifiedCiSigningInput {
+            pipeline_id: former.into(),
+            product: None,
+            repository: "acme/desktop-app".into(),
+            workflow_path: ".github/workflows/release.yml".into(),
+            ..verified_candidate(product, COMMIT_2, run, 1, run + 9, b"PK")
         })
+        .collect();
+    let key = |id: &str, candidate: &VerifiedCiSigningInput| {
+        idempotency_key_for_id(id, &candidate.source_commit)
+    };
+    for (candidate, (_, former)) in own
+        .iter()
+        .zip(FORMER_IDS)
+        .chain(colliding.iter().zip(FORMER_IDS))
+    {
+        // An audit and a replay key, as the earlier Hub wrote both.
+        let recorded = VerifiedCiSigningInput {
+            pipeline_id: former.into(),
+            ..candidate.clone()
+        };
+        record_audit_if_new(
+            None,
+            &recorded,
+            &key(former, candidate),
+            "conflict",
+            "failed",
+            Some("operation.idempotency_conflict"),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
-    };
-    let candidates: Vec<_> = (7001..)
-        .zip(products)
-        .map(|(run, (product, _))| verified_candidate(product, COMMIT_1, run, 2, run + 9, zip))
-        .collect();
-    for ((_, former), candidate) in products.iter().zip(&candidates) {
-        record(former, AUDIT_COMMAND, candidate).await;
-    }
-    // A configured pipeline's own audit, and another command's, stay as they are.
-    record("acme-app", AUDIT_COMMAND, &candidates[0]).await;
-    record(products[2].1, "hub:other", &candidates[0]).await;
-    let scope = "scope";
-    for candidate in &candidates {
-        assert!(
-            !already_handled_exact_artifact(scope, candidate)
-                .await
-                .unwrap()
-        );
-    }
-
-    db::sql("DELETE FROM migrations WHERE migration = '2026_12_28_100000_signing_product_names'")
+        let operation = Uuid::new_v4().to_string();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'failed', ?5)",
+        )
         .unwrap()
+        .bind(&operation)
+        .bind(SERVING_NODE)
+        .bind(action::MACOS_APP_SIGN)
+        .bind(
+            json!({"repository": candidate.repository, "source_commit": candidate.source_commit})
+                .to_string(),
+        )
+        .bind(db::ts(Utc::now()))
         .statement()
         .await
         .unwrap();
-    crate::app::migrate().await.unwrap();
+        db::sql(
+            "INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at)
+             VALUES ('hub', ?1, ?2, 'f', ?3, ?4)",
+        )
+        .unwrap()
+        .bind(action::MACOS_APP_SIGN)
+        .bind(key(former, candidate))
+        .bind(&operation)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    }
+    for (id, repository, config) in [
+        (
+            FORMER_IDS[2].1,
+            APPROVED_REPOSITORY,
+            json!({"id": FORMER_IDS[2].1}),
+        ),
+        (
+            FORMER_IDS[0].1,
+            "acme/desktop-app",
+            json!({"id": FORMER_IDS[0].1}),
+        ),
+    ] {
+        db::sql(
+            "INSERT INTO release_pipelines (id, kind, enabled, repository, config_json, updated_at)
+             VALUES (?1, 'macos_app', 1, ?2, ?3, 't')",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(repository)
+        .bind(config.to_string())
+        .statement()
+        .await
+        .unwrap();
+    }
+
+    upgrade_from_the_earlier_hub().await;
 
     let watermarks = settled_watermarks(&app_state).await.unwrap();
-    for candidate in &candidates {
+    for (candidate, (_, former)) in own.iter().zip(FORMER_IDS) {
         let id = candidate.pipeline_id.as_str();
         let settled = watermarks.get(id).expect("settled run");
         assert_eq!((settled.run_id, settled.run_attempt), (candidate.run_id, 2));
         assert!(
-            already_handled_exact_artifact(scope, candidate)
+            already_handled_exact_artifact("hub", candidate)
+                .await
+                .unwrap()
+        );
+        assert_eq!(replay_name(candidate).await.unwrap(), former);
+        let newer = VerifiedCiSigningInput {
+            source_commit: COMMIT_3.into(),
+            ..candidate.clone()
+        };
+        assert_eq!(replay_name(&newer).await.unwrap(), id);
+    }
+    let ids = FORMER_IDS.map(|(_, former)| former.to_owned());
+    let watermarks = settled_watermarks_for_ids(&app_state, &ids).await.unwrap();
+    for candidate in &colliding {
+        let settled = watermarks.get(&candidate.pipeline_id).expect("its own run");
+        assert_eq!(settled.run_id, candidate.run_id);
+        assert!(
+            already_handled_exact_artifact("hub", candidate)
                 .await
                 .unwrap()
         );
@@ -6840,22 +7032,54 @@ async fn the_upgrade_keeps_what_each_product_settled_under_its_former_name(app: 
         .iter()
         .map(|row| [0, 1, 2].map(|column| row.try_get(column).unwrap()))
         .collect();
-    let row = |present: &str, recorded: &str| {
-        [
-            format!("{present}:{COMMIT_1}"),
-            present.to_owned(),
-            format!("auto:{recorded}:{COMMIT_1}"),
-        ]
-    };
-    let mut expected: Vec<_> = products
+    let expected: Vec<_> = own
         .iter()
-        .map(|(product, former)| row(product.id(), former))
+        .zip(FORMER_IDS)
+        .chain(colliding.iter().zip(FORMER_IDS))
+        .map(|(candidate, (_, former))| {
+            let id = candidate.pipeline_id.clone();
+            let target = format!("{id}:{}", candidate.source_commit);
+            [target, id, key(former, candidate)]
+        })
         .collect();
-    expected.extend([
-        row("acme-app", "acme-app"),
-        row(products[2].1, products[2].1),
-    ]);
     assert_eq!(rows, expected);
+    let named: Option<i64> = db::sql("SELECT count(*) FROM macos_signing_replay_names")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(named, Some(3), "only the products' own commits");
+
+    // A pipeline of Orbit's own with a product's id still stands for that product; another repository's keeps its id.
+    let pipelines = db::sql(
+        "SELECT id, json_extract(config_json, '$.id'), json_extract(config_json, '$.package')
+         FROM release_pipelines ORDER BY updated_at, repository",
+    )
+    .unwrap()
+    .select()
+    .await
+    .unwrap();
+    let pipelines: Vec<(String, String, Option<String>)> = pipelines
+        .iter()
+        .map(|r| {
+            (
+                r.try_get(0).unwrap(),
+                r.try_get(1).unwrap(),
+                r.try_get(2).unwrap(),
+            )
+        })
+        .collect();
+    let (external, conn) = (
+        FORMER_IDS[0].1.to_owned(),
+        SigningProduct::ConnMac.id().to_owned(),
+    );
+    assert_eq!(
+        pipelines,
+        [
+            (external.clone(), external, None),
+            (conn.clone(), conn, Some(FORMER_IDS[2].1.to_owned())),
+        ]
+    );
 }
 
 #[test]

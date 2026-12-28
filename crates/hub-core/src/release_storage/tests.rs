@@ -3059,6 +3059,129 @@ async fn a_product_reads_and_prunes_only_its_own_key() {
     .await;
 }
 
+/// The sweep of every key prunes the products' and configured pipelines' keys, wherever it learns of them, and never one
+/// that no product uses any more: nothing would protect what a node still runs from there.
+#[tokio::test]
+async fn a_full_sweep_leaves_retired_keys_alone() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 1
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("release.zip");
+            std::fs::write(&path, b"PK").expect("write");
+            let base = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base");
+            let keys = [
+                ("macos/commander", false),
+                ("macos/station", false),
+                ("macos/technician", false),
+                ("linux/station", false),
+                ("macos/conn", true),
+                ("linux/conn-server", true),
+                ("macos/acme-app", true),
+            ];
+            // Three aged releases of each key, where one may stay. The first is in S3 alone.
+            for (key, _) in keys {
+                for idx in 0u8..3 {
+                    let sha = commit_sha(0xa0 + idx);
+                    let at = base + TimeDelta::minutes(i64::from(idx));
+                    mock.state.lock().expect("state").fixed_last_modified = Some(at);
+                    let request = PublishRequest {
+                        artifact_key: ArtifactKey::parse(key).unwrap(),
+                        revision: &sha,
+                        archive_filename: "release.zip",
+                        archive_path: &path,
+                        expected_sha256: &sha256_hex(b"PK"),
+                        expected_bytes: 2,
+                        signing_operation_id: None,
+                        metadata: json!({}),
+                    };
+                    publish_artifact_with_options(&s3, &request, 64 * 1024, at)
+                        .await
+                        .expect("publish");
+                }
+                db::sql(
+                    "DELETE FROM release_publications WHERE artifact_key = ?1 AND revision = ?2",
+                )
+                .unwrap()
+                .bind(key)
+                .bind(commit_sha(0xa0))
+                .delete()
+                .await
+                .unwrap();
+            }
+            let sweep = async || {
+                let node_states = crate::converge::NodeStates::default();
+                let options = PruneOptions {
+                    node_states: Some(&node_states),
+                    now: base + TimeDelta::days(2),
+                    ..PruneOptions::default()
+                };
+                let report = run_prune(Some(&mock.client), &options).await;
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                report
+            };
+            let objects = |key: &str| {
+                let state = mock.state.lock().expect("state");
+                let prefix = format!("{key}/");
+                state
+                    .objects
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .count()
+            };
+            let report = sweep().await;
+            for (key, pruned) in keys {
+                let swept = report.artifacts.iter().any(|a| a.artifact_key == key);
+                assert_eq!(swept, pruned, "{key}");
+                assert_eq!(objects(key), if pruned { 3 } else { 9 }, "{key}");
+                let active = config::list_active_publications(key).await.unwrap();
+                assert_eq!(active.len(), if pruned { 1 } else { 2 }, "{key}");
+            }
+
+            // Without ledger rows the listing of the bucket is all that still names the keys.
+            db::sql("DELETE FROM release_publications")
+                .unwrap()
+                .delete()
+                .await
+                .unwrap();
+            let report = sweep().await;
+            for (key, pruned) in keys {
+                let swept = report.artifacts.iter().any(|a| a.artifact_key == key);
+                assert_eq!(swept, pruned, "{key}");
+                assert_eq!(objects(key), if pruned { 3 } else { 9 }, "{key}");
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
 #[test]
 fn generic_artifact_key_validates_slugs_refuses_hub_backups_and_preserves_s3_prefixes() {
     let sha = commit_sha(0x42);

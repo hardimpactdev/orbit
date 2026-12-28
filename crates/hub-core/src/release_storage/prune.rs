@@ -514,6 +514,15 @@ fn delete_order_rank(key: &str) -> u8 {
     }
 }
 
+/// Keys no product uses any more. Nothing protects a revision under them that a node may still run or go back to, so a
+/// sweep of every key leaves them alone, in the ledger and in S3.
+const RETIRED_KEYS: [&str; 4] = [
+    "macos/commander",
+    "macos/station",
+    "macos/technician",
+    "linux/station",
+];
+
 async fn resolve_artifact_keys(
     options: &PruneOptions<'_>,
     storage_config: Option<&ReleaseStorageConfig>,
@@ -524,7 +533,7 @@ async fn resolve_artifact_keys(
         return Ok(explicit.clone());
     }
     let mut keys: Vec<ArtifactKey> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = RETIRED_KEYS.map(str::to_owned).into();
 
     let db_keys = config::list_active_artifact_keys()
         .await
