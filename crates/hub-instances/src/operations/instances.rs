@@ -251,6 +251,9 @@ pub async fn create(
             idb::set_status(id, status::ACTIVE, Utc::now())
                 .await
                 .map_err(db_err)?;
+            crate::db::schedules::workflow::record_base_commit(id)
+                .await
+                .map_err(db_err)?;
             let supports_auto_sleep = load_step(STEP_CREATE_CONTAINER)
                 .await?
                 .and_then(|saved| saved["automatic_sleep"].as_bool())

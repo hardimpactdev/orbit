@@ -243,6 +243,7 @@ async fn queued(definition: &ProjectSchedule, now: DateTime<Utc>) -> ProjectSche
         created_at: now,
         started_at: None,
         finished_at: None,
+        workflow: None,
     };
     assert!(sdb::insert_project_schedule_run(&run).await.unwrap());
     run

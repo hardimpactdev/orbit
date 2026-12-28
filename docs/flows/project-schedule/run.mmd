@@ -56,6 +56,21 @@ sequenceDiagram
       %%> - one transaction creates an automated task without subtasks in `todo`, with `source_link` `orbit:schedule-run:<run id>`, and gives the run its `task_id` and `running`. The task starts once that commits, as in `task/start`
       %%> - a refusal leaves no task and takes the queued run back, so the key can be used again
     end
+  else target_kind workflow
+    alt the key has a run
+      Note over G: Answer that run
+    else concurrency forbid and a run is open
+      G->>D: Record a skipped run<br/>project_schedule_runs
+      %%> Result:
+      %%> - `skipped` with `schedule.run_active`. A run is open until its Instance is gone
+    else admitted
+      G->>D: Record a queued run<br/>project_schedule_runs
+      %%> What it does:
+      %%> - `lifecycle_phase: queued`, the `publish_branch` of the spec, and `queue_expires_at` in `timeout_seconds`
+      %%> - checks again that the Project uses the GitHub App and that `publish_branch` is not its default branch. A refusal takes the queued run back, so the key can be used again
+      %%> Not included:
+      %%> - no Operation and no call to anything outside Orbit. Whoever runs the workflow claims the run with `instance:create` and ends it with `schedule-run:complete`
+    end
   else target_kind command
     loop each other Schedule, side by side
       alt concurrency forbid and its manual run is queued or running
@@ -83,13 +98,14 @@ sequenceDiagram
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `422 validation.failed`, or `500 internal`
     %%> - `409 schedule.target_unavailable` when no Instance has a run: none is linked, or every one is unavailable. The message names each with its code, and nothing is recorded
     %%> - for `provider.check`: `409 extension.disabled` when Tasks is off, or `409 provider.check_project_ineligible` when the Project no longer reads Orbit's release repository through the GitHub App
+    %%> - for a `workflow`: `422 tasks.github_app_required` when the Project now reads its repository through the GitHub CLI, or `409 workflow.publish_branch_default` when `publish_branch` has become its default branch
     %%> - for a `task`: `409 extension.disabled` when Tasks is off, `422 tasks.github_app_required` when the Project now reads its repository through the GitHub CLI, or another refusal of `task:create`, such as `422 tasks.brief_invalid`
   else at least one run
     G-->>C: 200 OK<br/>runs[] · unavailable[]
     %%> Result:
     %%> - does not wait for the Operations
     %%> - repeat the request with the same key to read these runs and reach the Instances in `unavailable`
-    %%> - an `operation` or a `task` has one run and an empty `unavailable`
+    %%> - an `operation`, a `task` or a `workflow` has one run and an empty `unavailable`
   end
   opt target_kind command
     A-->>G: Receipt of schedule.run<br/>orbit.agent.{node}.receipts
@@ -99,5 +115,6 @@ sequenceDiagram
   %%> - `succeeded` once the node has started the command, else `failed` or `cancelled` with a redacted `error`. A Hub restart ends it `failed` with `operation.interrupted`
   %%> - for an `operation`: the status of its Operation, and `task_id` when it created a task. A `skipped` run that names the same Operation stays `skipped`
   %%> - for a `task`, in the transaction that ends the task: `succeeded` when it was `completed`, else `failed` with `tasks.failed`, `tasks.cancelled` or `tasks.deleted`. Only the run that created the task ends. A `skipped` run that names it stays `skipped`
+  %%> - for a `workflow`: as `schedule-run:complete` or a deadline ends it, once its Instance is gone
   %%> - moves the Project schedule's `last_run_at` and `last_run_status` forward, never back
   %%> - the node reports how the command itself ended. That moves the Schedule's `last_run_*` and adds no run

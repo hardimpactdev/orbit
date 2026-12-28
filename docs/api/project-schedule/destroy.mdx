@@ -9,7 +9,7 @@ description: "Delete a Project schedule."
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Deletes the Project schedule record from the Hub database and returns `200 OK` with the deleted record (including `spec.command`). Makes no node contact and starts no Operation. Schedules already recorded from it stay on their Instances with `project_schedule_id` set to `null`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is when the Hub starts an enabled `operation` or `task` next, and `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`. The `spec` of an `operation` has `operation` and `calendar`. The `spec` of a `task` has `calendar`, `title`, `brief`, `objectives`, `excluded_changes`, `mode`, and `runner` when it is set.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, `target_kind`, `enabled`, `concurrency`, `next_run_at`, `last_run_at`, `last_run_status` (`next_run_at` is when the Hub starts an enabled `operation`, `task` or `workflow` next, and `null` for a `command`; the last two tell how the newest of its [runs](/api/project-schedule/runs) ended), and `spec` with `command`, `calendar`, and `timeout_seconds`. The `spec` of an `operation` has `operation` and `calendar`. The `spec` of a `task` has `calendar`, `title`, `brief`, `objectives`, `excluded_changes`, `mode`, and `runner` when it is set. The `spec` of a `workflow` has `calendar`, `workflow`, `timeout_seconds`, and `inputs` and `publish_branch` when they are set.
 
 ## Flow
 
@@ -26,4 +26,5 @@ description: "Delete a Project schedule."
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
+| `409` | `schedule.run_active` | A run of the `workflow` still has its Instance. [Complete the run](/api/schedule-run/complete) and wait until it is `terminal`. |
 | `500` | `internal` | Internal database error. |

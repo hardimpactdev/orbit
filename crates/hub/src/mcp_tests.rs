@@ -823,7 +823,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     let listed = reply["result"]["tools"].as_array().unwrap();
     let schema = |name| &listed.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
     for (name, required) in [
-        ("instance-create", &["project", "node", "name"][..]),
+        ("instance-create", &["project"][..]),
         ("instance-mailpit-setup", &["instance"]),
         ("instance-database-add", &["instance", "database"]),
         ("instance-node-service-list", &["instance"]),
@@ -855,7 +855,61 @@ async fn tools_list_advertises_http_arguments(app: Application) {
             .collect();
         assert_eq!(fields, required.iter().copied().collect(), "{name}");
     }
+    // What else a create needs depends on `restricted`, which a tool's schema cannot say with `required`: its
+    // descriptions do, and the Hub checks it.
+    let create = &schema("instance-create")["properties"];
+    for (argument, rule) in [
+        ("node", "Required unless `restricted`"),
+        ("name", "Required, but left out with `schedule_run_id`"),
+        ("schedule_run_id", "Needs `restricted: true`"),
+    ] {
+        let description = create[argument]["description"].as_str().unwrap();
+        assert!(description.contains(rule), "{argument}: {description}");
+    }
+    assert_eq!(create["restricted"]["default"], false);
+    assert_eq!(create["schedule_run_id"]["format"], "uuid");
+    let run = "00000000-0000-4000-8000-000000000000";
+    for (arguments, refused) in [
+        (json!({}), &["name", "node"][..]),
+        (json!({"restricted": false, "node": "dev"}), &["name"]),
+        (json!({"restricted": true}), &["name"]),
+        (
+            json!({"restricted": true, "name": "x", "node": "dev"}),
+            &["node"],
+        ),
+        (
+            json!({"restricted": true, "name": "x", "schedule_run_id": run}),
+            &["name"],
+        ),
+        (
+            json!({"node": "dev", "name": "x", "schedule_run_id": run}),
+            &["schedule_run_id"],
+        ),
+    ] {
+        let mut sent = arguments.clone();
+        sent["project"] = json!("shop");
+        let call = json!({"name": "instance-create", "arguments": sent});
+        let (status, reply) = rpc(&app, "tools/call", call).await;
+        assert_eq!(status, StatusCode::OK, "{arguments}: {reply}");
+        assert_eq!(reply["result"]["isError"], true, "{arguments}: {reply}");
+        let body = tool_body(&reply);
+        let fields: BTreeSet<_> = body["error"]["details"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{arguments}: {body}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            fields,
+            refused.iter().copied().collect(),
+            "{arguments}: {body}"
+        );
+    }
     for (name, argument, kind) in [
+        ("instance-create", "node", "string"),
+        ("instance-create", "name", "string"),
+        ("instance-create", "restricted", "boolean"),
+        ("instance-create", "schedule_run_id", "string"),
         ("instance-show", "instance", "integer"),
         ("instance-database-add", "database", "string"),
         ("instance-database-add", "prefix", "string"),
@@ -1086,6 +1140,7 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         "realtime-auth",
         "node-credentials",
         "instance-exec",
+        "schedule-run-complete",
     ] {
         let op = api::catalogue()
             .iter()
@@ -1147,6 +1202,26 @@ async fn project_schedule_and_dev_deploy_step_tools_omit_commands(app: Applicati
             "project-schedule-destroy",
             json!({"schedule": "nightly"}),
             json!("nightly"),
+        ),
+        (
+            "project-schedule-create",
+            json!({
+                "name": "upgrade", "target_kind": "workflow", "spec": {
+                    "calendar": "daily", "workflow": "upgrade",
+                    "inputs": {"note": "password=test-only-secret"}
+                }
+            }),
+            json!("upgrade"),
+        ),
+        (
+            "project-schedule-show",
+            json!({"schedule": "upgrade"}),
+            json!("upgrade"),
+        ),
+        (
+            "project-schedule-destroy",
+            json!({"schedule": "upgrade"}),
+            json!("upgrade"),
         ),
         (
             "project-dev-deploy-step-create",

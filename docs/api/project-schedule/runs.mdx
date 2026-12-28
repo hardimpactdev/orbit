@@ -12,7 +12,7 @@ description: "List the runs of a Project schedule, newest first."
 - **Query parameters** (unknown parameters are refused with `422 validation.failed`):
   - `limit`: optional integer from `1` to `200` (default `50`).
   - `cursor`: optional opaque cursor from the previous page's `meta.next_cursor`.
-- **Links**: `schedule_id` names the Instance's [Schedule](/api/schedule/show) and `operation_id` the [Operation](/api/operation/show). `task_id` names the [task](/api/task/show) that an `operation` or the run of a `task` created. A `skipped` run of a `task` names the task that was still open. The `source_link` of a scheduled task is `orbit:schedule-run:<run id>`. `workflow_run_id` is reserved.
+- **Links**: `schedule_id` names the Instance's [Schedule](/api/schedule/show) and `operation_id` the [Operation](/api/operation/show). `task_id` names the [task](/api/task/show) that an `operation` or the run of a `task` created. A `skipped` run of a `task` names the task that was still open. The `source_link` of a scheduled task is `orbit:schedule-run:<run id>`. `workflow_run_id` is reserved. The run of a `workflow` names its own [Instance](/api/instance/show) in `instance_id` and `instance_name`, and has `lifecycle_phase`, `outcome`, `base_commit`, `publish_branch`, `queue_expires_at` and `timeout_at`.
 - **Text**: `summary` and `error` hold at most 500 characters, without the command, the Instance's environment values or credentials. Read the command's output with [`schedule:logs`](/api/schedule/logs).
 
 | `trigger` | Recorded when | `status` |
@@ -21,6 +21,7 @@ description: "List the runs of a Project schedule, newest first."
 | `scheduled` | A node reports the end of a run that the Schedule's timer started. | `succeeded` or `failed`, as the command ended. |
 | `scheduled` | The Hub starts an `operation` at a time its calendar names (`scheduled_for`). | That of its Operation, `skipped` while the same Operation runs, or `failed` when the Hub refused to start it. |
 | `manual`, `scheduled` | A `task` is run by request, or at a time its calendar names. | `running` while its task is open, `succeeded` when the task was `completed`, `failed` when it failed, was cancelled or deleted, or was never created. `skipped` while an earlier task is open. |
+| `manual`, `scheduled` | A `workflow` is run by request, or at a time its calendar names. | `queued` until its workflow [claims it](/concepts/schedules#workflows-outside-orbit), `running` until its Instance is gone, then `succeeded` or `failed`. `skipped` while an earlier run is open. |
 
 A `scheduled` run of a `command` holds when the command started and ended, in whole seconds. It appears once the command has ended. A run started by hand never appears as `scheduled`: a `manual` run ends with its Operation, and the end of its command updates only the `last_run_*` fields of the [Schedule](/api/schedule/show). A run started with [`schedule:run`](/api/schedule/run) is not in this history.
 

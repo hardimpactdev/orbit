@@ -604,8 +604,9 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         {
             Scope::Hub
         }
-        // A command in a container acts for the Hub, not for the container's node.
+        // A command in a container acts for the Hub, not for the container's node, and so does the run that has it.
         "instances/{instance}/exec"
+        | "schedule-runs/{run}/complete"
         | "instances/{instance}/replicas"
         | "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"

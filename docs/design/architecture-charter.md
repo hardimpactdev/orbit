@@ -87,6 +87,7 @@ Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 
 ### 11. Native Rust Hub Self-Updater — Zero Swamp in Operations (Slice 5)
 - `hub:release:deploy` and `hub:release:rollback` use a **native Rust transient-systemd-unit self-updater** (SHA-256 verify, SQLite `VACUUM INTO` backup, atomic `/opt/orbit-hub/current` symlink swap, `/up` health probe, automatic rollback on failure — matching `orbit-agent`'s `tool.release`). **Swamp is completely eliminated from production operations.**
+- A central Swamp may be a **client** of the Hub's HTTP API, as any caller with Hub access is. The Hub schedules and owns the runs of a `workflow` Project schedule and their Instances. It never calls Swamp, holds no workflow or upgrade policy, and puts no Swamp binary or credential into an Instance ([Workflows outside Orbit](../concepts/schedules.mdx#workflows-outside-orbit)).
 
 ### 12. Production Ingress Cutover Without `caddy.adopt` (Slice 6)
 - Cut over `ingress` (Node 1841) and `services` (Node 17) via a **one-time Let's Encrypt cert directory copy** into Omega's managed `<prefix>-caddy` storage dir, verifying routes on coexistence `:8480/:8443` via `admin.sock`, followed by one atomic `:80/:443` swap. Zero permanent `caddy.adopt` code anywhere.

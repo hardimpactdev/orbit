@@ -289,6 +289,7 @@ mod tests {
             created_at: time(at),
             started_at: Some(time(at)),
             finished_at: None,
+            workflow: None,
         };
         assert!(sdb::insert_project_schedule_run(&manual).await.unwrap());
 

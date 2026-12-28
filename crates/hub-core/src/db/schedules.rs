@@ -381,6 +381,7 @@ impl ProjectSchedule {
         match &self.spec {
             ProjectScheduleSpec::Operation { calendar, .. }
             | ProjectScheduleSpec::Task { calendar, .. }
+            | ProjectScheduleSpec::Workflow { calendar, .. }
                 if self.enabled =>
             {
                 calendar
@@ -422,6 +423,20 @@ pub enum ProjectScheduleSpec {
         #[serde(flatten)]
         task: ScheduledTask,
     },
+    Workflow {
+        /// The name of the workflow. The Hub does not know what it does.
+        workflow: String,
+        /// Evaluated by the Hub itself ([`OnCalendar`]).
+        calendar: String,
+        /// How long a run waits for its workflow, and how long the workflow may then take.
+        timeout_seconds: i64,
+        /// What the workflow takes. No secrets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inputs: Option<serde_json::Map<String, Value>>,
+        /// The branch the workflow's result goes to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publish_branch: Option<String>,
+    },
 }
 
 impl ProjectScheduleSpec {
@@ -429,7 +444,8 @@ impl ProjectScheduleSpec {
         match self {
             Self::Command { calendar, .. }
             | Self::Operation { calendar, .. }
-            | Self::Task { calendar, .. } => calendar,
+            | Self::Task { calendar, .. }
+            | Self::Workflow { calendar, .. } => calendar,
         }
     }
 
@@ -612,7 +628,7 @@ pub enum RunTrigger {
 
 /// How a run ended, or `skipped` when it never started. A run that an Operation carries has the status of that Operation
 /// ([`super::Status`]), so it is `queued` or `running` first and may end `cancelled`. The run of a `task` is `running`
-/// while its task is open.
+/// while its task is open, that of a `workflow` from its claim until its Instance is gone ([`workflow::Phase`]).
 pub mod run_status {
     pub const QUEUED: &str = "queued";
     pub const SUCCEEDED: &str = "succeeded";
@@ -646,6 +662,9 @@ pub struct ProjectScheduleRun {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Only for the run of a `workflow`.
+    #[serde(flatten)]
+    pub workflow: Option<WorkflowRun>,
 }
 
 /// `SELECT <every column> FROM project_schedule_runs <rest>`.
@@ -654,11 +673,15 @@ macro_rules! select_run {
         concat!(
             "SELECT id, project_schedule_id, trigger, scheduled_for, idempotency_key, status, error_code, ",
             "schedule_id, operation_id, task_id, workflow_run_id, created_at, started_at, finished_at, summary, ",
-            "error FROM project_schedule_runs ",
+            "error, lifecycle_phase, outcome, instance_name, instance_id, base_commit, publish_branch, ",
+            "queue_expires_at, timeout_at FROM project_schedule_runs ",
             $rest
         )
     };
 }
+
+pub mod workflow;
+pub use workflow::WorkflowRun;
 
 fn run_row(r: &Row) -> Result<ProjectScheduleRun> {
     Ok(ProjectScheduleRun {
@@ -678,17 +701,19 @@ fn run_row(r: &Row) -> Result<ProjectScheduleRun> {
         finished_at: opt_time(r, 13)?,
         summary: r.try_get(14)?,
         error: r.try_get(15)?,
+        workflow: WorkflowRun::from_row(r, 16)?,
     })
 }
 
 /// Records a new run. Answers `false`, and records nothing, when the run is already there: the same calendar time of a
 /// Hub-started run, the same key for the same Schedule, or the same start of a Schedule's timer run.
 pub async fn insert_project_schedule_run(run: &ProjectScheduleRun) -> Result<bool> {
+    let workflow = run.workflow.as_ref();
     let inserted = sql(
         "INSERT INTO project_schedule_runs (id, project_schedule_id, trigger, scheduled_for, idempotency_key, status,
              error_code, schedule_id, operation_id, task_id, workflow_run_id, created_at, started_at, finished_at,
-             summary, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             summary, error, lifecycle_phase, publish_branch, queue_expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT DO NOTHING",
     )?
     .bind(&run.id)
@@ -707,6 +732,9 @@ pub async fn insert_project_schedule_run(run: &ProjectScheduleRun) -> Result<boo
     .bind(run.finished_at.map(ts))
     .bind(&run.summary)
     .bind(&run.error)
+    .bind(workflow.map(|w| stored_word(w.lifecycle_phase)))
+    .bind(workflow.and_then(|w| w.publish_branch.as_deref()))
+    .bind(workflow.and_then(|w| w.queue_expires_at).map(ts))
     .update()
     .await?;
     Ok(inserted > 0)
@@ -864,8 +892,10 @@ pub async fn close_run(
     let closed = sql(
         "UPDATE project_schedule_runs
          SET status = ?3, operation_id = COALESCE(?4, operation_id), error_code = ?5, summary = ?6, error = ?7,
-             finished_at = ?8
-         WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2 AND task_id IS ?9",
+             finished_at = ?8,
+             lifecycle_phase = CASE WHEN lifecycle_phase IS NULL THEN NULL ELSE 'terminal' END
+         WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2 AND task_id IS ?9
+             AND (lifecycle_phase IS NULL OR lifecycle_phase = 'queued')",
     )?
     .bind(&run.id)
     .bind(&run.operation_id)
@@ -1036,6 +1066,7 @@ pub async fn record_timer_run(
         created_at: started_at,
         started_at: Some(started_at),
         finished_at: Some(finished_at),
+        workflow: None,
     })
     .await?;
     if recorded {
@@ -1330,12 +1361,13 @@ pub mod tests {
         }
         assert_eq!(
             sql("DELETE FROM migrations WHERE migration IN
-                 ('2026_12_27_120000_project_schedule_targets', '2026_12_27_130000_project_schedule_run_details')")
+                 ('2026_12_27_120000_project_schedule_targets', '2026_12_27_130000_project_schedule_run_details',
+                  '2026_12_28_000000_workflow_schedule_runs')")
                 .unwrap()
                 .delete()
                 .await
                 .unwrap(),
-            2
+            3
         );
         let spec = ProjectScheduleSpec::Command {
             command: "php artisan schedule:run --no-interaction".into(),
@@ -1416,6 +1448,7 @@ pub mod tests {
                 created_at: at.unwrap(),
                 started_at: at,
                 finished_at: None,
+                workflow: None,
             };
             change(&mut run);
             let inserted = insert_project_schedule_run(&run).await.unwrap();

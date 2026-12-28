@@ -71,6 +71,14 @@ impl TaskGroups for Groups {
         Box::pin(scheduled::find(project, run))
     }
 
+    fn names_instance<'a>(
+        &'a self,
+        name: &'a str,
+        instance: i64,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(scheduled::names_instance(name, instance))
+    }
+
     fn ended(&self, task: i64) -> BoxFuture<'_, HostResult<Option<TaskEnd>>> {
         Box::pin(scheduled::ended(task))
     }

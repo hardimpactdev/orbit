@@ -11,7 +11,7 @@ description: "Enable a Project schedule and the timers recorded from it."
 - **Execution**: Records `enabled: true` first, so new Instances and production releases receive the Schedule again. It then starts one `schedule.enable` Operation for each `active` [Schedule](/api/schedule/list) recorded from the Project schedule, also one whose timer was turned off by hand. It answers `200 OK` without waiting for those Operations. Follow each with [`operation:show`](/api/operation/show).
 - **Skipped timers**: An Instance that cannot take the change now does not fail the request. Its timer keeps its state, and its entry in `timers` names the reason in `skipped`. Repeat the request to reach it.
 - **Production**: A release made while the Project schedule was disabled or did not name `production` does not hold the Schedule. Enabling installs it in the live release with its timer on. An Instance without a live release is skipped.
-- **Operations**: An `operation` or a `task` has no Schedules, so `timers` is empty. The Hub starts it at its next calendar time, shown as `next_run_at`.
+- **Operations**: An `operation`, a `task` or a `workflow` has no Schedules, so `timers` is empty. The Hub starts it at its next calendar time, shown as `next_run_at`.
 - **Response fields**: Those of [`project:schedule:show`](/api/project-schedule/show), and `timers` with `schedule_id`, `instance_id`, `operation_id` (or `null`), and `skipped` (or `null`). The MCP result omits `spec.command`.
 
 | `skipped` | Meaning |
