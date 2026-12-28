@@ -192,7 +192,9 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     store::wait(blocked, dependencies::BLOCKED, "Waiting", None, now)
         .await
         .unwrap();
-    dependencies::set(blocked, &[running]).await.unwrap();
+    dependencies::set(blocked, &[running], Utc::now())
+        .await
+        .unwrap();
     let done = seed(2, "completed", None, TaskMode::Automated).await;
     store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
         .unwrap()

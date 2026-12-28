@@ -35,7 +35,7 @@
       "    G->>D: Save version 1 · brief review pending<br/>todo records start intent in the same transaction",
       "    %%> What it records:",
       "    %%> - `number`, the task's permanent number within its Project, from the Project's own counter in the same transaction. A refused or rolled-back create takes none, a replayed submission keeps its task's, and deleting a task never frees one. Clients build the short ID from the Project's current `code`; `id` stays the key everywhere",
-      "    %%> - a task created in `todo` records `todo_since` and `ready_at`",
+      "    %%> - a task created in `todo` records `todo_since` and `ready_at`, and starts its blocked wait at zero (see `task/update`)",
       "    %%> - in the same transaction, a draft's provenance and its submission keyed by caller, `submission_id` and request fingerprint; a refusal or failure records none of them. `base_ref` and `base_commit` are provenance only and pin no checkout",
       "    %%> - Save and start records start_requested_at once. After commit and on restart the Hub promotes requested drafts that pass the todo checks. An invalid draft keeps its request and readiness issues until corrected. Ordinary drafts stay in backlog.",
       "    G-->>C: 201 Created<br/>status · todo_readiness",

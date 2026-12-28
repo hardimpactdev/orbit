@@ -10,7 +10,8 @@ use crate::{Host, HostResult};
 
 /// Reads task delivery summaries from the Hub's recorded task history.
 pub trait TaskInsights: Send + Sync + 'static {
-    /// Returns Projects with completion, failure, merge, or `needs_attention` activity in the half-open UTC window.
+    /// Returns Projects with completion, failure, merge, or `needs_attention` activity, or a task start with a tracked
+    /// queue wait, in the half-open UTC window.
     ///
     /// # Errors
     ///
@@ -32,6 +33,10 @@ pub struct ProjectTaskInsights {
     pub throughput: TaskThroughput,
     /// Elapsed time from task start to merge or completion.
     pub cycle_time_seconds: TaskCycleTime,
+    /// For each task started in the window, the part of its last wait in `todo` with no unresolved blocker.
+    pub unblocked_queue_wait_seconds: TaskCycleTime,
+    /// For the same tasks, the part of that wait with an unresolved blocker.
+    pub blocked_by_wait_seconds: TaskCycleTime,
     /// Recorded review receipts for the included task groups, including subtask reviews.
     pub review_rounds: u64,
     /// The `needs_attention` flags of the Project's top-level tasks raised in the window, by reason, whether still open
@@ -50,10 +55,10 @@ pub struct TaskThroughput {
     pub merged: u64,
 }
 
-/// Nearest-rank percentiles in seconds, with one sample per successfully delivered task.
+/// Nearest-rank percentiles in seconds, with at most one sample per task.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TaskCycleTime {
-    /// Successful tasks with a recorded start and a nonnegative elapsed time.
+    /// Tasks with a recorded, nonnegative elapsed time.
     pub samples: usize,
     /// 50th percentile, absent when there are no samples.
     pub p50: Option<f64>,

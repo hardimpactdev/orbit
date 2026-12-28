@@ -1152,6 +1152,20 @@ pub struct InsightsSummary {
     pub tokens: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     pub tokens_per_merged_pr: Option<f64>,
+    /// Last wait in todo of the tasks that started, without an unresolved blocker. Absent on older Orbits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_number"
+    )]
+    pub unblocked_queue_wait_ms: Option<f64>,
+    /// The same waits, with an unresolved `blocked_by`. Absent on older Orbits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_number"
+    )]
+    pub blocked_by_wait_ms: Option<f64>,
     /// Ready to merged.
     #[serde(default, deserialize_with = "lenient_number")]
     pub lead_time_ms: Option<f64>,
@@ -1233,6 +1247,11 @@ pub struct ProjectTaskInsights {
     pub project_id: i64,
     pub throughput: TaskThroughput,
     pub cycle_time_seconds: TaskCycleTime,
+    /// Absent on older Orbits, as is `blocked_by_wait_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblocked_queue_wait_seconds: Option<TaskCycleTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_wait_seconds: Option<TaskCycleTime>,
     pub review_rounds: u64,
     pub failure_causes: std::collections::BTreeMap<String, u64>,
 }
@@ -1813,6 +1832,47 @@ mod tests {
         let insights = decode_task_insights(&insights_wire(projects, json!([]))).expect("decodes");
         let ids: Vec<_> = insights.projects.iter().map(|p| p.project_id).collect();
         assert_eq!(ids, vec![8]);
+    }
+
+    #[test]
+    fn decodes_both_queue_waits_and_older_answers_without_them() {
+        let time = |p50: f64| json!({ "samples": 1, "p50": p50, "p90": p50, "p95": p50 });
+        let older = json!({
+            "project_id": 7,
+            "throughput": { "completed": 0, "failed": 0, "merged": 0 },
+            "cycle_time_seconds": time(3.0),
+            "review_rounds": 0,
+            "failure_causes": {}
+        });
+        let mut newer = older.clone();
+        newer["project_id"] = json!(8);
+        newer["unblocked_queue_wait_seconds"] = time(40.0);
+        newer["blocked_by_wait_seconds"] = time(0.0);
+        let daily = json!([
+            { "date": "2026-11-18", "merged": 1 },
+            { "date": "2026-11-19", "merged": 1, "unblocked_queue_wait_ms": 40_000, "blocked_by_wait_ms": 0 }
+        ]);
+        let insights =
+            decode_task_insights(&insights_wire(json!([older, newer]), daily)).expect("decodes");
+        let waits: Vec<_> = insights
+            .daily
+            .iter()
+            .map(|b| {
+                (
+                    b.values.unblocked_queue_wait_ms,
+                    b.values.blocked_by_wait_ms,
+                )
+            })
+            .collect();
+        assert_eq!(waits, [(None, None), (Some(40_000.0), Some(0.0))]);
+        let [older, newer] = insights.projects.as_slice() else {
+            panic!("both Projects decode: {:?}", insights.projects);
+        };
+        assert_eq!(older.unblocked_queue_wait_seconds, None);
+        assert_eq!(older.blocked_by_wait_seconds, None);
+        let p50 = |time: Option<TaskCycleTime>| time.and_then(|time| time.p50);
+        assert_eq!(p50(newer.unblocked_queue_wait_seconds), Some(40.0));
+        assert_eq!(p50(newer.blocked_by_wait_seconds), Some(0.0));
     }
 
     #[test]

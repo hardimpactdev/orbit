@@ -46,6 +46,7 @@ sequenceDiagram
       else contract met
         G->>D: Save the task and emit task.updated<br/>queue its start only when entering todo
         %%> - On entry, record todo_since, the first ready_at and start_requested_at in the same transaction. Resume after commit (see task/start). An edit preserves all three times.
+        %%> - Entry also starts the blocked wait `task:insights` reports at zero. In the transaction that replaces `blocked_by` in `todo`, first count the time since the last count in which any old blocker had not completed (`ended_at`), overlaps once. A wait from before Orbit tracked it stays untracked until the next entry. Counting never changes when a start goes ahead.
         %%> - a blocker that has not completed holds the start in `todo` with `start_waiting.code` `tasks.blocked` and no Operation (see `task/start`); full macOS VM slots, a full Linux fleet or a refreshing default make the start wait in `todo` with `start_waiting`; any other failure flags `needs_attention` `start_failed`, and `task:start` retries it
         G-->>C: 200 OK<br/>task · status todo
       end

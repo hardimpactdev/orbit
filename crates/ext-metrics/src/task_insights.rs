@@ -134,6 +134,13 @@ mod tests {
 
     use super::exposition;
 
+    const NONE: TaskCycleTime = TaskCycleTime {
+        samples: 0,
+        p50: None,
+        p90: None,
+        p95: None,
+    };
+
     #[test]
     fn groups_samples_and_escapes_failure_labels() {
         let text = exposition(&[
@@ -150,6 +157,8 @@ mod tests {
                     p90: Some(12.5),
                     p95: Some(12.5),
                 },
+                unblocked_queue_wait_seconds: NONE,
+                blocked_by_wait_seconds: NONE,
                 review_rounds: 2,
                 failure_causes: BTreeMap::from([("check\\\"failed\nretry".into(), 1)]),
             },
@@ -160,12 +169,9 @@ mod tests {
                     failed: 1,
                     merged: 0,
                 },
-                cycle_time_seconds: TaskCycleTime {
-                    samples: 0,
-                    p50: None,
-                    p90: None,
-                    p95: None,
-                },
+                cycle_time_seconds: NONE,
+                unblocked_queue_wait_seconds: NONE,
+                blocked_by_wait_seconds: NONE,
                 review_rounds: 0,
                 failure_causes: BTreeMap::from([("unknown".into(), 1)]),
             },

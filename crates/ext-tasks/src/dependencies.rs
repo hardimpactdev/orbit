@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_extension::{Host, HostResult, Refusal};
 use serde_json::{Value, json};
 
@@ -224,9 +224,11 @@ async fn reaches(from: i64, to: i64) -> HostResult<bool> {
     Ok(false)
 }
 
-/// Replaces `task`'s blockers with `ids`, in the caller's transaction. A deleted blocker that stays
-/// in the list stays unresolved, even when a later task took its ID: only removing it from the list resolves it.
-pub(crate) async fn set(task: i64, ids: &[i64]) -> HostResult<()> {
+/// Replaces `task`'s blockers with `ids` at `now`, in the caller's transaction, and counts the wait for the old ones
+/// first ([`store::count_blocked_wait`]). A deleted blocker that stays in the list stays unresolved, even when a later
+/// task took its ID: only removing it from the list resolves it.
+pub(crate) async fn set(task: i64, ids: &[i64], now: DateTime<Utc>) -> HostResult<()> {
+    store::count_blocked_wait(task, now).await?;
     let gone: Vec<(i64, String)> = sql(
         "SELECT blocker_id, blocker_deleted_at FROM task_dependencies
          WHERE task_id = ?1 AND blocker_deleted_at IS NOT NULL",
@@ -569,15 +571,7 @@ pub(crate) async fn recover(host: &Arc<dyn Host>) -> HostResult<()> {
 /// The `todo` tasks in other Projects that wait for a task of `project`, which is being deleted: they are looked at
 /// again once the deletion commits, and each finds its blocker gone and is flagged.
 pub(crate) async fn project_deleting(project: i64) -> HostResult<()> {
-    // Durable, whatever the dependant's status: the blocker is gone for good, even once a new task takes its ID.
-    sql("UPDATE task_dependencies SET blocker_deleted_at = ?2
-         WHERE blocker_deleted_at IS NULL
-           AND blocker_id IN (SELECT id FROM tasks WHERE project_id = ?1 AND parent_id IS NULL)")?
-    .bind(project)
-    .bind(store::ts(Utc::now()))
-    .statement()
-    .await
-    .map_err(store::Error::from)?;
+    let now = Utc::now();
     let ids = sql("SELECT DISTINCT d.task_id FROM task_dependencies d
          JOIN tasks b ON b.id = d.blocker_id JOIN tasks t ON t.id = d.task_id
          WHERE b.project_id = ?1 AND t.project_id != ?1 AND t.status = 'todo'
@@ -589,6 +583,19 @@ pub(crate) async fn project_deleting(project: i64) -> HostResult<()> {
     .iter()
     .map(|r| r.try_get(0).map_err(store::Error::from))
     .collect::<store::Result<Vec<i64>>>()?;
+    // A blocker that completed turns unresolved again once it is gone, so the wait until now is counted before that.
+    for id in &ids {
+        store::count_blocked_wait(*id, now).await?;
+    }
+    // Durable, whatever the dependant's status: the blocker is gone for good, even once a new task takes its ID.
+    sql("UPDATE task_dependencies SET blocker_deleted_at = ?2
+         WHERE blocker_deleted_at IS NULL
+           AND blocker_id IN (SELECT id FROM tasks WHERE project_id = ?1 AND parent_id IS NULL)")?
+    .bind(project)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(store::Error::from)?;
     deleted_after_commit(ids).await
 }
 

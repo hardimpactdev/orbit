@@ -165,7 +165,7 @@ sequenceDiagram
               G->>D: Apply the task model guard, mark running and save the first turn<br/>instance_id · running · started_at · pending turn · slot kept
               %%> What it does:
               %%> - one transaction binds the Instance and saves the implementer's pending first turn with its `request_id`; a restart after it commits resends that turn with the same `request_id` at Hub start, and one before it leaves the start requested, so it runs again
-              %%> - The fenced transaction rechecks the complete todo contract and blockers before binding and saving the first turn. A refusal saves neither.
+              %%> - The fenced transaction rechecks the complete todo contract and blockers before binding and saving the first turn. A refusal saves neither. It also counts the blocked wait up to `started_at`, which ends the wait `task:insights` reports.
               %%> - at Hub start, a `running` task that has its Instance but no saved workflow (one a restart cut off before both shared one transaction) needs attention with reason `turn_failed`; `task:start` saves and sends its first turn
               G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
               %%> What it does:

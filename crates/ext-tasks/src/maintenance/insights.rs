@@ -18,6 +18,9 @@
 //!   revision. Null only when there are no merged rows.
 //! - Stuck PRs: live count of open task pull requests (`pull_requests.state = 'open'`) created more than
 //!   [`STUCK_PR_AGE`] ago, reported in `current` regardless of the requested period (`null` in `previous` and trends).
+//! - Queue wait: apart from the rows, each top-level task that started in the window is one sample of its last wait in
+//!   `todo` (`todo_since` to `started_at`), split into the time with an unresolved blocker (`blocked_wait_ms`) and the
+//!   rest, provisioning included ([`waits`]). A wait nothing tracked is in neither.
 //! - Waste: every known token of a failed or cancelled row that did not merge, and of a merged row the tokens of the
 //!   agents of its feedback fix-up subtasks. A completed row that did not merge wasted nothing.
 //! - Open: the tasks that have not ended, now, apart from the window. One is stuck ([`stuck`]) while it needs
@@ -112,12 +115,12 @@ impl Period {
 
     /// The trend of the window that starts at `from`, oldest first, with every empty bucket: by day, or intraday for
     /// a period of hours. The other series is empty.
-    fn series(self, rows: &[Row], from: DateTime<Utc>) -> (Vec<Day>, Vec<Hour>) {
+    fn series(self, rows: &[Row], waits: &[Wait], from: DateTime<Utc>) -> (Vec<Day>, Vec<Hour>) {
         let (duration, step) = self.span();
         let to = from + duration;
         let buckets = std::iter::successors(Some(from), |start| Some(*start + step))
             .take_while(|start| *start < to)
-            .map(|start| (start, summary(&within(rows, &(start..start + step)))));
+            .map(|start| (start, numbers(rows, waits, &(start..start + step))));
         if step < TimeDelta::days(1) {
             let hourly = buckets.map(|(start, summary)| Hour {
                 hour: rfc3339(start),
@@ -262,6 +265,10 @@ struct Summary {
     tokens_per_merged_pr: Option<u64>,
     /// Ready (`ready_at`) to started (`started_at`), over rows with both times.
     wait_time_ms: Option<i64>,
+    /// Time in `todo` with no unresolved blocker until the start, over the tasks that started in the window.
+    unblocked_queue_wait_ms: Option<i64>,
+    /// Time in `todo` with an unresolved blocker, over the same tasks.
+    blocked_by_wait_ms: Option<i64>,
     /// Ready to merged, over merged rows.
     lead_time_ms: Option<i64>,
     /// Started (`started_at`) to done (`merged_at`, or `ended_at` when completed without a merge).
@@ -431,9 +438,10 @@ async fn report(
         trend_start.min(previous.start)..window.end.max(trend_end),
     )
     .await?;
+    let waits = waits(db, project_id, previous.start..window.end).await?;
     let current = within(&rows, &window);
-    let (daily, hourly) = period.series(&rows, window.start);
-    let mut current_summary = summary(&current);
+    let (daily, hourly) = period.series(&rows, &waits, window.start);
+    let mut current_summary = numbers(&rows, &waits, &window);
     current_summary.stuck_prs = Some(stuck_prs(db, project_id, now).await?);
     Ok(Report {
         period,
@@ -456,7 +464,7 @@ async fn report(
         breakdowns: Breakdowns {
             model: by_model(&current),
         },
-        previous: summary(&within(&rows, &previous)),
+        previous: numbers(&rows, &waits, &previous),
         current: current_summary,
         projects: summarize(db, project_id, window.clone()).await?,
         open: open(db, project_id, now).await?,
@@ -469,6 +477,17 @@ async fn report(
 fn within<'a>(rows: &'a [Row], range: &Range<DateTime<Utc>>) -> Vec<&'a Row> {
     let range = range.start.timestamp_millis()..range.end.timestamp_millis();
     rows.iter().filter(|row| range.contains(&row.at)).collect()
+}
+
+/// The numbers of one window: those of its rows, and the queue waits that ended in it.
+fn numbers(rows: &[Row], waits: &[Wait], range: &Range<DateTime<Utc>>) -> Summary {
+    let millis = range.start.timestamp_millis()..range.end.timestamp_millis();
+    let started = || waits.iter().filter(|wait| millis.contains(&wait.started));
+    Summary {
+        unblocked_queue_wait_ms: median(started().map(|wait| wait.unblocked)),
+        blocked_by_wait_ms: median(started().map(|wait| wait.blocked)),
+        ..summary(&within(rows, range))
+    }
 }
 
 fn rfc3339(time: DateTime<Utc>) -> String {
@@ -867,6 +886,7 @@ fn count(rows: &[&Row], keep: impl Fn(&Row) -> bool) -> u64 {
     rows.iter().filter(|row| keep(row)).map(|_| 1).sum()
 }
 
+/// The numbers of `rows` alone, with neither queue wait ([`numbers`]).
 fn summary(rows: &[&Row]) -> Summary {
     let merged: Vec<&Row> = rows.iter().copied().filter(|row| row.merged).collect();
     let known: Vec<&Row> = rows
@@ -892,6 +912,8 @@ fn summary(rows: &[&Row]) -> Summary {
         tokens,
         tokens_per_merged_pr: tokens_per_merged_pr(rows),
         wait_time_ms: median(rows.iter().filter_map(|row| row.wait)),
+        unblocked_queue_wait_ms: None,
+        blocked_by_wait_ms: None,
         lead_time_ms: median(merged.iter().filter_map(|row| row.lead)),
         delivery_time_ms: median(rows.iter().filter_map(|row| row.delivery)),
         deploy_wait_ms: median(merged.iter().filter_map(|row| row.deploy_wait)),
@@ -990,6 +1012,55 @@ fn share(part: u64, whole: u64) -> Option<f64> {
     (whole > 0).then(|| part as f64 / whole as f64)
 }
 
+/// The last wait in `todo` of one top-level task that started, in milliseconds. Its two parts add up to the whole.
+#[derive(Debug, PartialEq, Eq)]
+struct Wait {
+    project_id: i64,
+    /// When the task started, in Unix milliseconds.
+    started: i64,
+    unblocked: i64,
+    blocked: i64,
+}
+
+/// The queue wait of each top-level task that started in the half-open window. A wait that nothing tracked, that was
+/// not counted up to this start, or whose times are missing or reversed is left out.
+async fn waits(
+    db: &Connection,
+    project_id: Option<i64>,
+    window: Range<DateTime<Utc>>,
+) -> laravel::Result<Vec<Wait>> {
+    db.query(
+        "WITH starts AS (
+            SELECT id, project_id, blocked_wait_ms AS blocked,
+                   CAST(round(unixepoch(todo_since, 'subsec') * 1000) AS INTEGER) AS since,
+                   CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS counted,
+                   CAST(round(unixepoch(started_at, 'subsec') * 1000) AS INTEGER) AS started
+            FROM tasks
+            WHERE parent_id IS NULL AND (?1 IS NULL OR project_id = ?1)
+         )
+         SELECT project_id, started, started - since - blocked, blocked
+         FROM starts
+         WHERE started >= ?2 AND started < ?3 AND counted = started
+           AND blocked BETWEEN 0 AND started - since
+         ORDER BY id",
+    )
+    .bind(project_id)
+    .bind(window.start.timestamp_millis())
+    .bind(window.end.timestamp_millis())
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Wait {
+            project_id: row.try_get(0)?,
+            started: row.try_get(1)?,
+            unblocked: row.try_get(2)?,
+            blocked: row.try_get(3)?,
+        })
+    })
+    .collect()
+}
+
 async fn summarize(
     db: &Connection,
     project_id: Option<i64>,
@@ -1052,12 +1123,20 @@ async fn summarize(
         }
         project.review_rounds += row.try_get::<u64>(6)?;
     }
+    let seconds = |millis| TimeDelta::milliseconds(millis).as_seconds_f64();
+    for wait in waits(db, project_id, window).await? {
+        let project = projects.entry(wait.project_id).or_default();
+        project.unblocked_seconds.push(seconds(wait.unblocked));
+        project.blocked_seconds.push(seconds(wait.blocked));
+    }
     Ok(projects
         .into_iter()
         .map(|(project_id, project)| ProjectTaskInsights {
             project_id,
             throughput: project.throughput,
             cycle_time_seconds: cycle_time(project.cycle_seconds),
+            unblocked_queue_wait_seconds: cycle_time(project.unblocked_seconds),
+            blocked_by_wait_seconds: cycle_time(project.blocked_seconds),
             review_rounds: project.review_rounds,
             failure_causes: project.failure_causes,
         })
@@ -1335,6 +1414,8 @@ fn typed(reason: &str) -> String {
 struct ProjectTotals {
     throughput: TaskThroughput,
     cycle_seconds: Vec<f64>,
+    unblocked_seconds: Vec<f64>,
+    blocked_seconds: Vec<f64>,
     review_rounds: u64,
     failure_causes: BTreeMap<String, u64>,
 }
@@ -1524,7 +1605,7 @@ mod tests {
             assert_eq!((total.tasks, total.tokens), (2, Some(200)), "{period:?}");
             assert_eq!(summary(&within(&rows, &previous)).tasks, 2, "{period:?}");
 
-            let (daily, hourly) = period.series(&rows, current.start);
+            let (daily, hourly) = period.series(&rows, &[], current.start);
             let intraday = !matches!(period, Period::Week | Period::Month);
             assert_eq!(
                 (daily.is_empty(), hourly.is_empty()),

@@ -76,16 +76,21 @@ fn task_insights_decodes_with_and_without_deploy_and_maintenance_fields() {
         "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null,
         "pr_merge_wait_ms": null, "pr_first_pass": null, "wasted_share": null, "review_rounds": null
     });
-    let report = |numbers: &Value| {
+    let mut project = json!({
+        "project_id": 7, "throughput": {"completed": 4, "failed": 0, "merged": 3},
+        "cycle_time_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+        "review_rounds": 0, "failure_causes": {}
+    });
+    let report = |numbers: &Value, project: &Value| {
         let mut day = numbers.clone();
         day["date"] = json!("2026-12-20");
         json!({"data": {
             "period": "7d", "from": "2026-12-14T00:00:00Z", "to": "2026-12-21T00:00:00Z",
             "current": numbers, "previous": numbers, "daily": [day], "hourly": [],
-            "weekly": [], "projects": [], "breakdowns": {"model": []}
+            "weekly": [], "projects": [project], "breakdowns": {"model": []}
         }})
     };
-    let older = report(&summary);
+    let older = report(&summary, &project);
     assert_eq!(
         round_trip::<TaskInsights>(200, &older).expect("decode older report"),
         older
@@ -98,7 +103,12 @@ fn task_insights_decodes_with_and_without_deploy_and_maintenance_fields() {
     summary["pr_review_wait_ms"] = json!(180_000);
     summary["pr_ready_to_enqueue_ms"] = json!(3_000);
     summary["pr_queue_wait_ms"] = json!(540_000);
-    let measured = report(&summary);
+    summary["unblocked_queue_wait_ms"] = json!(40_000);
+    summary["blocked_by_wait_ms"] = json!(0);
+    project["unblocked_queue_wait_seconds"] =
+        json!({"samples": 1, "p50": 40.0, "p90": 40.0, "p95": 40.0});
+    project["blocked_by_wait_seconds"] = json!({"samples": 1, "p50": 0.0, "p90": 0.0, "p95": 0.0});
+    let measured = report(&summary, &project);
     assert_eq!(
         round_trip::<TaskInsights>(200, &measured).expect("decode measured report"),
         measured

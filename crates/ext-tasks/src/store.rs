@@ -413,8 +413,10 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     };
     let id = sql(
         "INSERT INTO tasks (project_id, title, brief, status, issue, ready_at, todo_since,
-             created_at, updated_at, runner_node, runner_template, mode, objectives, number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING id",
+             created_at, updated_at, runner_node, runner_template, mode, objectives, number,
+             blocked_wait_ms, blocked_wait_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12,
+             CASE WHEN ?6 IS NOT NULL THEN 0 END, ?6) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.title)
@@ -462,6 +464,44 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(objectives_text(r.objectives.as_deref()))
     .bind(r.todo_since.map(ts))
     .update()
+    .await?;
+    Ok(())
+}
+
+/// Starts the blocked wait of a task that just entered `todo` at its saved `todo_since`, dropping any earlier one.
+pub(crate) async fn track_blocked_wait(task: i64) -> Result<()> {
+    sql("UPDATE tasks SET blocked_wait_ms = 0, blocked_wait_at = todo_since WHERE id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Adds the time since the last count in which `todo` task `task` had an unresolved blocker to its blocked wait, up to
+/// `now`. Call it in the transaction that changes the task's blockers, before the change, and in the one that starts it.
+///
+/// Every blocker counts from the last count until it completed (`ended_at`), or until `now` while it has not, so the
+/// longest one is the union of them all. A deleted blocker never completes. The wait becomes untracked when the clock
+/// went back or a completed blocker has no end, and an untracked wait stays so.
+pub(crate) async fn count_blocked_wait(task: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("WITH span AS (
+            SELECT CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS since,
+                   CAST(round(unixepoch(?2, 'subsec') * 1000) AS INTEGER) AS now
+            FROM tasks WHERE id = ?1
+         ), blockers AS (
+            SELECT CASE WHEN d.blocker_deleted_at IS NULL AND b.status = 'completed'
+                        THEN min(CAST(round(unixepoch(b.ended_at, 'subsec') * 1000) AS INTEGER), span.now)
+                        ELSE span.now END AS until
+            FROM span JOIN task_dependencies d ON d.task_id = ?1 LEFT JOIN tasks b ON b.id = d.blocker_id
+         )
+         UPDATE tasks SET blocked_wait_at = ?2, blocked_wait_ms = blocked_wait_ms + (
+            SELECT CASE WHEN now >= since AND NOT EXISTS (SELECT 1 FROM blockers WHERE until IS NULL)
+                        THEN max(coalesce((SELECT max(until) FROM blockers), since) - since, 0) END
+            FROM span)
+         WHERE id = ?1 AND status = 'todo' AND blocked_wait_ms IS NOT NULL")?
+    .bind(task)
+    .bind(ts(now))
+    .statement()
     .await?;
     Ok(())
 }
@@ -1364,7 +1404,9 @@ pub(crate) async fn actual_base(task: i64) -> Result<(Option<String>, Option<Str
     Ok((row.try_get(0)?, row.try_get(1)?))
 }
 
+/// Binds `instance` to `task` and starts it at `now`, which ends its wait in `todo`.
 pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
+    count_blocked_wait(task, now).await?;
     sql(
         "UPDATE task_instances SET instance_id = ?2, start_requested_at = NULL, waiting_code = NULL,
             waiting_message = NULL, waiting_since = NULL, start_policy = NULL,

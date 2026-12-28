@@ -711,6 +711,10 @@ impl ::std::convert::TryFrom<::std::string::String> for ProjectTaskExecution {
 ///`ProjectTaskInsights`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ProjectTaskInsights {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub blocked_by_wait_seconds: ::std::option::Option<
+        ProjectTaskInsightsBlockedByWaitSeconds,
+    >,
     pub cycle_time_seconds: ProjectTaskInsightsCycleTimeSeconds,
     ///The needs_attention flags of the Project's top-level tasks raised in the period, by reason, whether still open or cleared since.
     pub failure_causes: ::std::collections::HashMap<::std::string::String, i64>,
@@ -718,6 +722,21 @@ pub struct ProjectTaskInsights {
     ///Review receipts recorded before the end of the period for included tasks and their subtasks, except blocked reviews, which are no verdict.
     pub review_rounds: i64,
     pub throughput: ProjectTaskInsightsThroughput,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub unblocked_queue_wait_seconds: ::std::option::Option<
+        ProjectTaskInsightsUnblockedQueueWaitSeconds,
+    >,
+}
+///Nearest-rank percentiles of the time with at least one unresolved blocked_by task in the same waits, over the same tasks. A task that never waited for one is a sample of 0. Percentiles are null when there are no samples. Absent from older Hubs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ProjectTaskInsightsBlockedByWaitSeconds {
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub p50: ::std::option::Option<f64>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub p90: ::std::option::Option<f64>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub p95: ::std::option::Option<f64>,
+    pub samples: i64,
 }
 ///Nearest-rank percentiles. Each included task contributes at most one sample from start to its recorded merge in the period, or to completion if its merge is outside the period or absent. Tasks with no valid elapsed time are omitted. Percentiles are null when there are no samples.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -736,6 +755,17 @@ pub struct ProjectTaskInsightsThroughput {
     pub completed: i64,
     pub failed: i64,
     pub merged: i64,
+}
+///Nearest-rank percentiles of the time without an unresolved blocker in a task's last wait in todo (todo_since to started_at), provisioning included, with one sample per top-level task that started in the period. Waits that were not tracked from their start are omitted. Percentiles are null when there are no samples. Absent from older Hubs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ProjectTaskInsightsUnblockedQueueWaitSeconds {
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub p50: ::std::option::Option<f64>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub p90: ::std::option::Option<f64>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub p95: ::std::option::Option<f64>,
+    pub samples: i64,
 }
 ///Project type.
 #[derive(
@@ -1080,6 +1110,9 @@ pub struct TaskInsightsBreakdownsModelItem {
 ///The rows of one day.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsDailyItem {
+    ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub blocked_by_wait_ms: ::std::option::Option<i64>,
     ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
@@ -1145,6 +1178,9 @@ pub struct TaskInsightsDailyItem {
     ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
+    ///Median time without an unresolved blocker in a task's last wait in todo (todo_since to started_at), provisioning included. Covers each top-level task that started in the window once, whether or not it is a row. Null when no such task has a tracked wait; absent from older Hubs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub unblocked_queue_wait_ms: ::std::option::Option<i64>,
     ///Median from first entering todo (ready_at) to first starting (started_at), over rows with both times.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,
@@ -1155,6 +1191,9 @@ pub struct TaskInsightsDailyItem {
 ///The rows of one interval.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsHourlyItem {
+    ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub blocked_by_wait_ms: ::std::option::Option<i64>,
     ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
@@ -1220,6 +1259,9 @@ pub struct TaskInsightsHourlyItem {
     ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
+    ///Median time without an unresolved blocker in a task's last wait in todo (todo_since to started_at), provisioning included. Covers each top-level task that started in the window once, whether or not it is a row. Null when no such task has a tracked wait; absent from older Hubs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub unblocked_queue_wait_ms: ::std::option::Option<i64>,
     ///Median from first entering todo (ready_at) to first starting (started_at), over rows with both times.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,
@@ -1338,6 +1380,9 @@ pub struct TaskInsightsResponse {
 ///The numbers of the rows in one window. Medians use the nearest rank. Older Hubs may omit the deploy counts, maintenance count and their shares.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsSummary {
+    ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub blocked_by_wait_ms: ::std::option::Option<i64>,
     ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
@@ -1401,6 +1446,9 @@ pub struct TaskInsightsSummary {
     ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
+    ///Median time without an unresolved blocker in a task's last wait in todo (todo_since to started_at), provisioning included. Covers each top-level task that started in the window once, whether or not it is a row. Null when no such task has a tracked wait; absent from older Hubs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub unblocked_queue_wait_ms: ::std::option::Option<i64>,
     ///Median from first entering todo (ready_at) to first starting (started_at), over rows with both times.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub wait_time_ms: ::std::option::Option<i64>,

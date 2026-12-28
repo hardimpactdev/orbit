@@ -1063,7 +1063,7 @@ async fn record_task(group: NewTask) -> Result<i64, Refusal> {
         now,
     )
     .await?;
-    dependencies::set(id, &blocked_by).await?;
+    dependencies::set(id, &blocked_by, now).await?;
     let version = brief_review::record(id, now).await?;
     if let Some(reviewer) = approved_by {
         brief_review::approve(id, version, reviewer, now).await?;
@@ -1267,6 +1267,7 @@ fn provisioning() -> Refusal {
 /// Applies `c` to a task and answers its id.
 async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     let current = status_of(&task)?;
+    let now = Utc::now();
     if c.blocked_by.is_some() && !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
         return Err(Refusal::conflict(
             "tasks.blocked_by_locked",
@@ -1288,7 +1289,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     }
     if let Some(ids) = &c.blocked_by {
         dependencies::validate(Some(task.id), ids).await?;
-        dependencies::set(task.id, ids).await?;
+        dependencies::set(task.id, ids, now).await?;
         if current == TaskStatus::Todo {
             dependencies::changed_after_commit(task.id).await?;
         }
@@ -1329,7 +1330,6 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     }
     task.title = c.title.unwrap_or(task.title);
     task.brief = c.brief.unwrap_or(task.brief);
-    let now = Utc::now();
     if let Some(next) = c.status {
         let next: TaskStatus = next.parse().map_err(|m: String| crate::validation(m))?;
         if next != current {
@@ -1361,6 +1361,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     // A material change makes a new brief version, which no earlier verdict covers, before the task can queue.
     brief_review::record(task.id, now).await?;
     if current == TaskStatus::Backlog && status_of(&task)? == TaskStatus::Todo {
+        store::track_blocked_wait(task.id).await?;
         lifecycle::enter_todo(&task).await?;
     }
     Ok(task.id)
