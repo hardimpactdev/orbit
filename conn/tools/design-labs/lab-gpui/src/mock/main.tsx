@@ -13,6 +13,7 @@ import { createRoot } from "react-dom/client";
 import { LabInspector } from "./LabInspector";
 import { observeResize } from "../../../lab-shared/observeResize";
 import { Settings } from "./Settings";
+import { ShellDivider } from "./ShellDivider";
 import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
 import { GoalStrip, useGoalState } from "./GoalStrip";
 import { useAnnotations } from "./AnnotationTray";
@@ -669,6 +670,7 @@ function DesktopLab() {
             onWidth={setSidebarWidth}
             onDraggingChange={setResizing}
           />
+          <ShellDivider />
         </aside>
       )}
       <main className="conversation">
@@ -961,6 +963,7 @@ function DesktopLab() {
           </div>
           {terminal && <TerminalDrawer project={thread.project} onDraggingChange={setResizing} />}
         </article>
+        <ShellDivider />
       </main>
       {appearanceMenu && (
         <Settings
