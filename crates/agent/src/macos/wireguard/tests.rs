@@ -1550,6 +1550,8 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
     })
     .await;
     assert_eq!(&delivered[4..], ping_lan.as_slice());
+    // An engine whose device is full never sees its cancel. Nobody reads the rest of what the Mac sent.
+    drop(remote.from_engine);
 
     wg.disconnect().unwrap();
     assert!(binds_left.lock().unwrap().is_empty());
@@ -1731,6 +1733,8 @@ async fn restart_pair(restart: usize) {
     })
     .await
     .expect("initial direct traffic both ways");
+    // The stream goes on, and an engine whose device is full never stops.
+    drop(old_rx);
 
     // Stop the controller and engine, leaving only the persisted profile and
     // order for restore. The survivor keeps sending on its original session.
@@ -1770,6 +1774,7 @@ async fn restart_pair(restart: usize) {
     .await
     .expect("both directions recovered within two seconds of shutdown");
     sender.abort();
+    drop(rx);
     survivor_controller.await.unwrap();
     wg.shutdown();
     other.shutdown();
