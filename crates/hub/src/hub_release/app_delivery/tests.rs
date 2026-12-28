@@ -9,7 +9,7 @@ use orbit_hub_core::{
     db::{self, Status, idempotency as idb, tools},
     locks::{Key, ResourceKind},
     operations,
-    release_storage::{ArtifactKey, NewPublication, config as storage_config},
+    release_storage::{ArtifactKey, NewPublication, RETIRED_KEYS, config as storage_config},
 };
 use orbit_proto::{
     ActionError, action,
@@ -856,19 +856,10 @@ async fn delivery_reads_only_the_products_own_key(app: Application) {
     assert_eq!(report.target_revision, None);
 }
 
-/// A file owns the pipeline an operator configured under a product's former id. The upgrade and every later import of the
-/// file leave that one row, which alone decides about delivery, and the product is signed once.
-#[laravel::test(app = crate::app::testing)]
-async fn a_file_managed_pipeline_stays_the_one_configuration_across_the_upgrade(_app: Application) {
-    use crate::hub_release::automation::{FORMER_PRODUCT_IDS, stands_for_a_product};
-    use orbit_hub_core::release_pipelines::{import_file_from_path, list_release_pipelines};
-
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("release-pipelines.toml");
-    let id = FORMER_PRODUCT_IDS[2];
-    let configure = |delivers: bool| {
-        let toml = format!(
-            r#"
+/// A release pipelines file with one pipeline, which delivers Conn for Mac from `storage`.
+fn conn_pipeline_toml(id: &str, storage: &str, delivers: bool) -> String {
+    format!(
+        r#"
 schema = 1
 [[pipelines]]
 id = "{id}"
@@ -885,14 +876,104 @@ verified_artifact_prefix = "verified"
 [pipelines.signing]
 target_id = "conn_gpui"
 [pipelines.storage]
-artifact_key = "macos/conn"
+artifact_key = "{storage}"
 archive_filename = "conn-macos-arm64.zip"
 [pipelines.delivery]
 enabled = {delivers}
 target_id = "conn"
 "#
-        );
-        std::fs::write(&file, toml).unwrap();
+    )
+}
+
+/// A pipeline of a built-in app that still names a retired key delivers what is under the app's own key: never the only
+/// release under the retired one, and not a newer one there either.
+#[laravel::test(app = crate::app::testing)]
+async fn a_configured_retired_key_never_selects_a_release(app: Application) {
+    let urls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&urls);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        let receipt = ok_install_receipt(&order, None);
+        seen.lock().expect("lock").push(order.download_url);
+        Ok(receipt)
+    });
+    let app_state = hub_with_agent(&app, Arc::clone(&agent)).await;
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&app_state, &agent).await;
+    setup_macos_node(
+        &app_state,
+        &agent,
+        DELIVERY_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("release-pipelines.toml");
+    std::fs::write(&file, conn_pipeline_toml("conn", RETIRED_KEYS[0], true)).unwrap();
+    // A start of the Hub, which imports the file again, then a delivery pass.
+    let pass = async |at| {
+        release_pipelines::import_file_from_path(&file)
+            .await
+            .expect("import");
+        let report = reconcile_with_options(&app_state, &test_opts(at)).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        report
+    };
+    let retired = ArtifactKey::parse(RETIRED_KEYS[0]).unwrap();
+    let publish = async |key: &ArtifactKey, commit, version, sha, at| {
+        publish_conn_mac_release_under(
+            key,
+            "conn-macos-arm64.zip",
+            commit,
+            version,
+            sha,
+            50_000_000,
+            at,
+        )
+        .await
+    };
+
+    publish(&retired, COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, t0).await;
+    for _ in 0..2 {
+        let report = pass(t0).await;
+        assert!(report.installed.is_empty(), "{report:?}");
+        assert_eq!(report.target_revision, None);
+    }
+
+    let t1 = t0 + TimeDelta::minutes(20);
+    let own = ArtifactKey::macos_conn();
+    publish(&own, COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, t1).await;
+    let t2 = t1 + TimeDelta::minutes(1);
+    publish(&retired, COMMIT_V3, "0.9.3", ARCHIVE_SHA_V3, t2).await;
+    let installed = pass(t2).await;
+    assert_eq!(installed.installed, vec![DELIVERY_HOST], "{installed:?}");
+    let settled = pass(t2 + TimeDelta::minutes(20)).await;
+    assert!(settled.installed.is_empty(), "{settled:?}");
+    assert_eq!(settled.target_revision.as_deref(), Some(COMMIT_V2));
+    let urls = urls.lock().expect("lock");
+    assert_eq!(urls.len(), 1);
+    assert!(
+        urls[0].contains(&format!("/macos/conn/{COMMIT_V2}/")),
+        "{urls:?}"
+    );
+}
+
+/// A file owns the pipeline an operator configured under a product's former id. The upgrade and every later import of the
+/// file leave that one row, which alone decides about delivery, and the product is signed once.
+#[laravel::test(app = crate::app::testing)]
+async fn a_file_managed_pipeline_stays_the_one_configuration_across_the_upgrade(_app: Application) {
+    use crate::hub_release::automation::{FORMER_PRODUCT_IDS, stands_for_a_product};
+    use orbit_hub_core::release_pipelines::{import_file_from_path, list_release_pipelines};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("release-pipelines.toml");
+    let id = FORMER_PRODUCT_IDS[2];
+    let configure = |delivers| {
+        std::fs::write(&file, conn_pipeline_toml(id, RETIRED_KEYS[0], delivers)).unwrap()
     };
     let source =
         crate::github::release::Settings::new("hardimpactdev/orbit", "Required checks".into())
@@ -910,6 +991,7 @@ target_id = "conn"
         assert!(errors.is_empty(), "{errors:?}");
         apps.iter()
             .filter(|app| app.builtin == Some(ApprovedMacApp::ConnMac))
+            .inspect(|app| assert_eq!(app.artifact_key, ArtifactKey::macos_conn()))
             .count()
     };
 
@@ -1908,12 +1990,12 @@ async fn publish_builtin_release(
         .await
         .expect("finish app signing op");
 
-    let paths = artifact_key_for(app)
+    let paths = ArtifactKey::macos_app(app)
         .object_paths(commit, filename)
         .expect("app paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &artifact_key_for(app).as_str(),
+        artifact_key: &ArtifactKey::macos_app(app).as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
         archive_filename: filename,

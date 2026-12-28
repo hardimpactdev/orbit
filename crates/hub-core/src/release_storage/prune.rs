@@ -514,15 +514,6 @@ fn delete_order_rank(key: &str) -> u8 {
     }
 }
 
-/// Keys no product uses any more. Nothing protects a revision under them that a node may still run or go back to, so a
-/// sweep of every key leaves them alone, in the ledger and in S3.
-const RETIRED_KEYS: [&str; 4] = [
-    "macos/commander",
-    "macos/station",
-    "macos/technician",
-    "linux/station",
-];
-
 async fn resolve_artifact_keys(
     options: &PruneOptions<'_>,
     storage_config: Option<&ReleaseStorageConfig>,
@@ -530,10 +521,14 @@ async fn resolve_artifact_keys(
     errors: &mut Vec<String>,
 ) -> Result<Vec<ArtifactKey>, String> {
     if let Some(explicit) = &options.artifact_keys {
-        return Ok(explicit.clone());
+        return Ok(explicit
+            .iter()
+            .filter(|key| !key.is_retired())
+            .cloned()
+            .collect());
     }
     let mut keys: Vec<ArtifactKey> = Vec::new();
-    let mut seen: BTreeSet<String> = RETIRED_KEYS.map(str::to_owned).into();
+    let mut seen: BTreeSet<String> = super::RETIRED_KEYS.map(str::to_owned).into();
 
     let db_keys = config::list_active_artifact_keys()
         .await
@@ -744,7 +739,8 @@ pub(crate) async fn collect_protected_pins(
     // `installed_version`, `previous_version`) on any enrolled node.
     // Collect ALL configured `storage.artifact_key` values per `delivery.target_id`, pipeline `id`,
     // and `effective_package()` (plus the built-in app's own key) so multiple pipelines sharing a
-    // target/package never overwrite each other's protection pins.
+    // target/package never overwrite each other's protection pins. The delivery target, not the package
+    // an install is recorded under, says which built-in app a pipeline delivers.
     let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
         match crate::release_pipelines::list_release_pipelines().await {
             Ok(records) => {
@@ -761,8 +757,11 @@ pub(crate) async fn collect_protected_pins(
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
                         let target_id = delivery_target.unwrap_or_else(|| pipeline_id.clone());
+                        let builtin = ApprovedMacApp::from_slug(&target_id);
+                        let mut keys = BTreeSet::from([key.delivered(builtin)]);
+                        keys.extend(builtin.map(ArtifactKey::macos_app));
                         for name in [target_id, effective_pkg, pipeline_id] {
-                            map.entry(name).or_default().insert(key.clone());
+                            map.entry(name).or_default().extend(keys.iter().cloned());
                         }
                     }
                 }
@@ -845,11 +844,10 @@ fn delivery_app_id_artifact_keys(
         .cloned()
         .unwrap_or_default();
     // `tools.package` holds a built-in app's slug, which is not the name of its key.
-    match ApprovedMacApp::from_slug(app_id) {
-        Some(ApprovedMacApp::ConnMac) => keys.insert(ArtifactKey::macos_conn()),
-        Some(ApprovedMacApp::ConnServer) => keys.insert(ArtifactKey::macos_conn_server()),
-        _ => ArtifactKey::macos(app_id).is_ok_and(|key| keys.insert(key)),
-    };
+    keys.extend(match ApprovedMacApp::from_slug(app_id) {
+        Some(app) => Some(ArtifactKey::macos_app(app)),
+        None => ArtifactKey::macos(app_id).ok(),
+    });
     keys
 }
 

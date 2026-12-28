@@ -24,6 +24,7 @@ pub(crate) mod tests;
 
 use std::fmt;
 
+use orbit_proto::macos_app_install::ApprovedMacApp;
 use orbit_proto::macos_signing::is_valid_source_commit;
 
 pub use config::{
@@ -101,6 +102,15 @@ pub fn is_valid_artifact_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
         && slug != "hub-backups"
 }
+
+/// Keys no product uses any more. Nothing protects a revision under them that a node may still run or go back to, so no
+/// prune touches them, in the ledger or in S3, also not one that names them.
+pub const RETIRED_KEYS: [&str; 4] = [
+    "macos/commander",
+    "macos/station",
+    "macos/technician",
+    "linux/station",
+];
 
 /// Canonical immutable S3 object keys for one `(artifact_key, revision, filename)` release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +194,33 @@ impl ArtifactKey {
         Self {
             namespace: ArtifactNamespace::Macos,
             slug: "remote-control".to_owned(),
+        }
+    }
+
+    /// The one key the releases of the built-in `app` are published under.
+    #[must_use]
+    pub fn macos_app(app: ApprovedMacApp) -> Self {
+        match app {
+            ApprovedMacApp::ConnMac => Self::macos_conn(),
+            ApprovedMacApp::ConnServer => Self::macos_conn_server(),
+            ApprovedMacApp::Orbit => Self::macos_orbit(),
+            ApprovedMacApp::RemoteControl => Self::macos_remote_control(),
+        }
+    }
+
+    /// Whether this is one of [`RETIRED_KEYS`].
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        RETIRED_KEYS.contains(&self.as_str().as_str())
+    }
+
+    /// The key a delivery target configured with this key reads. A saved or file-managed pipeline of a built-in app may
+    /// still name a retired key; the app's releases are under its own.
+    #[must_use]
+    pub fn delivered(self, builtin: Option<ApprovedMacApp>) -> Self {
+        match builtin {
+            Some(app) if self.is_retired() => Self::macos_app(app),
+            _ => self,
         }
     }
 

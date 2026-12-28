@@ -3062,7 +3062,7 @@ async fn a_product_reads_and_prunes_only_its_own_key() {
 /// The sweep of every key prunes the products' and configured pipelines' keys, wherever it learns of them, and never one
 /// that no product uses any more: nothing would protect what a node still runs from there.
 #[tokio::test]
-async fn a_full_sweep_leaves_retired_keys_alone() {
+async fn no_prune_touches_a_retired_key() {
     let mock = MockS3::start().await;
     let app = test_app_in_memory();
 
@@ -3164,6 +3164,31 @@ async fn a_full_sweep_leaves_retired_keys_alone() {
                 assert_eq!(active.len(), if pruned { 1 } else { 2 }, "{key}");
             }
 
+            // Naming the keys, as a prune after a signing or an install does, changes nothing.
+            let node_states = crate::converge::NodeStates::default();
+            let explicit = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(
+                        keys.iter()
+                            .map(|(key, _)| ArtifactKey::parse(key).unwrap())
+                            .collect(),
+                    ),
+                    node_states: Some(&node_states),
+                    now: base + TimeDelta::days(2),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(explicit.errors.is_empty(), "{:?}", explicit.errors);
+            for (key, pruned) in keys {
+                let named = explicit.artifacts.iter().any(|a| a.artifact_key == key);
+                assert_eq!(named, pruned, "{key}");
+                assert_eq!(objects(key), if pruned { 3 } else { 9 }, "{key}");
+                let active = config::list_active_publications(key).await.unwrap();
+                assert_eq!(active.len(), if pruned { 1 } else { 2 }, "{key}");
+            }
+
             // Without ledger rows the listing of the bucket is all that still names the keys.
             db::sql("DELETE FROM release_publications")
                 .unwrap()
@@ -3175,6 +3200,199 @@ async fn a_full_sweep_leaves_retired_keys_alone() {
                 let swept = report.artifacts.iter().any(|a| a.artifact_key == key);
                 assert_eq!(swept, pruned, "{key}");
                 assert_eq!(objects(key), if pruned { 3 } else { 9 }, "{key}");
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A configured pipeline can deliver a built-in app under its own package. Its installs follow the app's own key, also
+/// while the pipeline still names a retired one, so that key must keep what the package's Tools want, run and go back to.
+#[tokio::test]
+async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
+    use crate::release_pipelines::{
+        NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
+        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_app_install::MacAppInstallScope;
+    use orbit_proto::macos_signing::TargetId;
+
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 1
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+            upsert_release_pipeline(&ReleasePipeline {
+                id: TargetId::parse("server-mac").unwrap(),
+                kind: PipelineKind::MacosApp,
+                enabled: true,
+                package: None,
+                display_name: None,
+                source: PipelineSource {
+                    repository: "acme/desktop-app".into(),
+                    branch: "main".into(),
+                    workflow_path: ".github/workflows/release.yml".into(),
+                    gate_jobs: vec!["Required checks".into()],
+                    build_job: "Build Acme".into(),
+                    attest_job: "Attest Acme".into(),
+                    verify_job: "Verify Acme".into(),
+                    verify_steps: vec!["Verify build provenance attestation".into()],
+                    verified_artifact_prefix: "acme-verified".into(),
+                    stage_artifact_prefix: None,
+                    unpinned_bootstrap_step: None,
+                    build_job_implies_signing_intent: true,
+                    build_after_checks_verdict: true,
+                    allowed_build_runner_labels: vec![],
+                    max_inner_payload_bytes: None,
+                },
+                signing: Some(PipelineSigning {
+                    target_id: TargetId::parse("server-mac").unwrap(),
+                    node_selector: NodeSelector::default(),
+                    commit_plist_key: None,
+                    helpers: vec![],
+                    identifier: None,
+                }),
+                storage: Some(PipelineStorage {
+                    artifact_key: "macos/station".into(),
+                    archive_filename: "server.zip".into(),
+                    max_releases: None,
+                }),
+                delivery: Some(PipelineDelivery {
+                    enabled: true,
+                    target_id: TargetId::parse("station").unwrap(),
+                    scope: MacAppInstallScope::Applications,
+                    node_selector: NodeSelector::default(),
+                    restart_if_running: true,
+                }),
+                ios_delivery: None,
+            })
+            .await
+            .expect("upsert pipeline");
+
+            // r0 is the rollback, r2 runs, r3 is wanted and r5 is the newest. Nothing holds r1 and r4.
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let base = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base");
+            let current = ArtifactKey::macos_conn_server();
+            let mut releases = Vec::new();
+            for idx in 0u8..6 {
+                let key = current.clone();
+                let sha = commit_sha(0x90 + idx);
+                let bytes = format!("PK\x03\x04server-{idx}").into_bytes();
+                let path = tmp.path().join(format!("{idx}.zip"));
+                std::fs::write(&path, &bytes).expect("write");
+                let at = base + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(at);
+                let request = PublishRequest {
+                    artifact_key: key.clone(),
+                    revision: &sha,
+                    archive_filename: "server.zip",
+                    archive_path: &path,
+                    expected_sha256: &sha256_hex(&bytes),
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: json!({}),
+                };
+                publish_artifact_with_options(&s3, &request, 64 * 1024, at)
+                    .await
+                    .expect("publish");
+                releases.push((key, sha));
+            }
+            let in_s3 = || -> Vec<bool> {
+                let state = mock.state.lock().expect("state");
+                releases
+                    .iter()
+                    .map(|(key, sha)| {
+                        let prefix = format!("{key}/{sha}/");
+                        state.objects.keys().any(|name| name.starts_with(&prefix))
+                    })
+                    .collect()
+            };
+
+            db::insert_node("workstation-mac-5", "10.44.0.12", &[], base)
+                .await
+                .unwrap();
+            let tool =
+                db::tools::ensure_orbit_app_enrolled("workstation-mac-5", "server-mac", None, base)
+                    .await
+                    .unwrap();
+            for idx in [0, 2] {
+                db::tools::mark_orbit_app_installed(tool.id, &releases[idx].1, None, false, base)
+                    .await
+                    .unwrap();
+            }
+
+            let want = async |idx: usize| {
+                db::sql("UPDATE tools SET desired_version = ?2 WHERE id = ?1")
+                    .unwrap()
+                    .bind(tool.id)
+                    .bind(&releases[idx].1)
+                    .update()
+                    .await
+                    .unwrap();
+            };
+            want(3).await;
+
+            let pinned = async || {
+                super::prune::collect_protected_pins(&PruneOptions::default())
+                    .await
+                    .unwrap()
+                    .scoped_revisions
+                    .remove("macos/conn-server")
+                    .unwrap_or_default()
+            };
+            let revisions =
+                |held: &[usize]| held.iter().map(|&idx| releases[idx].1.clone()).collect();
+            assert_eq!(pinned().await, revisions(&[0, 2, 3]));
+
+            // The prune after signing r5, then a full one.
+            let options = PruneOptions {
+                now: base + TimeDelta::hours(2),
+                ..PruneOptions::default()
+            };
+            let targeted = PruneOptions {
+                artifact_keys: Some(vec![current.clone()]),
+                newly_published: Some((current.clone(), releases[5].1.clone())),
+                ..options.clone()
+            };
+            for prune in [&targeted, &options] {
+                let report = run_prune(Some(&mock.client), prune).await;
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                assert_eq!(in_s3(), [true, false, true, true, false, true]);
+            }
+
+            // r5 installs, so r2 becomes the rollback, and r0 and r3 are released.
+            db::tools::mark_orbit_app_installed(tool.id, &releases[5].1, None, false, base)
+                .await
+                .unwrap();
+            assert_eq!(pinned().await, revisions(&[2, 5]));
+            for prune in [&targeted, &options] {
+                let report = run_prune(Some(&mock.client), prune).await;
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                assert_eq!(in_s3(), [false, false, true, false, false, true]);
             }
         })
         .await;

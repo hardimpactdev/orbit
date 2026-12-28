@@ -111,15 +111,6 @@ fn builtin_display_name(app: ApprovedMacApp) -> &'static str {
     }
 }
 
-fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
-    match app {
-        ApprovedMacApp::ConnMac => ArtifactKey::macos_conn(),
-        ApprovedMacApp::ConnServer => ArtifactKey::macos_conn_server(),
-        ApprovedMacApp::Orbit => ArtifactKey::macos_orbit(),
-        ApprovedMacApp::RemoteControl => ArtifactKey::macos_remote_control(),
-    }
-}
-
 const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
     app.bundle().wire_name()
 }
@@ -233,7 +224,7 @@ impl ManagedAppSpec {
             package_name: app.slug().to_owned(),
             display_name: Some(builtin_display_name(app).to_owned()),
             builtin: Some(app),
-            artifact_key: artifact_key_for(app),
+            artifact_key: ArtifactKey::macos_app(app),
             signing_bundle_wire: signing_bundle_wire_for(app).to_owned(),
             signing_node_selector: NodeSelector::default(),
             scope: MacAppInstallScope::Applications,
@@ -318,6 +309,7 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
             continue;
         };
         let builtin = ApprovedMacApp::from_slug(&target_id);
+        let artifact_key = artifact_key.delivered(builtin);
         let display_name = pipeline
             .display_name
             .or_else(|| builtin.map(|b| builtin_display_name(b).to_owned()));

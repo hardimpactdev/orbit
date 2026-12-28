@@ -84,7 +84,7 @@ sequenceDiagram
                 G->>S: Persist signed output, .sha256, and authenticated binding.json under private 0700 storage root before settling succeeded
                 %%> Requirements:
                 %%> - With release artifact storage configured, the Hub then publishes the archive to `macos/conn` (`conn-macos-arm64.zip`), `macos/conn-server` (`conn-server-macos-arm64.zip`), `macos/agent` (`orbit-agent-<commit>-darwin-arm64.zip`), `macos/orbit` (`orbit-macos-arm64.zip`), or `macos/remote-control` (`orbit-remote-control-macos-arm64.zip`), each under `<commit>/`
-                %%> - Each product has this one key: app delivery reads no other, and pruning protects its desired, installed, or rollback revisions under it. A ledger read failure on the key keeps all of that product's retained directories. A full sweep never touches a key that no product uses any more
+                %%> - Each product has this one key: app delivery reads no other, and pruning protects its desired, installed, or rollback revisions under it. A ledger read failure on the key keeps all of that product's retained directories. No prune touches a key that no product uses any more, and a configured pipeline of a built-in app that still names one delivers from the app's own key
               end
               G->>S: Delete orbit-in-mini and orbit-out-mini objects (15 s bound each)
               Note over G: Settle Operation succeeded (receipt only in SQLite)<br/>Release mini and key claims · for Chromium, publish one asset to CEF_RELEASE_TAG (prerelease, make_latest false), verify public download, and persist trusted digest
