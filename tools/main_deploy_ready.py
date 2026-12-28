@@ -23,14 +23,17 @@ BINARIES = ("orbit-hub", "orbit-agent")
 SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
 SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",)}
+# GitHub workflow run statuses that mean a run has not finished yet.
+ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
 # Jobs in ci.yml that gate `Publish main builds` for Linux release binaries.
+LINUX_RELEASE_JOB = "Build Linux release binaries"
+DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
 REQUIRED_RELEASE_JOBS = (
     "Plan",
     "Checks verdict",
-    "Build Linux release binaries",
+    LINUX_RELEASE_JOB,
     "Publish main builds",
 )
-DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
 
 
 def released(tokens, binaries):
@@ -144,8 +147,11 @@ def github_read(read, arg):
 
 
 def is_active_run(run):
-    """Any workflow run that has not reached `completed` can still publish assets."""
-    return run.get("status") != "completed"
+    """Return True only for a run object with a recognized active GitHub workflow run status."""
+    if not isinstance(run, dict):
+        return False
+    status = run.get("status")
+    return isinstance(status, str) and status in ACTIVE_RUN_STATUSES
 
 
 def recent_push_runs():
@@ -155,8 +161,12 @@ def recent_push_runs():
         "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100",
     )
     by_sha = {}
-    for run in page.get("workflow_runs", []):
-        by_sha.setdefault(run["head_sha"], []).append(run)
+    for run in github.listed(github.field(page, "workflow_runs")):
+        if not isinstance(run, dict):
+            continue
+        sha = run.get("head_sha")
+        if isinstance(sha, str) and sha:
+            by_sha.setdefault(sha, []).append(run)
     return by_sha
 
 
@@ -166,7 +176,7 @@ def runs_for_sha(sha):
         github.api,
         f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100",
     )
-    return page.get("workflow_runs", [])
+    return [run for run in github.listed(github.field(page, "workflow_runs")) if isinstance(run, dict)]
 
 
 def has_active_ancestor(candidates, recent, keyed_cache):
@@ -202,13 +212,24 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     return missing
 
 
-def run_will_publish(jobs, binary):
-    """Return True while no job gating `Publish main builds` for `binary` has failed, cancelled, or skipped."""
+def run_will_publish(jobs, binary, attempt=1):
+    """Return True while no job gating `Publish main builds` for `binary` has failed, cancelled, or skipped.
+
+    On reruns (`attempt > 1`), `Publish main builds` refuses artifacts from an earlier attempt (both
+    `Build Linux release binaries` and, when `agent_changed` is true, `Build orbit-agent for macOS`),
+    so the rerun attempt itself must include both jobs (`Build orbit-agent for macOS` may be `skipped`
+    when covering a non-agent binary) before it can cover `binary`.
+    """
     for name in REQUIRED_RELEASE_JOBS:
         if any(conclusion not in (None, "success") for conclusion in jobs.get(name, ())):
             return False
     darwin_allowed = (None, "success") if binary == "orbit-agent" else (None, "success", "skipped")
-    return not any(conclusion not in darwin_allowed for conclusion in jobs.get(DARWIN_AGENT_JOB, ()))
+    if any(conclusion not in darwin_allowed for conclusion in jobs.get(DARWIN_AGENT_JOB, ())):
+        return False
+    if attempt > 1:
+        if not jobs.get(LINUX_RELEASE_JOB) or not jobs.get(DARWIN_AGENT_JOB):
+            return False
+    return True
 
 
 def active_ancestor_builds(chain, candidates, deadline):
@@ -231,13 +252,21 @@ def active_ancestor_builds(chain, candidates, deadline):
                 continue
             run_id = run.get("id")
             attempt = run.get("run_attempt")
-            if type(run_id) is not int or type(attempt) is not int or attempt < 1:
+            if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
                 continue
             key = (run_id, attempt)
             if key not in jobs_cache:
                 time_left(deadline, f"{binary} run {run_id}")
-                jobs_cache[key] = github_read(lambda target: github.attempt_jobs(*target), key)
-            if run_will_publish(jobs_cache[key], binary):
+                try:
+                    jobs_cache[key] = github_read(lambda target: github.attempt_jobs(*target), key)
+                except github.Malformed as error:
+                    print(
+                        f"builds-main: ignoring active ancestor run {run_id} (attempt {attempt}): {error}",
+                        file=sys.stderr,
+                    )
+                    jobs_cache[key] = None
+            jobs = jobs_cache[key]
+            if jobs is not None and run_will_publish(jobs, binary, attempt=attempt):
                 return run_id
         return None
 

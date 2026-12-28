@@ -711,6 +711,34 @@ class GitHubTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(lookup_with(**change), ["proved=false"])
 
+    def test_attempt_jobs_rejects_malformed_job_entries(self):
+        with patch.object(github, "pages", return_value=[{"jobs": []}]):
+            self.assertEqual(github.attempt_jobs(42, 1), {})
+        with patch.object(github, "pages", return_value=[{"jobs": [
+            {"name": "Plan", "conclusion": "success"},
+            {"name": "Build Linux release binaries", "conclusion": None},
+        ]}]):
+            self.assertEqual(
+                github.attempt_jobs(42, 1),
+                {"Plan": ["success"], "Build Linux release binaries": [None]},
+            )
+        for label, bad_job in [
+            ("null job", None),
+            ("string job", "Plan"),
+            ("missing name", {"conclusion": "failure"}),
+            ("null name", {"name": None, "conclusion": "failure"}),
+            ("empty name", {"name": "", "conclusion": "failure"}),
+            ("blank name", {"name": "  ", "conclusion": "failure"}),
+            ("int name", {"name": 7, "conclusion": "failure"}),
+            ("missing conclusion", {"name": "Plan"}),
+            ("empty conclusion", {"name": "Plan", "conclusion": ""}),
+            ("blank conclusion", {"name": "Plan", "conclusion": "  "}),
+            ("int conclusion", {"name": "Plan", "conclusion": 123}),
+        ]:
+            with self.subTest(label), patch.object(github, "pages", return_value=[{"jobs": [bad_job]}]):
+                with self.assertRaises(github.Malformed):
+                    github.attempt_jobs(42, 1)
+
     def test_a_malformed_artifact_does_not_hide_a_genuine_one(self):
         tree, base_tree, api, pages = self.fake_github()
 

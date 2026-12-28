@@ -655,24 +655,188 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.api_paths.count("actions/runs/9/attempts/1/jobs?per_page=100"), 1)
         self.assertIn(f"skipping {AGENT} supplement; active ancestor run 10 at {PARENT}", err)
 
+    def test_partial_rerun_missing_release_jobs_still_supplements_and_full_rerun_skips(self):
+        dns_head = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+                    for ext in ("", ".sha256")]
+        dns_old = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+                   for ext in ("", ".sha256")]
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+
+        cases = [
+            # Attempt > 1 with no materialized jobs yet -> must supplement (fail-closed).
+            ("attempt2-empty", 2, HUB, [], True),
+            ("attempt2-empty-agent", 2, AGENT, [], True),
+            ("attempt2-empty-dns", 2, "orbit-dns", [], True),
+            # Partial rerun of Checks verdict only (release jobs stayed in attempt 1) -> must supplement.
+            ("attempt2-partial-no-release-jobs-hub", 2, HUB, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Checks verdict", "conclusion": None},
+            ], True),
+            ("attempt2-partial-no-release-jobs-agent", 2, AGENT, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Checks verdict", "conclusion": None},
+            ], True),
+            ("attempt2-partial-no-release-jobs-dns", 2, "orbit-dns", [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Checks verdict", "conclusion": None},
+            ], True),
+            # Partial rerun with Linux rebuilt on attempt 2 but Darwin absent (e.g. Darwin stayed on attempt 1)
+            # -> must supplement all binaries because `publish` refuses mismatched Darwin attempt when agent_changed.
+            ("attempt2-partial-missing-darwin-agent", 2, AGENT, [
+                {"name": "Build Linux release binaries", "conclusion": None},
+            ], True),
+            ("attempt2-partial-missing-darwin-hub", 2, HUB, [
+                {"name": "Build Linux release binaries", "conclusion": None},
+            ], True),
+            ("attempt2-partial-missing-darwin-dns", 2, "orbit-dns", [
+                {"name": "Build Linux release binaries", "conclusion": None},
+            ], True),
+            # Full rerun for Hub/DNS-only push: Linux running and Darwin skipped in attempt 2 -> skips Hub/DNS,
+            # still supplements Agent.
+            ("attempt2-full-hub-only-hub", 2, HUB, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": None},
+                {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
+            ], False),
+            ("attempt2-full-hub-only-dns", 2, "orbit-dns", [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": None},
+                {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
+            ], False),
+            ("attempt2-full-hub-only-agent", 2, AGENT, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": None},
+                {"name": "Build orbit-agent for macOS", "conclusion": "skipped"},
+            ], True),
+            # Full rerun with both Linux and Darwin in attempt 2 -> skips cleanly.
+            ("attempt2-full-all-agent", 2, AGENT, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": None},
+                {"name": "Build orbit-agent for macOS", "conclusion": None},
+            ], False),
+            ("attempt2-full-all-hub", 2, HUB, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": "success"},
+                {"name": "Build orbit-agent for macOS", "conclusion": "success"},
+                {"name": "Publish main builds", "conclusion": None},
+            ], False),
+            # Attempt 1 still allows unmaterialized jobs (`[]`) and explicit `conclusion: None`.
+            ("attempt1-empty-hub", 1, HUB, [], False),
+            ("attempt1-pending-agent", 1, AGENT, [
+                {"name": "Plan", "conclusion": "success"},
+                {"name": "Build Linux release binaries", "conclusion": None},
+                {"name": "Build orbit-agent for macOS", "conclusion": None},
+            ], False),
+        ]
+        for label, attempt, binary, jobs, should_supplement in cases:
+            with self.subTest(case=label):
+                if binary == "orbit-dns":
+                    self.plan.side_effect = lambda sha, deadline: []
+                    self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
+                    assets = pair(HUB, HEAD) + pair(AGENT, HEAD) + dns_old
+                else:
+                    self.plan.side_effect = lambda sha, deadline, b=binary: [b] if sha == OLD else []
+                    self.current_plan.side_effect = lambda sha, deadline: self.plan(sha, deadline)
+                    assets = OLD_PAIRS + dns_head
+                self.recent_runs = [{"id": 18, "run_attempt": attempt, "head_sha": PARENT, "status": "in_progress"}]
+                self.sha_runs = {PARENT: list(self.recent_runs)}
+                self.run_jobs = {(18, attempt): jobs}
+                outputs, _ = self.emit_plan(assets, env)
+                self.assertEqual(json.loads(outputs["releases"]), [binary] if should_supplement else [])
+
+    def test_malformed_run_status_and_job_records_fail_closed(self):
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
+        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+
+        for status in ("queued", "in_progress", "waiting", "requested", "pending"):
+            with self.subTest(active_status=status):
+                self.assertTrue(gate.is_active_run({"status": status}))
+
+        invalid_runs = [
+            None,
+            "in_progress",
+            123,
+            {"id": 40, "run_attempt": 1, "head_sha": PARENT},
+            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": None},
+            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": ""},
+            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": 123},
+            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": "unknown"},
+            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": "completed"},
+        ]
+        for bad_run in invalid_runs:
+            with self.subTest(bad_run=bad_run):
+                self.assertFalse(gate.is_active_run(bad_run))
+                self.recent_runs = [bad_run]
+                self.sha_runs = {PARENT: [bad_run]}
+                self.run_jobs = {(40, 1): [{"name": "Plan", "conclusion": "success"}]}
+                outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [HUB])
+                self.assets.return_value = OLD_PAIRS
+                with self.assertRaisesRegex(SystemExit, "no compatible ancestor CI run active"):
+                    gate.wait_for_builds(CHAIN)
+
+        malformed_jobs = [
+            ("missing-name-failure", [{"conclusion": "failure"}]),
+            ("null-name", [{"name": None, "conclusion": "failure"}]),
+            ("empty-name", [{"name": "", "conclusion": "failure"}]),
+            ("blank-name", [{"name": "   ", "conclusion": "failure"}]),
+            ("int-name", [{"name": 7, "conclusion": "failure"}]),
+            ("null-job", [None]),
+            ("string-job", ["Build Linux release binaries"]),
+            ("missing-conclusion", [{"name": "Plan"}]),
+            ("empty-conclusion", [{"name": "Plan", "conclusion": ""}]),
+            ("blank-conclusion", [{"name": "Plan", "conclusion": "  "}]),
+            ("int-conclusion", [{"name": "Plan", "conclusion": 123}]),
+        ]
+        for label, jobs in malformed_jobs:
+            with self.subTest(malformed_jobs=label):
+                self.recent_runs = [{"id": 41, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+                self.sha_runs = {PARENT: list(self.recent_runs)}
+                self.run_jobs = {(41, 1): jobs}
+                outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [HUB])
+                self.assertIn("ignoring active ancestor run 41 (attempt 1)", err)
+
+        # A malformed earlier run is rejected without preventing a healthy sibling run on the same SHA from covering.
+        bad = {"id": 41, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}
+        good = {"id": 42, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}
+        self.recent_runs = [bad, good]
+        self.sha_runs = {PARENT: [bad, good]}
+        self.run_jobs = {
+            (41, 1): [{"conclusion": "failure"}],
+            (42, 1): [{"name": "Plan", "conclusion": "success"}],
+        }
+        outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual(json.loads(outputs["releases"]), [])
+        self.assertIn("ignoring active ancestor run 41 (attempt 1)", err)
+        self.assertIn(f"skipping {HUB} supplement; active ancestor run 42 at {PARENT}", err)
+
     def test_active_ancestor_check_failures_fail_closed(self):
         dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                for ext in ("", ".sha256")]
         self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
 
-        # 1. recent_push_runs API error -> fails closed and supplements Hub.
-        self.recent_runs = subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)")
-        outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
-        self.assertEqual(json.loads(outputs["releases"]), [HUB])
-        self.assertIn("could not check active ancestor runs", err)
+        # 1. recent_push_runs API error or malformed workflow_runs payload -> fails closed and supplements Hub.
+        for bad_recent in [
+            subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)"),
+            lambda: None,
+        ]:
+            with self.subTest(bad_recent=bad_recent):
+                self.recent_runs = bad_recent
+                outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [HUB])
+                self.assertIn("could not check active ancestor runs", err)
 
-        # 2. attempt_jobs malformed payload -> fails closed and supplements Hub.
+        # 2. attempt_jobs malformed payload -> run ignored, fails closed and supplements Hub.
         self.recent_runs = [{"id": 30, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+        self.sha_runs = {PARENT: list(self.recent_runs)}
         self.run_jobs = {(30, 1): gate.github.Malformed("unexpected jobs schema")}
         outputs, err = self.emit_plan(OLD_PAIRS + dns, env)
         self.assertEqual(json.loads(outputs["releases"]), [HUB])
-        self.assertIn("could not check active ancestor runs", err)
+        self.assertIn("ignoring active ancestor run 30 (attempt 1)", err)
 
         # 3. current_releases returns None (planner failure) -> fails closed without raising.
         self.run_jobs = {(30, 1): [{"name": "Plan", "conclusion": "success"}]}
@@ -680,12 +844,24 @@ class DeploymentTests(unittest.TestCase):
         outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
         self.assertEqual(json.loads(outputs["releases"]), [HUB])
 
-        # 4. Active run missing valid id/attempt -> ignored, fails closed.
+        # 4. Active run with missing or non-positive int id/run_attempt -> ignored, fails closed.
         self.current_plan.side_effect = lambda sha, deadline: self.plan(sha, deadline)
-        self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
-        self.sha_runs = {PARENT: list(self.recent_runs)}
-        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
-        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        for bad_ids in [
+            {"head_sha": PARENT, "status": "in_progress"},
+            {"id": 0, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"},
+            {"id": -1, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"},
+            {"id": True, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"},
+            {"id": "30", "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"},
+            {"id": 30, "run_attempt": 0, "head_sha": PARENT, "status": "in_progress"},
+            {"id": 30, "run_attempt": -1, "head_sha": PARENT, "status": "in_progress"},
+            {"id": 30, "run_attempt": True, "head_sha": PARENT, "status": "in_progress"},
+            {"id": 30, "run_attempt": "1", "head_sha": PARENT, "status": "in_progress"},
+        ]:
+            with self.subTest(bad_ids=bad_ids):
+                self.recent_runs = [bad_ids]
+                self.sha_runs = {PARENT: [bad_ids]}
+                outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+                self.assertEqual(json.loads(outputs["releases"]), [HUB])
 
         # 5. Deadline timeout during active ancestor check -> fails closed instead of aborting Plan.
         def expired(_chain, _candidates, _deadline):
