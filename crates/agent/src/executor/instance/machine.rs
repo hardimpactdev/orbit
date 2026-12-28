@@ -533,6 +533,7 @@ struct SeedTimings {
     inventory: Option<u128>,
     stop_units: u128,
     stop_guests: u128,
+    compact: u128,
     trim: u128,
     sync: u128,
     inner_snapshot: u128,
@@ -550,6 +551,7 @@ impl SeedTimings {
                 inventory_ms,
                 stop_units_ms = self.stop_units,
                 stop_guests_ms = self.stop_guests,
+                compact_ms = self.compact,
                 trim_ms = self.trim,
                 sync_ms = self.sync,
                 inner_snapshot_ms = self.inner_snapshot,
@@ -2199,6 +2201,24 @@ fi
         }
     }
 
+    fn compact_segments(&mut self) -> Result<Value, ActionError> {
+        let (Some(fleet), Some(inner)) = (&self.nested, self.inner()) else {
+            return Err("not a nested-fleet Instance".into());
+        };
+        let start = Instant::now();
+        let compacted = super::fleet::compact_segments(
+            &mut super::fleet::Container {
+                project: &self.project,
+                name: &self.name,
+            }
+            .session(),
+            fleet,
+            inner.mount().as_ref(),
+        );
+        self.seed.compact = start.elapsed().as_millis();
+        compacted
+    }
+
     fn trim_target(&mut self) -> Result<Value, ActionError> {
         let start = Instant::now();
         let trimmed = super::fleet::trim(
@@ -2718,6 +2738,9 @@ mod tests {
         }
         fn resume_units(&mut self, _units: &[String]) -> Result<(), ActionError> {
             Ok(())
+        }
+        fn compact_segments(&mut self) -> Result<Value, ActionError> {
+            unreachable!("deploy tests nest no fleet")
         }
         fn trim_target(&mut self) -> Result<Value, ActionError> {
             unreachable!("deploy tests nest no fleet")
