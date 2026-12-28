@@ -27,6 +27,7 @@ fn input(peers: Vec<Peer>) -> Input {
         address: "10.6.0.1/24".parse().unwrap(),
         listen_port: NonZeroU16::new(51820).unwrap(),
         peers,
+        split_dns: None,
     }
 }
 
@@ -97,6 +98,70 @@ fn a_new_hub_gets_a_key_its_file_its_interface_and_its_boot_unit() {
     }
     assert!(f.unit_enabled("orbit-vpn@orbit.service"));
     assert_eq!(out["unit"]["enabled"], true);
+}
+
+/// The hub's host resolves Orbit names at the private DNS on its own address, now and after a reboot, and sends it no
+/// other name.
+#[test]
+fn the_hubs_own_host_gets_split_dns() {
+    let f = Fixture::new("orbit");
+    let mut hub = input(two());
+    hub.split_dns = Some(peer_dns::Policy {
+        server: "10.6.0.1".parse().unwrap(),
+        domains: vec!["test".into(), "orbit".into()],
+        check: None,
+    });
+    let out = converge(&f.host, &hub).unwrap();
+    assert_eq!(out["split_dns"]["changed"], true);
+    assert_eq!(
+        peer_dns::query_link(&f.host, "hub.orbit").as_deref(),
+        Some("orbit")
+    );
+    assert_eq!(
+        peer_dns::query_link(&f.host, "example.com").as_deref(),
+        Some("eth0")
+    );
+    assert_eq!(f.read("state/resolver/default-route").trim(), "no");
+    let marker = "orbit\n10.6.0.1\norbit\ntest\n";
+    assert_eq!(f.read("wireguard/orbit.dns-link"), marker);
+    assert_eq!(
+        converge(&f.host, &hub).unwrap()["split_dns"]["changed"],
+        false
+    );
+
+    // The boot unit stops and starts: the marker brings the policy back.
+    crate::boot::down(&f.host).unwrap();
+    assert!(!f.kernel.exists("orbit"));
+    crate::boot::up(&f.host).unwrap();
+    assert!(peer_dns::live_matches(
+        &f.host,
+        hub.split_dns.as_ref().unwrap()
+    ));
+
+    // An order without a policy leaves the resolver alone; removing the hub takes the marker with it.
+    let out = converge(&f.host, &input(two())).unwrap();
+    assert_eq!(out["split_dns"], json!(null));
+    assert_eq!(f.read("wireguard/orbit.dns-link"), marker);
+    remove(&f.host, false);
+    assert!(!f.exists("wireguard/orbit.dns-link"));
+}
+
+#[test]
+fn a_hub_without_an_uplink_resolver_keeps_its_peers_and_refuses_split_dns() {
+    let f = Fixture::new("orbit");
+    f.write("state/uplink", "");
+    let mut hub = input(two());
+    hub.split_dns = Some(peer_dns::Policy {
+        server: "10.6.0.1".parse().unwrap(),
+        domains: vec!["orbit".into()],
+        check: None,
+    });
+    assert_eq!(
+        converge(&f.host, &hub).unwrap_err(),
+        "wireguard.peer_dns_uplink_missing"
+    );
+    assert_eq!(f.live_peers().len(), 2);
+    assert!(!f.exists("wireguard/orbit.dns-link"));
 }
 
 #[test]

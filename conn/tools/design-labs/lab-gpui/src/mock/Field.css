@@ -1,0 +1,59 @@
+.lab-field {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--muted);
+}
+.lab-field > input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+/* The pill shows the focus. */
+.lab-field > input:focus-visible {
+  outline: 0;
+}
+.lab-field > input::-webkit-search-cancel-button {
+  display: none;
+}
+.lab-field > input::placeholder,
+.lab-text-area::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.lab-text-area {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+  resize: vertical;
+}
+.lab-field:focus-within,
+.lab-text-area:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 0;
+}

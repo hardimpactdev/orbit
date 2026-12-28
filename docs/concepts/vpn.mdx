@@ -1,6 +1,6 @@
 ---
 title: "VPN and private DNS"
-description: "How the vpn node runs the fleet's WireGuard hub and private DNS, and how every other node keeps its tunnel and split DNS through node converge."
+description: "How the vpn node runs the fleet's WireGuard hub and private DNS, and how every node keeps its tunnel and split DNS."
 ---
 
 Every node reaches the others through one WireGuard network. The node with the `vpn` [role](/concepts/nodes-and-roles#roles) is its **hub**: every other node, production nodes included, is a **peer** that connects to the hub. The hub also answers **private DNS**, the names only Orbit nodes resolve, such as `hub.orbit` or a private Route domain.
@@ -14,7 +14,8 @@ The Hub records every peer and every private DNS record and sends the whole list
 - keeps the hub's private key on the node in `/etc/wireguard/orbit.key` (root only, mode `0600`), making it once if it is missing;
 - writes `/etc/wireguard/orbit.conf` with every peer and enables `orbit-vpn@orbit.service`, so a reboot brings them back, and keeps IPv4 forwarding on so peers reach each other through the hub;
 - changes the kernel's WireGuard interface in place over netlink, peer by peer: it adds, changes, or removes only the peers that differ, and every other peer keeps its tunnel;
-- serves the private DNS zone on UDP and TCP port 53 of the hub's WireGuard address.
+- serves the private DNS zone on UDP and TCP port 53 of the hub's WireGuard address;
+- gives its own host the same [split DNS](#split-dns) as every peer, so its processes resolve `hub.orbit` too.
 
 A peer the Hub no longer lists is removed from the hub. A hub address change moves the address on the running interface; the peers stay loaded.
 
@@ -28,7 +29,7 @@ The private key never leaves the node. When the key file is missing, the node ge
 
 ## Split DNS
 
-Only Orbit names go to private DNS. Each node routes its routing domains, such as `orbit`, to the hub through its WireGuard link with `DefaultRoute=no`, and every other name uses the node's normal resolver. Public names keep working while the hub is down.
+Only Orbit names go to private DNS. Each node, the hub included, routes its routing domains, such as `orbit`, to the `dns` node through its WireGuard link with `DefaultRoute=no`, and every other name uses the node's normal resolver. Public names keep working while the hub is down. On the `dns` node that server is the node's own address. `orbit-dns` never forwards to an address it serves or to the local stub resolver, so an unknown Orbit name cannot loop.
 
 The node applies the policy in three places:
 
@@ -37,7 +38,9 @@ The node applies the policy in three places:
 | `/etc/wireguard/orbit.dns-link` | The link, the DNS server, then one routing domain per line. `orbit-agent wireguard-up` applies it at boot with `resolvectl dns`, `resolvectl domain` (each domain as `~domain`) and `resolvectl default-route no`. |
 | The live `orbit` link | Set again by converge when it drifted, without cycling the tunnel. |
 
-A node needs a resolver off the tunnel before it takes the policy (`wireguard.peer_dns_uplink_missing` otherwise).
+A node needs a resolver off the tunnel before it takes the policy (`wireguard.peer_dns_uplink_missing` otherwise). The hub applies its peers first, so they keep their tunnel when its own policy is refused.
+
+Every 30 seconds each node with private DNS asks its host resolver for `hub.orbit`, as its processes do. When it gets no address, `data.dns.problems` in [`node:doctor`](/api/node/doctor) holds `dns.private_unresolved`.
 
 ## Private DNS answers
 

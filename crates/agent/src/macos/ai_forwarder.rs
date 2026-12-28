@@ -716,7 +716,7 @@ mod tests {
         CredentialDecision::Issued {
             instance_id: id,
             credential: InstanceCredential::new(KEY.into()),
-            guarded: true,
+            guarded: false,
         }
     }
 
@@ -839,14 +839,14 @@ mod tests {
     fn unissued() -> CredentialDecision {
         CredentialDecision::Unissued {
             instance_id: 7,
-            guarded: true,
+            guarded: false,
         }
     }
 
     fn verified() -> CredentialDecision {
         CredentialDecision::Verified {
             instance_id: 7,
-            guarded: true,
+            guarded: false,
         }
     }
 
@@ -1009,7 +1009,6 @@ mod tests {
                 7,
                 orbit_ai_forwarder::HeldCredential {
                     digest: InstanceCredential::new(KEY.into()).digest(),
-                    guarded: true,
                 },
             )]
             .into(),
@@ -1084,11 +1083,23 @@ mod tests {
         assert_eq!(node.upstream(&legacy).await, unknown);
     }
 
-    /// The in-process door of a Mac that just started, beside a Hub at `437e9493`: its recorded documents name no origin
-    /// and tag the clone as guarded. A Hub that names its origin wins over the internet policy.
+    async fn serve(door: Forwarder, clones: &Arc<Clones>) -> std::net::SocketAddr {
+        let resolve = peer_resolver(Arc::clone(clones), Arc::new(|_| None));
+        let door = door.with_peer_identity(move |_| resolve(IP));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(door.serve(listener, |_| true));
+        address
+    }
+
+    /// This agent on a Mac that just started, beside a Hub at `60f6ad36`, behind its in-process door and behind the
+    /// standalone door of that release, which runs until its replacement is ready. Until the Hub names its origin, its
+    /// address for the annotations comes from the internet policy.
     #[tokio::test]
-    async fn mac_cold_start_beside_the_previous_hub_keeps_direct_models_and_annotations() {
-        use crate::proxy_checks::testing::{self, Site, annotation, model};
+    async fn mac_agent_serves_its_own_door_and_the_previous_one_beside_the_previous_hub() {
+        use crate::proxy_checks::testing::{
+            self, PreviousDoor, Site, annotation, model, revoked_model,
+        };
 
         let (router, hub, next) = (
             Site::start().await,
@@ -1101,35 +1112,76 @@ mod tests {
         let clones = Arc::new(Clones::new());
         clones.register(7, Some(IP));
         let access = Arc::<Access>::default();
-        let state = testing::previous_state(router.address);
-        assert!(state.origin.is_none());
-        assert!(access.replace(state, &testing::open));
-
-        let credentials = MacCredentials {
+        assert!(access.replace(
+            testing::previous_state(router.address, None),
+            &testing::open
+        ));
+        let credentials = || MacCredentials {
             hub: Hub(verified),
             clones: Arc::clone(&clones),
         };
-        let upstreams = MacUpstreams {
+        let upstreams = || MacUpstreams {
             access: Arc::clone(&access),
             clones: Arc::clone(&clones),
         };
-        let resolve = peer_resolver(Arc::clone(&clones), Arc::new(|_| None));
-        let door = in_process(credentials, upstreams, dir.path(), "signed")
-            .unwrap()
-            .with_peer_identity(move |_| resolve(IP));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(door.serve(listener, |_| true));
+        let checks = crate::proxy_checks::Checks {
+            credentials: credentials(),
+            upstreams: upstreams(),
+            origin: crate::proxy_checks::origin(Arc::clone(&access), dir.path().to_owned()),
+            active: || std::future::ready(true),
+        };
+        let socket = dir.path().join("checks.sock");
+        tokio::spawn(checks.serve(tokio::net::UnixListener::bind(&socket).unwrap()));
+        let own = in_process(credentials(), upstreams(), dir.path(), "signed").unwrap();
+        let previous = PreviousDoor(socket).open(dir.path().to_owned(), "signed");
+        let doors = [serve(own, &clones).await, serve(previous, &clones).await];
 
-        model(address, 'A', &router).await;
-        annotation(address, 'A', &hub, "signed").await;
+        for door in doors {
+            model(door, 'A', &router).await;
+            annotation(door, 'A', &hub, "signed").await;
+        }
         assert!(access.apply(testing::previous_issued(), &testing::open));
-        model(address, 'B', &router).await;
+        for door in doors {
+            model(door, 'B', &router).await;
+        }
+        assert!(access.apply(testing::revoked(), &testing::open));
+        for door in doors {
+            revoked_model(door, 'B').await;
+        }
+        let named = testing::previous_state(router.address, Some(next.address));
+        assert!(access.replace(named, &testing::open));
+        for door in doors {
+            annotation(door, 'A', &next, "signed").await;
+        }
+    }
 
-        let mut upgraded = testing::previous_state(router.address);
-        upgraded.origin = Some(next.address);
-        access.replace(upgraded, &testing::open);
-        annotation(address, 'A', &next, "signed").await;
+    /// A rollback puts the previous agent back first, so this release's standalone door asks that agent for a while.
+    #[tokio::test]
+    async fn mac_door_serves_beside_an_agent_of_the_previous_release() {
+        use crate::proxy_checks::{
+            Agent,
+            testing::{self, Site, annotation, model},
+        };
+
+        let (router, hub) = (Site::start().await, Site::start().await);
+        let dir = tempfile::tempdir().unwrap();
+        let clones = Arc::new(Clones::new());
+        clones.register(7, Some(IP));
+        let socket = dir.path().join("checks.sock");
+        testing::previous_agent(
+            tokio::net::UnixListener::bind(&socket).unwrap(),
+            &format!("http://{}/router", router.address),
+            "node-secret",
+            Some(hub.address),
+        );
+        let (agent, policies) = (Agent(socket), dir.path().to_owned());
+        let door = Forwarder::new(agent.clone(), agent.clone(), move || {
+            let (agent, policies) = (agent.clone(), policies.clone());
+            Box::pin(async move { agent.bridge_state(&policies, "signed".into()).await })
+        });
+        let door = serve(door.unwrap(), &clones).await;
+        model(door, 'A', &router).await;
+        annotation(door, 'A', &hub, "signed").await;
     }
 
     #[tokio::test]
@@ -1217,7 +1269,7 @@ mod tests {
                 Some(7) => CredentialDecision::Unknown, // Issued, but this is the wrong key.
                 Some(8) => CredentialDecision::Unissued {
                     instance_id: 8,
-                    guarded: true,
+                    guarded: false,
                 },
                 _ => panic!("unexpected clone"),
             })
@@ -1242,7 +1294,7 @@ mod tests {
             &legacy,
             || CredentialDecision::Unissued {
                 instance_id: 8,
-                guarded: true,
+                guarded: false,
             },
             503,
             "authenticated",

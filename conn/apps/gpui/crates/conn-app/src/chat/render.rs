@@ -1136,7 +1136,10 @@ impl Render for ChatView {
                 self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
                 active_toc,
                 hovered_slot,
-                self.width.is_narrow(),
+                toc::TocPlace {
+                    compact: self.width.is_narrow(),
+                    under_side_cards: self.under_side_cards,
+                },
                 &self.tokens,
                 cx,
             ) {
@@ -1152,7 +1155,11 @@ impl Render for ChatView {
                     .child(div().size_full().vertical_scrollbar(&scrollbar_handle)),
             );
             if show_latest_pill {
-                above = above.child(toc::render_scroll_to_bottom_pill(&self.tokens, cx));
+                above = above.child(toc::render_scroll_to_bottom_pill(
+                    self.under_side_cards,
+                    &self.tokens,
+                    cx,
+                ));
             }
             (container.into_any_element(), above.into_any_element())
         };

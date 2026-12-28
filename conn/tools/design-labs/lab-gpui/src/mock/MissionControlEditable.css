@@ -1,0 +1,42 @@
+/* The boxes stand around the text without moving it, so nothing jumps between reading and editing. */
+.mc-editable-title {
+  display: inline-block;
+  max-width: calc(100% + 16px);
+  margin: -4px -8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  cursor: text;
+}
+.mc-editable-prose {
+  max-width: 784px;
+  margin: -8px -12px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  cursor: text;
+}
+:is(.mc-editable-title, .mc-editable-prose):hover {
+  background: var(--hover);
+}
+:is(.mc-editable-title, .mc-editable-prose):focus-visible {
+  background: none;
+  outline: 1px solid var(--native-focus);
+}
+.panel .mc-editable-prose > p {
+  margin: 0;
+  padding: 0;
+}
+.mc-editable-form {
+  display: grid;
+  gap: 12px;
+  max-width: 784px;
+  margin: -8px -12px 0;
+}
+.mc-editable-form > textarea {
+  min-height: 78px;
+  max-height: 60vh;
+  field-sizing: content;
+}
+/* What stands under the field is on the page's inset again. */
+.mc-editable-form > :not(textarea) {
+  margin-inline: 12px;
+}

@@ -10,7 +10,7 @@ use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPane
 use gpui_kit::{App, Context, Focusable, Window};
 
 use crate::panels::SurfaceVisibility;
-use crate::shell::DIVIDER_WIDTH_PX;
+use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
@@ -1156,16 +1156,22 @@ impl ConnMacApp {
     /// minimum and what the window leaves (`LayoutState::drag_sidebar_width`).
     pub(super) fn apply_seam_drag(&mut self, drag: SeamDrag, x: f32, y: f32, viewport: (f32, f32)) {
         let (viewport_w, viewport_h) = viewport;
-        // The shell has no workspace rail beside the sidebar.
-        let rail = 0.0;
         match drag {
             SeamDrag::TerminalDrawer { from_y, start } => {
                 self.terminal_drawer_height =
                     clamp_terminal_drawer_height(start + (from_y - y), viewport_h);
             }
-            SeamDrag::Sidebar { from_x, start } => {
+            SeamDrag::Sidebar { from_x, start, .. } => {
+                let (kept, shown) = (
+                    self.layout.sidebar_width,
+                    self.sidebar_effective_width(viewport_w),
+                );
                 self.layout
-                    .drag_sidebar_width(start + (x - from_x), viewport_w, rail);
+                    .drag_sidebar_width(start + (x - from_x), viewport_w, PANEL_GAP_PX);
+                // A drag that moves nothing leaves the width kept for a wider window.
+                if self.layout.sidebar_width == shown {
+                    self.layout.sidebar_width = kept;
+                }
             }
             SeamDrag::RightPanel {
                 from_x,
@@ -1173,7 +1179,11 @@ impl ConnMacApp {
                 initial,
             } => {
                 let wanted = start - (x - from_x);
-                let beside = self.beside_chat_and_panel_width();
+                let (kept, shown) = (
+                    self.layout.right_panel_width,
+                    self.right_panel_effective_width(viewport_w),
+                );
+                let beside = self.beside_chat_and_panel_width(viewport_w);
                 self.layout
                     .drag_right_panel_width(wanted, viewport_w, beside);
                 // Past a stop the drag goes on from where the panel stopped, so the first move
@@ -1186,42 +1196,96 @@ impl ConnMacApp {
                         initial,
                     });
                 }
+                if width == shown {
+                    self.layout.right_panel_width = kept;
+                }
             }
         }
     }
 
-    /// What the window draws in a row with the chat and the right panel: the sidebar and its seam
-    /// when it is open, and the panel's seam.
-    fn beside_chat_and_panel_width(&self) -> f32 {
+    /// Moves the gap beside the sidebar or the right panel `by` points to the right, within the
+    /// same limits as a drag, and keeps the width.
+    pub(super) fn move_seam_by(&mut self, right_panel: bool, by: f32, viewport: (f32, f32)) {
+        let drag = if right_panel {
+            let width = self.right_panel_effective_width(viewport.0);
+            SeamDrag::RightPanel {
+                from_x: 0.0,
+                start: width,
+                initial: self.layout.right_panel_width,
+            }
+        } else {
+            SeamDrag::Sidebar {
+                from_x: 0.0,
+                start: self.sidebar_effective_width(viewport.0),
+                initial: self.layout.sidebar_width,
+            }
+        };
+        self.apply_seam_drag(drag, by, 0.0, viewport);
+        self.seam_drag = None;
+        self.remember_seam_width(drag);
+    }
+
+    /// Whether the sidebar has a column of its own, with a gap after it. In a narrow window it
+    /// lies over the thread.
+    pub(super) fn sidebar_beside_chat(&self, viewport_w: f32) -> bool {
+        self.layout.sidebar_open && !is_narrow(viewport_w)
+    }
+
+    /// Whether the right panel has a column beside the thread, with a gap before it: not when it
+    /// is closed or fills the window, or lies over the thread in a narrow one.
+    pub(super) fn right_panel_beside_chat(&self, viewport_w: f32) -> bool {
+        self.layout.right_panel_open && !self.right_panel_maximized && !is_narrow(viewport_w)
+    }
+
+    /// The sidebar's width as drawn beside the thread: the width kept for it, held to what a
+    /// window `viewport_w` wide leaves, as a drag is. A wider window shows the kept width again.
+    pub(super) fn sidebar_effective_width(&self, viewport_w: f32) -> f32 {
+        self.layout
+            .sidebar_width
+            .min(conn_state::sidebar_max_width(viewport_w, PANEL_GAP_PX))
+    }
+
+    /// Where the chat column starts: after the sidebar and its gap, or at the window's edge.
+    pub(super) fn chat_column_left(&self, viewport_w: f32) -> f32 {
+        if self.sidebar_beside_chat(viewport_w) {
+            self.sidebar_effective_width(viewport_w) + PANEL_GAP_PX
+        } else {
+            0.0
+        }
+    }
+
+    /// What the window draws in a row with the chat and the right panel: the sidebar and its gap
+    /// when it is open, and the panel's gap.
+    fn beside_chat_and_panel_width(&self, viewport_w: f32) -> f32 {
         let sidebar = if self.layout.sidebar_open {
-            self.layout.sidebar_width + DIVIDER_WIDTH_PX
+            self.sidebar_effective_width(viewport_w) + PANEL_GAP_PX
         } else {
             0.0
         };
-        sidebar + DIVIDER_WIDTH_PX
+        sidebar + PANEL_GAP_PX
     }
 
     /// The right panel's width as drawn: the width kept for it, held to what the window and the
-    /// sidebar leave (`getPreviewPanelMaxWidth`).
+    /// sidebar leave (`getPreviewPanelMaxWidth`), or a narrow window's fixed one.
     pub(super) fn right_panel_effective_width(&self, viewport_w: f32) -> f32 {
+        if is_narrow(viewport_w) {
+            return narrow_panel_width(viewport_w);
+        }
         self.layout
             .right_panel_width
             .min(conn_state::right_panel_max_width(
                 viewport_w,
-                self.beside_chat_and_panel_width(),
+                self.beside_chat_and_panel_width(viewport_w),
             ))
             .max(conn_state::RIGHT_PANEL_MIN_WIDTH)
     }
 
     /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the
-    /// right panel and their seams leave. The thread is laid out for it (`ChatWidth`).
+    /// right panel and their gaps leave. The thread is laid out for it (`ChatWidth`).
     pub(crate) fn chat_column_width(&self, viewport_w: f32) -> f32 {
-        let mut width = viewport_w;
-        if self.layout.sidebar_open {
-            width -= self.layout.sidebar_width + DIVIDER_WIDTH_PX;
-        }
-        if self.layout.right_panel_open && !self.right_panel_maximized {
-            width -= self.right_panel_effective_width(viewport_w) + DIVIDER_WIDTH_PX;
+        let mut width = viewport_w - self.chat_column_left(viewport_w);
+        if self.right_panel_beside_chat(viewport_w) {
+            width -= self.right_panel_effective_width(viewport_w) + PANEL_GAP_PX;
         }
         width.max(0.0)
     }
@@ -1231,7 +1295,7 @@ impl ConnMacApp {
     pub(super) fn remember_seam_width(&mut self, drag: SeamDrag) {
         let (mut sidebar, mut panel) = self.sidebar.saved_widths();
         match drag {
-            SeamDrag::Sidebar { start, .. } if self.layout.sidebar_width != start => {
+            SeamDrag::Sidebar { initial, .. } if self.layout.sidebar_width != initial => {
                 sidebar = Some(self.layout.sidebar_width);
             }
             SeamDrag::RightPanel { initial, .. } if self.layout.right_panel_width != initial => {

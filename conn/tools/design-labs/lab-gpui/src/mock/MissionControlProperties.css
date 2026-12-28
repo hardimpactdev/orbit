@@ -1,0 +1,189 @@
+.mc-property-icon {
+  display: inline-flex;
+  color: var(--muted);
+}
+/* `middle` puts the slot's centre half an x-height above the baseline: on the lowercase letters. */
+.mc[data-property-icons="balanced"] dl dt:has(> .mc-property-icon) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc[data-property-icons="balanced"] .mc-property-icon {
+  margin-inline-end: 6px;
+  vertical-align: middle;
+}
+
+/* A fill without a border. The control fill is white in light, and would not be seen there. */
+.desktop {
+  --chip: light-dark(rgb(0 0 0 / 0.06), var(--raised));
+}
+
+/* A pull request's state, inverted: the theme's near-black on the solid state colour. The fills are
+   the state tokens; where one would fall below 4.5:1 in light, it is lightened, never the text. */
+.panel dd .mc-state-pill[data-state] {
+  --fill: var(--status-success);
+  flex: none;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: light-dark(var(--native-text), var(--native-canvas));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.panel dd .mc-state-pill[data-state="draft"] {
+  --fill: light-dark(color-mix(in oklab, var(--muted) 70%, white), var(--muted));
+}
+.panel dd .mc-state-pill[data-state="queued"] {
+  --fill: #ffb900;
+}
+/* The merged colour's dark value reads on both themes; its light value is too dark for this text. */
+.panel dd .mc-state-pill[data-state="merged"] {
+  --fill: #bb97e9;
+}
+.panel dd .mc-state-pill[data-state="closed"] {
+  --fill: light-dark(color-mix(in oklab, var(--native-error) 80%, white), var(--native-error));
+}
+
+/* The property list. One label column for both pages: 120px, or the longest label when that is
+   wider, so no label is ever cut. Rows are 28px with 6px between them at every width, whatever
+   stands in them: 34px from one to the next, as on the shipped pages. */
+.panel .mc-properties {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(max-content, 120px) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  /* A slot starts 2px early, so the 12px shape in it stands on the page's inset. */
+  padding: 0 var(--page-pad) 0 calc(var(--page-pad) - 2px);
+  font-size: 14px;
+  line-height: 20px;
+}
+.mc[data-property-icons="none"] .mc-properties {
+  padding-inline-start: var(--page-pad);
+}
+.panel .mc-properties > div {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  height: 28px;
+  min-height: 0;
+}
+.panel .mc-properties dt {
+  width: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.panel .mc-properties dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+}
+.panel .mc-properties dd span {
+  color: inherit;
+}
+.mc-quiet,
+.panel .mc-properties dd .mc-quiet {
+  color: var(--muted);
+}
+.mc-warn,
+.panel .mc-properties dd .mc-warn {
+  color: var(--state-warning);
+}
+.panel .mc-properties dd .mc-alarm {
+  color: var(--state-bad);
+}
+/* The part of a value that gives way when the row is too narrow. */
+/* One line high: words that do not get 6 letters of room move to a second line, which is not seen. */
+.mc-more {
+  display: flex;
+  flex: 0 1000 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  height: 20px;
+  overflow: hidden;
+}
+.mc-more::before {
+  height: 20px;
+  content: "";
+}
+.mc-more > span {
+  flex: 1 1 6ch;
+  max-width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-property-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  margin-inline: -8px;
+  padding: 0 8px;
+  border-radius: 999px;
+}
+.mc-property-link[data-action] {
+  flex: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+.mc-property-link:hover {
+  background: var(--hover);
+}
+.mc-property-link:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+/* The drawn shape, not its slot, starts where a value without an icon does. */
+.mc-properties dd .state-icon {
+  margin-inline-start: -2px;
+}
+.mc-line-diff {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.panel .mc-line-diff [data-kind="added"] {
+  color: var(--state-good);
+}
+.panel .mc-line-diff [data-kind="removed"] {
+  color: var(--state-bad);
+}
+.mc-pills {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+.mc-pill,
+.mc-pills-more {
+  flex: none;
+  font-size: 12px;
+  line-height: 20px;
+}
+.mc-pill {
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--chip);
+  font-weight: 500;
+}
+.mc-pill[data-hidden] {
+  position: absolute;
+  visibility: hidden;
+}
+.panel .mc-properties .mc-pills-more {
+  padding: 0 4px;
+  color: var(--muted);
+}

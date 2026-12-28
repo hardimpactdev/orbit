@@ -55,7 +55,7 @@ use orbit_proto::{
     phases::{self as timings, Phases, State as PhaseState},
 };
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -290,6 +290,26 @@ pub(super) fn reconcile_conn_after_runtime(
     Ok((prune, problems))
 }
 
+// An Instance's Conn work that a run could not finish stays recorded under one of these codes, and the next run does it
+// again. The error itself may name a path or an address, so only the log has it.
+/// The providers of its Conn Server were not read again.
+const PROVIDER_REFRESH_PENDING: &str = "conn.provider_refresh_pending";
+/// Its Conn Server cannot read its providers again before its deferred restart onto the node's release.
+const RESTART_PENDING: &str = "conn.conn_server_restart_pending";
+/// A step before the provider refresh failed.
+const RECONCILE_FAILED: &str = "conn.reconcile_failed";
+
+/// The code of a provider refresh that failed with `error` after its Conn Server's reconciliation ended in `outcome`.
+fn refresh_problem(outcome: &conn::ConnServerReconcileOutcome, error: &str) -> &'static str {
+    if matches!(outcome, conn::ConnServerReconcileOutcome::Deferred { .. })
+        && orbit_agent::conn_guest::lacks_config_route(error)
+    {
+        RESTART_PENDING
+    } else {
+        PROVIDER_REFRESH_PENDING
+    }
+}
+
 pub(super) fn reconcile_project_after_runtime(
     ctx: &Context,
     s: &Settings,
@@ -312,6 +332,7 @@ pub(super) fn reconcile_project_after_runtime(
     }
     let nested = instances::hosts_nested(s) && project == nested_project(s);
     let mut any_conn_server_restarted = false;
+    let mut problems = BTreeMap::new();
     reconcile_dev_containers_with(
         &mut maintenance,
         project,
@@ -320,7 +341,11 @@ pub(super) fn reconcile_project_after_runtime(
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" if change == RuntimeChange::ProvidersOnly => {
-                conn::refresh_providers_if_needed(s, project, name, id, available, true).map(|_| ())
+                conn::refresh_providers_if_needed(s, project, name, id, available, true)
+                    .map(|_| ())
+                    .inspect_err(|_| {
+                        problems.insert(name.to_owned(), PROVIDER_REFRESH_PENDING);
+                    })
             }
             "Stopped" if change == RuntimeChange::ProvidersOnly => Ok(()),
             "Running" => {
@@ -361,7 +386,10 @@ pub(super) fn reconcile_project_after_runtime(
                 if !matches!(outcome, conn::ConnServerReconcileOutcome::NotRunning)
                     && (force || !(model_restarted || conn_server_restarted))
                 {
-                    conn::refresh_providers_if_needed(s, project, name, id, available, force)?;
+                    conn::refresh_providers_if_needed(s, project, name, id, available, force)
+                        .inspect_err(|error| {
+                            problems.insert(name.to_owned(), refresh_problem(&outcome, error));
+                        })?;
                 }
                 Ok(())
             }
@@ -379,10 +407,10 @@ pub(super) fn reconcile_project_after_runtime(
         ctx.deferred_conn_servers.insert(project, name);
     }
     for name in &maintenance.skipped {
-        maintenance.busy.insert(
-            name.clone(),
-            format!("{project}/{name}: conn.provider_refresh_pending"),
-        );
+        let problem = problems.get(name).unwrap_or(&RECONCILE_FAILED);
+        maintenance
+            .busy
+            .insert(name.clone(), format!("{project}/{name}: {problem}"));
     }
     maintenance.record(&conn_root, project)?;
     Ok((
@@ -2619,6 +2647,36 @@ mod tests {
             assert_eq!(pass("Running"), busy);
             assert!(pass(state).is_empty(), "{project}: {state}");
         }
+    }
+
+    #[test]
+    fn a_failed_refresh_names_the_deferred_restart_only_on_a_server_without_the_config_route() {
+        use conn::ConnServerReconcileOutcome::{Deferred, UpToDate};
+        const NO_ROUTE: &str = "conn.unready: the server answered 404 to /api/orbit/config";
+        let deferred = |reason| Deferred {
+            target: "release".into(),
+            reason,
+            identity: None,
+        };
+        for reason in [conn::DeferReason::Busy, conn::DeferReason::ProbeFailed] {
+            let outcome = deferred(reason);
+            assert_eq!(refresh_problem(&outcome, NO_ROUTE), RESTART_PENDING);
+            for error in [
+                "conn.provider_refresh_pending",
+                "conn.unready: the server answered 502 to /api/orbit/config",
+                "conn.unready: the server answered 404 to /api/orbit/providers/refresh",
+            ] {
+                assert_eq!(refresh_problem(&outcome, error), PROVIDER_REFRESH_PENDING);
+            }
+        }
+        let current = UpToDate {
+            target: "release".into(),
+            identity: None,
+        };
+        assert_eq!(
+            refresh_problem(&current, NO_ROUTE),
+            PROVIDER_REFRESH_PENDING
+        );
     }
 
     #[test]

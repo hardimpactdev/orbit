@@ -148,22 +148,22 @@ fn clamp_terminal_drawer_height(height: f32, viewport_h: f32) -> f32 {
 /// A panel seam being dragged: which side, where the drag started, and the width then.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SeamDrag {
+    /// `start` is the width drawn as the drag began. `initial` is the width kept then, which may
+    /// be wider than the window shows; whether it changed decides whether a width is saved.
     Sidebar {
         from_x: f32,
         start: f32,
+        initial: f32,
     },
-    /// `from_x` and `start` move to where the panel stopped, so the first move back moves it;
-    /// `initial` is the width the drag began at, which decides whether a width is kept.
+    /// As the sidebar's. `from_x` and `start` move to where the panel stopped, so the first move
+    /// back moves it.
     RightPanel {
         from_x: f32,
         start: f32,
         initial: f32,
     },
     /// The terminal drawer's top edge: where the drag started, and the height then.
-    TerminalDrawer {
-        from_y: f32,
-        start: f32,
-    },
+    TerminalDrawer { from_y: f32, start: f32 },
 }
 
 /// A discarded draft, kept for `Undo`.
@@ -361,6 +361,8 @@ pub(crate) struct ConnMacApp {
     discard_failure_generation: u64,
     /// The notice's `Undo` button.
     undo_focus: FocusHandle,
+    /// The resize handles of the gaps beside the sidebar and the right panel, in that order.
+    seam_focus: [FocusHandle; 2],
     /// The thread sidebar's rows the keyboard can reach.
     sidebar_tree: SidebarTree,
     /// The open thread or draft menu takes the keyboard while it is open.
@@ -521,7 +523,7 @@ pub(crate) struct ConnMacApp {
     project_icon_editor: Option<crate::sidebar::project_icon_editor::ProjectIconEditor>,
     /// Icon writes started, across editors: each answer names the write it belongs to.
     project_icon_writes: u64,
-    /// When true, replaces translucent shell fills with opaque `sidebar`/`shell_card`.
+    /// When true, replaces translucent shell fills with opaque ones (`theme::reduce_transparency`).
     reduce_transparency: bool,
     /// The theme choice saved for the next launch's first frame (`theme_boot.rs`).
     boot_theme: crate::theme_boot::BootTheme,
@@ -1247,6 +1249,7 @@ impl ConnMacApp {
             discard_failure: None,
             discard_failure_generation: 0,
             undo_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            seam_focus: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
             sidebar_tree: SidebarTree::new(),
             thread_menu_focus: cx.focus_handle(),
             thread_menu_focus_pending: false,

@@ -50,7 +50,7 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 
 Conn for Mac follows strict geometric and token rules defined in `apps/gpui/docs/design-spec.md` and `crates/conn-theme`:
 
-- **Geometry:** 18 px window corner radius, 4 px shell inset, 14 px concentric card corners (`--shell-corner`), 44 px transparent glass header (`--shell-header-height`) with traffic lights centered on 44 px, 0.5 px inner borders, and 1 px two-tone dividers switching at 44 px.
+- **Geometry:** 18 px window corner radius, 4 px shell inset, separate cards with 24 px top and 14 px bottom corners (`--shell-corner`), 4 px of outer shell between cards, 44 px transparent glass header (`--shell-header-height`) with traffic lights centered on 44 px, and a 0.5 px edge on every side of a card. Drag the gap between two cards, or up to 4 px of either card, to resize them.
 - **Typography:** `13 px` (`text-ui`, `20 px` line height) sans-serif for chrome, trees, and controls; monospace only for code and terminal surfaces; `tabular-nums` for aligned counters.
 - **Icons:** Every chrome and timeline icon is a `superheroicons` 16/solid glyph mapped in `crates/conn-app/src/superhero.rs`.
 - **Themes:** Views read semantic tokens derived from `crates/conn-theme` (built-ins like Dark Ocean, upstream Light/Dark, Grove, Ocean, Ember, Iris, plus up to 50 Orbit-synced custom themes).

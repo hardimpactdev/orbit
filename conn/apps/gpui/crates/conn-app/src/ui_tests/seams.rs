@@ -225,11 +225,11 @@ fn a_wide_sidebar_squeezes_the_right_panel_as_drawn_and_keeps_its_width(cx: &mut
                 .right_panel_effective_width_for_test(viewport_w)
         })
     };
-    // Beside a 480px sidebar the chat keeps 280 and the panel its 600: 1440 - 480 - 2 - 280 = 678.
+    // Beside a 480px sidebar the chat keeps 280 and the panel its 600: 1440 - 480 - 8 - 280 = 672.
     assert_eq!(drawn(cx, TEST_WINDOW_WIDTH), panel);
-    // A narrower window (1300px) squeezes the panel to 1300 - 480 - 2 - 280 = 538, the seams
-    // being 1px each.
-    assert_eq!(drawn(cx, 1300.0), 538.0);
+    // A narrower window (1300px) squeezes the panel to 1300 - 480 - 8 - 280 = 532, the gaps
+    // being 4px each.
+    assert_eq!(drawn(cx, 1300.0), 532.0);
 }
 
 /// The chat column as drawn in the last frame.
@@ -256,7 +256,7 @@ fn the_right_panel_seam_stops_where_the_thread_is_280_and_comes_back_at_once(
     let seam = seam_x(cx, window, "Resize panel");
     // Far past the limit: the panel takes all but the thread's 280.
     let past = drag_seam(cx, window, seam, -2000.0);
-    let limit = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 2.0 - 280.0;
+    let limit = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 8.0 - 280.0;
     assert_eq!(layout_widths(cx, &app).1, limit);
     assert_eq!(chat_width(cx, window), 280.0);
     // Pulling on past the stop changes nothing ...
@@ -289,7 +289,7 @@ fn a_drag_that_ends_where_it_began_keeps_no_width(cx: &mut TestAppContext) {
     // Out past the stop and back to the start: the drag re-anchored at the stop, yet the width
     // it ended on is the one it began with.
     let past = drag_seam(cx, window, seam, -2000.0);
-    let limit = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 2.0 - 280.0;
+    let limit = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 8.0 - 280.0;
     let back = Point {
         x: past.x + px(limit - 600.0),
         y: seam.y,
@@ -311,9 +311,9 @@ fn a_closed_sidebar_leaves_the_right_panel_all_but_the_thread_minimum(cx: &mut T
     let seam = seam_x(cx, window, "Resize panel");
     let to = drag_seam(cx, window, seam, -2000.0);
     release(cx, window, to);
-    // 70% of the window (1008) binds before 1440 - 1 - 280.
+    // 70% of the window (1008) binds before 1440 - 4 - 280.
     assert_eq!(layout_widths(cx, &app).1, 1008.0);
-    // The smallest window: the thread keeps 280 and the panel the rest, 760 - 1 - 280 = 479.
+    // The smallest window: the thread keeps 280 and the panel the rest, 760 - 4 - 280 = 476.
     let minimum = size(
         px(crate::MIN_WINDOW_WIDTH_PX),
         px(crate::MIN_WINDOW_HEIGHT_PX),
@@ -326,7 +326,7 @@ fn a_closed_sidebar_leaves_the_right_panel_all_but_the_thread_minimum(cx: &mut T
         cx.read(|cx| app
             .read(cx)
             .right_panel_effective_width_for_test(minimum.width.into())),
-        479.0
+        476.0
     );
 }
 
@@ -334,7 +334,7 @@ fn a_closed_sidebar_leaves_the_right_panel_all_but_the_thread_minimum(cx: &mut T
 fn a_saved_panel_width_is_restored_and_drawn_up_to_the_thread_minimum(cx: &mut TestAppContext) {
     let (window, app) = mount_with_right_panel(cx);
     // A width saved beside a 280px thread is drawn as it was saved.
-    let saved = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 2.0 - 280.0;
+    let saved = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 8.0 - 280.0;
     cx.update(|cx| app.update(cx, |app, cx| app.set_right_panel_width_for_test(saved, cx)));
     render_twice(cx, window);
     assert_eq!(layout_widths(cx, &app).1, saved);
@@ -344,7 +344,8 @@ fn a_saved_panel_width_is_restored_and_drawn_up_to_the_thread_minimum(cx: &mut T
     render_twice(cx, window);
     assert_eq!(layout_widths(cx, &app).1, 1200.0);
     assert_eq!(chat_width(cx, window), 280.0);
-    // In a window too small for both minimums the panel keeps its 360 and the thread the rest.
+    // In a window too small for both minimums the sidebar is drawn at its 208, the panel keeps
+    // its 360 and the thread has the rest.
     let minimum = size(
         px(crate::MIN_WINDOW_WIDTH_PX),
         px(crate::MIN_WINDOW_HEIGHT_PX),
@@ -355,8 +356,8 @@ fn a_saved_panel_width_is_restored_and_drawn_up_to_the_thread_minimum(cx: &mut T
     assert_eq!(
         chat_width(cx, window),
         crate::MIN_WINDOW_WIDTH_PX
-            - conn_state::SIDEBAR_DEFAULT_WIDTH
-            - 2.0
+            - conn_state::SIDEBAR_MIN_WIDTH
+            - 8.0
             - conn_state::RIGHT_PANEL_MIN_WIDTH
     );
 }

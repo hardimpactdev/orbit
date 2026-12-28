@@ -114,7 +114,7 @@ The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored
 | `tool.installed_version_constraint_violated` | The installed version is outside the constraint. |
 | `tool.package_role_owned`, `tool.package_protected` | The agent refused a reserved package. |
 | `tool.transaction_unsafe` | The install would upgrade or remove another package. |
-| `tool.release_download_failed` | The release tarball could not be downloaded. |
+| `tool.release_download_failed` | The release tarball could not be downloaded. The message names the cause, such as a failed name lookup, a refused connection, a timeout or the HTTP status, never the URL. |
 | `tool.release_checksum_mismatch` | The tarball is not the pinned digest. Nothing changed. |
 | `tool.release_layout_mismatch` | The tarball has no executable `source`. Nothing changed. |
 | `tool.release_destination_unmanaged` | The link exists and Orbit did not make it. |

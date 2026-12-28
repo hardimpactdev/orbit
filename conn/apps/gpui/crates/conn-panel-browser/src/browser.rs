@@ -3757,6 +3757,7 @@ impl Render for BrowserPanel {
                         address: None,
                     },
                     &self.load_error_retry_focus,
+                    &self.card_clip,
                     &self.tokens,
                     cx.listener(move |this, _, _, cx| {
                         this.user_load = true;

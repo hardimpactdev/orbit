@@ -142,6 +142,7 @@ pub fn render_hub(
                 address: peer.address,
             })
             .collect(),
+        split_dns: None,
     };
     input.validate()?;
     let (_, public_key, _) = host::ensure_key(host).map_err(String::from)?;

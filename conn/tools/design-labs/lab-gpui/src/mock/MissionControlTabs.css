@@ -1,0 +1,59 @@
+/* The tabs stay in reach under the 49px breadcrumbs while a long tab scrolls. */
+.mc-tabs {
+  position: sticky;
+  top: 49px;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  box-sizing: border-box;
+  height: 45px;
+  margin-top: var(--page-gap);
+  padding-inline: var(--page-pad);
+  overflow: auto hidden;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  scrollbar-width: none;
+}
+@container mc (max-width: 719.98px) {
+  .mc-tabs {
+    top: 0;
+  }
+}
+/* The room between two tabs gives way before the row has to scroll. */
+.mc-tabs > i {
+  flex: 0 1 24px;
+  min-width: 8px;
+}
+.mc-tabs > button {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.mc-tabs > button:is(:hover, [aria-selected="true"]) {
+  color: var(--ink);
+}
+.mc-tabs > button:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.mc-tabs > button[aria-selected="true"]::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  content: "";
+  background: color-mix(in srgb, var(--ink) 80%, transparent);
+}
+.mc-tabs > button > span {
+  color: var(--muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}

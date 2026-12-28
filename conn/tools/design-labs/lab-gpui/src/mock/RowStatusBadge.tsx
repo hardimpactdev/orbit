@@ -13,7 +13,6 @@ export type BadgeStatus =
   | Exclude<RowStatus, "done">
   | "question"
   | "disconnected"
-  | "asleep"
   | GoalBadge;
 
 const badges: Record<BadgeStatus, { label: string; glyph: string }> = {
@@ -24,8 +23,6 @@ const badges: Record<BadgeStatus, { label: string; glyph: string }> = {
   approval: { label: "Waiting", glyph: "clock" },
   question: { label: "Question", glyph: "help" },
   failed: { label: "Failed", glyph: "error-circle" },
-  // A Tasks board card whose instance sleeps while its checks run (`hub.instance_state`).
-  asleep: { label: "Asleep", glyph: "theme-dark" },
   // The goal's own state on its row (lab design, 2026-12-06).
   "goal-idle": { label: "Goal set", glyph: "circle-dashed-dot" },
   "goal-paused": { label: "Goal paused", glyph: "pause" },

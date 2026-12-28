@@ -13,7 +13,7 @@ use url::Url;
 use crate::{
     api::{Data, Status},
     collector::{Config, router_origin},
-    forwarding::GuardResponder,
+    forwarding::ForwardingResponder,
     node_access::{self, NodeAccess},
     router_keys,
     runtime::{Collector, load_config},
@@ -79,7 +79,7 @@ fn invalid(message: impl Into<String>) -> Refusal {
 pub(super) async fn setup(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
-    responder: Inject<GuardResponder>,
+    responder: Inject<ForwardingResponder>,
     access: Inject<NodeAccess>,
     body: Bytes,
 ) -> HostResult<Json<Data<Status>>> {
@@ -149,7 +149,7 @@ pub(super) async fn setup(
 pub(super) async fn destroy(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
-    responder: Inject<GuardResponder>,
+    responder: Inject<ForwardingResponder>,
     access: Inject<NodeAccess>,
 ) -> HostResult<Json<Data<Status>>> {
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;

@@ -1,0 +1,26 @@
+/* Mission Control: the sidebar beside the content, or a bar on top of it (`MissionControlNav.css`).
+   The page (`mc-page`) is the container its pages lay out in. */
+.mc {
+  container: mc / inline-size;
+  height: 100%;
+}
+.mc-layout {
+  display: flex;
+  height: 100%;
+}
+.mc-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.mc-page {
+  anchor-name: --mc-page;
+  container: mc-page / inline-size;
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  /* Not even focus may scroll the page itself; each page has its own scroller. */
+  overflow: clip;
+}

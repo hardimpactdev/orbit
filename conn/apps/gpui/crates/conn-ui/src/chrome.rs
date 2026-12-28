@@ -871,53 +871,27 @@ pub fn focus_ring(tokens: &Tokens) -> gpui_kit::BoxShadow {
     }
 }
 
-/// Exposed top corners of the inner shell are 24px (concentric with the 32px pill toolbars and
-/// their 8px inset). Exposed bottom corners use `ShellGeometry::shell_corner_px` (14px) to match
-/// the native macOS outer `NSWindow` corner concentrically across the 4px inset.
+/// Top corners of the shell's cards are 24px, concentric with the 32px pill toolbars and their 8px
+/// inset. Bottom corners use `ShellGeometry::shell_corner_px` (14px), concentric with the native
+/// macOS `NSWindow` corner across the 4px inset.
 pub const SHELL_TOP_CORNER_PX: f32 = 24.0;
 
-/// Which horizontal edges of an inset card join an adjacent panel across a
-/// `1px` two-tone seam divider.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CardJoin {
-    /// True when a panel sits immediately to the left across a seam divider.
-    pub left: bool,
-    /// True when a panel sits immediately to the right across a seam divider.
-    pub right: bool,
-}
-
-impl CardJoin {
-    #[must_use]
-    pub fn corners(
-        self,
-        geometry: &conn_theme::ShellGeometry,
-    ) -> gpui_kit::Corners<gpui_kit::Pixels> {
-        let top = px(SHELL_TOP_CORNER_PX);
-        let bottom = px(geometry.shell_corner_px);
-        gpui_kit::Corners {
-            top_left: if self.left {
-                gpui_kit::Pixels::ZERO
-            } else {
-                top
-            },
-            bottom_left: if self.left {
-                gpui_kit::Pixels::ZERO
-            } else {
-                bottom
-            },
-            top_right: if self.right {
-                gpui_kit::Pixels::ZERO
-            } else {
-                top
-            },
-            bottom_right: if self.right {
-                gpui_kit::Pixels::ZERO
-            } else {
-                bottom
-            },
-        }
+/// The corners of a shell card. Every card has the same ones, whatever stands beside it.
+#[must_use]
+pub fn card_corners(geometry: &conn_theme::ShellGeometry) -> gpui_kit::Corners<gpui_kit::Pixels> {
+    let (top, bottom) = (px(SHELL_TOP_CORNER_PX), px(geometry.shell_corner_px));
+    gpui_kit::Corners {
+        top_left: top,
+        top_right: top,
+        bottom_left: bottom,
+        bottom_right: bottom,
     }
 }
+
+/// How far above a card's bottom edge scrolling content with fills of its own ends, when those
+/// fills reach the card's sides (diff rows, the file viewer's line numbers). GPUI clips to
+/// rectangles; from here up the 14px corner is within half a point of the straight side.
+pub const CARD_BOTTOM_CLEAR_PX: f32 = 10.0;
 
 /// The shell measures the card content during layout. CEF frames touching its corners
 /// use the same radii, even when a toolbar or footer separates one edge from the card.
@@ -930,6 +904,10 @@ struct CardContent {
     corners: gpui_kit::Corners<gpui_kit::Pixels>,
 }
 
+/// How far apart two corners may be and still touch: a dragged panel has a fractional width, so
+/// the same edge reached through two layouts can differ by a rounding error. Under a device pixel.
+const CORNER_TOUCH_PX: f32 = 0.25;
+
 impl CardClip {
     pub fn set(
         &self,
@@ -939,6 +917,22 @@ impl CardClip {
         self.0.set(CardContent { bounds, corners });
     }
 
+    /// A fill behind the content of a `relative` or `absolute` element, rounded where the element
+    /// touches a corner of the card: GPUI clips to rectangles, so a plain background would square
+    /// that corner off.
+    pub fn background(&self, fill: gpui_kit::Hsla) -> impl gpui_kit::IntoElement + use<> {
+        let clip = self.clone();
+        gpui_kit::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let corners = clip.frame_corners(bounds);
+                window.paint_quad(gpui_kit::fill(bounds, fill).corner_radii(corners));
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     #[must_use]
     pub fn frame_corners(
         &self,
@@ -946,7 +940,10 @@ impl CardClip {
     ) -> gpui_kit::Corners<gpui_kit::Pixels> {
         let card = self.0.get();
         let radius = |corner| {
-            if frame.corner(corner) == card.bounds.corner(corner) {
+            let apart = frame.corner(corner) - card.bounds.corner(corner);
+            if f32::from(apart.x).abs() <= CORNER_TOUCH_PX
+                && f32::from(apart.y).abs() <= CORNER_TOUCH_PX
+            {
                 card.corners.corner(corner)
             } else {
                 gpui_kit::Pixels::ZERO

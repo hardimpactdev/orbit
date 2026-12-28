@@ -36,14 +36,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, Context, Entity, InteractiveElement as _, IntoElement as _,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Transformation, Window, WindowControlArea, canvas, div, percentage, px,
+    Transformation, Window, canvas, div, percentage, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
 use crate::app::{ConnMacApp, PressMode};
 use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
-use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card};
+use crate::shell::{
+    Beside, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card, is_narrow, muted_on_outer_shell,
+    thread_list_fill, window_drag_area,
+};
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
 use crate::sidebar::hover_card_state::RowRectCell;
@@ -198,7 +201,7 @@ pub(crate) struct SidebarUpdate<'a> {
     pub(crate) state: crate::app::HandoverUiState,
 }
 
-/// Renders the thread sidebar column (`layout.sidebar_width` wide).
+/// Renders the thread sidebar column, as wide as its region (`app/regions.rs`).
 #[expect(
     clippy::too_many_arguments,
     reason = "renders the sidebar from borrowed shell, layout, search, and theme state"
@@ -244,7 +247,11 @@ pub(crate) fn render_thread_sidebar(
     // right after traffic-light clearance, Settings aligned right with `10px` right padding.
     // The unboxed refresh button sits `4px` left of Settings only while a verified update waits.
     let update_btn = update.map(|update| render_update_button(update, tokens, cx));
-    let sidebar_header = div()
+    let header_muted = hsla(muted_on_outer_shell(
+        tokens,
+        tokens.sidebar_muted_foreground,
+    ));
+    let sidebar_header = window_drag_area(div())
         .flex()
         .flex_row()
         .items_center()
@@ -254,14 +261,6 @@ pub(crate) fn render_thread_sidebar(
         .flex_shrink_0()
         .pl(px(SIDEBAR_TOGGLE_LEFT_OFFSET_PX))
         .pr(px(SIDEBAR_HEADER_RIGHT_INSET_PX))
-        .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count == 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
         .child(
             div()
                 .id("sidebar-collapse-btn")
@@ -281,7 +280,7 @@ pub(crate) fn render_thread_sidebar(
                     app.toggle_sidebar(cx);
                 }))
                 .conn_tooltip("Hide sidebar (⌘B)", tokens)
-                .child(icons::chrome(IconName::PanelLeftClose, muted)),
+                .child(icons::chrome(IconName::PanelLeftClose, header_muted)),
         )
         .child(
             div()
@@ -311,7 +310,7 @@ pub(crate) fn render_thread_sidebar(
                             app.open_settings(window, cx);
                         }))
                         .conn_tooltip("Settings (⌘,)", tokens)
-                        .child(icons::chrome(IconName::Settings, muted)),
+                        .child(icons::chrome(IconName::Settings, header_muted)),
                 ),
         );
 
@@ -897,21 +896,20 @@ pub(crate) fn render_thread_sidebar(
         window.defer(cx, move |window, cx| window.focus(&target, cx));
     }
 
-    // Inset panel card: joins the chat card on its right seam divider.
+    let narrow = is_narrow(f32::from(window.viewport_size().width));
     let card = inset_card(
         tokens,
         geometry,
-        CardJoin {
+        Beside {
             left: false,
-            right: true,
+            right: !narrow,
         },
-    )
-    .child(top_row)
-    .child(list_scroll)
-    .children(
-        drafts
-            .undo
-            .map(|notice| render_draft_undo_notice(notice, drafts.undo_focus, tokens, cx)),
+        thread_list_fill(tokens),
+        div().child(top_row).child(list_scroll).children(
+            drafts
+                .undo
+                .map(|notice| render_draft_undo_notice(notice, drafts.undo_focus, tokens, cx)),
+        ),
     );
 
     div()
@@ -923,7 +921,7 @@ pub(crate) fn render_thread_sidebar(
         )
         .flex()
         .flex_col()
-        .w(px(layout.sidebar_width))
+        .w_full()
         .h_full()
         .flex_shrink_0()
         .child(sidebar_header)
@@ -940,22 +938,23 @@ fn render_update_button(
     cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     use crate::app::HandoverUiState;
+    let muted = muted_on_outer_shell(tokens, tokens.sidebar_muted_foreground);
     // `(tint, spinner, ax_label, tooltip)`.
     let (tint, spinner, ax_label, tooltip) = match update.state {
         HandoverUiState::Idle => (
-            tokens.sidebar_muted_foreground,
+            muted,
             false,
             "Update ready, restart to apply",
             update.update.tooltip_label(),
         ),
         HandoverUiState::WaitingForAgent => (
-            tokens.sidebar_muted_foreground,
+            muted,
             true,
             "Waiting for an agent before updating, click again to update now",
             "Click again to update now".to_owned(),
         ),
         HandoverUiState::Preparing => (
-            tokens.sidebar_muted_foreground,
+            muted,
             true,
             "Updating",
             "Opening the new version…".to_owned(),

@@ -81,8 +81,13 @@ fn shared_mount(instance: &ExpandedInstance, project: &str, name: &str) -> Resul
     };
     Ok(Mount {
         at: SHARED.into(),
-        host: format!("{POOLS}/{pool}/custom/{project}_{volume}"),
+        host: custom_volume(pool, project, volume),
     })
+}
+
+/// Where the node keeps custom volume `volume` of `project` while an Instance mounts it.
+pub(super) fn custom_volume(pool: &str, project: &str, volume: &str) -> String {
+    format!("{POOLS}/{pool}/custom/{project}_{volume}")
 }
 
 /// The root folder of container `name` on the node, where the agent reaches files and sockets inside it.

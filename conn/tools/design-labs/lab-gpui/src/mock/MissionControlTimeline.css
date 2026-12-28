@@ -1,0 +1,15 @@
+.mc-composer {
+  display: grid;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 0 var(--page-pad);
+}
+.mc-composer > div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.mc-composer small {
+  color: var(--muted);
+  font-size: 12px;
+}

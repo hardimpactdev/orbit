@@ -247,6 +247,20 @@ impl ConnMacApp {
         cx.notify();
     }
 
+    /// Whose gap is dragged now: the sidebar's (`false`) or the right panel's (`true`).
+    pub(crate) fn dragged_gap_for_test(&self) -> Option<bool> {
+        match self.seam_drag? {
+            super::SeamDrag::Sidebar { .. } => Some(false),
+            super::SeamDrag::RightPanel { .. } => Some(true),
+            super::SeamDrag::TerminalDrawer { .. } => None,
+        }
+    }
+
+    /// The focus of the resize handle beside the sidebar or the right panel.
+    pub(crate) fn seam_focus_for_test(&self, right_panel: bool) -> gpui_kit::FocusHandle {
+        self.seam_focus[usize::from(right_panel)].clone()
+    }
+
     pub(crate) fn browser_weak_for_test(
         &self,
         id: conn_state::BrowserTabId,

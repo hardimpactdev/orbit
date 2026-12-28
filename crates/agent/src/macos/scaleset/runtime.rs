@@ -3120,6 +3120,16 @@ fn build_spawn_spec(
         "CFFIXED_USER_HOME".into(),
         dirs.home.to_string_lossy().into_owned(),
     );
+    // Xcode Run Script phases reset `HOME` to the account's home but keep these, so rustup and
+    // Cargo still find the job's toolchains there.
+    env.insert(
+        "RUSTUP_HOME".into(),
+        dirs.home.join(".rustup").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "CARGO_HOME".into(),
+        dirs.home.join(".cargo").to_string_lossy().into_owned(),
+    );
     env.insert("TMPDIR".into(), dirs.tmp.to_string_lossy().into_owned());
     env.insert("TEMP".into(), dirs.tmp.to_string_lossy().into_owned());
     env.insert("TMP".into(), dirs.tmp.to_string_lossy().into_owned());
