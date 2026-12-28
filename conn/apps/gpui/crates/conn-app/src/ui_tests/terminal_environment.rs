@@ -159,9 +159,9 @@ enum Control {
 /// a folder, and refuses one that names none when it has no terminal. It answers `terminal.attach` with a snapshot of the
 /// shell's history, then streams what `Control::Output` prints. It reports each `terminal.*`
 /// request with the number of the socket that sent it.
-struct ScriptedServer {
+pub(super) struct ScriptedServer {
     /// Where it listens, for an app that connects to it as its primary server.
-    url: url::Url,
+    pub(super) url: url::Url,
     connection: Connection,
     control: tokio::sync::broadcast::Sender<Control>,
     heard: std::sync::mpsc::Receiver<(usize, String, Value)>,
@@ -170,7 +170,7 @@ struct ScriptedServer {
 }
 
 impl ScriptedServer {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let (control, _) = tokio::sync::broadcast::channel::<Control>(16);
         let (heard_tx, heard) = std::sync::mpsc::channel();
         let history = std::sync::Arc::new(std::sync::Mutex::new(Some("agent$ ".to_owned())));
@@ -221,6 +221,11 @@ impl ScriptedServer {
         }
     }
 
+    /// Its shell is gone, as after a restart of the server.
+    pub(super) fn lose_shell(&self) {
+        self.tell(Control::Restart);
+    }
+
     fn tell(&self, control: Control) {
         self.control
             .send(control)
@@ -228,7 +233,7 @@ impl ScriptedServer {
     }
 
     /// Every `terminal.*` request heard so far, as (socket number, tag, payload).
-    fn requests(&mut self) -> &[(usize, String, Value)] {
+    pub(super) fn requests(&mut self) -> &[(usize, String, Value)] {
         while let Ok(request) = self.heard.try_recv() {
             self.seen.push(request);
         }

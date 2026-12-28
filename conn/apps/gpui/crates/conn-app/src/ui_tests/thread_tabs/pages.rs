@@ -1238,6 +1238,128 @@ fn a_remote_close_asks_the_pull_requests_page(cx: &mut TestAppContext) {
     }
 }
 
+/// An agent prepared Terminal here for a thread that did not show, and it never showed since. Another
+/// Mac closes the Pull requests tab in front of it, whose page agrees while the thread shows or after
+/// it went. The terminal that shows then joins a shell and starts none, and one of another name asks
+/// the server for nothing. Asking for it here starts one.
+#[gpui_kit::test]
+fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
+    use crate::ui_tests::terminal_environment::ScriptedServer;
+
+    cx.executor().allow_parking();
+    for (parked, name) in [
+        (false, "term-1"),
+        (true, "term-1"),
+        (false, "term-2"),
+        (true, "term-2"),
+    ] {
+        let mut server = ScriptedServer::start();
+        server.lose_shell();
+        let (hub, nick, studio) = two_macs(cx);
+        let owner = thread();
+        let config = conn_client::ServerConfig {
+            http_base_url: server.url.clone(),
+            credential: conn_client::Credential::Bearer("test-token".to_owned()),
+        };
+        studio.update(cx, |app, cx| app.connect_linked_for_test(NICK, config, cx));
+        wait_for(cx, "connection", |cx| {
+            cx.read(|cx| studio.app.read(cx).linked_connected_for_test(NICK))
+        });
+        mount_documents(cx, true);
+        nick.hear(cx);
+        studio.hear(cx);
+        for panel in ["terminal", "files"] {
+            let request = json!({
+                "requestId": panel, "threadId": THREAD, "panel": panel, "focusWindow": false,
+            });
+            assert!(agent_asks(cx, &studio, request).ok);
+        }
+        settle(cx);
+        let document = Arc::new(Mutex::new(PullsDocument::default()));
+        show_document(&document);
+        let pulls = PanelSurface::Kind(RightPanelTab::PullRequests);
+        studio.update(cx, |app, cx| {
+            app.select_thread(THREAD, cx);
+            app.add_right_panel_tab(RightPanelTab::PullRequests, cx);
+            app.close_right_panel_tab(&PanelSurface::Kind(RightPanelTab::Files), cx);
+        });
+        settle(cx);
+        let page = addon_page(cx, &studio, &owner, PULLS);
+        show_document(&Arc::default());
+        nick.hear(cx);
+        assert_eq!(nick.shared(cx, &owner), studio.shared(cx, &owner));
+
+        nick.update(cx, |app, cx| app.close_right_panel_tab(&pulls, cx));
+        settle(cx);
+        {
+            let mut profiles = locked(&hub.profiles);
+            let profile = profiles.get_mut(&7).expect("the profile");
+            let tabs = profile.tabs.as_mut().expect("shared");
+            let thread = &mut tabs["threads"][0];
+            assert_eq!(thread["tabs"].as_array().map(Vec::len), Some(1));
+            assert_eq!(thread["selected"], thread["tabs"][0]["id"]);
+            thread["tabs"][0]["destination"] = json!(Destination::terminal(name));
+            profile.version += 1;
+            profile.section += 1;
+        }
+        let (answers, slow) = tokio::sync::oneshot::channel();
+        locked(&document).slow = Some(slow);
+        studio.hear(cx);
+        wait_for(cx, "question", |_| locked(&document).slow.is_none());
+        assert!(studio.tabs(cx, &owner).contains(&pulls), "not answered yet");
+        if parked {
+            studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
+        }
+        answers.send(()).expect("the page answers");
+        answered(cx, &page);
+        studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+        render_frames(cx, studio.window);
+
+        let case = format!("parked: {parked}, {name}");
+        let surface = PanelSurface::Kind(RightPanelTab::Terminal);
+        assert!(!studio.tabs(cx, &owner).contains(&pulls), "{case}");
+        let active = cx.read(|cx| studio.app.read(cx).right_panel_tabs().active().cloned());
+        assert_eq!(active.as_ref(), Some(&surface), "{case}");
+        let attaches = |server: &mut ScriptedServer| -> Vec<Option<Value>> {
+            let heard = server.requests().iter();
+            heard
+                .filter(|(_, tag, _)| tag == "terminal.attach")
+                .map(|(.., payload)| payload.get("cwd").cloned())
+                .collect()
+        };
+        let may = match name {
+            "term-1" => TerminalStart::Join,
+            _ => TerminalStart::Never,
+        };
+        assert_eq!(terminal(cx, &studio).0, may, "{case}");
+        // The server has no shell, so there is none to join, and none was made.
+        wait_for(cx, "refusal", |cx| {
+            settle(cx);
+            cx.read(|cx| {
+                let panel = studio.app.read(cx).right_panel_for_test().read(cx);
+                let terminal = panel.terminal_entity().read(cx);
+                terminal.failure_for_test().is_some()
+            })
+        });
+        settle(cx);
+        let heard = attaches(&mut server);
+        assert!(heard.iter().all(Option::is_none), "{case}: {heard:?}");
+        assert_eq!(heard.is_empty(), name != "term-1", "{case}: {heard:?}");
+        let others = server.requests().iter();
+        assert_eq!(others.count(), heard.len(), "{case}: nothing but joining");
+
+        // Someone here asks for it.
+        studio.update(cx, |app, cx| {
+            app.select_right_panel_surface(surface.clone(), cx);
+        });
+        render_frames(cx, studio.window);
+        wait_for(cx, "shell", |_| {
+            attaches(&mut server).iter().any(Option::is_some)
+        });
+        cx.update(|cx| cx.remove_global::<TestPanelPages>());
+    }
+}
+
 /// Conn restarts, as for an update, while its Pull requests page holds a comment and another Mac has
 /// moved the tab. The next Conn takes the same document over and knows nothing of the comment. The
 /// page stays all the same, whether the tab went to the inbox or to another pull request, and goes

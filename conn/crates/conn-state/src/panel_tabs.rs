@@ -541,16 +541,23 @@ impl RightPanelTabs {
             .as_ref()
             .is_some_and(|id| self.kept.contains(id));
         if merged.selected != self.active && !shows_kept {
-            let selected = merged.selected.or(self.active.take());
-            match selected.and_then(|id| self.index_of_id(&id)) {
-                Some(index) => self.show(index),
-                None => self.active = None,
-            }
-            if self.active() == Some(&PanelSurface::Kind(RightPanelTab::Terminal)) {
-                self.terminal_asked = None;
-            }
+            self.show_followed(merged.selected.as_ref());
         }
         adopted
+    }
+
+    /// Shows tab `selected`, the one that shows on the other devices, else the one that shows here
+    /// already. Nobody here chose it: a terminal that shows this way joins its shell and starts none,
+    /// whatever was asked for before.
+    fn show_followed(&mut self, selected: Option<&TabId>) {
+        let selected = selected.or(self.active.as_ref());
+        match selected.and_then(|id| self.index_of_id(id)) {
+            Some(index) => self.show(index),
+            None => self.active = None,
+        }
+        if self.active() == Some(&PanelSurface::Kind(RightPanelTab::Terminal)) {
+            self.terminal_asked = None;
+        }
     }
 }
 
@@ -721,8 +728,8 @@ impl ThreadPanels {
         };
         let showed = tabs.active.as_ref() == Some(&tabs.views[at].id);
         tabs.close_at(at);
-        if showed && let Some(next) = next.and_then(|id| tabs.index_of_id(id)) {
-            tabs.show(next);
+        if showed {
+            tabs.show_followed(next.filter(|id| tabs.index_of_id(id).is_some()));
         }
         if tabs.tabs.is_empty()
             && let Some(panel) = self.parked.get_mut(owner)
@@ -2327,6 +2334,57 @@ mod tests {
             let tabs = panels.tabs(&owner, &shown.tabs).expect("a thread");
             assert_eq!(tabs.tabs().len(), 2);
             assert_eq!(tabs.active_id(), Some(&files), "parked: {parked}");
+        }
+    }
+
+    /// Whether another device closes a tab at once or after it stayed for its work, a terminal that
+    /// shows in its place was not asked for here, even when an agent had prepared one that never
+    /// showed. Asking for it afterwards counts.
+    #[test]
+    fn thread_tabs_a_close_elsewhere_asks_for_no_terminal() {
+        let owner = PanelOwner::new("env", "t1");
+        let terminal = PanelSurface::Kind(RightPanelTab::Terminal);
+        let pulls = PanelSurface::Kind(RightPanelTab::PullRequests);
+        for (parked, stays, named) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            // Without a selection from elsewhere the neighbour shows, which nobody chose either.
+            (false, true, false),
+            (true, true, false),
+        ] {
+            let case = format!("parked: {parked}, stays: {stays}, named: {named}");
+            let mut panels = ThreadPanels::default();
+            let mut shown = ThreadPanel::default();
+            panels.switch(Some(PanelOwner::new("env", "t2")), &mut shown);
+            panels.prepare(&owner, RightPanelTab::Terminal, &mut shown.tabs);
+            panels.prepare(&owner, RightPanelTab::PullRequests, &mut shown.tabs);
+            if !parked {
+                panels.switch(Some(owner.clone()), &mut shown);
+            }
+            let tabs = panels.tabs(&owner, &shown.tabs).expect("a thread");
+            assert!(tabs.terminal_asked().is_some(), "prepared, never shown");
+            let sent = tabs.share(&owner).expect("shared");
+            let mut result = sent.clone();
+            result.closed = vec![result.tabs.pop().expect("the pull requests").id];
+            let id = result.tabs[0].id.clone();
+            result.selected = Some(id.clone());
+            panels.adopt(Some(&sent), &result, &mut shown.tabs, |surface| {
+                stays && *surface == pulls
+            });
+            if stays {
+                let tabs = panels.tabs(&owner, &shown.tabs).expect("a thread");
+                assert_eq!(tabs.active(), Some(&pulls), "{case}");
+                let next = named.then_some(&id);
+                assert!(panels.release(&owner, &pulls, next, &mut shown.tabs));
+            }
+            let tabs = panels.tabs_mut(&owner, &mut shown.tabs).expect("a thread");
+            assert_eq!(tabs.tabs(), std::slice::from_ref(&terminal), "{case}");
+            assert_eq!(tabs.active(), Some(&terminal), "{case}");
+            assert_eq!(tabs.terminal_asked(), None, "{case}");
+            tabs.open(RightPanelTab::Terminal);
+            assert!(tabs.terminal_asked().is_some(), "{case}");
         }
     }
 
