@@ -388,6 +388,10 @@ function DesktopLab() {
     useLabChoice("Shell", "panels", "Panels", ["separate", "current"]) === "current"
       ? "current"
       : "separate";
+  // Lab: the space between the separate panels: the outer inset's 4px, or the former 2px.
+  const narrowGap =
+    useLabChoice("Shell", "panelGap", "Panel gap", ["4px", "2px"], "4px", shellPanels === "separate") === "2px" &&
+    shellPanels === "separate";
   // Lab: the separate panels' bottom radius: concentric with the window (14px) or equal to the top (24px).
   const rawBottomCorners = useLabChoice(
     "Shell",
@@ -450,6 +454,7 @@ function DesktopLab() {
       style={
         {
           "--hover-card-radius": hoverCardRadius,
+          ...(narrowGap && { "--panel-gap": "2px" }),
           ...(equalCorners && { "--shell-bottom-radius": "24px" }),
         } as CSSProperties
       }

@@ -14,11 +14,11 @@ thread to update the link, or pass its fixture ID in `?thread=`.
 
 The thread list, the thread and the right panel are separate cards on the outer shell. Values are CSS pixels; the variables sit at the top of `.desktop` in `desktop.css`.
 
-- **Spacing:** 4px from the window's edge (`--shell-inset`), 2px between cards (`--panel-gap`). The gap is the outer shell itself, without a line, also in the 44px header band.
+- **Spacing:** 4px from the window's edge (`--shell-inset`), and the same 4px between cards (`--panel-gap`). The gap is the outer shell itself, without a line, also in the 44px header band.
 - **Corners:** 24px at the top of every card (`--shell-radius`), 14px at the bottom (`--shell-bottom-radius`), concentric with the 18px window corner. That is the native macOS corner (`ShellGeometry` in `crates/conn-theme/src/lib.rs`), which the framed window draws too. Every side has the same 0.5px edge.
 - **Resizing:** drag the gap or up to 4px of the card on either side. A stripe fills the gap on hover and keyboard focus.
 - **Narrow window** (below 760px): the thread list and the right panel lie over the thread on their own piece of the outer shell, at a fixed width.
-- **Compare** in the State inspector: `state.shell.panels=current` shows what the Mac app draws today, joined columns with 1px dividers and corners on exposed sides only. `state.shell.bottomCorners=24px` gives the separate cards equal corners.
+- **Compare** in the State inspector: `state.shell.panels=current` shows what the Mac app draws today, joined columns with 1px dividers and corners on exposed sides only. `state.shell.panelGap=2px` brings the separate cards closer together, and `state.shell.bottomCorners=24px` gives them equal corners.
 
 ## Panel references
 

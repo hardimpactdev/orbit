@@ -55,10 +55,10 @@ textarea:focus-visible {
   --rail: 54px;
   --header-control-radius: 8px;
   /* The inner shell: separate cards on the outer shell, `--shell-inset` from the window's edge and
-     `--panel-gap` apart. Top corners are concentric with the pill search field (16px + 8px inset),
-     bottom corners with the 18px window corner (18px - 4px inset). */
+     the same distance (`--panel-gap`) apart. Top corners are concentric with the pill search field
+     (16px + 8px inset), bottom corners with the 18px window corner (18px - 4px inset). */
   --shell-inset: 4px;
-  --panel-gap: 2px;
+  --panel-gap: 4px;
   --shell-radius: 24px;
   --shell-bottom-radius: 14px;
   --shell-overlay-radius: calc(var(--shell-bottom-radius) + var(--shell-inset));
