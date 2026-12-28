@@ -453,6 +453,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         #[serde(skip_serializing_if = "Option::is_none")]
         device_settings: Option<&'a str>,
         vm_templates: &'a [String],
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        running_vm_templates: &'a [String],
         vm_template_clis: Option<&'a std::collections::BTreeMap<String, String>>,
         agent: Option<&'a AgentState>,
     }
@@ -494,6 +496,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         devices,
         device_settings,
         vm_templates,
+        running_vm_templates,
         vm_template_clis,
         agent,
         boot_id: _,
@@ -549,6 +552,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         device_settings: device_settings.as_deref(),
         vm_observations,
         vm_templates,
+        running_vm_templates,
         vm_template_clis: vm_template_clis.as_ref(),
         agent: agent.as_ref(),
     };
@@ -2179,6 +2183,7 @@ mod tests {
             devices: None,
             device_settings: None,
             vm_templates: Vec::new(),
+            running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
@@ -2868,13 +2873,19 @@ mod tests {
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(12)));
         assert!(!states.record(changed.clone(), now + TimeDelta::minutes(13)));
 
+        // running_vm_templates change emits.
+        changed.running_vm_templates = vec!["studio-vm".into()];
+        changed.seq = 7;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(14)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(15)));
+
         // instance_power change emits.
         changed
             .instance_power
             .insert(42, orbit_proto::PowerState::Asleep);
-        changed.seq = 7;
-        assert!(states.record(changed.clone(), now + TimeDelta::minutes(14)));
-        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(15)));
+        changed.seq = 8;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(16)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(17)));
 
         // vm_observations changes emit, including an IP-only or readiness-only change.
         use orbit_proto::vm_link::{RemoteControlStatus, VmObservation};

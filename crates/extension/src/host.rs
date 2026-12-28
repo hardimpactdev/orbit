@@ -57,8 +57,11 @@ pub struct NodeFacts {
     pub serves_routes: bool,
     /// Its active core roles.
     pub roles: Vec<String>,
-    /// Exact VM template names from the last accepted report.
+    /// Exact VM template names from the last accepted report (stopped, cloneable templates only).
     pub vm_templates: Vec<String>,
+    /// Non-ephemeral VM template names currently running (or otherwise not stopped) on this Mac.
+    /// These cannot be cloned or refreshed until stopped.
+    pub running_vm_templates: Vec<String>,
     /// Those of `vm_templates` a refresh verified with the provider CLIs the Hub approves now: only these take new
     /// work. `None` while no rollout reached the templates, and on a Mac outside the task pool, which gets no refresh.
     pub ready_templates: Option<Vec<String>>,

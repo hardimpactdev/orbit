@@ -52,8 +52,8 @@ use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle}
 use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm};
 use super::names::{clone_name, is_converge_clone, orbit_clone_instance, validate_template_name};
 use super::parse::{
-    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, stopped_identity,
-    templates,
+    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, running_templates,
+    stopped_identity, templates,
 };
 use super::ports::MIN_PORT;
 use super::{TaskSweep, done};
@@ -1633,6 +1633,8 @@ pub(crate) fn sweep_converge_orphans(host: &dyn Host) -> Result<Vec<String>, Str
 pub(crate) struct Templates {
     /// Stopped VMs that are not Orbit's ephemeral clones, sorted.
     pub(crate) names: Vec<String>,
+    /// Running (or otherwise active, non-stopped) non-ephemeral VMs, sorted.
+    pub(crate) running: Vec<String>,
     /// The digest of the approved provider CLI set a refresh verified in the disk each name has now.
     pub(crate) verified: BTreeMap<String, String>,
 }
@@ -1644,6 +1646,7 @@ pub(crate) struct Templates {
 pub(crate) fn vm_templates(host: &dyn Host, state: &Path) -> Result<Templates, String> {
     let listed = list(host)?;
     let names = templates(&listed);
+    let running = running_templates(&listed);
     let verified = names
         .iter()
         .filter_map(|name| {
@@ -1651,7 +1654,11 @@ pub(crate) fn vm_templates(host: &dyn Host, state: &Path) -> Result<Templates, S
             Some((name.clone(), clis))
         })
         .collect();
-    Ok(Templates { names, verified })
+    Ok(Templates {
+        names,
+        running,
+        verified,
+    })
 }
 
 /// The Instance IDs of the Orbit clones VMPal holds.
@@ -3970,6 +3977,23 @@ fi"#,
         );
         host.answer("list", exit_error("vmpal is not installed"));
         assert!(vm_templates(&host, state.path()).is_err());
+    }
+
+    #[test]
+    fn vm_templates_reports_running_templates_separately_and_unverified() {
+        let host = FakeHost::default();
+        host.answer(
+            "list",
+            ok(r#"{"vms":[
+                {"name":"studio-vm","state":"running","id":"00000000-0000-0000-0000-000000000001"},
+                {"name":"orbit-task-7","state":"running","id":"00000000-0000-0000-0000-000000000002"},
+                {"name":"mac-base","state":"stopped","id":"00000000-0000-0000-0000-000000000003"}]}"#),
+        );
+        let state = tempfile::tempdir().unwrap();
+        let observed = vm_templates(&host, state.path()).unwrap();
+        assert_eq!(observed.names, ["mac-base"]);
+        assert_eq!(observed.running, ["studio-vm"]);
+        assert!(!observed.verified.contains_key("studio-vm"));
     }
 
     /// The Hub rolled back from set B to set A, or the refresh to A failed: the template's disk still holds B.

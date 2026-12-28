@@ -83,11 +83,17 @@ impl<S> HubHost<S> {
 
     /// `templates` is the digest a template must be verified for once a rollout reached the templates.
     fn facts_of(&self, node: db::Node, vms: usize, templates: Option<&str>) -> NodeFacts {
-        let (vm_templates, verified) = self
+        let (vm_templates, running_vm_templates, verified) = self
             .state
             .node_states
             .reported(&node.name)
-            .map(|state| (state.vm_templates, state.vm_template_clis))
+            .map(|state| {
+                (
+                    state.vm_templates,
+                    state.running_vm_templates,
+                    state.vm_template_clis,
+                )
+            })
             .unwrap_or_default();
         // Only a Mac in the task pool gets template refreshes, so no other one needs their evidence. Unknown evidence is
         // none: an older agent clones whatever it is told to.
@@ -103,6 +109,7 @@ impl<S> HubHost<S> {
             });
         NodeFacts {
             vm_templates,
+            running_vm_templates,
             ready_templates,
             task_priority: node.settings.task_priority.unwrap_or_default(),
             task_vm_count: if node.platform == "macos" { vms } else { 0 },

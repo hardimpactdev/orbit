@@ -143,9 +143,9 @@ impl MacContext {
         } else {
             self.vm_templates()
         };
-        let (vm_templates, vm_template_clis) = templates.map_or_else(
-            || (Vec::new(), None),
-            |templates| (templates.names, Some(templates.verified)),
+        let (vm_templates, running_vm_templates, vm_template_clis) = templates.map_or_else(
+            || (Vec::new(), Vec::new(), None),
+            |templates| (templates.names, templates.running, Some(templates.verified)),
         );
         NodeState {
             apt_auto_upgrades_disabled: None,
@@ -183,6 +183,7 @@ impl MacContext {
             devices: self.devices.platforms(),
             device_settings: self.devices.digest(),
             vm_templates,
+            running_vm_templates,
             vm_template_clis,
             lan_addresses: lan_peers::current_lan_addresses(),
             agent: None,
@@ -313,6 +314,7 @@ impl MacContext {
             devices: self.devices.platforms(),
             device_settings: self.devices.digest(),
             vm_templates: Vec::new(),
+            running_vm_templates: Vec::new(),
             // Not read yet, which must not look like a Mac that holds no template.
             vm_template_clis: None,
             lan_addresses: Vec::new(),

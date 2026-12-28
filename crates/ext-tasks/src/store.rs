@@ -1565,10 +1565,11 @@ pub(crate) async fn refreshes_ahead(
         .collect())
 }
 
-/// Whether `node` can hold `template`: it reports it, or lists none, as right after its agent starts.
-/// A refresh of a template its Mac's list lacks keeps its place but nothing from others.
+/// Whether `node` can hold `template`: it reports it, or lists no templates at all (neither stopped nor running), as
+/// right after its agent starts. A refresh of a template its Mac's list lacks keeps its place but nothing from others.
 fn may_hold(node: &NodeFacts, template: &str) -> bool {
-    node.vm_templates.is_empty() || node.vm_templates.iter().any(|name| name == template)
+    (node.vm_templates.is_empty() && node.running_vm_templates.is_empty())
+        || node.vm_templates.iter().any(|name| name == template)
 }
 
 /// Called inside the Hub transaction that claims the queued template refresh `operation`. Goes

@@ -158,20 +158,44 @@ impl Runner {
     pub(crate) fn waits_for(&self, nodes: &[NodeFacts]) -> String {
         let template = &self.vm_template;
         let serving = || nodes.iter().filter(|node| self.serves(node));
-        if serving().next().is_none() || serving().any(|node| self.accepts(node)) {
+        if serving().any(|node| self.accepts(node)) {
             return format!("Waiting for a free Mac slot with template {template}");
         }
-        format!("Waiting for a refresh to give template {template} the approved provider CLIs")
+        if serving().next().is_some() {
+            return format!(
+                "Waiting for a refresh to give template {template} the approved provider CLIs"
+            );
+        }
+        if nodes.iter().any(|node| self.has_running_template(node)) {
+            return format!(
+                "Template {template} is currently running and must be stopped before tasks can clone from it or refresh it"
+            );
+        }
+        format!("Waiting for a free Mac slot with template {template}")
+    }
+
+    /// Whether `node` is an eligible Mac that currently holds this runner's template in a running
+    /// (non-stopped) state.
+    fn has_running_template(&self, node: &NodeFacts) -> bool {
+        node.online
+            && node.platform == "macos"
+            && node.max_concurrent_vms > 0
+            && (node.task_instances == Some(true) || self.hint_node.as_ref() == Some(&node.name))
+            && node.running_vm_templates.contains(&self.vm_template)
     }
 
     fn serves(&self, node: &NodeFacts) -> bool {
+        if node.running_vm_templates.contains(&self.vm_template) {
+            return false;
+        }
         let advertised = node.vm_templates.contains(&self.vm_template);
         node.online
             && node.platform == "macos"
             && node.max_concurrent_vms > 0
             && ((node.task_instances == Some(true) && advertised)
                 || (self.hint_node.as_ref() == Some(&node.name)
-                    && (advertised || node.vm_templates.is_empty())))
+                    && (advertised
+                        || (node.vm_templates.is_empty() && node.running_vm_templates.is_empty()))))
     }
 }
 
@@ -448,5 +472,112 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn mac_facts(name: &str) -> NodeFacts {
+        NodeFacts {
+            name: name.into(),
+            platform: "macos".into(),
+            online: true,
+            private_address: None,
+            wireguard_peer: false,
+            wireguard_address: None,
+            serves_routes: false,
+            roles: Vec::new(),
+            vm_templates: Vec::new(),
+            running_vm_templates: Vec::new(),
+            ready_templates: None,
+            task_priority: 0,
+            task_vm_count: 0,
+            max_concurrent_vms: 2,
+            task_instances: Some(true),
+            task_slots: None,
+        }
+    }
+
+    #[test]
+    fn waits_for_distinguishes_running_template_from_refresh_and_missing() {
+        let pooled = Runner {
+            hint_node: None,
+            vm_template: "studio-vm".into(),
+        };
+        let hinted = Runner {
+            hint_node: Some("studio".into()),
+            vm_template: "studio-vm".into(),
+        };
+
+        // Template VM is left running on the only Mac (so stopped vm_templates is empty and
+        // ready_templates is empty): must NOT be accepted and must report it is running, not
+        // missing approved provider CLIs.
+        let running = NodeFacts {
+            running_vm_templates: vec!["studio-vm".into()],
+            ready_templates: Some(Vec::new()),
+            ..mac_facts("studio")
+        };
+        assert!(!pooled.accepts(&running));
+        assert!(!hinted.accepts(&running));
+        assert_eq!(
+            pooled.waits_for(std::slice::from_ref(&running)),
+            "Template studio-vm is currently running and must be stopped before tasks can clone from it or refresh it"
+        );
+        assert_eq!(
+            hinted.waits_for(std::slice::from_ref(&running)),
+            "Template studio-vm is currently running and must be stopped before tasks can clone from it or refresh it"
+        );
+
+        // Even before a rollout (ready_templates == None), a running template on a hinted node
+        // must not be treated as clone-ready.
+        let running_no_rollout = NodeFacts {
+            running_vm_templates: vec!["studio-vm".into()],
+            ready_templates: None,
+            task_instances: None,
+            ..mac_facts("studio")
+        };
+        assert!(!hinted.accepts(&running_no_rollout));
+        assert_eq!(
+            hinted.waits_for(&[running_no_rollout]),
+            "Template studio-vm is currently running and must be stopped before tasks can clone from it or refresh it"
+        );
+
+        // Stopped template needing refresh still reports the provider CLI refresh wait message.
+        let unverified = NodeFacts {
+            vm_templates: vec!["studio-vm".into()],
+            ready_templates: Some(Vec::new()),
+            ..mac_facts("studio")
+        };
+        assert!(!pooled.accepts(&unverified));
+        assert_eq!(
+            pooled.waits_for(std::slice::from_ref(&unverified)),
+            "Waiting for a refresh to give template studio-vm the approved provider CLIs"
+        );
+
+        // Missing template (neither stopped nor running) waits for a free slot.
+        let missing = NodeFacts {
+            vm_templates: vec!["other-vm".into()],
+            ready_templates: Some(vec!["other-vm".into()]),
+            ..mac_facts("studio")
+        };
+        assert_eq!(
+            pooled.waits_for(&[missing]),
+            "Waiting for a free Mac slot with template studio-vm"
+        );
+
+        // If another Mac has a stopped, ready copy of the template, slot wait wins over a running copy.
+        let ready = NodeFacts {
+            vm_templates: vec!["studio-vm".into()],
+            ready_templates: Some(vec!["studio-vm".into()]),
+            ..mac_facts("mini")
+        };
+        assert!(pooled.accepts(&ready));
+        assert_eq!(
+            pooled.waits_for(&[running.clone(), ready]),
+            "Waiting for a free Mac slot with template studio-vm"
+        );
+
+        // If another Mac has a stopped copy waiting for refresh, refresh wait wins over a running copy.
+        assert_eq!(
+            pooled.waits_for(&[running, unverified]),
+            "Waiting for a refresh to give template studio-vm the approved provider CLIs"
+        );
     }
 }
