@@ -57,6 +57,17 @@ pub struct PrSource {
     pub updated_at: DateTime<Utc>,
 }
 
+/// How much of a pull request a change can touch. Each level includes the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    /// Its checks, and whether they and its base let it merge.
+    Checks,
+    /// Also what people write on it: title, state, labels, reviews, threads and comments.
+    Discussion,
+    /// Also its commits or base, and so its diff.
+    Revision,
+}
+
 /// Input row written by the PR observer or on-demand lookup into `pull_requests`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpsertPullRequest {
@@ -292,11 +303,13 @@ pub async fn purge_inactive_installations(active_installation_ids: &[i64]) -> Re
     Ok(removed)
 }
 
-/// Upserts one pull request row. Returns `Ok(true)` iff the row was newly inserted or its visible
-/// `row_hash` changed (allowing callers to skip no-op invalidation events during check storms).
-pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
+/// Upserts one pull request row. Returns what changed when the row is new or its visible `row_hash` moved, and `None`
+/// for a no-op (allowing callers to skip its invalidation during check storms).
+pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
     let existing = sql(
-        "SELECT row_hash, head_sha, checks_state, checks_passed, checks_total FROM pull_requests
+        "SELECT row_hash, head_sha, checks_state, checks_passed, checks_total,
+                base_branch, additions, deletions, changed_files, updated_at
+         FROM pull_requests
          WHERE project_id = ?1 AND repository_id = ?2 AND number = ?3",
     )?
     .bind(pr.project_id)
@@ -312,9 +325,10 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
         (HeadChecks::Missing, _) => (None, None),
     };
     let hash = pr.row_hash(checks_state.as_deref(), counts);
-    let changed = match &existing {
-        Some(row) => row.try_get::<String>(0)? != hash,
-        None => true,
+    let change = match &existing {
+        Some(row) if row.try_get::<String>(0)? == hash => None,
+        Some(row) => Some(changed_since(row, pr)?),
+        None => Some(Change::Revision),
     };
 
     let author_json = pr
@@ -408,7 +422,24 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
     .statement()
     .await?;
 
-    Ok(changed)
+    Ok(change)
+}
+
+/// What differs between a stored `row` of [`upsert_pr`] and the read that replaces it. GitHub moves `updated_at` for
+/// everything but checks and mergeability.
+fn changed_since(row: &Row, pr: &UpsertPullRequest) -> Result<Change> {
+    let same_diff = row.try_get::<String>(1)? == pr.head_sha
+        && row.try_get::<String>(5)? == pr.base_branch
+        && row.try_get::<i64>(6)? == pr.additions
+        && row.try_get::<i64>(7)? == pr.deletions
+        && row.try_get::<i64>(8)? == pr.changed_files;
+    Ok(if !same_diff {
+        Change::Revision
+    } else if row.try_get::<String>(9)? != pr.updated_at {
+        Change::Discussion
+    } else {
+        Change::Checks
+    })
 }
 
 /// Returns projected PR numbers currently stored as `open` for `(project_id, repository_id)`.

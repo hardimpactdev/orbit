@@ -305,17 +305,21 @@ impl From<TokenError> for GitHubError {
 /// [`send`] for the steps to an installation token: a rate limit keeps its retry time, whether GitHub answered with it
 /// or the shared client held the request back.
 async fn send_for_token(request: PendingRequest) -> std::result::Result<Answer, TokenError> {
-    let answer = send_checked(request).await.map_err(|error| match error {
-        orbit_github_api::ApiError::RateLimited(limit) => TokenError::RateLimited(limit.retry_at),
-        error => {
-            tracing::warn!(%error, "GitHub request failed");
-            if transient_error(&error) {
-                TokenError::Failed(GitHubError::Unavailable)
-            } else {
-                TokenError::Refused
+    let answer = send_checked(request, BODY_LIMIT)
+        .await
+        .map_err(|error| match error {
+            orbit_github_api::ApiError::RateLimited(limit) => {
+                TokenError::RateLimited(limit.retry_at)
             }
-        }
-    })?;
+            error => {
+                tracing::warn!(%error, "GitHub request failed");
+                if transient_error(&error) {
+                    TokenError::Failed(GitHubError::Unavailable)
+                } else {
+                    TokenError::Refused
+                }
+            }
+        })?;
     match answer.rate_limit() {
         Some(limit) => Err(TokenError::RateLimited(limit.retry_at)),
         None => Ok(answer),
@@ -325,32 +329,22 @@ async fn send_for_token(request: PendingRequest) -> std::result::Result<Answer, 
 /// Sends a request with an explicit response byte cap (e.g. 8 MiB for raw PR diffs, 1 MiB for file expansion),
 /// routed through the shared [`orbit_github_api::GitHubApi`] rate-limit and `ETag` service.
 pub(super) async fn send_bounded(request: PendingRequest, limit: usize) -> Result<Answer> {
-    let spec = pending_to_spec(&request, limit)?;
-    let response = orbit_github_api::GitHubApi::resolve_current()
-        .await
-        .send(spec)
-        .await
-        .map_err(|err| {
-            // `GitHubApi::send` already logs rate-limit sheds; only log transport/body failures here.
-            if !matches!(err, orbit_github_api::ApiError::RateLimited(_)) {
-                tracing::warn!(%err, "GitHub request failed");
-            }
-            GitHubError::Unavailable
-        })?;
-    Ok(Answer {
-        status: response.status(),
-        headers: response.headers().clone(),
-        rate_limit: response.rate_limit(),
-        body: response.into_body(),
+    send_checked(request, limit).await.map_err(|err| {
+        // `GitHubApi::send` already logs rate-limit sheds; only log transport/body failures here.
+        if !matches!(err, orbit_github_api::ApiError::RateLimited(_)) {
+            tracing::warn!(%err, "GitHub request failed");
+        }
+        GitHubError::Unavailable
     })
 }
 
 /// Sends a request through [`orbit_github_api::GitHubApi`] while returning the raw [`orbit_github_api::ApiError`]
-/// so callers (such as `read_cache`-backed check reads) can distinguish rate-limit sheds from auth failures.
+/// so callers (such as `read_cache`-backed reads) can distinguish rate-limit sheds from other failures.
 pub(super) async fn send_checked(
     request: PendingRequest,
+    limit: usize,
 ) -> std::result::Result<Answer, orbit_github_api::ApiError> {
-    let spec = pending_to_spec(&request, BODY_LIMIT)
+    let spec = pending_to_spec(&request, limit)
         .map_err(|_| orbit_github_api::ApiError::InvalidRequest("invalid pending request"))?;
     let response = orbit_github_api::GitHubApi::resolve_current()
         .await

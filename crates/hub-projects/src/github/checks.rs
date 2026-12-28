@@ -187,6 +187,7 @@ async fn check_runs_inner(
                 .token(token)
                 .query([("check_name", check_name)])
                 .query([("per_page", PAGE_SIZE), ("page", page)]),
+            super::BODY_LIMIT,
         )
         .await
         .map_err(|err| match err {

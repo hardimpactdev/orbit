@@ -13,7 +13,7 @@ use crate::db::{
     projects::{self, ProjectFields},
     pull_requests::{self as store, PrSource, SourceState, UpsertPullRequest},
 };
-use crate::github::pull_requests::observe::PrObserver;
+use crate::github::pull_requests::{DetailCache, observe::PrObserver};
 use crate::github::read_cache::ReadCache;
 use orbit_hub_test_support::github::{TEST_KEY, store_app_with_secret};
 
@@ -142,15 +142,15 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
     );
 
     assert!(
-        store::upsert_pr(&pr1).await.unwrap(),
+        store::upsert_pr(&pr1).await.unwrap().is_some(),
         "first insert changes"
     );
     assert!(
-        !store::upsert_pr(&pr1).await.unwrap(),
+        store::upsert_pr(&pr1).await.unwrap().is_none(),
         "identical re-upsert must not report a change"
     );
-    assert!(store::upsert_pr(&pr2).await.unwrap());
-    assert!(store::upsert_pr(&pr3).await.unwrap());
+    assert!(store::upsert_pr(&pr2).await.unwrap().is_some());
+    assert!(store::upsert_pr(&pr3).await.unwrap().is_some());
 
     // Page 1 of open PRs with limit=1
     let (status, body) = call(
@@ -834,9 +834,18 @@ async fn graphql_errors_redact_credentials_in_logs_and_502_responses(app: Applic
     // Also exercise overlay error logging with a secret inside an oversized upstream error.
     let repo = crate::github::Repository::parse("hardimpactdev/orbit").unwrap();
     let mut detail = json!({ "state": "open", "isDraft": false });
-    writes::apply_viewer_overlay(s.github_api.as_ref(), leaked_gho, &repo, 383, &mut detail)
+    let viewer = writes::ViewerRead {
+        cache: &DetailCache::default(),
+        api: s.github_api.as_ref(),
+        token: leaked_gho,
+        project_id: 1,
+        repository: &repo,
+        number: 383,
+    };
+    writes::apply_viewer_overlay(&viewer, &mut detail)
         .with_subscriber(logs.clone())
-        .await;
+        .await
+        .unwrap();
 
     let captured = logs.snapshot();
     assert!(

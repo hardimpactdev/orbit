@@ -16,16 +16,25 @@ sequenceDiagram
   alt Project unknown or not GitHub App
     G--xC: 404 not_found · 422 validation.failed
   else authorized Project
-    G->>GH: Reuse short-TTL detail cache or fetch via ReadCache (viewer-free)<br/>8 MB diff cap · 1 MB file-contents cap
+    G->>GH: Reuse or join the short-TTL cached view, or fetch it via ReadCache (viewer-free)<br/>8 MB diff cap · 1 MB file-contents cap
+    %%> Cache:
+    %%> - concurrent readers of one view share one GitHub read; a diff is one view per commit and page
+    %%> - pull_request.observe evicts what a change can alter before it announces the change
+    %%> - file contents are not cached
     %%> Token, read-only for the one repository:
     %%> - diff of the pull request: `pull_requests`
     %%> - activity, diff of one commit, and file contents: `pull_requests` and `contents`
     %%> - detail: `pull_requests`, `contents`, `checks`, `statuses` and `actions`
+    opt detail or activity for a caller with GitHub write access
+      G->>GH: Reuse or fetch what only this GitHub user sees<br/>permissions · reactions
+      %%> - cached apart from the shared views and per user token, never the token itself
+      %%> - without it the view stays read-only, except that a rate limit answers 429
+    end
     alt GitHub read succeeded
       GH-->>G: Normalized detail, activity, diff, or file contents
       G-->>C: 200 Pull request view
     else PR missing, rate limited, or upstream error
       GH--xG: 404 · 429 · 502 · 503
-      G--xC: Error reply
+      G--xC: Error reply<br/>after a rate limit, pull_request.invalidated follows when it ends
     end
   end

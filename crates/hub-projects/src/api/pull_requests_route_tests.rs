@@ -4,12 +4,14 @@ use axum::http::{Method, StatusCode};
 use laravel::Application;
 use orbit_hub_test_support::github::{
     BASE_SHA, COMMIT_SHA, FORK_PULL, GitHub, HEAD_SHA, INSTALLATION_TOKEN, PARENT_SHA,
-    PERSONAL_TOKEN, PULL, REPOSITORY, THREAD, assert_no_secret, grant_write, project,
+    PERSONAL_TOKEN, PULL, REPOSITORY, SECOND_PERSONAL_TOKEN, THREAD, assert_no_secret, grant_write,
+    project, save_personal_token,
 };
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, operation_count, state};
-use crate::github::pull_requests::observe::PrObserver;
+use crate::db::pull_requests::Change;
+use crate::github::pull_requests::observe::{HINT_WINDOW, PrObserver};
 use crate::github::read_cache::ReadCache;
 
 /// Posts to `path` below `/pull-requests/`. No answer may hold a credential.
@@ -705,4 +707,143 @@ async fn a_view_refuses_malformed_options_before_it_asks_github(app: Application
     let (status, res) = show(&s, "missing", "view=diff").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
     assert_eq!(github.sent(), []);
+}
+
+/// Four readers at once open every view of the pull request as `token`'s user, and the detail of an unrelated one.
+/// Returns what GitHub got, sorted, each with whether it came with that user's own token.
+async fn open_by_four(s: &TestState, github: &GitHub, token: &str) -> Vec<(String, bool)> {
+    save_personal_token(token).await;
+    github.sent();
+    let commit = format!("view=diff&commit={COMMIT_SHA}");
+    let reader = async || {
+        let (detail, activity, ..) = tokio::join!(
+            show(s, "shop", "view=detail"),
+            show(s, "shop", "view=activity"),
+            show(s, "shop", "view=diff"),
+            show(s, "shop", "view=diff&cursor=2"),
+            show(s, "shop", &commit),
+        );
+        assert_eq!((detail.0, activity.0), (StatusCode::OK, StatusCode::OK));
+        detail.1["data"]["data"]["viewer"].clone()
+    };
+    let (a, b, c, d) = tokio::join!(reader(), reader(), reader(), reader());
+    let login = if token == PERSONAL_TOKEN {
+        "octo-personal"
+    } else {
+        "octo-second"
+    };
+    assert_eq!([a, b, c, d], [login; 4]);
+    let other = format!("/api/v1/pull-requests/shop/{FORK_PULL}?view=detail");
+    assert_eq!(call(s, Method::GET, &other, None).await.0, StatusCode::OK);
+    let mut sent: Vec<(String, bool)> = github
+        .sent()
+        .into_iter()
+        .filter(|sent| !sent.call.contains("installation"))
+        .map(|sent| (sent.call, sent.bearer == token))
+        .collect();
+    sent.sort();
+    sent
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn burst_reads_stay_bounded(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let observer = app.resolve::<PrObserver>().await;
+    // The Project's source, which finds it by its repository ID.
+    observer.refresh_all();
+    drain(&app, &s).await;
+
+    let shared = |name: &str| (name.to_owned(), false);
+    let own = |name: &str| (name.to_owned(), true);
+    let whole = shared(&rest("GET", "pulls/12"));
+    let page = shared(&rest("GET", "pulls/12/files?per_page=100&page=2"));
+    let commit = shared(&rest(
+        "GET",
+        &format!("commits/{COMMIT_SHA}?per_page=100&page=1"),
+    ));
+    let detail = shared("OrbitInstallationPrDetail");
+    let activity = shared("OrbitInstallationPrActivity");
+    let overlay = own("OrbitUserPrViewerOverlay");
+    let reactions = own("OrbitUserPrActivityViewerOverlay");
+    let sorted = |calls: &[&(String, bool)]| {
+        let mut calls: Vec<_> = calls.iter().map(|call| (*call).clone()).collect();
+        calls.sort();
+        calls
+    };
+
+    // Each view once, and the unrelated pull request's detail with its own overlay.
+    let all = [
+        &whole, &page, &commit, &detail, &detail, &activity, &overlay, &overlay, &reactions,
+    ];
+    assert_eq!(
+        open_by_four(&s, &github, PERSONAL_TOKEN).await,
+        sorted(&all)
+    );
+    // Another user shares those views and adds only what is their own.
+    let theirs = [&overlay, &overlay, &reactions];
+    let second = open_by_four(&s, &github, SECOND_PERSONAL_TOKEN).await;
+    assert_eq!(second, sorted(&theirs));
+    assert_eq!(open_by_four(&s, &github, PERSONAL_TOKEN).await, []);
+
+    for (change, first, then) in [
+        // Checks change neither the diff nor what a user may do.
+        (Change::Checks, vec![&detail], vec![]),
+        (
+            Change::Discussion,
+            vec![&detail, &activity, &overlay, &reactions],
+            vec![&overlay, &reactions],
+        ),
+        // The diff of a named commit outlives a push.
+        (
+            Change::Revision,
+            vec![&whole, &page, &detail, &activity, &overlay, &reactions],
+            vec![&overlay, &reactions],
+        ),
+    ] {
+        tokio::time::pause();
+        for _ in 0..5 {
+            observer.hint_pr(501, REPOSITORY, PULL, change);
+            tokio::time::advance(HINT_WINDOW / 5).await;
+        }
+        tokio::time::resume();
+        let cache = app.resolve::<ReadCache>().await;
+        github.sent();
+        assert_eq!(observer.drain_once(s.github_api.as_ref(), &cache).await, 1);
+        let summaries: Vec<String> = github.sent().into_iter().map(|sent| sent.call).collect();
+        assert_eq!(summaries, ["OrbitInstallationPrSummary"], "{change:?}");
+        let reads = open_by_four(&s, &github, PERSONAL_TOKEN).await;
+        assert_eq!(reads, sorted(&first), "{change:?}");
+        let reads = open_by_four(&s, &github, SECOND_PERSONAL_TOKEN).await;
+        assert_eq!(reads, sorted(&then), "{change:?}");
+    }
+}
+
+/// A limit on the App or on the reader's own account answers 429, never a partial view, and passes.
+#[laravel::test(app = crate::app::testing)]
+async fn a_rate_limit_reaches_the_reader_and_passes(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let api = orbit_github_api::GitHubApi::resolve_current().await;
+    for (query, limited) in [
+        ("view=detail", "OrbitInstallationPrDetail".to_owned()),
+        ("view=detail", "OrbitUserPrViewerOverlay".into()),
+        ("view=activity", "OrbitUserPrActivityViewerOverlay".into()),
+        ("view=diff", rest("GET", "pulls/12")),
+    ] {
+        app.resolve::<PrObserver>().await.detail_cache().clear();
+        github.limit_next(limited.clone());
+        github.sent();
+        for _ in 0..3 {
+            let (status, res) = show(&s, "shop", query).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}: {res}");
+            assert_eq!(res["error"]["code"], "github.rate_limited", "{limited}");
+        }
+        let asked = github.sent();
+        let asked = asked.iter().filter(|sent| sent.call == limited).count();
+        assert_eq!(asked, 1, "GitHub is left alone during its limit: {limited}");
+        api.clear_quotas();
+        let (status, res) = show(&s, "shop", query).await;
+        assert_eq!(status, StatusCode::OK, "{limited}: {res}");
+    }
 }

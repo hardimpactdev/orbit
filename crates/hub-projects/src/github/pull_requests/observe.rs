@@ -2,6 +2,9 @@
 //! background worker over a merged queue. A webhook hint waits for its pull request's [`HINT_WINDOW`], so a burst becomes
 //! one read; the safety sync keeps its own [`PERIOD`] however many hints arrive; and a rate limit holds a Project's work
 //! back until GitHub's retry time without dropping any.
+//!
+//! A hinted pull request is announced even when its stored row stays the same: a resolved thread or a renamed check shows
+//! only in its views. The [`Change`] of its hints says which cached views are evicted before that.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,7 +20,7 @@ use super::{
 };
 use crate::db::{
     projects,
-    pull_requests::{self as store, PrSource, SourceState, UpsertPullRequest},
+    pull_requests::{self as store, Change, PrSource, SourceState, UpsertPullRequest},
 };
 use crate::github::Repository;
 use crate::github::read_cache::ReadCache;
@@ -43,7 +46,30 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[derive(Debug, Default)]
 struct Work {
     full: bool,
-    numbers: BTreeSet<i64>,
+    /// Single pull requests, each with the change its hints reported. A pull request without one is announced only when
+    /// its row changes.
+    numbers: BTreeMap<i64, Option<Change>>,
+}
+
+impl Work {
+    fn one(number: i64, change: Option<Change>) -> Self {
+        Self {
+            full: false,
+            numbers: BTreeMap::from([(number, change)]),
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.full |= other.full;
+        for (number, change) in other.numbers {
+            self.add(number, change);
+        }
+    }
+
+    fn add(&mut self, number: i64, change: Option<Change>) {
+        let known = self.numbers.entry(number).or_default();
+        *known = change.max(*known);
+    }
 }
 
 /// [`Work`] and when it may start.
@@ -60,6 +86,15 @@ struct Hint {
     due: Instant,
     /// The repository as `owner/name`. It finds a Project that never synced, which no repository ID names yet.
     repository: String,
+    change: Change,
+}
+
+/// A webhook hint for one head commit.
+#[derive(Debug)]
+struct HeadHint {
+    /// The end of its window.
+    due: Instant,
+    change: Change,
 }
 
 #[derive(Debug, Default)]
@@ -69,8 +104,8 @@ struct Queue {
     projects: BTreeMap<i64, Queued>,
     /// Webhook hints by repository ID and PR number.
     prs: BTreeMap<(i64, i64), Hint>,
-    /// Webhook hints by repository ID and head commit, each with the end of its window.
-    heads: BTreeMap<(i64, String), Instant>,
+    /// Webhook hints by repository ID and head commit.
+    heads: BTreeMap<(i64, String), HeadHint>,
 }
 
 impl Queue {
@@ -80,8 +115,7 @@ impl Queue {
             work: Work::default(),
         });
         queued.due = queued.due.min(due);
-        queued.work.full |= work.full;
-        queued.work.numbers.extend(work.numbers);
+        queued.work.merge(work);
     }
 
     /// When the next work may start, at the earliest `now`.
@@ -93,7 +127,7 @@ impl Queue {
             .values()
             .map(|queued| queued.due)
             .chain(self.prs.values().map(|hint| hint.due))
-            .chain(self.heads.values().copied())
+            .chain(self.heads.values().map(|hint| hint.due))
             .min()
     }
 }
@@ -164,39 +198,65 @@ impl PrObserver {
     /// Requests one PR of an Orbit Project now, for a caller who waits for it (invalidating its cached views).
     pub fn refresh_pr(&self, project_id: i64, number: i64) {
         self.detail_cache.invalidate_pr(project_id, number);
-        let work = Work {
-            full: false,
-            numbers: BTreeSet::from([number]),
-        };
-        self.queue().add(project_id, Instant::now(), work);
+        self.queue()
+            .add(project_id, Instant::now(), Work::one(number, None));
         self.wake.notify_one();
     }
 
-    /// Enqueues a non-blocking webhook hint for one PR by GitHub repository (numeric ID and `owner/name`) & PR number.
-    pub fn hint_pr(&self, repository_id: i64, repository: &str, number: i64) {
+    /// Announces one PR of an Orbit Project again at `retry_at`, when the rate limit that refused a reader one of its
+    /// views ends. No webhook would tell that reader.
+    pub fn resume_pr(&self, project_id: i64, number: i64, retry_at: Option<DateTime<Utc>>) {
+        let until = pause_end(retry_at, (self.clock)());
+        self.hold(project_id, until, Work::one(number, Some(Change::Checks)));
+        self.wake.notify_one();
+    }
+
+    /// Enqueues a non-blocking webhook hint that `change` happened to one PR, by GitHub repository (numeric ID and
+    /// `owner/name`) & PR number.
+    pub fn hint_pr(&self, repository_id: i64, repository: &str, number: i64, change: Change) {
         self.queue()
             .prs
             .entry((repository_id, number))
+            .and_modify(|hint| hint.change = hint.change.max(change))
             .or_insert_with(|| Hint {
                 due: Instant::now() + HINT_WINDOW,
                 repository: repository.to_owned(),
+                change,
             });
         self.wake.notify_one();
     }
 
-    /// Enqueues a non-blocking webhook hint for a commit SHA (`check_run`, `check_suite`, `status`).
-    pub fn hint_head(&self, repository_id: i64, head_sha: &str) {
+    /// Enqueues a non-blocking webhook hint that `change` happened to the PRs whose stored head is a commit SHA
+    /// (`check_run`, `check_suite`, `status`, `push`).
+    pub fn hint_head(&self, repository_id: i64, head_sha: &str, change: Change) {
         self.queue()
             .heads
             .entry((repository_id, head_sha.to_owned()))
-            .or_insert_with(|| Instant::now() + HINT_WINDOW);
+            .and_modify(|hint| hint.change = hint.change.max(change))
+            .or_insert_with(|| HeadHint {
+                due: Instant::now() + HINT_WINDOW,
+                change,
+            });
         self.wake.notify_one();
     }
 
     /// The pull requests with a waiting webhook hint, by repository ID and number.
     #[cfg(test)]
-    pub(crate) fn hinted_prs(&self) -> Vec<(i64, i64)> {
-        self.queue().prs.keys().copied().collect()
+    pub(crate) fn hinted_prs(&self) -> Vec<(i64, i64, Change)> {
+        let queue = self.queue();
+        let prs = queue.prs.iter();
+        prs.map(|((repository, number), hint)| (*repository, *number, hint.change))
+            .collect()
+    }
+
+    /// The head commits with a waiting webhook hint, by repository ID and SHA.
+    #[cfg(test)]
+    pub(crate) fn hinted_heads(&self) -> Vec<(i64, String, Change)> {
+        let queue = self.queue();
+        let heads = queue.heads.iter();
+        heads
+            .map(|((repository, sha), hint)| (*repository, sha.clone(), hint.change))
+            .collect()
     }
 
     /// Immediately purges cached projections & detail views for uninstalled/suspended installations.
@@ -244,35 +304,54 @@ impl PrObserver {
     }
 
     /// Executes one coalesced pass over the due work (directly callable in deterministic tests). Returns how many
-    /// visible changes it stored; any number of them publishes one invalidation.
+    /// invalidations it published: one for the hinted work, however much changed, and one for the full syncs.
+    ///
+    /// The hinted work goes first, and hints that come due during the full syncs go between two Projects, so a long
+    /// safety sync never keeps an open pull request waiting.
     pub async fn drain_once(&self, api: &str, read_cache: &ReadCache) -> usize {
-        let now = Instant::now();
-        if self.queue().next_due(now).is_none_or(|due| due > now) {
-            return 0;
-        }
-        let (full_all, mut work) = self.take_due(now).await;
-        let github_projects = match projects::list_projects(None, None, 1000).await {
-            Ok(list) => list
-                .into_iter()
-                .filter_map(|p| project_repository(&p).map(|repo| (p.id, repo))),
-            Err(err) => {
-                tracing::warn!(error = %err, "pr observer could not list projects");
-                return 0;
+        let mut published = 0usize;
+        let mut changed = false;
+        let mut projects: Vec<(i64, Repository)> = Vec::new();
+        let mut full: BTreeMap<i64, Work> = BTreeMap::new();
+        loop {
+            let now = Instant::now();
+            if self.queue().next_due(now).is_some_and(|due| due <= now) {
+                let (full_all, mut due) = self.take_due(now).await;
+                projects = match projects::list_projects(None, None, 1000).await {
+                    Ok(list) => list
+                        .into_iter()
+                        .filter_map(|p| project_repository(&p).map(|repo| (p.id, repo)))
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "pr observer could not list projects");
+                        break;
+                    }
+                };
+                for (project_id, repo) in &projects {
+                    if full_all {
+                        full.entry(*project_id).or_default().full = true;
+                    }
+                    match due.remove(project_id) {
+                        Some(work) if work.full => {
+                            full.entry(*project_id).or_default().merge(work);
+                        }
+                        Some(work) => {
+                            changed |= self.refresh(api, read_cache, *project_id, repo, work).await;
+                        }
+                        None => {}
+                    }
+                }
+                published += usize::from(publish(&mut changed).await);
             }
-        };
-
-        let mut changed = 0usize;
-        for (project_id, repo) in github_projects {
-            let mut work = work.remove(&project_id).unwrap_or_default();
-            work.full |= full_all;
-            if work.full || !work.numbers.is_empty() {
-                changed += self.refresh(api, read_cache, project_id, &repo, work).await;
-            }
+            let next = projects
+                .iter()
+                .find_map(|(id, repo)| full.remove(id).map(|work| (*id, repo, work)));
+            let Some((project_id, repo, work)) = next else {
+                break;
+            };
+            changed |= self.refresh(api, read_cache, project_id, repo, work).await;
         }
-        if changed > 0 {
-            let _ = crate::realtime::pull_request_invalidated().await;
-        }
-        changed
+        published + usize::from(publish(&mut changed).await)
     }
 
     /// Takes the due work out of the queue, with webhook hints resolved to Projects and PR numbers. A hint that arrives
@@ -284,26 +363,28 @@ impl PrObserver {
             let full_all = std::mem::take(&mut queue.full_all);
             let work: BTreeMap<i64, Work> = queue
                 .projects
-                .extract_if(.., |_, queued| full_all || queued.due <= now)
+                .extract_if(.., |_, queued| queued.due <= now)
                 .map(|(project_id, queued)| (project_id, queued.work))
                 .collect();
-            let numbers: BTreeSet<(i64, i64)> = queue
+            let numbers: BTreeMap<(i64, i64), Change> = queue
                 .prs
                 .extract_if(.., |_, hint| hint.due <= now)
                 .map(|(pr, hint)| {
                     names.insert(pr.0, hint.repository);
-                    pr
+                    (pr, hint.change)
                 })
                 .collect();
-            let heads: Vec<(i64, String)> = queue
+            let heads: Vec<((i64, String), HeadHint)> = queue
                 .heads
-                .extract_if(.., |_, due| *due <= now)
-                .map(|(head, _)| head)
+                .extract_if(.., |_, hint| hint.due <= now)
                 .collect();
             (full_all, work, numbers, heads)
         };
-        for (repository_id, sha) in &heads {
-            numbers.extend(resolve_head(*repository_id, sha).await);
+        for ((repository_id, sha), hint) in &heads {
+            for pr in resolve_head(*repository_id, sha).await {
+                let change = numbers.entry(pr).or_insert(hint.change);
+                *change = hint.change.max(*change);
+            }
         }
         if numbers.is_empty() {
             return (full_all, work);
@@ -312,9 +393,15 @@ impl PrObserver {
         // The reads below also answer the younger hints for the same pull requests, whether by number or by head.
         let younger: Vec<(i64, String)> = {
             let mut queue = self.queue();
-            queue.prs.retain(|pr, _| !numbers.contains(pr));
+            queue.prs.retain(|pr, hint| match numbers.get_mut(pr) {
+                Some(change) => {
+                    *change = hint.change.max(*change);
+                    false
+                }
+                None => true,
+            });
             let read: BTreeSet<i64> = numbers
-                .iter()
+                .keys()
                 .map(|(repository_id, _)| *repository_id)
                 .collect();
             queue
@@ -326,8 +413,16 @@ impl PrObserver {
         };
         for head in younger {
             let resolved = resolve_head(head.0, &head.1).await;
-            if !resolved.is_empty() && resolved.is_subset(&numbers) {
-                self.queue().heads.remove(&head);
+            if resolved.is_empty() || !resolved.iter().all(|pr| numbers.contains_key(pr)) {
+                continue;
+            }
+            let Some(hint) = self.queue().heads.remove(&head) else {
+                continue;
+            };
+            for pr in resolved {
+                numbers
+                    .entry(pr)
+                    .and_modify(|change| *change = hint.change.max(*change));
             }
         }
 
@@ -351,15 +446,18 @@ impl PrObserver {
                 }
             }
         }
-        for (repository_id, number) in numbers {
+        for ((repository_id, number), change) in numbers {
             for project_id in projects.get(&repository_id).into_iter().flatten() {
-                work.entry(*project_id).or_default().numbers.insert(number);
+                work.entry(*project_id)
+                    .or_default()
+                    .add(number, Some(change));
             }
         }
         (full_all, work)
     }
 
-    /// Reads one Project's `work`, or holds it back while a rate limit pauses the Project. Returns the stored changes.
+    /// Reads one Project's `work`, or holds it back while a rate limit pauses the Project. Returns whether a pull request
+    /// changed. Its cached views are gone by then, so whoever hears of it reads it again.
     async fn refresh(
         &self,
         api: &str,
@@ -367,24 +465,17 @@ impl PrObserver {
         project_id: i64,
         repo: &Repository,
         mut work: Work,
-    ) -> usize {
+    ) -> bool {
         let now = (self.clock)();
         if let Some(until) = self.paused_until(project_id, now).await {
             self.hold(project_id, until, work);
-            return 0;
+            return false;
         }
-        for number in &work.numbers {
-            self.detail_cache.invalidate_pr(project_id, *number);
-        }
-        let mut changed = 0usize;
-        if work.numbers.len() > DIRTY_PROMOTE_THRESHOLD {
-            self.detail_cache.invalidate_project(project_id);
-            work.full = true;
-        }
+        let mut changed = false;
+        work.full |= work.numbers.len() > DIRTY_PROMOTE_THRESHOLD;
         if work.full {
-            let mut seen = BTreeSet::new();
             let synced = self
-                .sync_project_full(api, read_cache, project_id, repo, &mut changed, &mut seen)
+                .sync_project_full(api, read_cache, project_id, repo, &mut work, &mut changed)
                 .await;
             if let Err(error) = synced
                 && self
@@ -395,9 +486,8 @@ impl PrObserver {
             }
             // Only what the full sync did not read is left, such as an older closed pull request.
             work.full = false;
-            work.numbers.retain(|number| !seen.contains(number));
         }
-        while let Some(number) = work.numbers.first().copied() {
+        while let Some((&number, &hinted)) = work.numbers.first_key_value() {
             let now = (self.clock)();
             match fetch_pr_summary(read_cache, api, project_id, repo, number, now).await {
                 Ok((item, installation_id)) => {
@@ -413,7 +503,7 @@ impl PrObserver {
                         updated_at: now,
                     })
                     .await;
-                    changed += upsert(&item).await;
+                    changed |= self.store(&item, hinted).await;
                 }
                 Err(error) => {
                     if self
@@ -422,11 +512,31 @@ impl PrObserver {
                     {
                         return changed;
                     }
+                    // The hint stands without its summary.
+                    changed |= self.evict(project_id, number, hinted);
                 }
             }
             work.numbers.remove(&number);
         }
         changed
+    }
+
+    /// Stores one read of a pull request that `hinted` was reported for. Returns whether it changed.
+    async fn store(&self, item: &UpsertPullRequest, hinted: Option<Change>) -> bool {
+        let stored = store::upsert_pr(item).await.unwrap_or_else(|error| {
+            tracing::warn!(project_id = item.project_id, number = item.number, %error, "pr observer could not store a pull request");
+            None
+        });
+        self.evict(item.project_id, item.number, stored.max(hinted))
+    }
+
+    /// Evicts the cached views that `change` can alter. Returns whether there is a change to announce.
+    fn evict(&self, project_id: i64, number: i64, change: Option<Change>) -> bool {
+        if let Some(change) = change {
+            self.detail_cache
+                .invalidate_change(project_id, number, change);
+        }
+        change.is_some()
     }
 
     /// Reacts to a failed read. True when the Project's remaining work must stop: GitHub confirmed that access is gone,
@@ -437,7 +547,7 @@ impl PrObserver {
         project_id: i64,
         error: &PrReadError,
         work: &mut Work,
-        changed: &mut usize,
+        changed: &mut bool,
     ) -> bool {
         match error {
             PrReadError::NotAuthorized(reason) => {
@@ -448,15 +558,13 @@ impl PrObserver {
                 );
                 self.detail_cache.invalidate_project(project_id);
                 if store::purge_project(project_id).await.is_ok_and(|n| n > 0) {
-                    *changed += 1;
+                    *changed = true;
                 }
                 true
             }
             PrReadError::RateLimited(retry_at) => {
                 let now = (self.clock)();
-                let until = retry_at
-                    .filter(|at| *at > now)
-                    .unwrap_or(now + UNSTATED_PAUSE);
+                let until = pause_end(*retry_at, now);
                 tracing::warn!(project_id, %until, "pr observer paused by a GitHub rate limit");
                 self.pauses().insert(project_id, until);
                 if let Err(error) = store::mark_rate_limited(project_id, until, now).await {
@@ -497,17 +605,19 @@ impl PrObserver {
             .filter(|until| *until > now)
     }
 
-    /// Reads every open and the recent closed pull requests of one Project. `seen` collects the numbers it read.
+    /// Reads every open and the recent closed pull requests of one Project, and takes those it read out of `work`.
     async fn sync_project_full(
         &self,
         api: &str,
         read_cache: &ReadCache,
         project_id: i64,
         repo: &Repository,
-        changed: &mut usize,
-        seen: &mut BTreeSet<i64>,
+        work: &mut Work,
+        changed: &mut bool,
     ) -> Result<(), PrReadError> {
         let now = (self.clock)();
+        let mut seen = BTreeSet::new();
+        let mut hinted = |number| work.numbers.remove(&number).flatten();
         let page = async |states: &[&str], first: usize, after: Option<&str>| {
             let params = ListSyncParams {
                 project_id,
@@ -525,7 +635,7 @@ impl PrObserver {
             let _ = store::upsert_source(&source(project_id, &open, None, now)).await;
             for item in &open.items {
                 seen.insert(item.number);
-                *changed += upsert(item).await;
+                *changed |= self.store(item, hinted(item.number)).await;
             }
             let Some(after) = open.next_cursor.take() else {
                 open_complete = true;
@@ -541,7 +651,7 @@ impl PrObserver {
         let closed = page(&["CLOSED", "MERGED"], RECENT_CLOSED_LIMIT, None).await?;
         for item in &closed.items {
             seen.insert(item.number);
-            *changed += upsert(item).await;
+            *changed |= self.store(item, hinted(item.number)).await;
         }
 
         // Reconcile any previously-stored open PR that disappeared from a verified complete open scan
@@ -556,8 +666,7 @@ impl PrObserver {
                 }
                 match fetch_pr_summary(read_cache, api, project_id, repo, number, now).await {
                     Ok((fresh, _)) => {
-                        seen.insert(number);
-                        *changed += upsert(&fresh).await;
+                        *changed |= self.store(&fresh, hinted(number)).await;
                     }
                     Err(error @ (PrReadError::NotAuthorized(_) | PrReadError::RateLimited(_))) => {
                         return Err(error);
@@ -584,15 +693,22 @@ async fn resolve_head(repository_id: i64, sha: &str) -> BTreeSet<(i64, i64)> {
     }
 }
 
-/// Stores one read and counts it when a visible value changed.
-async fn upsert(item: &UpsertPullRequest) -> usize {
-    match store::upsert_pr(item).await {
-        Ok(changed) => usize::from(changed),
-        Err(error) => {
-            tracing::warn!(project_id = item.project_id, number = item.number, %error, "pr observer could not store a pull request");
-            0
-        }
+/// When a pause ends that GitHub asked for until `retry_at`.
+fn pause_end(retry_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
+    retry_at
+        .filter(|at| *at > now)
+        .unwrap_or(now + UNSTATED_PAUSE)
+}
+
+/// Publishes one invalidation when something `changed`, and starts over. Returns whether it did.
+async fn publish(changed: &mut bool) -> bool {
+    if !std::mem::take(changed) {
+        return false;
     }
+    crate::realtime::pull_request_invalidated()
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "pr observer could not announce a change"))
+        .is_ok()
 }
 
 fn source(

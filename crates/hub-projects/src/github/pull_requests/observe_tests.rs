@@ -12,26 +12,37 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::{PERIOD, PrObserver};
+use crate::api::github::pr_hints;
 use crate::db::{
     projects::{self, ProjectFields},
-    pull_requests::{self as store, ListFilter, SourceState},
+    pull_requests::{self as store, Change, ListFilter, SourceState},
 };
 use crate::github::Repository;
 use crate::github::pull_requests::{
-    DetailCache, DiffParams, fetch_pr_activity, fetch_pr_detail, fetch_pr_diff,
+    DetailCache, DiffParams, PrReadError, cache::View, fetch_pr_activity, fetch_pr_detail,
+    fetch_pr_diff,
 };
 use crate::github::read_cache::ReadCache;
 
 const API: &str = "https://api.github.com";
 const REPOSITORY: i64 = 901;
 const MINUTE: Duration = Duration::from_secs(60);
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-/// One GraphQL read GitHub got.
+/// One read GitHub got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Read {
     Open,
     Closed,
+    /// The summary of one pull request.
     Pull(i64),
+    Detail(i64),
+    Activity(i64),
+    /// The diff of #1.
+    Diff,
+    /// The diff of one commit.
+    Commit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +61,11 @@ struct GitHub {
     head: &'static str,
     state: &'static str,
     runs: BTreeMap<&'static str, i64>,
+    /// Fields that replace those of every pull request.
+    fields: Value,
+    /// The checks of the head commit, one by one.
+    contexts: Value,
+    diff: &'static str,
     /// The next such read answers with a rate limit of five minutes.
     limit: Option<Read>,
     /// The next such step to a token answers with a rate limit of five minutes.
@@ -109,7 +125,14 @@ impl GitHub {
         let read = match body["operationName"].as_str().unwrap() {
             "OrbitInstallationPrListPage" if body["variables"]["states"][0] == "OPEN" => Read::Open,
             "OrbitInstallationPrListPage" => Read::Closed,
-            _ => Read::Pull(body["variables"]["number"].as_i64().unwrap()),
+            operation => {
+                let number = body["variables"]["number"].as_i64().unwrap();
+                match operation {
+                    "OrbitInstallationPrDetail" => Read::Detail(number),
+                    "OrbitInstallationPrActivity" => Read::Activity(number),
+                    _ => Read::Pull(number),
+                }
+            }
         };
         self.reads.push((Instant::now(), read.clone()));
         if let Some((status, message)) = self.refuse {
@@ -127,14 +150,17 @@ impl GitHub {
         let readable = ["contents", "checks", "statuses"]
             .iter()
             .all(|name| token.contains(name));
-        let detail = body["operationName"] == "OrbitInstallationPrDetail";
+        let detail = matches!(read, Read::Detail(_));
         let (pull_requests, pull_request) = match &read {
             Read::Open => (
                 json!([self.pull(1, readable), self.pull(2, readable)]),
                 json!(null),
             ),
             Read::Closed => (json!([]), json!(null)),
-            Read::Pull(number) => (json!([]), self.pull(*number, readable)),
+            Read::Pull(number) | Read::Detail(number) | Read::Activity(number) => {
+                (json!([]), self.pull(*number, readable))
+            }
+            Read::Diff | Read::Commit => unreachable!("a diff is no GraphQL read"),
         };
         let mut answer = json!({"data": {"repository": {
             "databaseId": REPOSITORY, "nameWithOwner": "client/app",
@@ -163,9 +189,9 @@ impl GitHub {
             .collect();
         let rollup = json!({"state": self.state, "contexts": {
             "checkRunCountsByState": counts, "statusContextCountsByState": [],
-            "nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "nodes": self.contexts,
         }});
-        json!({
+        let mut pull = json!({
             "id": format!("PR_{number}"), "number": number, "title": "Cart", "state": "OPEN",
             "url": format!("https://github.com/client/app/pull/{number}"),
             "headRefName": format!("feat-{number}"), "headRefOid": self.head, "baseRefName": "main",
@@ -173,7 +199,16 @@ impl GitHub {
             "commits": {"nodes": [{"commit": {
                 "oid": self.head, "statusCheckRollup": if readable { rollup } else { Value::Null },
             }}]},
-        })
+        });
+        for (name, value) in self.fields.as_object().unwrap() {
+            pull[name] = value.clone();
+        }
+        pull
+    }
+
+    fn diff(&mut self) -> FakeResponse {
+        self.reads.push((Instant::now(), Read::Diff));
+        FakeResponse::default().body(self.diff)
     }
 }
 
@@ -182,7 +217,7 @@ struct Loop {
     observer: PrObserver,
     cache: ReadCache,
     tick: Instant,
-    /// Passes that stored a visible change. Each publishes one `pull_request.invalidated`.
+    /// How many `pull_request.invalidated` the observer published.
     published: usize,
     project: i64,
     github: Shared,
@@ -217,18 +252,17 @@ impl Loop {
             reads: Vec::new(),
             mints: Vec::new(),
             grants: vec!["pull_requests", "contents", "checks", "statuses", "actions"],
-            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            head: HEAD,
             state: "PENDING",
             runs: BTreeMap::from([("SUCCESS", 4), ("IN_PROGRESS", 3)]),
+            fields: json!({}),
+            contexts: json!([check("COMPLETED", json!("SUCCESS"))]),
+            diff: "diff --git a/a b/a",
             limit: None,
             limit_token: None,
             refuse: None,
         }));
-        let (lookups, mints, reads) = (
-            Arc::clone(&github),
-            Arc::clone(&github),
-            Arc::clone(&github),
-        );
+        let [lookups, mints, reads, diffs, commits] = std::array::from_fn(|_| Arc::clone(&github));
         let json = |req: &Request| serde_json::from_slice::<Value>(req.body()).unwrap();
         let http = client::fake()
             .with(
@@ -237,11 +271,14 @@ impl Loop {
             )
             .with(
                 "api.github.com/repos/client/app/pulls/1",
-                FakeResponse::default().body("diff --git a/a b/a"),
+                move |_: &Request| lock(&diffs).diff(),
             )
             .with(
                 "api.github.com/repos/client/app/commits/*",
-                json!({"files": []}),
+                move |_: &Request| {
+                    lock(&commits).reads.push((Instant::now(), Read::Commit));
+                    FakeResponse::default().json(json!({"files": []}))
+                },
             )
             .with(
                 "api.github.com/app/installations/42/access_tokens",
@@ -283,9 +320,52 @@ impl Loop {
             if !woke {
                 return;
             }
-            let changed = self.observer.pass(&mut self.tick, API, &self.cache).await;
-            self.published += usize::from(changed > 0);
+            self.published += self.observer.pass(&mut self.tick, API, &self.cache).await;
         }
+    }
+
+    /// Delivers a webhook of the repository, as the Hub's receiver does once it recorded it.
+    fn deliver(&self, event: &str, mut body: Value) {
+        body["repository"] = json!({"id": REPOSITORY, "full_name": "client/app"});
+        pr_hints::hint(&self.observer, event, body.to_string().as_bytes());
+    }
+
+    async fn detail(&self) -> Result<Value, PrReadError> {
+        let (cache, repository) = (self.observer.detail_cache(), repository());
+        fetch_pr_detail(&self.cache, cache, API, self.project, &repository, 1).await
+    }
+
+    async fn diff(&self, commit: Option<&str>) -> Value {
+        let params = DiffParams {
+            project_id: self.project,
+            number: 1,
+            commit,
+            cursor: None,
+        };
+        let cache = self.observer.detail_cache();
+        fetch_pr_diff(&self.cache, cache, API, &repository(), params)
+            .await
+            .unwrap()
+    }
+
+    /// What an open view of #1 shows: its detail, its activity, its diff and the diff of one commit.
+    async fn open(&self) -> [Value; 4] {
+        let (cache, repository) = (self.observer.detail_cache(), repository());
+        let activity = fetch_pr_activity(&self.cache, cache, API, self.project, &repository, 1);
+        [
+            self.detail().await.unwrap(),
+            activity.await.unwrap(),
+            self.diff(None).await,
+            self.diff(Some(OTHER_HEAD)).await,
+        ]
+    }
+
+    /// The listed row of #1, without the time it was read at.
+    async fn row(&self) -> Value {
+        let entry = store::find_by_repository_and_number("client/app", 1);
+        let mut row = serde_json::to_value(entry.await.unwrap().unwrap()).unwrap();
+        row.as_object_mut().unwrap().remove("syncedAt");
+        row
     }
 
     /// The reads since the last call.
@@ -328,6 +408,15 @@ impl Loop {
     }
 }
 
+fn repository() -> Repository {
+    Repository::parse("client/app").unwrap()
+}
+
+/// The check run `ci`.
+fn check(status: &str, conclusion: Value) -> Value {
+    json!({"__typename": "CheckRun", "name": "ci", "status": status, "conclusion": conclusion})
+}
+
 fn known(state: &str, passed: i64, total: i64) -> (Option<String>, Option<(i64, i64)>) {
     (Some(state.to_owned()), Some((passed, total)))
 }
@@ -342,7 +431,8 @@ async fn list_summary_and_detail_reads_see_a_private_repositorys_checks(_app: Ap
 
     lock(&run.github).runs = BTreeMap::from([("SUCCESS", 7)]);
     lock(&run.github).state = "SUCCESS";
-    run.observer.hint_pr(REPOSITORY, "client/app", 1);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
     run.run(MINUTE).await;
     assert_eq!(run.reads(), [Read::Pull(1)]);
     assert_eq!(run.checks().await, known("passing", 7, 7));
@@ -388,13 +478,17 @@ async fn a_rollup_github_cannot_resolve_keeps_the_checks_of_its_head_commit(_app
     // The installation no longer grants `contents`: the reads go on without the checks.
     lock(&run.github).grants.retain(|name| *name != "contents");
     run.cache.clear();
-    run.observer.hint_pr(REPOSITORY, "client/app", 1);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
     run.run(2 * PERIOD).with_subscriber(logs.clone()).await;
     assert_eq!(run.checks().await, known("pending", 4, 7));
-    assert_eq!(run.published, 0);
+    // Only the hint is announced: the stored rows stayed the same.
+    assert_eq!(run.published, 1);
+    run.published = 0;
 
-    lock(&run.github).head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    run.observer.hint_pr(REPOSITORY, "client/app", 1);
+    lock(&run.github).head = OTHER_HEAD;
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
     run.run(MINUTE).with_subscriber(logs.clone()).await;
     assert_eq!(run.checks().await, (None, None));
     assert_eq!((run.published, run.rows().await), (1, 2));
@@ -416,8 +510,9 @@ async fn staggered_check_events_share_reads_and_end_on_the_final_counts(_app: Ap
     // One completion a second. GitHub names the pull request or only its head commit; both are the same one.
     for done in 1..=20 {
         lock(&run.github).runs = BTreeMap::from([("SUCCESS", done), ("IN_PROGRESS", 20 - done)]);
-        run.observer.hint_head(REPOSITORY, head);
-        run.observer.hint_pr(REPOSITORY, "client/app", 1);
+        run.observer.hint_head(REPOSITORY, head, Change::Checks);
+        run.observer
+            .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
         run.run(Duration::from_secs(1)).await;
     }
     run.run(MINUTE).await;
@@ -427,11 +522,11 @@ async fn staggered_check_events_share_reads_and_end_on_the_final_counts(_app: Ap
     assert!(run.published <= of_first, "{}", run.published);
     assert_eq!(run.checks().await, known("pending", 20, 20));
 
-    // A count alone is a change, and an event that changes nothing publishes nothing.
+    // A count alone is a change, which a refresh announces once.
     run.published = 0;
     lock(&run.github).runs = BTreeMap::from([("SUCCESS", 20), ("QUEUED", 1)]);
     for _ in 0..2 {
-        run.observer.hint_pr(REPOSITORY, "client/app", 1);
+        run.observer.refresh_pr(run.project, 1);
         run.run(MINUTE).await;
         assert_eq!(run.published, 1);
     }
@@ -442,7 +537,8 @@ async fn staggered_check_events_share_reads_and_end_on_the_final_counts(_app: Ap
 async fn the_safety_sync_keeps_its_period_under_constant_hints(_app: Application) {
     let mut run = Loop::start().await;
     for _ in 0..31 {
-        run.observer.hint_pr(REPOSITORY, "client/app", 1);
+        run.observer
+            .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
         run.run(MINUTE).await;
     }
     let github = lock(&run.github);
@@ -486,7 +582,8 @@ async fn holds_hinted_work(limited: Read, resumed: &[Read]) {
     if limited != Read::Closed {
         run.run(MINUTE).await;
         run.reads();
-        run.observer.hint_pr(REPOSITORY, "client/app", 1);
+        run.observer
+            .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
     }
     lock(&run.github).limit = Some(limited.clone());
     run.run(MINUTE).await;
@@ -495,8 +592,10 @@ async fn holds_hinted_work(limited: Read, resumed: &[Read]) {
     assert_eq!(run.rows().await, 2);
 
     lock(&run.github).runs = BTreeMap::from([("SUCCESS", 7)]);
-    run.observer.hint_pr(REPOSITORY, "client/app", 1);
-    run.observer.hint_pr(REPOSITORY, "client/app", 2);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 2, Change::Checks);
     run.run(2 * MINUTE).await;
     assert_eq!(run.reads(), []);
     run.run(3 * MINUTE).await;
@@ -522,9 +621,10 @@ async fn a_hint_for_a_project_that_never_synced_outlasts_its_pause(_app: Applica
     lock(&run.github).limit = Some(Read::Open);
     run.run(MINUTE).await;
     assert!(store::list_sources().await.unwrap().is_empty());
-    run.observer.hint_pr(REPOSITORY, "Client/App", 99);
+    run.observer
+        .hint_pr(REPOSITORY, "Client/App", 99, Change::Checks);
     // Another repository the App is installed on belongs to no Project.
-    run.observer.hint_pr(902, "client/other", 5);
+    run.observer.hint_pr(902, "client/other", 5, Change::Checks);
     run.run(3 * MINUTE).await;
     assert_eq!(run.reads(), [Read::Open]);
     run.run(2 * MINUTE).await;
@@ -560,7 +660,8 @@ async fn recovers_a_limited_renewal(step: TokenStep) {
     run.reads();
     assert_eq!(lock(&run.github).mints.len(), 1);
     lock(&run.github).limit_token = Some(step);
-    run.observer.hint_pr(REPOSITORY, "client/app", 99);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 99, Change::Checks);
     run.run(MINUTE).await;
     assert_eq!(lock(&run.github).limit_token, None);
     assert!(run.paused().await);
@@ -633,7 +734,8 @@ async fn a_secondary_limit_without_a_header_keeps_the_rows(_app: Application) {
     run.run(MINUTE).await;
     // A secondary limit without a header looks like a refusal by its status alone.
     lock(&run.github).refuse = Some((403, "You have exceeded a secondary rate limit."));
-    run.observer.hint_pr(REPOSITORY, "client/app", 1);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
     run.run(Duration::from_secs(30)).await;
     assert!(run.paused().await);
     assert_eq!(run.rows().await, 2);
@@ -645,8 +747,354 @@ async fn a_refused_token_removes_the_projects_rows(_app: Application) {
     run.run(MINUTE).await;
     run.published = 0;
     lock(&run.github).refuse = Some((401, "Bad credentials"));
-    run.observer.hint_pr(REPOSITORY, "client/app", 1);
+    run.observer
+        .hint_pr(REPOSITORY, "client/app", 1, Change::Checks);
     run.run(MINUTE).await;
     assert_eq!((run.rows().await, run.published), (0, 1));
     assert!(store::list_sources().await.unwrap().is_empty());
+}
+
+/// Every event that can change an open pull request wakes its reader within the hint window, and the reader then gets
+/// the new values with one read of each view the event can change.
+#[laravel::test(app = crate::app::testing)]
+async fn unchanged_summary_wakes_open_detail(_app: Application) {
+    type Step = (
+        &'static str,
+        Value,
+        fn(&mut GitHub),
+        /* the row stays the same */ bool,
+        fn(&[Value; 4]) -> bool,
+    );
+    let pull = |action: &str| json!({"action": action, "pull_request": {"number": 1}});
+    let run_of = |action: &str| json!({"action": action, "check_run": {"head_sha": HEAD, "pull_requests": [{"number": 1}]}});
+    let comment = json!({"action": "edited", "issue": {"number": 1, "pull_request": {"url": "u"}}});
+    let talk: &[Read] = &[Read::Pull(1), Read::Detail(1), Read::Activity(1)];
+    let checks: &[Read] = &[Read::Pull(1), Read::Detail(1)];
+    let push: &[Read] = &[
+        Read::Pull(1),
+        Read::Detail(1),
+        Read::Activity(1),
+        Read::Diff,
+    ];
+    let steps: Vec<(Step, &[Read])> = vec![
+        (
+            (
+                "issue_comment",
+                comment,
+                |github| {
+                    github.fields["comments"] = json!({"nodes": [{
+                        "id": "IC_1", "createdAt": "2026-12-24T10:00:00Z", "body": "Edited",
+                    }]});
+                },
+                true,
+                |[_, activity, ..]| activity["comments"][0]["body"] == "Edited",
+            ),
+            talk,
+        ),
+        (
+            (
+                "pull_request_review_thread",
+                pull("resolved"),
+                |github| {
+                    github.fields["reviewThreads"] = json!({"nodes": [{
+                        "id": "PRRT_1", "path": "a", "isResolved": true, "comments": {"nodes": [
+                            {"id": "PRRC_1", "createdAt": "2026-12-24T10:00:00Z", "body": "Why?"},
+                        ]},
+                    }]});
+                },
+                true,
+                |[_, activity, ..]| activity["reviewThreads"][0]["isResolved"] == true,
+            ),
+            talk,
+        ),
+        (
+            (
+                "pull_request_review",
+                pull("submitted"),
+                |github| {
+                    let review = json!({"nodes": [{
+                        "id": "PRR_1", "state": "COMMENTED", "body": "Looks odd",
+                        "submittedAt": "2026-12-24T11:00:00Z", "author": {"__typename": "User", "login": "octo"},
+                    }]});
+                    github.fields["reviews"] = review.clone();
+                    github.fields["latestReviews"] = review;
+                },
+                true,
+                |[detail, activity, ..]| {
+                    detail["reviewers"][0]["login"] == "octo"
+                        && activity["comments"][1]["body"] == "Looks odd"
+                },
+            ),
+            talk,
+        ),
+        (
+            (
+                "check_run",
+                run_of("created"),
+                |github| github.contexts = json!([check("IN_PROGRESS", json!(null))]),
+                true,
+                |[detail, ..]| detail["checks"][0]["status"] == "pending",
+            ),
+            checks,
+        ),
+        (
+            (
+                "check_run",
+                run_of("completed"),
+                |github| github.contexts = json!([check("COMPLETED", json!("FAILURE"))]),
+                true,
+                |[detail, ..]| detail["checks"][0]["status"] == "failure",
+            ),
+            checks,
+        ),
+        (
+            (
+                "status",
+                json!({"sha": HEAD, "state": "success"}),
+                |github| {
+                    github.contexts = json!([
+                        {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS"},
+                    ]);
+                },
+                true,
+                |[detail, ..]| detail["checks"][0]["name"] == "deploy",
+            ),
+            // Both pull requests have this head.
+            &[Read::Pull(1), Read::Pull(2), Read::Detail(1)],
+        ),
+        (
+            (
+                "pull_request",
+                pull("edited"),
+                |github| github.fields["title"] = json!("Basket"),
+                false,
+                |[detail, ..]| detail["title"] == "Basket",
+            ),
+            talk,
+        ),
+        (
+            (
+                "pull_request",
+                pull("labeled"),
+                |github| {
+                    github.fields["labels"] =
+                        json!({"nodes": [{"name": "ready", "color": "00ff00"}]});
+                },
+                false,
+                |[detail, ..]| detail["labels"][0]["name"] == "ready",
+            ),
+            talk,
+        ),
+        (
+            (
+                "pull_request",
+                pull("closed"),
+                |github| github.fields["state"] = json!("CLOSED"),
+                false,
+                |[detail, ..]| detail["state"] == "closed",
+            ),
+            talk,
+        ),
+        (
+            (
+                "pull_request",
+                pull("reopened"),
+                |github| github.fields["state"] = json!("OPEN"),
+                false,
+                |[detail, ..]| detail["state"] == "open",
+            ),
+            push,
+        ),
+        (
+            (
+                "pull_request",
+                pull("synchronize"),
+                |github| (github.head, github.diff) = (OTHER_HEAD, "diff --git a/b b/b"),
+                false,
+                |[detail, _, diff, _]| {
+                    detail["headSha"] == OTHER_HEAD && diff["patch"] == "diff --git a/b b/b"
+                },
+            ),
+            push,
+        ),
+        // The push itself names only the head it left.
+        (
+            (
+                "push",
+                json!({"before": OTHER_HEAD, "after": HEAD, "deleted": false}),
+                |github| (github.head, github.diff) = (HEAD, "diff --git a/c b/c"),
+                false,
+                |[detail, _, diff, _]| {
+                    detail["headSha"] == HEAD && diff["patch"] == "diff --git a/c b/c"
+                },
+            ),
+            push,
+        ),
+    ];
+
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    for ((event, body, change, same_row, fresh), refills) in steps {
+        let step = format!("{event} {body}");
+        // Every view is as young as the others, so none expires on its own.
+        run.observer.detail_cache().clear();
+        assert!(!fresh(&run.open().await), "{step}");
+        let row = run.row().await;
+        run.reads();
+        run.published = 0;
+
+        change(&mut lock(&run.github));
+        run.deliver(event, body.clone());
+        run.run(Duration::from_secs(2)).await;
+        run.deliver(event, body);
+        run.run(Duration::from_millis(2_900)).await;
+        assert_eq!((run.published, run.reads()), (0, vec![]), "{step}");
+        run.run(Duration::from_millis(200)).await;
+        assert_eq!(run.published, 1, "{step}");
+
+        assert!(fresh(&run.open().await), "{step}");
+        assert_eq!(run.row().await == row, same_row, "{step}");
+        // The second delivery shares the first one's window, so nothing is left of the burst.
+        run.run(Duration::from_secs(10)).await;
+        run.open().await;
+        assert_eq!(
+            (run.published, run.reads()),
+            (1, refills.to_vec()),
+            "{step}"
+        );
+    }
+
+    run.published = 0;
+    run.deliver(
+        "issue_comment",
+        json!({"action": "created", "issue": {"number": 1}}),
+    );
+    run.deliver(
+        "push",
+        json!({"before": "c".repeat(40), "after": "d".repeat(40)}),
+    );
+    run.deliver("status", json!({"sha": "c".repeat(40)}));
+    run.deliver("release", json!({"action": "published"}));
+    run.run(Duration::from_secs(10)).await;
+    run.open().await;
+    assert_eq!((run.published, run.reads()), (0, vec![]));
+}
+
+/// A diff read before a push and answered after it reaches only the reader that asked before the push.
+#[laravel::test(app = crate::app::testing)]
+async fn stale_fill_cannot_undo_invalidation(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    let (answer, answered) = tokio::sync::oneshot::channel::<Value>();
+    let (cache, project) = (run.observer.detail_cache().clone(), run.project);
+    let view = View::Diff {
+        commit: None,
+        page: 1,
+    };
+    let old = tokio::spawn(async move {
+        cache
+            .read(project, 1, view, async || Ok(answered.await.unwrap()))
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    lock(&run.github).head = OTHER_HEAD;
+    lock(&run.github).diff = "diff --git a/b b/b";
+    run.deliver(
+        "pull_request",
+        json!({"action": "synchronize", "pull_request": {"number": 1}}),
+    );
+    run.run(Duration::from_secs(6)).await;
+    run.reads();
+    assert_eq!(run.diff(None).await["patch"], "diff --git a/b b/b");
+
+    answer.send(json!({"patch": "old"})).unwrap();
+    assert_eq!(old.await.unwrap().unwrap()["patch"], "old");
+    assert_eq!(run.diff(None).await["patch"], "diff --git a/b b/b");
+    assert_eq!(run.reads(), [Read::Diff]);
+}
+
+/// More hinted pull requests than single reads are worth turn into one full sync, which still evicts by hint.
+#[laravel::test(app = crate::app::testing)]
+async fn a_check_storm_over_many_pull_requests_keeps_the_diff_warm(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.open().await;
+    run.reads();
+    run.published = 0;
+    lock(&run.github).runs = BTreeMap::from([("SUCCESS", 7)]);
+    for number in 1..=21 {
+        run.observer
+            .hint_pr(REPOSITORY, "client/app", number, Change::Checks);
+    }
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!(run.published, 1);
+    assert_eq!(run.reads()[..2], [Read::Open, Read::Closed]);
+    run.open().await;
+    assert_eq!(run.reads(), [Read::Detail(1)]);
+}
+
+/// A sync that finds a new head without any hint still evicts the diff before it announces the change.
+#[laravel::test(app = crate::app::testing)]
+async fn a_push_whose_webhook_was_lost_evicts_every_view(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.run(PERIOD - MINUTE - Duration::from_secs(10)).await;
+    run.open().await;
+    run.published = 0;
+    lock(&run.github).head = OTHER_HEAD;
+    lock(&run.github).diff = "diff --git a/b b/b";
+    run.run(Duration::from_secs(15)).await;
+    assert_eq!(run.published, 1);
+    let [detail, _, diff, _] = run.open().await;
+    assert_eq!(detail["headSha"], OTHER_HEAD);
+    assert_eq!(diff["patch"], "diff --git a/b b/b");
+}
+
+/// A pause keeps what each hint reported, and a reader that the limit refused hears when it ends.
+#[laravel::test(app = crate::app::testing)]
+async fn a_pause_holds_the_notice_and_a_refused_reader_hears_of_its_end(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.open().await;
+    run.published = 0;
+    lock(&run.github).limit = Some(Read::Pull(1));
+    lock(&run.github).diff = "diff --git a/b b/b";
+    let pushed = json!({"action": "synchronize", "pull_request": {"number": 1}});
+    run.deliver("pull_request", pushed);
+    run.run(MINUTE).await;
+    run.deliver("status", json!({"sha": HEAD}));
+    run.run(2 * MINUTE).await;
+    assert_eq!(run.published, 0);
+    run.run(3 * MINUTE).await;
+    assert_eq!(run.published, 1);
+    assert_eq!(run.diff(None).await["patch"], "diff --git a/b b/b");
+
+    run.published = 0;
+    lock(&run.github).limit = Some(Read::Detail(1));
+    let limited = run.detail().await;
+    assert!(matches!(limited, Err(PrReadError::RateLimited(Some(_)))));
+    let retry_at = (run.observer.clock)() + TimeDelta::minutes(5);
+    run.observer.resume_pr(run.project, 1, Some(retry_at));
+    run.run(4 * MINUTE).await;
+    assert_eq!(run.published, 0);
+    run.run(2 * MINUTE).await;
+    assert_eq!(run.published, 1);
+    run.detail().await.unwrap();
+}
+
+/// A safety sync that is due at the same moment does not delay a hinted pull request.
+#[laravel::test(app = crate::app::testing)]
+async fn hinted_work_goes_before_a_safety_sync(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.reads();
+    run.published = 0;
+    run.deliver("status", json!({"sha": HEAD}));
+    tokio::time::pause();
+    tokio::time::advance(PERIOD).await;
+    tokio::time::resume();
+    run.run(Duration::from_secs(1)).await;
+    let expected = [Read::Pull(1), Read::Pull(2), Read::Open, Read::Closed];
+    assert_eq!((run.published, run.reads()), (1, expected.to_vec()));
 }

@@ -351,7 +351,8 @@ pub async fn publish_extension(event: PendingEvent) -> HostResult<()> {
         .map_err(|_| Refusal::new(500, "live.unavailable", "Could not queue the live event."))
 }
 
-/// Opaque fleet invalidation queued after Hub's pull request projection changes.
+/// Opaque fleet invalidation queued after Hub's pull request projection changes, or a webhook reports a change that
+/// only a pull request's detail, activity or diff shows.
 ///
 /// Intentionally carries no repository name, PR title, or private metadata on the fleet subject;
 /// authorized clients re-fetch via `GET /api/v1/pull-requests`.
