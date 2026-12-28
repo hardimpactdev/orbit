@@ -131,6 +131,22 @@ fn not_after(cert: &X509Certificate<'_>) -> Result<DateTime<Utc>, Error> {
         .ok_or_else(|| Error::Certificate("its end date is out of range".into()))
 }
 
+/// When the only certificate in `pem` ends.
+///
+/// # Errors
+/// It is no certificate.
+pub fn ends_at(pem: &str) -> Result<DateTime<Utc>, Error> {
+    ends_at_der(&der_of(pem)?)
+}
+
+/// When the certificate `der` ends.
+///
+/// # Errors
+/// It is no certificate.
+pub fn ends_at_der(der: &[u8]) -> Result<DateTime<Utc>, Error> {
+    not_after(&parse(der)?)
+}
+
 fn sha256_der(der: &[u8]) -> String {
     orbit_proto::pki::sha256_hex(der)
 }

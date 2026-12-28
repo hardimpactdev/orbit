@@ -4,6 +4,10 @@
     "status": 200,
     "answer": {"data": {"token": "fixture-token", "expires_at": 1765530000}}
   },
+  "ticket_grant": {
+    "status": 200,
+    "answer": {"data": {"token": "fixture-token", "expires_at": 1765530000, "ticket": "Zml4dHVyZS10aWNrZXQ"}}
+  },
   "replay_grant": {
     "status": 200,
     "answer": {

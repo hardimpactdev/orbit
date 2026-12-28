@@ -37,6 +37,8 @@ pub mod bootstrap;
 pub mod broker_probe;
 pub mod bulk;
 pub mod bus;
+pub mod bus_access;
+pub mod bus_link;
 pub mod bus_role;
 pub mod conn_relay;
 pub mod converge;
@@ -45,6 +47,9 @@ pub mod extension_host;
 pub mod firewall;
 pub mod hub_backup;
 pub mod lan;
+#[cfg(test)]
+#[path = "../tests/support/live_bus.rs"]
+mod live_bus;
 pub mod locks;
 pub mod logs;
 pub mod macos_signing;

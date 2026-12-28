@@ -736,6 +736,74 @@ pub async fn publish_hub_changed(state: &AppState) -> JobResult {
     publish_hub(state, Push::Changed).await
 }
 
+/// What `hub` should have applied, with its digest.
+async fn hub_input(
+    state: &AppState,
+    hub: &Hub,
+    desired: Desired,
+) -> Result<(Value, String), JobError> {
+    if hub.node.wireguard_ip.as_deref() != Some(&hub.address.address.to_string()) {
+        return Err(JobError::coded(
+            "vpn.hub_address_mismatch",
+            "The configured hub address differs from the hub Node's address.",
+        ));
+    }
+    if desired.peers.len() > MAX_PEERS || desired.peers.iter().any(|p| !hub.address.peer(p.address))
+    {
+        return Err(JobError::coded(
+            "vpn.input_invalid",
+            "The VPN has too many peers or an address outside its network.",
+        ));
+    }
+    // The older agent's path: a hub that holds `dns` and has not reported `dns.converge` gets the zone here. Any other
+    // hub never serves the zone, so separate VPN and DNS owners stay separate.
+    let owner = store::active_dns_owner().await.map_err(db_err)?.ok();
+    let carries_dns = owner
+        .as_ref()
+        .is_some_and(|owner| owner.node == hub.node.name)
+        && !supports_dns_converge(state, &hub.node.name);
+    let split_dns = owner.and_then(|owner| split_dns(hub, &owner, desired.domains));
+    let input = params(HubInput {
+        address: hub.address.to_string(),
+        listen_port: hub.settings.listen_port,
+        peers: desired.peers,
+        dns: carries_dns.then_some(desired.zone),
+        split_dns,
+    })?;
+    let digest = digest(&input)?;
+    Ok((input, digest))
+}
+
+/// Whether no former peer can still come from a node's address: the hub confirmed the newest peers, or the Hub manages no
+/// VPN. A configured VPN without a confirmed converge or an active hub is not enough: the hub may hold peers whose
+/// confirmation was lost. Reads the records only, and sends the hub nothing.
+pub async fn peers_confirmed(state: &AppState) -> Result<bool, JobError> {
+    let snapshot = db::transaction(async |_| {
+        let Some(settings) = store::settings().await? else {
+            return Ok(Err(true));
+        };
+        let Some(hub) = hub().await?.filter(|_| settings.converged_at.is_some()) else {
+            return Ok(Err(false));
+        };
+        let desired = desired(
+            &hub.settings,
+            Some(&hub.node.name),
+            serving(state),
+            Some(&state.node_states),
+        )
+        .await?;
+        Ok(Ok((hub, desired)))
+    })
+    .await
+    .map_err(db_err)?;
+    let (hub, desired) = match snapshot {
+        Ok(found) => found,
+        Err(unmanaged) => return Ok(unmanaged),
+    };
+    let (_, digest) = hub_input(state, &hub, desired).await?;
+    Ok(hub.settings.applied_input.as_deref() == Some(&digest))
+}
+
 async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
     let snapshot = db::transaction(async |_| {
         let Some(hub) = hub().await? else {
@@ -765,36 +833,8 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
             Ok(json!({"skipped": "vpn.inactive"}))
         };
     };
-    if hub.node.wireguard_ip.as_deref() != Some(&hub.address.address.to_string()) {
-        return Err(JobError::coded(
-            "vpn.hub_address_mismatch",
-            "The configured hub address differs from the hub Node's address.",
-        ));
-    }
-    if desired.peers.len() > MAX_PEERS || desired.peers.iter().any(|p| !hub.address.peer(p.address))
-    {
-        return Err(JobError::coded(
-            "vpn.input_invalid",
-            "The VPN has too many peers or an address outside its network.",
-        ));
-    }
-    // The older agent's path: a hub that holds `dns` and has not reported `dns.converge` gets the zone here. Any other
-    // hub never serves the zone, so separate VPN and DNS owners stay separate.
-    let owner = store::active_dns_owner().await.map_err(db_err)?.ok();
-    let carries_dns = owner
-        .as_ref()
-        .is_some_and(|owner| owner.node == hub.node.name)
-        && !supports_dns_converge(state, &hub.node.name);
-    let split_dns = owner.and_then(|owner| split_dns(&hub, &owner, desired.domains));
-    let input = params(HubInput {
-        address: hub.address.to_string(),
-        listen_port: hub.settings.listen_port,
-        peers: desired.peers,
-        dns: carries_dns.then_some(desired.zone),
-        split_dns,
-    })?;
+    let (input, digest) = hub_input(state, &hub, desired).await?;
     let expected_dns = zone::expected_digest(action::VPN_CONVERGE, &input);
-    let digest = digest(&input)?;
     if push == Push::Changed && hub.settings.applied_input.as_deref() == Some(&digest) {
         return Ok(json!({"skipped": "vpn.unchanged"}));
     }

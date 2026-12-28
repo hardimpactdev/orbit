@@ -3,23 +3,26 @@
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
-    http::StatusCode,
+    extract::{ConnectInfo, Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use laravel::{container::Inject, http::middleware::Timeout};
+use orbit_hub_core::bus_link::CertifyError;
+use orbit_proto::node_key::Certify;
 use orbit_proto::{
     ROLES, action, is_mutable_role, is_role, is_singleton_role, ownership_name, roles_conflict,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 
 use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::{
     AppState, access,
     bootstrap::{self, Target},
-    converge, db, nats_auth,
+    bus_link, converge, db, nats_auth,
     operations::{self, kind},
     ssh::{self, Endpoint},
 };
@@ -32,6 +35,12 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.get("node:whoami", "/nodes/whoami", whoami);
     route.post("node:self-enroll", "/nodes/whoami/enroll", self_enroll);
     route.http_only("node:self-enroll");
+    route.post(
+        "node:bus-certificate",
+        "/nodes/bus-certificate",
+        bus_certificate,
+    );
+    route.http_only("node:bus-certificate");
     route.get("node:show", "/nodes/{node}", show);
     route.get("doctor", "/nodes/{node}/doctor", show);
     route
@@ -843,6 +852,7 @@ async fn add_without_agent(
         find_node(&body.name).await
     })
     .await?;
+    bus_link::reidentified(state, &node.name).await;
     crate::vpn::refresh(state).await;
     let default_resolver = crate::vpn::default_resolver().await?;
     let hub_destination = crate::vpn::hub_destination(state).await?;
@@ -910,6 +920,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     if let Err(error) = nats_auth::disconnect_node(&state, &node).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after a key rotation failed");
     }
+    bus_link::changed(&state, "a node's new key").await;
     if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
         tracing::warn!(%node, %error, "purging the node's state key after a key rotation failed");
     }
@@ -1043,6 +1054,7 @@ async fn self_enroll(
                 "disconnecting the node's NATS connections after self-enrollment key rotation failed"
             );
         }
+        bus_link::changed(&state, "a node that enrolled again").await;
         if let Err(error) = crate::presence::purge_node_state(&state, &node_name).await {
             tracing::warn!(
                 node = %node_name,
@@ -1068,6 +1080,42 @@ async fn self_enroll(
         }),
         &nats_seed,
     ))
+}
+
+/// Certifies the calling node's key for the message bus and says where the bus is. The node signs the request with its own
+/// key ([`orbit_proto::node_key`]), so another program at its address gets nothing.
+async fn bus_certificate(
+    state: Inject<AppState>,
+    caller: Option<Extension<access::Caller>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Result<Json<Certify>, JsonRejection>,
+) -> ApiResult<Response> {
+    let caller = require_peer_caller(caller)?;
+    let refused = || {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "node.certificate_refused",
+            "The request is not one this node signed just now.",
+        )
+    };
+    let unavailable = |why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bus.unavailable", why);
+    let Extension(ConnectInfo(peer)) = peer.ok_or_else(refused)?;
+    let Json(request) = body?;
+    if request.node != caller.node {
+        return Err(refused());
+    }
+    let certified = bus_link::certify(&state, &request, peer.ip(), Utc::now())
+        .await
+        .map_err(|error| match error {
+            CertifyError::Refused => refused(),
+            CertifyError::KeyInvalid(why) => ApiError::validation("public_key", why),
+            CertifyError::NoBus => unavailable("The fleet runs no message bus."),
+            CertifyError::Failed(why) => {
+                tracing::error!(node = %caller.node, %why, "a node got no certificate for the message bus");
+                unavailable("The Hub cannot certify the node now.")
+            }
+        })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], data(certified)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2126,6 +2174,139 @@ mod tests {
             assert!(stored.agent, "{name}");
             assert!(stored.nats_key.is_some(), "{name}");
         }
+    }
+
+    /// Only the node at its own address, with the key the Hub has for it now, gets a certificate, and the Hub signs the
+    /// answer for it.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_is_certified_at_its_own_address_with_its_own_key(app: Application) {
+        use orbit_hub_test_support::HubRequests as _;
+        use orbit_proto::node_key::{Certified, Certify, NodeKey};
+
+        const TLS_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEASJytGEMvX0FpQ4KB4dGON1fcpbncHlQ2+cDStE1ILNU=\n-----END PUBLIC KEY-----\n";
+        let (key, stranger) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
+        for (name, address, own) in [
+            ("beast", "10.44.0.5", &key),
+            ("other", "10.44.0.6", &stranger),
+        ] {
+            let now = chrono::Utc::now();
+            crate::db::insert_node(name, address, &[], now)
+                .await
+                .unwrap();
+            crate::db::access::set_address(name, Some(address))
+                .await
+                .unwrap();
+            crate::db::set_nats_key(name, &own.public()).await.unwrap();
+        }
+        let ask = async |request: &Certify, peer: u8| {
+            let request = serde_json::to_value(request).unwrap();
+            let asked = app
+                .post("/api/v1/nodes/bus-certificate")
+                .with_ip([10, 44, 0, peer])
+                .json(request);
+            let answer = asked.await;
+            let kept = answer.headers().get("cache-control").cloned();
+            (answer.status().as_u16(), answer.json(), kept)
+        };
+        let now = chrono::Utc::now().timestamp();
+        let own = Certify::sign(&key, "beast", TLS_KEY, now);
+
+        let (status, body, _) = ask(&own, 5).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (503, Some("bus.unavailable"))
+        );
+        assert_eq!(
+            crate::db::bus_access::certified_at("beast").await.unwrap(),
+            None
+        );
+        crate::db::set_role("other", "bus", "active", chrono::Utc::now())
+            .await
+            .unwrap();
+
+        let changed = |change: fn(&mut Certify)| {
+            let mut other = own.clone();
+            change(&mut other);
+            other
+        };
+        let refused = [
+            ("another node's address", own.clone(), 6),
+            (
+                "another node's name",
+                Certify::sign(&key, "other", TLS_KEY, now),
+                5,
+            ),
+            (
+                "another node's name and address",
+                Certify::sign(&key, "other", TLS_KEY, now),
+                6,
+            ),
+            (
+                "another key",
+                Certify::sign(&stranger, "beast", TLS_KEY, now),
+                5,
+            ),
+            (
+                "an old request",
+                Certify::sign(&key, "beast", TLS_KEY, now - 3600),
+                5,
+            ),
+            (
+                "an unknown node",
+                Certify::sign(&key, "nobody", TLS_KEY, now),
+                5,
+            ),
+            ("another TLS key", changed(|r| r.public_key.push('\n')), 5),
+            ("another time", changed(|r| r.issued_at += 1), 5),
+            ("no signature", changed(|r| r.signature.clear()), 5),
+        ];
+        for (what, request, peer) in refused {
+            let (status, body, _) = ask(&request, peer).await;
+            assert_eq!(status, 403, "{what}: {body}");
+            assert_eq!(body["error"]["code"], "node.certificate_refused", "{what}");
+        }
+        let (status, body, _) = ask(&own, 99).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (403, Some("peer.identity_unknown"))
+        );
+        let garbled = Certify::sign(&key, "beast", "no key", now);
+        let (status, body, _) = ask(&garbled, 5).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (422, Some("validation.failed"))
+        );
+
+        let (status, body, kept) = ask(&own, 5).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(kept.unwrap(), "no-store");
+        let hub = crate::db::hub_key::public_key().await.unwrap();
+        let hub = orbit_proto::bulk::parse_hub_key(&hub).unwrap();
+        let certified: Certified = serde_json::from_value(body["data"].clone()).unwrap();
+        assert!(certified.verify(&hub, &own, now));
+        assert!(!certified.verify(&hub, &Certify::sign(&key, "other", TLS_KEY, now), now));
+        assert_eq!(certified.endpoints, ["quic://10.44.0.6:4470"]);
+        assert!(
+            crate::db::bus_access::certified_at("beast")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The former key, a revoked one and a removed node.
+        crate::db::set_nats_key("beast", &NodeKey::generate().unwrap().public())
+            .await
+            .unwrap();
+        assert_eq!(ask(&own, 5).await.0, 403);
+        crate::db::set_nats_key("beast", &key.public())
+            .await
+            .unwrap();
+        assert_eq!(ask(&own, 5).await.0, 200);
+        crate::db::revoke_unjoined_node("beast").await.unwrap();
+        assert_eq!(ask(&own, 5).await.0, 403);
+        crate::db::node_removal::delete("beast", true)
+            .await
+            .unwrap();
+        assert_eq!(ask(&own, 5).await.0, 403);
     }
 
     #[laravel::test(app = crate::app::testing)]

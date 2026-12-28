@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 
 import yaml
@@ -464,6 +465,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("nats", self.jobs[job]["needs"], job)
         self.assertTrue((ROOT / ".github/workflows/warm-rust-cache.yml").is_file())
 
+    @staticmethod
+    def release_dependencies(manifest):
+        """The packages a manifest's own build compiles, on any target and under any alias: all but its
+        dev-dependencies."""
+        found = set()
+        for table in (manifest, *manifest.get("target", {}).values()):
+            for kind in ("dependencies", "build-dependencies", "build_dependencies"):
+                for alias, declared in table.get(kind, {}).items():
+                    found.add(declared.get("package", alias) if isinstance(declared, dict) else alias)
+        return found
+
+    def test_only_a_dev_dependency_is_no_release_dependency(self):
+        for manifest in ('[dependencies]\norbit-bus.workspace = true\n', '[build-dependencies]\norbit-bus = "1"\n',
+                         '[dependencies]\nserver = { package = "orbit-bus", path = "../orbit-bus" }\n',
+                         "[target.'cfg(unix)'.dependencies]\norbit-bus = { path = \"../orbit-bus\" }\n",
+                         '[dependencies.orbit-bus]\npath = "../orbit-bus"\n'):
+            with self.subTest(manifest):
+                self.assertIn("orbit-bus", self.release_dependencies(tomllib.loads(manifest)))
+        self.assertEqual(self.release_dependencies(tomllib.loads('[dev-dependencies]\norbit-bus = "1"\n')), set())
+
     def test_a_build_commit_is_read_only_by_the_crate_of_the_binary_it_stamps(self):
         """Cargo rebuilds a crate when a variable it reads at compile time changes, and every crate that depends on
         it. The release build stamps another commit each time, so a read below the binary's own crate would rebuild
@@ -479,10 +500,11 @@ class WorkflowTests(unittest.TestCase):
             readers = {path.relative_to(ROOT).as_posix() for path, text in sources.items() if variable in text}
             self.assertTrue(readers, variable)
             self.assertEqual({path for path in readers if not path.startswith(f"{folder}/")}, set(), variable)
-            # Nothing depends on that crate, so nothing else is rebuilt with it.
+            # Nothing a release builds depends on that crate, so nothing else is rebuilt with it. A crate's tests may run
+            # the server (`contracts/check_boundaries.py`): a release build compiles no dev-dependency.
             package = re.search(r'^name = "([^"]+)"', (ROOT / folder / "Cargo.toml").read_text(), re.M)[1]
             dependents = {path.relative_to(ROOT).as_posix() for path, text in manifests.items()
-                          if re.search(rf'^{re.escape(package)}\s*=', text, re.M)}
+                          if package in self.release_dependencies(tomllib.loads(text))}
             self.assertEqual(dependents, set(), variable)
 
     def test_the_warm_linux_release_build_restores_and_seals_its_source_times(self):

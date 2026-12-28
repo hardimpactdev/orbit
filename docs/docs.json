@@ -172,6 +172,7 @@
               "api/node/list",
               "api/node/add",
               "api/node/self-enroll",
+              "api/node/bus-certificate",
               "api/node/show",
               "api/node/doctor",
               "api/node/update",

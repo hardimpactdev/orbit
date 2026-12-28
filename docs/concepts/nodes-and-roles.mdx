@@ -138,7 +138,7 @@ A **role** is a named responsibility assigned to a node. A single machine can ho
 | `vpn` | Runs the fleet's [WireGuard hub and private DNS](/concepts/vpn). Installs no package: the node agent drives the kernel's WireGuard over netlink and carries out hub and peer convergence (Hub VPN endpoints are being built). |
 | `ingress` | Runs the public edge web proxy for [Routes](/concepts/routes). |
 | `nats` | Owns the fleet's NATS/JetStream broker. This is the singleton, immutable broker role. Its protected ports are client NATS, agent NATS and the control-plane NATS WebSocket. Holding the role records broker ownership only. It installs no software and moves no broker. Broker installation, adoption and relocation come in later work, so the broker keeps running where it runs today, next to the Hub. |
-| `bus` | Runs the fleet's message bus, `orbit-bus.service`, on the node's WireGuard address at `4470/udp`. At most one node holds it. Orbit doesn't send anything over it yet: it runs idle beside the NATS broker. |
+| `bus` | Runs the fleet's message bus, `orbit-bus.service`, on the node's WireGuard address at `4470/udp`. At most one node holds it. The Hub connects to it by itself, whenever it starts and wherever it moves, and tells it who may connect. Orbit doesn't send anything else over it yet: NATS serves the whole fleet, also while the bus is down. For a bus that no node holds the role for, set `ORBIT_BUS_ENDPOINT` on the Hub to `quic://<WireGuard address>:<port>`. |
 
 Manage roles on an existing node with:
 

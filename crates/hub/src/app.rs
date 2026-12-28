@@ -533,6 +533,8 @@ pub fn serve(
                         tracing::error!(%err, "progress listener ended");
                     }
                 });
+                // Beside NATS, which serves the fleet with or without it: it never holds up or ends a start of the Hub.
+                laravel::task::spawn(orbit_hub_core::bus_link::follow((*state).clone()));
                 // Record events only inform clients; a lost publisher loses no state.
                 laravel::task::spawn(crate::realtime::run((*state).clone()));
                 tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
@@ -711,7 +713,9 @@ async fn route_deployment_webhook(signal: GitHubWebhookSignal) -> api::ApiResult
 }
 
 pub(crate) fn with_realtime_access_hook(mut state: AppState) -> AppState {
-    Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(crate::nats_auth::AccessRemoval));
+    let hooks = Arc::make_mut(&mut state.access_hooks);
+    hooks.insert(0, Arc::new(crate::nats_auth::AccessRemoval));
+    hooks.insert(1, Arc::new(orbit_hub_core::bus_link::AccessRemoval));
     state
 }
 

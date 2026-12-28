@@ -120,7 +120,7 @@ export const catalog: Record<Topology, Proof[]> = {
     {
       test: "realtime/broker",
       chart: "realtime/auth",
-      covers: ["realtime/show", "node/role-relocate", "operation/show"],
+      covers: ["realtime/show", "node/bus-certificate", "node/role-relocate", "operation/show"],
       seconds: 40,
     },
   ],

@@ -28,6 +28,8 @@ pub mod instance_caller;
 pub struct Caller {
     pub node: String,
     pub idempotency_scope: String,
+    /// Which machine asked, as the message bus counts it: a ticket is only for the one that had the address then.
+    pub generation: orbit_bus_proto::directory::Generation,
 }
 
 impl From<&Caller> for orbit_extension::Caller {
@@ -313,10 +315,16 @@ pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
     if ip.is_unspecified() {
         return Ok(None);
     }
-    Ok(adb::node_at(&ip.to_string()).await?.map(|peer| Caller {
+    let address = ip.to_string();
+    Ok(adb::node_at(&address).await?.map(|peer| Caller {
+        generation: db::bus_access::machine_generation(
+            peer.wireguard_public_key.as_deref(),
+            Some(&address),
+            &peer.created_at,
+        ),
         node: peer.name,
         // A rename keeps the same scope. A new node at this address starts a new scope.
-        idempotency_scope: format!("{ip} {}", peer.created_at),
+        idempotency_scope: format!("{address} {}", peer.created_at),
     }))
 }
 
@@ -591,7 +599,7 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         {
             Scope::Peer
         }
-        "nodes/whoami/enroll" if *method == Method::POST => Scope::Peer,
+        "nodes/whoami/enroll" | "nodes/bus-certificate" if *method == Method::POST => Scope::Peer,
         collection
             if matches!(*method, Method::GET | Method::HEAD)
                 && COLLECTIONS.contains(&collection) =>
@@ -917,14 +925,15 @@ pub trait AccessRemovalHook: Send + Sync {
 pub type RevokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), Vec<RevokeFailure>>> + Send + 'a>>;
 
-/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the NATS server, or a Mac host's Remote
-/// Control routes.
+/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the NATS server, the message
+/// bus, or a Mac host's Remote Control routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevokeTargetKind {
     ConnHost,
     ConnInstance,
     Nats,
+    Bus,
     RemoteControl,
 }
 
@@ -973,6 +982,9 @@ impl RevokeFailure {
             (K::Nats, C::Unreachable) => "The NATS server could not be reached.",
             (K::Nats, C::Rejected) => "The NATS server refused to end the connections.",
             (K::Nats, C::Timeout) => "The NATS server did not end the connections in time.",
+            (K::Bus, C::Unreachable) => "The message bus could not be reached.",
+            (K::Bus, C::Rejected) => "The message bus refused to end the connections.",
+            (K::Bus, C::Timeout) => "The message bus did not end the connections in time.",
             (K::RemoteControl, C::Unreachable) => {
                 "The Mac host's Remote Control could not be reached."
             }

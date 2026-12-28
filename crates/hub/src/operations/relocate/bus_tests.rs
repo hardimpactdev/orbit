@@ -146,8 +146,15 @@ fn orders(s: &TestState) -> Vec<String> {
 async fn the_target_starts_then_takes_the_role_and_the_source_stops(app: Application) {
     let s = state(&app).await;
     fleet(&s, "src").await;
+    let (now, bus) = (Utc::now(), "quic://10.44.0.2:4470".parse().unwrap());
+    let end = now.timestamp() + 900;
+    db::bus_access::ticketed("dst", &bus, &[7; 16], end, now)
+        .await
+        .unwrap();
     let done = relocate(&s, "src").await;
     assert_eq!(done["status"], "succeeded", "{done}");
+    let left = db::bus_access::ticketed_at("dst", now).await.unwrap();
+    assert!(left.is_empty(), "the source's bus stopped: {left:?}");
     assert_eq!(orders(&s), ["dst role.add", "src role.remove"]);
     assert_eq!(holders().await, active("dst"));
     assert!(

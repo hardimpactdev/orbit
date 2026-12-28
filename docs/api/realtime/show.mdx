@@ -13,6 +13,7 @@ description: "Show the NATS WebSocket URL, subject, and event types for subscrib
   - `url`: NATS WebSocket URL for clients from `ORBIT_REALTIME_URL` (for example `wss://hub.orbit:4223`), or `null` when `ORBIT_REALTIME_URL` is not configured on the Hub.
   - `subject`: NATS wildcard subject to subscribe to (`<prefix>.events.>`, default `orbit.events.>`).
   - `events`: list of event types the Hub publishes (`node.created`, `node.updated`, `node.deleted`, `instance.created`, `instance.updated`, `instance.deleted`, `route.created`, `route.updated`, `route.deleted`, `process.created`, `process.updated`, `process.deleted`, `schedule.created`, `schedule.updated`, `schedule.deleted`, `operation.created`, `operation.updated`, `activity.created`). Each event arrives on `<prefix>.events.<type>`.
+  - `bus`: the message bus that comes after NATS, as `endpoints` (such as `quic://10.6.0.1:4470`), `root` (the Fleet Root CA certificate, PEM) and `subject` (`conn.events`). It is `null` unless the Hub is connected to the bus and the bus holds the list of who may connect. The other fields never depend on it.
 - **Subscribing**: Before connecting or reconnecting over WebSocket, call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute peer-bound scoped NATS WebSocket grant, pass that token as the NATS `token`, and subscribe to `subject`. Browser WebSocket clients are never admitted by WireGuard IP alone. There is no replay: reload lists over HTTP after a reconnect. See [Live events](/concepts/live-events).
 
 ## Flow

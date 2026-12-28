@@ -869,6 +869,7 @@ mod tests {
         let answers = [
             "replay_grant",
             "grant",
+            "ticket_grant",
             "cursor_unavailable",
             "replay_unavailable",
         ]
@@ -897,6 +898,11 @@ mod tests {
             panic!("the plain grant decodes");
         };
         assert!(fleet.replay.is_none() && fleet.token == "fixture-token");
+        // A Hub beside a message bus adds a ticket for it, which this client does not use.
+        let Ok(ticketed) = get_grant(&transport, None, None).await else {
+            panic!("the grant with a bus ticket decodes");
+        };
+        assert_eq!(ticketed.token, fleet.token);
         assert!(matches!(
             get_grant(&transport, Some(1), Some(41)).await,
             Err(GrantError::CursorUnavailable)

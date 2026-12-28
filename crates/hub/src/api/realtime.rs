@@ -1,6 +1,8 @@
-//! Discovery and peer-bound WebSocket grants for Hub record events.
+//! Discovery and peer-bound WebSocket grants for Hub record events. While the fleet moves from NATS to the message bus both
+//! name the bus too, but only while it can be used: NATS answers every client, with or without it.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::{
     Extension,
@@ -9,7 +11,11 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::{container::Inject, http::Request};
+use orbit_bus_proto::{Id, fleet, ticket::Claims};
+use orbit_hub_core::bus_link;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -20,6 +26,8 @@ use crate::{extensions, realtime};
 use realtime::replay;
 
 const AUTH_PATH: &str = "/realtime/auth";
+/// How long a grant may take longer for its ticket for the message bus. The app asks again well before the grant ends.
+const TICKET_WAIT: Duration = Duration::from_secs(2);
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("realtime:show", "/realtime", show);
@@ -52,7 +60,18 @@ async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
         },
         "auth_endpoint": format!("/api/v1{AUTH_PATH}"),
         "events": events,
+        "bus": bus(&state).await,
     })))
+}
+
+/// Where the message bus is and what to hear on it, or null while it cannot be used.
+async fn bus(state: &AppState) -> Option<serde_json::Value> {
+    let bus = bus_link::usable(state).await?;
+    Some(json!({
+        "endpoints": [bus.endpoint.to_string()],
+        "root": bus.root,
+        "subject": fleet::CONN_EVENTS,
+    }))
 }
 
 #[derive(Default, Deserialize)]
@@ -112,11 +131,12 @@ async fn authenticate(
     } else {
         (None, None)
     };
+    let now = chrono::Utc::now().timestamp();
     let (token, expires_at) = state.nats_keys.mint_realtime_grant(
         &caller.node,
         peer.ip(),
         &state.subject_prefix,
-        chrono::Utc::now().timestamp(),
+        now,
         input.profile,
         replay_id,
     );
@@ -124,7 +144,75 @@ async fn authenticate(
     if let Some(replay) = replay {
         grant["replay"] = json!(replay);
     }
+    let signed = tokio::time::timeout(TICKET_WAIT, ticket(&state, &caller, now, expires_at)).await;
+    match signed.unwrap_or(Err("it took too long".into())) {
+        Ok(Some(ticket)) => grant["ticket"] = json!(ticket),
+        Ok(None) => {}
+        // Nothing of the ticket is in the reason.
+        Err(why) => {
+            tracing::warn!(node = %caller.node, %why, "a realtime grant has no ticket for the message bus");
+        }
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], data(grant)).into_response())
+}
+
+/// Signs the caller a ticket for the message bus that ends with its grant, or none while the bus cannot be used or does not
+/// know this machine. The bus lets it in as the caller's node, and only while that node may read the Hub: a node access
+/// grant that ends cuts the app off, however long its ticket still counts.
+///
+/// The machine that asked may lose the node's identity to another one at any moment. The ticket names the machine that had it
+/// when the request came in, so it counts for no other, and for nobody once the records name another. This only looks whether
+/// a change of the node's access runs, and never holds one up: NATS refuses the node's connections as long as one is held.
+async fn ticket(
+    state: &AppState,
+    caller: &Caller,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Option<String>, String> {
+    let Some(bus) = bus_link::usable(state).await else {
+        return Ok(None);
+    };
+    let access_key = crate::locks::Locks::node_access_key(&caller.node);
+    if state.locks.held(&access_key) {
+        return Ok(None);
+    }
+    let access = &state.bus_access;
+    let read = |error: laravel::Error| error.to_string();
+    let user = access.user(&caller.node).await.map_err(read)?;
+    let Some(user) = user.filter(|now| now.machine == caller.generation) else {
+        return Ok(None);
+    };
+    let generation = user.tickets(&bus.endpoint);
+    // Until the VPN hub took a new key, the machine with the former one still comes from the node's address.
+    let peers = crate::vpn::peers_confirmed(state)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    if !peers
+        || !access
+            .admits(&bus.endpoint, &caller.node, &generation)
+            .await
+    {
+        return Ok(None);
+    }
+    // First the note, then a last look: a revocation that began meanwhile either finds the note, or is seen here.
+    let now = chrono::Utc::now();
+    crate::db::bus_access::ticketed(&caller.node, &bus.endpoint, &generation, expires_at, now)
+        .await
+        .map_err(read)?;
+    if access.user(&caller.node).await.map_err(read)? != Some(user) {
+        return Ok(None);
+    }
+    let claims = Claims {
+        id: Id(*uuid::Uuid::new_v4().as_bytes()),
+        user: caller.node.clone(),
+        generation,
+        issued_at,
+        expires_at,
+    };
+    let key = crate::db::hub_key::signing_key()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Some(URL_SAFE_NO_PAD.encode(claims.sign(&key))))
 }
 
 #[cfg(test)]

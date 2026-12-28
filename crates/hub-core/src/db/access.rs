@@ -10,18 +10,21 @@ use crate::realtime::{self, Record};
 pub struct Peer {
     pub name: String,
     pub created_at: String,
+    pub wireguard_public_key: Option<String>,
 }
 
 /// The node whose WireGuard address is `address`, if any.
 pub async fn node_at(address: &str) -> Result<Option<Peer>> {
-    let row = sql("SELECT name, created_at FROM nodes WHERE wireguard_ip = ?1")?
-        .bind(address)
-        .select_one()
-        .await?;
+    let row =
+        sql("SELECT name, created_at, wireguard_public_key FROM nodes WHERE wireguard_ip = ?1")?
+            .bind(address)
+            .select_one()
+            .await?;
     row.map(|row| {
         Ok(Peer {
             name: row.try_get(0)?,
             created_at: row.try_get(1)?,
+            wireguard_public_key: row.try_get(2)?,
         })
     })
     .transpose()
@@ -110,6 +113,7 @@ pub async fn add_grant(consumer: &str, serving: &str, now: DateTime<Utc>) -> Res
     .bind(ts(now))
     .update()
     .await?;
+    super::bus_access::changed().await?;
     Ok(added > 0)
 }
 
@@ -120,6 +124,7 @@ pub async fn remove_grant(consumer: &str, serving: &str) -> Result<bool> {
         .bind(serving)
         .delete()
         .await?;
+    super::bus_access::changed().await?;
     Ok(removed > 0)
 }
 
@@ -129,7 +134,7 @@ pub async fn remove_node_grants(node: &str) -> Result<()> {
         .bind(node)
         .statement()
         .await?;
-    Ok(())
+    super::bus_access::changed().await
 }
 
 /// The nodes `node` holds a grant to (`can_access`) and the nodes that hold one to it (`accessible_by`), by name.

@@ -23,10 +23,15 @@ sequenceDiagram
     %%> What it does:
     %%> - builds `url` from `ORBIT_REALTIME_URL` (`null` if unset), `subject` as `<prefix>.events.>` (default `orbit.events.>`), and the list of 24 event types (including `tool.created`, `tool.updated`, and `tool.deleted`)
     %%> - holds no secrets
+    Note over G: Look whether the message bus can be used
+    %%> What it does:
+    %%> - `bus` holds `endpoints`, `root` (the Fleet Root CA certificate, PEM) and `subject` (`conn.events`), only while the Hub is connected to the bus the records name and that bus holds the list of who may connect
+    %%> - `bus` is `null` when no node holds the `bus` role and `ORBIT_BUS_ENDPOINT` is unset, while the bus is down, while it did not confirm a change of that list, while it still runs under a Fleet Root CA that was replaced, and once its certificate ended
+    %%> - reads what the Hub's background link knows: it never waits for the bus, and the other fields never depend on it
     %%> Not included:
     %%> - no database write, no node contact, no Operation, no NATS order
     %% deviation: returns data with url, subject and events[] — clients mint a 15-minute grant via POST /api/v1/realtime/auth before connecting
-    G-->>C: 200 Realtime<br/>url · subject · events[]
+    G-->>C: 200 Realtime<br/>url · subject · events[] · bus
     %%> Result:
     %%> - client calls `POST /api/v1/realtime/auth` for a 15-minute scoped NATS WebSocket grant, connects to `url` with that `token`, and subscribes to `subject`
   else refused

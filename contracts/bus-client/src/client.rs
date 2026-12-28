@@ -74,6 +74,9 @@ pub struct Connected {
     pub bus_id: String,
     /// Who the bus takes the client for.
     pub principal: Principal,
+    /// The certificate the bus server proved itself with, DER. It counted when this connection began. The connection goes on
+    /// after the certificate's end, and nobody new gets in then.
+    pub server_certificate: Vec<u8>,
 }
 
 /// The client's state.
@@ -727,6 +730,7 @@ impl Shared {
             let ended = match timeout(CONNECT, attempt).await {
                 Ok(Ok((session, welcome, control))) => {
                     pause = FIRST_PAUSE;
+                    let server_certificate = session.link.peer_certificate().unwrap_or_default();
                     self.hub.send_replace(welcome.hub);
                     self.session.send_replace(Some(session.clone()));
                     self.status.send_modify(|status| {
@@ -735,6 +739,7 @@ impl Shared {
                             connection_id: welcome.connection_id,
                             bus_id: welcome.bus_id,
                             principal: welcome.principal,
+                            server_certificate,
                         });
                     });
                     before = true;

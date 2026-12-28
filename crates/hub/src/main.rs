@@ -36,6 +36,8 @@ use orbit_hub_projects::github;
 mod mcp;
 mod node_maintenance;
 use orbit_hub_core::bulk;
+#[cfg(test)]
+use orbit_hub_core::bus_link;
 use orbit_hub_core::nats_auth;
 use orbit_hub_core::nats_config;
 use orbit_hub_core::objects;
@@ -60,6 +62,9 @@ use orbit_hub_websockets::websocket_apps;
 #[cfg(test)]
 #[path = "../tests/support/analytics.rs"]
 mod analytics_tests;
+#[cfg(test)]
+#[path = "../../hub-core/tests/support/live_bus.rs"]
+mod live_bus;
 #[cfg(test)]
 #[path = "../tests/support/metrics.rs"]
 mod metrics_tests;

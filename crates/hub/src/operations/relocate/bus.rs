@@ -13,7 +13,7 @@
 //! ([`restore_source`]). A new request starts from the beginning.
 
 use futures::future::BoxFuture;
-use orbit_hub_core::bus_role;
+use orbit_hub_core::{bus_link, bus_role};
 use orbit_proto::{BUS_ROLE, action, server_binary::Server};
 use serde_json::{Map, Value, json};
 
@@ -120,6 +120,9 @@ async fn stop_source(m: &Movement) -> Result<(), JobError> {
         orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
         out
     };
+    bus_link::stopped(&m.from)
+        .await
+        .map_err(|error| error.to_string())?;
     record_step(STOPPED, &out).await?;
     Ok(())
 }

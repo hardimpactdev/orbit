@@ -10,6 +10,7 @@ name = "orbit-hub"
 path = "src/main.rs"
 
 [dependencies]
+orbit-bus-proto = { workspace = true, features = ["authority"] }
 orbit-hub-core = { path = "../hub-core" }
 orbit-hub-routes = { path = "../hub-routes" }
 orbit-hub-processes = { path = "../hub-processes" }
@@ -78,6 +79,9 @@ uuid.workspace = true
 orbit-broker-handoff = { path = "../broker-handoff" }
 
 [dev-dependencies]
+# A real message bus in the tests' own process, and its clients.
+orbit-bus = { path = "../orbit-bus" }
+orbit-bus-client.workspace = true
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 # The Orbit Agent library the scale set, Conn relay, interactive task and dependency tests drive.

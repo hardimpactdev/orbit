@@ -8,7 +8,7 @@ use laravel::{container::Inject, http::middleware::Timeout};
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data, nodes::find_node};
-use crate::{AppState, access, db::access as adb};
+use crate::{AppState, access, bus_link, db::access as adb};
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.put("node:access:add", "/nodes/{node}/access/{consumer}", add);
@@ -41,6 +41,10 @@ async fn add(
         Ok(adb::add_grant(&consumer, &serving, Utc::now()).await?)
     })
     .await?;
+    if state.is_serving_node(&serving) {
+        // The consumer's person may hear the Hub over the bus from now on.
+        bus_link::changed(&state, "a grant to the Hub").await;
+    }
     Ok(data(json!({
         "consumer_node": {"name": consumer},
         "serving_node": {"name": serving},

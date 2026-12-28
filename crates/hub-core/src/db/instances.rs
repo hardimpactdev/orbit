@@ -2631,6 +2631,7 @@ mod unit_tests {
         let caller = Caller {
             node: "caller".into(),
             idempotency_scope: "caller".into(),
+            generation: Default::default(),
         };
         db::access::add_grant("caller", "web", now).await.unwrap();
         assert_eq!(
