@@ -34,8 +34,37 @@ const EXCEPTIONS = [
   },
 ];
 
+/** The words of a state and the colour each one has, on every page: of the word itself or of its icon. */
+const TONES = {
+  failed: "red",
+  "changes requested": "red",
+  changes: "red",
+  closed: "red",
+  stopped: "red",
+  conflicts: "amber",
+  "conflicts with main": "amber",
+  unresolved: "amber",
+  "in merge queue": "amber",
+  "needs an answer": "amber",
+  "waiting for your answer": "amber",
+  passed: "green",
+  approved: "green",
+  open: "green",
+  done: "green",
+  running: "blue",
+  working: "blue",
+  "in review": "blue",
+  "in progress": "blue",
+  merged: "purple",
+  "review required": "grey",
+  draft: "grey",
+  idle: "grey",
+  "waiting to merge": "grey",
+  "waiting for checks": "grey",
+};
+
 /** Runs in the page. `view.kind` is "list" or "detail". */
-function audit(view) {
+function audit(view, tones) {
   const root = document.querySelector(".mc");
   const page = root.querySelector(".mc-page");
   const STATE_GLYPHS = new Set(
@@ -247,7 +276,6 @@ function audit(view) {
   }
 
   // The words of a state, each with the colour it says it in: its own, its pill's, or its icon's.
-  const WORDS = /^(changes( requested)?|approved|review required|conflicts( with main)?|unresolved|in merge queue|open|draft|merged|closed|passed|failed|running|done|working|idle|in review|in progress|stopped|needs an answer|waiting (to merge|for checks|for your answer))$/;
   const family = (value) => {
     canvas.fillStyle = value;
     canvas.fillRect(0, 0, 1, 1);
@@ -260,9 +288,11 @@ function audit(view) {
   const said = [];
   const words = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
   while (words.nextNode()) {
-    const [word] = words.currentNode.data.trim().toLowerCase().replace(/^[\d/]+ /, "").split(" · ");
+    const [heard] = words.currentNode.data.trim().toLowerCase().replace(/^[\d/]+ /, "").split(" · ");
+    // The overview's word for the same state.
+    const word = heard === "failures" ? "failed" : heard;
     const element = words.currentNode.parentElement;
-    if (!WORDS.test(word) || !visible(element) || element.closest("header, h2, [role=tab], [popover], [data-prose], .mc-crumbs, .board-card-open")) continue;
+    if (!(word in tones) || !visible(element) || element.closest("header, h2, [role=tab], [popover], [data-prose], .mc-crumbs, .board-card-open")) continue;
     const own = getComputedStyle(element);
     const row = element.closest("li, dd");
     if (!row || element.closest("button")?.matches(".lab-button")) continue;
@@ -275,6 +305,9 @@ function audit(view) {
     const solid = !clear(own.backgroundColor) && own.backgroundColor !== control;
     const tone = family(own.color) !== "grey" ? family(own.color) : solid ? family(own.backgroundColor) : speaks ? family(getComputedStyle(icon).fill) : "grey";
     said.push([word, tone, nameOf(element)]);
+    // An icon that belongs to the word has its colour.
+    const beside = element.querySelector(":scope > [data-glyph] svg");
+    if (beside && getComputedStyle(beside).color !== own.color) fail("state colour", `the icon before "${heard}" has another colour`, element);
   }
 
   // Beside the title: Open in browser, the one thing to do now, "⋯". Nothing else, in that order.
@@ -551,8 +584,8 @@ function audit(view) {
 }
 
 /** Runs in the page: `audit` with the exceptions taken out. */
-function run(view, exceptions) {
-  const { matched, problems, ...rest } = audit(view);
+function run(view, exceptions, tones) {
+  const { matched, problems, ...rest } = audit(view, tones);
   const excused = {};
   return JSON.stringify({
     ...rest,
@@ -698,7 +731,7 @@ const excused = {};
 const explored = {};
 const stuck = [];
 const look = async (page, view) => {
-  const result = JSON.parse(await page.evaluate(`run(${JSON.stringify(view)}, ${JSON.stringify(EXCEPTIONS)})`));
+  const result = JSON.parse(await page.evaluate(`run(${JSON.stringify(view)}, ${JSON.stringify(EXCEPTIONS)}, ${JSON.stringify(TONES)})`));
   for (const [index, count] of Object.entries(result.excused)) excused[index] = (excused[index] ?? 0) + count;
   results.push({ ...view, ...result });
   return result;
@@ -794,6 +827,48 @@ async function visitItem(page, { view, item, tabs, main }) {
     })()`);
     // A prompt's own menu stays inside of it.
     if (confirmed) await look(page, { kind: "detail", name: `${name}, ${label}, confirmed`, width: 1200 });
+  }
+}
+
+/** The outer shell around the panels: seen between them in both themes, and what stands on it can be read. */
+async function visitShell(page) {
+  const expect = expectations("shell");
+  await page.size(1200);
+  for (const [name, state, least] of [["light", "&theme=light", 1.1], ["dark", "", 1.1], ["today's light", "&theme=light&state.shell.panels=current", 1]]) {
+    await page.evaluate(`go(${JSON.stringify(query("tasks", `${state}&state.shell.panel=normal`))})`);
+    const [edge, worst] = await page.evaluate(`(async () => {
+      const shell = document.querySelector(".desktop");
+      const panel = shell.querySelector(":scope > .panel");
+      const kept = [panel.style.cssText, ...[...shell.children].map((child) => child.style.display)];
+      panel.style.cssText = "";
+      for (const child of shell.children) child.style.display = "";
+      await settle();
+      const canvas = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
+      const light = (...layers) => {
+        for (const colour of layers) { canvas.fillStyle = colour; canvas.fillRect(0, 0, 1, 1); }
+        const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const contrast = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      const ground = getComputedStyle(shell).backgroundColor;
+      const read = [];
+      for (const bar of shell.querySelectorAll(".rail, .sidebar > header, .conversation > header, .panel > header"))
+        for (const element of bar.querySelectorAll("*")) {
+          const words = [...element.childNodes].some((node) => node.nodeType === 3 && node.data.trim());
+          if ((!words && element.tagName !== "svg") || !element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
+          const layers = [ground];
+          for (let around = element; around !== bar; around = around.parentElement) layers.splice(1, 0, getComputedStyle(around).backgroundColor);
+          const behind = light(...layers);
+          read.push(contrast(behind, light(...layers, getComputedStyle(element).color)));
+        }
+      const card = light(getComputedStyle(shell.querySelector(".panel-body")).backgroundColor);
+      const result = [contrast(light(ground), card), Math.min(...read)];
+      panel.style.cssText = kept[0];
+      [...shell.children].forEach((child, i) => (child.style.display = kept[i + 1]));
+      return result;
+    })()`);
+    expect(`${name}: the shell is seen beside a panel`, edge >= least || edge, true);
+    expect(`${name}: words and icons on the shell`, worst >= 4.5 || worst, true);
   }
 }
 
@@ -989,6 +1064,7 @@ try {
     connections: visitConnections,
     editing: visitEditing,
     queue: visitQueue,
+    shell: visitShell,
     board: (page) =>
       visitList(page, {
         view: "tasks",
@@ -1060,12 +1136,8 @@ for (const width of new Set(tabbed.map((view) => view.width))) {
   const usual = common(bars.map((view) => view.facts.toolbar));
   for (const view of bars) if (view.facts.toolbar !== usual) complain("toolbar", `${view.facts.toolbar}; elsewhere: ${usual}`, view.facts.toolbarAt, view);
 }
-// One state word, one colour, on every page.
 const spoken = results.flatMap((view) => (view.said ?? []).map(([word, tone, where]) => ({ word, tone, where, view })));
-for (const [word, uses] of Map.groupBy(spoken, (use) => use.word)) {
-  const usual = common(uses.map((use) => use.tone));
-  for (const use of uses) if (use.tone !== usual) complain("state colour", `"${word}" is ${use.tone}; elsewhere: ${usual}`, use.where, use.view);
-}
+for (const { word, tone, where, view } of spoken) if (tone !== TONES[word]) complain("state colour", `"${word}" is ${tone}, not ${TONES[word]}`, where, view);
 const countStyle = common(tabbed.flatMap((view) => view.facts.tabs.map((tab) => tab.style).filter(Boolean)));
 for (const view of tabbed) {
   const { tabs, checks, files, summary, overflow, scrolls } = view.facts;

@@ -92,12 +92,24 @@ textarea:focus-visible {
 .desktop[data-theme="light"] {
   --bg: color-mix(in oklab, var(--native-sidebar) 40%, var(--native-canvas));
   --chrome: var(--native-sidebar);
-  --side: color-mix(in srgb, var(--bg) 76%, var(--chrome));
+  --side: color-mix(in srgb, var(--bg) 76%, var(--native-sidebar));
   --line: rgb(0 0 0/0.08);
   --raised: var(--native-surface);
   --selected: rgb(0 0 0/0.05);
   --hover: rgb(0 0 0/0.03);
   color-scheme: light;
+}
+/* Separate cards need an outer shell that is seen between them: #eeeeee behind #fbfbfb cards. Muted
+   text and icons that stand on it are darker, #64646d, to keep 4.5:1. */
+.desktop[data-theme="light"][data-panels="separate"] {
+  --chrome: color-mix(in oklab, var(--native-sidebar) 95%, var(--ink));
+}
+.desktop[data-theme="light"][data-panels="separate"]
+  :is(.rail, .sidebar > header, .conversation > header, .panel > header, .settings-modal > header) {
+  --muted: color-mix(in oklab, var(--native-textMuted) 92%, #000);
+}
+.desktop[data-theme="light"][data-panels="separate"] :is(.rail, header) .menu {
+  --muted: var(--native-textMuted);
 }
 .desktop[data-panel="true"] {
   grid-template-columns: var(--rail) calc(var(--side-col) + var(--panel-gap)) minmax(0, 1fr) var(--dock);

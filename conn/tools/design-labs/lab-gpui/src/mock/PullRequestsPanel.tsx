@@ -128,6 +128,7 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
       node: (
         <span
           className="pr-list-checks"
+          data-state-tone={checks.failed ? toneOf("failed") : undefined}
           aria-label={checks.failed ? "Checks failed" : `${checks.passed} of ${checks.total} checks passed`}
         >
           <Icon name="checklist" />
