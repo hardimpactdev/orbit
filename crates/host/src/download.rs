@@ -123,11 +123,11 @@ fn client(
 /// the full disk. A [`reqwest::Error`] is passed over for its causes, since only its own text can hold the URL.
 fn failure(what: &str, error: &(dyn Error + 'static)) -> String {
     let holds_url = |cause: &(dyn Error + 'static)| {
+        let wrapped = cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref);
         cause.is::<reqwest::Error>()
-            || cause
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<reqwest::Error>())
+            || matches!(wrapped, Some(inner) if inner.is::<reqwest::Error>())
     };
     std::iter::successors(Some(error), |&cause| cause.source())
         .filter(|&cause| !holds_url(cause))

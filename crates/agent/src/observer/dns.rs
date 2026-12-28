@@ -1536,7 +1536,7 @@ Link 1 (lo)
         let mut probes = Probes::new(targets(dir.path(), "orbit"));
         let start = Instant::now();
         assert!(probes.due(start));
-        assert_eq!(probes.latest(), None);
+        assert!(probes.latest().is_none());
         let read = |outcome, at: &str| Probed {
             resolution: DnsResolutionObservation {
                 private: Some(DnsProbeObservation {
